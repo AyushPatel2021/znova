@@ -36,6 +36,7 @@ use zn_sql::{Ident, Tx};
 use super::attach::Attaching;
 use super::changes::{self, Changes, Links};
 use super::sequence;
+use super::user_audit::UserAudits;
 use super::values::from_json;
 use super::{col, id_in, id_is, ident, related_scope, root, sys};
 use crate::caller::Caller;
@@ -199,6 +200,9 @@ pub(crate) struct Writer<'a> {
     /// The attach guard of the file ids this write sets ([`Writer::attach`]), sent with the next
     /// create's insert or update's version read.
     attaching: Option<Attaching>,
+    /// The audit records of what this write does to user records, appended at its commit
+    /// (docs/decisions.md 7.7).
+    audits: UserAudits,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -230,6 +234,7 @@ impl<'a> Writer<'a> {
             collided: false,
             numbering: Numbering::default(),
             attaching: None,
+            audits: UserAudits::new(caller.user),
         }
     }
 
@@ -340,6 +345,7 @@ impl<'a> Writer<'a> {
             return Err(ApiError::internal("insert returned another number of ids"));
         }
         self.note_created(model, numbered, &due, &rows, &ids);
+        self.note_users_created(model, &drafts, &rows, &ids);
         self.create_links(model, &drafts, &ids).await?;
         self.effects
             .note(model.handle(), &ids, &Change::Created)
@@ -361,10 +367,17 @@ impl<'a> Writer<'a> {
         version: Option<i64>,
         changes: Changes<'_>,
     ) -> Result<(), ApiError> {
+        // A write of a user's active marker reads its old value with the version, in the same
+        // statement, so its audit record is written only when the value changes (7.7).
+        let active = self.active_written(model, &changes);
+        let mut read_columns = vec![sys("version")?];
+        if let Some((column, _)) = &active {
+            read_columns.push(col(column)?);
+        }
         let read = Select {
             tenant: self.caller.tenant(),
             from: root(model)?,
-            columns: vec![sys("version")?],
+            columns: read_columns,
             filter: Cond::And(vec![self.guarded(model, scope, id), id_is(id)?]),
             order: vec![],
             limit: Some(1),
@@ -372,6 +385,9 @@ impl<'a> Writer<'a> {
         };
         let tx = self.tx;
         let rows = self.attached(tx.select(&read)).await??;
+        let was_active = rows
+            .first()
+            .is_some_and(|r| matches!(r.get(1), Some(Some(Value::Bool(true)))));
         let Some(current) = rows.first().and_then(|r| int(r.first())) else {
             let refused = self.refusal(model, scope, id).await?;
             return Err(refused.unwrap_or_else(|| ApiError::no_record(id)));
@@ -443,8 +459,13 @@ impl<'a> Writer<'a> {
             self.numbering.add(&model.table, n, &[id], Vec::new());
         }
         self.unguard(model, id);
+        if let Some((_, now)) = active {
+            self.audits.active(&model.id, id, was_active, now);
+        }
         for (field, change) in &link_sets {
-            self.change_links(model, field, id, change).await?;
+            if self.change_links(model, field, id, change).await? && self.is_roles(model, field) {
+                self.audits.roles(&model.id, id, change);
+            }
         }
         if let Some(login) = login {
             zn_auth::credential::rename(self.tx, id, &login)
@@ -633,25 +654,28 @@ impl<'a> Writer<'a> {
     /// since the caller never saw them and could not have meant to drop them. Never reads the
     /// source's links into Rust: the removal is one statement under the target's read scope
     /// ([`zn_sql::query::KeepLinks`]), and only the listed targets are looked up, so a record with
-    /// any number of links costs the same at most three statements.
+    /// any number of links costs the same at most three statements. `true` when a link was removed or
+    /// added.
     async fn set_links(
         &self,
         model: &Model,
         field: &Field,
         source: i64,
         targets: &[i64],
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         let mapped = |e: zn_sql::DbError| changes::db_error(&e, model, false);
         let table = link_table(field)?;
         let target = field
             .target
             .ok_or_else(|| ApiError::internal(&format!("{} has no target", field.name)))?;
         // A caller who reads none of the targets sees no link, so removes none.
+        let mut removed = 0;
         if let Some(scope) = related_scope(self.state, self.caller, target, Operation::Read)? {
             let Some(of) = self.state.registry().get(target) else {
                 return Err(ApiError::internal("model handle from another registry"));
             };
-            self.tx
+            removed = self
+                .tx
                 .keep_links(&KeepLinks {
                     tenant: self.caller.tenant(),
                     table: table.table.clone(),
@@ -665,20 +689,20 @@ impl<'a> Writer<'a> {
                 .await
                 .map_err(mapped)?;
         }
-        self.add_links(model, field, source, targets).await
+        Ok(self.add_links(model, field, source, targets).await? || removed > 0)
     }
 
     // ── `ref_many` deltas: links added and removed, the rest kept (no data caps) ──
 
     /// Applies `change` to the links of `source` for `field`: the whole set ([`Writer::set_links`])
-    /// or a delta ([`Writer::delta_links`]).
+    /// or a delta ([`Writer::delta_links`]). `true` when a link was removed or added.
     async fn change_links(
         &self,
         model: &Model,
         field: &Field,
         source: i64,
         change: &Links,
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         match change {
             Links::Set(targets) => self.set_links(model, field, source, targets).await,
             Links::Delta { add, remove } => {
@@ -690,7 +714,8 @@ impl<'a> Writer<'a> {
     /// Removes the links of `source` to `remove` and adds those to `add` it does not hold yet;
     /// every other link stays, so a record keeps any number of links whatever one request lists.
     /// Every id was checked readable before ([`super::links::check`]). At most three statements:
-    /// the delete, the links of `add` already there, the insert of the others.
+    /// the delete, the links of `add` already there, the insert of the others. `true` when a link
+    /// was removed or added.
     async fn delta_links(
         &self,
         model: &Model,
@@ -698,12 +723,14 @@ impl<'a> Writer<'a> {
         source: i64,
         add: &[i64],
         remove: &[i64],
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         let mapped = |e: zn_sql::DbError| changes::db_error(&e, model, false);
         let table = link_table(field)?;
         let (s, t): (Ident, Ident) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
+        let mut removed = 0;
         if !remove.is_empty() {
-            self.tx
+            removed = self
+                .tx
                 .delete_links(&DeleteLinks {
                     tenant: self.caller.tenant(),
                     table: table.table.clone(),
@@ -715,20 +742,20 @@ impl<'a> Writer<'a> {
                 .await
                 .map_err(mapped)?;
         }
-        self.add_links(model, field, source, add).await
+        Ok(self.add_links(model, field, source, add).await? || removed > 0)
     }
 
     /// Adds the links of `source` to those of `add` it does not hold yet: one look-up of `add`
-    /// among its links (never all of them) and one insert of the rest.
+    /// among its links (never all of them) and one insert of the rest. `true` when it added one.
     async fn add_links(
         &self,
         model: &Model,
         field: &Field,
         source: i64,
         add: &[i64],
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         if add.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let table = link_table(field)?;
         let (s, t): (Ident, Ident) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
@@ -757,7 +784,9 @@ impl<'a> Writer<'a> {
             .filter(|id| !held.contains(id))
             .map(|&id| (source, id))
             .collect();
-        self.insert_links(model, field, new).await
+        let added = !new.is_empty();
+        self.insert_links(model, field, new).await?;
+        Ok(added)
     }
 
     /// Inserts the `(source, target)` links `pairs` of `field` (none held yet: new records', or the
@@ -1610,21 +1639,41 @@ impl Writer<'_> {
         std::mem::take(&mut self.numbering)
     }
 
-    /// Draws now, in a statement of its own: for a transaction its caller commits (a schedule page).
+    /// Draws now, and appends the audit records of what the write did to user records (as coming
+    /// through `job`, 7.7), in one wave of their own: for a transaction its caller commits (a
+    /// schedule page). Nothing is sent when there is neither.
     ///
     /// # Errors
     /// `409 ZN-H812` a record to number without a series date or keeping a number of another period,
-    /// `409 ZN-S351` a counter at its maximum, database errors.
+    /// `409 ZN-S351` a counter at its maximum, `500` an audit record refused (its `ZN-A56x` in the
+    /// log), database errors.
     pub async fn draw_now(&mut self) -> Result<(), ApiError> {
         let numbering = self.numbering();
-        if numbering.is_empty() {
+        let audits = self.audits("job");
+        let tenant = self.caller.tenant();
+        let mut wave = zn_sql::Wave::new();
+        let drawn = if numbering.is_empty() {
+            None
+        } else {
+            let item = numbering::draw_item(&numbering.draw(tenant))
+                .map_err(|e| ApiError::internal(&format!("the draw: {e}")))?;
+            Some(wave.push(zn_sql::Item::Fixed(item)))
+        };
+        let appends = audits
+            .appends(tenant, self.state.audit_body())
+            .map_err(|e| ApiError::internal(&e.to_string()))?;
+        if drawn.is_none() && appends.is_empty() {
             return Ok(());
         }
-        self.tx
-            .draw(&numbering.draw(self.caller.tenant()))
-            .await
-            .map(|_| ())
-            .map_err(|e| sequence::draw_error(&e))
+        for append in appends {
+            wave.push(zn_sql::Item::Fixed(append));
+        }
+        match self.tx.send(wave).await {
+            Ok(_) => Ok(()),
+            Err(e) if drawn.is_some() && e.at == drawn => Err(sequence::draw_error(&e.error)),
+            Err(e) if e.at.is_some() => Err(super::key::audit_failed(&e.error)),
+            Err(e) => Err(ApiError::db(&e.error)),
+        }
     }
 }
 
@@ -1651,6 +1700,69 @@ impl Writer<'_> {
         match checked {
             Ok(()) => Ok(written),
             Err(e) => Err(attaching.answer(&e).unwrap_or_else(|| ApiError::db(&e))),
+        }
+    }
+}
+
+// ── Audit records of writes to user records | docs/decisions.md 7.7 "As built (AUDIT-1, the user writers)" ──
+
+impl Writer<'_> {
+    /// The audit records of what this write did to user records, taken out of the writer, as
+    /// coming through `via` (`api`, `action`, `job`): appended at its commit ([`super::key::commit`]).
+    pub fn audits(&mut self, via: &'static str) -> UserAudits {
+        let actor = self.caller.user;
+        std::mem::replace(&mut self.audits, UserAudits::new(actor)).via(via)
+    }
+
+    /// Whether `field` of `model` is the principal's role links.
+    fn is_roles(&self, model: &Model, field: &Field) -> bool {
+        self.state
+            .registry()
+            .principal()
+            .is_some_and(|p| p.model == model.handle() && p.roles == field.name)
+    }
+
+    /// The column of the principal's active marker and its new value, when `changes` write it on a
+    /// record of the principal model (a null value is not active).
+    fn active_written(&self, model: &Model, changes: &Changes<'_>) -> Option<(Ident, bool)> {
+        let p = self.state.registry().principal()?;
+        if p.model != model.handle() {
+            return None;
+        }
+        changes
+            .fields
+            .iter()
+            .zip(&changes.values)
+            .find(|(f, _)| f.name == p.active)
+            .and_then(|(f, v)| {
+                let now = matches!(v, Some(Value::Bool(true)));
+                f.column().map(|c| (c.clone(), now))
+            })
+    }
+
+    /// Notes a `user.create` record for each user record of `model` created as `ids`: whether it may
+    /// sign in (its row's active marker, its default applied) and the roles its draft links.
+    fn note_users_created(
+        &mut self,
+        model: &Model,
+        drafts: &[Draft<'_>],
+        rows: &[NewRow],
+        ids: &[i64],
+    ) {
+        let Some(p) = self.state.registry().principal() else {
+            return;
+        };
+        if p.model != model.handle() {
+            return;
+        }
+        for ((draft, row), &id) in drafts.iter().zip(rows).zip(ids) {
+            let active = matches!(row.values.get(&p.active), Some(Some(Value::Bool(true))));
+            let roles = draft
+                .links
+                .iter()
+                .find(|(f, _)| f.name == p.roles)
+                .map_or(&[][..], |(_, targets)| targets.as_slice());
+            self.audits.created(&model.id, id, active, roles);
         }
     }
 }

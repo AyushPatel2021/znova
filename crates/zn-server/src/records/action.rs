@@ -225,6 +225,7 @@ pub async fn run(
     let done = execute(&mut w, model, action, &a.ids, a.args, a.when.as_ref()).await;
     let created = w.collided();
     let numbering = w.numbering();
+    let audits = w.audits("action");
     drop(w);
     match done {
         Ok(answer) => {
@@ -234,6 +235,7 @@ pub async fn run(
                 claim.as_ref(),
                 (StatusCode::OK, &answer),
                 &numbering,
+                &audits,
             )
             .await?;
             state.principals_changed(caller.tenant(), written(&answer));

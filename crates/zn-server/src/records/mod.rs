@@ -50,6 +50,9 @@ pub mod key;
 // Appended: gapless numbering (docs/decisions.md 7.17).
 mod sequence;
 
+// Appended: the audit records of writes to user records (docs/decisions.md 7.7).
+mod user_audit;
+
 use axum::Router;
 use axum::routing::{get, post};
 use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};

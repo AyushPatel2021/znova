@@ -1,0 +1,119 @@
+//! The audit records of writes to user records, the principal model's (docs/decisions.md 7.7 "As
+//! built (AUDIT-1, the user writers)"): the shared write path ([`super::apply::Writer`]) notes what
+//! a write did to a user, and the commit appends one record per user and kind in its own wave,
+//! after the draw and before the `COMMIT` (one statement more each, no round trip more):
+//!
+//! - `user.create` for each user record created, with whether it may sign in and its roles;
+//! - `user.roles` when a write changed a user's role links (a list sent again unchanged writes
+//!   none), with what the write gave: the whole list, or the roles added and removed;
+//! - `user.disable` and `user.enable` when a write turned the active marker off or on (a form save
+//!   sending the value it already holds writes none).
+//!
+//! The actor is the calling user (none for a role run), `via` the path the write came through:
+//! `api` for the record API, `action` for an action, `job` for a schedule page. A refused write
+//! commits nothing, so it leaves no record. Bodies hold ids only (7.7 "Personal data").
+
+use zn_sql::Fixed;
+use zn_sql::audit::{self, AuditError, Body, BodyLimit, RolesChange, Via};
+use zn_sql::query::TenantId;
+
+use super::changes::Links;
+
+/// What a write did to one user, noted as it happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Noted {
+    Created { active: bool, roles: Vec<i64> },
+    Roles(Links),
+    Active(bool),
+}
+
+/// The user records one write makes, in the order it made them.
+#[derive(Debug, Default)]
+pub(crate) struct UserAudits {
+    actor: Option<i64>,
+    /// The path the write came through, set when the records are taken ([`UserAudits::via`]).
+    via: &'static str,
+    /// Per record: the principal model's id, the user's id and what happened.
+    records: Vec<(String, i64, Noted)>,
+}
+
+impl UserAudits {
+    /// No record yet, for a write by `actor`.
+    pub(crate) fn new(actor: Option<i64>) -> Self {
+        Self {
+            actor,
+            via: "api",
+            records: Vec::new(),
+        }
+    }
+
+    /// User `user` of `model` created, able to sign in when `active`, with `roles`.
+    pub(crate) fn created(&mut self, model: &str, user: i64, active: bool, roles: &[i64]) {
+        let noted = Noted::Created {
+            active,
+            roles: roles.to_vec(),
+        };
+        self.records.push((model.to_owned(), user, noted));
+    }
+
+    /// The role links of user `user` changed by `change`.
+    pub(crate) fn roles(&mut self, model: &str, user: i64, change: &Links) {
+        self.records
+            .push((model.to_owned(), user, Noted::Roles(change.clone())));
+    }
+
+    /// User `user`'s active marker written: a record only when it went from `was` to another value.
+    pub(crate) fn active(&mut self, model: &str, user: i64, was: bool, now: bool) {
+        if was != now {
+            self.records
+                .push((model.to_owned(), user, Noted::Active(now)));
+        }
+    }
+
+    /// The records, appended as coming through `via` (`api`, `action`, `job`).
+    pub(crate) fn via(mut self, via: &'static str) -> Self {
+        self.via = via;
+        self
+    }
+
+    /// The appends of every record to `tenant`'s chain, in the order noted, each body within
+    /// `limit`.
+    ///
+    /// # Errors
+    /// `ZN-A562` a body that is no record (a model that is no framework name), `ZN-A563` one over
+    /// `limit`, both before anything is sent.
+    pub(crate) fn appends(
+        &self,
+        tenant: TenantId,
+        limit: BodyLimit,
+    ) -> Result<Vec<Fixed>, AuditError> {
+        self.records
+            .iter()
+            .map(|(model, user, noted)| {
+                let via = Via::named(self.via)?;
+                let body = match noted {
+                    Noted::Created { active, roles } => {
+                        Body::user_create(self.actor, via, model, *user, (*active, roles))
+                    }
+                    Noted::Roles(Links::Set(set)) => {
+                        Body::user_roles(self.actor, via, model, *user, RolesChange::Set(set))
+                    }
+                    Noted::Roles(Links::Delta { add, remove }) => Body::user_roles(
+                        self.actor,
+                        via,
+                        model,
+                        *user,
+                        RolesChange::Delta { add, remove },
+                    ),
+                    Noted::Active(active) => {
+                        Body::user_active(self.actor, via, model, *user, *active)
+                    }
+                }?;
+                audit::append(tenant, &body, limit)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests;

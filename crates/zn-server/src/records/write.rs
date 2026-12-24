@@ -220,6 +220,7 @@ pub async fn create(
     let done = create_in(&mut w, c.model, &c.scope, &c.changes, &c.children).await;
     let created = w.collided();
     let numbering = w.numbering();
+    let audits = w.audits("api");
     drop(w);
     let (id, made) = match done {
         Ok(done) => done,
@@ -243,6 +244,7 @@ pub async fn create(
         claim.as_ref(),
         (StatusCode::CREATED, &stored),
         &numbering,
+        &audits,
     )
     .await?;
     created_answer(&state, &caller, c.model, id, &made).await
@@ -432,6 +434,7 @@ pub async fn update(
     }
     .await;
     let numbering = w.numbering();
+    let audits = w.audits("api");
     drop(w);
     if let Err(e) = done {
         return Err(rollback(tx, e).await);
@@ -443,6 +446,7 @@ pub async fn update(
         claim.as_ref(),
         (StatusCode::OK, &stored),
         &numbering,
+        &audits,
     )
     .await?;
     state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));
@@ -515,6 +519,7 @@ pub async fn delete(
     }
     .await;
     let numbering = w.numbering();
+    let audits = w.audits("api");
     drop(w);
     if let Err(e) = done {
         return Err(rollback(tx, e).await);
@@ -526,6 +531,7 @@ pub async fn delete(
         claim.as_ref(),
         (StatusCode::NO_CONTENT, &json!({})),
         &numbering,
+        &audits,
     )
     .await?;
     state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));
