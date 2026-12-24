@@ -281,6 +281,26 @@ fn the_password_route_checks_the_model_and_the_password() -> Result {
             (other.0, &other.2["code"]),
             (StatusCode::NOT_FOUND, &json!("ZN-H425"))
         );
+        // A model she may not update answers like one that does not exist, whatever its kind.
+        let at = |model: &str| format!("/api/v1/models/{model}/records/1/password");
+        let body = json!({ "password": secret("x") });
+        let locked = call(
+            &s,
+            Method::POST,
+            &at("base:currency"),
+            Some(&mia),
+            Some(&body),
+        )
+        .await?;
+        let unknown = call(&s, Method::POST, &at("sales:nope"), Some(&mia), Some(&body)).await?;
+        assert_eq!(
+            (locked.0, &locked.2["code"]),
+            (StatusCode::NOT_FOUND, &json!("ZN-H405"))
+        );
+        assert_eq!(
+            (locked.0, &locked.2["code"]),
+            (unknown.0, &unknown.2["code"])
+        );
         Ok(())
     })?
 }
