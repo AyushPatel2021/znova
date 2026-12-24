@@ -113,6 +113,9 @@ znova/
                                   write paths (`records/sequence.rs`, the draw and the
                                   `sequence.explicit` record in `records/key.rs`' commit, decisions
                                   7.17), `tests/sequence.rs`;
+                                  the audit log's read model (`records/audit.rs`, `POST
+                                  /audit/search` and `/audit/count`, decisions 7.7 "Reading";
+                                  `tests/audit_read.rs`);
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in
@@ -301,7 +304,12 @@ znova/
                                   `partition/tests.rs`) and `control/migrator/partitions.rs`
                                   (`Migrator::partitions`: make ahead for every table, then per
                                   table finish a pending detach, indexes, expire, past failures),
-                                  live in `tests/partitions.rs`; `files` (`zn_blob`, `zn_file`,
+                                  live in `tests/partitions.rs`; `audit` (the audit log,
+                                  decisions 7.7: `audit/body.rs` the records and the append,
+                                  `audit/verify.rs` verification and anchors, `audit/read.rs` the
+                                  read model `Db::audit_page` and `Db::audit_count`; unit tests in
+                                  `audit/tests.rs` and `audit/read/tests.rs`), live in
+                                  `tests/audit.rs`; `files` (`zn_blob`, `zn_file`,
                                   `zn_file_derived`, `zn_blob_trash`, migration
                                   `files-0001-tables`, listed by zn-install; decisions 7.8), unit
                                   tests in `files/tests.rs`, live in zn-schema's `tests/files.rs`,
@@ -362,7 +370,7 @@ znova/
                                   its lease), schedule `tick` (a firing skipped while its kind is pending),
                                   admission per tenant (`Admit`: a suspended one gets framework work
                                   only), a shutdown grace, the queue migration, the framework sweep
-                                  and `purge`; all SQL in `zn_sql::queue`; job slots on `zn-fair`
+                                  (`sweep.rs`: `SweepConfig`, `Swept`, `sweep_parts`, `purge_page`); all SQL in `zn_sql::queue`; job slots on `zn-fair`
                                   (one per writer, a share per tenant), the continuous loop in
                                   `serve.rs` (`Due` listing, round robin, visit bounds, jobs cut at
                                   shutdown released), spread firings (`tick_spread`, `offset`), the
@@ -668,7 +676,8 @@ A module sits on the lowest layer its dependencies allow. Lower layers never dep
 
 ```
 L0  base            users, roles, companies, currencies, countries, languages, units of measure,
-                    user preferences (dock, widgets, window and pane layouts); built: modules/base
+                    user preferences (dock, widgets, window and pane layouts), the company brand and
+                    the public partials base:address and base:signature; built: modules/base
 L1  master data     contacts · product
 L2  apps            crm · sales · purchase · invoicing · accounting · inventory · project · hr · ...
 L3  bridges         sales_inventory · sales_invoicing · purchase_inventory · inventory_accounting · ...
@@ -1142,6 +1151,14 @@ ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
 ZN_JOBS_BURY_PAGE 1000 (1..10000; jobs
 whose lease ran out on their last attempt
 one lease buries, later leases the rest);
+the framework sweep, decisions 2.3 "The
+session sweep": ZN_JOBS_KEEP_DONE_H 168
+(24..8760; hours a done job is kept),
+ZN_JOBS_KEEP_DEAD_H 720 (24..8760; hours a
+dead job is kept; a kept job's enqueue
+idempotency key stays taken), ZN_JOBS_SWEEP_PAGE 1000
+(100..10000; rows one sweep job deletes per
+part, a full page enqueues a follow-up);
 job metrics, decisions 8 "Job and sandbox
 metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
 kinds labelled by name, the rest other),
@@ -1607,10 +1624,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   keeps; a new file, a listed file gone or a compiled text unlike the file fails. A change in another crate
   that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
   date").
-- The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, rust]`, running
+- The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, zn-bin]`, running
   only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`; job-level `if` only, so the
-  skipped job still reports; a failed `changes` runs it). The `rust` job uploads its stripped `zn` for the run and,
-  on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
+  skipped job still reports; a failed `changes` runs it; a failed or skipped `zn-bin` fails it in its first step,
+  never skips it). The `zn-bin` job ("zn binary for the upgrade test",
+  beside `rust`, so the gate waits for one binary's build, not the whole test run; #563) builds `zn` alone on the rust
+  job's cargo cache, uploads it stripped for the run and, on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
   `upgrade` takes the release before's (the first parent) from that cache after checking its stamp, else builds it.
   `upgrade_gate.py gate` then seeds `spec/upgrade/seed.json` and the fixture module `spec/upgrade/fixture/` through
   the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
@@ -1618,10 +1637,14 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held), both releases serve (the held
   tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
   schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
-  ones no path of the old release can write). Its `--self-test` (the `repo` job) proves each check fails on a
+  ones no path of the old release can write), and check 6 holds a framework table the head adds to the same rule
+  in its own pull request: the head writes the seed entries the old release could not (`deferred_part`) and each
+  new table must then hold rows in both framework tenants or be in `UNSEEDED` (read after the held tenant's fix);
+  an `UNSEEDED` table the seed now fills is logged so its entry goes in the next change. Its `--self-test` (the `repo` job) proves each check fails on a
   changed value, a lost row, a changed hold, a touched held tenant, a module upgrade's bookkeeping outside an
   upgraded module or tenant, without its one record per tenant or with an audit head that moved past its records, a
-  manifest that only changed its spacing, a second run that did work and a schema difference; `seed-check` (same job) fails a seed naming a model or field the head lacks and a compiled-in file
+  manifest that only changed its spacing, a second run that did work, a schema difference and a new framework
+  table without rows; `seed-check` (same job) fails a seed naming a model or field the head lacks and a compiled-in file
   outside the cache inputs. `check_repo.py` fails a Rust file outside `PATHS` that builds framework migration steps.
   Run it locally with two binaries and a checkout of the release before:
   `python3 tools/upgrade_gate.py gate --old-zn <bin> --new-zn <bin> --old-tree <dir> --work <dir>

@@ -1538,11 +1538,13 @@ a finished item moves to `docs/status-history.md`.
       dependency rows, numbers); TP2 the renderer (after 7.20's MO5 for formats); TP3 mail and print (after 7.12's
       send path); TP4 report runs (after 7.8's upload path); TP5 tenant overrides; TP6 PDF/A-3 with attached XML
       (after section 11's spike). Issues: TP0 #478, TP1 #479, TP2 #480, TP3 #481, TP4 #482, TP5 #483, TP6 #484.
-    - TP0 in progress (#478): `zn-template` (reader, expression parser, allowlist checker, mail CSS, slots,
+    - TP0 merged (#552, issue #478): `zn-template` (reader, expression parser, allowlist checker, mail CSS, slots,
       patches, typed checks, the installation-wide check) behind `zn check` with `ZN-E495`-`ZN-E499`; the
       manifest's `reports`, `partials`, `patches`, the mail's `html`, `css`, `text` and `customize`, and
       `capabilities.brand`; the SDK's `report()` and the template files read by zn-build; the example report
-      `sales:quotation`; next, one release later (the upgrade gate's old reader): base's public partials and brand;
+      `sales:quotation`; one release later (the upgrade gate's old reader), #554: base 0.3.0 with its public partials
+      `base:address` and `base:signature` and the company's brand fields (a colour that is not six hex digits is
+      refused on save) and `capabilities.brand`;
       the shared vectors `spec/vectors/template.json`. After review: merged trees bounded (`MAX_MERGED_DEPTH`,
       `MAX_MERGED_NODES`), at most `MAX_TEMPLATE_FILES` partials and patches per module, a root named like a field
       refused, and the patch operations renamed to our own words (`z-add place`, `z-swap`, `z-remove`; decisions
@@ -1975,6 +1977,11 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
       deep page on it among the values filters in index order from the first row (inside the null
       group its order's index starts at the nulls, SQL-5): a split scan (the values, then the nulls)
       with `order-index`.
+    - The framework sweep (#561, from the code review of 2026-12-24b): one page per part per `zn.sweep` job
+      (sessions, failed sign-ins, finished jobs, request keys) and a keyed follow-up for the full parts, instead
+      of a delete loop inside one job transaction; the keep periods and the page are settings
+      (`ZN_JOBS_KEEP_DONE_H`, `ZN_JOBS_KEEP_DEAD_H`, `ZN_JOBS_SWEEP_PAGE`; decisions 2.3 "The session sweep"). Open: indexes for the
+      sessions and failures pages (#578).
 
 ## Background 12: Open work of 2026-12-08
 

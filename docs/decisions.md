@@ -868,8 +868,11 @@ only wake a worker sooner.
 - **Idempotency keys.** Enqueueing with a key the tenant already has does nothing (`ON CONFLICT DO
   NOTHING`); the key stays taken while the row exists. Schedule firings use `schedule:<id>:<minute>`.
 - **Retention.** `done` rows are deleted after 7 days and `dead` rows after 30 by the framework sweep
-  (below), so the table holds recent history and a dead letter list an administrator can read.
-  The purge (zn-sql `queue::PURGE`, pages of 1,000) reads `zn_job__finished__ix (tenant_id, state,
+  (below), so the table holds recent history and a dead letter list an administrator can read; both are
+  settings (`ZN_JOBS_KEEP_DONE_H` 168 and `ZN_JOBS_KEEP_DEAD_H` 720 hours, 24 to 8,760, 2026-12-24, #561).
+  The floor is a day because a finished row is also what keeps its enqueue idempotency key taken (above):
+  a shorter keep would let a repeated enqueue run the work again.
+  The purge (zn-sql `queue::PURGE`, one page of `ZN_JOBS_SWEEP_PAGE` per sweep job) reads `zn_job__finished__ix (tenant_id, state,
   finished_at) WHERE state IN ('done', 'dead')` (framework migration `jobs-0003-purge`, risk R0, an index
   built concurrently, no rewrite; `ddl::IndexFilter::OneOf` renders the filter). Without it every hourly
   sweep walked the tenant's finished jobs still inside their retention: measured 173 to 240 ms on 1.26M
@@ -1031,8 +1034,32 @@ only wake a worker sooner.
 - **The session sweep** (zn-auth follow-up) is the framework schedule `zn:sweep` (jobs of kind
   `zn.sweep`), hourly at minute 17: per tenant it deletes `zn_session` rows past their absolute expiry
   or idle limit or whose auth epoch no longer matches their credential's (a password change or
-  `revoke_sessions` ended them), and `zn_login_failure` rows whose window and lock both ended, in pages
-  of 1,000, and the queue's own finished rows past their retention.
+  `revoke_sessions` ended them), and `zn_login_failure` rows whose window and lock both ended, and the
+  queue's own finished rows past their retention, and expired request keys (decisions 3 "Request keys").
+  *As built, bounded* (2026-12-24, #561; code review of 2026-12-24b): a sweep job deletes at most one page
+  of each part (`zn_jobs::SWEEP_PARTS`: sessions, failures, jobs, keys; `ZN_JOBS_SWEEP_PAGE` rows, 1,000
+  by default, 100 to 10,000, and the request keys' own `ZN_IDEMPOTENCY_SWEEP_BATCH`), and the parts whose page
+  came back full get one follow-up `zn.sweep` job naming them (`{"parts": [...]}`, keyed
+  `zn.sweep:more:<job id>` so a retried attempt adds none), committed with it (`zn_jobs::Swept`). Before,
+  the sessions, failures and jobs deleted page after page inside the one job transaction, so a backlog
+  (the first run after an outage, a burst of a million jobs) became one long transaction holding row
+  locks against the tenant's fair share; now each page commits in its own short job and the backlog drains
+  job by job under the fair share, the way request keys already did. A row not yet swept is inert (an
+  expired session or key signs nobody in, a spent failure row locks nobody out, a finished job is
+  history). The page has a floor of 100 because every follow-up leaves a `done` row of its own, purgeable
+  after `ZN_JOBS_KEEP_DONE_H`: at a page of 1 each job deletes one row and adds one, so a backlog large
+  enough to outlast the keep period would chain for ever. A part is full by the rows its page read, not
+  the rows deleted (a session renewed between the two is kept, and the chain still goes on). While a
+  follow-up is pending or running, the hourly firing is skipped (a firing waits while its kind is busy),
+  so the other parts wait for the chain to end; their rows are inert meanwhile. The sessions and failures
+  parts have no index for their filter yet and read the tenant's primary key range on each page (#578).
+  A follow-up of the earlier form (`{"keys": true}`) still queued after an upgrade runs the keys
+  part alone; part names a release does not know are skipped. Statements of one sweep job (rule 17,
+  `crates/zn-server/tests/jobs.rs`): sessions and failures a select and, when it found rows, a delete each,
+  the purge one, the keys one, the follow-up one when a page was full: 4 with nothing to sweep, 7 with
+  every page full. A whole job, opening and completion included, is 8 statements in 6 round trips with
+  nothing to sweep, 11 in 9 with the sessions, failures and jobs full, and 9 in 7 for that follow-up. The settings are checked by the server at start (`ZN-H430`) and by the worker
+  (`ZN-J721`), each tested at its limits and one past them.
 - **Role runs in the server** (2026-11-24): a schedule job is refused (`dead`) unless it runs as its
   schedule's declared role; the server builds its caller with `Caller::role` on `Ctx::role_run` (no
   user, so every condition on `$ctx user` keeps rows out under any operator, `created_by`/`updated_by`
@@ -2518,7 +2545,8 @@ only wake a worker sooner.
   - *Retention.* The per-tenant framework sweep (`zn.sweep`) deletes one batch of
     `ZN_IDEMPOTENCY_SWEEP_BATCH` (1,000, 100 to 10,000) expired keys through `(tenant_id, expires_at)` (a
     materialized CTE, `FOR UPDATE SKIP LOCKED`); a full batch enqueues a follow-up `zn.sweep` job for
-    the keys alone (`{"keys": true}`, keyed by the job's id so a retry adds none), committed with it.
+    the keys alone (`{"parts": ["keys"]}` since #561, `{"keys": true}` before; keyed by the job's id so a
+    retry adds none), committed with it.
     Each batch commits in its own short job transaction, and a backlog drains under the tenant's fair
     share of the job lane. An expired key not yet reached is inert (the next claim takes it over). No
     cross-tenant scan, so not `zn maintain` (rule 8).
@@ -6646,17 +6674,23 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     latest tag reachable from that first parent (the path users take), and a push to `main` keeps the first parent,
     so every merge is still proven against the commit before it. Reason: `main` is the latest release until tags
     exist, and the first parent is exactly what the change is applied on.
-  - *Two binaries without twice the build.* The new `zn` comes from the `rust` job, which already builds it for the
-    zn-cli integration tests: that job uploads a stripped copy as an artifact of the run (one day) when the gate is
-    triggered, and `upgrade` (`needs: [changes, rust]`) downloads it; the same run, so no token. The old `zn` comes from
+  - *Two binaries without twice the build.* The new `zn` comes from its own job, `zn-bin` (`cargo build -p zn-cli
+    --bin zn` on the rust job's cargo cache, restored only), which runs beside the `rust` job: it uploads a stripped
+    copy as an artifact of the run (one day) when the gate is triggered, and `upgrade` (`needs: [changes, zn-bin]`)
+    downloads it; the same run, so no token. As built (#563): it first came from the `rust` job, which builds it for the
+    zn-cli integration tests anyway, but then `upgrade` waited for the whole test run too (77 to 175 s more wall time in
+    13 of 30 runs); a second build of the one binary on another runner costs no wall time (measured in #580: 46 s in all,
+    the build 18 s), and both sides of the gate are now built the same way (`-p zn-cli --bin zn`). On `main` it fills the
+    cache even when that commit's tests fail, on purpose: the release before is `main`'s commit whatever its tests said.
+    A `zn-bin` that failed or was skipped fails `upgrade` in its first step, so the gate never reads as skipped. The old `zn` comes from
     the cache, keyed by what the binary is built from rather than by commit: `zn-bin-<hash>`, the hash of the git tree
     ids of `crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/config.toml` and every path outside
     `crates/` a crate's source compiles in (`include_str!` and `include_bytes!` targets: today `packages/sdk/src`,
     `spec/` and `docs/error-codes.md`), computed by `tools/upgrade_gate.py inputs <commit>` without a checkout. Not
     `modules/`: `zn` reads modules at run time from the module path, and the job takes the release before's from its
     checkout. A docs-only commit or one that only touches modules keeps the key, so the entry of the commit before still
-    serves; only a change to the binary's inputs misses. The `rust` job saves the entry on pushes to `main` only, as the
-    cargo cache is saved, so a pull request never writes what others restore. The entry holds the binary and a stamp
+    serves; only a change to the binary's inputs misses. The `zn-bin` job saves the entry on pushes to `main` only, as
+    the cargo cache is saved, so a pull request never writes what others restore. The entry holds the binary and a stamp
     (its input hash and the commit it was built from); the job recomputes the hash of the release before's inputs and,
     when the stamp differs, logs both hashes, builds the old binary as on a miss (below) and checks the built one's
     stamp again, failing only if that differs too; then it prints the stamp's commit. (`zn` has no version output, and
@@ -6687,7 +6721,15 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     keys (every record write of the seed sends an `Idempotency-Key`), an uploaded file (`POST /api/v1/files`), and,
     through the gate's own fixture module (`spec/upgrade/fixture/1`, `/2` and `/3`, three versions with committed dists,
     installed beside the committed modules in the job only; `/1` and `/2` taken from the release before's checkout, or
-    the head's when it has none), a schedule with its fired job. A further seed tenant, the held tenant, stays held
+    the head's when it has none), a schedule with its fired job and numbered records (`upgrade_fixture:entry`, a
+    gapless sequence scoped by an enum and reset yearly by a date field, seeded over two kinds and two years so
+    the counter table holds series that use both the scope and the period part of the key; issue #581). The model
+    is the same in all three versions, since a sequence's kind, scope, reset and date never change on an installed
+    field (`ZN-H818`), and every change to the fixture raises the version of each folder it touches, so the old
+    server of check 3 meets an installed fixture that is newer, never the same version with another manifest. A
+    change that forgets the raise fails check 3 loudly, so the rule needs no gate of its own: measured on #584 with
+    the head's `/2` set back to 0.2.0, the old server never got ready (`ZN-H495`, its modules not installed) and the
+    gate stopped there. A further seed tenant, the held tenant, stays held
     across the upgrade: its seed holds a record the fixture's second version refuses in its data step, so the old `zn
     migrate` that installs `/2` holds that tenant (`zn_tenant_hold`), and `zn tenant release` (audited) marks the hold
     released and writes its release record (`zn_tenant_hold_release`), as an operator about to deploy a fix would. A
@@ -6698,7 +6740,7 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     must hold rows before the upgrade starts, in both framework tenants, or for the two hold tables in the held tenant
     (the pattern of zn-auth's isolation `TABLES`, but read from the database so a new table cannot be missed); a table
     no path of the release before can write is listed in `UNSEEDED` with its reason.
-  - *What is compared.* Five checks, each failing the job with a named reason. Six allowlists in
+  - *What is compared.* Six checks, each failing the job with a named reason. Six allowlists in
     `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UPGRADE_RUN`, `UNSEEDED`, `MODULE_UPGRADE`) follow the rules of the other
     allowlists (an entry needs its reason: `seed-check` in the `repo` job fails one without it, and the gate fails one
     for a table or column the upgraded database does not have); an
@@ -6753,6 +6795,21 @@ needs them); API gateway (the new route joins `zn-server` like every route).
        RLS policies and FORCE flags as sets read from the catalogue; time partitions per parent as the set of their
        bounds over the months both hold (a run that crosses a month end compares the rest by shape). Objects the
        ledger records as retired are excluded; any other difference fails with the diff.
+    6. *New framework tables seeded* (issue #581): the rows check before the upgrade only sees the tables the release
+       before has, so a pull request that adds a framework table no seed path writes passed its own run and failed
+       every later one (#555's counter table). After check 3, the new release writes, through its own record API on
+       the upgraded database, the seed entries the release before could not (records of a model it lacked, fields it
+       lacked on a record it wrote; the tenants not held), which are exactly what the next run's seed writes through
+       this release. Then, after the held tenant's fix (so a hold table this release adds can be written by the
+       held tenant's release) and before check 4, every framework table of the upgraded database that the snapshot
+       before lacks must hold rows in both framework tenants (a table of `HOLD_TABLES` in the held tenant), or be
+       listed in `UNSEEDED` with its reason; and every `UNSEEDED` table that holds rows in each tenant the rows check
+       would ask of it is logged ("filled by this release's seed: drop it from UNSEEDED in the next change"), so
+       each run shows which entries have become stale. Cheapest sound form: no second seeded database and no Rust
+       change, a `GROUP BY tenant_id` per new or listed table only, and the rows it writes are taken after checks 1
+       to 3 compared theirs and before check 4's digests, which compare runs, not the seed. What it does not drive (a new framework path the seed tool does
+       not call yet, a table written only by a job those records start) fails here, so the pull request lists the
+       table in `UNSEEDED` with the reason and seeds it in its next change, never later by surprise.
   - *The held tenant through the checks.* The new migrate retries it (a held tenant never has a finished target), the
     fixture's step refuses the same record, and the run holds it again (`hold::hold` replaces the earlier hold: a new
     `held_at`, `released_at` cleared, since the release applied to the old cause). The other tenants move. Check 1: its
@@ -9429,9 +9486,12 @@ that framework migrations and the partition run use; the zn-schema planner does 
   dropped by `zn maintain`, each month first recorded in every chain it holds records of (*As built (AUDIT-1
   part 2)* "Drop records"). A tenant's rows go with the tenant on the owner path that deletes it (the install
   executor), never through the application role.
-- *Reading* (rule 9). A read-only framework model, `zn.audit`, read through the one access path with a
-  dedicated right (`audit.read`) that no role has by default; without it every read answers like a missing
-  record. Filters on `kind`, `actor`, `subject` and time, each with its index (rule 18:
+- *Reading* (rule 9). The framework table `zn_audit`, read through its own two routes (`POST
+  /api/v1/audit/search` and `/audit/count`, *As built (AUDIT-1, the read model)*; not a registry model), behind
+  one gate, `audit.read`: for now the account-wide administrator (the update right on the principal model with no
+  record rule narrowing it); without it every read answers like a missing route. Every other channel that reads
+  the log (MCP, export, search) calls the same gate, zn-server `records::audit::reads_audit`, and the same zn-sql
+  reads; none gets a path of its own. Filters on `kind`, `actor`, `subject` and time, each with its index (rule 18:
   `(tenant_id, kind, at, seq)`, `(tenant_id, actor, at, seq)`, `(tenant_id, subject, at, seq)`, so keyset
   ties need no sort); the list pages by `(at, seq)` keyset, never capped. AI reads it only as the calling user
   with that right; there is no write path to expose (rule 10). The audit log is not a source of the change
@@ -9732,6 +9792,103 @@ that framework migrations and the partition run use; the zn-schema planner does 
     by `zn tenant token --reset-password` and the own set it opens again; the refused own set between
     them writes none). The zn-auth and zn-server test databases now carry the audit log and every
     tenant's head.
+- *As built (AUDIT-1, the read model)* (2026-12-24, branch `feat/audit-read`). zn-sql `audit/read.rs`
+  and zn-server `records/audit.rs`. Decided under autopilot, with the reasons:
+  - *Two framework routes, not the generic record routes.* `POST /api/v1/audit/search` `{kind?, actor?,
+    subject?, from?, to?, limit?, after?, count?}` and `POST /api/v1/audit/count` `{kind?, actor?, subject?,
+    from?, to?, exact?}`, each in `observe::ROUTES`, behind the tenant admission check, the principal cache
+    and the request slots like every record route. The record API compiles registry models onto their
+    tables; the log is a framework table with its own shape (partitioned, hash chained, a body in bytes),
+    and making it a registry model would change the manifest and physical naming contracts for one
+    read-only table. The routes keep the record API's body style (a JSON body, `count` and `exact` as in
+    `search` and `count`) so a client reads both the same way. AI paths read them as the calling user
+    (`ai: auto` when the route registry for AI lands; there is no write to propose).
+  - *`audit.read` is the account-wide administrator* for now: the update right on the principal model with
+    no record rule narrowing it, the gate of `ZN-A616` (7.9 "Administrator means may update that user"),
+    as `sequence.manage` is until its own grant lands (7.17). Framework rights granted to roles do not
+    exist yet; an administrator may give itself any role anyway (audited as `user.roles`), so this adds
+    no reach, and a delegated grant replaces the check in one function (`reads_audit`) when rights land.
+    It reads only the cached roles: no statement, no timing gap. An API key whose mask leaves out the
+    update right on users has none, through the same compile path.
+  - *Without it the log is missing* (rule 19): the answer is `no_route`'s own, `404 ZN-H418` "no such
+    endpoint", the status, body and header names of a path no route serves, given before the body is
+    read (the handler takes the request and reads the body only past the gate, within the body limit; a
+    valid, a refused and a broken body answer alike), nothing sent. The routes take every method (`any`,
+    which sends no `Allow` header) and the request key middleware leaves them alone, so another method or
+    an `Idempotency-Key` gets the same `404` too; past the gate the handler answers `405 ZN-H418` for a
+    method other than `POST` and `400 ZN-H470` for a key. No new H code. The one gate, `reads_audit`, is
+    `pub(crate)` for the other channels (rule 9, *Reading* above).
+  - *Order and paging.* Newest first, `ORDER BY at DESC, seq DESC`, keyset on `(at, seq)` with a row
+    comparison, which every filter's index (`(tenant_id, kind | actor | subject, at, seq)`, or the key
+    `(tenant_id, at, seq)` without one) serves backwards from the cursor with no sort. The statement is
+    built from one fixed fragment per filter given, each with its own parameter, so the planner sees only
+    the conditions that apply. The cursor is `<micros>.<seq>`: the last record's time in microseconds
+    since the Unix epoch (`EXTRACT(EPOCH ...)` is exact `numeric`; `'epoch' + n * interval '1
+    microsecond'` turns it back through a `float8` factor, which holds every whole number up to 2^53, so
+    every time within 285 years of 1970 comes back exactly, every cursor a page answers among them) and its
+    `seq`, both bound, the time within the years 1 to 9999 (`MIN_MICROS`, `MAX_MICROS`); a made-up one only
+    moves the start. Anything else is `400 ZN-A579`, as is an instant whose offset passes `+-15:59` (what
+    Postgres holds), so no value reaches the database as an error.
+  - *Partitions pruned after the cursor.* The row comparison alone prunes no partition (a review finding,
+    checked with `EXPLAIN` on a scratch database of three monthly partitions: all three scanned), so the
+    cursor's time also bounds `at` alone (`a.at <= <cursor time> AND (a.at, a.seq) < (...)`): the plan then
+    removes the months after it ("Subplans Removed: 1"), in a generic plan too, at executor start.
+  - *Two filters scan one index.* With two filters given (`kind` and `actor`, say), the planner walks one
+    filter's index and checks the other per row; when the second matches few of the first's rows, a page
+    can read far before it fills, and an exact count reads every row of the first. Such a read ends at the
+    range lane's statement timeout (`ZN_DB_RANGE_STATEMENT_TIMEOUT_MS`, `ZN-S320`) instead of paging. The
+    log's own indexes are the three single ones (decided with the table, above); a pair index is added when
+    a measured read needs it, never on a guess.
+  - *Never capped* (rule 18): `limit` 80 by default, a larger one gets `ZN_PAGE_MAX` and `next`, never a
+    refusal. The page reads `limit + 1` rows and keeps them while their bytes (body, `via`, `subject` and
+    96 per row) stay within the pool's answer budget (`ZN_ANSWER_BYTES`), the first always, so a page of
+    records near `ZN_AUDIT_BODY_BYTES` (up to 1 MiB each) is cut, not built whole; `more` says a page
+    follows. `count: true` adds the count stopped one past `COUNT_CAP` (`capped`) in the same statement;
+    the count route gives it exact with `exact`.
+  - *Round trips* (rule 17): a page with its count, a capped count and an exact count are one statement
+    each; a caller without the right and a refused value send none (`roundtrips.rs` `audit_cases`).
+  - *The range lane, not the point readers* (a review finding). Both reads run where every search, list
+    and count runs: a leased scanner under the tenant's share (half the scanners), cancelled when the
+    request is dropped at its deadline (the backend stops within `client_connection_check_interval`),
+    bounded by `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS`. On the shared point readers (never cancelled, no tenant
+    share) an exact count or a filter with no match could hold up every tenant's point reads past the
+    request's own timeout.
+  - *Answer memory* (a review finding): a page's rows hold the pool's answer memory (`ZN_ANSWER_MEMORY`,
+    the tenant's half at most) from the first row until the answer is written, as every record page does
+    (zn-sql `Db::range_listed` with its `Listed` take, each record counted as its JSON: 128 bytes of
+    envelope, 64 per record besides its values, every value); a grow refused ends the page there with
+    `more`, a first row without memory is `503 ZN-H452`. The answer is written in one pass (`records::json`'s
+    `Out`), and the test servers fail on an answer longer than counted. `ZN_ANSWER_CELLS` does not apply: it
+    bounds a record read's values per page from its field list, and an audit record has seven fixed
+    columns, so the byte budget and the memory bound it.
+  - *A damaged body* reads as a `null` detail: the detail is taken from the body only past the checks
+    verification makes first (no NUL byte, printable ASCII, valid JSON), so a tampered row never fails
+    the page; `zn audit verify` reports it. The answer never holds `prev_hash` or `hash`.
+  - *Tests*: `crates/zn-sql/src/audit/read/tests.rs` (the cursor and its year 1 and 9999 edges, the
+    fragments and their parameter numbers, the `at` bound, the decoding, the bounds),
+    `crates/zn-sql/tests/audit.rs` (newest first through every record of one tenant only, each filter and
+    the time range, capped and exact counts, one statement each and none refused, a page cut by the
+    smallest answer budget still walks every record once, damaged bodies read as no detail; in flight a page
+    and an exact count hold a scanner and nothing on the point readers, a dropped one gives it back, a page
+    holds answer memory until dropped), `crates/zn-server/src/records/audit/tests.rs` (each value refused at
+    its pointer, offsets to `+-15:59`, a `kind` refusal never repeats the caller's text, the right's rule,
+    the answer written in byte order within its envelope) and `crates/zn-server/tests/audit_read.rs` (only an
+    account-wide administrator reads; Alice, Bob and a caller with no sales role get the missing route's
+    answer for every body, method and request key, with nothing sent; Mia gets `405` and `ZN-H470`; Beta's
+    log is its own; the cursor walk, one statement a page; filters; `ZN-A579`; a held tenant `503 ZN-H426`
+    and a suspended one the unknown host's `404 ZN-H404`, nothing sent; a canary in a record's detail and
+    subject reaches no request line and no refusal).
+  - *Not here*: the `user.create`, `user.roles` and `user.disable` writers (their own pull request), and
+    `session.revoke` (zn-auth's `revoke_sessions` still has no caller outside its tests).
+  - Design toolkit (rule 21): pagination (keyset on an index each filter has, partitions pruned after the
+    cursor), limits (page, answer bytes and answer memory, count cap, the exact count reachable, input
+    bounds on every value), fair share (the tenant's half of the scanners and of the answer memory, its
+    request slots, `ZN-H441`), timeouts (the request deadline cancels the scanner's statement; the range
+    lane's statement timeout; the waits for a scanner, `ZN-S327`, and for memory, `ZN-S335`, 1 s each),
+    rate limit (none of its own: an administrator-only read bounded like record search and count by the
+    slots, shares and timeouts above; a caller without the right costs no statement), security (one gate
+    from cached roles, missing for everyone else on every method and header); cache, queue, shard and
+    replication: none (a read of one tenant's rows).
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last
@@ -20080,10 +20237,13 @@ do.
     `MAX_FILENAME_BYTES`, `MAX_REPORT_ASSETS` and `MAX_TEMPLATE_FILES` (`template-limits.ts`) are compared with
     `limits.rs` by its tests.
   - base's public partials (`base:address` of `base:company`, `base:signature` of `base:user`) and the company's
-    `capabilities.brand` over new `logo` (file), `color` and `accent` (string, max 7) fields land in the pull request
-    after TP0, not in TP0: the upgrade gate (RO2) serves the upgraded database with the release before, whose
-    manifest reader refuses the keys `partials` and `brand` it does not know (`ZN-M079`), so a module may use a new
-    manifest key only one release after the reader that knows it. `base:lines`, `base:totals` and `base:notes` wait
+    `capabilities.brand` over new `logo` (file), `color` and `accent` (string, max 7) fields landed in the pull
+    request after TP0 (#554, base 0.3.0), not in TP0: the upgrade gate (RO2) serves the upgraded database with the
+    release before, whose manifest reader refuses the keys `partials` and `brand` it does not know (`ZN-M079`), so a
+    module may use a new manifest key only one release after the reader that knows it. The save refuses a
+    colour that is not `#` and six hex digits (model checks `color_format` and `accent_format`; empty is allowed).
+    The writer at render (TP2) still falls back to the theme default for a value that does not parse and logs
+    `ZN-H917`. `base:lines`, `base:totals` and `base:notes` wait
     for a base model to root at. The spec example `base` ships `base:address`, which the example report
     `sales:quotation` includes (the examples are not installed by the gate).
 

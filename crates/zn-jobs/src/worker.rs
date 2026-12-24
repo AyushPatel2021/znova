@@ -88,6 +88,9 @@ pub struct Config {
     /// The most jobs whose lease ran out on their last attempt one lease buries (`ZN_JOBS_BURY_PAGE`,
     /// [`BURY_PAGE`] by default, 1 to `zn_sql::queue::BURY_MAX`, `ZN-J721`); later leases bury the rest.
     pub bury_page: u32,
+    /// The framework sweep's keep periods and page (`ZN_JOBS_KEEP_DONE_H`, `ZN_JOBS_KEEP_DEAD_H`,
+    /// `ZN_JOBS_SWEEP_PAGE`, `ZN-J721`); the host's sweep handler reads them.
+    pub sweep: crate::SweepConfig,
 }
 
 impl Default for Config {
@@ -107,6 +110,7 @@ impl Default for Config {
             effects_per_tenant: None,
             metric_kinds: crate::DEFAULT_METRIC_KINDS,
             bury_page: BURY_PAGE,
+            sweep: crate::SweepConfig::default(),
         }
     }
 }
@@ -1127,7 +1131,8 @@ pub const BURY_PAGE: u32 = 1_000;
 
 /// `ZN-J721` unless the due page is 1 to `zn_sql::across::MAX_DUE_LIMIT` tenants, the visit bound
 /// 1 ms to [`MAX_VISIT`] (five minutes, the default lease: a bound above it no longer bounds a visit
-/// in any useful sense) and the burial page 1 to `zn_sql::queue::BURY_MAX` jobs.
+/// in any useful sense), the burial page 1 to `zn_sql::queue::BURY_MAX` jobs and the sweep's
+/// settings in their ranges (`crate::sweep::check_sweep`).
 ///
 /// # Errors
 /// `ZN-J721` naming the setting, its value and its range.
@@ -1164,7 +1169,7 @@ pub(crate) fn check_poll(config: &Config) -> Result<(), JobsError> {
             max: max_bury,
         });
     }
-    Ok(())
+    crate::sweep::check_sweep(&config.sweep)
 }
 
 /// Effect jobs performing at once by default (`ZN_JOBS_EFFECTS`).

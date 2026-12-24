@@ -1134,6 +1134,102 @@ fn filed(
     Ok(out)
 }
 
+// ── Flat rows of a framework listing (the audit log's pages, docs/decisions.md 7.7 "Reading") ──
+
+/// The rows of a framework listing answered within the budget, and the answer memory they hold.
+#[derive(Debug, Default)]
+pub(crate) struct Listing {
+    pub(crate) rows: Vec<Row>,
+    /// The page ended before the rows the statement had (the byte budget, or answer memory).
+    pub(crate) cut: bool,
+    /// The page's size as JSON ([`Listed`]).
+    pub(crate) bytes: u64,
+    pub(crate) memory: Memory,
+}
+
+/// Flat rows of a framework listing within the byte budget, each counted as the JSON object it
+/// becomes: `per_row` bytes of keys and punctuation, then every value of the row
+/// ([`size::value`]; a value the answer leaves out counts too, so the count is never short). The
+/// page starts at `envelope` bytes: its own keys and cursor.
+pub(crate) struct Listed {
+    rows: Vec<Row>,
+    /// The envelope and the rows kept.
+    body: u64,
+    /// The wire bytes of the rows kept (also within the budget).
+    wire: u64,
+    budget: u64,
+    per_row: u64,
+    /// The size and the wire bytes of the last row kept, given back by [`Take::pop`].
+    last: (u64, u64),
+}
+
+impl Listed {
+    pub(crate) fn new(budget: u64, envelope: u64, per_row: u64) -> Self {
+        Self {
+            rows: Vec::new(),
+            body: envelope,
+            wire: 0,
+            budget,
+            per_row,
+            last: (0, 0),
+        }
+    }
+
+    pub(crate) fn listing(self, cut: bool, memory: Memory) -> Listing {
+        Listing {
+            rows: self.rows,
+            cut,
+            bytes: self.body,
+            memory,
+        }
+    }
+}
+
+impl Take for Listed {
+    fn fits(&self, wire: u64) -> bool {
+        self.rows.is_empty() || self.body.max(self.wire).saturating_add(wire) <= self.budget
+    }
+
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn spread(&mut self, r: &PgRow) -> Result<u64, DbError> {
+        row_spread(r)
+    }
+
+    fn take(&mut self, r: &PgRow, spread: u64) -> Result<Option<Kept>, DbError> {
+        if !self.rows.is_empty() && self.body.saturating_add(spread) > self.budget {
+            return Ok(None);
+        }
+        let row = decode_row(r)?;
+        let size = row
+            .iter()
+            .map(|v| size::value(v.as_ref()).saturating_add(1))
+            .fold(self.per_row, u64::saturating_add);
+        if !self.rows.is_empty() && self.body.saturating_add(size) > self.budget {
+            return Ok(None);
+        }
+        let wire = bytes(r.raw_size_bytes());
+        self.rows.push(row);
+        self.last = (size, wire);
+        self.body = self.body.saturating_add(size);
+        self.wire = self.wire.saturating_add(wire);
+        Ok(Some(Kept {
+            json: size,
+            cells: 0,
+        }))
+    }
+
+    fn pop(&mut self) {
+        if self.rows.pop().is_some() {
+            self.body = self.body.saturating_sub(self.last.0);
+            self.wire = self.wire.saturating_sub(self.last.1);
+        }
+        self.last = (0, 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

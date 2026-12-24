@@ -1,0 +1,27 @@
+import { f, model } from "@znova/sdk";
+
+// A numbered record of the upgrade gate (docs/decisions.md 5 "RO2 gate", 7.17): its number is drawn per kind
+// and per year of its date, so the seed fills the sequence counter table with series that use both the scope
+// and the period part of the key. The model is the same in every fixture version: a sequence's kind, scope,
+// reset and date never change on an installed field (ZN-H818).
+export const Entry = model("upgrade_fixture:entry", {
+  label: "Fixture entry",
+  help: "A numbered record of the upgrade gate's fixture module",
+  display: "number",
+  order: "dated_on, id",
+
+  fields: {
+    number: f.string("Number").help("Reference drawn when the entry is created, per kind and year").pii(false).readonly().index().max(32).sequence({
+      format: "ENT-{year}-{n:4}",
+      reset: "year",
+      scope: ["kind"],
+      date: "dated_on",
+    }),
+    kind: f.enum("Kind", { inbound: "Inbound", outbound: "Outbound" }).help("Which series numbers the entry").required().default("inbound"),
+    dated_on: f.date("Dated on").help("Date of the entry; its year picks the series").pii(false),
+  },
+
+  access: {
+    can: { user: "all", runner: ["read"] },
+  },
+});
