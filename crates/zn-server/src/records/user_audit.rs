@@ -9,7 +9,7 @@
 //! - `user.disable` and `user.enable` when a write turned the active marker off or on (a form save
 //!   sending the value it already holds writes none).
 //!
-//! The actor is the calling user (none for a role run), `via` the path the write came through:
+//! The actor is the calling user (none for a role run or a caller with no user yet), `via` the path the write came through:
 //! `api` for the record API, `action` for an action, `job` for a schedule page. A refused write
 //! commits nothing, so it leaves no record. Bodies hold ids only (7.7 "Personal data").
 
@@ -38,10 +38,12 @@ pub(crate) struct UserAudits {
 }
 
 impl UserAudits {
-    /// No record yet, for a write by `actor`.
+    /// No record yet, for a write by `actor`. A caller with no user yet (`zn tenant create` acts as
+    /// user 0 while it makes a tenant's first administrator) writes with no actor, as an operator
+    /// does: the log takes user ids from 1 (`ZN-A562`).
     pub(crate) fn new(actor: Option<i64>) -> Self {
         Self {
-            actor,
+            actor: actor.filter(|user| *user >= 1),
             via: "api",
             records: Vec::new(),
         }

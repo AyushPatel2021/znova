@@ -64,8 +64,20 @@ fn a_record_the_log_refuses_is_refused_before_anything_is_sent() {
     big.roles("base:user", 5, &Links::Set(scattered));
     let e = big.appends(T, BodyLimit::default()).map(|_| ());
     assert_eq!(e.map_err(|e| e.code()), Err("ZN-A563"));
-    let mut nobody = UserAudits::new(Some(0));
-    nobody.active("base:user", 5, true, false);
+    // A subject is a user id from 1 (a caller's user 0 is dropped, below).
+    let mut nobody = UserAudits::new(Some(3));
+    nobody.active("base:user", 0, true, false);
     let e = nobody.appends(T, BodyLimit::default()).map(|_| ());
     assert_eq!(e.map_err(|e| e.code()), Err("ZN-A562"));
+}
+
+#[test]
+fn a_caller_with_no_user_yet_writes_with_no_actor() {
+    // `zn tenant create` acts as user 0 while it makes the first administrator.
+    let mut a = UserAudits::new(Some(0));
+    a.created("base:user", 1, true, &[1]);
+    let appends = a.appends(T, BodyLimit::default());
+    assert_eq!(appends.map(|v| v.len()).ok(), Some(1));
+    assert_eq!(UserAudits::new(Some(0)).actor, None);
+    assert_eq!(UserAudits::new(Some(1)).actor, Some(1));
 }

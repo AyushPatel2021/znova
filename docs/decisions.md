@@ -9724,8 +9724,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     old marker is read by the update's own version read (one column more, no statement more), so a save
     sending the value it holds writes none. A write that changes roles and the marker writes both. Subjects
     are `<model>/<id>`, details ids and booleans only (7.7 "Personal data").
-  - *Who and how.* The actor is the calling user (none for a role run); `via` is `api` for the record API,
-    `action` for an action, `job` for a schedule page.
+  - *Who and how.* The actor is the calling user (none for a role run, and none for `zn tenant create`, which
+    makes a tenant's first administrator acting as user 0, no user yet: the log takes user ids from 1); `via`
+    is `api` for the record API, `action` for an action, `job` for a schedule page.
   - *When* (rule 17). The records are appended in the commit wave after the draw and the `sequence.explicit`
     record, one statement each and no round trip more, the audit head's lock the last the transaction
     takes; a refused write commits nothing and leaves none. A schedule page, which its job commits, sends
