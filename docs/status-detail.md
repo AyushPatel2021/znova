@@ -1991,7 +1991,9 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
     - Failed builds back off (#559): an engine thread refuses a (tenant, module) whose runtime failed to build,
       `logic.unavailable` with no build, for a window of 1 s doubling up to `ZN_LOGIC_LOAD_BACKOFF_MS` with up to
       a fifth of jitter (`crates/zn-runtime/src/pool/failed.rs`; decisions 2.1 "Failed builds back off");
-      `zn_logic_loads_total{kind="build_refused"}` counts the refusals.
+      `zn_logic_loads_total{kind="build_refused"}` counts the refusals. The refusal carries the rest of its window
+      (`LogicError::retry_after`); an install's recompute page waits it out once and tries the same page again, and a
+      second refusal fails the step, resumed by the next run (decisions 5 "Recompute pages").
 
 ## Background 12: Open work of 2026-12-08
 
