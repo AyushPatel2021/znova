@@ -6791,8 +6791,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     miss because `main` has no entry yet): the `upgrade` job takes 3 min 13 s, of which the cargo registry restore
     56 s, the old binary's build 61 s, Postgres 13 s and the gate 45 s (the seed 28 s); a hit skips the restore, the
     build and the toolchain step. The stripped binary is 11 MB, so the entry costs the 10 GB cache nothing that
-    matters and stays. Well inside the 8 minute budget. The time of a cache hit is added here after the first run
-    on `main` has saved an entry.
+    matters and stays. Well inside the 8 minute budget. With a cache hit (the first
+    later pull request, #545's run): the job takes 1 min 28 s, the gate itself 71 s.
 
 ## 6. AI
 
@@ -9540,7 +9540,14 @@ that framework migrations and the partition run use; the zn-schema planner does 
     appends, when any tenant of the page has records there; four statements per tenant in each of the last
     two. So O(tenants) per dropped month, in `zn maintain` only, never per request. The alternative of one
     statement building each body in SQL was not taken: the canonical body would then live in two places,
-    Rust's `Body::bytes` and SQL.
+    Rust's `Body::bytes` and SQL. The last-record read is one statement prepared once per run, in the first
+    page's round trip beside its ids (one prepare, no statement or round trip added), and each tenant runs it
+    on its generic plan (`plan_cache_mode` set local beside the tenant setting, in the same statement), every
+    tenant of a page pipelined in that page's one round trip (2026-12-24, #538): planned per tenant through the
+    simple protocol, the read over every partition of the log spent about 7 ms planning to 0.7 ms running, so
+    502 tenants over 92 partitions took 3.7 s, prepared 0.46 s, about 13 minutes against 1.5 at 100,000
+    tenants. Each tenant's `BEGIN`, read and `COMMIT` are now their own syncs (three a tenant instead of one a
+    page); the statements and round trips are unchanged and pinned in `tests/audit.rs`.
   - *Only the owner writes a drop record* (hardening, framework migration `sql-0009-audit-drop-owner`, R0:
     `CREATE OR REPLACE` of `zn_audit_append` with the same signature, owner and grants, nothing to backfill
     or contract). The writer refuses an `audit.drop` body (`ZA562`, `ZN-A562`) unless the session logged in

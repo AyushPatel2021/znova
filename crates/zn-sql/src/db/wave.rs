@@ -436,7 +436,7 @@ pub(super) fn simple<'c>(client: &'c Client, sql: &'c str, statements: u32) -> R
 /// A request that answers on its very first poll with what `unsent` calls a failure never reached
 /// the server (the client could not queue it): the requests after it are then never polled, so
 /// nothing behind it goes out, above all not the `COMMIT`. Their places answer `None`.
-pub(super) async fn together<T>(
+pub(crate) async fn together<T>(
     mut requests: Vec<Pin<Box<dyn Future<Output = T> + Send + '_>>>,
     unsent: impl Fn(&T) -> bool,
 ) -> Vec<Option<T>> {

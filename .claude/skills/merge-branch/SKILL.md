@@ -20,8 +20,9 @@ One branch at a time. Nothing merges on a red or pending check. Heavy runs happe
 5. Spawn the `reviewer` agent on the PR diff (`gh pr diff <n>`), in parallel with CI. Every must-fix goes
    back to the builder; push the fixes to the same branch (CI reruns).
 6. Wait without polling by hand: `gh pr checks <n> --watch --fail-fast`. Red means fix and push again.
-   `upgrade` (the upgrade test, RO2) is not a required check yet: find it by name in the list; when it ran, it must
-   be green (never merge on a red or pending `upgrade`); "skipped" is fine, the change touched none of its paths.
+   "upgrade test (RO2)" (job id `upgrade`) is not a required check yet: find it by that name in the list; when it
+   ran, it must be green (never merge while it is red or pending); "skipped" is fine, the change touched none of
+   its paths.
    One exception: a PR red only on `cargo-deny` because a new advisory was published (the same advisory
    fails main's daily scan too, and the PR did not touch dependencies) is not the PR's to fix. Leave it
    unmerged, wait for the fix (the crate update) to land on main through its own PR, then
