@@ -72,7 +72,8 @@ Needed by the prototype, not decided yet (each gets its design in `decisions.md`
   range or page size. A typed start without a kept cursor needs a **skip read** along the sort order's index
   (keys only, from the nearest kept cursor), which part 7 does not allow today ("no page-number jumps"); also a
   backward read for previous, and for last the backward read plus the exact count. A typed page size lasts until
-  the screen reloads and is never saved (owner, 2026-12-24), capped by `ZN_PAGE_MAX` / `ZN_RELATED_PAGE_MAX`.
+  the screen reloads and is never saved (owner, 2026-12-24); it is at most `ZN_PAGE_MAX` / `ZN_RELATED_PAGE_MAX`, and the
+  client keeps a typed value within that.
 - **Select all over the filter:** "select all 10,000+" turns the selection into the filter, so a bulk action
   runs over the filter on the server (an action of any size in two transactions, rule 17), never over ids sent
   by the client.
@@ -83,23 +84,26 @@ Needed by the prototype, not decided yet (each gets its design in `decisions.md`
   may be named by a path segment holding its id. The server answers every client path with the app shell (cached as decisions
   8 "Client delivery" says); an address naming an unreadable record answers exactly like a missing one (rule 9).
 - **More view kinds to come:** today the prototype has lists, forms, the Apps page and record parts; calendar,
-  board, chart and pivot, timeline and map views come later. The view types registry (decisions 4 "Registries")
-  already takes new kinds; the reads they will need, each through the one access path with a statement budget:
-  grouped aggregates over a filter (chart, pivot) with date buckets (day, week, month, quarter, year) on the group
-  read, which has none today; a grouped page, the first few records of each group with a continuation per group
-  (board, timeline); records in a date range with their spans, and per-day counts composed into the same read
-  (calendar); groups ordered by a measure with the rest folded into one (pie); grouping sets with their totals and a
-  page over the first term (pivot); a point field kind with its index and grid buckets (map; tiles and address
-  lookup go through `zn-egress` and are a cost and a privacy question).
+  board (`<kanban-view>` today), chart and pivot, timeline and map views come later. The view types registry
+  (decisions 4 "Registries") already takes new kinds. Each needs its own read, through the one access path with a
+  statement budget: aggregates per group over a filter, with the date buckets 4.1 designs for insights (build step 2)
+  offered on the group read as well (chart, pivot); for a board or a timeline, a few records of every group at once,
+  each group with its own continuation; for a calendar, the records whose span meets a date range, with a count per
+  day in the same read; for a pie, the largest groups by a measure and one remainder for the rest; for a pivot, the
+  totals of each level of the grouping in one read, paged over its first grouping; for a map, a location field kind
+  with an index and counts per map cell (map tiles and address lookup go through `zn-egress`, and cost money and
+  raise privacy questions).
 - **Live computes while editing:** a form's totals and the values a picked reference fills come from the unsaved
   draft. With lines paged (40 a page) the client cannot sum lines it has not read, so the server needs a dry run of
-  the draft: one request, nothing written, answering the stored computes with totals over every line.
+  the draft: one request, nothing written, answering the stored computes with totals over every line. The rolled-back
+  savepoint that `confirm` and AI dry runs use (decisions 2, "AI dry runs") is where its design starts.
 - **Totals in reads:** a list's footer total over the whole filter, and a sum beside a link counter, are measures
-  composed into the list read and the record read (per currency, decisions 7.20; capped like the count, exact on
-  demand).
-- **Bulk actions and moves:** delete, update and actions over a selection of ids or over the filter (one write set,
-  one trash batch where the model has a trash; undo only there); moving a row in a sequence handle is one write (a
-  value between its neighbours, or a renumber in one statement), also across a page edge.
+  composed into the list read and the record read (per currency and exact, decisions 7.20 part 6; how their cost
+  stays bounded on a large filter, by a timeout or on demand, is for their design).
+- **Bulk actions and moves:** delete, update and actions over a selection of ids, or over the filter through the
+  same filter action as select all; one trash batch where the model has a trash (decisions 7.13), and undo only there.
+  Moving a row in a manually ordered list (a drag handle on an ordering field) is one write (a value between its
+  neighbours, or a renumber in one statement), also across a page edge.
 - **Shared layouts:** named layouts per screen, shared with the company and a company default, beside the one
   layout per screen per user that decisions 4.1 part 2 stores today.
 - **Relative dates in saved filters:** "in the last 7 days" or "this month" stay relative in a saved view, in the
