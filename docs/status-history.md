@@ -441,3 +441,16 @@ in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user wr
 
 View kinds (decisions 4.2), one issue per part: VK8 the layout store contract in base (`modules/base/lib/layout.ts`,
 base 0.4.0; decisions 4.2 part 8 "As built (#607)").
+
+Done 2026-12-25: #573 merged in #589.
+
+In flight (2026-12-24): #573, the unique index of a field installed numbered before SQ1, built by the next
+install run (`zn_schema_release.numbered_indexes`, `install-0008-numbered`), repeated numbers stopped with
+`ZN-H819` (decisions 7.17).
+
+## System reviews: hardening notes (moved 2026-12-25)
+
+Hardening of 2026-12-24, one pull request: sign-in answers a failure count it cannot write like a wrong password
+(`zn_auth::SignInStats`), a panic prints only its location and answers `500 ZN-H499`, sensitive fields take only the
+operators decisions 7.11 allows (`ZN-H687`), and secret files open through one checked open (`zn_secret::checked`). A joined task that panicked is worded by `zn_sql::task::stopped`.
+Tests: `zn-server/tests/panics.rs`, `zn-engine/tests/sensitive.rs`.
