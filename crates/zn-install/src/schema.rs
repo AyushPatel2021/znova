@@ -189,6 +189,12 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: zn_sql::files::MIGRATION,
             ops: zn_sql::files::tables(app_role)?,
         },
+        // Which framework recorded each release, so the installed numbered fields' indexes are
+        // built once (docs/decisions.md 7.17 part 4, #573).
+        FrameworkMigration {
+            id: NUMBERED_MIGRATION,
+            ops: zn_sql::control::migrator::release_numbered_column()?,
+        },
     ])
 }
 
@@ -447,6 +453,13 @@ fn hold_release(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
 /// control tables, nothing existing touched).
 pub const RELAXED_MIGRATION: &str = "install-0007-relaxed";
 
+// ── which framework recorded a release (docs/decisions.md 7.17 part 4, #573) ──
+
+/// The framework migration that adds `zn_schema_release.numbered_indexes` (risk R0: a column with a
+/// constant default on a control table, metadata only; every release before it reads `false`, as
+/// one an older framework recorded).
+pub const NUMBERED_MIGRATION: &str = "install-0008-numbered";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,7 +485,8 @@ mod tests {
                 "install-0005-sync",
                 "install-0006-hold-release",
                 "install-0007-relaxed",
-                "files-0001-tables"
+                "files-0001-tables",
+                "install-0008-numbered"
             ]
         );
         let relaxed: Vec<String> = lists[6].ops.iter().flat_map(DdlOp::statements).collect();
@@ -554,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn the_filestore_tables_come_last_and_build_their_indexes_op_by_op() {
+    fn the_filestore_tables_come_before_any_plan_and_build_their_indexes_op_by_op() {
         let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
         let Some(role) = role else {
             panic!("role");
@@ -563,10 +577,9 @@ mod tests {
         let Ok(lists) = lists else {
             panic!("{lists:?}");
         };
-        let Some(files) = lists.last() else {
-            panic!("no migrations");
+        let Some(files) = lists.iter().find(|m| m.id == zn_sql::files::MIGRATION) else {
+            panic!("no filestore migration");
         };
-        assert_eq!(files.id, zn_sql::files::MIGRATION);
         let sql: Vec<String> = files.ops.iter().flat_map(DdlOp::statements).collect();
         assert!(
             sql.iter()

@@ -43,6 +43,7 @@ znova/
   tools/code_map.py                                       ● generated code map (docs/generated/code-map.md)
   tools/base_data.py                                      ● regenerates modules/base/data/*.json
   tools/formula_vectors.py                                ● regenerates spec/vectors/formula.json (check_repo)
+  tools/generate_vectors.py                               ● regenerates spec/vectors/generate.json (check_repo)
   tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job)
   tools/push_crates.py                                    ● the crates the pre-push hook lints (RO6)
   tools/test_timings.py                                   ● each TypeScript test file's time, slowest first (CI)
@@ -50,7 +51,7 @@ znova/
   .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories); ○ nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
   dev/scenarios/                                          ○ zn generate scenarios: ci.json (run in CI), review.json (decisions 7.26)
-  spec/vectors/generate.json                              ○ shared vectors of the generators' value function, Rust + TS (decisions 7.26)
+  spec/vectors/generate.json                              ● shared vectors of the generators' value function, Rust + TS (decisions 7.26)
   spec/vectors/sequence.json                              ● shared vectors of numbered fields' formats and keys, Rust + TS (decisions 7.17)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
@@ -202,7 +203,9 @@ znova/
                                   `DbConfig::requests|jobs|install|check`), the per-tenant share,
                                   reconnect backoff and lane metrics in `db/lane.rs`), `control`
                                   (tenants, hosts; `control::migrator`: ledger, lock, the schema release, the tenants'
-                                  finished targets in `migrator/sync.rs`, the relaxed columns and
+                                  finished targets in `migrator/sync.rs`, the numbers a numbered
+                                  field's unique index refuses counted per tenant in
+                                  `migrator/numbered.rs`, the relaxed columns and
                                   their mark in `migrator/relaxed.rs` with `Db::read_trusting`
                                   sending a trusted page only on a leased scanner before an
                                   instant, `tests/relaxed.rs`; `control::changes`: the
@@ -349,7 +352,10 @@ znova/
                                   (`pages.rs`); the key of a run's target, so tenants already up to
                                   date are skipped (`sync.rs`); the columns a plan makes nullable
                                   recorded and waited for before `NOT NULL` goes (`apply.rs`,
-                                  `install-0007-relaxed`, `tests/relaxed.rs`)
+                                  `install-0007-relaxed`, `tests/relaxed.rs`); the unique index of a
+                                  field installed numbered before SQ1 built once, repeated numbers
+                                  refused with `ZN-H819` (`apply.rs`, `install-0008-numbered`,
+                                  `tests/numbered.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (`Loader`: trusted, or cut to the
                                   caller's reads, within the logic input limit while it reads), values between the database, columns and logic JSON, the
@@ -486,7 +492,11 @@ znova/
                                   bundle and generated glue (`zn-build`, bundle.ts, glue.ts), the records
                                   runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
                                   mail definitions (mail.ts, the `mail/` layout in mail-files.ts),
-                                  reports (report.ts) and the template files zn-build writes into the
+                                  reports (report.ts), volume generators (decisions 7.26: `generator` and
+                                  `extendGenerator` in generator.ts, the recipe kinds and `recipe.*` in
+                                  generate-recipe.ts, the fake catalogue in generate-catalogue.ts, the
+                                  counter-based generator in generate-counter.ts, the value function and
+                                  the `generators` helper for `fn` recipes in generate-value.ts) and the template files zn-build writes into the
                                   manifest (template-files.ts; the contract limits it shares with
                                   zn-template in template-limits.ts), and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
@@ -504,7 +514,8 @@ znova/
                                 tsconfig.json (type checks every module), data_check.ts + data.test.ts
                                 (shipped data of every module checked against its manifest and logic)
   spec/                         ● manifest.schema.json, filter-ast.schema.json, vectors/ shared by Rust + TS tests
-                                  (formula.json: the formula specification, generated by tools/formula_vectors.py);
+                                  (formula.json: the formula specification, generated by tools/formula_vectors.py;
+                                  generate.json: the generators' values, generated by tools/generate_vectors.py);
                                   examples/ modules built by the SDK, read by zn-engine's contract test;
                                 ○ openapi/: golden OpenAPI documents (decisions 7.1 "The OpenAPI document")
   recipes/                      ○ framework-upgrade codemods, one folder per release
@@ -1504,10 +1515,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   of scope are paths built by a macro and `Self::new` inside an `impl ... for DbConfig` (an
   extension trait on the foreign type). Pools come from
   `DbConfig::requests|jobs|install` or a literal, connections from `connect_with`, so a lane without
-  server-side bounds cannot be added unnoticed; decisions 8), and the formula vectors
-  (`spec/vectors/formula.json` is byte for byte what `tools/formula_vectors.py` writes, both read from the
-  index; `packages/sdk/test/formula-vectors.test.ts` checks the same and runs every vector through
-  `@znova/sdk/decimal` and the bundle's formula evaluator), and fair shares (every `Semaphore::new` or
+  server-side bounds cannot be added unnoticed; decisions 8), and the shared vectors
+  (`check_vectors`, over `VECTOR_PAIRS`: `spec/vectors/formula.json` is byte for byte what
+  `tools/formula_vectors.py` writes and `spec/vectors/generate.json` what `tools/generate_vectors.py` writes,
+  both files of a pair read from the index, and every tracked `tools/*_vectors.py` is a key of `VECTOR_PAIRS`;
+  `packages/sdk/test/formula-vectors.test.ts` checks the same and runs
+  every vector through `@znova/sdk/decimal` and the bundle's formula evaluator, and
+  `packages/sdk/test/generate-vectors.test.ts` every generator vector through the SDK's value function), and fair shares (every `Semaphore::new` or
   `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with
   its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18), and secrets in `Debug`
   (rules 11 and 19: a derived `Debug` over a named field matching `SECRET_FIELD`, such as password, token, secret,
@@ -1533,7 +1547,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `ZN_FILTER_*` matching some name there, so a guide never sends an operator to a renamed or missing setting),
   and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
   has a one-line `run: ... tools/x --self-test` step in a workflow, sits in the self-test list of `.githooks/pre-commit`
-  and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the two data generators; a stale
+  and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the three data generators; a stale
   reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`), and the
   key check store (`check_key_check_store`: `Keys::checked` only in `crates/zn-server/src/lib.rs` outside test code,
   through any alias or qualified path; `KEY_CHECK_ALLOWED`, a stale entry fails), and status rows
@@ -1589,6 +1603,20 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `CLOCK_BOUND_OPEN` the bounds from before the gate, each classed as a timeout proof or a speed assert (#612).
   An entry is a function, the count of bounds it holds and a reason: one more is refused, one fewer is stale.
   With `--base`, a `CLOCK_BOUND_OPEN` key or count that the base commit did not have fails: the list only shrinks.
+- RO6 gates of 2026-12-25 in `check_repo.py`, each reading the index: password literals
+  (`check_password_literals`: a name holding `password` or `passwd` next to a string literal, or the path of the
+  system's account or shadow file, in any tracked file, and in `.yml`, `.sh`, `.env` files and hooks an
+  unquoted value too; an external scanner fails a pull request on either for
+  good, so only a new branch clears it. An interpolated value passes. `PASSWORD_ALLOWED` holds the older lines as
+  a count per file with its reason, a count above or below what the file holds fails, and with `--base` a new key
+  or a higher count fails, #617), unchecked pipes
+  (`check_unchecked_pipes`: in a workflow `run:` script, a tracked `.sh` file or a hook, a pipe from `cargo`,
+  `pnpm`, `node`, `python`, `zn` or a repository tool needs `set -o pipefail` earlier in that script, else a failed
+  check reads as success; a step's `shell: bash` is not read, so write the `set` line) and session signals
+  (`check_backend_signals`: `pg_terminate_backend` or `pg_cancel_backend` directly after `WHERE`, `AND` or `OR`,
+  since SQL may run it before the filters beside it). Also bench baselines (`check_bench_baselines`: every
+  entry of `tools/bench-baselines.json` has a number for `ir` and `blocks`, so a null left for CI to fill fails
+  at commit, not in the perf job).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
@@ -1686,7 +1714,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `upgrade_gate.py gate` then seeds `spec/upgrade/seed.json` and the fixture module `spec/upgrade/fixture/` through
   the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
   may move on any release; a module whose manifest changed may move `MODULE_UPGRADE`'s columns, the audit head only
-  of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held), both releases serve (the held
+  of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held; a release
+  recorded with no module upgrade may move the relax mark to it, `RELEASE_RECORD`; the recorded releases are logged and
+  the newest must have `numbered_indexes` true), both releases serve (the held
   tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
   schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
   ones no path of the old release can write), and check 6 holds a framework table the head adds to the same rule

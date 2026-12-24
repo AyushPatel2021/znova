@@ -50,3 +50,12 @@ export type { SequenceJson } from "./manifest.ts";
 export { report } from "./report.ts";
 export type { Report, ReportDef } from "./report.ts";
 export type { BrandJson, ReportJson, TemplateFileJson } from "./manifest.ts";
+// Volume generators (decisions 7.26 part 5): recipes per model, the fake catalogue and the counter-based generator.
+export { extendGenerator, generator } from "./generator.ts";
+export type { ChildrenRecipe, ExtendGeneratorDef, Generator, GeneratorDef, GeneratorJson } from "./generator.ts";
+export { recipe } from "./generate-recipe.ts";
+export type { BoolRecipe, DateRecipe, DecimalRecipe, EnumRecipe, FakeRecipe, FnRecipe, IntRecipe, PatternRecipe, PickRecipe, RecipeFor, RecipeJson, RecipeKind, RecipeOptions, TextRecipe } from "./generate-recipe.ts";
+export type { FakeKind } from "./generate-catalogue.ts";
+export type { Dist, Draws } from "./generate-counter.ts";
+export { generators } from "./generate-value.ts";
+export type { GeneratedValue, GeneratorBatch, GeneratorFunction, ValuePlace } from "./generate-value.ts";

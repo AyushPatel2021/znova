@@ -1672,38 +1672,6 @@ async fn until_leased<F: std::future::Future + Unpin>(
 
 // ── The plans of the audit read | #594 ──
 
-/// The executed plan of `st` as `zn_app`, one line per row, its parameters bound as text.
-async fn executed(log: &Log, st: &zn_sql::query::Statement) -> Result<Vec<String>> {
-    use tokio_postgres::types::{ToSql, Type};
-    let (c, conn) = tokio_postgres::connect(log.t.app_url(), tokio_postgres::NoTls).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let params: Vec<Option<String>> = st
-        .params
-        .iter()
-        .map(|p| match p {
-            None => Ok(None),
-            Some(zn_sql::query::Value::Int(i)) => Ok(Some(i.to_string())),
-            Some(zn_sql::query::Value::Text(s)) => Ok(Some(s.clone())),
-            Some(other) => Err(format!("unexpected parameter {other:?}")),
-        })
-        .collect::<std::result::Result<_, _>>()?;
-    let refs: Vec<(&(dyn ToSql + Sync), Type)> = params
-        .iter()
-        .map(|p| (p as &(dyn ToSql + Sync), Type::TEXT))
-        .collect();
-    let sql = format!(
-        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, BUFFERS OFF) {}",
-        st.sql
-    );
-    Ok(c.query_typed(&sql, &refs)
-        .await?
-        .iter()
-        .map(|r| r.try_get(0))
-        .collect::<std::result::Result<_, _>>()?)
-}
-
 /// A page with its capped count counts once, never once per row of the page: the count's
 /// aggregate runs one loop (measured on a million records: a count run per row took 379 ms, the
 /// count run once 6.4 ms).
@@ -1713,7 +1681,7 @@ async fn a_page_with_its_count_counts_once_not_once_per_row() -> Result {
         seeded(log).await?;
         let st =
             audit::page_statement(ONE, &audit::Filter::default(), None, 11, 1 << 20, Some(100));
-        let plan = executed(log, &st).await?;
+        let plan = common::executed_plan(log.t.app_url(), None, &st).await?;
         let shown = plan.join("\n");
         let loops: Vec<u64> = plan
             .iter()
