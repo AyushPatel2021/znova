@@ -6783,8 +6783,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     miss because `main` has no entry yet): the `upgrade` job takes 3 min 13 s, of which the cargo registry restore
     56 s, the old binary's build 61 s, Postgres 13 s and the gate 45 s (the seed 28 s); a hit skips the restore, the
     build and the toolchain step. The stripped binary is 11 MB, so the entry costs the 10 GB cache nothing that
-    matters and stays. Well inside the 8 minute budget. The time of a cache hit is added here after the first run
-    on `main` has saved an entry.
+    matters and stays. Well inside the 8 minute budget. With a cache hit (the first
+    later pull request, #545's run): the job takes 1 min 28 s, the gate itself 71 s.
 
 ## 6. AI
 

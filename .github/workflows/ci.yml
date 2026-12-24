@@ -567,7 +567,8 @@ jobs:
       - name: trim the workspace's own artifacts from target/
         run: |
           du -sh target
-          cargo clean --workspace --frozen
+          # The benches build in the bench profile, which `cargo clean` leaves alone unless named.
+          cargo clean --workspace --profile bench --frozen
           du -sh target
       - name: cargo cache save (main only)
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
