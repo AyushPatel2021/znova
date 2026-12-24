@@ -1360,7 +1360,10 @@ decisions 3.1 "Limits".
 How each gate in CLAUDE.md "Gates" checks, moved from there verbatim; CLAUDE.md keeps what each gate enforces and
 the instructions an agent acts on. Change a gate and its bullet here in the same commit.
 
-- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` in CI checks every commit message on HEAD):
+- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history [REV]` in CI checks every commit message after
+  `HISTORY_FROM` up to HEAD: squashed history cannot be rewritten and three older messages hold words banned on
+  2026-12-24; until then the check ran in a pipe subshell and never failed, and its self-test now proves a banned
+  message, and an anchor that is not a commit, fail the run):
   rules 1, 3 (file types), no embedded repositories, no leftover temporary debug mark in a comment (the word of
   the builders' debug tag after a comment opener, RO6; reported as file and line), and rule 11
   (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub

@@ -281,7 +281,8 @@ a finished item moves to `docs/status-history.md`.
       `order` and `ZN_GROUP_TERMS` (8, was a fixed 8) `group_by` and `measures`, refused with `400 ZN-H412`.
       Then the row comparison (SQL-13, merged #118, below): one index condition for an order
       of one direction without nulls.
-    - Action ops one record at a time (MR-4; item 17's second bullet): waits for the owner (Waiting on the owner).
+    - Action ops one record at a time (MR-4; item 17's second bullet): not an owner question; #263, started in a
+      quieter batch.
     - The serving process holds the database owner's URL (`ZN_ADMIN_DATABASE_URL`) for its whole life, so a
       sandbox escape would reach owner rights (FORCE RLS off). Fixed (merged #56; decisions 5 "Migrations run outside server startup"): by default (`ZN_MIGRATE_ON_START=off`) the
       server needs no owner URL and never migrates; it reads the installed schema version in one statement on

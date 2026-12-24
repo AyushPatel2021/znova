@@ -3,7 +3,7 @@
 #
 #   tools/guard.sh              check every file in the index (what the next commit holds)
 #   tools/guard.sh --msg FILE   check one commit message
-#   tools/guard.sh --history    check every commit message on HEAD
+#   tools/guard.sh --history [REV]  check every commit message after REV (default HISTORY_FROM) up to HEAD
 #   tools/guard.sh --text FILE  check one text meant for outside the repository (an issue, PR or comment body)
 #   tools/guard.sh --self-test  prove each rule fails when it should
 #
@@ -57,6 +57,10 @@ PRIVATE_PATH+='|(?<=[Rr]elease )notes[/](?:handoff\b|\S*\.\w)'
 PRIVATE_PATH+='|(?<=[/])notes[/](?:handoff\b|[\w.\-/]*?\.\w+[/]?(?![\w.\-/]))'
 PRIVATE_PATH+='|notes[/]handoff\b|\bhandoff[/]|(?<![\w.\-])(?:[/]home[/]|[/]Users[/]|~[/])'
 EMAIL='(?<![\w.+-])[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b'
+
+# --history checks the messages after this commit. Squash-merged history cannot be rewritten, and three older
+# messages hold words banned on 2026-12-24 (decisions 4, vocabulary), when the history check was found never to fail.
+HISTORY_FROM=394d367cba55cb072ce76a5d09e24795eaea8623
 
 fail=0
 report() { printf 'guard: %s\n' "$1" >&2; fail=1; }
@@ -276,15 +280,37 @@ self_test() {
   done
   printf 'x\n' | grep -P -i -- "$BANNED" >/dev/null && { echo "self-test FAILED: pattern matches clean text" >&2; exit 1; }
   printf '%s\n' "$bad_word" | grep -P -i -- "$BANNED" >/dev/null || { echo "self-test FAILED: message check" >&2; exit 1; }
+  # --history: a message after REV is checked and fails the run (it once ran in a pipe subshell and never
+  # failed); REV's own message is not checked; a REV that is not a commit fails.
+  local hist="$base/hist" from
+  mkdir -p "$hist"; git -C "$hist" init -q
+  hc() { git -C "$hist" -c user.name=t -c user.email=t -c commit.gpgsign=false commit -q --allow-empty -m "$1"; }
+  hc "$bad_word before REV"; from="$(git -C "$hist" rev-parse HEAD)"; hc "clean"
+  (cd "$hist" && "$guard" --history "$from" >/dev/null 2>&1) \
+    || { echo "self-test FAILED: --history refused a clean range" >&2; exit 1; }
+  hc "a $bad_word message"
+  (cd "$hist" && "$guard" --history "$from" >/dev/null 2>&1) \
+    && { echo "self-test FAILED: --history passed a banned word" >&2; exit 1; }
+  (cd "$hist" && "$guard" --history 0000000000000000000000000000000000000000 >/dev/null 2>&1) \
+    && { echo "self-test FAILED: --history passed a REV that is not a commit" >&2; exit 1; }
   echo "guard self-test passed"
+}
+
+# ── History check, fed by a redirect so its report sets this shell's fail ──
+check_history() { # $1 = the last commit not checked (default HISTORY_FROM)
+  local from="${1:-$HISTORY_FROM}" log rc=0
+  git cat-file -e "$from^{commit}" 2>/dev/null || { report "the history check could not run (no commit $from)"; return; }
+  log="$(git log --format=%B "$from..HEAD")" || rc=$?
+  [ "$rc" = 0 ] || { report "the history check could not run (git log exit $rc)"; return; }
+  check_text "commit history" <<<"$log"
 }
 
 case "${1:-}" in
   --msg)       check_text "commit message" < "$2" ;;
-  --history)   git log --format=%B | check_text "commit history" ;;
+  --history)   check_history "${2:-}" ;;
   --text)      [ $# -eq 2 ] || { echo "usage: $0 --text FILE" >&2; exit 2; }; check_text_file "$2" ;;
   --self-test) self_test; exit 0 ;;
   "")          check_index ;;
-  *)           echo "usage: $0 [--msg FILE | --history | --text FILE | --self-test]" >&2; exit 2 ;;
+  *)           echo "usage: $0 [--msg FILE | --history [REV] | --text FILE | --self-test]" >&2; exit 2 ;;
 esac
 exit "$fail"

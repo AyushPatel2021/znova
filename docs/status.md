@@ -97,7 +97,7 @@ module and it works. Core and platform:
 **Held for the frontend.** Functions whose purpose is live behaviour in the UI are built only after the
 frontend exists, and are listed here before the backend is declared done:
 
-- live computes (form values recomputed while the user edits);
+- edit handlers (form values recomputed while the user edits);
 - live (non-stored) computes previewed in the form before save;
 - client-side evaluation of view conditions (visible, readonly, required);
 - realtime subscriptions from the browser (the server side of the change feed is backend work).
@@ -151,7 +151,7 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-24 | measured (scratch database of 1M orders, 1M lines and 1M contacts plus 100 small tenants, auto_explain with ANALYZE and BUFFERS, pgbench on the audit append; bench gate, statement counts and CI timings over the last 100 runs) | three agents, each over two areas (the VM runs a few agents at once): SQL, engine and jobs; server, auth and runtime; TypeScript SDK, CI, docs and cross-crate security; re-check of the 2026-12-23 and 2026-12-22 items | about 27 findings, one P1: a next page on a multi-term order scanned every ref target (725-935 ms at 1M contacts, 2.0 ms with an outer limit; #534); filed: #531, #532, #534 to #536, #538; fixed since the last review: #464, #465, #466, #498, #501; default reads, rule paths and tenant isolation measured clean |
 | 2026-12-24b | read-only code review (nothing built or run; CI timings over 30 runs) | three agents, each over two areas: SQL, engine, jobs and install; server, auth and runtime; TypeScript SDK, CI, gates and docs; re-check of the 2026-12-24 and 2026-12-23 items (the keyset chain limit, the purge index, the lease burial bound and the audit drop read fixed in #541, #543, #547 and #548) | about 32 findings, no P1; filed: #561 to #567; fixed in this pass: three borrowed words renamed and banned (decisions 4 "Vocabulary"), the builder limit, pre-commit and e2e lines, the `jobs-0004-call-user` name; next measured review reads `zn_job__state__ix`'s use on a busy queue |
 
-Next review: due by 2027-01-07, or after 15 more pull requests merged after this row's (#556), whichever comes first, before
+Next review: due by 2027-01-07, or after 15 more pull requests merged after this row's (#569), whichever comes first, before
 new builders start. Kind: measured (the kinds take turns; 2026-12-24b was a read-only code review); it also
 re-checks the open items of the reviews before it.
 

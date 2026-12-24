@@ -106,7 +106,7 @@ Decision: QuickJS-ng, one JS semantics in three tiers.
 Boundary:
 
 - Records cross as columns (typed arrays, offsets for one-to-many, a validity bitmap for nulls).
-- Computes, constraints and live computes are pure: they receive only the fields they declare,
+- Computes, constraints and edit handlers are pure: they receive only the fields they declare,
   prefetched by Rust in one round trip. Batch reads from logic are allowed only in actions and schedules.
 - Rust owns the transaction. Actions return write sets, and every call runs in a savepoint, which also
   gives AI dry runs.
@@ -157,7 +157,7 @@ Boundary:
   the advisory's reachable shapes to the conformance suite (`tests/conformance/advisories.rs`), and a shape that
   needs a global logic lacks (`FinalizationRegistry`, `WeakRef`, `eval`) is proven absent instead.
 - The logic contract stays engine-neutral, so switching engines is a test run, not a rewrite:
-  - plain synchronous ES2023 (no async in computes, constraints or live computes)
+  - plain synchronous ES2023 (no async in computes, constraints or edit handlers)
   - no engine globals, only our host set
   - no `Intl`: formatting and time zones come from the host
   - data crosses only as columns and JSON values
@@ -4245,7 +4245,8 @@ measured unless marked as a guess.
     `add (place above | below | start | end | index) / swap / remove / set / move / wrap` (`set` changes
     attributes only; our own words, the same as the template patches of 7.24, decided 2026-12-24 under
     autopilot: the earlier before, after, inside, replace and hide followed another platform's words; not built
-    yet, so nothing is migrated). Every
+    yet, so nothing is migrated; views add `index`, `set`, `move` and `wrap`, templates use add, swap and remove
+    only). Every
     element has an id: explicit `id="..."`, or automatic (a field's name; a repeated field is `name@1`,
     `name@2`, with a zn check warning to give it an explicit id). Targets: `id`, `name@n`, `kind:id`
     (`tab:lines`) and paths (`tab:lines > group:main > field:discount`); a positional step (`group@2`) is
@@ -5243,7 +5244,9 @@ measured unless marked as a guess.
   "expected revenue" fields). The guard bans the giveaway terms.
   Renamed 2026-12-24 (lead under autopilot, system review 2026-12-24b): the record's message and history panel and
   its capability are the *discussion* (7.12), the header counts of linked records are *link counters* (design.md),
-  and form values recomputed while the user edits are *live computes*. The three borrowed words are now banned.
+  and the handlers that recompute form values while the user edits are *edit handlers* (distinct from the live,
+  non-stored computes a form previews). The three borrowed words are now banned; the guard's history check starts
+  after the last commit before this change, since three older squashed messages hold them.
 
 - **Base units** (lead, 2026-12-17, SDK-12). A unit category has at most one base unit: `base:unit.base`
   (a bool, false by default) marks it, the stored compute `base_of` holds the unit's category when `base`

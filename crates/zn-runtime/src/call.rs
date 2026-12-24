@@ -33,7 +33,7 @@ pub struct ColumnSpec {
 /// The output shape a call must return.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expect {
-    /// Computes and live-compute calls: `{ cols: { <name>: column }, valid?: { <name>: bitmap } }` with
+    /// Computes and edit-handler calls: `{ cols: { <name>: column }, valid?: { <name>: bitmap } }` with
     /// exactly the declared columns, one row per input row. Strings are an array of strings, where
     /// `null` marks a null row of a nullable column; other types take a validity bitmap.
     Columns(Vec<ColumnSpec>),

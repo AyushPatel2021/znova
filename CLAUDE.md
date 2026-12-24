@@ -194,7 +194,8 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 
 Enforced now. How each gate checks, its exact triggers and allowlists: `docs/structure.md` section 8 "Gates in
 detail" (read the matching bullet before changing a gate or when one fails).
-- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` checks every commit message on HEAD): rules 1, 3 (file
+- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` checks every commit message after `HISTORY_FROM`, the
+  last commit before three words were banned, up to HEAD): rules 1, 3 (file
   types), no embedded repositories, no leftover temporary debug mark in a comment, and rule 11 (secret-shaped
   strings in every indexed file and commit message, reported as file and line only, never the text). A check whose
   grep cannot run fails the guard, never reads as clean. Banned list: `config/banned-terms.b64`, never decoded
