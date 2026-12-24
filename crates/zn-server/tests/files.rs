@@ -1001,6 +1001,9 @@ async fn attached_order(test: &str) -> Result<(Server, Temp, (i64, i64), Json)> 
         .await?;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["record"]["document"]["id"], json!(doc), "{body}");
+    // The child's file landed too, not only the parent's.
+    let landed = format!("SELECT count(*) FROM sales_order_line WHERE sheet__file = {sheet}");
+    expect(&s, &landed, 1).await?;
     Ok((s, tmp, (doc, sheet), body["record"].clone()))
 }
 
@@ -1098,6 +1101,62 @@ fn an_update_keeps_its_own_file_and_takes_no_other_old_one() -> Result {
             .await?;
         assert_eq!(status, StatusCode::OK, "{cleared}");
         assert_eq!(cleared["record"]["document"], Json::Null);
+        Ok(())
+    })?
+}
+
+/// Sets the files `ids` to `minutes` old.
+async fn age_by(s: &Server, ids: &[i64], minutes: u32) -> Result {
+    let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    s.owner(&format!(
+        "UPDATE zn_file SET created_at = now() - interval '{minutes} minutes' WHERE id IN ({})",
+        ids.join(",")
+    ))
+    .await
+}
+
+#[test]
+fn the_unused_grace_setting_reaches_the_attach_check() -> Result {
+    zn_sql::block_on(async {
+        // ZN_FILES_UNUSED_GRACE_S at one hour: a file of two hours is past it, one of 55 minutes inside.
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &attachable).await?;
+        let (_tmp, settings) = settings("attach-grace", |c| {
+            c.unused_grace = Duration::from_secs(3600);
+        });
+        with_files(&s, settings)?;
+        let sheet = uploaded(&s, ACME, ALICE, "sales:order_line", "sheet").await?;
+        let past = uploaded(&s, ACME, ALICE, "sales:order", "document").await?;
+        let inside = uploaded(&s, ACME, ALICE, "sales:order", "document").await?;
+        age_by(&s, &[past], 120).await?;
+        age_by(&s, &[inside, sheet], 55).await?;
+        let refused = without_request(
+            s.post(
+                ACME,
+                ALICE,
+                "sales:order",
+                "records",
+                &with_files_of("G1", past, sheet),
+            )
+            .await?,
+        );
+        assert_eq!(
+            code(&refused),
+            (StatusCode::UNPROCESSABLE_ENTITY, "ZN-F246"),
+            "{}",
+            refused.1
+        );
+        assert_eq!(refused.1["pointer"], json!("/values/document"));
+        let (status, body) = s
+            .post(
+                ACME,
+                ALICE,
+                "sales:order",
+                "records",
+                &with_files_of("G1", inside, sheet),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["record"]["document"]["id"], json!(inside), "{body}");
         Ok(())
     })?
 }

@@ -10399,6 +10399,9 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   - *Only the record API writes files.* Logic never receives a file field and its operations refuse one; a
     `file` field takes no default (`zn check`).
   - *A write without a store still keeps its files* and uses the default grace: no upload can be made there.
+  - *The cutoff comes from the server's clock*, while `zn_file.created_at` is stamped by the database's: "never
+    overlap" above assumes the two clocks differ by less than one hour minus `ZN_DB_TRANSACTION_TIMEOUT_MS`.
+    Past that skew nothing is lost either: the `RESTRICT` foreign key refuses to delete a file a record holds.
 - **Section 12 concepts.** Apply: object storage (this section); CDN (private files through short-lived signed
   links, as the row says; public files and a CDN later); caching (no bytes cached in process; `ETag` and
   private caching by the browser for the link's life); rate limiting (upload, download and spool shares per

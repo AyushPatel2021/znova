@@ -392,7 +392,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-H405` | 404: the model does not exist, or the caller has no right on it for this operation; the two look the same. | Check the model id (`<module>:<entity>`) and the caller's roles. |
 | `ZN-H406` | 404: the record does not exist, or the caller may not touch it; the two look the same. | Check the id; search first to find readable records. |
 | `ZN-H407` | 400: a field name is unknown, secret, or computed on read (pointer to it); on `POST .../records/{id}/related/{field}`, the field is no `ref_many` or `children` list of the model the caller may read. | Use a readable stored field of the model; show more of a related list only. |
-| `ZN-H408` | 400: a field cannot be written: a system column, computed, read-only, `children` or a file. | Leave it out; write `children` through their own records, files through the files endpoint. |
+| `ZN-H408` | 400: a field cannot be written: a system column, computed, read-only, `children`, or a file field whose storage this release has not moved yet. | Leave it out; write `children` through their own records, and a file field with the id from an upload. |
 | `ZN-H409` | 422: a value does not fit its field (kind, length, enum key, decimal digits, date or instant form), or a value a stored compute returned is refused by the database (a check constraint, a numeric overflow). | Send the value in the field's form; decimals, dates and instants are strings. |
 | `ZN-H410` | 422: a required field is missing or null. | Send a value for it. |
 | `ZN-H411` | 422: a referenced record does not exist or the caller cannot read it. | Reference a record the caller can read. |

@@ -241,7 +241,7 @@ impl Settings {
             unused_grace: Duration::from_secs(number(
                 &get,
                 "ZN_FILES_UNUSED_GRACE_S",
-                86_400,
+                d.unused_grace.as_secs(),
                 3_600,
                 2_592_000,
             )?),
