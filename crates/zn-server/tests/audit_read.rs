@@ -3,21 +3,31 @@
 //!
 //! - only an account-wide administrator (Mia: the update right on users, no record rule) reads the
 //!   log; every other caller gets exactly the answer of a path no route serves, its body unread and
-//!   nothing sent to the database;
+//!   nothing sent to the database, for any method and with an `Idempotency-Key` too (Mia gets `405`
+//!   and `ZN-H470` for those);
 //! - a search pages newest first through every record of the caller's tenant only, by its `next`
 //!   cursor, each page one statement, with a capped count; the count route answers capped or exact;
 //! - each filter narrows the read; a value the read does not take is `400 ZN-A579` at its pointer,
-//!   and nothing is sent.
+//!   and nothing is sent;
+//! - a held tenant and a suspended one are refused like on every route (rule 19);
+//! - a record's detail and subject reach no request line and no error answer, only the answer of
+//!   the administrator who reads them (a canary).
 
 mod common;
+
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use common::shop::{ALICE, BOB, MIA, STRANGER, shop};
-use common::{ACME, BETA, Result, Server};
+use common::{ACME, BETA, Result, Server, app_role};
 use serde_json::{Value as Json, json};
+use zn_obs::queue::Memory;
+use zn_server::logging::{self, Format};
 use zn_sql::audit::{self, Body as Record, BodyLimit, Kind, Via};
+use zn_sql::ddl::{AppRole, FrameworkMigration};
 use zn_sql::query::TenantId;
 use zn_sql::{End, Item, Wave};
 use zn_testkit::{Budget, measure};
@@ -87,14 +97,27 @@ async fn send(
     user: &str,
     body: &str,
 ) -> Result<(StatusCode, HeaderMap, Json)> {
-    let req = Request::builder()
-        .method(Method::POST)
+    send_as(s, Method::POST, None, (host, path, user), body).await
+}
+
+/// [`send`] with `method`, and an `Idempotency-Key` when `key` is given.
+async fn send_as(
+    s: &Server,
+    method: Method,
+    key: Option<&str>,
+    (host, path, user): (&str, &str, &str),
+    body: &str,
+) -> Result<(StatusCode, HeaderMap, Json)> {
+    let mut req = Request::builder()
+        .method(method)
         .uri(path)
         .header(header::HOST, host)
         .header("x-test-user", user)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_owned()))?;
-    s.send(req).await
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(k) = key {
+        req = req.header("idempotency-key", k);
+    }
+    s.send(req.body(Body::from(body.to_owned()))?).await
 }
 
 async fn post(s: &Server, path: &str, user: &str, body: &Json) -> Result<(StatusCode, Json)> {
@@ -150,7 +173,44 @@ fn only_an_account_wide_administrator_reads_the_log_and_it_is_missing_for_others
                     );
                     NONE.check(&format!("{user} {path}"), sent)?;
                 }
+                // Another method, or a request key: still the missing route, nothing sent.
+                for (method, key) in [
+                    (Method::GET, None),
+                    (Method::PUT, None),
+                    (Method::DELETE, None),
+                    (Method::POST, Some("k-1")),
+                ] {
+                    let label = format!("{user} {method} {path} {key:?}");
+                    let (answer, sent) =
+                        measure(send_as(&s, method, key, (ACME, path, user), "{}")).await;
+                    let (status, headers, found) = answer?;
+                    assert_eq!(status, missing_status, "{label}: {found}");
+                    assert_eq!(bare(found), bare(missing.clone()), "{label}");
+                    assert_eq!(
+                        header_names(&headers),
+                        header_names(&missing_headers),
+                        "{label}"
+                    );
+                    NONE.check(&label, sent)?;
+                }
             }
+        }
+        // Past the gate, Mia is told the method is not served and the key not taken.
+        for path in [SEARCH, COUNT] {
+            let (status, _, found) =
+                send_as(&s, Method::GET, None, (ACME, path, MIA), "{}").await?;
+            assert_eq!(
+                (status, &found["code"]),
+                (StatusCode::METHOD_NOT_ALLOWED, &json!("ZN-H418")),
+                "{found}"
+            );
+            let (status, _, found) =
+                send_as(&s, Method::POST, Some("k-1"), (ACME, path, MIA), "{}").await?;
+            assert_eq!(
+                (status, &found["code"]),
+                (StatusCode::BAD_REQUEST, &json!("ZN-H470")),
+                "{found}"
+            );
         }
         let (status, found) = post(&s, SEARCH, MIA, &json!({})).await?;
         assert_eq!(status, StatusCode::OK, "{found}");
@@ -261,6 +321,9 @@ fn each_filter_narrows_the_read_and_a_bad_value_is_refused_before_anything_is_se
             (json!({ "from": "2026-01-01" }), "/from"),
             (json!({ "to": "later" }), "/to"),
             (json!({ "after": "12" }), "/after"),
+            // Past what Postgres holds: refused here, never a database error.
+            (json!({ "from": "2026-01-01T00:00:00+16:00" }), "/from"),
+            (json!({ "after": "253402300800000000.1" }), "/after"),
         ] {
             let (answer, sent) = measure(post(&s, SEARCH, MIA, &body)).await;
             let (status, found) = answer?;
@@ -281,6 +344,174 @@ fn each_filter_narrows_the_read_and_a_bad_value_is_refused_before_anything_is_se
             (status, &found["code"]),
             (StatusCode::BAD_REQUEST, &json!("ZN-H402"))
         );
+        Ok(())
+    })?
+}
+
+const DEADLINE: Duration = Duration::from_secs(10);
+
+fn across_role() -> Result<AppRole> {
+    Ok(AppRole::new(zn_sql::Ident::new(
+        zn_sql::across::DEFAULT_ACROSS_ROLE,
+    )?)?)
+}
+
+/// The lists the test server lacks for the holds and the suspensions (as `tests/files.rs`).
+fn admission_lists() -> Result<Vec<Vec<FrameworkMigration>>> {
+    let app = app_role()?;
+    let across = across_role()?;
+    Ok(vec![
+        zn_install::framework_migrations(&app)?,
+        zn_jobs::framework_migrations(&app)?,
+        zn_sql::across::framework_migrations(&app, &across)?,
+        zn_sql::across::held_migrations(&app, &across)?,
+        zn_server::migrate::suspended_index()?,
+    ])
+}
+
+#[test]
+fn a_held_or_suspended_tenant_is_refused_and_nothing_is_read() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        zn_server::migrate::run(s.db.owner_url(), &admission_lists()?).await?;
+        zn_server::suspended::start(&s.state, DEADLINE).await?;
+        seed(&s).await?;
+        warm(&s).await?;
+        let acme = s.acme.0;
+        // Held: an install run left a hold.
+        s.owner(&format!(
+            "INSERT INTO zn_tenant_hold (tenant_id, code, message) VALUES ({acme}, 'ZN-M090', \
+             'held for the test')"
+        ))
+        .await?;
+        zn_server::holds::refresh(&s.state, DEADLINE).await?;
+        for path in [SEARCH, COUNT] {
+            let (answer, sent) = measure(post(&s, path, MIA, &json!({}))).await;
+            let (status, found) = answer?;
+            assert_eq!(
+                (status, &found["code"]),
+                (StatusCode::SERVICE_UNAVAILABLE, &json!("ZN-H426")),
+                "{path}: {found}"
+            );
+            NONE.check(&format!("held {path}"), sent)?;
+        }
+        s.owner(&format!(
+            "DELETE FROM zn_tenant_hold WHERE tenant_id = {acme}"
+        ))
+        .await?;
+        zn_server::holds::refresh(&s.state, DEADLINE).await?;
+        let (status, found) = post(&s, COUNT, MIA, &json!({})).await?;
+        assert_eq!(
+            (status, found),
+            (StatusCode::OK, json!({"count": 7, "capped": false}))
+        );
+        // Suspended: answers exactly like a host nobody serves.
+        s.owner(&format!(
+            "UPDATE zn_tenant SET status = 'suspended' WHERE id = {acme}"
+        ))
+        .await?;
+        zn_server::suspended::refresh(&s.state, DEADLINE).await?;
+        let (_, _, nobody) = send(&s, "nobody.test", SEARCH, MIA, "{}").await?;
+        for path in [SEARCH, COUNT] {
+            let (answer, sent) = measure(send(&s, ACME, path, MIA, "{}")).await;
+            let (status, _, found) = answer?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {found}");
+            assert_eq!(found["code"], json!("ZN-H404"), "{path}: {found}");
+            assert_eq!(bare(found), bare(nobody.clone()), "{path}");
+            NONE.check(&format!("suspended {path}"), sent)?;
+        }
+        Ok(())
+    })?
+}
+
+/// The log lines of this test binary, captured once (as `tests/observe.rs`).
+fn capture() -> &'static (Memory, Option<logging::Logs>) {
+    static LOGS: OnceLock<(Memory, Option<logging::Logs>)> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let memory = Memory::default();
+        let started = logging::start(
+            Some("info"),
+            tracing::Level::INFO,
+            Format::Json,
+            1 << 16,
+            64 << 20,
+            Box::new(memory.clone()),
+        );
+        assert!(started.is_ok(), "{started:?}");
+        (memory, started.ok())
+    })
+}
+
+/// Everything written so far, flushed first.
+fn log_text() -> String {
+    let (memory, logs) = capture();
+    if let Some(l) = logs {
+        assert!(
+            l.flush(Duration::from_secs(5)),
+            "the log queue did not drain"
+        );
+    }
+    memory.text()
+}
+
+#[test]
+fn a_records_detail_and_subject_reach_no_request_line_or_error_answer() -> Result {
+    capture();
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let canary = ["canary", "audit", "7f3a"].join("-");
+        let subject = format!("base:user/{canary}");
+        let mut detail = serde_json::Map::new();
+        detail.insert("note".to_owned(), json!(canary));
+        let body = Record::new(
+            Kind::UserRoles,
+            Some(3),
+            Via::named("api")?,
+            Some(&subject),
+            detail,
+        )?;
+        append(&s, s.acme, &body).await?;
+        // The administrator's answer holds them: it is what was asked for.
+        let (status, found) = post(&s, SEARCH, MIA, &json!({ "subject": subject })).await?;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(found["records"][0]["detail"]["note"], json!(canary));
+        let (status, found) = post(&s, COUNT, MIA, &json!({ "subject": subject })).await?;
+        assert_eq!(
+            (status, found),
+            (StatusCode::OK, json!({"count": 1, "capped": false}))
+        );
+        // Refused values and callers: no answer repeats them.
+        let refusals = [
+            (MIA, SEARCH, json!({ "kind": canary })),
+            (MIA, SEARCH, json!({ "subject": format!("{canary}\u{0}") })),
+            (MIA, SEARCH, json!({ "subject": canary.repeat(40) })),
+            (MIA, SEARCH, json!({ "from": canary })),
+            (MIA, SEARCH, json!({ "after": canary })),
+            (MIA, COUNT, json!({ "to": canary })),
+            (ALICE, SEARCH, json!({ "subject": subject })),
+            (BOB, COUNT, json!({ "subject": subject })),
+        ];
+        for (user, path, body) in refusals {
+            let (status, found) = post(&s, path, user, &body).await?;
+            assert!(status.is_client_error(), "{user} {body}: {status} {found}");
+            assert!(
+                !found.to_string().contains(&canary),
+                "{user} {body}: {found}"
+            );
+        }
+        let log = log_text();
+        assert!(!log.contains(&canary), "a line holds the canary: {log}");
+        // The requests were logged: the check read their lines.
+        let lines = log
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Json>(l).ok())
+            .filter(|l| {
+                l["msg"] == "request"
+                    && (l["route"] == "POST /api/v1/audit/search"
+                        || l["route"] == "POST /api/v1/audit/count")
+            })
+            .count();
+        assert!(lines >= 10, "{lines} audit request lines: {log}");
         Ok(())
     })?
 }

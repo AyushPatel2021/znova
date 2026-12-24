@@ -58,7 +58,7 @@ mod sequence;
 pub(crate) mod audit;
 
 use axum::Router;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};
 use zn_engine::registry::{Model, ModelRef, Operation};
 use zn_sql::Ident;
@@ -108,10 +108,11 @@ pub fn routes() -> Router<AppState> {
             "/models/{model}/records/{id}/related/{field}",
             post(related::page),
         )
-        // Every method reaches the audit routes, so a caller without the right gets the missing
-        // route's 404 for any of them; the handler answers 405 past its gate.
-        .route("/audit/search", post(audit::search).fallback(audit::search))
-        .route("/audit/count", post(audit::count).fallback(audit::count))
+        // Every method reaches the audit routes (`any`, which also sends no `Allow` header), so a
+        // caller without the right gets the missing route's 404 for any of them; the handler
+        // answers 405 past its gate.
+        .route("/audit/search", any(audit::search).post(audit::search))
+        .route("/audit/count", any(audit::count).post(audit::count))
 }
 
 /// A name this crate builds; an error only if a framework invariant broke.
