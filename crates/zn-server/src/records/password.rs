@@ -50,6 +50,9 @@ pub async fn set(
     bytes: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     let model = model(&state, &model_id)?;
+    // Access before anything about the model's kind: one the caller may not update answers like a
+    // missing one, principal or not.
+    let scope = scope(&state, &caller, model, Operation::Update, None)?;
     let id = path_id(&id)?;
     let (Some(p), Some(passwords)) = (state.registry().principal(), state.passwords()) else {
         return Err(no_password(&model.id));
@@ -62,7 +65,6 @@ pub async fn set(
     let Some(password) = b.get("password").and_then(Json::as_str) else {
         return Err(ApiError::shape("/password", "password must be a string"));
     };
-    let scope = scope(&state, &caller, model, Operation::Update, None)?;
     admin_gate(&scope.rows).inspect_err(|e| refused(&caller, id, e.code))?;
     let Some(login) = model.field(&p.login).and_then(|f| f.column()) else {
         return Err(ApiError::internal("the principal login has no column"));

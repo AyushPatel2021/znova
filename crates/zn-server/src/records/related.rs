@@ -53,6 +53,9 @@ pub async fn page(
     bytes: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     let model = model(&state, &model_id)?;
+    // Access before anything about the field: a model the caller may not read answers like a missing
+    // one, whatever field it names.
+    let scope = scope(&state, &caller, model, Operation::Read, None)?;
     let id = path_id(&id)?;
     let json = json_body(&headers, bytes)?;
     let b = body::object(&json, &["fields", "limit", "after"])?;
@@ -76,7 +79,6 @@ pub async fn page(
         .unwrap_or(DEFAULT_LIMIT)
         .min(state.reads().page_max);
     let after = opt_after(b)?;
-    let scope = scope(&state, &caller, model, Operation::Read, None)?;
     let reg = state.registry();
     let sel = select(reg, model, Some(&names), Defaults::Columns)?;
     let mut compiler = Compiler::new(reg, &caller.ctx);
