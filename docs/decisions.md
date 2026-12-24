@@ -6698,8 +6698,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     must hold rows before the upgrade starts, in both framework tenants, or for the two hold tables in the held tenant
     (the pattern of zn-auth's isolation `TABLES`, but read from the database so a new table cannot be missed); a table
     no path of the release before can write is listed in `UNSEEDED` with its reason.
-  - *What is compared.* Five checks, each failing the job with a named reason. Four allowlists in
-    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UNSEEDED`) follow the rules of the other
+  - *What is compared.* Five checks, each failing the job with a named reason. Six allowlists in
+    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UPGRADE_RUN`, `UNSEEDED`, `MODULE_UPGRADE`) follow the rules of the other
     allowlists (an entry needs its reason: `seed-check` in the `repo` job fails one without it, and the gate fails one
     for a table or column the upgraded database does not have); an
     entry of `ROW_DROPS` or `VALUE_CHANGES` names the migration that does it and stays while that migration is listed,
@@ -6714,7 +6714,18 @@ needs them); API gateway (the new route joins `zn-server` like every route).
        tables included (rows the upgrade adds, such as its audit records, are left to check 1); a column a migration
        changes on purpose (a rehash, a re-encryption, a new column's backfill) is listed in `VALUE_CHANGES`,
        `table.column` with the migration and the reason, and left out of both digests, as are the `RUN_BOOKKEEPING`
-       columns and the columns the upgrade adds (they have no "before"). The seeded records of every tenant not held are
+       columns and the columns the upgrade adds (they have no "before"). As built (2026-12-24, the first module version
+       bump since the audit head moved with module records, #574): when a module's `dist/manifest.json` differs between
+       the two releases (compared parsed, keys sorted, so spacing or key order alone is no upgrade),
+       `MODULE_UPGRADE`'s columns move too: zn_module's version, digests, manifest and time on that module's rows only
+       (whose version must be the head manifest's), the relax mark, and the audit head only of a tenant that moved a
+       module, whose head must advance by exactly its new audit records, all `module.install`; every tenant not held
+       gains exactly one `module.install` record per upgraded module, the held tenant none, and no other module's
+       installed manifest moves. Not in `RUN_BOOKKEEPING`: a second run upgrades nothing, so check 4 holds these
+       columns still. `UPGRADE_RUN` (no migration to name) lists what the upgrade run may move on any release and a
+       second run does not, left out of check 2 only: the tenant's sync key, which moves whenever a module's manifest
+       or zn-install's `SOURCES` or `SYNC_VERSION` changes (section 5 "Tenants already up to date"). A module the head
+       no longer ships drops its zn_module rows, which check 1 refuses unless `ROW_DROPS` names the removal. The seeded records of every tenant not held are
        also read back through the new release's record API and must match the seed, and every seeded user there signs in
        with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
        `VALUE_CHANGES` must still verify).
@@ -15669,8 +15680,10 @@ counts, the measured contention, the names of the functions and settings it adde
   the function `sql-0002-guard` made; harmless, the earlier verdicts keep their meaning. A shipped update that
   would write a scope field or the series date of a record already numbered keeps the tenant's value (counted as
   kept, as a value the tenant changed is), so a release never moves a numbered record into another series.
-  The upgrade gate (RO2) lists `zn_tenant_sync.sync_sha256` in `VALUE_CHANGES` under `sql-0010-sequence-counter`:
-  zn-install's data half numbers shipped records now, its sources changed, so every tenant runs it once more. (9) A `fast` field is drawn like a gapless one until SQ2 brings its blocks, which continue the same counter
+  zn-install's data half numbers shipped records now, its sources changed, so every tenant runs it once more: the
+  upgrade gate (RO2) leaves the sync key `zn_tenant_sync.sync_sha256` out of check 2 through `UPGRADE_RUN` (section
+  5 "What is compared"; first listed in `VALUE_CHANGES` under this migration, moved to `UPGRADE_RUN` by the gate's
+  module-upgrade fix). (9) A `fast` field is drawn like a gapless one until SQ2 brings its blocks, which continue the same counter
   row. Follow-ups, each named so nothing is lost: riding in the insert with the parents' `FOR KEY SHARE` (the
   wave-composed create); MO5 swapping `today()` for the tenant's zone; import pages (3.1) drawing per page with the
   kept values' period rule as a row error; the drawn number's `update` event for 7.14 runs (`ZN-E390`,
