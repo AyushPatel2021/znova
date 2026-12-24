@@ -2,9 +2,10 @@
 //! file", "Memory", "Later: a KMS").
 //!
 //! - [`MasterKey::load`] reads `ZN_KEY_FILE`: a regular file or a symbolic link to one (secret
-//!   mounts are links), opened once and checked on the open file (so nothing is swapped in between):
-//!   still the file the path named, owned by the server's user or root, no permission for other
-//!   users and no write for the group, exactly 32 bytes. The buffer it was read into is wiped.
+//!   mounts are links), opened once through [`crate::checked`] and checked on the open file (so
+//!   nothing is swapped in between): still the file the path named, owned by the server's user or
+//!   root, no permission for other users and no write for the group, exactly 32 bytes. The buffer
+//!   it was read into is wiped.
 //! - [`keygen`] writes a correct key file: 32 random bytes from aws-lc-rs, mode 0600, never over
 //!   an existing file.
 //! - [`Wrapper`] wraps and unwraps data keys and makes and verifies the key check value. The key
@@ -15,66 +16,25 @@
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::binding;
+use crate::checked::{self, Opened, Refusal};
 use crate::cipher::{KEY_BYTES, Key, KeyBytes, Plain, wipe};
 use crate::error::SecretError;
 use crate::limits::Version;
 use crate::rules::{Name, Origins, Uses};
 
-/// Permission bits none may hold on the key file: any for other users, and write for the group (a
-/// group member who could write it could put a key of their own in place). The group may read it,
-/// for a secret mount shared through a group.
-const LOOSE: u32 = 0o027;
-
-/// `O_NONBLOCK` for the open of the key file, so a FIFO swapped in between the kind check and the
-/// open cannot block the start (the open file is checked again and refused, `ZN-G842`). The
-/// value is the kernel's generic one, used by every architecture listed; std has no constant for it
-/// and a C binding crate is not worth one flag (CLAUDE.md rule 15). Elsewhere the flag is left out
-/// and only the kind check before the open guards it.
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "riscv64",
-        target_arch = "s390x",
-        target_arch = "loongarch64",
-        target_arch = "powerpc64"
-    )
-))]
-const NONBLOCK: i32 = 0o4000;
-#[cfg(not(all(
-    target_os = "linux",
-    any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "riscv64",
-        target_arch = "s390x",
-        target_arch = "loongarch64",
-        target_arch = "powerpc64"
-    )
-)))]
-const NONBLOCK: i32 = 0;
-
-/// The effective user id of this process: the owner of `/proc/self` (Linux; the files of a
-/// process belong to its effective user). Read without `unsafe` (CLAUDE.md rule 13).
+/// The effective user id of this process ([`crate::checked::process_user`]).
 ///
 /// # Errors
 /// `ZN-G841` when `/proc/self` cannot be read, so the owner check cannot be made.
 pub fn process_user() -> Result<u32, SecretError> {
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .map_err(|e| SecretError::KeyFileRead {
-            path: "/proc/self".into(),
-            reason: format!("the server's user cannot be read ({})", e.kind()),
-        })
+    checked::process_user().map_err(|e| SecretError::KeyFileRead {
+        path: "/proc/self".into(),
+        reason: format!("the server's user cannot be read ({})", e.kind()),
+    })
 }
 
 /// The master key: the key object and its version. Its `Debug` shows only the version.
@@ -111,42 +71,25 @@ impl MasterKey {
             path: path.to_owned(),
             reason: e.kind().to_string(),
         };
-        let kind = || SecretError::KeyFileKind {
-            path: path.to_owned(),
-        };
-        let link = std::fs::symlink_metadata(path).map_err(|e| read(&e))?;
-        if !link.file_type().is_file() && !link.file_type().is_symlink() {
-            return Err(kind());
-        }
-        // Followed: the target must be a regular file. Checked before the open, so a FIFO or a
-        // device is never opened (an open could block on it).
-        let target = std::fs::metadata(path).map_err(|e| read(&e))?;
-        if !target.is_file() {
-            return Err(kind());
-        }
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(NONBLOCK)
-            .open(path)
-            .map_err(|e| read(&e))?;
-        // The open file decides: still the same regular file, owner, mode and length.
-        let meta = file.metadata().map_err(|e| read(&e))?;
-        if !meta.is_file() || meta.dev() != target.dev() || meta.ino() != target.ino() {
-            return Err(kind());
-        }
-        if meta.uid() != user && meta.uid() != 0 {
-            return Err(SecretError::KeyFileOwner {
-                path: path.to_owned(),
-                owner: meta.uid(),
-                user,
-            });
-        }
-        if meta.mode() & LOOSE != 0 {
-            return Err(SecretError::KeyFileMode {
-                path: path.to_owned(),
-                mode: meta.mode() & 0o7777,
-            });
-        }
+        let Opened { mut file, meta } =
+            checked::open_for(path, user).map_err(|refusal| match refusal {
+                Refusal::Read(reason) => SecretError::KeyFileRead {
+                    path: path.to_owned(),
+                    reason,
+                },
+                Refusal::Kind => SecretError::KeyFileKind {
+                    path: path.to_owned(),
+                },
+                Refusal::Owner { owner, user } => SecretError::KeyFileOwner {
+                    path: path.to_owned(),
+                    owner,
+                    user,
+                },
+                Refusal::Mode(mode) => SecretError::KeyFileMode {
+                    path: path.to_owned(),
+                    mode,
+                },
+            })?;
         let length = |bytes: u64| SecretError::KeyFileLength {
             path: path.to_owned(),
             bytes,

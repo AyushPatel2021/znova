@@ -47,6 +47,7 @@ use zn_sql::query::Cond;
 
 pub use date::{Date, parse_date};
 pub(crate) use filter::field_names;
+pub use filter::sensitive_unusable;
 pub(crate) use value::is_decimal;
 // The RFC 3339 instant check, also for the audit read's time range (docs/decisions.md 7.7).
 pub use value::is_timestamp;

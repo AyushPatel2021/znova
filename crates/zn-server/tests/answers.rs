@@ -1656,3 +1656,79 @@ fn a_continued_page_is_split_by_runs_only_where_an_index_holds_them() -> Result 
         Ok(())
     })?
 }
+
+// ── sensitive fields on the record routes (decisions 7.11 "Query model") ──
+
+#[test]
+fn a_sensitive_field_takes_only_null_tests_and_lookup_equality_on_every_read_route() -> Result {
+    // `contacts:contact.tax_number` is sensitive with a lookup in the spec examples.
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let model = "contacts:contact";
+        let search = |body: Json| {
+            let s = &s;
+            async move { s.post(ACME, ALICE, model, "search", &body).await }
+        };
+        // The happy path: null tests, and `=` and `in` on the lookup field.
+        for filter in [
+            json!(["tax_number", "=", null]),
+            json!(["tax_number", "!=", null]),
+            json!(["tax_number", "=", "NL-0001"]),
+            json!(["tax_number", "in", ["NL-0001", "NL-0002"]]),
+        ] {
+            let (status, body) = search(json!({ "filter": filter })).await?;
+            assert_eq!(status, StatusCode::OK, "{filter}: {body}");
+        }
+        let canary = "canary-tax-7d1f";
+        for op in ["<", ">=", "!=", "contains", "icontains", "starts_with"] {
+            let answer = search(json!({ "filter": ["tax_number", op, canary] })).await?;
+            assert_eq!(
+                err(&answer),
+                (StatusCode::BAD_REQUEST, "ZN-H687", Some("/filter/0")),
+                "{op}: {}",
+                answer.1
+            );
+            assert!(!answer.1.to_string().contains(canary), "{}", answer.1);
+        }
+        let answer = search(json!({ "filter": ["tax_number", "not_in", [canary]] })).await?;
+        assert_eq!(err(&answer).1, "ZN-H687", "{}", answer.1);
+        // A sort.
+        let answer = search(json!({ "order": [{ "field": "tax_number" }] })).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H687", Some("/order/0/field")),
+            "{}",
+            answer.1
+        );
+        // A group, and a measure of it (a count included).
+        let group = |body: Json| {
+            let s = &s;
+            async move { s.post(ACME, ALICE, model, "group", &body).await }
+        };
+        let answer = group(json!({ "group_by": ["tax_number"] })).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H687", Some("/group_by/0")),
+            "{}",
+            answer.1
+        );
+        let answer = group(json!({
+            "group_by": ["name"],
+            "measures": [{ "agg": "count", "field": "tax_number" }]
+        }))
+        .await?;
+        assert_eq!(
+            err(&answer),
+            (
+                StatusCode::BAD_REQUEST,
+                "ZN-H687",
+                Some("/measures/0/field")
+            ),
+            "{}",
+            answer.1
+        );
+        let (status, body) = group(json!({ "group_by": ["name"] })).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        Ok(())
+    })?
+}

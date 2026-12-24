@@ -133,3 +133,6 @@ pub use config::{
 };
 pub use error::StrengthRule;
 pub use password::Context;
+
+// Appended: failed sign-ins whose count could not be written (decisions 7.1, zn-auth as built).
+pub use service::SignInStats;
