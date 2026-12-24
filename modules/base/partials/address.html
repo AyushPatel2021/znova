@@ -1,0 +1,4 @@
+<z-partial of="base:company" public="true">
+  <z-block name="company_name"><p><z-field path="name"/></p></z-block>
+  <z-block name="company_country"><p z-if="not empty(country)"><z-field path="country.name"/></p></z-block>
+</z-partial>

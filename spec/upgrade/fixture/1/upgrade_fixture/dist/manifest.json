@@ -2,12 +2,84 @@
   "format": 1,
   "module": {
     "name": "upgrade_fixture",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "framework": "^0.1",
     "label": "Upgrade gate fixture",
-    "summary": "Seeds the framework's job and hold tables for the upgrade gate"
+    "summary": "Seeds the framework's job, hold and sequence counter tables for the upgrade gate"
   },
   "models": [
+    {
+      "id": "upgrade_fixture:entry",
+      "stable_id": 2,
+      "label": "Fixture entry",
+      "help": "A numbered record of the upgrade gate's fixture module",
+      "fields": [
+        {
+          "name": "number",
+          "stable_id": 1,
+          "label": "Number",
+          "help": "Reference drawn when the entry is created, per kind and year",
+          "type": {
+            "kind": "string",
+            "max": 32
+          },
+          "readonly": true,
+          "index": true,
+          "pii": false,
+          "sequence": {
+            "kind": "gapless",
+            "format": "ENT-{year}-{n:4}",
+            "reset": "year",
+            "scope": [
+              "kind"
+            ],
+            "date": "dated_on",
+            "assign": "create",
+            "start": 1
+          }
+        },
+        {
+          "name": "kind",
+          "stable_id": 2,
+          "label": "Kind",
+          "help": "Which series numbers the entry",
+          "type": {
+            "kind": "enum",
+            "values": [
+              {
+                "key": "inbound",
+                "label": "Inbound"
+              },
+              {
+                "key": "outbound",
+                "label": "Outbound"
+              }
+            ]
+          },
+          "required": true,
+          "default": "inbound"
+        },
+        {
+          "name": "dated_on",
+          "stable_id": 3,
+          "label": "Dated on",
+          "help": "Date of the entry; its year picks the series",
+          "type": {
+            "kind": "date"
+          },
+          "pii": false
+        }
+      ],
+      "order": [
+        {
+          "field": "dated_on"
+        },
+        {
+          "field": "id"
+        }
+      ],
+      "display": "number"
+    },
     {
       "id": "upgrade_fixture:item",
       "stable_id": 1,
@@ -86,6 +158,19 @@
     }
   ],
   "access": [
+    {
+      "model": "upgrade_fixture:entry",
+      "role": "upgrade_fixture:user",
+      "read": true,
+      "create": true,
+      "update": true,
+      "delete": true
+    },
+    {
+      "model": "upgrade_fixture:entry",
+      "role": "upgrade_fixture:runner",
+      "read": true
+    },
     {
       "model": "upgrade_fixture:item",
       "role": "upgrade_fixture:user",
