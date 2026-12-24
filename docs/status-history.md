@@ -448,7 +448,7 @@ In flight (2026-12-24): #573, the unique index of a field installed numbered bef
 install run (`zn_schema_release.numbered_indexes`, `install-0008-numbered`), repeated numbers stopped with
 `ZN-H819` (decisions 7.17).
 
-## System reviews: notes moved from the System reviews section
+## System reviews: hardening notes (moved 2026-12-25)
 
 Hardening of 2026-12-24, one pull request: sign-in answers a failure count it cannot write like a wrong password
 (`zn_auth::SignInStats`), a panic prints only its location and answers `500 ZN-H499`, sensitive fields take only the
