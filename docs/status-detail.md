@@ -423,7 +423,7 @@ a finished item moves to `docs/status-history.md`.
       `tests/maintain.rs`; the rev71 fixes: months ahead first and failures per step, the partition mark,
       the parent index's short lock wait and no expiry after a failed index step, `ZN_PARTITION_STATEMENT_MS`, the
       no-op run in 4 statements and 2 round trips, install failing only on a missing
-      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2's first pull request merged (#477): retention with drop records (`audit.drop`, written by the owner only, idempotent per partition; verification binds the first kept record to one; `HELD` gone), then the remaining writers (in progress on `feat/audit-writers`, #528: `zn secret set` and `delete`, the install run's `module.install` records, the password writers and one operator format for every command) and the read model in their own pull requests;
+      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2's first pull request merged (#477): retention with drop records (`audit.drop`, written by the owner only, idempotent per partition; verification binds the first kept record to one; `HELD` gone), then the remaining writers merged (#528: `zn secret set` and `delete`, the install run's `module.install` records, the password writers and one operator format for every command), the read model (#576) and the user writers (#582, #616); `session.revoke` and the audit writes metric are #618;
     - SDK-4: comments blanked in library text (#270), merged (#444; decisions 4 "Comments blanked in library
       text"): base `logic.js` 106,242 B to 78,145 B raw (-26.4 %), 27,725 B to 18,531 B gzip (-33.2 %), every
       line kept; tests in `packages/sdk/test/comments.test.ts`;
@@ -1985,6 +1985,10 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
       of a delete loop inside one job transaction; the keep periods and the page are settings
       (`ZN_JOBS_KEEP_DONE_H`, `ZN_JOBS_KEEP_DEAD_H`, `ZN_JOBS_SWEEP_PAGE`; decisions 2.3 "The session sweep"). Open: indexes for the
       sessions and failures pages (#578).
+    - Job bounds (#472): payloads and idempotency keys have a size limit (`ZN_JOBS_PAYLOAD_BYTES`,
+      `ZN-J712`, `ZN-J730`) and a schedule's logic calls keep the job's deadline (decisions 2.3). The start
+      test of the limit has its own test binary, since the process's value is set once, and so does the
+      test that a `zn` command applies it (`ZN-J731` on a second value).
 
 ## Background 12: Open work of 2026-12-08
 

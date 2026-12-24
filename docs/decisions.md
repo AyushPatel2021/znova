@@ -18,6 +18,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
+  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, and the read each kind needs.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -867,6 +868,23 @@ only wake a worker sooner.
   holding one is buried (`ZN-J707`). A failing tick is logged and the tenant's due jobs still run.
 - **Idempotency keys.** Enqueueing with a key the tenant already has does nothing (`ON CONFLICT DO
   NOTHING`); the key stays taken while the row exists. Schedule firings use `schedule:<id>:<minute>`.
+- **Size bounds** (2026-12-24, #472). A payload is at most `ZN_JOBS_PAYLOAD_BYTES` (65,536 by default,
+  1,024 to 1,048,576) as compact JSON (`ZN-J712`), and a key at most 256 characters, the column's own
+  check (`ZN-J730`), refused at enqueue before any statement, for every path (module, host, schedules).
+  The limit is one value per process, set once (`zn_jobs::set_payload_limit`) by
+  `zn_server::process_limits`, which the server's start and every `zn` command reading the server's
+  settings call, since enqueueing needs no worker. As with the compile limits, the same value again is
+  fine and another one is refused (`ZN-J731`), so no later start silently replaces it; an enqueue
+  before any setting fixes the default. A job already queued is not measured again, so lowering the limit
+  strands nothing. Errors carry sizes, never the payload or the key.
+  What the framework enqueues today is far under the default: a schedule firing `{}`, a next page
+  `{"after": <id>}` (under 40 bytes) and a sweep follow-up (under 100 bytes), with keys of a schedule's
+  id, a job id and a record id. No framework job carries an id list yet; one that will (call units,
+  #326) holds a bounded page of ids.
+- **Logic calls keep the job's deadline** (2026-12-24, #472). `Job::deadline` is the attempt's deadline
+  (the lease less its margin), and the schedule handler runs within it
+  (`zn_logic::runtime::within`): a logic call gets the earlier of its own deadline and the job's, so a
+  call never outlives the job that made it and holds an engine thread for nobody.
 - **Retention.** `done` rows are deleted after 7 days and `dead` rows after 30 by the framework sweep
   (below), so the table holds recent history and a dead letter list an administrator can read; both are
   settings (`ZN_JOBS_KEEP_DONE_H` 168 and `ZN_JOBS_KEEP_DEAD_H` 720 hours, 24 to 8,760, 2026-12-24, #561).
@@ -4264,7 +4282,7 @@ measured unless marked as a guess.
   templates). Reason: one format for standard and custom layouts is easier to read, design and generate,
   and the client is Vue already.
   - A view is a `.vue` file whose root says what it is: `<form-view model="sales:order"
-    name="order_form">`, `<list-view>`, `<kanban-view>`, `<search-view>`. Inside: our components
+    name="order_form">`, `<list-view>`, `<board-view>` (4.2), `<search-view>`. Inside: our components
     (`body`, `group`, `field`, `tabs`, `tab`, `action-button`, `role-only`) and free HTML; full Vue
     template syntax (`v-if`, `v-for`, bindings, slots). A small `<script setup lang="ts">` and
     `<style scoped>` may sit inline; large ones move to `name.ts` / `name.css` beside it. No `style=""`
@@ -5352,7 +5370,7 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   file whose root names the kind, written in whichever module wants it, patched like any view (`<patch view=...>`,
   targets by id) and checked by `zn check` like any view. Access is applied on the server for every part: a part
   only ever shows what its own read returns through the one access path, as the calling user.
-- **The main view** is `<list-view>`, `<form-view>`, `<kanban-view>` or `<search-view>`, as today. It is the
+- **The main view** is `<list-view>`, `<form-view>`, `<search-view>` or one of the kinds of 4.2 (`<board-view>`, calendar, chart, pivot, timeline, map). It is the
   screen's priority (part 4).
 - **`<insights-view model="..." name="...">`**: KPI cards, charts and breakdowns over aggregates of the screen's
   model. Designed per model where a module wants one, never generated: a model without one has no insights part.
@@ -5387,7 +5405,8 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   never by rewriting one attribute that would drop another module's additions. A part view that is not listed is
   still offered in the screen's part menu; listing only decides what is open at first.
 - Each user's layout is saved on top: which parts are open, where they are docked and how large, and the main
-  view's columns and sort as the user changed them. It is stored per screen (keyed by the main view's name) in the
+  view's columns (with their widths) and sort as the user changed them, and per device card rows or the table (4.2
+  part 8). It is stored per screen (keyed by the main view's name) in the
   user's preference record, `base:user_preference.panes`, which already exists for this (docs/design.md
   "Workspace"). The client reaches it through a layout store contract that base provides, so the framework client
   names no module (rule 5). The preference record is read once per session (the home screen needs it for the dock
@@ -5613,6 +5632,268 @@ insights read could later run on a replica under 12's rules, not now); circuit b
 calls keep the AI runtime's); saga and idempotency key (no new multi-step write; the delta write takes the
 existing `Idempotency-Key`); search index, object storage, Bloom filter, NoSQL, CAP, leader election (nothing here
 needs them); API gateway (the new route joins `zn-server` like every route).
+
+### 4.2 View kinds: design (owner, 2026-12-24; built in its own pull requests)
+
+The owner's decisions on the kinds of main view (given 2026-12-24), and the read each kind needs, through the one
+access path (rule 9), with its statement budget (rule 17) and its limits (rule 18). Nothing here is built yet; part 9
+lists what the backend has and what is missing, each piece to get its own issue.
+
+**1. The kinds and their names.**
+
+- A screen's main view is one of these kinds, each a `.vue` file whose root names it (4 "Views"): `<list-view>`,
+  `<form-view>`, `<search-view>`, `<board-view>`, `<calendar-view>`, `<chart-view>`, `<pivot-view>`,
+  `<timeline-view>`, `<map-view>`. The view types registry (4 "Registries") takes each as it is built.
+- **Board** (owner, 2026-12-24): the kind that shows records as cards in columns is `board`, root `<board-view>`,
+  in our vocabulary everywhere; it replaces `kanban` (`<kanban-view>`), the name these docs used until then. The
+  view types registry names it so when it grows past list, form and search; the
+  docs use the word from now on (4 "Views", 4.1 part 1, structure.md), and no code holds an older name. Reason: our
+  own plain word (rule 1).
+- **A model offers exactly the kinds its code defines** (owner, 2026-12-24). The screen index (4.1 part 3) lists,
+  per screen, the main views of its model that the module set can see (4 "Visibility"), with their kind; the
+  client's kind switcher shows those kinds and nothing else. Nothing is generated beyond the list, form and search
+  views a model without views gets (4 "Views"): a model with no board view has no board. A kind with several views
+  of the model offers each by its name, as 4.1 part 1 does for parts. Reason: a kind needs its fields chosen (a
+  card's fields, a calendar's dates, a map's location); a generated guess shows the wrong thing and still costs a
+  read.
+
+**2. One grouping, chosen in the search bar** (owner, 2026-12-24).
+
+- The search bar holds the screen's query: its filter, its order and its grouping. The grouping is one input of the
+  query model, `group_by`, a list of group terms (at most `ZN_GROUP_TERMS`, as the group route takes today), the same
+  for every kind: a board's columns, a timeline's rows, a chart's groups, a pivot's headers and a grouped list all
+  read it. No kind has a grouping control of its own, so switching kinds keeps the filter and the grouping, and a
+  saved view (docs/design.md) saves one grouping.
+- A group term is a field name, or `{"field": "start", "bucket": "month"}` on a `date` or `datetime` field with the
+  buckets of 4.1 part 1 (`day`, `week`, `month`, `quarter`, `year`; a datetime in the user's time zone). For a pivot
+  a term also says its axis, `"axis": "rows" | "columns"` (rows when absent), inside the same list: the pivot's two
+  header axes are one grouping, never a second input. The other kinds ignore the axis.
+- A view may declare a default grouping (`group-by` on its root, terms as above), used when the user has none for
+  the screen; the user changes it in the search bar like any grouping. A board or a timeline with no grouping shows
+  one group holding every record of the filter.
+- How many terms a kind shows: a list, a chart and a pivot show every term (nested); a board shows the first two
+  (its columns, then its lanes: part 3 "Board lanes"), a timeline the first (its rows) and a calendar the first as
+  colours (part 4). The search bar marks the terms a kind does not show as not shown by this kind, which then change
+  nothing in its read.
+- Access as built on the group route: grouping on a field needs read permission on it, grouping on a `ref` read
+  access to every target (`ZN-H421`); unreadable means not found (rule 9).
+
+**3. The grouped records read: board, timeline, grouped list.**
+
+- One read: the group route takes a `records` part, `POST .../group` with `{filter?, group_by, measures?, limit?,
+  after?, records: {fields, order?, limit}}`. It answers a page of groups in key order (keyset over the keys, `next`,
+  as built), each with its count (the group's count measure, exact, from the same aggregate), its measures and its first `records.limit` records in `records.order` (the
+  view's order, which ends in `id`) with their refs and display names, and with its own `next`, the cursor after its
+  last record when the group holds more. One statement: the group page, then a lateral read per group of its first
+  page plus one row, under the caller's read scope (rule 17; a test counts one statement for one group and for a
+  full page of groups).
+- **Each group pages on its own** (owner, 2026-12-24): a column, a timeline row or a list group pages with the same
+  keyset pager as a list. Its next page is a `search` with the screen's filter plus the group's key condition (equal
+  to the key, not set for the null group, the bucket's range for a bucket), the same order and `after` the group's
+  cursor: one statement, built. A cursor names its compiled order, so the continuation sends the same order
+  (`ZN-H457` otherwise). The group's head shows that exact count, so a group needs no count read of its own; the
+  capped count stays the ungrouped list's.
+- **A fixed number of cards** (owner, 2026-12-24): a board view sets `page`, the cards a column shows (20 by default,
+  at most `ZN_RELATED_PAGE_MAX`), and `columns`, the groups of one group page (20 by default, at most `ZN_PAGE_MAX`);
+  a timeline view the same per row. More columns come from the group page's `next`. Never a refusal for size, never
+  a silent cut (rule 18).
+- The answer budget: groups x (keys + measures + the count + (`records.limit` + 1) x one record's cells), counted
+  and fitted like `page::fit` (3 "No data caps"): first a smaller uniform `records.limit` (every group cut by it
+  carries its `next`), then fewer groups with the page's `next`; only one record too wide for an answer is refused
+  (`ZN-H450`).
+- Timeline: the same read with the window in the filter, start before the window's end and end after its start (no
+  end counts as the start). The view names its start and end fields; the planner indexes them as declared paths (5
+  "Indexes for declared paths"). Moving the window is the one read again.
+- Writes, all built: a dragged card or bar is one PATCH with the row's version (a refusal, `ZN-H415` or a missing
+  right, puts it back); a quick add in a column is one create with the group's value. A manual order inside a column
+  is docs/design.md's "Bulk actions and moves" item, not decided here.
+- **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
+  first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
+  line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
+  - The read is the same route with a `lanes` part: `POST .../group` with `{filter?, group_by: [column, lane],
+    measures?, limit?, after?, lanes: {limit, after?}, records: {fields, order?, limit}}`. It answers a page of
+    column keys (keyset over the first term, `next`) and a page of lane keys (keyset over the second term, its own
+    `lanes_next`), each key with its count and measures over every record of the filter (a column's head counts
+    every lane, a lane's head every column), and per cell (a column and a lane of the two pages that hold records)
+    its count, its measures, its first `records.limit` records and its own `next`. One statement: the two key
+    pages, one aggregate over the grouping sets (column, lane), (column) and (lane) for the cells and the heads
+    (part 6's two-axis page, shared with the pivot), then a lateral read per cell of its first page plus one row.
+    An empty cell is left out of the answer and shows as empty; a null key is the null column or lane, as on the
+    group route.
+  - Each axis pages on its own, each continuation one statement: more lanes is the same read with `lanes.after`
+    the lanes' `next`, `after` the start of the first column page shown and `limit` as many columns as are shown,
+    appended below; more columns is the same read with `after` the columns' `next`, `lanes.after` the start of the
+    first lane page shown and `lanes.limit` as many lanes as are shown; a cell's next page is a `search` with the
+    filter plus both keys' conditions (part 3's, per term), the same order and the cell's cursor (built). The
+    client treats a cell as loaded only when both its column and its lane lie inside pages it holds, so a cell
+    is never drawn empty because its column or lane was not read with it. When the columns or lanes shown pass
+    `ZN_PAGE_MAX`, the client sends several reads of at most `ZN_PAGE_MAX` each, following that axis's `next`, so a
+    big board is never refused.
+  - Sizes: a board view sets `lanes`, the lanes of one lane page (10 by default, at most `ZN_PAGE_MAX`), and
+    `lane-page`, the cards a cell shows when there are lanes (5 by default, at most `ZN_RELATED_PAGE_MAX`), beside
+    `columns` as above. The answer budget: cells x (the two keys + the count + measures + (`records.limit` + 1) x
+    one record's cells), plus each head's key, count and measures, fitted like part 3's: first a smaller uniform
+    `records.limit`, then fewer columns, then fewer lanes, every cut with its `next`; only one record too wide for
+    an answer is refused (`ZN-H450`). Never a refusal for size, never a silent cut (rule 18).
+  - Trace: tasks by `stage` (5 values) and `assignee` (40 users and the null lane), `columns` 20, `lanes` 10,
+    `lane-page` 5, 8 cells a card. The column page holds the 5 keys and no `next`; the lane page holds 10 keys and
+    a `lanes_next`; the aggregate answers at most 50 cells and 15 heads; each cell's lateral reads at most 6 rows
+    by the index range of its two keys. About 50 x (2 + 1 + 6 x 8) + 15 x 2 = 2,580 cells, far under
+    `ZN_ANSWER_CELLS`. The next 10 lanes: the same statement with `lanes.after`. A cell's sixth card onwards: one
+    `search` with `stage = s`, `assignee = a` and the cell's cursor.
+  - Writes, built: a card dragged to another cell is one PATCH of the fields whose key changed, with the row's
+    version; a quick add in a cell is one create with both keys' values. A drop across a bucket term's columns or
+    lanes is not offered (a bucket is a range, not a value to write), nor a drop that writes a field the user
+    cannot write.
+  - Indexes: a board view's declared grouping, followed by its order, is a declared path (5 "Indexes for declared
+    paths"): the planner builds `(tenant_id, column field, lane field, order terms, id)` for a default grouping of
+    two terms and `(tenant_id, column field, order terms, id)` for one, so the column key page, every cell's first
+    page and its continuation read an index range in order. For a default grouping of two terms the lane field is
+    a declared path too: a `ref` has its key index, any other field gets its path index `(tenant_id, lane field,
+    id)`. Reason: the declared grouping is a place the framework reads rows by the field, like an order term (rule
+    18); with that index the lane key page finds the lane keys in key order from the cursor without sorting every
+    lane. It does not make the read cheap in every case: the column heads still aggregate the whole filter on every
+    read, and with a selective filter the page still walks lanes that hold no matching record until it has found
+    `lanes.limit` + 1 keys. A grouping the user picks that no index covers is still
+    answered whole, under part 9's aggregate limits (statement timeout, in-flight share). That includes a board
+    whose user removes the second term of a two-term default: the column key page still reads the two-term index,
+    but each column's first page no longer has an index range in its order (the lane field sits between) and is
+    answered whole under those limits.
+  - Reason: a second term is the board's one way to show two groupings at once, and with aligned columns it reuses
+    two reads already decided (part 6's two-axis key pages, part 3's lateral per group) and adds no paging scheme.
+    Rejected: a flat page of (column, lane) pairs in key order, which is part 3's read unchanged but lays lanes out
+    one after the other, so a lane with many columns hides every lane below it and no head has a count; and lanes
+    each with their own column page, whose columns no longer line up.
+
+**4. Calendar.**
+
+- A week or day window: the records whose span meets the window (the timeline's condition), in start order, a page
+  with `next` and the capped count: `search`, one statement, built.
+- A month: the grouped records read with the start's `day` bucket as its only term and the window in the filter,
+  `records.limit` 3, so a day shows its count and its first three, and its "+N more" is that day's continuation (a
+  `search` over the day's range). A record that starts before the window and still runs is bucketed by
+  `greatest(start, window start)`, so it lands on the window's first day. One statement. The calendar's day axis
+  belongs to the kind; it is not a grouping, so the search bar's grouping stays free for colours (below).
+- **The search bar's grouping colours the records** (lead, 2026-12-25, #610). The first group term, when it is a
+  field and not a bucket, gives each record a colour per key, and a legend beside the calendar names each colour
+  shown with its key's display name. Later terms and a bucket term are not shown (a date bucket only repeats the
+  calendar's own axis). Picking a legend entry adds that key to the search bar's filter: isolating a group adds an
+  equal term, hiding it a not-equal term (`!=`, or "is set" for the null key). Either is the ordinary filter and
+  the same one read.
+  - The read is unchanged: the term's field joins the read's fields (a `ref`'s display name is already composed
+    in), in the week or day `search` and in the month's grouped records read. Still one statement per window, with
+    no new limit, setting or index (the window's declared-path index of part 3 serves it).
+  - The legend names the keys of the records loaded and claims no count per group: the counts stay the days'
+    counts, and a day's "+N more" page adds its keys as it loads.
+  - The colour is the client's: a stable colour per key from the categorical tokens (an enum's position among its
+    values, a bool's two, otherwise a hash of the key; the null key a neutral token), the same in every window.
+    Two keys shown that share a colour stay apart by a pattern: the later one in key order takes the first free
+    pattern of a small fixed set (tokens, light and dark), drawn on its records and on its legend entry. Reason:
+    the mark must show on the record itself, and a pattern fits a narrow event where a number would take its text.
+  - Reason: switching kinds keeps the grouping (part 2), so it should still mean something on a calendar, and
+    colour is the one meaning that costs no read. Rejected: a filter, which repeats the search bar's filter; counts
+    per group, a second aggregate per window (rule 17) for a legend; nothing, which leaves a grouping the screen
+    silently ignores.
+
+**5. Chart.**
+
+- The group route with the search bar's grouping and the measures the view declares (the user picks among them): a
+  page of groups in key order with `next`, one statement, built, plus the date buckets on group terms (missing on
+  the group route; 4.1 builds them for insights).
+- A pie: the largest groups by the first measure and one remainder: the group route ordered by a measure, the rest
+  folded into one `others` value, and `next` continuing after the last group shown (the cursor holds the measure
+  value and the keys). Missing: the insights fold of 4.1 part 5, on the group route.
+
+**6. Pivot** (owner, 2026-12-24).
+
+- Rows from the grouping's row terms, columns from its column terms. Both header axes expand: expanding a header
+  adds the next term of its axis under that header only. Several measures at once: each measure is one value per
+  cell (the group route's `measures`, at most `ZN_GROUP_TERMS`, built).
+- The read: one statement over grouping sets: the cells of a page of row keys (keyset over the row terms, with
+  `next`) by a page of column keys (keyset over the column terms, with its own `next`: columns are data too, so they
+  page as well), with the totals per row, per column and overall in the same statement. Expanding a header is the
+  same read with that header's keys added to the filter and the next term of its axis: one statement.
+- The answer budget: rows x columns x measures, plus the totals, within `ZN_ANSWER_CELLS`, fitted by fewer columns
+  and then fewer rows, each with its continuation.
+
+**7. Map** (owner, 2026-12-24).
+
+- Free map sources: self-hosted tiles and geocoding come first, so positions and addresses never leave the
+  deployment; any outside call (a tile source or a geocoder the operator chooses) goes through `zn-egress` as an
+  operator destination (rule 12). Not built before the first customer.
+- The read, when built: a location field kind with a spatial index led by `tenant_id`; the records inside the
+  visible box grouped by a grid cell of the box (a count and a centre per cell) and a page of the box's records with
+  the capped count, one request and one statement (both scan the same box). The list beside the map pages like any
+  list. A GiST index led by `tenant_id` needs the `btree_gist` extension: the map's pull request decides it as a
+  dependency under rule 15 (decisions 10, `DEPENDENCIES.md`).
+
+**8. Lists** (owner, 2026-12-24).
+
+- Column widths are resizable and kept per view in the user's layout (4.1 part 2, one entry per screen in
+  `base:user_preference.panes`), beside the columns and the sort the user changed.
+- On each device the user picks card rows or the table for lists. The choice is kept in the same layout entry under
+  a device key the client makes and keeps in the browser; a browser with no key yet starts from the default (card
+  rows at phone width, the table otherwise). So one layout entry holds, per screen, its columns with their widths,
+  its sort, a board's folded columns, and per device key the presentation. Two bounds keep old devices from growing
+  it (lead, 2026-12-24): a screen entry keeps at most `DEVICES_PER_SCREEN` (8, a named constant of the layout store
+  contract) device entries, the most recently used, and the client drops any entry unused for 90 days when it next
+  saves the record. The base preference record's write refuses an entry past the eight, or a device key over its
+  length bound, with a code, never a silent cut, so a client that does not prune cannot grow
+  it. Past that, the move to one row per screen of 4.1 part 2 applies.
+- As built (#607): the contract is `modules/base/lib/layout.ts`, a plain lib file the client imports too. `panes` maps
+  a screen key (the main view's name, `<module>:<name>`, at most 128 characters) to an entry of at most four keys:
+  `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
+  characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
+  term), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
+  none twice) and `devices` (device key, at most `DEVICE_KEY_MAX` 64 letters, digits, `_` or `-`, to `{presentation:
+  "cards" | "table", used: "YYYY-MM-DD"}`, at most `DEVICES_PER_SCREEN` 8). The code is the logic check `panes_layout`
+  of `base:user_preference`: a write breaking any of it is answered `422 ZN-H422` with the constraint `panes_layout`
+  on the field `panes` and a message naming the first thing wrong; the whole write rolls back. The number of screens
+  has no bound of its own: each write replaces the whole value, so one write's `ZN_BODY_LIMIT_BYTES` bounds it. No
+  framework code was added: a module's refusal is its named logic check, the way base refuses a login outside the
+  sign-in form. The check runs on a create and on an update that changes `panes` (2.2 "Logic constraints": the rows
+  whose `depends` changed), so a stored value is not checked again until `panes` is written next; a value stored
+  before base 0.4.0 is not checked at all (an upgrade checks no existing row). So the client reads a stored value
+  through `cleanLayouts`, which keeps only the screens that keep the contract: a value it cannot parse, or a screen
+  entry `layoutProblem` refuses, is absent for that screen, and the client writes a fresh entry in its place (replace,
+  never merge). The 90-day drop stays the client's (`pruneLayouts(panes, device, day)`, called after the client set
+  its own device entry: a `used` after `day`, from a skewed clock, is taken as `day` so it ages from today and cannot
+  hold a place for ever; it drops entries used 90 days or more before `day`, keeps the eight most recently used with
+  the current device always among them, then keeps only what `cleanLayouts` keeps, so what it returns always passes
+  the check); the server never drops an entry, so a device's clock is never trusted with deleting data. An unknown key
+  is refused too: the screen parts' layout (4.1 part 2) joins the entry as a new key of the contract with the client
+  that writes it.
+- No read changes: widths and presentation cost no request (the layout is read once per session), and card rows
+  read the fields of the table.
+
+**9. What the backend has, and what is missing.**
+
+- Built: `search`, `read`, `count` (capped and exact), `group` (keyset pages of groups, several measures, `ref`
+  grouping with `ZN-H421`), related lists, writes with the version check; the layout store contract's widths
+  and per-device presentation with `DEVICES_PER_SCREEN` and the preference write's refusal (part 8, #607).
+- Missing, each its own issue: views in the manifest at all (the `views/` folder joins the build when views exist,
+  with the view types registry and its kinds); date buckets on the group route's terms; the grouped records read
+  (part 3); the timeline and calendar window condition with its declared-path index; the month calendar's day groups
+  (part 3's read, nothing more); the pie's order by a measure and `others` fold on the group route; the pivot's
+  grouping sets with totals and its two-axis page; the axis on a group term; the aggregate limits of 4.1 part 5
+  (statement timeout, in-flight share through `zn-fair`) for every aggregate read, not only insights; the map's
+  location kind, spatial index, cell grouping and self-hosted tiles and geocoding (after the first customer); board
+  lanes (part 3 "Board lanes": the lane key page and the cells with their heads on part 6's two-axis page, after the
+  grouped records read and the pivot read) and the board view's declared grouping and order as indexed paths.
+- Nothing open: board lanes (part 3 "Board lanes", #609) and the calendar's colours (part 4, #610) were decided on
+  2026-12-25. The colours are client work over reads already listed.
+
+**Section 12 concepts.** Apply: database index (the timeline's and calendar's date fields as declared paths, a board
+view's declared grouping and order as one, a spatial index led by `tenant_id` for the map; group keys and per-group
+pages ride the order indexes); caching (the layout read once per session; no new server cache); rate limiting and
+fair share (every aggregate read under 4.1 part 5's in-flight share and timeout); SQL transactions (a drag is one
+write with its version check); monitoring (each new read is a route or a shape of one, with its statement count in
+`roundtrips.rs`). Do not apply: load balancer, sharding, consistent hashing (every read stays tenant-led, no routing
+change); read replicas (an aggregate read could later move to one under 12's rules, not now); message queue,
+pub/sub, stream processing, WebSockets (live updates stay 4.1 part 8's); circuit breaker (no new outbound path
+before the map, whose calls take `zn-egress`'s); search index, object storage, Bloom filter, NoSQL, CAP, leader
+election, saga, idempotency key, API gateway (nothing here needs them; the reads join `zn-server`'s existing
+routes).
 
 ## 5. Migrations and upgrades
 
@@ -6761,8 +7042,9 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     in every tenant the check would ask of it fails as stale (issue #581): the seed fills that table now, so the gate
     must check its rows and values, never skip them. The counter table of 7.17 was the first such entry, listed by
     #575 while no path seeded it and removed once the fixture's numbered records reached the release before.
-  - *What is compared.* Six checks, each failing the job with a named reason. Six allowlists in
-    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UPGRADE_RUN`, `UNSEEDED`, `MODULE_UPGRADE`) follow the rules of the other
+  - *What is compared.* Six checks, each failing the job with a named reason. Seven allowlists in
+    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UPGRADE_RUN`, `UNSEEDED`, `MODULE_UPGRADE`,
+    `RELEASE_RECORD`) follow the rules of the other
     allowlists (an entry needs its reason: `seed-check` in the `repo` job fails one without it, and the gate fails one
     for a table or column the upgraded database does not have); an
     entry of `ROW_DROPS` or `VALUE_CHANGES` names the migration that does it and stays while that migration is listed,
@@ -6787,7 +7069,12 @@ needs them); API gateway (the new route joins `zn-server` like every route).
        installed manifest moves. Not in `RUN_BOOKKEEPING`: a second run upgrades nothing, so check 4 holds these
        columns still. `UPGRADE_RUN` (no migration to name) lists what the upgrade run may move on any release and a
        second run does not, left out of check 2 only: the tenant's sync key, which moves whenever a module's manifest
-       or zn-install's `SOURCES` or `SYNC_VERSION` changes (section 5 "Tenants already up to date"). A module the head
+       or zn-install's `SOURCES` or `SYNC_VERSION` changes (section 5 "Tenants already up to date"). `RELEASE_RECORD`
+       (#573): when the upgrade records a schema release with no module upgrade (the first run of a framework that
+       plans more, such as the installed numbered fields' unique indexes), the relax mark may move, and only to the
+       newest release the upgrade recorded; check 4 still holds it. Check 2 also logs the releases the upgrade
+       recorded and fails unless the newest release after it has `numbered_indexes` true (the installed numbered
+       fields' unique indexes, 7.17), so the gate's own log shows the #573 path. A module the head
        no longer ships drops its zn_module rows, which check 1 refuses unless `ROW_DROPS` names the removal. The seeded records of every tenant not held are
        also read back through the new release's record API and must match the seed, and every seeded user there signs in
        with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
@@ -9864,7 +10151,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     refusal. The page reads `limit + 1` rows and keeps them while their bytes (body, `via`, `subject` and
     96 per row) stay within the pool's answer budget (`ZN_ANSWER_BYTES`), the first always, so a page of
     records near `ZN_AUDIT_BODY_BYTES` (up to 1 MiB each) is cut, not built whole; `more` says a page
-    follows. `count: true` adds the count stopped one past `COUNT_CAP` (`capped`) in the same statement;
+    follows. `count: true` adds the count stopped one past `COUNT_CAP` (`capped`) in the same statement,
+    fenced with `OFFSET 0` so it runs once (#594: unfenced, the planner ran it once per row of the page, 379 ms
+    on a million records against 6.4 ms; `zn-sql/tests/audit.rs` holds the plan);
     the count route gives it exact with `exact`. The two byte figures are separate bounds: the 96 per row
     is the SQL statement's own cut against `ZN_ANSWER_BYTES`, made before any row is sent, and the 64 per
     record plus its values (*Answer memory* below) is the stream's count of the JSON it writes, held in
@@ -9937,7 +10226,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
     `action` for an action, `job` for a schedule page. A tool writing for an operator names the operator
     instead: `zn tenant create` makes a tenant's first administrator through the record API as that
     administrator, user 0 before the user exists, so its `user.create` has no actor and `via`
-    `cli:<operator>`, as the `password.reset` that follows it (zn-server `Local::as_operator` puts the
+    `cli:<operator>`, as the `password.reset` that follows it, and so does a `sequence.explicit` record
+    of a write made for an operator (zn-server `Local::as_operator` puts the
     operator on the request; `Caller::operator` carries it to the writer; no HTTP request can set it). Any
     other caller below user 1 also writes with no actor, a backstop: the log takes user ids from 1.
   - *When* (rule 17). The records are appended in the commit wave after the draw and the `sequence.explicit`
@@ -9980,7 +10270,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
   - Design toolkit (rule 21): consistency (each record commits with its write, in the same transaction);
     round trips (one statement more per record, none more per write up to 64 closing statements, one per
     full wave past them); locking (the audit head's row lock,
-    the last of the transaction, held to its commit); limits (the body limit, `MAX_IDS`); idempotency (a
+    the last of the transaction, held to its commit, so over the extra waves of a write past 64 closing
+    statements too: one round trip more each, the tenant's other audited writes wait for it); limits (the body limit, `MAX_IDS`); idempotency (a
     keyed write's replay is answered from its stored answer and appends nothing again); cache, queue, shard,
     replication: none.
 
@@ -15886,7 +16177,14 @@ counts, the measured contention, the names of the functions and settings it adde
   that locks) never hold yet; `key::commit` puts the draw first in the wave that carries the request key's finish
   and `COMMIT` (or `COMMIT` alone), after every lock the write took: 1 statement and 0 round trips more for a write
   that numbers, nothing for one that does not. A schedule page sends it as its own statement before its job
-  commits, and shipped data before its load commits (1 statement, 1 round trip each). Riding in the insert and the
+  commits, and shipped data before its load commits (1 statement, 1 round trip each). The statement's `UPDATE`
+  reads each record's values from one source, never a join of one of its CTEs with another (#594, measured by the
+  review of 2026-12-24: the planner estimates a CTE at one row, so `FROM (SELECT id FROM r0) ids LEFT JOIN r0`
+  was a nested loop that removed 999,000 rows at 1,000 ids, 385 to 669 ms): a table that draws one field reads
+  its `r{i}` itself, and one that draws several reads one materialized CTE that joins their rows by id (`s{u}`,
+  `FULL JOIN ... USING (id)`, which the planner can only hash or merge, never loop); either way the update probes
+  the table's key once per record. A grouped source (`GROUP BY id`) made the planner scan the table once per
+  record (499,500 rows removed at 1,000 ids); `zn-sql/tests/sequence.rs` holds the plan at 1,000 ids. Riding in the insert and the
   parents' `FOR KEY SHARE` come with the wave-composed create, which can order the draw after every lock. Budgets:
   `crates/zn-server/tests/roundtrips.rs` counts the confirm (one statement more, no round trip more) and runs the
   order's create and update under the example's numbered `number`, at the plain field's counts (a create of an order
@@ -15924,7 +16222,7 @@ counts, the measured contention, the names of the functions and settings it adde
   `COALESCE` scalar subquery over `zn_tenant_locale` that replaces it when MO5 lands (7.20). (8) The planner builds
   the unique index of a new numbered field, `<table>__<column>__uq` on `(tenant_id, scope columns, column) NULLS NOT
   DISTINCT WHERE column IS NOT NULL`, concurrently; a field installed numbered by SQ0 has none (a development
-  or upgrade-gate database can hold one; the plan step that adds it when missing is #573). `ZN-H818` refuses a change of `kind`, `scope`,
+  or upgrade-gate database can hold one), which the next run builds (#573, below). `ZN-H818` refuses a change of `kind`, `scope`,
   `reset`, `date` or `assign`, and adding or removing `sequence`, on an installed field (the scope, date and
   `when` fields compared by their stable keys, so a rename keeps the series and another field under an old name
   does not). The migration's `CREATE OR REPLACE` of `zn_guard` (its verdict pattern widened to `ZNV07`) rewrites
@@ -15948,6 +16246,52 @@ counts, the measured contention, the names of the functions and settings it adde
   (longest 516 ms), 16 writers 336 per second (longest 363 ms). One series serialises on its counter row as
   designed; the throughput does not fall as writers grow, and separate series (another company or month) never
   wait on each other.
+- The unique index of a field installed numbered before SQ1 (#573; builder under autopilot, 2026-12-24). Settled
+  here: (1) **Which framework recorded a release is recorded, never read from the catalogue**, as the path
+  indexes are (section 5 "Indexes for declared paths"): `zn_schema_release` gains `numbered_indexes boolean NOT
+  NULL DEFAULT false` (framework migration `install-0008-numbered`, R0: a constant default on a control table,
+  metadata only, nothing contracts), `true` on every release this framework records and `false` on one an
+  older framework recorded, whose inserts leave the default. A column, not a key of the install state: an
+  older framework refuses a state with a key it does not know (`deny_unknown_fields`), and the upgrade test
+  serves the release before against the upgraded database (RO2 check 3); the old binary's reads and inserts
+  name their columns, so the new one is invisible to it. `zn_schema::PlanInput::numbered_held` carries the
+  settled release's value: `false` plans the unique index of each installed numbered field of the target
+  too, the same `CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS` a new field gets (subject `<model>.<field>`,
+  reason "installed numbered field: its unique index where missing", R1, which the default gate allows), so
+  a field SQ0 installed gets it and one SQ1 numbered keeps the index it has (the executor skips a valid index
+  of that name). A plan that builds one is a change of its own (`zn_install` apply.rs `changes_alone`),
+  recorded as a release even with the same target; the next run plans nothing. Chosen over one catalogue
+  read in the install run: the plan stays a function of what is recorded, so a contract and a resumed release
+  plan again to the hash they recorded (`plan_recorded` builds them only when its release recorded `true`
+  over one that recorded `false`; an `expanding` release an older framework recorded is finished without them
+  and the next run builds them, as for path indexes), an idle run sends no statement more, and `zn plan`
+  shows the same steps (`Executor::installed_numbered`, one read of the releases). The control role's start check (`schema_version`) does not
+  read the column, so a start that does not migrate works while the migration is pending. The index name is
+  reserved while the release holds it, so a later unique rule of the same name is refused (`ZN-M007`) whether
+  the index is built yet or not. No new table, so nothing for the upgrade gate's seed. (2) **Repeated numbers
+  are reported, never left half built.** A build that its rows refuse (`23505`) leaves an `INVALID` unique
+  index, which every write still maintains; the run drops it (`DROP INDEX CONCURRENTLY`, logged if that fails:
+  the next run drops it before building again), counts the numbers held more than once and stops with
+  `ZN-H819`, which names the field and the count, never a value or a tenant. The count is read tenant by
+  tenant under each one's row-level security (FORCE applies to the owner too), by pages of 500 tenants from
+  the tenant table, two round trips a page, each statement under `ZN_PARTITION_STATEMENT_MS` (the run's owner
+  statement limit), grouped as the index compares (`NULLS NOT DISTINCT`, unnumbered rows left out); a count
+  that fails is logged and the code still says which field. The count costs at most O(tenants) x
+  `ZN_PARTITION_STATEMENT_MS` (one bounded statement per tenant, a batch per page of 500), and it runs only
+  after a refused build, never on a run that succeeds. The release the run recorded stays `expanding`
+  and resumes once the numbers are fixed. Chosen over counting before every build: that scan would double the
+  work of each build and still race a duplicate written between the count and the build, and the counting
+  runs only after a refused build. Tests: `zn-schema/tests/upgrades.rs` (the step when the state does not hold
+  the index and none when it does, a new field beside an installed one, the reserved name),
+  `zn-install/tests/numbered.rs` (a field installed the SQ0 way gets its index once and it then guards the
+  numbers; an index already built is kept and only recorded; four repeated numbers over two pages of tenants
+  stop the run with `ZN-H819` and the count, no value in the text and no index left, and the run resumes once
+  they are fixed; an older framework's `expanding` release is finished without the index, contracted to its
+  recorded hash, and the next release builds it), `zn-sql` `control/migrator/numbered.rs` (the count's
+  statements). Design toolkit (rule 21): idempotency (a plan built again is skipped where the index is valid,
+  a second run plans nothing); consistency (what the releases record is the planner's only input); limits and timeouts (each count statement bounded, pages of
+  500 tenants, two round trips each); scale (O(tenants) only on this failure path, the concurrent build never
+  blocks writers); cache, queue, shard, replication: none.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -22080,6 +22424,11 @@ measurement asks for one).
   apt (a second way of installing it, unlike what developers run). `tools/check_repo.py` keeps every image
   in compose files and workflows pinned by digest, one digest per image name, so CI tests the Postgres
   developers run.
+  Starting that container (in `rust` and `upgrade`) and restarting it each get exactly one more try
+  (2026-12-24): Docker sometimes fails to bind the port ("failed programming external connectivity"), which
+  turned a run red. The check that each member's library builds alone is its own job, `members`, beside `rust`
+  (2026-12-24, measured review: it took 56 s on the rust job's critical path). It restores the rust job's cargo
+  cache and never saves it. It is not a required check until the owner adds it.
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. A review of the whole system runs at least every two weeks and after every 15 merged PRs. Read-only

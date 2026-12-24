@@ -408,7 +408,7 @@ pub(crate) async fn commit(
         items.push(item);
         Some(0)
     };
-    let audited = match explicit(state, &tx, numbering) {
+    let audited = match explicit(state, &tx, numbering, audits) {
         Ok(Some(append)) => {
             items.push(append);
             Some(items.len() - 1)
@@ -428,8 +428,7 @@ pub(crate) async fn commit(
         }
     }
     let users = first_user..items.len();
-    let audited_at =
-        |at: Option<usize>| at.is_some_and(|a| Some(a) == audited || users.contains(&a));
+    let audited_at = |at: Option<usize>| audit_item(at, audited, &users);
     let Some(claim) = claim else {
         if items.is_empty() {
             return tx.commit().await.map_err(ApiError::from);
@@ -640,7 +639,8 @@ impl KeyMeter {
 
 // ── The `sequence.explicit` record in the commit wave | docs/decisions.md 7.17 part 5 ──
 
-/// The append of the write's `sequence.explicit` record, when it kept numbers its caller gave.
+/// The append of the write's `sequence.explicit` record, when it kept numbers its caller gave: by
+/// the operator, with no actor, when a tool wrote for one, as the write's user records (`audits`).
 ///
 /// # Errors
 /// `500` for a record the audit log refuses before it is sent (`ZN-A562`, `ZN-A563`).
@@ -648,10 +648,11 @@ fn explicit(
     state: &AppState,
     tx: &Tx,
     numbering: &Numbering,
+    audits: &UserAudits,
 ) -> Result<Option<zn_sql::Fixed>, ApiError> {
     let via = zn_sql::audit::Via::named("api").map_err(|e| ApiError::internal(&e.to_string()))?;
     numbering
-        .explicit(via)
+        .explicit(via, audits.operator())
         .map(|body| body.and_then(|b| zn_sql::audit::append(tx.tenant(), &b, state.audit_body())))
         .transpose()
         .map_err(|e| ApiError::internal(&e.to_string()))
@@ -705,13 +706,24 @@ fn shifted(mut e: WaveError, from: usize) -> WaveError {
 }
 
 /// Sends `items` ([`waves`]) and commits with the last wave; a failure's place counts from the
-/// first item, and a wave failing before the last rolls the transaction back.
+/// first item, and a wave failing before the last rolls the transaction back. No items commit
+/// plainly: an empty wave is never sent (the callers commit plainly before they get here).
 ///
 /// # Errors
 /// The first failing statement's, or the commit's, [`WaveError`].
 async fn committed(tx: Tx, items: Vec<zn_sql::Fixed>) -> Result<(), WaveError> {
     let mut waves = waves(items);
-    let (from, last) = waves.pop().unwrap_or_else(|| (0, Wave::new()));
+    let Some((from, last)) = waves.pop() else {
+        return tx.commit().await.map_err(|error| WaveError {
+            at: None,
+            outcome: if matches!(error, DbError::CommitUnknown(_)) {
+                Outcome::Unknown
+            } else {
+                Outcome::RolledBack
+            },
+            error,
+        });
+    };
     for (start, wave) in waves {
         if let Err(e) = tx.send(wave).await {
             let _ = tx.rollback().await;
@@ -734,6 +746,12 @@ pub(crate) async fn sent(tx: &Tx, items: Vec<zn_sql::Fixed>) -> Result<(), WaveE
         tx.send(wave).await.map_err(|e| shifted(e, start))?;
     }
     Ok(())
+}
+
+/// Whether the item at `at` (counted from the first of all the commit's items, [`shifted`]) is an
+/// audit record: the `sequence.explicit` record at `explicit` or one of the user records `users`.
+fn audit_item(at: Option<usize>, explicit: Option<usize>, users: &std::ops::Range<usize>) -> bool {
+    at.is_some_and(|a| Some(a) == explicit || users.contains(&a))
 }
 
 #[cfg(test)]
@@ -968,5 +986,52 @@ mod tests {
         for (i, route) in Route::ALL.into_iter().enumerate() {
             assert_eq!(route.slot(), i, "{}", route.name());
         }
+    }
+
+    /// A write's closing statements past one wave: a draw at 0, 70 user records at 1 to 70 and the
+    /// finish at 71, sent as waves from 0 and from 64. The second wave's statement 2 is item 66, a
+    /// user record: the refused body answers as the audit's failure (`500`), never as the draw or
+    /// the finish, which the unshifted place (2, then 0 for the wave's first) would have blamed.
+    #[test]
+    fn a_body_refused_in_the_second_wave_is_the_audits_failure() {
+        let (drawn, explicit, users, finish) = (Some(0), None, 1..71, 71);
+        let refused = || DbError::Query {
+            sqlstate: Some("ZA562".to_owned()),
+            constraint: None,
+            message: "audit body refused".to_owned(),
+        };
+        let from = zn_sql::MAX_WAVE_ITEMS;
+        let in_second = |at: usize| {
+            shifted(
+                WaveError {
+                    at: Some(at),
+                    error: refused(),
+                    outcome: Outcome::RolledBack,
+                },
+                from,
+            )
+        };
+        let e = in_second(2);
+        assert_eq!(e.at, Some(66));
+        assert!(audit_item(e.at, explicit, &users));
+        assert!(zn_sql::audit::body_error(&e.error).is_some());
+        let answer = audit_failed(&e.error);
+        assert_eq!(
+            (answer.status, answer.code),
+            (StatusCode::INTERNAL_SERVER_ERROR, code::INTERNAL)
+        );
+        // The wave's first statement is item 64, a user record, not the draw at 0.
+        let first = in_second(0);
+        assert_eq!(first.at, Some(64));
+        assert!(audit_item(first.at, explicit, &users));
+        assert_ne!(first.at, drawn);
+        // Its last is the finish, never an audit record; nor are a draw, a missing place or one
+        // past the items.
+        assert_eq!(in_second(7).at, Some(finish));
+        for at in [drawn, None, Some(finish), Some(finish + 1)] {
+            assert!(!audit_item(at, explicit, &users), "{at:?}");
+        }
+        // The `sequence.explicit` record counts as the audit's too.
+        assert!(audit_item(Some(1), Some(1), &(2..3)));
     }
 }

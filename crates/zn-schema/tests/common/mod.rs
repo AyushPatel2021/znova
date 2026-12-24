@@ -106,6 +106,7 @@ pub fn run_with(
         app_role: &app_role(),
         path_indexes,
         older_files: false,
+        numbered_held: true,
     })
 }
 

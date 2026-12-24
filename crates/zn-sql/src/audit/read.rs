@@ -197,8 +197,9 @@ fn count_expr(filter: &Filter, cap: Option<u32>, p: &mut Params) -> String {
 /// in microseconds, `2` `seq`, `3` `at`, `4` `kind`, `5` `actor`, `6` `via`, `7` `subject`, `8` the
 /// detail and `9` the rows the page read (at most `rows`). An empty page is one row of nulls
 /// besides the count. A row whose bytes, added to the ones before it, pass `bytes` is left out,
-/// unless it is the first.
-pub(crate) fn page_statement(
+/// unless it is the first. Public for the plan tests ([`Db::audit_page`] sends it).
+#[must_use]
+pub fn page_statement(
     tenant: TenantId,
     filter: &Filter,
     after: Option<After>,
@@ -227,9 +228,12 @@ pub(crate) fn page_statement(
     let conditions = parts.join(" AND ");
     let limit = p.push(Value::Int(i64::from(rows)));
     let budget = p.push(Value::Int(i64::try_from(bytes).unwrap_or(i64::MAX)));
+    // `OFFSET 0` fences the count: without it the planner pulls the subquery up into the output
+    // and runs the count once per row of the page (#594: 379 ms on a million records, 6.4 ms
+    // fenced).
     let sql = format!(
         "SELECT c.n, q.micros, q.seq, q.at, q.kind, q.actor, q.via, q.subject, q.detail, q.read \
-         FROM {TENANT} CROSS JOIN LATERAL (SELECT {counted}) AS c(n) \
+         FROM {TENANT} CROSS JOIN LATERAL (SELECT {counted} OFFSET 0) AS c(n) \
          LEFT JOIN LATERAL (SELECT w.micros, w.seq, w.at, w.kind, w.actor, w.via, w.subject, \
          CASE WHEN position(decode('00', 'hex') IN w.body) = 0 \
          AND convert_from(w.body, 'LATIN1') !~ '[^ -~]' \

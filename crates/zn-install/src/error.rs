@@ -1,6 +1,6 @@
 //! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`,
-//! `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160`, `ZN-M162`, `ZN-M163` or `ZN-M166` code
-//! (`docs/error-codes.md`).
+//! `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160`, `ZN-M162`, `ZN-M163`, `ZN-M166` or
+//! `ZN-H819` code (`docs/error-codes.md`).
 
 use std::fmt;
 
@@ -155,6 +155,12 @@ pub enum InstallError {
     /// could not be written, so the action rolled back with it (docs/decisions.md 7.7 "No action
     /// without its record"); the code is the audit error's.
     Audit(zn_sql::audit::AuditError),
+    /// `ZN-H819`: the unique index of the numbered field `field` (`model.field`) cannot be built:
+    /// its rows hold `count` numbers more than once (`None` when counting them failed too), which
+    /// a field installed numbered before the planner built that index can (docs/decisions.md 7.17
+    /// part 4, #573). The run dropped the index the failed build left and stopped there; never a
+    /// value in the text.
+    NumberedDuplicates { field: String, count: Option<u64> },
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -240,6 +246,7 @@ impl InstallError {
             Self::RelaxClock { .. } => "ZN-M163",
             Self::LockNotHeld => "ZN-M166",
             Self::Audit(e) => e.code(),
+            Self::NumberedDuplicates { .. } => "ZN-H819",
         }
     }
 
@@ -345,28 +352,15 @@ impl fmt::Display for InstallError {
                 field,
                 message,
             } => write!(f, "recomputed {model}.{field}: {message}"),
-            Self::Removed { modules } => write!(
-                f,
-                "the target no longer holds the installed module(s) {}; put them back on the \
-                 module path, or remove them explicitly (zn migrate --downgrade)",
-                modules.join(", ")
-            ),
-            Self::Downgrade { modules } => write!(
-                f,
-                "the target lowers the version of {} while raising others; deploy one release, \
-                 or downgrade explicitly (zn migrate --downgrade)",
-                modules.join(", ")
-            ),
-            Self::Unfinished { release } => write!(
-                f,
-                "release {release} stopped part way toward other modules; run the install of \
-                 those modules again to finish it first"
-            ),
+            Self::Removed { .. } | Self::Downgrade { .. } | Self::Unfinished { .. } => {
+                self.fmt_target(f)
+            }
             Self::DataRole(m) => write!(
                 f,
                 "the data steps must run as a role row-level security filters: {m}"
             ),
             Self::Partitions(_) | Self::Audit(_) => self.fmt_coded(f),
+            Self::NumberedDuplicates { .. } => self.fmt_numbered(f),
             Self::RelaxBeforeView { .. } | Self::RelaxClock { .. } | Self::LockNotHeld => {
                 self.fmt_relax(f)
             }
@@ -661,6 +655,52 @@ fn partition_text(
     f.write_str(text.strip_prefix(&code).unwrap_or(&text))
 }
 
+// ── a numbered field's unique index | docs/decisions.md 7.17 part 4, #573 ──
+
+impl InstallError {
+    /// The text of a target the installed release refuses (`ZN-M084`-`ZN-M086`); moved out of
+    /// `fmt` to keep it within the line limit when `ZN-H819` joined it.
+    fn fmt_target(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Removed { modules } => write!(
+                f,
+                "the target no longer holds the installed module(s) {}; put them back on the \
+                 module path, or remove them explicitly (zn migrate --downgrade)",
+                modules.join(", ")
+            ),
+            Self::Downgrade { modules } => write!(
+                f,
+                "the target lowers the version of {} while raising others; deploy one release, \
+                 or downgrade explicitly (zn migrate --downgrade)",
+                modules.join(", ")
+            ),
+            Self::Unfinished { release } => write!(
+                f,
+                "release {release} stopped part way toward other modules; run the install of \
+                 those modules again to finish it first"
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The text of a numbered field whose numbers repeat (`ZN-H819`).
+    fn fmt_numbered(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::NumberedDuplicates { field, count } = self else {
+            return Ok(());
+        };
+        let held = match count {
+            Some(n) => format!("{n} number(s) more than once"),
+            None => "a number more than once (counting them failed)".to_owned(),
+        };
+        write!(
+            f,
+            "the numbered field {field} holds {held}, so its unique index cannot be built; the \
+             run dropped the index it left and stopped. Give those records numbers of their own, \
+             or retire the field and number a new one, then run again"
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,5 +970,33 @@ mod tests {
             text.ends_with("directly or through a pooler in session mode"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn repeated_numbers_name_the_field_and_the_count_or_that_counting_failed() {
+        let counted = InstallError::NumberedDuplicates {
+            field: "demo:item.number".to_owned(),
+            count: Some(4),
+        }
+        .to_string();
+        assert!(
+            counted.starts_with(
+                "ZN-H819: the numbered field demo:item.number holds 4 number(s) more than once"
+            ),
+            "{counted}"
+        );
+        let failed = InstallError::NumberedDuplicates {
+            field: "demo:item.number".to_owned(),
+            count: None,
+        }
+        .to_string();
+        assert!(
+            failed.starts_with(
+                "ZN-H819: the numbered field demo:item.number holds a number more than once \
+                 (counting them failed), so its unique index cannot be built"
+            ),
+            "{failed}"
+        );
+        assert!(failed.ends_with("then run again"), "{failed}");
     }
 }

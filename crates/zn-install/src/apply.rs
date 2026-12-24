@@ -39,7 +39,7 @@ use zn_engine::manifest::Manifest;
 use zn_schema::{CatalogChange, PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
 use zn_sql::DbError;
 use zn_sql::control::{DEV, Mark, Migrator, RelaxedColumn, Release, ReleasePhase, Seen};
-use zn_sql::ddl::{AppRole, DdlOp};
+use zn_sql::ddl::{AppRole, DdlOp, IndexFilter, PartialIndex};
 
 use crate::bundle::sha256_hex;
 use crate::error::{InstallError, RelaxCause};
@@ -163,6 +163,9 @@ pub struct Gate {
     /// `test-clock`.
     #[cfg(feature = "test-clock")]
     pub relax_sleep: RelaxSleep,
+    /// The statement limit of the run's owner reads (`ZN_PARTITION_STATEMENT_MS`): it bounds each
+    /// tenant's count of the numbers a numbered field's unique index refuses (`ZN-H819`).
+    pub statement: zn_sql::partition::StatementLimit,
 }
 
 /// The SHA-256 a human approves: of the expand script, a newline and the contract script.
@@ -185,6 +188,18 @@ pub(crate) struct Releases {
     pub before: State,
     /// A release whose expand steps stopped part way: its id, plan SHA-256 and state.
     pub expanding: Option<(i64, String, State)>,
+    /// Which of these releases a framework recorded that builds the installed numbered fields'
+    /// indexes ([`Release::numbered_indexes`], 7.17 part 4, #573).
+    pub numbered: NumberedBy,
+}
+
+/// [`Release::numbered_indexes`] of the releases a run starts from; `false` for one that does not
+/// exist (it installed nothing, so there is nothing to build).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NumberedBy {
+    pub settled: bool,
+    pub before: bool,
+    pub expanding: bool,
 }
 
 /// The newest releases: the one in progress, if any, and the settled ones before it.
@@ -200,17 +215,27 @@ pub(crate) async fn releases(m: &Migrator) -> Result<Releases, InstallError> {
 /// also what a server start reads without migrating ([`crate::fit`]).
 pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> {
     let mut latest = latest.into_iter().peekable();
+    let mut numbered = NumberedBy::default();
     let expanding = match latest.next_if(|r| r.phase == ReleasePhase::Expanding) {
-        Some(r) => Some((r.id, r.plan_sha256, State::from_json(r.state)?)),
+        Some(r) => {
+            numbered.expanding = r.numbered_indexes;
+            Some((r.id, r.plan_sha256, State::from_json(r.state)?))
+        }
         None => None,
     };
     let settled = latest.next();
     let state = match &settled {
-        Some(r) => State::from_json(r.state.clone())?,
+        Some(r) => {
+            numbered.settled = r.numbered_indexes;
+            State::from_json(r.state.clone())?
+        }
         None => State::default(),
     };
     let before = match latest.next() {
-        Some(r) => State::from_json(r.state)?,
+        Some(r) => {
+            numbered.before = r.numbered_indexes;
+            State::from_json(r.state)?
+        }
         None => State::default(),
     };
     Ok(Releases {
@@ -218,6 +243,7 @@ pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> 
         state,
         before,
         expanding,
+        numbered,
     })
 }
 
@@ -295,14 +321,11 @@ pub(crate) async fn schema(
     }
     out.plan = plan.clone();
     out.plan_sha256.clone_from(&sha);
-    // An unchanged target still changes when its path indexes do: a database installed before them
-    // gets them on the next run (docs/decisions.md section 5 "Indexes for declared paths"); so it
-    // does when its file handles move to references (docs/decisions.md 7.8).
+    // An unchanged target still changes with work of its own ([`changes_alone`]).
     let changed = r.expanding.is_some()
         || r.settled.is_none()
         || state.target != target
-        || changes_path_indexes(&plan)
-        || moves_file_handles(&plan);
+        || changes_alone(&plan);
     if changed {
         admit(m, &plan, &sha, dev, (newest, &r, &view), gate).await?;
     }
@@ -324,14 +347,15 @@ pub(crate) async fn schema(
         && (changed || gate.contract)
         && gate.held.is_empty()
     {
-        let previous = plan_recorded(&r.before, &state, app_role)?;
+        let numbered = (r.numbered.before, r.numbered.settled);
+        let previous = plan_recorded((&r.before, &state), numbered, app_role)?;
         if plan_sha256(&previous) != release.plan_sha256 {
             return Err(InstallError::Record(format!(
                 "the contract of release {} planned again differs from the plan it recorded",
                 release.id
             )));
         }
-        out.ran += run(m, &previous, Phase::Contract, gate.retry).await?;
+        out.ran += run(m, &previous, Phase::Contract, gate).await?;
         // Forgotten first: once its contract steps ran, no server of the release before serves.
         forget_relaxed(m, release.id).await?;
         out.contracted = Some(release.id);
@@ -359,11 +383,11 @@ pub(crate) async fn schema(
             .map_err(InstallError::db("recording the schema release"))?,
     };
     relax(m, &plan, id, &view, gate).await?;
-    out.ran += run(m, &plan, Phase::Expand, gate.retry).await?;
+    out.ran += run(m, &plan, Phase::Expand, gate).await?;
     out.release = Some(id);
     if gate.contract && gate.held.is_empty() {
         set_phase(m, id, ReleasePhase::Expanded).await?;
-        out.ran += run(m, &plan, Phase::Contract, gate.retry).await?;
+        out.ran += run(m, &plan, Phase::Contract, gate).await?;
         forget_relaxed(m, id).await?;
         finish(m, id, ReleasePhase::Contracted, id, &view).await?;
         out.contracted = Some(id);
@@ -420,41 +444,58 @@ fn changes_path_indexes(plan: &Plan) -> bool {
 }
 
 /// The plan from `state` to `target`, with the path indexes the database holds; `file` fields as
-/// handles when `older_files` (a release a framework from before file references recorded, resumed).
+/// handles when `older_files` (a release a framework from before file references recorded,
+/// resumed); the installed numbered fields' indexes unless `numbered` (the state's release says
+/// they are built, or a release recorded before they were planned is resumed).
 fn plan_next(
     state: &State,
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
-    older_files: bool,
+    (older_files, numbered): (bool, bool),
 ) -> Result<Plan, InstallError> {
     let held = state.held_path_indexes()?;
-    plan_for(state, target, retired, app_role, Some(&held), older_files)
+    plan_for(
+        state,
+        target,
+        retired,
+        app_role,
+        Some(&held),
+        (older_files, numbered),
+    )
 }
 
 /// The plan the release that recorded `state` made from `before`, planned again as it was recorded:
-/// with path indexes only when that release recorded them (docs/decisions.md section 5), and its
-/// `file` fields as handles when a framework from before file references recorded it (7.8).
-fn plan_recorded(before: &State, state: &State, app_role: &AppRole) -> Result<Plan, InstallError> {
+/// with path indexes only when that release recorded them (docs/decisions.md section 5), its
+/// `file` fields as handles when a framework from before file references recorded it (7.8), and
+/// the installed numbered fields' indexes only when it built them over a release that had not
+/// (`(before, state)` of [`Release::numbered_indexes`]; 7.17 part 4, #573).
+fn plan_recorded(
+    (before, state): (&State, &State),
+    (numbered_before, numbered_state): (bool, bool),
+    app_role: &AppRole,
+) -> Result<Plan, InstallError> {
     let held = before.held_path_indexes()?;
     let path_indexes = state.path_indexes.is_some().then_some(&held);
+    let numbered = !numbered_state || numbered_before;
     plan_for(
         before,
         &state.target,
         &state.retired(),
         app_role,
         path_indexes,
-        state.file_handles(),
+        (state.file_handles(), numbered),
     )
 }
 
+/// `(older_files, numbered_held)`: [`PlanInput::older_files`] and [`PlanInput::numbered_held`].
 fn plan_for(
     state: &State,
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
     path_indexes: Option<&BTreeSet<PathIndex>>,
-    older_files: bool,
+    (older_files, numbered_held): (bool, bool),
 ) -> Result<Plan, InstallError> {
     let catalog = state.catalog()?;
     zn_schema::plan(&PlanInput {
@@ -465,6 +506,7 @@ fn plan_for(
         app_role,
         path_indexes,
         older_files,
+        numbered_held,
     })
     .map_err(InstallError::Plan)
 }
@@ -476,18 +518,18 @@ async fn set_phase(m: &Migrator, id: i64, phase: ReleasePhase) -> Result<(), Ins
 }
 
 /// Applies the steps of `phase` in order; returns how many ran.
-async fn run(m: &Migrator, plan: &Plan, phase: Phase, retry: Retry) -> Result<usize, InstallError> {
+async fn run(m: &Migrator, plan: &Plan, phase: Phase, gate: &Gate) -> Result<usize, InstallError> {
     let mut ran = 0;
     for step in plan.steps.iter().filter(|s| s.phase == phase) {
-        if apply(m, step, retry).await? {
+        if apply(m, step, gate).await? {
             ran += 1;
         }
     }
     Ok(ran)
 }
 
-async fn apply(m: &Migrator, step: &Step, retry: Retry) -> Result<bool, InstallError> {
-    let retry = retry.for_step(!step.op.in_transaction());
+async fn apply(m: &Migrator, step: &Step, gate: &Gate) -> Result<bool, InstallError> {
+    let retry = gate.retry.for_step(!step.op.in_transaction());
     let mut tried = 0;
     loop {
         match m.apply_op(&step.op).await {
@@ -499,6 +541,11 @@ async fn apply(m: &Migrator, step: &Step, retry: Retry) -> Result<bool, InstallE
                 tried += 1;
             }
             Err(error) => {
+                if let Some(index) =
+                    numbered_index(&step.op).filter(|_| error.sqlstate() == Some(UNIQUE_VIOLATION))
+                {
+                    return Err(numbers_repeat(m, step, index, gate.statement).await);
+                }
                 return Err(InstallError::Db {
                     step: step.note(),
                     error,
@@ -552,9 +599,10 @@ fn serves_as_is(
 }
 
 /// The plan from the installed state to `target`, and whether it finishes a release an older
-/// framework left `expanding`: that one recorded no path indexes, so it is planned without them, as
-/// it was, and its hash matches; the next run adds them (docs/decisions.md section 5 "Indexes for
-/// declared paths").
+/// framework left `expanding`: one that recorded no path indexes is planned without them, as it
+/// was, and its hash matches; the next run adds them (docs/decisions.md section 5 "Indexes for
+/// declared paths"). The same for one recorded before the installed numbered fields' indexes were
+/// planned (7.17 part 4, #573).
 fn plan_toward(
     r: &Releases,
     target: &[Manifest],
@@ -565,15 +613,25 @@ fn plan_toward(
         .expanding
         .as_ref()
         .is_some_and(|(_, _, recorded)| recorded.path_indexes.is_none());
+    let older_numbered = r.expanding.is_some() && !r.numbered.expanding;
+    // Built when the settled release says they are not, unless an older framework's release resumes.
+    let numbered = r.numbered.settled || older_numbered;
     // A release a framework from before file references recorded resumes as it was planned.
     let older_files = r
         .expanding
         .as_ref()
         .is_some_and(|(_, _, recorded)| recorded.file_handles());
     let plan = if older {
-        plan_for(&r.state, target, retired, app_role, None, older_files)?
+        plan_for(
+            &r.state,
+            target,
+            retired,
+            app_role,
+            None,
+            (older_files, numbered),
+        )?
     } else {
-        plan_next(&r.state, target, retired, app_role, older_files)?
+        plan_next(&r.state, target, retired, app_role, (older_files, numbered))?
     };
     Ok((plan, older))
 }
@@ -924,6 +982,61 @@ impl PartialEq for RelaxSleep {
 
 #[cfg(feature = "test-clock")]
 impl Eq for RelaxSleep {}
+
+/// A plan that changes the database even with the same target: its path indexes change (a database
+/// installed before them gets them on the next run; docs/decisions.md section 5 "Indexes for
+/// declared paths"), its file handles move to references (7.8), or it builds a numbered field's
+/// unique index (7.17 part 4, #573).
+fn changes_alone(plan: &Plan) -> bool {
+    changes_path_indexes(plan) || builds_numbered_indexes(plan) || moves_file_handles(plan)
+}
+
+/// A plan that builds a numbered field's unique index: a new numbered field, or an installed one
+/// whose state does not say it holds its index (docs/decisions.md 7.17 part 4, #573).
+fn builds_numbered_indexes(plan: &Plan) -> bool {
+    plan.steps.iter().any(|s| numbered_index(&s.op).is_some())
+}
+
+/// The numbered field's unique index `op` builds, if it builds one.
+fn numbered_index(op: &DdlOp) -> Option<&PartialIndex> {
+    match op {
+        DdlOp::CreatePartialIndex(p) if matches!(p.filter, IndexFilter::Numbered { .. }) => Some(p),
+        _ => None,
+    }
+}
+
+/// `unique_violation`: a unique index build found a value twice.
+const UNIQUE_VIOLATION: &str = "23505";
+
+/// A numbered field's unique index whose build its rows refused (`23505`): the `INVALID` index
+/// the build left is dropped (a failure there is logged; the next run drops it before it builds
+/// again), the numbers held more than once are counted tenant by tenant, and the run stops with
+/// `ZN-H819`, which names the field and the count, never a value (docs/decisions.md 7.17 part 4,
+/// #573).
+async fn numbers_repeat(
+    m: &Migrator,
+    step: &Step,
+    index: &PartialIndex,
+    statement: zn_sql::partition::StatementLimit,
+) -> InstallError {
+    let drop = DdlOp::DropIndex {
+        name: index.index.name.clone(),
+    };
+    if let Err(error) = m.apply_op(&drop).await {
+        tracing::warn!(step = %step.note(), %error, "dropping the index a failed build left");
+    }
+    let count = match m.numbered_duplicates(index, statement).await {
+        Ok(n) => Some(n),
+        Err(error) => {
+            tracing::warn!(step = %step.note(), %error, "counting the numbers held twice");
+            None
+        }
+    };
+    InstallError::NumberedDuplicates {
+        field: step.subject.clone(),
+        count,
+    }
+}
 
 #[cfg(test)]
 mod tests {

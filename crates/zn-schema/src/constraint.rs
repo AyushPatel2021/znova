@@ -213,14 +213,20 @@ fn resolve(
 impl Planner<'_> {
     /// The unique index of every new numbered field: `(tenant_id, scope columns..., column)
     /// NULLS NOT DISTINCT WHERE column IS NOT NULL`, built concurrently, whole through the trash. A
-    /// field installed numbered keeps the index it was installed with; gaining or losing a sequence
-    /// on an installed field is refused (`ZN-H818`, `diff.rs`).
+    /// field installed numbered keeps the index it was installed with, unless the state does not
+    /// say the installed ones hold theirs (`numbered_held`, #573): then each installed numbered
+    /// field of the target gets the same step, which the executor skips where the index is built
+    /// and valid. Gaining or losing a sequence on an installed field is refused (`ZN-H818`,
+    /// `diff.rs`).
     pub(crate) fn sequences(&mut self) {
         let fields: Vec<_> = self
             .new
             .fields
             .iter()
-            .filter(|(key, e)| e.field.sequence.is_some() && !self.old.fields.contains_key(*key))
+            .filter(|(key, e)| {
+                e.field.sequence.is_some()
+                    && (!self.numbered_held || !self.old.fields.contains_key(*key))
+            })
             .map(|(k, e)| (k.clone(), e.clone()))
             .collect();
         for (key, entry) in fields {
@@ -257,7 +263,19 @@ impl Planner<'_> {
             else {
                 continue;
             };
-            let subject = format!("the numbers of {}", entry.field.name);
+            // An installed field's step names its model, which a duplicate found by the build
+            // reports (`ZN-H819`); a new field's keeps the subject its plans always had.
+            let installed = self.old.fields.contains_key(&key);
+            let (subject, reason) = match self.new.models.get(&key.model) {
+                Some(model) if installed => (
+                    format!("{}.{}", model.model.id, entry.field.name),
+                    "installed numbered field: its unique index where missing",
+                ),
+                _ => (
+                    format!("the numbers of {}", entry.field.name),
+                    "new numbered field",
+                ),
+            };
             if !self.take_relation(&name, subject.clone(), &module, &at) {
                 continue;
             }
@@ -274,7 +292,7 @@ impl Planner<'_> {
                 },
                 filter: IndexFilter::Numbered { column: col },
             });
-            self.step(Stage::Index, &table, op, &subject, "new numbered field");
+            self.step(Stage::Index, &table, op, &subject, reason);
         }
     }
 }

@@ -202,7 +202,9 @@ znova/
                                   `DbConfig::requests|jobs|install|check`), the per-tenant share,
                                   reconnect backoff and lane metrics in `db/lane.rs`), `control`
                                   (tenants, hosts; `control::migrator`: ledger, lock, the schema release, the tenants'
-                                  finished targets in `migrator/sync.rs`, the relaxed columns and
+                                  finished targets in `migrator/sync.rs`, the numbers a numbered
+                                  field's unique index refuses counted per tenant in
+                                  `migrator/numbered.rs`, the relaxed columns and
                                   their mark in `migrator/relaxed.rs` with `Db::read_trusting`
                                   sending a trusted page only on a leased scanner before an
                                   instant, `tests/relaxed.rs`; `control::changes`: the
@@ -350,7 +352,10 @@ znova/
                                   (`pages.rs`); the key of a run's target, so tenants already up to
                                   date are skipped (`sync.rs`); the columns a plan makes nullable
                                   recorded and waited for before `NOT NULL` goes (`apply.rs`,
-                                  `install-0007-relaxed`, `tests/relaxed.rs`)
+                                  `install-0007-relaxed`, `tests/relaxed.rs`); the unique index of a
+                                  field installed numbered before SQ1 built once, repeated numbers
+                                  refused with `ZN-H819` (`apply.rs`, `install-0008-numbered`,
+                                  `tests/numbered.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (`Loader`: trusted, or cut to the
                                   caller's reads, within the logic input limit while it reads), values between the database, columns and logic JSON, the
@@ -545,7 +550,8 @@ modules/<name>/
   .gen/                     never committed; only in the folder that holds modules: models.d.ts, the
                             typed registry `zn-types` writes from the built manifests (`pnpm typecheck`)
   views/
-    <name>.vue              a view: root <form-view|list-view|kanban-view|search-view model name>, our
+    <name>.vue              a view: root <form-view|list-view|board-view|search-view|...
+                            model name> (kinds: decisions 4.2), our
                             components + free HTML + Vue syntax; small <script setup>/<style scoped>
                             inline, large ones in <name>.ts / <name>.css beside it
     <name>_patch.vue        <patch view="<module>:<view>"> before/after/inside/replace/set/move/wrap/
@@ -693,7 +699,7 @@ installed, so users never pick one by hand.
 | Phase | Modules | What it proves |
 |---|---|---|
 | 1 | base, contacts, product | models, references, default views, security, import |
-| 2 | crm | kanban, activities, timeline, AI search on records |
+| 2 | crm | board, activities, timeline, AI search on records |
 | 3 | sales, invoicing, sales_invoicing | sequences, money, taxes, PDF reports, mail, bridges |
 | 4 | accounting, inventory_accounting | double entry, immutability, period locks, scale of journal lines |
 | 5 | inventory, sales_inventory, purchase, purchase_inventory | stock moves, valuation, high write volume |
@@ -1158,6 +1164,12 @@ dead job is kept; a kept job's enqueue
 idempotency key stays taken), ZN_JOBS_SWEEP_PAGE 1000
 (100..10000; rows one sweep job deletes per
 part, a full page enqueues a follow-up);
+ZN_JOBS_PAYLOAD_BYTES 65536
+(1024..1048576; the largest job payload as
+compact JSON, ZN-J712; applied once per
+process by the server's start and by `zn`
+commands that read these settings, another
+value later ZN-J731);
 job metrics, decisions 8 "Job and sandbox
 metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
 kinds labelled by name, the rest other),
@@ -1553,12 +1565,25 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   change fails at commit; a change of version or features alone is not seen) and one row per error code
   (`check_code_rows`: a code with two rows in `docs/error-codes.md` fails, as when parallel branches each took the
   next free code and the merge had no text conflict).
-- CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
-  that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
-  never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
-  run of a pull request, never of `main`, where each commit is its own concurrency group, so every merge
-  runs to the end and gets its verdict. `rust`, `perf` and `cargo-deny`
-  wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only; before the
+  A fourth, upper wall-clock bounds (`check_clock_bounds`; #61, #531, #571): in a member's `tests/`, an inline
+  `#[cfg(test)] mod` or a file of one, no `assert!` or `debug_assert!` holds a measured duration (`.elapsed()`,
+  `Instant::now() -`, `duration_since` but not since `UNIX_EPOCH`, or a name the same function took from one)
+  under a bound (`<`, `<=`, the mirrored `>`, a range's `contains`): prove the outcome, order or a count. A lower
+  bound and a `while` or `if` that gives up pass. Read from rustfmt's spacing. Known blind spots: a duration a
+  helper function or another statement's tuple hands over is not followed, and `tokio::time::timeout(d, fut).await?`
+  used as the proof of speed is not an `assert!`, so it passes. `CLOCK_BOUND_ALLOWED` holds the hang guards and
+  `CLOCK_BOUND_OPEN` the bounds from before the gate, each classed as a timeout proof or a speed assert (#612).
+  An entry is a function, the count of bounds it holds and a reason: one more is refused, one fewer is stale.
+  With `--base`, a `CLOCK_BOUND_OPEN` key or count that the base commit did not have fails: the list only shrinks.
+- CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
+  on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
+  job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
+  cancels the older run of a pull request, never of `main`, where each commit is its own concurrency group, so
+  every merge
+  runs to the end and gets its verdict. `rust`, `members`, `perf` and `cargo-deny`
+  wait for `repo`. `members` ("each member builds alone", not a required check) runs beside `rust`: it restores the
+  rust job's cargo cache, never saves it, and needs no Postgres or Node.
+  Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only; before the
   cargo save (and on every run, so a pull request proves it) `cargo clean --workspace` drops the members' own
   artifacts from `target/`, which a later run never reuses. The valgrind install has a step timeout and one more
   try. Every
@@ -1570,6 +1595,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`RUSTUP_TOOLCHAIN` overrides the file for editor components). The rust job starts Postgres in a step, not a
   service container: the image of `dev/compose.yaml` by the same digest, from Google's Docker Hub mirror first
   and Docker Hub second, three rounds with backoff, so one registry refusing pulls does not fail every PR.
+  Starting (in `rust` and `upgrade`) and restarting the container each get one more try, as Docker sometimes fails
+  to bind the port.
   It runs with the server flags of `dev/compose.yaml` (`pg_stat_statements` preloaded, which `answers.rs` reads).
   Its tests build in one step (`cargo test --frozen --no-run`) and run in the next under their own 14-minute
   `timeout-minutes`, inside the job's 26.
@@ -1587,8 +1614,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   scripts only from `[bans.build] allow-build-scripts` (every crate of both targets' graph with a `custom-build`
   target, listed from `cargo metadata --all-features --filter-platform <target>`, a reason beside each; setting
   the table also denies a native executable in any crate that runs at build time), sources, advisories. CI also runs fmt, clippy with
-  warnings as errors, each member's library checked alone (`cargo check -p <member> --lib`: features unify across
-  the workspace build, so a crate that builds only beside others fails), and tests against Postgres 18.
+  warnings as errors and tests against Postgres 18, and, in its own job (`members`), checks each member's library
+  alone (`cargo check -p <member> --lib`: features unify across the workspace build, so a crate that builds only
+  beside others fails).
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
   stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
   by every worktree), `git checkout -- <file>`, `checkout -f` and `git restore` without `--staged` (they drop every
@@ -1644,7 +1672,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `upgrade_gate.py gate` then seeds `spec/upgrade/seed.json` and the fixture module `spec/upgrade/fixture/` through
   the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
   may move on any release; a module whose manifest changed may move `MODULE_UPGRADE`'s columns, the audit head only
-  of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held), both releases serve (the held
+  of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held; a release
+  recorded with no module upgrade may move the relax mark to it, `RELEASE_RECORD`; the recorded releases are logged and
+  the newest must have `numbered_indexes` true), both releases serve (the held
   tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
   schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
   ones no path of the old release can write), and check 6 holds a framework table the head adds to the same rule

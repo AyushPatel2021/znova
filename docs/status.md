@@ -46,15 +46,17 @@ dependencies first, then P1 by risk, then speed and polish. Start every window f
   `docs/status-detail.md` under that heading, and the numbers stay because decisions and reviews cite them.
   Finished items are in `docs/status-history.md`.
 
+In flight (2026-12-24): #573, the unique index of a field installed numbered before SQ1, built by the next
+install run (`zn_schema_release.numbered_indexes`, `install-0008-numbered`), repeated numbers stopped with
+`ZN-H819` (decisions 7.17).
+
 The owner's standing order (2026-12-14: "whatever is best for speed and good in design"): each issue is its own
 pull request in the standard flow, with its docs in the same commit. One compiling Rust builder at a time with a
 TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22). Speed issues are measured
 before and after (statement counts, bench gate numbers, memory); a cache or a rewrite is never built on a guess.
 Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
-In flight (2026-12-24): #166 AUDIT-1's user writers (`user.create`, `user.roles`, `user.disable` and `user.enable`
-in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user writers)"), after its read model
-(decisions 7.7 "As built (AUDIT-1, the read model)"); `session.revoke` waits for a caller of `revoke_sessions`.
+In flight: nothing tracked here; open work is the P1 issue list.
 
 ## Owner preferences (standing)
 
@@ -154,9 +156,10 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-23 | read-only code review (nothing built or run; CI timings over 30 runs) | six areas: SQL and engine, server and auth, runtime and jobs, TypeScript SDK, CI and gates, docs and cross-crate security; re-check of the 2026-12-22 and 2026-12-21 items | about 60 findings, no P1 from an agent; four P1 ranked by the lead: three hardening fixes in progress and this design-consistency fold of decisions, error codes and status |
 | 2026-12-24 | measured (scratch database of 1M orders, 1M lines and 1M contacts plus 100 small tenants, auto_explain with ANALYZE and BUFFERS, pgbench on the audit append; bench gate, statement counts and CI timings over the last 100 runs) | three agents, each over two areas (the VM runs a few agents at once): SQL, engine and jobs; server, auth and runtime; TypeScript SDK, CI, docs and cross-crate security; re-check of the 2026-12-23 and 2026-12-22 items | about 27 findings, one P1: a next page on a multi-term order scanned every ref target (725-935 ms at 1M contacts, 2.0 ms with an outer limit; #534); filed: #531, #532, #534 to #536, #538; fixed since the last review: #464, #465, #466, #498, #501; default reads, rule paths and tenant isolation measured clean |
 | 2026-12-24b | read-only code review (nothing built or run; CI timings over 30 runs) | three agents, each over two areas: SQL, engine, jobs and install; server, auth and runtime; TypeScript SDK, CI, gates and docs; re-check of the 2026-12-24 and 2026-12-23 items (the keyset chain limit, the purge index, the lease burial bound and the audit drop read fixed in #541, #543, #547 and #548) | about 32 findings, no P1; filed: #561 to #567; fixed in this pass: three borrowed words renamed and banned (decisions 4 "Vocabulary"), the builder limit, pre-commit and e2e lines, the `jobs-0004-call-user` name; next measured review reads `zn_job__state__ix`'s use on a busy queue |
+| 2026-12-24c | measured (scratch database of 1M orders, 1M lines, 1M contacts, 1M audit rows and 1M jobs plus 100 small tenants, auto_explain with ANALYZE and BUFFERS; bench gate, statement counts and CI timings over the last 100 runs read from main) | three agents: SQL, engine, jobs and install; server, auth, runtime and files; TypeScript SDK, CI, docs and cross-crate security; re-check of the 2026-12-24b and 2026-12-24 items | about 28 findings, one P1: an equality path under the default order walks the order index (1.1 s at 1M orders, 1.1 ms with the order's terms in the path index; #383 widened); filed: #594 to #598; fixed since the last review: #534, #543, #547, #571, #572, #577; statement counts unchanged apart from new routes, benches inside their baselines |
 
-Next review: due by 2027-01-07, or after 15 more pull requests merged after this row's (#569), whichever comes first, before
-new builders start. Kind: measured (the kinds take turns; 2026-12-24b was a read-only code review); it also
+Next review: due by 2027-01-07, or after 15 more pull requests merged after this row's (#591), whichever comes first, before
+new builders start. Kind: read-only code review (the kinds take turns; 2026-12-24c was measured); it also
 re-checks the open items of the reviews before it.
 
 Hardening of 2026-12-24, one pull request: sign-in answers a failure count it cannot write like a wrong password
@@ -170,12 +173,12 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 
 | Routine | How often | Last done | Next due |
 |---|---|---|---|
-| RO1 Dependency and advisory scan (CI schedule, and every push to `main` since 2026-12-18) | daily | 2026-12-23 (last scheduled run 08:54 UTC, success; the cron runs 6 to 11 h late, the scans on every push to `main` cover the gap; started 2026-12-15, cron moved to 02:23 UTC on 2026-12-21) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without activity: re-enable it |
+| RO1 Dependency and advisory scan (CI schedule, and every push to `main` since 2026-12-18) | daily | 2026-12-24 (last scheduled run 09:00 UTC, success; the cron runs 6 to 11 h late, the scans on every push to `main` cover the gap; started 2026-12-15, cron moved to 02:23 UTC on 2026-12-21) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without activity: re-enable it |
 | RO8 Action and crate update pass (7-day cooldown) | weekly | 2026-12-24, actions and pnpm half (pnpm 12.29.0 to 12.30.1; the five actions on their latest releases, upload-artifact and download-artifact given their register rows; oxlint 1.99.0, oxlint-tsgolint 7.1.2000 and typescript 7.1.2 still inside the cooldown; `pnpm audit` clean). The crate half (the 44 updates past the cooldown) stays queued for a Rust builder | crates by 2026-12-27; actions and pnpm by 2026-12-31 |
 | RO2 Upgrade test gate, previous release to current, with data; a second run changes nothing | every pull request touching manifests, migrations, install | a CI job since 2026-12-24 (`upgrade`, decisions 5 "RO2 gate"), not yet a required check (owner question pending), so the merge flow watches it by name | every pull request the job runs on |
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches, the zn-build cache's `compile/` folders) | weekly | 2026-12-24 (disk 43 %; ten local agent branches already contained in `main` deleted; test templates and the gate databases left, builders were running; dev services re-created so the Postgres log rotation applies; no browser or profile left) | by 2026-12-31 |
 | RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days; the last scheduled scan (RO1) older than 36 h | weekly | 2026-12-23 (18 windows and 11 soft-limit wind-downs since 2026-12-19; no owner question over 7 days, no pull request over 3 days; 216 open issues, none over 7 days, 77 blocked; milestone Backend core 206 open, 17 closed; last scheduled scan 2026-12-23 07:48 UTC, success, under 36 h) | by 2026-12-30 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | 2026-12-24 (first run, read-only, two areas: server, auth, files and egress; SQL, engine, runtime, jobs and install; report kept in the private notes; hardening landed in #551 and #553, the rest queued) | by 2027-01-24, or before the first customer |
-| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-24 (#348: `check_repo.py` refuses tokio `test-util` in any manifest, a `Cargo.lock` that does not name each member's declared dependencies, and two rows for one error code; earlier gates listed in `docs/status-history.md`) | next time a lesson repeats; start by listing the lessons a script could catch |
+| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-24 (#348: `check_repo.py` refuses tokio `test-util` in any manifest, a `Cargo.lock` that does not name each member's declared dependencies, and two rows for one error code; 2026-12-25: an upper wall-clock bound asserted in a Rust test, with the older ones listed in `CLOCK_BOUND_OPEN` to be replaced (#612); earlier gates listed in `docs/status-history.md`) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
 | GitHub vulnerability alerts | on | 2026-12-14 | n/a |
