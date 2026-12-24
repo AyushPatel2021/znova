@@ -15630,7 +15630,9 @@ counts, the measured contention, the names of the functions and settings it adde
   does not). The migration's `CREATE OR REPLACE` of `zn_guard` (its verdict pattern widened to `ZNV07`) rewrites
   the function `sql-0002-guard` made; harmless, the earlier verdicts keep their meaning. A shipped update that
   would write a scope field or the series date of a record already numbered keeps the tenant's value (counted as
-  kept, as a value the tenant changed is), so a release never moves a numbered record into another series. (9) A `fast` field is drawn like a gapless one until SQ2 brings its blocks, which continue the same counter
+  kept, as a value the tenant changed is), so a release never moves a numbered record into another series.
+  The upgrade gate (RO2) lists `zn_tenant_sync.sync_sha256` in `VALUE_CHANGES` under `sql-0010-sequence-counter`:
+  zn-install's data half numbers shipped records now, its sources changed, so every tenant runs it once more. (9) A `fast` field is drawn like a gapless one until SQ2 brings its blocks, which continue the same counter
   row. Follow-ups, each named so nothing is lost: riding in the insert with the parents' `FOR KEY SHARE` (the
   wave-composed create); MO5 swapping `today()` for the tenant's zone; import pages (3.1) drawing per page with the
   kept values' period rule as a row error; the drawn number's `update` event for 7.14 runs (`ZN-E390`,
