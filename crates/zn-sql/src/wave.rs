@@ -4,7 +4,7 @@
 //!
 //! `zn_guard(bad int8[], verdict text, op int4, rule int4) RETURNS int4` raises `verdict` as the
 //! SQLSTATE when `bad` holds an id, with `{"op": op, "rule": rule, "ids": bad}` in `DETAIL`, and
-//! returns 0 otherwise. `verdict` must be one of ours (`ZNV01`-`ZNV06`, a class Postgres never
+//! returns 0 otherwise. `verdict` must be one of ours (`ZNV01`-`ZNV07`, a class Postgres never
 //! uses), so the function cannot be made to fake a server error such as a serialization failure
 //! or a terminated session. `SECURITY INVOKER` with the fixed search path, `EXECUTE` revoked from
 //! `PUBLIC` and granted to the application role only.
@@ -32,7 +32,7 @@ pub const GUARD_ARGS: [(&str, SqlType); 4] = [
 
 /// The body: refuses a verdict that is not ours, then raises when `bad` is not empty.
 const GUARD_BODY: &str = "BEGIN
-  IF verdict IS NULL OR verdict !~ '^ZNV0[1-6]$' THEN
+  IF verdict IS NULL OR verdict !~ '^ZNV0[1-7]$' THEN
     RAISE EXCEPTION 'zn_guard: % is not a verdict of ours', verdict;
   END IF;
   IF cardinality(bad) > 0 THEN

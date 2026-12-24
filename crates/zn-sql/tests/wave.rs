@@ -475,7 +475,7 @@ async fn zn_guard_refuses_a_verdict_not_ours_and_public_cannot_run_it() -> Resul
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    for verdict in ["40001", "57P01", "ZNV07", "ZNV0"] {
+    for verdict in ["40001", "57P01", "ZNV08", "ZNV0"] {
         let e = c
             .query_one("SELECT zn_guard('{}'::int8[], $1, 0, 0)", &[&verdict])
             .await

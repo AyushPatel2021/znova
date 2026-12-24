@@ -59,6 +59,7 @@ pub use prepared::CAPACITY as PREPARED_PER_READER;
 pub use read::{
     Counted, Deferred, Fit, Groups, Joined, Memory, NestedRow, NestedRows, ReadRow, ReadRows,
 };
+pub(crate) use tx::in_insert_order;
 pub use tx::{CommitWatch, Tx};
 
 // Appended: statements sent together (C4a).

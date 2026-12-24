@@ -58,10 +58,12 @@ pub enum Kind {
     /// Retention dropped a month of the chain (`zn maintain`): the record names the last dropped
     /// `seq` and hash, which the first kept record binds to (docs/decisions.md 7.7 "Drop records").
     AuditDrop,
+    /// A create kept numbers its caller gave to numbered fields (docs/decisions.md 7.17 part 5).
+    SequenceExplicit,
 }
 
 /// Every kind, the fixed label set of `zn_audit_writes_total{kind}` (rule 20).
-pub const KINDS: [Kind; 15] = [
+pub const KINDS: [Kind; 16] = [
     Kind::PasswordSet,
     Kind::PasswordReset,
     Kind::SessionRevoke,
@@ -77,6 +79,7 @@ pub const KINDS: [Kind; 15] = [
     Kind::TenantHoldRelease,
     Kind::ModuleInstall,
     Kind::AuditDrop,
+    Kind::SequenceExplicit,
 ];
 
 impl Kind {
@@ -99,6 +102,7 @@ impl Kind {
             Self::TenantHoldRelease => "tenant.hold_release",
             Self::ModuleInstall => "module.install",
             Self::AuditDrop => "audit.drop",
+            Self::SequenceExplicit => "sequence.explicit",
         }
     }
 }
@@ -471,6 +475,61 @@ impl Body {
             detail,
         )
     }
+
+    // ── Numbers given on a create | docs/decisions.md 7.17 part 5 ──
+
+    /// The numbers the user `actor` gave to numbered fields on one write (`sequence.explicit`, one
+    /// record per write, never one per row), through `via`: about the first field's model, with per
+    /// field its model, its name, the records (`ids` as runs `[first, last]`, ascending, so a create
+    /// of consecutive records stays two numbers long) and how many given numbers match the format
+    /// (`kept`: each raises its series' counter past it when the counter is below; one that does not
+    /// match is kept as given and moves none).
+    ///
+    /// # Errors
+    /// `ZN-A562`: no field, a field without records, a model or field that is no framework name, a
+    /// record id below 1, or as [`Body::new`].
+    pub fn sequence_explicit(
+        actor: Option<i64>,
+        via: Via,
+        given: &[GivenNumbers<'_>],
+    ) -> Result<Self, AuditError> {
+        let Some(first) = given.first() else {
+            return Err(AuditError::Body(
+                "a sequence.explicit record names a field".to_owned(),
+            ));
+        };
+        let mut fields = Vec::with_capacity(given.len());
+        for g in given {
+            if !framework_name(g.model, MODEL_CHARS_MAX, b"_:")
+                || !framework_name(g.field, MODEL_CHARS_MAX, b"_")
+            {
+                return Err(AuditError::Body(format!(
+                    "{:?} {:?} is no model and field for a sequence record",
+                    g.model, g.field
+                )));
+            }
+            if g.ids.is_empty() || g.ids.iter().any(|id| *id < 1) {
+                return Err(AuditError::Body(
+                    "a sequence record names its records, each an id from 1".to_owned(),
+                ));
+            }
+            let mut field = Map::new();
+            field.insert("field".to_owned(), Json::from(g.field));
+            field.insert("ids".to_owned(), runs(g.ids));
+            field.insert("kept".to_owned(), Json::from(g.kept));
+            field.insert("model".to_owned(), Json::from(g.model));
+            fields.push(Json::Object(field));
+        }
+        let mut detail = Map::new();
+        detail.insert("fields".to_owned(), Json::Array(fields));
+        Self::new(
+            Kind::SequenceExplicit,
+            actor,
+            via,
+            Some(first.model),
+            detail,
+        )
+    }
 }
 
 /// `text` is 1 to `max` characters of lowercase letters, digits and `extra`.
@@ -614,4 +673,38 @@ pub fn body_error(e: &DbError) -> Option<AuditError> {
         ) => Some(AuditError::NoPartition),
         _ => None,
     }
+}
+
+// ── Numbers given on a create | docs/decisions.md 7.17 part 5 ──
+
+/// One numbered field's numbers a write kept as given ([`Body::sequence_explicit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GivenNumbers<'a> {
+    /// The model's name (`<module>:<model>`).
+    pub model: &'a str,
+    /// The numbered field's name.
+    pub field: &'a str,
+    /// The records that gave a number, in any order.
+    pub ids: &'a [i64],
+    /// How many of the given numbers match the field's format.
+    pub kept: usize,
+}
+
+/// `ids` as ascending runs `[first, last]`, each id once.
+fn runs(ids: &[i64]) -> Json {
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    for id in sorted {
+        match out.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(id) => *last = id,
+            _ => out.push((id, id)),
+        }
+    }
+    Json::Array(
+        out.into_iter()
+            .map(|(a, b)| Json::Array(vec![Json::from(a), Json::from(b)]))
+            .collect(),
+    )
 }
