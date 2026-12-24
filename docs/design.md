@@ -1,114 +1,68 @@
 # Design direction
 
-The owner's vision for the client (2026-11-20). Not a spec: each flow is designed when its turn comes,
-starting from inspiration the owner brings, and prototyped in Open Design before it is built. Our own
-components, layout and motion; built for speed first (see `decisions.md` section 4).
+What the client should be, and what the framework must provide for it. The screens themselves are designed and
+tried out in the owner's design prototype (plain HTML, CSS and JavaScript, desktop and phone), a private folder
+next to this repository and not part of it. This file is not a spec: it keeps the direction, the parts of the
+prototype the backend depends on, and the needs that still wait for a decision. Decisions go to `decisions.md`
+(section 4 for views and the client, 4.1 for screen parts and load priority); the client is built after the
+backend milestone (`status.md`).
 
-## Desktop: the home screen
+## The client today (as prototyped)
 
-- A **live wallpaper** under **liquid-glass** surfaces (translucent, blurred, layered panes).
-- The wallpaper carries ambient widgets first: a **greeting**, a **clock**, and similar glanceable
-  information.
-- A **dock** at the bottom with the apps, in the spirit of a desktop operating system's app bar:
-  glass, icons that **magnify smoothly on hover** (the neighbours grow too, with a fluid curve), running
-  indicators, and a separator before utility items.
-- The dock is **configurable per user**: pin and unpin apps, drag to reorder. Unpinned apps stay
-  reachable from the app drawer.
-- Glanceable **widgets** on the wallpaper (glass cards, user-arrangeable): for example weather, an analog
-  clock, a month calendar with today marked, and a ring chart of a few personal goals or figures.
-- Reference for the overall feel (owner, 2026-11-21): a web-based desktop with widgets and a magnifying
-  dock, as in the open-source "thanas-os" project. Feel only; our own design and code.
-
-## Navigation: apps, menus and submenus
-
-- An **app drawer button** (a "show apps" grid icon, at the end of the dock) opens the launcher as a
-  **full-screen panel**, in the spirit of desktop Linux launchers. The search field is focused at once,
-  so the user just types.
-- Without a query: **thumbnails of the open tabs** across the top (like a desktop's overview of open
-  windows), then the **app grid**, paged, with folders for grouped apps.
-- With a query: the matching **apps in one row** at the top, and below them **one result section per
-  app**: each section shows the app's icon and name, a "N more" count, and its best matches (its menus,
-  records and actions), like a desktop's search providers. Arrow keys move through apps and results;
-  Enter opens.
-- **Top bar** (owner, 2026-11-21): a thin glass bar. Left: the **company logo**, then Home / Apps /
-  Workspace. Right: search, theme, notifications, the user's avatar, status and date.
-- **App menus live in the tab, not the top bar.** A desktop-style global app menu would keep changing as
-  the user switches tabs and feel detached from the work. Instead each open app is a glass **app window**
-  whose header carries its own menu as tabs (for example Dashboard, Quotations, Orders, `+`), with the
-  submenus in a slim left sidebar inside that window. The top bar stays the same everywhere.
-- The app drawer can also show **categories** (All apps, Productivity, Business, Development, ...)
-  in a left column, the app grid in the middle and a **detail pane** on the right for the selected app
-  (description, Open, quick actions such as "New quotation"): glass, in the spirit of a desktop Linux
-  launcher.
-- Concept reference (owner, 2026-11-21): a purple/violet dusk landscape wallpaper; the greeting and a
-  large clock centred, with weather, today's events and a quote as small glass chips below; a
-  "Search anything" field with a keyboard shortcut hint under them; the dock centred at the bottom.
-
-## Tabs
-
-- **Browser-like tabs** (a browser's tab strip): any record, list or model view can stay open in its own
-  tab; a new tab can go to any app or record. Opening something "in a new tab" works everywhere
-  (middle-click, Ctrl/Cmd+click, or a menu entry), so several pieces of work stay open side by side.
-- An **overview of open tabs**, like a desktop's view of all open windows, shows every tab as a live
-  thumbnail to jump between them (also at the top of the app drawer). Two candidate styles from the
-  owner (2026-11-21), to try both in the prototype:
-  - a **glass strip that slides down from the top edge** with a row of small tab thumbnails over the
-    dimmed workspace;
-  - a **full overview** in the spirit of a desktop Linux activities view: a search field on top, large
-    live previews of every tab side by side, each with its app's icon badged on it.
-
-## Home screen v2 (owner feedback, 2026-11-21): build this next
-
-The first prototype looked cheap: misaligned, poor hover effects, cluttered. The home must be **clean and
-premium**, matching the owner's reference concept (top screen): nothing but the essentials.
-
-- **Wallpaper:** a real image, generated by the owner with AI from the prompt in this section (purple
-  dusk, snowy mountains, a mirror lake), stored in `design/desktop/assets/wallpapers/`. A subtle CSS
-  light/mist motion may sit on top. A still image stays the fallback and the reduced-motion version.
-- **Top bar:** true liquid glass, transparent like a desktop OS menu bar (backdrop blur and saturation, a
-  hairline edge, no solid fill). Left: logo, Home / Apps / Workspace. Right: **only the profile
-  avatar**. No search field and no clock in the top bar.
-- **Centre:** the greeting and a large clock inside one soft glass panel, centred, perfectly aligned.
-  - The greeting is time-based ("Good morning/afternoon/evening, <name>!") and enters with a slide/blur
-    text animation.
-  - The clock uses **rolling digits**: big thin numerals; each changing digit rolls up smoothly;
-    seconds smaller beside the minutes, live.
-  - The date sits under the clock.
-- **Chips:** three glass chips in one row under the panel: weather, "N events today", a short quote.
-- **Search:** one wide glass "Search anything" field with a Ctrl/Cmd+K hint, under the chips.
-- **Dock:** centred at the bottom; **every app icon redesigned** as premium liquid-glass tiles (glossy
-  squircles with depth, a soft inner highlight and coloured glass), magnifying smoothly on hover.
-- **No widgets on screen.** Widgets come later; "Add widget" lives in a **right-click desktop menu**
-  (glass context menu: Add widget, Change wallpaper, Display settings).
-- **Quality bar:** consistent spacing scale and alignment grid, refined hover/press states (no cheap
-  scale jumps or harsh shadows), 60 fps.
-
-Wallpaper prompt for the owner's AI image generator:
-> Ultra-detailed 16:9 desktop wallpaper, 5120x2880. A calm alpine lake at dusk, perfectly still water
-> mirroring snow-capped mountain ridges. Sky in soft violet, lavender and warm pink, with a few thin
-> glowing clouds near the horizon, the last light catching the peaks. Gentle haze in the valleys.
-> Photorealistic, cinematic, no people, no buildings, no text, no logos, no watermark. Darker,
-> uncluttered centre area so white text stays readable; slightly deeper tones at the bottom for a dock.
+- **Home:** a wallpaper under translucent glass surfaces, a greeting with a clock, and a dock of pinned apps
+  (pin, unpin, reorder per user). The top bar is the same everywhere: company, navigation, search, theme,
+  notifications, the user.
+- **Apps page:** every app in a paged grid with folders (groups) the user arranges; one search box finds apps,
+  menus, records and actions, one section per app, keyboard first.
+- **App windows and tabs:** each open app carries its own menus as tabs inside its window, never in the top bar.
+  Any list, record or view can stay open in its own tab, with an overview of open tabs to jump between them.
+- **Records:** a record screen is a main view plus parts beside it (timeline, assistant, related lists, insights,
+  preview) that the user opens, docks, resizes or folds to a strip on an edge. Smart buttons in the header show a
+  count of linked records and preview the latest few on hover. Previous and next walk the list the record was
+  opened from.
+- **Lists:** inline editing with the same field kit as forms, a filter panel (filters, group by, saved views), a
+  custom filter dialog with nested groups (each matching all or any), and group by on dates by year, quarter,
+  month, week or day.
+- **Phone:** the same app as one column: the record as a sheet whose header scrolls away, swiping sideways
+  between records, pickers as bottom sheets above the keyboard, and the list loaded before the side parts.
+- **Feel:** fast first (decisions 4.1, rule 20), our own components, motion and tokens, light and dark, keyboard
+  shortcuts everywhere and rebindable per user.
 
 ## Workspace: movable panes
 
-- Inside a record, the parts of the screen are **panes the user can rearrange**, like a coding
-  environment where problem, editor and assistant panels are dragged, resized and docked anywhere.
-- This applies to form sections, the **record timeline** (messages and activity), the AI assistant and
-  related lists, so forms stop being one fixed layout and each user can shape their own.
-- **Edge docking:** dragging a pane close to a side of the screen turns it into a collapsed **side
-  slide** on that edge. It takes no space until opened, then slides over the content.
-- Layouts are saved per user (and can be shared as defaults), so the arrangement persists.
+- The parts of a record screen are panes the user rearranges: dragged, resized, docked on any side, or folded to
+  a strip that takes no room until opened.
+- This applies to the record timeline, the AI assistant, related lists and other parts, so a form is not one
+  fixed layout and each user shapes their own.
+- Layouts are saved per user and can be shared as defaults. A layout names parts by their stable ids, so it
+  survives module upgrades (decisions 4.1).
 
-## Implications for the framework (backend work already planned for)
+## What the framework must provide
 
-- Views are `.vue` files on our components (decisions 4 "Views"); every element has a stable id
-  (explicit or automatic), so a user layout can reference sections and panes by id and survive module
-  upgrades.
-- Per-user layout and tab state needs storage (a user-preferences model in `base`).
-- The record timeline, AI assistant and related lists are independent panes fed by their own APIs, not
-  parts of one form response.
-- Launcher search needs a **search-provider API**: one query fans out to every app that opts in (the
-  `commands` registry plus the `search` capability), each returning its best menus, records and actions
-  with a total count, within a time budget, permission-checked like every other read.
-- Pinned dock apps, widget layout and wallpaper are user preferences stored in `base`.
+Already designed (see the decision named):
+
+- Views are `.vue` files on our components (decisions 4 "Views are Vue single files"); every element has a stable id, explicit or
+  automatic, so user layouts and patches name sections and panes by id.
+- Screen parts with their own views, their own reads and a load priority (decisions 4.1).
+- Per-user layout, dock, tabs and wallpaper in the user preference record in `base` (decisions 4.1).
+- The record timeline, the AI assistant and related lists are independent parts fed by their own reads, never
+  part of one form answer.
+- The launcher's **search-provider API**: one query fans out to every app that opts in (the `commands` registry
+  plus the `search` capability), each returning its best menus, records and actions with a total count, within a
+  time budget, permission-checked like every other read (decisions 7.21).
+
+Needed by the prototype, not decided yet (each gets its design in `decisions.md` when the client work starts):
+
+- **Saved views:** filters, group by, sort and columns saved per user, starred, and shared with the company by
+  their owner; a shared view is read-only for others.
+- **Filters as data:** the custom filter's nested groups and its rules per field type (between, is in, is set,
+  contains) map onto the query model's filter; date group by intervals map onto the read's grouping.
+- **Smart buttons:** a capped count per linked model in the record's read, and the latest few linked records on
+  demand, through the one access path.
+- **Record pager:** previous and next in the order of the list the record came from, as keyset reads, never by
+  loading the whole list.
+- **Key bindings:** module defaults per action, a user's own bindings stored in their preferences, conflicts
+  refused.
+- **Tenant settings over user preferences:** an admin can lock a preference for everyone (the wallpaper first);
+  a locked preference is not offered to members at all.
+- **Notifications:** sticky or timed, with their time shown, fed by the realtime plans (decisions 12).

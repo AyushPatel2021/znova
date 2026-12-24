@@ -905,6 +905,18 @@ only wake a worker sooner.
   follow the rules of every logic path (no secrets, no files). Cron is our own five-field grammar in
   UTC (`zn_engine::cron`: `*`, `n`, `a-b`, lists and `/step`; no names or macros; both day fields
   restricted means either matches), so no dependency; a tenant time zone for schedules is a follow-up.
+  - *As built, the run role is the module's own* (2026-12-24, hardening). `ZN-E190` also refuses a `run_as`
+    that belongs to another module, a module in `depends` included (the registry, `own_run_role`), as
+    2.3 D3 and 7.14 already say of every run role; a module that needs another module's rights declares its
+    own role implying it (a sales role implying `contacts:user` to read customers stays the pattern). And it
+    refuses a run role that, with every role it implies, may create, update or delete the principal's user
+    or role records (`check::schedules::manages_principals`): the run is unattended and writing a user's
+    roles is an administrator's act (7.9), so through `implies` a module's own role could otherwise lend
+    its logic an administrator's rights in every tenant. The write scope is compiled as the run compiles it
+    (`Ctx::role_run`, no user), so a write narrowed to the user's own record (`id = $ctx user`) meets
+    nothing and is allowed; any other write on users or roles is refused, reading them stays allowed. 7.16's
+    `ZN-E423` keeps its place for the other run roles (calls, triggers, inbound) when they are built; they
+    take the same two checks.
 - **"Batch reads in schedules" (2.1) are declarative:** the host, not the logic, reads. With a `model`
   the job selects the ids the role may read that match `filter`, a page of up to 1,000 by ascending
   id, loads `id` plus `reads` through the role's read scope (`zn_logic::load`), calls the function in
