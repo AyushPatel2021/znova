@@ -429,3 +429,15 @@ disagrees with the order above, the order above wins.
 | RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
 | RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`); 2026-12-17 (`.githooks/pre-push` with `tools/push_crates.py`: clippy over the changed members and their direct dependents before every push, after two red CI runs from pushing before clippy); 2026-12-18 (#79: the pre-commit hook and `check_repo.py --self-test` clear git's repository variables, `GIT_REPO_VARS`, after a self-test's temporary repositories committed over a branch and set `core.bare`; #84: the secrets-in-Debug gate covers key material, URLs and tuple structs); 2026-12-19 (CI checks each member's library alone, after #71's `tokio::join!` built only through feature unification; measured 152 s warm and 223 s cold on 2 cores, all 15 members pass); 2026-12-20 (`.githooks/pre-commit` rebuilds the dists when SDK or module sources are staged and fails on an unstaged dist change: a stale dist was pushed twice; the guard's rule 5 refuses a leftover temporary debug mark in a comment, after one reached a pushed commit) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
+
+## Work queue: finished in-flight lines (moved from status.md)
+
+Done 2026-12-25: #166 closed by #582 and #616; `session.revoke` and the audit writes metric moved to #618.
+VK8 merged in #611.
+
+In flight (2026-12-24): #166 AUDIT-1's user writers (`user.create`, `user.roles`, `user.disable` and `user.enable`
+in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user writers)"), after its read model
+(decisions 7.7 "As built (AUDIT-1, the read model)"); `session.revoke` waits for a caller of `revoke_sessions`.
+
+View kinds (decisions 4.2), one issue per part: VK8 the layout store contract in base (`modules/base/lib/layout.ts`,
+base 0.4.0; decisions 4.2 part 8 "As built (#607)").

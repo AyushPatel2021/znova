@@ -52,9 +52,7 @@ TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-2
 before and after (statement counts, bench gate numbers, memory); a cache or a rewrite is never built on a guess.
 Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
-In flight (2026-12-24): #166 AUDIT-1's user writers (`user.create`, `user.roles`, `user.disable` and `user.enable`
-in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user writers)"), after its read model
-(decisions 7.7 "As built (AUDIT-1, the read model)"); `session.revoke` waits for a caller of `revoke_sessions`.
+In flight: nothing tracked here; open work is the P1 issue list.
 
 ## Owner preferences (standing)
 
@@ -177,6 +175,6 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches, the zn-build cache's `compile/` folders) | weekly | 2026-12-24 (disk 43 %; ten local agent branches already contained in `main` deleted; test templates and the gate databases left, builders were running; dev services re-created so the Postgres log rotation applies; no browser or profile left) | by 2026-12-31 |
 | RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days; the last scheduled scan (RO1) older than 36 h | weekly | 2026-12-23 (18 windows and 11 soft-limit wind-downs since 2026-12-19; no owner question over 7 days, no pull request over 3 days; 216 open issues, none over 7 days, 77 blocked; milestone Backend core 206 open, 17 closed; last scheduled scan 2026-12-23 07:48 UTC, success, under 36 h) | by 2026-12-30 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | 2026-12-24 (first run, read-only, two areas: server, auth, files and egress; SQL, engine, runtime, jobs and install; report kept in the private notes; hardening landed in #551 and #553, the rest queued) | by 2027-01-24, or before the first customer |
-| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-24 (#348: `check_repo.py` refuses tokio `test-util` in any manifest, a `Cargo.lock` that does not name each member's declared dependencies, and two rows for one error code; earlier gates listed in `docs/status-history.md`) | next time a lesson repeats; start by listing the lessons a script could catch |
+| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-24 (#348: `check_repo.py` refuses tokio `test-util` in any manifest, a `Cargo.lock` that does not name each member's declared dependencies, and two rows for one error code; 2026-12-25: an upper wall-clock bound asserted in a Rust test, with the older ones listed in `CLOCK_BOUND_OPEN` to be replaced (#612); earlier gates listed in `docs/status-history.md`) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
 | GitHub vulnerability alerts | on | 2026-12-14 | n/a |
