@@ -1531,7 +1531,8 @@ a finished item moves to `docs/status-history.md`.
       patches, typed checks, the installation-wide check) behind `zn check` with `ZN-E495`-`ZN-E499`; the
       manifest's `reports`, `partials`, `patches`, the mail's `html`, `css`, `text` and `customize`, and
       `capabilities.brand`; the SDK's `report()` and the template files read by zn-build; base's public
-      partials `base:address` and `base:signature` and the brand fields; the example report `sales:quotation`.
+      partials `base:address` and `base:signature` and the brand fields; the example report `sales:quotation`;
+      the shared vectors `spec/vectors/template.json`.
 
 ## Next 49: Usage metering
 

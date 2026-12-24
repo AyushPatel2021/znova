@@ -5006,7 +5006,8 @@ measured unless marked as a guess.
     mail uses the codes reserved for its branch, `ZN-E300`-`E309` and `ZN-M105`-`M108`, in place of the
     design's draft E280-E289, which stay free):
     - Layout: `mail/<name>/<name>.ts` exports exactly one `mail("<module>:<name>", {...})`, beside
-      `<name>.html` and `<name>.css`, an optional `<name>.test.ts` and nothing else (ZN-M106);
+      `<name>.html` and `<name>.css`, an optional `<name>.txt` (a text part written by hand, 7.24), an
+      optional `<name>.test.ts` and nothing else (ZN-M106);
       `mailboxes.ts` exports `mailbox(...)` results (ZN-M107). A role name without a module is the
       module's own. The sandbox loads the mail files like model files and the build checks again that
       every folder gave its definition.
@@ -5015,9 +5016,11 @@ measured unless marked as a guess.
       `campaign`, paired with one and many), `to` (1 to 10 paths ending in `email` fields), optional
       `language`, `company` and `from` (`company`, the default and left out, `user` or `{ path }`),
       `replies` (`anyone` or `recipients`), `roles` (at least one), `extra` (roles that may add their
-      own addresses, transactional only), `subject` with `{path}` slots each listed in `reads`,
-      `data` (an exported function), `list` (campaign only), `expires_s` and `timeline`, and `ai`
-      (`confirm` or `never`; campaigns `never`). A mailbox holds id, label, help, model, `role` (its
+      own addresses, transactional only), `subject` (a text template with `{path}` slots, 7.24 part 3;
+      its paths need no listing), `reads` (what `data` needs), `data` (an exported function), `list` (campaign only), `expires_s` and `timeline`, and `ai`
+      (`confirm` or `never`; campaigns `never`), then `customize` (roles that may save a tenant's
+      override), `html`, `css` and `text` (the files' texts, written by the build, 7.24 "As built"). A
+      mailbox holds id, label, help, model, `role` (its
       functions run as that role, never as a user), `accept` (`anyone`, the default, `known` or
       `aligned`), `create`, `reply`, `acknowledge` (a transactional mail on the same model) and
       `writes` (sorted, at least one). `capabilities.timeline` is an object `{ post?, internal? }` of
@@ -5052,7 +5055,8 @@ measured unless marked as a guess.
       rule of 72 hours; the rule stands, because a message still undelivered after three days (a quote,
       a reset link) is stale by the time it arrives.
     - `zn check`: E300 paths (resolved as the module sees them, at most 4 steps, ending in the right
-      kind, never a secret, every subject slot read, at most 64 reads), E301 shape, E302 expiry, E303 a
+      kind, never a secret, at most 64 reads; the subject and the body are templates, ZN-E495-ZN-E499
+      since TP0), E301 shape, E302 expiry, E303 a
       model or role unknown or not visible (mails, mailboxes, timeline roles), E304 `sends`, E305
       `sends` against the AI mode, E306 mailboxes (writes stored, non-computed, non-file fields, the
       role may create, and update when `reply` is set, the acknowledgement fits), E308 (a warning: no
@@ -19370,8 +19374,9 @@ mail, its text part and its preview never disagree, and each writer has one esca
   applies, else `422 ZN-H911` names the path. Reason: an override is text other people's mails and prints carry, so
   its author must not place a field there that the author could never read; at render each reader's own rights still
   apply (part 9). A tenant holds at most `ZN_TEMPLATE_OVERRIDES_PER_TENANT` overrides (`409 ZN-H913`).
-- Every template file is in the module's contents list and hashed (7.16); the build copies it into `dist/` like the
-  other files; TypeScript never parses a template, so there is one parser.
+- Every template file is in the module's contents list and hashed (7.16); the build writes its text into
+  `dist/manifest.json` (TP0, see "As built": the manifest is the one artifact `zn check`, the registry, the install and
+  the upgrade gate carry and hash); TypeScript never parses a template, so there is one parser.
 
 **4. The template language.**
 
@@ -19818,6 +19823,50 @@ report run failed: a part of one row still past a worker limit, or the worker cr
 **As built.** Each build pull request records here what it settled where this design left room (measured numbers,
 the font, the OS layer, the exact statement counts, the names of the functions and settings it added), as 7.6 and 7.7
 do.
+
+- TP0 (#478), the contract:
+  - `zn-template` has no dependency: `markup` (the strict reader: no doctype, CDATA or processing instruction,
+    lowercase names, quoted unique attributes, the five named entities and numeric ones, no control, bidi or
+    noncharacter, no byte order mark; `<` is allowed inside a quoted attribute value, which is never markup), `expr`
+    (the grammar of part 4 and its 15 functions), `css` (the mail allowlist: 43 properties, `rgb`, `rgba` and
+    `var()` of the three brand variables `--z-brand-color`, `--z-brand-accent`, `--z-brand-muted` only), `url` (the
+    static link schemes `https`, `http`, `mailto`, `tel`, `cid` after the WHATWG preprocessing steps; relative and
+    protocol-relative links refused; TP2 replaces it with the `url` crate's parse), `slots`, `tree` (the allowlists
+    per output kind and the checked tree), `patch`, `types` (the typed checks against the manifest through a
+    `Schema` trait, which zn-engine's `check::templates` implements over the registry), `set` (every template of an
+    installation at once: parse, apply patches in source order, check merged trees) and `limits`.
+  - The template files travel as text inside `dist/manifest.json`: the mail's `html`, `css` and `text`, the report's
+    `layout` and `assets` (the file names of `assets/`, sorted), and top-level `partials` and `patches`
+    (`{id, source}`), all written by zn-build from the real folder (`template-files.ts`, which also refuses a file
+    over `MAX_TEMPLATE_BYTES` or `MAX_CSS_BYTES`, not UTF-8 or with a byte order mark, `ZN-E495`); a sandbox
+    reporting `partials` or `patches` is refused. Reason: `zn check`, the registry, the install and the upgrade gate
+    already read, carry and hash the manifest; separate files in `dist/` would need a second reader on each path.
+    The asset bytes are not in the manifest: TP1 reads and sniffs them (7.8) when the worker first embeds one.
+  - The text part `<name>.txt` uses the template markup of kind `text`: template elements only (`z-field`,
+    `z-block`, `z-group`, loops with `z-limit` and `z-more`), no HTML element.
+  - Patch operations are elements: `<z-patch template="<id>">` holding `<z-before>`, `<z-after>`, `<z-inside
+    at="first|last">`, `<z-replace>` and `<z-hide>`, each with `block="<name>"`; a patch applies to a template of a
+    module its own module sees, in the modules' dependency order.
+  - Report classes are a fixed list until the design pass adds report CSS: `amount center heading label lead muted
+    note number right small strong subtitle title total value`. `z-columns count` is 2 to 4, `z-spacer height` 1 to
+    500 mm, `z-page margin` 0 to 100 mm.
+  - `data.*` paths are typed as any value until a data function declares its shape.
+  - A partial is checked as kind `shared` and then fitted to each includer's kind; its paths count against its own
+    `MAX_TEMPLATE_PATHS`, not the includer's. A partial whose file does not read, or rooted at no model, is reported
+    once at its file, and an include of it is not reported again.
+  - A report with `reads` and no `data` is refused (`ZN-E499`); a mail with `reads` and no `data` is not yet (the
+    existing mails' `reads` stay valid until N1 composes the read).
+  - Partial ids and the `partials/` folder use `ZN-E497`, patch ids and the `patches/` folder `ZN-E498`, the report
+    definition and folder `ZN-E499`; zn-build raises the same codes for the folders and `report(...)`.
+  - The SDK's `subjectSlots` and zn-template's `slots` read one grammar, and zn-build's asset-name rule equals
+    `tree::is_asset_name`: both are pinned by `spec/vectors/template.json`, which also holds markup cases zn-template
+    reads alone. The SDK's copies of `MAX_TEMPLATE_BYTES`, `MAX_CSS_BYTES`, `MAX_SUBJECT_CHARS` and
+    `MAX_FILENAME_BYTES` (`template-limits.ts`) are compared with `limits.rs` by its tests.
+  - Base ships `base:address` (of `base:company`) and `base:signature` (of `base:user`), both public; `base:lines`,
+    `base:totals` and `base:notes` wait for a base model to root at (lines and totals belong to the modules that
+    have them). The company model declares `capabilities.brand` over its new `logo` (file), `color` and `accent`
+    (string, max 7) fields; the colours' hex form is checked by the writer at render (TP2, `ZN-H917`). The spec
+    example `base` ships `base:address` too, which the example report `sales:quotation` includes.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

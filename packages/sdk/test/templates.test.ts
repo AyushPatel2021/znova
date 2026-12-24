@@ -10,11 +10,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { report } from "../src/index.ts";
+import { subjectSlots } from "../src/mail.ts";
 import { SchemaSet } from "../src/json-schema.ts";
 import { MAX_REPORT_READS, type ReportDef } from "../src/report.ts";
-import { MAX_REPORT_ASSETS, reportFolders, templateFolder } from "../src/template-files.ts";
+import { MAX_REPORT_ASSETS, reportAssets, reportFolders, templateFolder } from "../src/template-files.ts";
 import { MAX_CSS_BYTES, MAX_FILENAME_BYTES, MAX_SUBJECT_CHARS, MAX_TEMPLATE_BYTES } from "../src/template-limits.ts";
-import { build, MODULE_TS, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
+import { build, MODULE_TS, readJson, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 const SHEET: ReportDef = {
   label: "Lead sheet",
@@ -319,3 +320,31 @@ test("the SDK's template limits equal zn-template's", () => {
   assert.equal(MAX_FILENAME_BYTES, rust("MAX_FILENAME_BYTES"));
   assert.equal(MAX_REPORT_READS, 64, "one read loads at most 64 paths (zn-engine MAX_LOGIC_PATHS)");
 });
+
+// ── The shared vectors (spec/vectors/template.json), which zn-template's tests read too ──
+
+interface Vectors {
+  readonly slots: readonly { readonly text: string; readonly slots: readonly string[] | null }[];
+  readonly assets: readonly { readonly name: string; readonly ok: boolean }[];
+}
+
+const VECTORS = readJson(join(SPEC, "vectors", "template.json")) as Vectors;
+
+test("subject and file name slots follow the shared vectors", () => {
+  assert.ok(VECTORS.slots.length >= 20);
+  for (const { text, slots } of VECTORS.slots) {
+    if (slots === null) assert.throws(() => subjectSlots(text), /subject/, text);
+    else assert.deepEqual(subjectSlots(text), slots, text);
+  }
+});
+
+test("asset names follow the shared vectors", async () => {
+  await withScratch(async (dir) => {
+    for (const [i, { name, ok }] of VECTORS.assets.entries()) {
+      const root = writeModule(join(dir, `m${i}`), { [`reports/sheet/assets/${name}`]: "" });
+      if (ok) assert.deepEqual(reportAssets(root, "sheet"), [name], name);
+      else assert.throws(() => reportAssets(root, "sheet"), /ZN-E499: .* is not an image file name/, name);
+    }
+  });
+});
+

@@ -447,7 +447,10 @@ znova/
                                   chains (chain.ts), conditions, formulas, roles, the filter AST, logic
                                   bundle and generated glue (`zn-build`, bundle.ts, glue.ts), the records
                                   runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
-                                  mail definitions (mail.ts, the `mail/` layout in mail-files.ts) and
+                                  mail definitions (mail.ts, the `mail/` layout in mail-files.ts),
+                                  reports (report.ts) and the template files zn-build writes into the
+                                  manifest (template-files.ts; the contract limits it shares with
+                                  zn-template in template-limits.ts), and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules;
@@ -516,21 +519,26 @@ modules/<name>/
   sequences.ts  schedules.ts  hooks.ts                    only when used; a schedule names an
                                                           exported function of a model or lib file
   reports/<report>/
-    <report>.html           layout in the template language (decisions 7.24; planned)
+    <report>.html           layout in the template language (decisions 7.24), written into the
+                            manifest by zn-build
     <report>.ts             export const Invoice = report("<module>:<name>", { label, help, model, roles,
-                            records, language, filename, reads, data, ai }): exactly one per folder
+                            records, language, filename, reads, data, customize, ai }): exactly one
+                            per folder (ZN-E499)
     <report>.test.ts        optional
-    assets/                 images only (PNG, JPEG, SVG), checked at build
+    assets/                 images only (PNG, JPEG, SVG, lowercase names); the names are listed in the
+                            manifest, the bytes checked when the worker embeds them (TP1)
   partials/<name>.html      <z-partial of="<model>" public="true">: a block other templates include
-                            (decisions 7.24; planned)
-  patches/<name>.html       <z-patch template="<id>">: block patches of another module's mail or report
-                            (decisions 7.24; planned)
+                            (decisions 7.24; ZN-E497)
+  patches/<name>.html       <z-patch template="<id>"> with <z-before|z-after|z-inside|z-replace|z-hide
+                            block="<name>">: block patches of another module's mail or report
+                            (decisions 7.24; ZN-E498)
   mail/<name>/
     <name>.ts               export const QuoteSent = mail("<module>:<name>", { label, help, model,
-                            records, stream, to, roles, subject, reads, ai, ... }): exactly one per
+                            records, stream, to, roles, subject, customize, ai, ... }): exactly one per
                             folder; an action lists it in `sends` and calls ctx.after.mail(...)
     <name>.html  <name>.css the body (z-block, z-field) and its styles, CSS inlined at send (the
-                            template language: decisions 7.24); nothing else in the folder
+                            template language: decisions 7.24)
+    <name>.txt              optional: the text part written by hand (template elements only)
     <name>.test.ts          optional
   mailboxes.ts              export const Support = mailbox("<module>:<name>", { model, role, create,
                             writes, ... }): inbound handlers; the functions are exports of a model or
