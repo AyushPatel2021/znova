@@ -23,7 +23,10 @@ use crate::query::Value;
 mod release;
 mod sync;
 
-pub use release::{DEV, FLAG_TABLE, RELEASE_TABLE, Release, ReleasePhase, release_tables};
+pub use release::{
+    DEV, FLAG_TABLE, NUMBERED_COLUMN, RELEASE_TABLE, Release, ReleasePhase,
+    release_numbered_column, release_tables,
+};
 pub use sync::{SYNC_PAGE, SYNC_TABLE, sync_table};
 
 /// The advisory lock that serialises framework migrations across server processes.
@@ -590,3 +593,6 @@ pub use relaxed::{
 // Appended: the audit log's heads and anchors on the owner connection (docs/decisions.md 7.7 slice 2).
 mod audit;
 pub use audit::AUDIT_TENANT_PAGE;
+
+// Appended: the duplicates a numbered field's unique index refuses (docs/decisions.md 7.17 part 4, #573).
+mod numbered;

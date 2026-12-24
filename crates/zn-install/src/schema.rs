@@ -189,6 +189,12 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: zn_sql::files::MIGRATION,
             ops: zn_sql::files::tables(app_role)?,
         },
+        // Which framework recorded each release, so the installed numbered fields' indexes are
+        // built once (docs/decisions.md 7.17 part 4, #573).
+        FrameworkMigration {
+            id: NUMBERED_MIGRATION,
+            ops: zn_sql::control::migrator::release_numbered_column()?,
+        },
     ])
 }
 
@@ -446,6 +452,13 @@ fn hold_release(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
 /// The framework migration that creates `zn_relaxed_column` and `zn_relaxed_mark` (risk R0: two new
 /// control tables, nothing existing touched).
 pub const RELAXED_MIGRATION: &str = "install-0007-relaxed";
+
+// ── which framework recorded a release (docs/decisions.md 7.17 part 4, #573) ──
+
+/// The framework migration that adds `zn_schema_release.numbered_indexes` (risk R0: a column with a
+/// constant default on a control table, metadata only; every release before it reads `false`, as
+/// one an older framework recorded).
+pub const NUMBERED_MIGRATION: &str = "install-0008-numbered";
 
 #[cfg(test)]
 mod tests {

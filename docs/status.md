@@ -46,6 +46,10 @@ dependencies first, then P1 by risk, then speed and polish. Start every window f
   `docs/status-detail.md` under that heading, and the numbers stay because decisions and reviews cite them.
   Finished items are in `docs/status-history.md`.
 
+In flight (2026-12-24): #573, the unique index of a field installed numbered before SQ1, built by the next
+install run (`zn_schema_release.numbered_indexes`, `install-0008-numbered`), repeated numbers stopped with
+`ZN-H819` (decisions 7.17).
+
 The owner's standing order (2026-12-14: "whatever is best for speed and good in design"): each issue is its own
 pull request in the standard flow, with its docs in the same commit. One compiling Rust builder at a time with a
 TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-22). Speed issues are measured

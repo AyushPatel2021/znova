@@ -191,7 +191,9 @@ znova/
                                   `DbConfig::requests|jobs|install|check`), the per-tenant share,
                                   reconnect backoff and lane metrics in `db/lane.rs`), `control`
                                   (tenants, hosts; `control::migrator`: ledger, lock, the schema release, the tenants'
-                                  finished targets in `migrator/sync.rs`, the relaxed columns and
+                                  finished targets in `migrator/sync.rs`, the numbers a numbered
+                                  field's unique index refuses counted per tenant in
+                                  `migrator/numbered.rs`, the relaxed columns and
                                   their mark in `migrator/relaxed.rs` with `Db::read_trusting`
                                   sending a trusted page only on a leased scanner before an
                                   instant, `tests/relaxed.rs`; `control::changes`: the
@@ -328,7 +330,10 @@ znova/
                                   (`pages.rs`); the key of a run's target, so tenants already up to
                                   date are skipped (`sync.rs`); the columns a plan makes nullable
                                   recorded and waited for before `NOT NULL` goes (`apply.rs`,
-                                  `install-0007-relaxed`, `tests/relaxed.rs`)
+                                  `install-0007-relaxed`, `tests/relaxed.rs`); the unique index of a
+                                  field installed numbered before SQ1 built once, repeated numbers
+                                  refused with `ZN-H819` (`apply.rs`, `install-0008-numbered`,
+                                  `tests/numbered.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (`Loader`: trusted, or cut to the
                                   caller's reads, within the logic input limit while it reads), values between the database, columns and logic JSON, the
