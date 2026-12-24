@@ -7024,7 +7024,11 @@ routes).
     installed beside the committed modules in the job only; `/1` and `/2` taken from the release before's checkout, or
     the head's when it has none), a schedule with its fired job and numbered records (`upgrade_fixture:entry`, a
     gapless sequence scoped by an enum and reset yearly by a date field, seeded over two kinds and two years so
-    the counter table holds series that use both the scope and the period part of the key; issue #581). The model
+    the counter table holds series that use both the scope and the period part of the key; issue #581), with a
+    record rule of an `=` condition on `kind` (`inbound_only`, versions 0.1.2, 0.2.2 and 0.3.2; #383), so the planner
+    gives the entry's default order an index led by `kind` (*Filter in the default order*) and every run carries it
+    over seeded rows: the run that added it built it `CONCURRENTLY` on them, and a later change to that index's key
+    builds the new one and contract-drops the old one there. The model
     is the same in all three versions, since a sequence's kind, scope, reset and date never change on an installed
     field (`ZN-H818`), and every change to the fixture raises the version of each folder it touches, so the old
     server of check 3 meets an installed fixture that is newer, never the same version with another manifest. A
