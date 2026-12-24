@@ -274,6 +274,8 @@ async fn shop_pooled(
             id: zn_sql::files::MIGRATION,
             ops: zn_sql::files::tables(&app_role()?)?,
         }],
+        // The sequences' counter table, which a numbered order draws from (decisions 7.17).
+        zn_sql::sequence::framework_migrations(&app_role()?)?,
     ];
     zn_server::migrate::run(db.owner_url(), &lists).await?;
     let (manifests, bundle) = manifests_patched(patch)?;
