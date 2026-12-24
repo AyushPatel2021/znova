@@ -15656,7 +15656,7 @@ counts, the measured contention, the names of the functions and settings it adde
   kept, as a value the tenant changed is), so a release never moves a numbered record into another series.
   zn-install's data half numbers shipped records now, its sources changed, so every tenant runs it once more: the
   upgrade gate (RO2) leaves the sync key `zn_tenant_sync.sync_sha256` out of check 2 through `UPGRADE_RUN` (section
-  5 "What is compared"; first listed in `VALUE_CHANGES` under this migration, moved there by the gate's
+  5 "What is compared"; first listed in `VALUE_CHANGES` under this migration, moved to `UPGRADE_RUN` by the gate's
   module-upgrade fix). (9) A `fast` field is drawn like a gapless one until SQ2 brings its blocks, which continue the same counter
   row. Follow-ups, each named so nothing is lost: riding in the insert with the parents' `FOR KEY SHARE` (the
   wave-composed create); MO5 swapping `today()` for the tenant's zone; import pages (3.1) drawing per page with the

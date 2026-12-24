@@ -1349,6 +1349,8 @@ def module_manifests(module_dirs: list[Path]) -> dict[str, tuple[str, str]]:
     out = {}
     for d in module_dirs:
         for m in sorted(d.glob("*/dist/manifest.json")):
+            # zn hashes its parsed Manifest; a key it ignores would read here as an upgrade zn does not make, which
+            # then fails loudly ("was not upgraded to"), never silently.
             data = json.loads(m.read_bytes())
             module = data.get("module", {})
             canon = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
@@ -1408,7 +1410,8 @@ def moved_modules(before: dict, after: dict) -> dict[str, set[str]]:
 
 def audit_head_problems(before: dict, after: dict, movers: set[str]) -> list[str]:
     """Check 2: a tenant that moved a module advanced its audit head by exactly its new zn_audit rows, every one
-    of them a module.install record, so the head's other columns may move only by those records."""
+    of them a module.install record, chained on the old head (seqs in a row, the first prev_hash the old head's
+    hash) and ending in the new head (its hash and last_at the last row's hash and at)."""
     label = "check 2 (values kept):"
     out = []
     heads_b = {tenant_of(r): r for r in before.get("zn_audit_head", {"rows": {}})["rows"].values()}
@@ -1428,6 +1431,17 @@ def audit_head_problems(before: dict, after: dict, movers: set[str]) -> list[str
         if seq_a - seq_b != len(rows):
             out.append(f"{label} tenant {tenant}'s audit head moved from seq {seq_b} to {seq_a}, but it gained "
                        f"{len(rows)} audit record(s)")
+            continue
+        if not rows:
+            continue
+        rows = sorted(rows, key=lambda r: int(r.get("seq") or 0))
+        head_b, head_a = heads_b.get(tenant, {}), heads_a.get(tenant, {})
+        if [int(r.get("seq") or 0) for r in rows] != list(range(seq_b + 1, seq_a + 1)):
+            out.append(f"{label} tenant {tenant}'s new audit records are not seqs {seq_b + 1} to {seq_a}")
+        elif rows[0].get("prev_hash") != head_b.get("hash"):
+            out.append(f"{label} tenant {tenant}'s first new audit record does not chain on the old head")
+        elif (head_a.get("hash"), head_a.get("last_at")) != (rows[-1].get("hash"), rows[-1].get("at")):
+            out.append(f"{label} tenant {tenant}'s audit head does not end on its last new record")
     return out
 
 
@@ -1487,14 +1501,16 @@ def self_test() -> None:
                            "rows": {"[1]": {"tenant_id": 1, "sync_sha256": "k0"}}},
         "zn_audit_head": {"columns": ["tenant_id", "seq", "hash", "last_at"], "pk": ["tenant_id"],
                           "rows": {"[1]": {"tenant_id": 1, "seq": 1, "hash": "h1", "last_at": "t0"}}},
-        "zn_audit": {"columns": ["tenant_id", "seq", "kind", "subject"], "pk": ["tenant_id", "seq"],
-                     "rows": {"[1,1]": {"tenant_id": 1, "seq": 1, "kind": "tenant.create", "subject": None}}},
+        "zn_audit": {"columns": ["tenant_id", "seq", "at", "kind", "subject", "prev_hash", "hash"], "pk": ["tenant_id", "seq"],
+                     "rows": {"[1,1]": {"tenant_id": 1, "seq": 1, "at": "t0", "kind": "tenant.create", "subject": None,
+                                        "prev_hash": None, "hash": "h1"}}},
     }
     ma = json.loads(json.dumps(mb))
     ma["zn_module"]["rows"]['[1,"base"]'].update(version="0.3.0", manifest_sha256="b", installed='{"x":1}', logic_sha256="m", installed_at="t1")
     ma["zn_tenant_sync"]["rows"]["[1]"]["sync_sha256"] = "k1"
     ma["zn_audit_head"]["rows"]["[1]"].update(seq=2, hash="h2", last_at="t1")
-    ma["zn_audit"]["rows"]["[1,2]"] = {"tenant_id": 1, "seq": 2, "kind": "module.install", "subject": "base"}
+    ma["zn_audit"]["rows"]["[1,2]"] = {"tenant_id": 1, "seq": 2, "at": "t1", "kind": "module.install", "subject": "base",
+                                       "prev_hash": "h1", "hash": "h2"}
     up = {"base": "0.3.0"}
     assert value_problems(mb, ma, upgraded=up) == [] and module_record_problems(mb, ma, up, "4") == []
     assert any("column version changed" in p for p in value_problems(mb, ma)), "without an upgrade nothing moves"
@@ -1526,6 +1542,12 @@ def self_test() -> None:
     other["zn_audit"]["rows"]["[1,3]"] = {"tenant_id": 1, "seq": 3, "kind": "user.create", "subject": None}
     other["zn_audit_head"]["rows"]["[1]"]["seq"] = 3
     assert any("of kind ['user.create']" in p for p in module_record_problems(mb, other, up, "4"))
+    stale = json.loads(json.dumps(ma))
+    stale["zn_audit_head"]["rows"]["[1]"].update(hash="h1", last_at="t0")
+    assert any("does not end on its last new record" in p for p in module_record_problems(mb, stale, up, "4"))
+    unchained = json.loads(json.dumps(ma))
+    unchained["zn_audit"]["rows"]["[1,2]"]["prev_hash"] = "hx"
+    assert any("does not chain on the old head" in p for p in module_record_problems(mb, unchained, up, "4"))
     # The sync key moves on any release (UPGRADE_RUN); the relax mark, of no tenant, only when a tenant moved.
     sync = json.loads(json.dumps(mb))
     sync["zn_tenant_sync"]["rows"]["[1]"]["sync_sha256"] = "k9"
