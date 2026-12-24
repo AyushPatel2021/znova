@@ -233,10 +233,10 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           # A pull request may start from an older entry of the same toolchain; main restores an exact hit
           # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).
-          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-rust-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
+          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-rust-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
       - name: application role (no superuser, so row-level security applies)
         run: psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
       # Every test database holds 7 connections (zn-testkit: 1 reader, 3 scanners, 3 writers) and the
@@ -339,6 +339,14 @@ jobs:
       # Only a push to main saves, so a pull request can never write the cache that main and later pull
       # requests restore. Saved before the disk report so a failing test run still leaves no half entry:
       # the step runs only after every build and test step passed.
+      # The workspace members' own artifacts are most of target/ (18 of 30 GB in a local one) and a restored copy
+      # is never reused: a checkout's sources are newer than them, so cargo rebuilds every member. Removed before
+      # the save, on every run, so a pull request proves the command and shows the sizes (#532).
+      - name: trim the workspace's own artifacts from target/
+        run: |
+          du -sh target
+          cargo clean --workspace --frozen
+          du -sh target
       - name: cargo cache save (main only)
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
@@ -348,7 +356,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
       - name: disk after the tests
         if: always()
         run: df -h /
@@ -521,11 +529,13 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-perf-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-perf-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           # A pull request may start from an older entry of the same toolchain; main restores an exact hit
           # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).
-          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-perf-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
+          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-perf-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
       - name: valgrind (Ubuntu package, a CI tool never linked or shipped)
+        # Usually 18 s, once 536 s on a slow mirror (#532): each apt call is bounded and the pair is tried twice.
+        timeout-minutes: 8
         # CI-7: the exact version, since the instruction counts of the bench gate depend on it. This is the
         # version in noble's release pocket, which never changes for the life of ubuntu-24.04; moving to
         # another runner image or valgrind is a deliberate change that re-measures tools/bench-baselines.json.
@@ -539,7 +549,11 @@ jobs:
           stale=$(grep -l -r --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d || true)
           if [ -n "$stale" ]; then echo "dropping: $stale"; echo "$stale" | xargs sudo rm -f; fi
           if [ -f /etc/apt/sources.list ]; then sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list; fi
-          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends valgrind=1:3.22.0-0ubuntu3
+          install_valgrind() {
+            sudo timeout 90 apt-get update -q && sudo timeout 120 apt-get install -y -q --no-install-recommends valgrind=1:3.22.0-0ubuntu3
+          }
+          # A call stopped half way leaves dpkg to be finished first.
+          install_valgrind || { echo "valgrind: failed or hung, one more try"; sudo dpkg --configure -a; install_valgrind; }
       - run: python3 tools/bench.py --self-test
       - run: cargo fetch --locked
       - run: python3 tools/bench.py check
@@ -547,6 +561,15 @@ jobs:
           ZN_BENCH_JOBS: 4
       # Only a push to main saves, so a pull request can never write the cache that main and later pull
       # requests restore (a saved entry is immutable under its key).
+      # The workspace members' own artifacts are most of target/ (18 of 30 GB in a local one) and a restored copy
+      # is never reused: a checkout's sources are newer than them, so cargo rebuilds every member. Removed before
+      # the save, on every run, so a pull request proves the command and shows the sizes (#532).
+      - name: trim the workspace's own artifacts from target/
+        run: |
+          du -sh target
+          # The benches build in the bench profile, which `cargo clean` leaves alone unless named.
+          cargo clean --workspace --profile bench --frozen
+          du -sh target
       - name: cargo cache save (main only)
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
@@ -556,7 +579,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-perf-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-perf-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
 
   # RO2, the upgrade test (docs/decisions.md 5 "RO2 gate"): the release before (the first parent of the commit
   # checked out: on a pull request the merge commit GitHub builds, so main's tip) migrated and seeded with its own
@@ -656,8 +679,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ format('cargo-rust-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) }}
+          key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ format('cargo-rust-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) }}
       # Its own target directory, never this checkout's: one target directory across two trees mixes their
       # workspace crates.
       - name: build the release before's zn binary (only zn-cli's binary, its own target directory)
