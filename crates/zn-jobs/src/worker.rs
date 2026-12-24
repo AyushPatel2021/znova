@@ -670,16 +670,9 @@ impl Worker {
             drop(tx);
             return self.release(tenant, row, &timed_out()).await;
         }
-        let ran = tokio::time::timeout_at(until, handler.run_then(&job, &tx)).await;
+        let ran = tokio::time::timeout_at(until, handler.run(&job, &tx)).await;
         let failure = match ran {
-            Ok(Ok(after)) => {
-                let finished = self.finish(tx, row).await;
-                // Only once the work committed with the completion: never after a lost lease.
-                if let (Ok(Outcome::Done), Some(after)) = (&finished, after) {
-                    after();
-                }
-                return finished;
-            }
+            Ok(Ok(())) => return self.finish(tx, row).await,
             Ok(Err(failure)) => {
                 drop(tx.rollback().await);
                 failure

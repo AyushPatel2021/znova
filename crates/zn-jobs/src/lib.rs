@@ -43,8 +43,8 @@ use zn_sql::ddl::{AppRole, FrameworkMigration};
 pub use effect::{EffectKeys, MAX_LATER, MIN_LATER, OutcomeSink, RECORD_TRIES};
 pub use error::{JobsError, code};
 pub use handler::{
-    Acting, AfterCommit, Callers, Claiming, EffectHandler, Failure, Finish, Handler, Handlers,
-    Loading, Performing, Recording, Running, RunningThen,
+    Acting, Callers, Claiming, EffectHandler, Failure, Finish, Handler, Handlers, Loading,
+    Performing, Recording, Running,
 };
 pub use job::{
     FRAMEWORK_KINDS, Job, MAX_ATTEMPTS, MAX_KEY_CHARS, MAX_PAYLOAD_BYTES, MIN_PAYLOAD_BYTES,

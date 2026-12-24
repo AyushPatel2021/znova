@@ -19,14 +19,6 @@ use crate::job::{FRAMEWORK_KINDS, Job};
 /// The future a handler returns.
 pub type Running<'a> = Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + 'a>>;
 
-/// What a handler leaves for after its job's transaction committed ([`Handler::run_then`]): work in
-/// memory only, never a statement, such as a cache dropped so the next read sees what the job wrote.
-pub type AfterCommit = Box<dyn FnOnce() + Send>;
-
-/// The future [`Handler::run_then`] returns.
-pub type RunningThen<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<AfterCommit>, Failure>> + Send + 'a>>;
-
 /// Why a job did not succeed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
@@ -56,15 +48,6 @@ impl From<zn_sql::DbError> for Failure {
 /// that also marks the job done, so the work commits exactly when the job does.
 pub trait Handler: Send + Sync + 'static {
     fn run<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Running<'a>;
-
-    /// [`Handler::run`], and what to do once the job's transaction committed: the worker calls it
-    /// in place of `run` and runs the [`AfterCommit`] only after the job's completion committed,
-    /// never after a failure, a rollback, a lost lease or a timeout. A handler whose work must be
-    /// seen in memory after its commit (a cache of what it wrote) overrides it; by default `run`
-    /// with nothing after.
-    fn run_then<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> RunningThen<'a> {
-        Box::pin(async move { self.run(job, tx).await.map(|()| None) })
-    }
 }
 
 /// How a kind runs: in one transaction with its completion, or as an effect in three phases.

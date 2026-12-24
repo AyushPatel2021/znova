@@ -14,9 +14,6 @@
 //!   and the job retried); that write locks the row, so later writes of it need no check. Records the
 //!   page did not read go through the caller's scope only.
 //! - A schedule whose model is not installed fails `ZN-H405`, which no retry mends.
-//! - The models its write set wrote go back with the page ([`Ran::written`]): once the job commits,
-//!   a write to the principal or the role model drops the tenant's cached principals, as a request's
-//!   write does, so a user a schedule deactivated is refused at the next request.
 
 use axum::http::StatusCode;
 use serde_json::Value as Json;
@@ -47,9 +44,6 @@ pub struct Ran {
     pub next_after: Option<i64>,
     /// The function's messages.
     pub messages: Vec<String>,
-    /// The models the page's write set created, updated or deleted records of, each once: the job
-    /// tells the principal cache after its commit ([`AppState::principals_changed`]).
-    pub written: Vec<String>,
 }
 
 /// The ids of the page (readable by `caller`, matching the schedule's filter, after `after`) and the
@@ -169,12 +163,10 @@ pub async fn run(
     // The job commits the page: the draw goes now, after every lock the page took.
     w.draw_now().await?;
     let full = u32::try_from(ids.len()).is_ok_and(|n| n == PAGE);
-    let written = written(&set.ops);
     Ok(Ran {
         read: ids.len(),
         next_after: if full { ids.last().copied() } else { None },
         messages: set.messages,
-        written,
     })
 }
 
@@ -202,24 +194,6 @@ fn not_installed(id: &str) -> ApiError {
         code::NO_MODEL,
         format!("schedule {id:?}: its model is not installed"),
     )
-}
-
-/// The models `ops` create, update or delete records of, each once, in the order first written.
-fn written(ops: &[zn_runtime::WriteOp]) -> Vec<String> {
-    let mut models: Vec<String> = Vec::new();
-    for op in ops {
-        // A mail to send writes no record.
-        let (zn_runtime::WriteOp::Create { model, .. }
-        | zn_runtime::WriteOp::Update { model, .. }
-        | zn_runtime::WriteOp::Delete { model, .. }) = op
-        else {
-            continue;
-        };
-        if !models.iter().any(|m| m == model) {
-            models.push(model.clone());
-        }
-    }
-    models
 }
 
 #[cfg(test)]
@@ -251,30 +225,5 @@ mod tests {
             "{}",
             e.message
         );
-    }
-
-    #[test]
-    fn a_pages_written_models_are_each_named_once_in_the_order_first_written() {
-        use zn_runtime::{IdRef, WriteOp};
-        let update = |model: &str| WriteOp::Update {
-            model: model.to_owned(),
-            id: IdRef::Id(2),
-            values: serde_json::Map::new(),
-        };
-        let ops = [
-            update("sales:order"),
-            WriteOp::Create {
-                model: "base:user".to_owned(),
-                tmp: None,
-                values: serde_json::Map::new(),
-            },
-            update("sales:order"),
-            WriteOp::Delete {
-                model: "base:role".to_owned(),
-                id: IdRef::Id(1),
-            },
-        ];
-        assert_eq!(written(&ops), ["sales:order", "base:user", "base:role"]);
-        assert_eq!(written(&[]), Vec::<String>::new());
     }
 }
