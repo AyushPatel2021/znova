@@ -12,8 +12,10 @@ Standard library only. Reads file contents from the git index, so it checks what
 import ast
 import functools
 import json
+import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -271,7 +273,9 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_build_scripts(files, cwd) + check_module_imports(files, cwd) + check_version_labels(files, cwd)
                 + check_ts_whitespace(files, cwd) + check_upgrade_paths(files, cwd)
                 + check_test_util(files, cwd) + check_lock_members(files, cwd) + check_code_rows(files, cwd)
-                + check_clock_bounds(files, cwd, base=base))
+                + check_password_literals(files, cwd, base=base) + check_unchecked_pipes(files, cwd)
+                + check_backend_signals(files, cwd) + check_bench_baselines(files, cwd)
+                + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -281,6 +285,7 @@ def self_test() -> None:
         ".cargo/config.toml": '[registry]\nglobal-min-publish-age = "7 days"\n',
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
         ".nvmrc": "26.13.1\n",
+        "tools/bench-baselines.json": "{}\n",
         "docs/error-codes.md": "| ZN-E101 | x |\n",
         "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n"
                              "packages/\n  sdk/\n",
@@ -513,32 +518,43 @@ def self_test() -> None:
         for expected in ("crates/zn-a/src/fair.rs: a stale", "crates/zn-a/src/gone.rs: a stale"):
             assert expected in stale, f"self-test: no error mentioning {expected!r} in:\n{stale}"
         assert "lane.rs" not in stale, stale
+    for generator_path, vector_path in VECTOR_PAIRS.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            # Each pair of vectors: the generator's output passes, one hand-edited vector fails.
+            root = Path(tmp)
+            git("init", "-q", cwd=root)
+            generator = (Path(__file__).resolve().parent.parent / generator_path).read_text()
+            vectors = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True,
+                                     text=True, check=True).stdout
+            (root / "tools").mkdir()
+            (root / "spec" / "vectors").mkdir(parents=True)
+            (root / generator_path).write_text(generator)
+            (root / vector_path).write_text(vectors)
+            git("add", generator_path, vector_path, cwd=root)
+            assert check_vectors(git("ls-files", cwd=root).splitlines(), root) == []
+            edited = vectors.replace('"description": "', '"description": "1', 1)
+            assert edited != vectors
+            (root / vector_path).write_text(edited)
+            git("add", vector_path, cwd=root)
+            found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
+            assert found and vector_path in found[0], found
+            git("rm", "-q", "--cached", vector_path, cwd=root)
+            assert check_vectors(git("ls-files", cwd=root).splitlines(), root), "a missing vector file must fail"
+            (root / vector_path).write_text(vectors)
+            git("add", vector_path, cwd=root)
+            git("mv", generator_path, "tools/renamed.py", cwd=root)
+            found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
+            assert found and generator_path in found[0], "vectors without their generator must fail"
     with tempfile.TemporaryDirectory() as tmp:
-        # The formula vectors: the generator's output passes, one hand-edited vector fails.
+        # A tracked tools/*_vectors.py that is not a key of VECTOR_PAIRS fails; another tools file does not.
         root = Path(tmp)
         git("init", "-q", cwd=root)
-        generator = (Path(__file__).resolve().parent / "formula_vectors.py").read_text()
-        vectors = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True,
-                                 text=True, check=True).stdout
         (root / "tools").mkdir()
-        (root / "spec" / "vectors").mkdir(parents=True)
-        (root / VECTOR_GENERATOR).write_text(generator)
-        (root / VECTOR_FILE).write_text(vectors)
-        git("add", VECTOR_GENERATOR, VECTOR_FILE, cwd=root)
-        assert check_vectors(git("ls-files", cwd=root).splitlines(), root) == []
-        edited = vectors.replace('"expect": "', '"expect": "1', 1)
-        assert edited != vectors
-        (root / VECTOR_FILE).write_text(edited)
-        git("add", VECTOR_FILE, cwd=root)
+        (root / "tools" / "other_vectors.py").write_text("print()\n")
+        (root / "tools" / "vectors_helper.py").write_text("print()\n")
+        git("add", "tools/other_vectors.py", "tools/vectors_helper.py", cwd=root)
         found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
-        assert found and VECTOR_FILE in found[0], found
-        git("rm", "-q", "--cached", VECTOR_FILE, cwd=root)
-        assert check_vectors(git("ls-files", cwd=root).splitlines(), root), "a missing vector file must fail"
-        (root / VECTOR_FILE).write_text(vectors)
-        git("add", VECTOR_FILE, cwd=root)
-        git("mv", VECTOR_GENERATOR, "tools/renamed.py", cwd=root)
-        found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
-        assert found and VECTOR_GENERATOR in found[0], "vectors without their generator must fail"
+        assert len(found) == 1 and "tools/other_vectors.py" in found[0] and "VECTOR_PAIRS" in found[0], found
     stats_self_test()
     private_paths_self_test()
     ts_whitespace_self_test()
@@ -557,6 +573,11 @@ def self_test() -> None:
     lock_members_self_test()
     code_rows_self_test()
     clock_bounds_self_test()
+    password_literals_self_test()
+    unchecked_pipes_self_test()
+    backend_signals_self_test()
+    bench_baselines_self_test()
+    test_files_self_test()
     print("check_repo self-test passed")
 
 
@@ -947,28 +968,30 @@ def check_clock_bounds(files: list[str], cwd: Path, allowed: dict[str, tuple[int
     return errors
 
 
-def clock_open_entries(source: str) -> dict[str, tuple[int, str]] | None:
-    """CLOCK_BOUND_OPEN as written in a version of this file, or None when that version has none."""
+def allowlist_entries(source: str, name: str) -> dict[str, tuple[int, str]] | None:
+    """The allowlist `name` as written in a version of this file, or None when that version has none."""
     for node in ast.parse(source).body:
-        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "CLOCK_BOUND_OPEN":
-            return ast.literal_eval(node.value)
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            if getattr(target, "id", "") == name:
+                return ast.literal_eval(node.value)
     return None
 
 
-def clock_open_grown(files: list[str], cwd: Path, base: str) -> list[str]:
-    """Entries of CLOCK_BOUND_OPEN that are new, or count more, than where HEAD left `base`."""
+def allowlist_grown(files: list[str], cwd: Path, base: str, name: str, instead: str) -> list[str]:
+    """Entries of the `(count, reason)` allowlist `name` that are new, or count more, than where HEAD left `base`."""
     own = "tools/check_repo.py"
-    now = clock_open_entries(read(own, cwd) or "") if own in files else None
+    now = allowlist_entries(read(own, cwd) or "", name) if own in files else None
     if now is None:
         return []
     commits = status_line(cwd, base)
     if commits is None:
-        return [f"{own}: cannot find where HEAD left {base}, so CLOCK_BOUND_OPEN cannot be checked"]
+        return [f"{own}: cannot find where HEAD left {base}, so {name} cannot be checked"]
     before: dict[str, int] = {}
     known = False
     for commit in commits:
         try:
-            old = clock_open_entries(git("show", f"{commit}:{own}", cwd=cwd))
+            old = allowlist_entries(git("show", f"{commit}:{own}", cwd=cwd), name)
         except subprocess.CalledProcessError:
             old = None
         if old is not None:
@@ -976,8 +999,12 @@ def clock_open_grown(files: list[str], cwd: Path, base: str) -> list[str]:
             for key, (count, _) in old.items():
                 before[key] = max(count, before.get(key, 0))
     # A base from before the list has nothing to compare with.
-    return [f"{own}: CLOCK_BOUND_OPEN only shrinks, and {key} is new or counts more than on {base}; prove the "
-            "outcome, order or a count instead" for key, (count, _) in now.items() if known and count > before.get(key, 0)]
+    return [f"{own}: {name} only shrinks, and {key} is new or counts more than on {base}; {instead}"
+            for key, (count, _) in now.items() if known and count > before.get(key, 0)]
+
+
+def clock_open_grown(files: list[str], cwd: Path, base: str) -> list[str]:
+    return allowlist_grown(files, cwd, base, "CLOCK_BOUND_OPEN", "prove the outcome, order or a count instead")
 
 
 def clock_bounds_self_test() -> None:
@@ -1104,28 +1131,40 @@ def blank_rust(code: str) -> str:
     return "".join(out)
 
 
-# The formula vectors (docs/decisions.md 4 "Module authoring"): spec/vectors/formula.json is exactly what
-# tools/formula_vectors.py writes. Both are read from the index and the generator runs isolated on stdin, so what
-# is committed is what is checked.
-VECTOR_GENERATOR = "tools/formula_vectors.py"
-VECTOR_FILE = "spec/vectors/formula.json"
+# The shared vectors, each exactly what its generator writes: spec/vectors/formula.json (docs/decisions.md 4 "Module
+# authoring") from tools/formula_vectors.py, spec/vectors/generate.json (decisions 7.26 part 5) from
+# tools/generate_vectors.py. Both files of a pair are read from the index and the generator runs isolated on stdin,
+# so what is committed is what is checked.
+VECTOR_PAIRS = {
+    "tools/formula_vectors.py": "spec/vectors/formula.json",
+    "tools/generate_vectors.py": "spec/vectors/generate.json",
+}
+
+
+# A vector generator outside VECTOR_PAIRS would never be compared with its file: every tools/*_vectors.py is a key.
+VECTOR_TOOL = re.compile(r"^tools/[^/]+_vectors\.py$")
 
 
 def check_vectors(files: list[str], cwd: Path) -> list[str]:
-    if VECTOR_GENERATOR not in files:
-        # Renaming or removing the generator must not switch the gate off while the vectors stay.
-        return [f"{VECTOR_FILE} is tracked but {VECTOR_GENERATOR} is not: the vectors need their generator"] \
-            if VECTOR_FILE in files else []
-    generator = read(VECTOR_GENERATOR, cwd) or ""
-    run_it = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True, text=True,
-                            cwd=cwd, timeout=60)
-    if run_it.returncode != 0:
-        return [f"{VECTOR_GENERATOR} failed: {run_it.stderr.strip().splitlines()[-1:] or ['no output']}"]
-    committed = read(VECTOR_FILE, cwd) if VECTOR_FILE in files else None
-    if committed != run_it.stdout:
-        return [f"{VECTOR_FILE} is not what {VECTOR_GENERATOR} writes: run python3 {VECTOR_GENERATOR} and commit "
-                "the result (never edit the vectors by hand)"]
-    return []
+    errors = [f"{f} is a vector generator missing from VECTOR_PAIRS in tools/check_repo.py: add it with its vector file"
+              for f in files if VECTOR_TOOL.match(f) and f not in VECTOR_PAIRS]
+    for generator_path, vector_path in VECTOR_PAIRS.items():
+        if generator_path not in files:
+            # Renaming or removing the generator must not switch the gate off while the vectors stay.
+            if vector_path in files:
+                errors.append(f"{vector_path} is tracked but {generator_path} is not: the vectors need their generator")
+            continue
+        generator = read(generator_path, cwd) or ""
+        run_it = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True,
+                                text=True, cwd=cwd, timeout=60)
+        if run_it.returncode != 0:
+            errors.append(f"{generator_path} failed: {run_it.stderr.strip().splitlines()[-1:] or ['no output']}")
+            continue
+        committed = read(vector_path, cwd) if vector_path in files else None
+        if committed != run_it.stdout:
+            errors.append(f"{vector_path} is not what {generator_path} writes: run python3 {generator_path} and "
+                          "commit the result (never edit the vectors by hand)")
+    return errors
 
 
 # Rule 20 and audit2 K (docs/decisions.md section 8 "Observability"): every method that reports a pool, cache or
@@ -2290,6 +2329,8 @@ TOOL_TEST_REASONS = {
                           "every file it writes",
     "tools/formula_vectors.py": "a generator: check_vectors runs it and compares spec/vectors/formula.json byte for "
                                 "byte, and packages/sdk/test/formula-vectors.test.ts runs every vector",
+    "tools/generate_vectors.py": "a generator: check_vectors runs it and compares spec/vectors/generate.json byte "
+                                 "for byte, and packages/sdk/test/generate-vectors.test.ts runs every vector",
 }
 
 
@@ -3628,6 +3669,429 @@ def code_rows_self_test() -> None:
         git("rm", "-q", "-f", "--cached", "docs/error-codes.md", cwd=root)
         found = check_code_rows([], root)
         assert found == ["docs/error-codes.md: missing from the index, so the error code gate cannot run"], found
+
+
+# A secret scanner that reads every commit of a pull request flags a password-like name next to a string literal,
+# and the system's account files, whatever the value means. A later commit does not clear it: the fix is a new
+# branch and a new pull request, three times so far. Name a constant for what it means, or build the value
+# (`["fixture", who].join("-")`, `"x".repeat(9)`). PASSWORD_ALLOWED holds the lines older than the rule, as a
+# count per file, which only shrinks: a count above or below what the file holds fails.
+PASSWORD_LITERAL = re.compile(
+    r"""(?i)\w*pass(?:word|wd)\w*\\?["']?\s*(?::\s*(?:&\s*(?:'static\s+)?str|String|string)\s*=|[:=])\s*"""
+    r"""\\?(["'`])(?!\$|\{)(?:(?!\1)[^\n]){3,}\1""")
+# Configuration and shell files write a value without quotes.
+UNQUOTED_PASSWORD = re.compile(r"""(?i)\w*pass(?:word|wd)\w*(?:=|:[ \t]+)(?![$"'`\[{<|>&*#])[^\s"'`;|&)]{3,}""")
+ACCOUNT_FILE = re.compile(r"/etc/(?:passwd|shadow)\b")
+PASSWORD_ALLOWED: dict[str, tuple[int, str]] = {
+    "crates/zn-auth/tests/common/mod.rs": (1, "the fixture passphrase, older than the rule (#617)"),
+    "crates/zn-auth/tests/http.rs": (1, "a wrong-passphrase request body, older than the rule (#617)"),
+    "crates/zn-auth/tests/sessions.rs": (1, "a second fixture passphrase, older than the rule (#617)"),
+    "crates/zn-server/src/error.rs": (2, "error code constants named for what they refuse (#617)"),
+    "crates/zn-server/src/logging.rs": (2, "canary values the redaction tests look for (#617)"),
+    "crates/zn-server/tests/roundtrips.rs": (3, "a route name and two fixture request bodies (#617)"),
+    "crates/zn-sql/src/db/redact.rs": (2, "the redaction's own examples (#617)"),
+}
+
+
+def check_password_literals(files: list[str], cwd: Path, allowed: dict[str, tuple[int, str]] | None = None,
+                            base: str | None = None) -> list[str]:
+    # The list names files of this repository: another tree (the gate's own fixtures) has none of them stale.
+    if allowed is None:
+        allowed, listed = PASSWORD_ALLOWED, "tools/check_repo.py" in files
+    else:
+        listed = True
+    errors = allowlist_grown(files, cwd, base, "PASSWORD_ALLOWED", "rename it or build the value") if base else []
+    found = set()
+    for f, text in read_many(files, cwd).items():
+        name = f.rsplit("/", 1)[-1]
+        unquoted = f.endswith((".yml", ".yaml", ".sh", ".env")) or name.startswith(".env") or f.startswith(".githooks/")
+        hits = [n for n, line in enumerate(text.split("\n"), 1)
+                if PASSWORD_LITERAL.search(line) or ACCOUNT_FILE.search(line)
+                or (unquoted and UNQUOTED_PASSWORD.search(line))]
+        count, reason = allowed.get(f, (0, ""))
+        if f in allowed:
+            found.add(f)
+            if not reason:
+                errors.append(f"{f}: its PASSWORD_ALLOWED entry needs a reason")
+            if len(hits) < count:
+                errors.append(f"{f}: PASSWORD_ALLOWED says {count} lines and it holds {len(hits)}: lower the entry")
+        if len(hits) > count:
+            errors.append(f"{f}:{','.join(map(str, hits))}: a password-like name next to a string literal, or a system "
+                          f"account file path ({len(hits)} lines, {count} allowed): a secret scanner fails the pull "
+                          "request for good, so rename it or build the value")
+    errors += [f"{f}: stale PASSWORD_ALLOWED entry, no such file" for f in sorted(set(allowed) - found) if listed]
+    return errors
+
+
+def password_literals_self_test() -> None:
+    word, etc = "pass" + "word", "/et" + "c/"
+    bad = [f'const NO_{word.upper()}: &str = "ZN-H425";', f"let new_{word} = 'quiet owls';",
+           f'{{ "{word}": "fixture-value" }}', f'"{{\\"{word}\\": \\"fixture\\"}}"', f"{word}: `abc`,",
+           f'PG{"PASS" + "WD"}="hunter"', f'open("file://{etc}{"pass" + "wd"}")', f"{etc}shadow"]
+    good = [f"let {word} = make();", f'if {word} == "abc" {{', f'{word}: "${{VALUE}}"', f'{word}: "",',
+            f"host=h {word}=***", f'fn check_{word}(value: &str) {{}}', 'let secret_word = "abc";']
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def found(text: str, allowed: dict[str, tuple[int, str]]) -> list[str]:
+            (root / "a.rs").write_text(text)
+            git("add", "a.rs", cwd=root)
+            return check_password_literals(["a.rs"], root, allowed)
+
+        for line in bad:
+            assert found(f"{line}\n", {}), line
+        for line in good:
+            assert not found(f"{line}\n", {}), line
+        plain = [f'PG{word.upper()}=hunter2 psql', f'  POSTGRES_{word.upper()}: zn-dev-value']
+        fine = [f'PG{word.upper()}="$PW" psql', f'{word.upper()}=$(cat f)', f'  {word}: ${{{{ secrets.X }}}}',
+                f"--{word}-file=x", f"{word}:"]
+        for name in ("a.yml", "a.yaml", "a.sh", "a.env", ".env.local", ".githooks/pre-push"):
+            (root / name).parent.mkdir(exist_ok=True)
+            for lines, wanted in ((plain, True), (fine, False)):
+                for line in lines:
+                    (root / name).write_text(f"{line}\n")
+                    git("add", "-f", name, cwd=root)
+                    assert bool(check_password_literals([name], root, {})) == wanted, (name, line)
+        for line in plain:
+            assert not found(f"{line}\n", {}), line
+        two = f"{bad[0]}\n{bad[1]}\n"
+        assert found(two, {"a.rs": (2, "old")}) == []
+        assert "a.rs:1,2: a password-like name" in found(two, {"a.rs": (1, "old")})[0]
+        assert "lower the entry" in found(two, {"a.rs": (3, "old")})[0]
+        assert "needs a reason" in found(two, {"a.rs": (2, "")})[0]
+        assert "stale" in found("x\n", {"gone.rs": (1, "old")})[0]
+        # The list only shrinks: against the base commit a new key or a higher count fails.
+        (root / "tools").mkdir(exist_ok=True)
+
+        def commit(entries: str) -> None:
+            (root / "tools/check_repo.py").write_text(f"PASSWORD_ALLOWED: dict = {{{entries}}}\n")
+            git("add", "tools/check_repo.py", cwd=root)
+
+        def grown(base: str) -> list[str]:
+            listed = git("ls-files", cwd=root).splitlines()
+            return [e for e in check_password_literals(listed, root, {}, base) if "PASSWORD_ALLOWED" in e]
+
+        commit('"a.rs": (2, "old")')
+        git("-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m",
+            "base", cwd=root)
+        git("branch", "base", cwd=root)
+        for entries in ('"a.rs": (2, "old")', '"a.rs": (1, "old")', ""):
+            commit(entries)
+            assert grown("base") == [], (entries, grown("base"))
+        for entries, key in (('"a.rs": (3, "old")', "a.rs"), ('"a.rs": (2, "old"), "b.rs": (1, "new")', "b.rs")):
+            commit(entries)
+            assert len(grown("base")) == 1 and f"and {key} is new or counts more" in grown("base")[0], grown("base")
+        assert "cannot find where HEAD left" in grown("nowhere")[0], grown("nowhere")
+
+
+# A pipeline exits with its last command's status, so `cargo test | tee log` reads green when the tests fail.
+# Agents and scripts have been fooled four times. In a workflow's `run:` script and in a tracked shell script or
+# hook, a check command (cargo, pnpm, node, python, zn, a repository tool) is piped only after
+# `set -o pipefail` in the same script.
+CHECK_COMMAND = re.compile(r"""^\s*(?:\w+=\S*\s+)*(?:(?:env|time|nice|timeout\s+\S+|flock\s+\S+)\s+)*"""
+                           r"""(?:(?:ba)?sh\s+(?:-\w+\s+)*)?"""
+                           r"""(?:(?:cargo|pnpm|node|python3?|zn)(?=\s|$)|["']?[\w$.{}/-]*tools/[\w./-]+)""")
+PIPEFAIL = re.compile(r"(?:^|;|&&)\s*set\s[^;&|\n]*?([-+])\w*o\s+pipefail\b")
+
+
+def shell_scripts(files: list[str], cwd: Path) -> list[tuple[str, list[tuple[int, str]]]]:
+    """Each shell script as (file, numbered lines): a tracked `.sh` or hook whole, and every `run:` of a workflow."""
+    scripts = []
+    for f in files:
+        workflow = f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml"))
+        if not (workflow or f.endswith(".sh") or f.startswith(".githooks/")):
+            continue
+        lines = list(enumerate((read(f, cwd) or "").split("\n"), 1))
+        if not workflow:
+            scripts.append((f, lines))
+            continue
+        at = 0
+        while at < len(lines):
+            m = re.match(r"^(\s*(?:-\s+)?)run:\s*(.*)$", lines[at][1])
+            at += 1
+            if not m:
+                continue
+            if not re.fullmatch(r"[|>][+-]?\d*\s*", m.group(2)):
+                scripts.append((f, [(at, m.group(2))]))
+                continue
+            block = []
+            while at < len(lines) and (not lines[at][1].strip()
+                                       or len(lines[at][1]) - len(lines[at][1].lstrip()) > len(m.group(1))):
+                block.append(lines[at])
+                at += 1
+            scripts.append((f, block))
+    return scripts
+
+
+def check_unchecked_pipes(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    for f, lines in shell_scripts(files, cwd):
+        safe = False
+        pending, start = "", 0
+        for n, raw in lines:
+            if raw.lstrip().startswith("#"):
+                continue
+            start = start if pending else n
+            line = pending + raw
+            if line.rstrip().endswith("\\"):
+                pending = line.rstrip().removesuffix("\\") + " "
+                continue
+            pending = ""
+            # Quoted text holds no pipe of this script, except a quoted command substitution or tool path.
+            code = re.sub(r"""'[^']*'|"(?:\\.|[^"\\])*\"""",
+                          lambda q: q.group(0) if "$(" in q.group(0) or "tools/" in q.group(0) else "Q", line)
+            code = re.sub(r"(^|\s)#.*$", "", code)
+            for m in PIPEFAIL.finditer(code):
+                safe = m.group(1) == "-"
+            if safe:
+                continue
+            for left in re.split(r"(?<![|>])\|(?!\|)&?", code)[:-1]:
+                command = re.split(r"&&|\|\||;|\$\(|\(|\{\s|\b(?:if|then|do|else|while)\s|!\s", left)[-1]
+                if CHECK_COMMAND.match(command):
+                    errors.append(f"{f}:{start}: a check command is piped without `set -o pipefail`, so its failure "
+                                  "reads as success")
+                    break
+    return errors
+
+
+def unchecked_pipes_self_test() -> None:
+    flow = ".github/workflows/ci.yml"
+    bad = {
+        flow: "steps:\n  - run: cargo test | tee log\n  - run: |\n      set -eu\n      pnpm test 2>&1 |\n"
+              "        tail -5\n  - name: x\n    run: |\n      set -o pipefail\n      set +o pipefail\n"
+              "      X=1 timeout 5 node a.mjs | grep y\n",
+        "a.sh": 'python3 gen.py \\\n  | sort\nif ! "$root/tools/guard.sh" 2>&1 | grep -q x; then :; fi\n'
+                'out="$(cargo metadata | wc -l)"\n',
+        ".githooks/pre-push": "tools/push_crates.py |& head -1\nbash tools/guard.sh | tail\nsh -e tools/x | cat\n",
+    }
+    good = {
+        flow: "steps:\n  - run: df / | tail -1\n  - run: |\n      set -euo pipefail\n      cargo test | tee log\n"
+              "  - run: cargo test || echo no\n",
+        "a.sh": "# cargo test | head\nset -o pipefail\ncargo test | grep x\n",
+        ".githooks/pre-push": 'git log | tail -1\necho "cargo test | head"\necho "a; cargo test | head"\ncase x in a|b) cargo test ;; esac\n'
+                              "cargo build >| log\n",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / ".github/workflows").mkdir(parents=True)
+        (root / ".githooks").mkdir()
+
+        def found(tree: dict[str, str]) -> list[str]:
+            for path, text in tree.items():
+                (root / path).write_text(text)
+            git("add", ".", cwd=root)
+            return check_unchecked_pipes(sorted(tree), root)
+
+        at = [e.split(": ")[0] for e in found(bad)]
+        assert at == [".githooks/pre-push:1", ".githooks/pre-push:2", ".githooks/pre-push:3", f"{flow}:2", f"{flow}:5", f"{flow}:11", "a.sh:1", "a.sh:3", "a.sh:4"], at
+        assert found(good) == [], found(good)
+
+
+# SQL fixes no order inside one condition, so a function that ends or cancels a session beside a filter may run
+# before the filter does, on every session of the server: one test wait ended its own database's sessions. Pick
+# the pids in a MATERIALIZED CTE first and call the function over that.
+BACKEND_SIGNAL = re.compile(r"(?i)\b(?:where|and|or)(?=[\s\\(])[\s\\(]*(?:not(?=[\s\\(])[\s\\(]*)?(?:pg_catalog\.)?"
+                            r"pg_(?:terminate|cancel)_backend\s*\(")
+
+
+def check_backend_signals(files: list[str], cwd: Path) -> list[str]:
+    scanned = [f for f in files if f.endswith((".rs", ".sql", ".py", ".sh", ".ts", ".yml", ".yaml"))]
+    errors = []
+    for f, text in read_many(scanned, cwd).items():
+        for m in BACKEND_SIGNAL.finditer(text):
+            errors.append(f"{f}:{text.count(chr(10), 0, m.start()) + 1}: a session is ended or cancelled inside a "
+                          "condition, so it may run before the filters; pick the pids in a MATERIALIZED CTE first")
+    return errors
+
+
+def backend_signals_self_test() -> None:
+    end, cancel = "pg_term" + "inate_backend", "pg_can" + "cel_backend"
+    bad = [f"SELECT 1 FROM pg_stat_activity WHERE {end}(pid)", f"WHERE a = 'x' AND NOT {end}(pid, 5000)",
+           f"where x or \\\n             pg_catalog.{cancel} (pid)", f"WHERE\n  {cancel}(pid)", f"WHERE ({end}(pid))",
+           f"AND(NOT ({end}(pid)))"]
+    good = [f"SELECT {end}(pid, 5000) FROM pg_stat_activity WHERE application_name = $1",
+            f"PERFORM {end}(pid) FROM picked;", f"never a filter beside `{end}` in one WHERE"]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def found(text: str) -> list[str]:
+            (root / "a.rs").write_text(text)
+            git("add", "a.rs", cwd=root)
+            return check_backend_signals(["a.rs"], root)
+
+        for sql in bad:
+            assert found(sql), sql
+        for sql in good:
+            assert not found(sql), sql
+
+
+# A baseline pushed as null "for CI to fill" is a red perf run by design: tools/bench.py refuses it only there,
+# after a build and a measurement. Get the numbers before the push that adds the bench.
+def check_bench_baselines(files: list[str], cwd: Path) -> list[str]:
+    path = "tools/bench-baselines.json"
+    text = read(path, cwd)
+    if text is None:
+        return [f"{path}: missing from the index, so the baseline gate cannot run"]
+    try:
+        baselines = json.loads(text)
+        entries = list(baselines.items())
+    except (ValueError, AttributeError):
+        return [f"{path}: does not parse as a JSON object"]
+    errors = []
+    for name, entry in entries:
+        for key in ("ir", "blocks"):
+            value = entry.get(key) if isinstance(entry, dict) else None
+            # json.loads also reads NaN and Infinity; a bench runs some instructions, and may allocate nothing.
+            if type(value) not in (int, float) or not math.isfinite(value) or (key == "ir" and value <= 0):
+                errors.append(f"{path}: {name} has no number for `{key}`: measure it before the push")
+    return errors
+
+
+def bench_baselines_self_test() -> None:
+    path = "tools/bench-baselines.json"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "tools").mkdir()
+
+        def found(text: str) -> list[str]:
+            (root / path).write_text(text)
+            git("add", path, cwd=root)
+            return check_bench_baselines([path], root)
+
+        assert found('{"a": {"ir": 1.5, "blocks": 0}}') == []
+        for entry, keys in (('{"ir": null, "blocks": 1}', ["ir"]), ('{"ir": 1, "blocks": null}', ["blocks"]),
+                            ('{"ir": "1", "blocks": true}', ["ir", "blocks"]), ("{}", ["ir", "blocks"]),
+                            ('{"ir": NaN, "blocks": Infinity}', ["ir", "blocks"]), ('{"ir": 0, "blocks": 0}', ["ir"]),
+                            ("null", ["ir", "blocks"])):
+            errors = found(f'{{"a": {entry}}}')
+            assert [e.split("`")[1] for e in errors] == keys, (entry, errors)
+        for broken in ("[", "[]"):
+            assert "does not parse" in found(broken)[0], broken
+        git("rm", "-q", "-f", path, cwd=root)
+        assert "missing from the index" in check_bench_baselines([], root)[0]
+
+
+# A test file that no runner reads passes by never running (#630). `pnpm test` runs the globs written in
+# package.json's "test" script, read from there so the two cannot drift; `zn test` reads the direct files of a
+# module's lib/, models/ and logic/ (packages/sdk/src/tests.ts), all within those globs, so they are the one list.
+# Structure 6.6: a module's lib file has its test beside it (model files with behaviour are not gated here).
+TEST_FILE_SUFFIX = ".test.ts"
+MODULE_LIB = re.compile(r"modules/[^/]+/lib/[^/]+\.ts$")
+# lib/ is flat: no runner reads a test in a folder under it, so a nested lib file is refused.
+NESTED_LIB = re.compile(r"modules/[^/]+/lib/[^/]+/.+\.ts$")
+
+
+def test_globs(package_json: str) -> list[re.Pattern]:
+    """The file arguments of the "test" script, each as a pattern: `*` and `?` stay within one path segment and
+    skip a leading dot, as in Node's globs. Empty when there is none, or one uses syntax this does not read: among
+    them an unquoted `**`, which sh expands as `*` before Node sees it."""
+    try:
+        script = json.loads(package_json)["scripts"]["test"]
+        # posix=False keeps a word's quotes, which say whether sh leaves it to Node.
+        raw = [(w, w[:1] in "\"'" and w[-1:] == w[:1]) for w in shlex.split(script, posix=False)]
+        words = [(w[1:-1] if quoted else w, quoted) for w, quoted in raw]
+        words = [(w, quoted) for w, quoted in words if w.endswith(".ts")]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return []
+    if any(any(c in w for c in "{[(") or ("**" in w and not quoted) for w, quoted in words):
+        return []
+    wild = {"*": "[^/]*", "?": "[^/]"}
+    patterns = []
+    for word, _ in words:
+        parts = []
+        for segment in word.removeprefix("./").split("/"):
+            if segment == "**":
+                parts.append(r"(?:(?!\.)[^/]+/)*")
+                continue
+            hidden = r"(?!\.)" if segment[:1] in wild else ""
+            parts.append(hidden + "".join(wild.get(c, re.escape(c)) for c in segment) + "/")
+        patterns.append(re.compile("".join(parts).removesuffix("/")))
+    return patterns
+
+
+def check_test_files(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    tests = [f for f in files if f.endswith(TEST_FILE_SUFFIX)]
+    if tests:
+        globs = test_globs(read("package.json", cwd) or "")
+        if not globs:
+            errors.append('package.json: cannot read the test globs from scripts.test (plain paths with `*`, a quoted '
+                          '`**` or `?`), so the test file gate cannot run')
+        else:
+            errors += [f"{f}: `pnpm test` never runs it: no glob in package.json's test script matches; move it or add "
+                       "the glob" for f in tests if not any(g.fullmatch(f) for g in globs)]
+    tracked = set(files)
+    for f in files:
+        if f.endswith((TEST_FILE_SUFFIX, ".d.ts")):
+            continue
+        if NESTED_LIB.match(f):
+            errors.append(f"{f}: a module's lib/ holds its files directly; move this one up")
+        elif MODULE_LIB.match(f):
+            beside = f.removesuffix(".ts") + TEST_FILE_SUFFIX
+            if beside not in tracked:
+                errors.append(f"{f}: a module's lib file needs its test beside it, {beside}")
+    return errors
+
+
+def test_files_self_test() -> None:
+    script = ('node --test --x=$(node -p "Math.max(2, 1)") $TEST_FLAGS "packages/sdk/test/*.test.ts" '
+              '"modules/*.test.ts" "modules/*/lib/*.test.ts"')
+    good = {
+        "package.json": json.dumps({"scripts": {"test": script}}),
+        "packages/sdk/test/a.test.ts": "",
+        "modules/data.test.ts": "",
+        "modules/m/lib/a.ts": "",
+        "modules/m/lib/a.test.ts": "",
+        "modules/m/lib/b.server.ts": "",
+        "modules/m/lib/b.server.test.ts": "",
+        "modules/m/lib/types.d.ts": "",
+        "modules/m/models/order.ts": "",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def found(extra: dict[str, str]) -> list[str]:
+            for path, text in {**good, **extra}.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            git("add", "-A", cwd=root)
+            errors = check_test_files(git("ls-files", cwd=root).splitlines(), root)
+            for path in extra:
+                git("rm", "-qf", path, cwd=root) if path not in good else (root / path).write_text(good[path])
+            git("add", "-A", cwd=root)
+            return errors
+
+        assert found({}) == [], found({})
+        # Outside the globs: another folder, a deeper one, a hidden file.
+        for path in ("spec/x.test.ts", "packages/sdk/test/deep/a.test.ts", "modules/m/models/a.test.ts",
+                     "modules/m/lib/.a.test.ts"):
+            errors = found({path: ""})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: `pnpm test` never runs it"), errors
+        for path in ("modules/m/lib/c.ts", "modules/m/lib/c.server.ts"):
+            errors = found({path: ""})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib file needs"), errors
+        path = "modules/m/lib/deep/d.ts"
+        errors = found({path: ""})
+        assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib/ holds"), errors
+        # A quoted `**` reaches Node; an unquoted one is sh's to expand, as `*`.
+        deep = {"package.json": json.dumps({"scripts": {"test": script + ' "spec/**/*.test.ts"'}}), "spec/a/b.test.ts": ""}
+        assert found(deep) == [], "self-test: a quoted ** is not read"
+        # A script that cannot be read fails closed.
+        for text in ("", "{}", json.dumps({"scripts": {"test": "node --test"}}),
+                     json.dumps({"scripts": {"test": 'node --test "packages/{sdk}/test/*.test.ts"'}}),
+                     json.dumps({"scripts": {"test": script + " spec/**/*.test.ts"}})):
+            errors = found({"package.json": text})
+            assert len(errors) == 1 and errors[0].startswith("package.json: cannot read"), (text, errors)
+        # The whole run reaches the gate.
+        (root / "modules/m/lib/c.ts").write_text("")
+        (root / "Cargo.toml").write_text("[workspace]\n")
+        git("add", "-A", cwd=root)
+        assert any("modules/m/lib/c.ts: a module's lib" in e for e in run(root, staged=False)), "self-test: run skips it"
 
 
 if __name__ == "__main__":

@@ -5844,7 +5844,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
   a screen key (the main view's name, `<module>:<name>`, at most 128 characters) to an entry of at most four keys:
   `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
   characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
-  term), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
+  term; at most `SORT_TERMS_PER_SCREEN` 32, the default of `ZN_ORDER_TERMS`, so a stored sort is one a read accepts,
+  and no field twice; base 0.4.1, #632), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
   none twice) and `devices` (device key, at most `DEVICE_KEY_MAX` 64 letters, digits, `_` or `-`, to `{presentation:
   "cards" | "table", used: "YYYY-MM-DD"}`, at most `DEVICES_PER_SCREEN` 8). The code is the logic check `panes_layout`
   of `base:user_preference`: a write breaking any of it is answered `422 ZN-H422` with the constraint `panes_layout`
@@ -16237,7 +16238,8 @@ counts, the measured contention, the names of the functions and settings it adde
   administrator (the update right on the principal model not narrowed by a record rule, a signed-in user): the gate
   of the password route, 7.9. A number given on a create by anyone else is `403 ZN-H810`. A create that keeps
   given numbers appends one `sequence.explicit` record (7.7) after the draw in the same commit wave, by the caller
-  through `api`, about the first field's model, with per field its model, name, the records as ascending runs
+  through `api`, or, for a write a tool makes for an operator, with no actor and `via` `cli:<operator>` (7.7 "Who
+  and how"), about the first field's model, with per field its model, name, the records as ascending runs
   `[first, last]` (a create of consecutive records stays two numbers long whatever its size; a record over
   `ZN_AUDIT_BODY_BYTES` refuses the write, never truncated) and `kept`, how many given numbers match the format:
   each raises its series' counter past it when the counter is below, and the counter rows themselves show where
@@ -21476,6 +21478,40 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   references written as the target's item index, and leaves out ids, numbered fields, stored computes that read either
   (the registry knows a compute's inputs) and the system fields (creation times, authors); those are checked apart:
   every numbered field is filled, unique in its series and without a gap the series forbids.
+- *As built (DD4, the SDK half, 2026-12-25, builder under autopilot).* The exact specification is the header of
+  `tools/generate_vectors.py`, a Python implementation written from it alone; `spec/vectors/generate.json` holds its
+  output (`check_repo`'s `check_vectors` keeps the two byte for byte equal) and the SDK passes every vector
+  (`packages/sdk/test/generate-vectors.test.ts`); the Rust value function will pass the same file. The choices,
+  each with its reason:
+  - *The mix.* A stable key enters as FNV-1a 64 of its UTF-8 text, and the stream key is three SplitMix64 steps over
+    the seed, the model's key and the field's key; a row seed is one more step over the key xor the item index (a
+    bijection of the index, so the rows of one stream never share a seed), and a row's draws are the SplitMix64
+    sequence from its seed. Reason: a few lines in both languages, no table, and every word is checked by a vector.
+  - *Draw 0 is the null draw* and a value's draws start at draw 1, so adding a null share to a recipe never changes
+    the values that stay. Reason: authors tune null shares often, and a reshuffled data set would break comparisons.
+  - *Integers only.* A position is `floor(d * n / 2^64)` with the span bounded at 2^62 (every product fits 128 bits
+    in Rust); `normal` is the Irwin-Hall bell of four draws over the range and `zipf` draws an octave of ranks, then
+    a rank in it (each rank's share falls as one over the rank, rank 0 alone in the first octave). Reason: a
+    floating `log`, `cos` or `pow` is not correctly rounded alike in V8 and Rust's libm, so exact vectors would fail
+    on a platform's last bit; these shapes are what the recipes need (a bell, a few customers holding most orders).
+  - *Shares in basis points*, written as fractions with at most four decimals and refused otherwise, so `0.3` is
+    the integer 3000 everywhere.
+  - *One invented person per record*: `person.*` and `email` draw from a record-level `person` stream (a reserved
+    field key without a colon), so a contact's name, its given and family name and its email agree whatever fields
+    hold them; emails are `<given>.<family>.<index>@demo.invalid` lower-cased, unique per model by the index.
+  - *Dates* are drawn by day and instants by second from the run's start, an instant in the years 1900 to 2200
+    given by the scenario (DD5), never the clock, so the golden digest stays the same from one day to the next.
+  - *The recipe JSON* is what `dist/generators.json` will hold: `int` bounds as decimal text, decimal bounds as
+    canonical text drawn at the field's scale, enum weights as ordered `[value, weight]` pairs (an object's key order
+    is not kept by every JSON reader), shares as `*_bp`. Authors write `recipe.*` builders, typed by the field's kind
+    through the registry (a required field takes no null share, an enum only its values, an email or phone field
+    only its catalogue kind or `fn`, computed, `children` and `file` fields nothing).
+  - *Contract constants, not settings*, bound a definition: `MAX_TEXT_WORDS` 1,000, `MAX_PATTERN_CHARS` 500,
+    `MAX_PATTERN_WIDTH` 20, `MAX_ENUM_WEIGHTS` 1,000 and `MAX_WEIGHT` 1,000,000, `MAX_RECIPE_DAYS` 36,525, decimal
+    bounds of at most 18 digits. Children per parent are bounded only by a safe integer: data is never capped, and a
+    parent's children span pages (DD5).
+  - *No code yet.* The SDK refuses a malformed `generator(...)` or recipe with a `DefinitionError` and its fix but no
+    code: `ZN-E505` and `ZN-E509` are assigned with `zn check` in the Rust half, which then tags these too.
 
 **6. Running generators: `zn generate`.**
 

@@ -208,17 +208,19 @@ detail" (read the matching bullet before changing a gate or when one fails).
   removed), workflow safety for a public repository, and rules 7, 11, 12, 13, 17 to 20 as code scans: SQL and
   Postgres clients only in zn-sql, outbound sockets only in `zn-egress`, `unsafe` only in `zn-runtime`'s
   `quickjs/raw.rs`, pools from `DbConfig::requests|jobs|install`, every `Semaphore::new` through `zn-fair` or
-  `SEMAPHORE_ALLOWED`, secrets in `Debug` (write `Debug` by hand like zn-auth's `Token`), private paths, guide
-  settings, tool self-tests, status rows and numbers, and raised codes (a code row of `docs/error-codes.md` must be
-  raised in code or say reserved), and no tokio `test-util` in any manifest, `Cargo.lock` naming the
-  dependencies of each member's manifest, one row per error code and no upper wall-clock bound asserted in a Rust
-  test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN` the older ones (#612) and only shrinks).
-  Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
-  `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`) entry needs its reason, and a stale entry fails. Also: build
-  scripts only from an allowlist (a workspace crate with one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s
-  `[bans.build] allow-build-scripts`, whose every name is in `Cargo.lock`), rule 5 (no non-test framework code
-  under `crates/` or `packages/sdk/src` reads or imports a path into `modules/` or depends on a module) and rule 2
-  (no version label for znova in any tracked text).
+  `SEMAPHORE_ALLOWED`, secrets in `Debug` (write `Debug` by hand like zn-auth's `Token`), private paths, password-like
+  literals and account file paths, check commands piped without `pipefail`, session-ending calls in a condition,
+  null bench baselines, guide settings, tool self-tests, status rows and numbers, and raised codes (a code row of
+  `docs/error-codes.md` must be raised in code or say reserved), and no tokio `test-util` in any manifest,
+  `Cargo.lock` naming the dependencies of each member's manifest, one row per error code and no upper wall-clock
+  bound asserted in a Rust test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN` the older ones (#612)
+  and only shrinks). Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`,
+  `UNRAISED_ALLOWED`, `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`) entry
+  needs its reason, and a stale entry fails. Also: build scripts only from an allowlist (a workspace crate with one
+  in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s `[bans.build] allow-build-scripts`, whose every name is in
+  `Cargo.lock`), rule 5 (no non-test framework code under `crates/` or `packages/sdk/src` reads or imports a path
+  into `modules/` or depends on a module) and rule 2 (no version label for znova in any tracked text). Every `*.test.ts` is one `pnpm test` runs, and every module
+  lib file has its test beside it.
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
   `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
@@ -301,6 +303,7 @@ ZN_BREACHED_FILE=off cargo run -p zn-server      HTTP server; settings: docs/str
                                                  unset refuses the start, ZN-A623)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
+python3 tools/generate_vectors.py                regenerate spec/vectors/generate.json (--stdout: print)
 python3 tools/bench.py check|update|measure      instructions and heap blocks per bench iteration under
                                                  valgrind vs tools/bench-baselines.json (CI perf job;
                                                  valgrind is not needed locally; ZN_BENCH_JOBS: cargo

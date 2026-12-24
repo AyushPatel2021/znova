@@ -16,6 +16,7 @@ import {
   layoutProblem,
   pruneLayouts,
   SCREEN_KEY_MAX,
+  SORT_TERMS_PER_SCREEN,
   type DeviceEntry,
   type Layouts,
 } from "./layout.ts";
@@ -163,6 +164,17 @@ test("256 columns and 256 folded columns on a screen pass, 257 are refused with 
   assert.equal(layoutProblem({ "a:b": { columns: columns(COLUMNS_PER_SCREEN), folded: folded(FOLDED_PER_SCREEN) } }), true);
   assert.equal(layoutProblem({ "a:b": { columns: columns(COLUMNS_PER_SCREEN + 1) } }), "Screen a:b keeps 257 columns; at most 256");
   assert.equal(layoutProblem({ "a:b": { folded: folded(FOLDED_PER_SCREEN + 1) } }), "Screen a:b keeps 257 folded columns; at most 256");
+});
+
+test("32 sort terms on a screen pass, 33 are refused, and so is a field sorted twice", () => {
+  const sort = (n: number) => Array.from({ length: n }, (_, i) => ({ field: `f${i}` }));
+  assert.equal(SORT_TERMS_PER_SCREEN, 32);
+  assert.equal(layoutProblem({ "a:b": { sort: sort(SORT_TERMS_PER_SCREEN) } }), true);
+  assert.equal(layoutProblem({ "a:b": { sort: sort(SORT_TERMS_PER_SCREEN + 1) } }), "Screen a:b keeps 33 sort terms; at most 32");
+  assert.equal(
+    layoutProblem({ "a:b": { sort: [{ field: "name" }, { field: "name", desc: true }] } }),
+    "Screen a:b: sort term 2 repeats the field name",
+  );
 });
 
 test("cleanLayouts keeps the screens that keep the contract and leaves out every other one", () => {
