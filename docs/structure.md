@@ -1559,6 +1559,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   change fails at commit; a change of version or features alone is not seen) and one row per error code
   (`check_code_rows`: a code with two rows in `docs/error-codes.md` fails, as when parallel branches each took the
   next free code and the merge had no text conflict).
+  A fourth, upper wall-clock bounds (`check_clock_bounds`; #61, #531, #571): in a member's `tests/`, an inline
+  `#[cfg(test)] mod` or a file of one, no `assert!` or `debug_assert!` holds a measured duration (`.elapsed()`,
+  `Instant::now() -`, `duration_since` but not since `UNIX_EPOCH`, or a name the same function took from one)
+  under a bound (`<`, `<=`, the mirrored `>`, a range's `contains`): prove the outcome, order or a count. A lower
+  bound and a `while` or `if` that gives up pass. Read from rustfmt's spacing; a duration a helper function or
+  another statement's tuple hands over is not followed. `CLOCK_BOUND_ALLOWED` holds the hang guards with their
+  reasons, `CLOCK_BOUND_OPEN` the speed asserts from before the gate: it only shrinks.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
