@@ -4245,8 +4245,8 @@ measured unless marked as a guess.
     `add (place above | below | start | end | index) / swap / remove / set / move / wrap` (`set` changes
     attributes only; our own words, the same as the template patches of 7.24, decided 2026-12-24 under
     autopilot: the earlier before, after, inside, replace and hide followed another platform's words; not built
-    yet, so nothing is migrated; views add `index`, `set`, `move` and `wrap`, templates use add, swap and remove
-    only). Every
+    yet, so nothing is migrated; views also have the place `index` and the operations set, move and wrap; templates use
+    add, swap and remove only). Every
     element has an id: explicit `id="..."`, or automatic (a field's name; a repeated field is `name@1`,
     `name@2`, with a zn check warning to give it an explicit id). Targets: `id`, `name@n`, `kind:id`
     (`tab:lines`) and paths (`tab:lines > group:main > field:discount`); a positional step (`group@2`) is
