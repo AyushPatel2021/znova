@@ -5919,7 +5919,8 @@ the kinds its code defines), 3 "Cells and id ranges" and rule 9, and re-decides 
   included: one address per screen.
 - A fourth segment, or a third that is neither an id (part 7) nor `new`, is not found today. The saved views design
   (docs/design.md "Saved views") gives a saved view its segment; it may not take a positive integer or `new` as a
-  third segment, so a record's address never changes meaning.
+  third segment, so a record's address never changes meaning, and it may hold no `.`, since a last segment with a
+  `.` names a file (part 2) and would answer `404`.
 - The client's own pages (the Apps page, sign-in and resets, the user's own settings) take first segments from the
   reserved list (part 3), so no app takes them.
 
@@ -5937,16 +5938,22 @@ the kinds its code defines), 3 "Cells and id ranges" and rule 9, and re-decides 
   only the client reads the address (part 5), and its record read goes through the one access path. So the entry
   page can never tell whether a record exists (rule 9): it cannot know.
 - The server roots never answer the entry page: `api`, `assets`, `health` and `.well-known`. An unknown path under
-  them is `404 ZN-H418`, as today (`harden::no_route`). Reason for `.well-known`: a probe for a protocol file the
-  server does not serve must see a `404`, not a page that looks like success.
+  them is `404 ZN-H418`, as today (`harden::no_route`), whatever the method. Reason for `.well-known`: a probe for a
+  protocol file the server does not serve must see a `404`, not a page that looks like success.
+- One handler per route takes every method (`any(entry)` for `/` and `/{*path}`, `any(file)` for
+  `/assets/{file}`), never `get` with axum's method fallback: a catch-all registered for `GET` alone would turn
+  today's `404` for `POST /api`, `POST /api/v2/x`, `POST /health/x` or `DELETE /assets/x` into a `405`. In order: a
+  first segment that is a server root answers `no_route` (`404 ZN-H418`) whatever the method (`/assets/{file}` is
+  under one, so its other methods answer `404` too); then `GET` and `HEAD` get the entry page or the file; any other
+  method on a client path gets `no_method` (`405 ZN-H418`) with no `Allow` header (an `Allow` header would name the
+  route's methods, which a `404` path must not show either).
 - A path whose last segment holds a `.` names a file: a file the client build wrote (fingerprinted under `/assets/`,
   or one of the few fixed names at the root such as the icon, revalidated like the entry page) is served as 8
   "Client delivery" says; any other is `404 ZN-H418`, never the entry page, so a missing chunk fails loudly and 8's
   one reload applies. Files are found by exact name in a table the server builds once at its start from the
   build's file list; a request path is never joined to a filesystem path, so no `..`, encoded slash or link reaches
   a file the build did not write.
-- Another method on a client path is `405 ZN-H418` (`harden::no_method`, as today). A server started without a
-  client build (development) answers every client path and file `404 ZN-H418` and logs that once at its start; no
+- A server started without a client build (development) answers every client path and file `404 ZN-H418` and logs that once at its start; no
   new code.
 - Headers, besides 8's (`Cache-Control: no-cache`, the strong `ETag`, `Content-Encoding` and `Vary:
   Accept-Encoding`): `Content-Type: text/html; charset=utf-8`, `X-Content-Type-Options: nosniff` and
@@ -5956,13 +5963,16 @@ the kinds its code defines), 3 "Cells and id ranges" and rule 9, and re-decides 
 - *Round trips*: zero statements. The host comes from the host cache (7.1 "Host lookups"; a cold host costs the one
   control statement every route pays, shared by single flight). No request slot is taken (the slots guard the
   record routes; this answer is bytes from memory, like `/health`). `tests/roundtrips.rs` holds a budget of 0 for
-  both labels below with a warm host cache.
+  the three labels below with a warm host cache.
 - *Limits*: the handler looks at the first and the last segment only, inside a head hyper bounds (8 "Listener
   limits", `ZN_HEADER_READ_TIMEOUT_MS`); the bytes are in memory or the binary; the connection cap and the request
   deadline apply as to every route. Nothing grows with tenants, records or the path.
-- *Measured*: two route labels in `observe::ROUTES`, `GET /{*path}` (the entry page and the fixed root files; `/`
-  counts under it) and `GET /assets/{file}` (the fingerprinted files), `HEAD` counted with `GET` as axum serves it,
-  so 8's per-label bytes and share of `304` answers come per kind of file.
+- *Measured*: three route labels in `observe::ROUTES`: `GET /` (axum's catch-all does not match `/`, so `/` is its
+  own route with the same handler and its own row, which the test of declared routes then finds), `GET /{*path}`
+  (the entry page at any other path and the fixed root files) and `GET /assets/{file}` (the fingerprinted files).
+  `observe::route_id` counts `HEAD` as `GET`; a request with another method on these routes matches no row and
+  counts as `unmatched`, as an unknown path does today. So 8's per-label bytes and share of `304` answers come per
+  kind of file.
 
 **3. Path segments for apps and screens.**
 
@@ -6012,6 +6022,13 @@ the kinds its code defines), 3 "Cells and id ranges" and rule 9, and re-decides 
   screens are named entries patched like 4.1 part 2's `<parts>`: `add` with a place (before or after a named
   screen, start or end; end when none is given), `move`, `remove`, and `set` of `label`, `path` and `former`,
   applied in dependency order. A screen's name is unique within its app, the added screens included (`ZN-E512`).
+- Bounds (rule 18): no manifest limit counts apps or screens today, so `zn check` gets two build limits of a
+  definition, constants like those of `ZN-E236` and `ZN-E375`: at most `MAX_APPS_PER_MODULE` (32) apps in one module
+  and `MAX_SCREENS_PER_APP` (128) screens in one app, counted after the other modules' extensions apply. Past
+  either is `ZN-E514`; the 8 former segments per app or screen (part 3) are `ZN-E510`'s. Reason: the screen index
+  carries every screen of an app with the app (4.1 part 3) and the client resolves an address by walking it, so
+  both stay small and linear; these bound declarations an author writes, never data (rule 18's "data is never
+  capped" holds: records under a screen page as always), and a module needing more splits an app in two.
 
 **5. How the client resolves an address.**
 
@@ -6067,15 +6084,16 @@ screens (name, segment, former segments, model, views with their kinds, form vie
   now ends at 2^53 - 1 (recorded in 3 "Cells and id ranges") and no id needs it.
 - The API's record paths parse ids the same way: `path_id` (zn-server `records/mod.rs`) takes today any positive
   `i64` that `str::parse` accepts, `+12` and `012` included, and sends a statement for an id no record can have.
-  One shared parser serves both, so a non-canonical or too large id names no record on any channel and is refused
-  as `404 ZN-H406` before any statement, the answer of a missing record.
+  One shared parser serves both, so a non-canonical or too large id names no record on any record path and is refused
+  as `404 ZN-H406` before any statement, the answer of a missing record. Ids in bodies, filters and MCP keep their
+  own checks.
 
 **8. Trace: `GET /sales/orders/1064` pasted into a new tab on `acme.example.com`.**
 
 1. The listener takes the connection under its cap; the host is not the files origin, so the request reaches the
    main router. The deadline and the observation layers start.
-2. The first segment `sales` is no server root and the last segment `1064` holds no `.`: the route `GET /{*path}`
-   matches, and its label is recorded.
+2. The route `/{*path}` matches and its label `GET /{*path}` is recorded; its handler finds the first segment
+   `sales` no server root, the method `GET` and the last segment `1064` without a `.`.
 3. The tenant layer finds `acme.example.com` in the host cache (no statement); admission finds the tenant neither
    held nor suspended.
 4. The handler compares `If-None-Match` with the entry page's `ETag`: equal, `304` with no body; else `200` with the
@@ -6099,24 +6117,27 @@ screens (name, segment, former segments, model, views with their kinds, form vie
 - `ZN-E513`: a screen names a model its module cannot see, or a view that is not a main view of that model or not
   visible to the module; an `extendApp` names an app its module does not depend on, or a screen that does not exist
   (in `move`, `remove`, `set` or a place).
-- `ZN-E514` stays free.
+- `ZN-E514`: more than `MAX_APPS_PER_MODULE` (32) apps in one module, or more than `MAX_SCREENS_PER_APP` (128)
+  screens in one app, the screens other modules add included.
 
 **10. Build order.** Each step is its own pull request with its tests and docs.
 
 1. The id parser (part 7): one canonical parser for `path_id` and every id in a record path, tested at the edges (0,
    1, 2^53 - 1, 2^53, `+1`, `01`, 17 digits) with the statement count (none for a refused id), and the last cell's
    maximum where the cells brief sets the sequences. Server only, before the client.
-2. The entry page and files routes (part 2): `GET /{*path}` and `GET /assets/{file}`, the server roots, serving a
+2. The entry page and files routes (part 2): `/`, `/{*path}` and `/assets/{file}`, each one `any` handler, the
+   server roots, serving a
    client directory named by a new setting (`ZN_CLIENT_DIR`, unset meaning no client, documented in
    `docs/structure.md` section 7; the binary embedding and the place per module set stay with 8 and the open item
-   "Compiled client per module set"), 8's caching headers and `304`, part 2's headers, the two labels in
+   "Compiled client per module set"), 8's caching headers and `304`, part 2's headers, the three labels in
    `observe::ROUTES`, budgets of 0 in `tests/roundtrips.rs`. Tests: the same bytes and status for an existing
    record's address, a missing one's, an unreadable one's and a nonsense path; `404` for an unknown file and under
-   every server root; `405`; a held tenant `503`, a suspended tenant and an unknown host `404 ZN-H404`; signed out
+   every server root; `POST` and `DELETE` under each server root (`/api`, `/api/v2/x`, `/health/x`, `/assets/x`,
+   `/.well-known/x`) `404`; `POST` on a client path `405` with no `Allow` header; a held tenant `503`, a suspended tenant and an unknown host `404 ZN-H404`; signed out
    served; the observe canary that no cookie reaches the request lines. Built on a fixture directory (a hand-written
    entry page and one asset), so it comes before the client.
 3. The SDK and `zn check`: `apps.ts` (`app`, `screen`, `extendApp`), the manifest's `apps` and app extensions, the
-   defaults, `ZN-E510`-`ZN-E513`, the reserved list on both sides with its test, the same check in the registry
+   defaults, `ZN-E510`-`ZN-E514`, the reserved list on both sides with its test, the same check in the registry
    load. Server and SDK, before the client.
 4. With the client: the screen index carries apps, segments, former segments and each model's home (part 5, part
    6), built per module set (4.1 build step 4); the client's address parser, its resolution and the kind entry in
@@ -22616,7 +22637,9 @@ measurement asks for one).
   - *Which requests get the entry page* (2026-12-25, 4.3 part 2): on a tenant host, `GET` or `HEAD` of `/` or of a
     path whose first segment is no server root (`api`, `assets`, `health`, `.well-known`) and whose last segment
     holds no `.`, the same bytes for every such path, reading no record (rule 9); a path with a `.` is a file,
-    served or `404 ZN-H418`. Labels `GET /{*path}` and `GET /assets/{file}`, zero statements.
+    served or `404 ZN-H418`; every method in one handler, so a server root stays `404` for any method and another
+    method on a client path is `405` with no `Allow`. Labels `GET /`, `GET /{*path}` and `GET /assets/{file}`,
+    zero statements.
   - *Stale assets after a deploy*: a page open across a release asks for names that no longer exist. The server keeps
     serving the previous release's, and the previous module set's, fingerprinted assets for `ZN_ASSET_KEEP_S` (7
     days, 1 h to 90 d; docs/structure.md section 7), after which such a name is a `404`. The client reloads the entry
