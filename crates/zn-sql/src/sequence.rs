@@ -1328,7 +1328,9 @@ impl Numbering {
     }
 
     /// The write's `sequence.explicit` record by the user who gave the numbers, through `via`
-    /// (docs/decisions.md 7.17 part 5): `None` when no number was given.
+    /// (docs/decisions.md 7.17 part 5): `None` when no number was given. A write a tool made for
+    /// an `operator` (`cli:<operator>`) names it as `via` and has no actor, as the user records of
+    /// that write do (7.7 "Who and how").
     ///
     /// # Errors
     /// `ZN-A562` as [`crate::audit::Body::sequence_explicit`].
@@ -1336,6 +1338,7 @@ impl Numbering {
     pub fn explicit(
         &self,
         via: crate::audit::Via,
+        operator: Option<&crate::audit::Via>,
     ) -> Option<Result<crate::audit::Body, crate::audit::AuditError>> {
         if self.given.is_empty() {
             return None;
@@ -1350,8 +1353,10 @@ impl Numbering {
                 kept: g.kept,
             })
             .collect();
-        Some(crate::audit::Body::sequence_explicit(
-            self.actor, via, &given,
-        ))
+        let (actor, via) = match operator {
+            Some(operator) => (None, operator.clone()),
+            None => (self.actor, via),
+        };
+        Some(crate::audit::Body::sequence_explicit(actor, via, &given))
     }
 }
