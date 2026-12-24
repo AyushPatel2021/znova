@@ -1,5 +1,5 @@
 //! The audit read's pure parts: the filter and cursor a body gives, the right's rule and a
-//! record's answer. The routes are proved against Postgres in `tests/audit.rs`.
+//! record's answer. The routes are proved against Postgres in `tests/audit_read.rs`.
 
 use serde_json::json;
 use zn_sql::Ident;
@@ -68,6 +68,11 @@ fn a_value_the_read_does_not_take_is_refused_at_its_pointer() {
         (json!({"subject": 9}), "/subject"),
         (json!({"from": "2026-01-01"}), "/from"),
         (json!({"from": "2026-13-01T00:00:00Z"}), "/from"),
+        (json!({"from": "2026-01-01T00:00:00+16:00"}), "/from"),
+        (json!({"to": "2026-01-01T00:00:00-15:60"}), "/to"),
+        (json!({"to": "2026-01-01T00:00:00.5-23:59"}), "/to"),
+        (json!({"after": "-62135596800000001.1"}), "/after"),
+        (json!({"after": "253402300800000000.1"}), "/after"),
         (json!({"to": "yesterday"}), "/to"),
         (json!({"to": 0}), "/to"),
         (json!({"after": "1"}), "/after"),
@@ -114,6 +119,93 @@ fn only_an_unnarrowed_update_right_reads_the_log() {
 }
 
 #[test]
+fn an_offset_postgres_holds_is_taken_to_its_edge() {
+    for at in [
+        "2026-01-01T00:00:00Z",
+        "2026-01-01T00:00:00+15:59",
+        "2026-01-01T00:00:00-15:59",
+        "2026-01-01T00:00:00.123456+00:00",
+        "0001-01-01T00:00:00+15:59",
+        "9999-12-31T23:59:59.999999-15:59",
+    ] {
+        assert!(
+            filter(map(&json!({ "from": at, "to": at }))).is_ok(),
+            "{at}"
+        );
+    }
+    assert!(!offset_held("2026-01-01T00:00:00+16:00"));
+    assert!(!offset_held("2026-01-01T00:00:00-16:00"));
+    assert!(!offset_held("+1"));
+    assert!(!offset_held("2026-01-01T00:00:00+ab:00"));
+}
+
+#[test]
+fn a_kind_refusal_never_repeats_the_callers_text() {
+    let long = "k".repeat(100_000);
+    match filter(map(&json!({ "kind": long }))) {
+        Ok(_) => panic!("taken"),
+        Err(e) => {
+            assert!(!e.message.contains("kkk"), "{}", e.message);
+            assert!(e.message.len() < 100, "{}", e.message);
+        }
+    }
+}
+
+/// `r` as the answer writes it, parsed back.
+fn answered(r: &Record) -> Json {
+    let mut out = Out::default();
+    record(&mut out, r);
+    serde_json::from_slice(&out.into_bytes()).unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn a_page_is_written_in_byte_order_within_what_it_counted() {
+    let r = |seq: i64| Record {
+        seq,
+        at: "2026-03-01T00:00:00.123456Z".to_owned(),
+        kind: "user.roles".to_owned(),
+        actor: Some(7),
+        via: "api".to_owned(),
+        subject: Some("users:user/\"9\"".to_owned()),
+        detail: Some(json!({"roles": ["a", "b"]})),
+        after: After {
+            micros: zn_sql::audit::MIN_MICROS,
+            seq: i64::MAX,
+        },
+    };
+    let page = Page {
+        records: vec![r(2), r(1)],
+        more: true,
+        count: Some(zn_sql::db::Counted {
+            n: 10_000,
+            capped: true,
+        }),
+        bytes: 4096,
+        ..Page::default()
+    };
+    let body = written(page);
+    let text = String::from_utf8(body.bytes).unwrap_or_else(|e| panic!("{e}"));
+    let parsed: Json = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+    // The same bytes serde_json writes for the same value (keys in byte order).
+    assert_eq!(text, parsed.to_string());
+    assert_eq!(
+        parsed["next"],
+        json!(format!("{}.{}", zn_sql::audit::MIN_MICROS, i64::MAX))
+    );
+    assert_eq!(parsed["records"].as_array().map(Vec::len), Some(2));
+    // The envelope alone at its longest fits what zn-sql counts for it.
+    let empty = written(Page {
+        more: false,
+        count: Some(zn_sql::db::Counted {
+            n: 10_000,
+            capped: false,
+        }),
+        ..Page::default()
+    });
+    assert!(empty.bytes.len() <= 128, "{}", empty.bytes.len());
+}
+
+#[test]
 fn a_record_answers_its_columns_and_detail_never_a_hash() {
     let r = Record {
         seq: 4,
@@ -126,7 +218,7 @@ fn a_record_answers_its_columns_and_detail_never_a_hash() {
         after: After { micros: 1, seq: 4 },
     };
     assert_eq!(
-        record(&r),
+        answered(&r),
         json!({
             "seq": 4,
             "at": "2026-03-01T00:00:00Z",

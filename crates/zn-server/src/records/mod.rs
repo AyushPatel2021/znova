@@ -53,8 +53,9 @@ pub mod key;
 // Appended: gapless numbering (docs/decisions.md 7.17).
 mod sequence;
 
-// Appended: the audit log's read model (docs/decisions.md 7.7 "Reading").
-mod audit;
+// Appended: the audit log's read model (docs/decisions.md 7.7 "Reading"); `pub(crate)` for its
+// gate, `audit::reads_audit`, which every channel reading the log calls (rule 9).
+pub(crate) mod audit;
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -107,8 +108,10 @@ pub fn routes() -> Router<AppState> {
             "/models/{model}/records/{id}/related/{field}",
             post(related::page),
         )
-        .route("/audit/search", post(audit::search))
-        .route("/audit/count", post(audit::count))
+        // Every method reaches the audit routes, so a caller without the right gets the missing
+        // route's 404 for any of them; the handler answers 405 past its gate.
+        .route("/audit/search", post(audit::search).fallback(audit::search))
+        .route("/audit/count", post(audit::count).fallback(audit::count))
 }
 
 /// A name this crate builds; an error only if a framework invariant broke.

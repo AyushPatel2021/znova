@@ -1610,3 +1610,48 @@ async fn a_damaged_body_reads_as_no_detail_and_the_page_still_answers() -> Resul
     })
     .await
 }
+
+/// Polls `f` once: a read has then taken its lease and sent its statement, and waits for the answer
+/// (the driver's connection task has not run yet).
+async fn poll_once<F: std::future::Future + Unpin>(f: &mut F) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *f).poll(cx))).await
+}
+
+#[tokio::test]
+async fn a_page_and_a_count_run_on_the_scanners_and_a_page_holds_answer_memory() -> Result {
+    with_log("", async |log| {
+        seeded(log).await?;
+        let db = log.t.db();
+        let all = audit::Filter::default();
+        let nobody = audit::Filter {
+            actor: Some(99),
+            ..audit::Filter::default()
+        };
+        // In flight, a page and an exact count each hold a scanner under the tenant's share and
+        // nothing on the point readers, which other tenants' form reads share.
+        let mut page = Box::pin(db.audit_page(ONE, &all, None, 5, Some(100)));
+        assert!(poll_once(&mut page).await.is_pending());
+        let lanes = db.lanes();
+        assert_eq!((lanes.range.in_use, lanes.point.in_use), (1, 0));
+        let page = page.await?;
+        let mut count = Box::pin(db.audit_count(ONE, &nobody, None));
+        assert!(poll_once(&mut count).await.is_pending());
+        let lanes = db.lanes();
+        assert_eq!((lanes.range.in_use, lanes.point.in_use), (1, 0));
+        assert_eq!(count.await?.n, 0);
+        // Dropped in flight (a request past its deadline), the read gives its scanner back.
+        let mut dropped = Box::pin(db.audit_count(ONE, &all, None));
+        assert!(poll_once(&mut dropped).await.is_pending());
+        drop(dropped);
+        assert_eq!(db.lanes().range.in_use, 0);
+        // The page holds answer memory until it is dropped, and counted its JSON.
+        assert_eq!(page.records.len(), 5);
+        assert!(page.memory.bytes() > 0);
+        assert!(db.answers().in_use > 0);
+        assert!(page.bytes > 128 + 5 * 64, "{}", page.bytes);
+        drop(page);
+        assert_eq!(db.answers().in_use, 0);
+        Ok(())
+    })
+    .await
+}

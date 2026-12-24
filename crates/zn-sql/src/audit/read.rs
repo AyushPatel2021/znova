@@ -6,6 +6,13 @@
 //!   one), and, when asked, the count of every matching record stopped one past its cap.
 //! - [`Db::audit_count`] is one statement: the same count, capped or exact.
 //!
+//! Both run on the range lane, as every search, list and count does: a leased scanner under the
+//! tenant's share of the scanners, cancelled when the request is dropped (its deadline), never on
+//! the shared point readers, where an exact count or a filter with no match could hold up every
+//! tenant's point reads past the request's own timeout. A page's rows hold the pool's answer
+//! memory until the answer is written ([`Page::memory`]), like every record page's, and the page
+//! ends early when it runs short.
+//!
 //! Each filter has its index ([`super::INDEXES`]: `(tenant_id, kind, at, seq)`, `(tenant_id,
 //! actor, at, seq)`, `(tenant_id, subject, at, seq)`; without a filter the key `(tenant_id, at,
 //! seq)`), each ending in `(at, seq)`, so a page reads backwards from its cursor with no sort. The
@@ -15,15 +22,17 @@
 //! does, and FORCE row-level security keeps the read inside it.
 //!
 //! A cursor ([`After`]) is the last record's time in microseconds since the Unix epoch and its
-//! `seq`, written `<micros>.<seq>`: two whole numbers bound as parameters, so a made-up one only
-//! moves the start. A record's detail is read from its body only past the checks verification
+//! `seq`, written `<micros>.<seq>`: two whole numbers bound as parameters, the time within the
+//! years 1 to 9999 ([`MIN_MICROS`], [`MAX_MICROS`]), so a made-up one only moves the start. The
+//! cursor's time also bounds `at` alone (`a.at <= ...`) besides the `(at, seq)` row comparison, so
+//! the planner prunes the monthly partitions after it, which a row comparison does not. A record's detail is read from its body only past the checks verification
 //! makes first (no NUL byte, printable ASCII, JSON), so a damaged body reads as a `null` detail,
 //! never as a failed page; `zn audit verify` is what reports it.
 
 use serde_json::Value as Json;
 
 use super::Kind;
-use crate::db::{Counted, Db, Row};
+use crate::db::{Counted, Db, Memory, Row};
 use crate::error::DbError;
 use crate::query::{Statement, TenantId, Value};
 use crate::render::MAX_LIMIT;
@@ -51,8 +60,16 @@ pub struct After {
     pub seq: i64,
 }
 
+/// The earliest time a cursor takes: `0001-01-01T00:00:00Z`, in microseconds since the Unix epoch.
+pub const MIN_MICROS: i64 = -62_135_596_800_000_000;
+/// The latest time a cursor takes: `9999-12-31T23:59:59.999999Z`, in microseconds since the Unix
+/// epoch. Postgres holds later times, but no record is written there and a time past it is not one
+/// a page answered.
+pub const MAX_MICROS: i64 = 253_402_300_799_999_999;
+
 impl After {
-    /// The cursor written as `<micros>.<seq>` ([`After::text`]); `None` for anything else.
+    /// The cursor written as `<micros>.<seq>` ([`After::text`]), its time within [`MIN_MICROS`]
+    /// to [`MAX_MICROS`] and its `seq` positive; `None` for anything else.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let (micros, seq) = text.split_once('.')?;
@@ -65,7 +82,7 @@ impl After {
         };
         let seq = whole(seq).filter(|s| *s > 0)?;
         Some(Self {
-            micros: whole(micros)?,
+            micros: whole(micros).filter(|m| (MIN_MICROS..=MAX_MICROS).contains(m))?,
             seq,
         })
     }
@@ -101,7 +118,22 @@ pub struct Page {
     pub more: bool,
     /// The count of every matching record, when asked, stopped one past the cap.
     pub count: Option<Counted>,
+    /// The page's size as JSON, counted as it was read ([`ENVELOPE`], [`PER_RECORD`] and every
+    /// value): what the answer is written in, never more.
+    pub bytes: u64,
+    /// The answer memory the page holds; it goes back when the last clone is dropped, so the
+    /// server keeps it until the answer is written.
+    pub memory: Memory,
 }
+
+/// A page's own JSON around its records, counted before the first: `{"capped":false,
+/// "count":10000,"more":true,"next":"<micros>.<seq>","records":[]}` at the longest cursor is 103
+/// bytes.
+pub(crate) const ENVELOPE: u64 = 128;
+/// One record's JSON besides its values: the keys `actor`, `at`, `detail`, `kind`, `seq`,
+/// `subject` and `via` with their quotes and colons, the braces, the commas between the values
+/// and the one before the record: 60 bytes.
+pub(crate) const PER_RECORD: u64 = 64;
 
 /// The parameters of one statement, numbered as they are pushed.
 #[derive(Default)]
@@ -184,8 +216,11 @@ pub(crate) fn page_statement(
     if let Some(after) = after {
         let micros = p.push(Value::Int(after.micros));
         let seq = p.push(Value::Int(after.seq));
+        // The bound on `at` alone prunes the partitions after the cursor; the row comparison
+        // then starts the page right after it.
         parts.push(format!(
-            "(a.at, a.seq) < ('epoch'::timestamptz + {micros}::int8 * interval '1 microsecond', \
+            "a.at <= 'epoch'::timestamptz + {micros}::int8 * interval '1 microsecond' AND \
+             (a.at, a.seq) < ('epoch'::timestamptz + {micros}::int8 * interval '1 microsecond', \
              {seq}::int8)"
         ));
     }
@@ -304,6 +339,7 @@ pub(crate) fn decode_page(rows: &[Row], limit: u32, count: Option<u32>) -> Resul
         records,
         more,
         count,
+        ..Page::default()
     })
 }
 
@@ -326,11 +362,13 @@ impl Db {
     /// from the newest): at most `limit` records (1 to [`MAX_LIMIT`]), fewer when their bytes pass
     /// this pool's answer budget ([`Db::answer_bytes`]; the first one always comes), with `more`
     /// when another page follows, and the count stopped one past `count` (1 to [`MAX_LIMIT`]) when
-    /// asked. One statement on a reader.
+    /// asked. One statement on the range lane, under the tenant's share; its rows hold answer
+    /// memory until the page is dropped, and the page ends early when that runs short.
     ///
     /// # Errors
     /// `ZN-S390` (nothing sent) for a `limit` or `count` outside its range; `ZN-S320`, `ZN-S321`;
-    /// `ZN-S322` for another shape.
+    /// `ZN-S322` for another shape; `ZN-S327` when no scanner comes within the wait; `ZN-S335`
+    /// (nothing sent) when no answer memory comes.
     pub async fn audit_page(
         &self,
         tenant: TenantId,
@@ -344,16 +382,23 @@ impl Db {
             bound("audit count cap", cap)?;
         }
         let st = page_statement(tenant, filter, after, limit + 1, self.answer_bytes(), count);
-        let rows = self.run_read(&st).await?;
-        decode_page(&rows, limit, count)
+        let listing = self.range_listed(&st, tenant, ENVELOPE, PER_RECORD).await?;
+        let page = decode_page(&listing.rows, limit, count)?;
+        Ok(Page {
+            more: page.more || listing.cut,
+            bytes: listing.bytes,
+            memory: listing.memory,
+            ..page
+        })
     }
 
     /// The count of `tenant`'s audit records `filter` matches: stopped one past `cap` (1 to
-    /// [`MAX_LIMIT`]), or exact without one, however many. One statement on a reader.
+    /// [`MAX_LIMIT`]), or exact without one, however many. One statement on the range lane, under
+    /// the tenant's share, cancelled when dropped.
     ///
     /// # Errors
     /// `ZN-S390` (nothing sent) for a `cap` outside its range; `ZN-S320`, `ZN-S321`; `ZN-S322` for
-    /// another shape.
+    /// another shape; `ZN-S327` when no scanner comes within the wait.
     pub async fn audit_count(
         &self,
         tenant: TenantId,
@@ -363,7 +408,9 @@ impl Db {
         if let Some(cap) = cap {
             bound("audit count cap", cap)?;
         }
-        let rows = self.run_read(&count_statement(tenant, filter, cap)).await?;
+        let rows = self
+            .range_rows(&count_statement(tenant, filter, cap), tenant)
+            .await?;
         let first = rows.first().and_then(|r| r.first());
         match cap {
             Some(cap) => counted(first, cap),

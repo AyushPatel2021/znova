@@ -114,6 +114,7 @@ fn each_filter_is_its_own_fragment_and_parameter_in_count_and_page() {
         "a.kind = $8::text",
         "a.at < $12::timestamptz",
         "(a.at, a.seq) < ('epoch'::timestamptz + $13::int8 * interval '1 microsecond', $14::int8)",
+        "a.at <= 'epoch'::timestamptz + $13::int8 * interval '1 microsecond' AND (a.at",
         "LIMIT $15::int8) AS p",
         "w.run <= $16::int8",
     ] {
@@ -175,6 +176,7 @@ fn an_empty_page_carries_its_count_and_no_records() {
                 n: 0,
                 capped: false
             }),
+            ..Page::default()
         }
     );
     let page = decode_page(&[empty(None)], 5, None).unwrap_or_else(|e| panic!("{e}"));
@@ -267,4 +269,23 @@ fn bounds_outside_one_to_the_renderer_limit_are_refused() {
         let e = bound("x", bad).err().map(|e| e.code());
         assert_eq!(e, Some("ZN-S390"), "{bad}");
     }
+}
+
+#[test]
+fn a_cursor_time_is_taken_from_year_1_to_year_9999_only() {
+    for micros in [MIN_MICROS, MIN_MICROS + 1, 0, MAX_MICROS - 1, MAX_MICROS] {
+        let after = After { micros, seq: 1 };
+        assert_eq!(After::parse(&after.text()), Some(after), "{micros}");
+    }
+    for micros in [MIN_MICROS - 1, MAX_MICROS + 1, i64::MIN, i64::MAX] {
+        let text = format!("{micros}.1");
+        assert_eq!(After::parse(&text), None, "{text}");
+    }
+    // The edges are the first and the last microsecond of those years.
+    assert_eq!(MIN_MICROS, -62_135_596_800 * 1_000_000);
+    assert_eq!(MAX_MICROS, 253_402_300_800 * 1_000_000 - 1);
+    assert_eq!(
+        After::parse(&format!("1.{}", i64::MAX)).map(|a| a.seq),
+        Some(i64::MAX)
+    );
 }

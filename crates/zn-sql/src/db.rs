@@ -1582,6 +1582,42 @@ impl Db {
     }
 }
 
+// ── Framework listings on the range lane (the audit log's pages, docs/decisions.md 7.7) ──
+
+impl Db {
+    /// A framework listing of `tenant` ([`crate::audit`]'s pages): `st` on the range lane (a leased
+    /// scanner under the tenant's share, cancelled when dropped; the next reader unprepared without
+    /// scanners), its rows held in answer memory like [`Db::read`]'s and counted as JSON by
+    /// [`read::Listed`] (`envelope` bytes, then `per_row` and each value): the page ends at the row
+    /// before the byte budget or before answer memory runs short, the first row always kept.
+    ///
+    /// # Errors
+    /// `ZN-S335` when no answer memory comes for the first row (none sent when it is the first
+    /// permit); the statement's own errors.
+    pub(crate) async fn range_listed(
+        &self,
+        st: &Statement,
+        tenant: TenantId,
+        envelope: u64,
+        per_row: u64,
+    ) -> Result<read::Listing, DbError> {
+        let shape = Shape::Range(tenant);
+        let answers = &self.inner.answers;
+        let held = answers.memory.first(tenant).await?;
+        let mut sink = Sink::new(
+            read::Listed::new(answers.bytes, envelope, per_row),
+            Some(held),
+            self.grow_wait(shape),
+            answers.memory.tenant_bytes(),
+        );
+        let cut = self
+            .stream_read(&mut Pick::one(st), shape, &mut sink)
+            .await?;
+        let (listed, memory) = sink.finish();
+        Ok(listed.listing(cut, memory))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
