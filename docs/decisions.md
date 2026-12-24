@@ -15873,7 +15873,7 @@ counts, the measured contention, the names of the functions and settings it adde
   plan again to the hash they recorded (`plan_recorded` builds them only when its release recorded `true`
   over one that recorded `false`; an `expanding` release an older framework recorded is finished without them
   and the next run builds them, as for path indexes), an idle run sends no statement more, and `zn plan`
-  shows the same steps (`Executor::numbered_held`). The control role's start check (`schema_version`) does not
+  shows the same steps (`Executor::installed_numbered`, one read of the releases). The control role's start check (`schema_version`) does not
   read the column, so a start that does not migrate works while the migration is pending. The index name is
   reserved while the release holds it, so a later unique rule of the same name is refused (`ZN-M007`) whether
   the index is built yet or not. No new table, so nothing for the upgrade gate's seed. (2) **Repeated numbers
@@ -15884,7 +15884,9 @@ counts, the measured contention, the names of the functions and settings it adde
   tenant under each one's row-level security (FORCE applies to the owner too), by pages of 500 tenants from
   the tenant table, two round trips a page, each statement under `ZN_PARTITION_STATEMENT_MS` (the run's owner
   statement limit), grouped as the index compares (`NULLS NOT DISTINCT`, unnumbered rows left out); a count
-  that fails is logged and the code still says which field. The release the run recorded stays `expanding`
+  that fails is logged and the code still says which field. The count costs at most O(tenants) x
+  `ZN_PARTITION_STATEMENT_MS` (one bounded statement per tenant, a batch per page of 500), and it runs only
+  after a refused build, never on a run that succeeds. The release the run recorded stays `expanding`
   and resumes once the numbers are fixed. Chosen over counting before every build: that scan would double the
   work of each build and still race a duplicate written between the count and the build, and the counting
   runs only after a refused build. Tests: `zn-schema/tests/upgrades.rs` (the step when the state does not hold

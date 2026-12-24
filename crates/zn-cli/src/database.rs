@@ -139,8 +139,7 @@ pub async fn plan(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
     } else {
         let db = pool(&config).await?;
         let executor = Executor::new(owner, config.app_role.clone(), db);
-        let (state, dev) = executor.installed().await?;
-        (state, dev, executor.numbered_held().await?)
+        executor.installed_numbered().await?
     };
     let manifests: Vec<_> = modules.iter().map(|m| m.manifest.clone()).collect();
     let catalog = state.catalog()?;

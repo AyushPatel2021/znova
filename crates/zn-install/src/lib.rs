@@ -869,15 +869,21 @@ fn recordable(target: &[Manifest]) -> Result<(), InstallError> {
 // ── the installed numbered fields' indexes (docs/decisions.md 7.17 part 4, #573) ──
 
 impl Executor {
-    /// Whether the newest settled release was recorded by a framework that builds the installed
-    /// numbered fields' unique indexes (`zn_sql::control::Release::numbered_indexes`): what `zn
-    /// plan` passes as `zn_schema::PlanInput::numbered_held`, as a run does.
+    /// [`Executor::installed`] with whether the newest settled release was recorded by a framework
+    /// that builds the installed numbered fields' unique indexes
+    /// (`zn_sql::control::Release::numbered_indexes`), from one read of the releases: what `zn plan`
+    /// passes as `zn_schema::PlanInput::numbered_held`, as a run does.
     ///
     /// # Errors
     /// `ZN-M080`, `ZN-M079`.
-    pub async fn numbered_held(&self) -> Result<bool, InstallError> {
+    pub async fn installed_numbered(&self) -> Result<(State, bool, bool), InstallError> {
         let m = self.migrator().await?;
-        Ok(apply::releases(&m).await?.numbered.settled)
+        let releases = apply::releases(&m).await?;
+        let dev = m
+            .has_flag(DEV)
+            .await
+            .map_err(InstallError::db("reading the dev flag"))?;
+        Ok((releases.state, dev, releases.numbered.settled))
     }
 }
 

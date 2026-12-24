@@ -971,4 +971,32 @@ mod tests {
             "{text}"
         );
     }
+
+    #[test]
+    fn repeated_numbers_name_the_field_and_the_count_or_that_counting_failed() {
+        let counted = InstallError::NumberedDuplicates {
+            field: "demo:item.number".to_owned(),
+            count: Some(4),
+        }
+        .to_string();
+        assert!(
+            counted.starts_with(
+                "ZN-H819: the numbered field demo:item.number holds 4 number(s) more than once"
+            ),
+            "{counted}"
+        );
+        let failed = InstallError::NumberedDuplicates {
+            field: "demo:item.number".to_owned(),
+            count: None,
+        }
+        .to_string();
+        assert!(
+            failed.starts_with(
+                "ZN-H819: the numbered field demo:item.number holds a number more than once \
+                 (counting them failed), so its unique index cannot be built"
+            ),
+            "{failed}"
+        );
+        assert!(failed.ends_with("then run again"), "{failed}");
+    }
 }
