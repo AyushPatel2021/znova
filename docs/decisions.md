@@ -22067,6 +22067,11 @@ measurement asks for one).
   apt (a second way of installing it, unlike what developers run). `tools/check_repo.py` keeps every image
   in compose files and workflows pinned by digest, one digest per image name, so CI tests the Postgres
   developers run.
+  Starting that container (in `rust` and `upgrade`) and restarting it each get exactly one more try
+  (2026-12-24): Docker sometimes fails to bind the port ("failed programming external connectivity"), which turned a run red. The check that each
+  member's library builds alone is its own job, `members`, beside `rust` (2026-12-24, measured review: it took
+  56 s on the rust job's critical path). It restores the rust job's cargo cache and never saves it. It is not a
+  required check until the owner adds it.
 - **Scheduled whole-system reviews, read-only and measured in turns** (owner, 2026-12-14). Agents building
   one feature at a time each see only their part, so problems between parts and slow drift from these rules
   go unseen. A review of the whole system runs at least every two weeks and after every 15 merged PRs. Read-only

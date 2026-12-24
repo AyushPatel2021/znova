@@ -191,11 +191,16 @@ jobs:
           done
           [ -n "$pulled" ] || { echo "neither mirror.gcr.io nor docker.io served $ref in 3 rounds"; exit 1; }
           echo "pulled $pulled"
-          docker run -d --name zn-postgres -p 54318:5432 -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
-            -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled" \
-            postgres -c max_connections=300 -c shared_preload_libraries=pg_stat_statements \
-            -c log_min_duration_statement=250ms -c log_parameter_max_length=0 -c log_lock_waits=on \
-            -c compute_query_id=on -c track_io_timing=on
+          start() {
+            docker run -d --name zn-postgres -p 54318:5432 -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
+              -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled" \
+              postgres -c max_connections=300 -c shared_preload_libraries=pg_stat_statements \
+              -c log_min_duration_statement=250ms -c log_parameter_max_length=0 -c log_lock_waits=on \
+              -c compute_query_id=on -c track_io_timing=on
+          }
+          # Docker sometimes fails to bind the port ("failed programming external connectivity"): one more try,
+          # without the container the failed one left behind.
+          start || { docker rm -f zn-postgres || true; sleep 5; start; }
           timeout 120 sh -c 'until pg_isready -q -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
             || { docker logs zn-postgres; echo "Postgres was not ready within 120 s"; exit 1; }
       # The build, the test databases and Postgres's temp files of the million-row plan tests share the runner
@@ -245,7 +250,8 @@ jobs:
       - name: room for the test pools (max_connections 300, as dev/compose.yaml)
         run: |
           psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_connections = 300"
-          docker restart zn-postgres
+          # The same port bind can fail here: one more try. `start`, not a new container, so the setting stays.
+          docker restart zn-postgres || { sleep 5; docker start zn-postgres; }
           timeout 60 sh -c 'until pg_isready -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
             || { echo "Postgres did not come back within 60 s after the restart"; exit 1; }
           max=$(psql -h 127.0.0.1 -p 54318 -U znova -d znova -At -c "SHOW max_connections")
@@ -279,18 +285,6 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo fetch --locked
       - run: cargo clippy --frozen --all-targets -- -D warnings
-      # Features unify across the workspace build, so a member whose library leans on a feature only another
-      # member turns on builds above and fails on its own (#71 used tokio::join! with `macros` only in
-      # dev-dependencies). Each member's library is checked alone (measured in CI: 55 s).
-      # The list is its own assignment so a failed `cargo metadata` fails the step instead of running no check.
-      - name: each member builds alone
-        run: |
-          set -euo pipefail
-          members=$(cargo metadata --no-deps --frozen --format-version 1 | python3 -c 'import json, sys; print(" ".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"] if any("lib" in t["kind"] for t in p["targets"]))))')
-          test -n "$members" || { echo "no member with a library found" >&2; exit 1; }
-          for p in $members; do
-            cargo check --frozen -p "$p" --lib
-          done
       # The tests compile first, then run under their own bound, so a hung test is cut at 14 minutes with the
       # step named, not at the job's 26, and a compile that slows shows in its own step's time (review
       # 2026-12-21).
@@ -323,6 +317,65 @@ jobs:
       - name: disk after the tests
         if: always()
         run: df -h /
+
+  # Its own job beside `rust`, not one of its steps: it took about 56 s on that job's critical path (measured
+  # review of 2026-12-24). It needs no Postgres, Node or pnpm, and it restores the rust job's cargo cache
+  # (the same paths and key) and never saves it. Not a required check.
+  members:
+    name: each member builds alone
+    needs: [changes, repo]
+    # As `rust`: fails safe on a failed or cancelled `changes`.
+    if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-24.04
+    # 10 for the steps (room for a cold cache) and 6 for two checkouts.
+    timeout-minutes: 16
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      # One more try when the checkout failed or hung (3 minutes each; the job timeout holds both): a single
+      # network error once turned main red.
+      # Duplicated on purpose (a step cannot retry itself); keep both copies identical.
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: toolchain (the pinned channel, no extra components)
+        run: |
+          ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$ch" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      # The older entry is allowed on `main` too: nothing is saved here, so no leftovers can pile up, and on a
+      # push that changes Cargo.lock the exact entry does not exist yet while `rust` is still building it.
+      - name: cargo cache (the rust job's, restore only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - run: cargo fetch --locked
+      # Features unify across the workspace build, so a member whose library leans on a feature only another
+      # member turns on builds in the workspace and fails on its own (#71 used tokio::join! with `macros` only in
+      # dev-dependencies). Each member's library is checked alone.
+      # The list is its own assignment so a failed `cargo metadata` fails the step instead of running no check.
+      - name: each member builds alone
+        run: |
+          set -euo pipefail
+          members=$(cargo metadata --no-deps --frozen --format-version 1 | python3 -c 'import json, sys; print(" ".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"] if any("lib" in t["kind"] for t in p["targets"]))))')
+          test -n "$members" || { echo "no member with a library found" >&2; exit 1; }
+          for p in $members; do
+            cargo check --frozen -p "$p" --lib
+          done
 
   typescript:
     name: typescript typecheck and tests
@@ -686,11 +739,16 @@ jobs:
           done
           [ -n "$pulled" ] || { echo "neither mirror.gcr.io nor docker.io served $ref in 3 rounds"; exit 1; }
           echo "pulled $pulled"
-          docker run -d --name zn-postgres -p 54318:5432 -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
-            -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled" \
-            postgres -c max_connections=300 -c shared_preload_libraries=pg_stat_statements \
-            -c log_min_duration_statement=250ms -c log_parameter_max_length=0 -c log_lock_waits=on \
-            -c compute_query_id=on -c track_io_timing=on
+          start() {
+            docker run -d --name zn-postgres -p 54318:5432 -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
+              -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled" \
+              postgres -c max_connections=300 -c shared_preload_libraries=pg_stat_statements \
+              -c log_min_duration_statement=250ms -c log_parameter_max_length=0 -c log_lock_waits=on \
+              -c compute_query_id=on -c track_io_timing=on
+          }
+          # Docker sometimes fails to bind the port ("failed programming external connectivity"): one more try,
+          # without the container the failed one left behind.
+          start || { docker rm -f zn-postgres || true; sleep 5; start; }
           timeout 120 sh -c 'until pg_isready -q -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
             || { docker logs zn-postgres; echo "Postgres was not ready within 120 s"; exit 1; }
       - name: the upgrade gate
