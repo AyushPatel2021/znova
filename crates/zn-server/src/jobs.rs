@@ -200,11 +200,27 @@ struct ModuleSchedule {
 
 impl Handler for ModuleSchedule {
     fn run<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> Running<'a> {
-        // Module logic keeps the attempt's deadline: a call gets the earlier of it and its own.
-        Box::pin(zn_logic::runtime::within(
-            job.deadline(),
-            self.page(job, tx),
-        ))
+        Box::pin(async move { self.run_then(job, tx).await.map(|_| ()) })
+    }
+
+    /// The page, then, once the job committed, the principal cache told about the models it wrote
+    /// ([`AppState::principals_changed`]): a user a schedule deactivated, or whose roles it changed,
+    /// is read again at their next request, as after a request's write. Told after the commit, never
+    /// before: a request between a drop and the commit would cache the old principal again.
+    fn run_then<'a>(&'a self, job: &'a Job, tx: &'a Tx) -> zn_jobs::RunningThen<'a> {
+        Box::pin(async move {
+            // Module logic keeps the attempt's deadline: a call gets the earlier of it and its own.
+            let page = zn_logic::runtime::within(job.deadline(), self.page(job, tx));
+            let written = Box::pin(page).await?;
+            if written.is_empty() {
+                return Ok(None);
+            }
+            let (state, tenant) = (self.state.clone(), job.tenant);
+            let then: zn_jobs::AfterCommit = Box::new(move || {
+                state.principals_changed(tenant, written.iter().map(String::as_str));
+            });
+            Ok(Some(then))
+        })
     }
 }
 
@@ -230,7 +246,8 @@ fn failure(e: &ApiError) -> Failure {
 }
 
 impl ModuleSchedule {
-    async fn page(&self, job: &Job, tx: &Tx) -> Result<(), Failure> {
+    /// One page of the schedule; the models its write set wrote ([`schedule::Ran::written`]).
+    async fn page(&self, job: &Job, tx: &Tx) -> Result<Vec<String>, Failure> {
         let registry = self.state.registry();
         let Some(s) = registry.schedules().iter().find(|s| s.id == job.kind) else {
             return Err(Failure::Never(format!(
@@ -285,7 +302,7 @@ impl ModuleSchedule {
             messages_digest = %digest(&joined),
             "schedule ran"
         );
-        Ok(())
+        Ok(ran.written)
     }
 }
 

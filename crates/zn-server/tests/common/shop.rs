@@ -26,7 +26,8 @@
 //!   order through `noteOrder`; `expire_and_more` cancels its page and order 1 too (`expireAndMore`);
 //!   `own_expire` runs `expireQuotations` as `sales:user` (rule `salesperson = $ctx user`) and
 //!   `audit_expire` as the test role `sales:auditor` (read and update orders, rule
-//!   `salesperson != $ctx user`); `purge_drafts` deletes its page (`purgePage`).
+//!   `salesperson != $ctx user`); `purge_drafts` deletes its page (`purgePage`);
+//! - `retire_user` (`retireUser`, no schedule declares it: a test's patch does) deactivates user 2.
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -133,6 +134,9 @@ export function handOver(batch, params) {
   return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id),
     values: String(id) === String(a.order) ? { salesperson: String(a.user) } : { terms: "Handed over" } })) };
 }
+export function retireUser() {
+  return { ops: [{ op: "update", model: "base:user", id: "2", values: { active: false } }] };
+}
 "#;
 
 fn example(module: &str) -> Result<Json> {
@@ -216,6 +220,7 @@ fn manifests_patched(patch: Patch<'_>) -> Result<(Vec<Manifest>, String)> {
         json!("handOver"),
         json!("runOps"),
         json!("runRange"),
+        json!("retireUser"),
     ]);
     exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
     test_access(&mut sales)?;
