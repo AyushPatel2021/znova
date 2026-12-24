@@ -9448,9 +9448,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
   verification as a record from the future.
 - *Body.* The exact canonical JSON bytes of every field of the record: `kind`, `actor`, `via`, `subject` and
   the kind's detail. `kind` is a framework name (`password.set`, `password.reset`, `session.revoke`,
-  `user.create`, `user.roles`, `user.disable`, `secret.set`, `secret.origins`, `secret.uses`, `secret.delete`,
-  `secret.rotate`, `key.rewrap`, `tenant.hold_release`, `module.install`, `audit.drop` (retention, written by
-  the owner only); a new kind is added in code with its
+  `user.create`, `user.roles`, `user.disable`, `user.enable`, `sequence.explicit`, `secret.set`,
+  `secret.origins`, `secret.uses`, `secret.delete`, `secret.rotate`, `key.rewrap`, `tenant.hold_release`,
+  `module.install`, `audit.drop` (retention, written by the owner only); a new kind is added in code with its
   test). A body never holds a secret, a token or a password, even hashed (rules 11, 19; a canary test per
   kind).
 - *Personal data.* A body holds ids and framework names only: `actor` a user id, `subject` a model and id or
@@ -9493,8 +9493,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
   /api/v1/audit/search` and `/audit/count`, *As built (AUDIT-1, the read model)*; not a registry model), behind
   one gate, `audit.read`: for now the account-wide administrator (the update right on the principal model with no
   record rule narrowing it); without it every read answers like a missing route. Every other channel that reads
-  the log (MCP, export, search) calls the same gate, zn-server `records::audit::reads_audit`, and the same zn-sql
-  reads; none gets a path of its own. Filters on `kind`, `actor`, `subject` and time, each with its index (rule 18:
+  the log (MCP, export, search) will call the same gate, zn-server `records::audit::reads_audit`, and the same
+  zn-sql reads; none gets a path of its own. No other channel reads the log today. Filters on `kind`, `actor`, `subject` and time, each with its index (rule 18:
   `(tenant_id, kind, at, seq)`, `(tenant_id, actor, at, seq)`, `(tenant_id, subject, at, seq)`, so keyset
   ties need no sort); the list pages by `(at, seq)` keyset, never capped. AI reads it only as the calling user
   with that right; there is no write path to expose (rule 10). The audit log is not a source of the change
@@ -9847,7 +9847,10 @@ that framework migrations and the partition run use; the zn-schema planner does 
     96 per row) stay within the pool's answer budget (`ZN_ANSWER_BYTES`), the first always, so a page of
     records near `ZN_AUDIT_BODY_BYTES` (up to 1 MiB each) is cut, not built whole; `more` says a page
     follows. `count: true` adds the count stopped one past `COUNT_CAP` (`capped`) in the same statement;
-    the count route gives it exact with `exact`.
+    the count route gives it exact with `exact`. The two byte figures are separate bounds: the 96 per row
+    is the SQL statement's own cut against `ZN_ANSWER_BYTES`, made before any row is sent, and the 64 per
+    record plus its values (*Answer memory* below) is the stream's count of the JSON it writes, held in
+    `ZN_ANSWER_MEMORY`.
   - *Round trips* (rule 17): a page with its count, a capped count and an exact count are one statement
     each; a caller without the right and a refused value send none (`roundtrips.rs` `audit_cases`).
   - *The range lane, not the point readers* (a review finding). Both reads run where every search, list
@@ -9881,8 +9884,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
     log is its own; the cursor walk, one statement a page; filters; `ZN-A579`; a held tenant `503 ZN-H426`
     and a suspended one the unknown host's `404 ZN-H404`, nothing sent; a canary in a record's detail and
     subject reaches no request line and no refusal).
-  - *Not here*: the `user.create`, `user.roles` and `user.disable` writers (their own pull request), and
-    `session.revoke` (zn-auth's `revoke_sessions` still has no caller outside its tests).
+  - *Not here*: the `user.create`, `user.roles` and `user.disable` writers (the next bullet, their own pull
+    request), and `session.revoke` (zn-auth's `revoke_sessions` still has no caller outside its tests).
   - Design toolkit (rule 21): pagination (keyset on an index each filter has, partitions pruned after the
     cursor), limits (page, answer bytes and answer memory, count cap, the exact count reachable, input
     bounds on every value), fair share (the tenant's half of the scanners and of the answer memory, its
@@ -9892,6 +9895,76 @@ that framework migrations and the partition run use; the zn-schema planner does 
     slots, shares and timeouts above; a caller without the right costs no statement), security (one gate
     from cached roles, missing for everyone else on every method and header); cache, queue, shard and
     replication: none (a read of one tenant's rows).
+- *As built (AUDIT-1, the user writers)* (2026-12-24, branch `feat/audit-user-writers`). zn-sql `audit/body.rs`
+  (`Body::user_create`, `Body::user_roles`, `Body::user_active`, `RolesChange`, `Kind::UserEnable`) and
+  zn-server `records/user_audit.rs` with the shared write path (`records/apply.rs`, `records/key.rs`). Decided
+  under autopilot, with the reasons:
+  - *Where.* Every write of a user record goes through the shared writer (`Writer::create`, `Writer::update`;
+    a run of updates on the principal model always goes op by op), so the writer notes what a write did to a
+    user and the commit appends the records: the record API, actions and schedule pages alike, never a path
+    of their own. Deletes write none (no kind; the credential goes with the record).
+  - *What.* `user.create` per user record created, its detail `{"active", "roles"}` (role record ids as runs
+    `[first, last]`, as `sequence.explicit` keeps record ids); `user.roles` when a write changed the role
+    links, its detail what the write gave, not the resulting set (`{"set"}` the list sent, which keeps the
+    links to roles the caller cannot read, so the user may hold more; `{"add", "remove"}` as sent, which may
+    name a role already held or not held), written only when
+    a link was removed or added (the link writers now say so from the counts they already get, no statement
+    more), so a form sending the same list again writes none; `user.disable` and the new `user.enable` (lead's
+    decision: re-enabling is as much a security event as disabling, and a kind costs no migration: the
+    writer takes any dotted lowercase name) when the active marker really changes, their detail empty. The
+    old marker is read by the update's own version read (one column more, no statement more), so a save
+    sending the value it holds writes none. A write that changes roles and the marker writes both. Subjects
+    are `<model>/<id>`, details ids and booleans only (7.7 "Personal data").
+  - *Who and how.* The actor is the calling user (none for a role run); `via` is `api` for the record API,
+    `action` for an action, `job` for a schedule page. A tool writing for an operator names the operator
+    instead: `zn tenant create` makes a tenant's first administrator through the record API as that
+    administrator, user 0 before the user exists, so its `user.create` has no actor and `via`
+    `cli:<operator>`, as the `password.reset` that follows it (zn-server `Local::as_operator` puts the
+    operator on the request; `Caller::operator` carries it to the writer; no HTTP request can set it). Any
+    other caller below user 1 also writes with no actor, a backstop: the log takes user ids from 1.
+  - *When* (rule 17). The records are appended in the commit wave after the draw and the `sequence.explicit`
+    record, one statement each and no round trip more, the audit head's lock the last the transaction
+    takes; a refused write commits nothing and leaves none. A schedule page, which its job commits, sends
+    them with its draw in one wave of their own before that commit (no round trip more when it draws, one
+    when it only audits). The bound (rule 18): a write appends at most two records per op on the principal
+    model (a create one, an update its roles and its marker), and each such op is already a statement of its
+    own (principal runs go op by op), so the records grow with the write and nothing else. They are never
+    refused for being many: the draw, the records and the finish go in waves of at most `MAX_WAVE_ITEMS`
+    (64), in their order, the draw first, the head lock last and the last wave with the `COMMIT`
+    (`key::waves`), so N records cost N statements, and a write whose closing statements number more than 64
+    pays floor((items - 1) / 64) round trips more (rule 17: the price of never refusing a write for its size;
+    below 64 nothing moves, and every `roundtrips.rs` budget is unchanged). A review finding: one wave of more
+    than 64 statements was refused (`ZN-S316`), so an action making 70 users failed. `MAX_WAVE_ITEMS` stays a
+    protocol bound that data never reaches; this commit and a schedule page's wave are the only waves that
+    grow with data (every other holds a fixed handful of statements), so the split lives there and not in
+    zn-sql's sender. `roundtrips.rs` `user_cases` pins a save of the marker unchanged at what any
+    one-field update sends (7 statements, 6 round trips) and turning it off at one statement more (8, 6):
+    the reason for the count raised is this record. No other pinned count moves (no case wrote a user record).
+  - *Limits* (rule 18). A body over `ZN_AUDIT_BODY_BYTES` refuses the write (`500`, `ZN-A563` in the log,
+    nothing commits), never cut. A role list is at most `MAX_IDS` (1,000) ids per list: a thousand
+    consecutive ids stay two numbers, a thousand scattered ids below a million fit the default 16,384 bytes,
+    and the largest delta (a thousand scattered ids at the largest id, added and removed) needs the setting
+    raised, under its ceiling of 1 MiB (tested).
+  - *Tests*: `crates/zn-sql/src/audit/tests.rs` (each body's exact bytes, refusals, the sizes above),
+    `crates/zn-server/src/records/user_audit/tests.rs` (an unchanged marker notes nothing, every kind one
+    append in order, refusals before anything is sent), `crates/zn-server/tests/audit_users.rs` (a create with
+    and without roles, a set, a set again with no record, a delta, off, off again, another field, on; an
+    action's writes `via` `action`; a stale version, a caller without the right and an action failing after
+    its write leave none and the user unchanged; one statement more and no round trip more; the chain
+    verifies; two users in one action cost two statements more and no round trip more; an action making
+    70 users appends all 70, at exactly the statements of 70 users and one round trip more; the first administrator `zn tenant create` makes is recorded with no actor and
+    `cli:<operator>`, in `crates/zn-cli/tests/tenant.rs`), `roundtrips.rs` `user_cases`, and the schedule
+    page's wave in `records/apply.rs`' unit tests (nothing sent without a draw or a record, audits alone,
+    the draw first, the split past 64, each failure answered for its statement: the draw's `409`, a refused
+    record's `500`, the database's otherwise); a schedule writing users needs no fixture of its own, as it
+    writes through the same writer.
+  - *Not here*: `session.revoke` still waits for a caller of `revoke_sessions`.
+  - Design toolkit (rule 21): consistency (each record commits with its write, in the same transaction);
+    round trips (one statement more per record, none more per write up to 64 closing statements, one per
+    full wave past them); locking (the audit head's row lock,
+    the last of the transaction, held to its commit); limits (the body limit, `MAX_IDS`); idempotency (a
+    keyed write's replay is answered from its stored answer and appends nothing again); cache, queue, shard,
+    replication: none.
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last

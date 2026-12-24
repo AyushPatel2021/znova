@@ -43,7 +43,9 @@ use crate::render;
 
 /// Most statements one wave holds (besides `BEGIN` and its end): a write set's statements per
 /// (model, op) batch, guards and its answer read stay far below it. Above it the wave is refused
-/// before anything is sent (`ZN-S316`).
+/// before anything is sent (`ZN-S316`). A protocol bound that data never reaches: a caller whose
+/// wave grows with its data (a record write's closing statements, zn-server `records::key::waves`)
+/// splits it into waves of at most this many, in order.
 pub const MAX_WAVE_ITEMS: usize = 64;
 
 /// Statements sent together without waiting: on the wire in push order, answered by position.

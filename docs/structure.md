@@ -115,7 +115,10 @@ znova/
                                   7.17), `tests/sequence.rs`;
                                   the audit log's read model (`records/audit.rs`, `POST
                                   /audit/search` and `/audit/count`, decisions 7.7 "Reading";
-                                  `tests/audit_read.rs`);
+                                  `tests/audit_read.rs`); the audit records of writes to user
+                                  records (`records/user_audit.rs`, appended in `records/key.rs`'
+                                  commit, decisions 7.7 "As built (AUDIT-1, the user writers)"),
+                                  `tests/audit_users.rs`;
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in

@@ -26,7 +26,9 @@ use axum::response::Response;
 use serde_json::Value;
 use tower::ServiceExt;
 use zn_auth::{Auth, Principal, PrincipalSource};
+use zn_sql::audit::Via;
 
+use crate::caller::Operator;
 use crate::state::AppState;
 
 /// Deadline of one request.
@@ -138,6 +140,39 @@ async fn insert(
     next: Next,
 ) -> Response {
     req.extensions_mut().insert(principal);
+    next.run(req).await
+}
+
+// ── The operator a tool acts for | docs/decisions.md 7.7 "Who and how" ──
+
+impl Local {
+    /// [`Local::as_principal`] for a tool acting for `operator` (`cli:<operator>`): the audit
+    /// records of its writes name the operator and no user (`zn tenant create`, whose principal is
+    /// the administrator it is creating, user 0, before that user exists).
+    #[must_use]
+    pub fn as_operator(state: AppState, host: &str, principal: Principal, operator: Via) -> Self {
+        let made = (std::sync::Arc::new(principal), Operator(operator));
+        let app = crate::app(state, DEADLINE, BODY_LIMIT, move |records| {
+            records.layer(from_fn_with_state(
+                std::sync::Arc::new(made),
+                insert_operated,
+            ))
+        });
+        Self {
+            app,
+            host: host.to_owned(),
+        }
+    }
+}
+
+/// [`insert`] with the operator the requests are made for.
+async fn insert_operated(
+    State(made): State<std::sync::Arc<(std::sync::Arc<Principal>, Operator)>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    req.extensions_mut().insert(made.0.clone());
+    req.extensions_mut().insert(made.1.clone());
     next.run(req).await
 }
 

@@ -14,6 +14,7 @@ use axum::http::request::Parts;
 use zn_auth::Principal;
 use zn_engine::compile::Ctx;
 use zn_engine::registry::{Registry, RoleSet};
+use zn_sql::audit::Via;
 use zn_sql::query::TenantId;
 
 use crate::clock;
@@ -32,6 +33,9 @@ pub struct Caller {
     /// (docs/decisions.md 2.3), which writes no `created_by`/`updated_by` and passes `params.user` as
     /// null.
     pub user: Option<i64>,
+    /// The operator a tool makes the request for (`cli:<operator>`, [`Operator`]): the audit
+    /// records of its writes name the operator and no user. `None` for every other request and run.
+    operator: Option<Via>,
 }
 
 impl Caller {
@@ -77,6 +81,7 @@ impl Caller {
             tz: Tz::Principal(principal),
             roles,
             ctx,
+            operator: None,
         })
     }
 
@@ -133,6 +138,7 @@ impl FromRequestParts<AppState> for Caller {
     ) -> impl Future<Output = Result<Self, ApiError>> + Send {
         let principal = Self::principal(parts);
         let roles = parts.extensions.get::<Arc<RoleSet>>().cloned();
+        let operator = parts.extensions.get::<Operator>().map(|o| o.0.clone());
         let state = state.clone();
         async move {
             let principal = principal?;
@@ -162,9 +168,12 @@ impl FromRequestParts<AppState> for Caller {
             // Above `ZN_COMPANIES_INLINE` companies, `$ctx companies` reads the caller's links
             // (no cap on a user's companies, docs/decisions.md 7.1).
             // `ZN_FILTER_*`: how large one caller filter may be (CLAUDE.md rule 18).
-            Ok(caller
-                .with_inline_companies(state.reads().companies_inline)
-                .with_filter_limits(state.reads().filter))
+            Ok(Self {
+                operator,
+                ..caller
+                    .with_inline_companies(state.reads().companies_inline)
+                    .with_filter_limits(state.reads().filter)
+            })
         }
     }
 }
@@ -200,6 +209,7 @@ impl Caller {
             user: None,
             roles: Arc::new(registry.role_set([role])),
             ctx: Ctx::role_run(tenant.0, clock::date(now)),
+            operator: None,
         }
     }
 }
@@ -209,6 +219,23 @@ impl Caller {
 enum Tz {
     Principal(Arc<Principal>),
     Utc,
+}
+
+// ── The operator a tool acts for | docs/decisions.md 7.7 "As built (AUDIT-1, the user writers)" ──
+
+/// A request extension only the in-process caller inserts ([`crate::local::Local::as_operator`]):
+/// the operator a tool makes the request for, named by the audit records of its writes. No HTTP
+/// request can carry it: extensions are set by the server, never read from the wire.
+#[derive(Debug, Clone)]
+pub struct Operator(pub Via);
+
+impl Caller {
+    /// The operator this request is made for ([`Operator`]), `None` for a user's own request and
+    /// for a run.
+    #[must_use]
+    pub fn operator(&self) -> Option<&Via> {
+        self.operator.as_ref()
+    }
 }
 
 #[cfg(test)]

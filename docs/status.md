@@ -52,9 +52,9 @@ TypeScript builder beside it (on the VM up to two Rust builders, owner 2026-12-2
 before and after (statement counts, bench gate numbers, memory); a cache or a rewrite is never built on a guess.
 Migrations and module version bumps do not wait for the owner (owner, 2026-12-15; CLAUDE.md "Autopilot mode").
 
-In flight (2026-12-24): #166 AUDIT-1's read model (`POST /api/v1/audit/search` and `/audit/count`, decisions 7.7
-"As built (AUDIT-1, the read model)"); the `user.create`, `user.roles` and `user.disable` writers are its next pull
-request, and `session.revoke` waits for a caller of `revoke_sessions`.
+In flight (2026-12-24): #166 AUDIT-1's user writers (`user.create`, `user.roles`, `user.disable` and `user.enable`
+in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user writers)"), after its read model
+(decisions 7.7 "As built (AUDIT-1, the read model)"); `session.revoke` waits for a caller of `revoke_sessions`.
 
 ## Owner preferences (standing)
 
