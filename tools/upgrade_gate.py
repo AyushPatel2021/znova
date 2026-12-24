@@ -1597,7 +1597,8 @@ def release_rows(before: dict, after: dict) -> tuple[list[str], list[str]]:
     numbered fields' unique indexes (`numbered_indexes` true), which proves the #573 path in the gate's log."""
     rows = after.get("zn_schema_release", {"rows": {}})["rows"]
     old = set(before.get("zn_schema_release", {"rows": {}})["rows"])
-    shown = ("phase", "state", "numbered_indexes")
+    # Never `state`: it holds the release's whole plan target (tens of kilobytes).
+    shown = ("phase", "numbered_indexes")
     lines = [f"check 2: the upgrade recorded release {r.get('id')}: "
              + ", ".join(f"{c} {r.get(c)!r}" for c in shown)
              for r in sorted((r for k, r in rows.items() if k not in old), key=lambda r: r.get("id"))]
@@ -1755,7 +1756,7 @@ def self_test() -> None:
     r2 = {**r1, "id": 2, "numbered_indexes": True}
     before_r = {"zn_schema_release": {**sr, "rows": {"[1]": r1}}}
     lines, got = release_rows(before_r, {"zn_schema_release": {**sr, "rows": {"[2]": r2, "[1]": r1}}})
-    assert got == [] and lines == ["check 2: the upgrade recorded release 2: phase 'contract', state 'done', "
+    assert got == [] and lines == ["check 2: the upgrade recorded release 2: phase 'contract', "
                                    "numbered_indexes True"], (lines, got)
     lines, got = release_rows(before_r, {"zn_schema_release": {**sr, "rows": {"[1]": r1, "[2]": {**r2, "numbered_indexes": False}}}})
     assert any("newest release 2 has numbered_indexes False" in p for p in got), got
