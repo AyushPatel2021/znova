@@ -113,6 +113,7 @@ fn planned_ddl_runs_on_postgres() -> Result {
                 app_role: &role,
                 path_indexes: Some(&held),
                 older_files: false,
+                numbered_held: true,
             })
             .map_err(|e| e.to_string())
         };

@@ -45,6 +45,8 @@ pub(crate) struct Planner<'a> {
     pub path_indexes: Option<&'a BTreeSet<PathIndex>>,
     /// `file` fields as handles (`PlanInput::older_files`).
     pub older_files: bool,
+    /// The installed numbered fields hold their unique index (`PlanInput::numbered_held`).
+    pub numbered_held: bool,
 }
 
 pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
@@ -68,6 +70,7 @@ pub(crate) fn plan(input: &PlanInput<'_>) -> Result<Plan, PlanError> {
         target: input.target,
         path_indexes: input.path_indexes,
         older_files: input.older_files,
+        numbered_held: input.numbered_held,
     };
     planner
         .findings
@@ -139,6 +142,14 @@ impl Planner<'_> {
                         && let Ok(index) = object_name(&table, col.as_str(), ObjectKind::Index)
                     {
                         self.reserve_relation(index, format!("the index of {what}"));
+                    }
+                    // A numbered field's unique index, when the state says it is built (#573);
+                    // otherwise `sequences` claims the name as it plans the index.
+                    if self.numbered_held
+                        && entry.field.sequence.is_some()
+                        && let Ok(index) = object_name(&table, col.as_str(), ObjectKind::Unique)
+                    {
+                        self.reserve_relation(index, format!("the numbers of {what}"));
                     }
                     self.reserve_column(&table, col.clone(), what);
                     self.columns.insert(key, col);

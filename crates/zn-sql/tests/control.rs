@@ -363,7 +363,11 @@ async fn schema_releases_and_flags_are_owner_only_records() -> Result {
     let (t, m) = migrated().await?;
     m.apply(&FrameworkMigration {
         id: "test-0002-release",
-        ops: control::release_tables()?,
+        ops: [
+            control::release_tables()?,
+            control::migrator::release_numbered_column()?,
+        ]
+        .concat(),
     })
     .await?;
     assert_eq!(m.latest_releases(2).await?.len(), 0);
@@ -514,6 +518,7 @@ async fn every_relation_of_the_isolation_list_is_found_out() -> Result {
     let owner_role = AppRole::new(id(&owner))?;
     // Every control relation zn-sql creates, as the server's lists create them.
     let mut ops = control::release_tables()?;
+    ops.extend(control::migrator::release_numbered_column()?);
     ops.push(control::sync_table()?);
     ops.extend(control::changes::tenant_changes(&owner_role)?);
     ops.extend(zn_sql::secret::tables(&app_role, &owner_role)?);

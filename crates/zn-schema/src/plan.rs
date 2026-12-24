@@ -36,6 +36,12 @@ pub struct PlanInput<'a> {
     /// left as it is. Only to plan a release a framework from before recorded again, so its
     /// contract still hashes to the plan it recorded (docs/decisions.md 7.8).
     pub older_files: bool,
+    /// Every installed numbered field holds its unique index (docs/decisions.md 7.17 part 4): the
+    /// install state says so from the release that built them (#573). `false` plans the index of
+    /// each installed numbered field too, `IF NOT EXISTS`, so a field installed numbered before the
+    /// planner built it gets it and one that has it plans a step the executor skips. A fresh
+    /// database may pass either: nothing is installed.
+    pub numbered_held: bool,
 }
 
 /// What follows a descending column in a [`PathIndex`] name. It starts with a digit, which no

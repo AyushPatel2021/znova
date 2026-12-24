@@ -6,6 +6,7 @@ mod common;
 
 use serde_json::{Value, json};
 use zn_engine::manifest::Manifest;
+use zn_engine::physical::Catalog;
 use zn_schema::{CatalogChange, Phase, Plan, PlanError, Retired, Risk, Stage, code};
 
 use common::{codes, demo, field, field_key, has, model, model_key, text, upgrade};
@@ -804,4 +805,138 @@ fn a_series_compares_its_fields_by_stable_key_not_by_name() {
         codes(&refused(&installed, &swapped)),
         [code::SEQUENCE_CHANGED]
     );
+}
+
+// ── an installed numbered field's unique index | docs/decisions.md 7.17 part 4, #573 ──
+
+/// The plan from `installed` (recorded as installed by a fresh plan) to `target`, with the state
+/// saying the installed numbered fields hold their index (`held`) or not, and no path indexes.
+fn numbered_plan(installed: &Value, target: &Value, held: bool) -> Result<Plan, PlanError> {
+    let installed = item(installed, &json!({}));
+    let target = item(target, &json!({}));
+    let catalog = common::catalog_after(&common::fresh(&installed), &Catalog::default());
+    zn_schema::plan(&zn_schema::PlanInput {
+        installed: &installed,
+        catalog: &catalog,
+        target: &target,
+        retired: &Retired::default(),
+        app_role: &common::app_role(),
+        path_indexes: None,
+        older_files: false,
+        numbered_held: held,
+    })
+}
+
+#[test]
+fn an_installed_numbered_field_gets_its_index_when_the_state_does_not_hold_it() {
+    let code_field = string("code", 2, None);
+    let fields = json!([code_field, numbered(&series(&["code"], "year"))]);
+    let plan = numbered_plan(&fields, &fields, false).expect("plans");
+    assert_eq!(plan.steps.len(), 1, "{:?}", plan.steps);
+    let step = &plan.steps[0];
+    assert_eq!(
+        (
+            step.subject.as_str(),
+            step.reason.as_str(),
+            step.risk,
+            step.phase
+        ),
+        (
+            "demo:item.number",
+            "installed numbered field: its unique index where missing",
+            Risk::R1,
+            Phase::Expand
+        )
+    );
+    assert_eq!(
+        common::sql(&plan),
+        [
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS \"demo_item__number__uq\" ON \
+          \"demo_item\" (\"tenant_id\", \"code\", \"number\") NULLS NOT DISTINCT WHERE \"number\" \
+          IS NOT NULL"
+        ]
+    );
+    assert!(
+        plan.catalog.is_empty(),
+        "nothing to record: {:?}",
+        plan.catalog
+    );
+    // Once the state holds them, nothing.
+    let held = numbered_plan(&fields, &fields, true).expect("plans");
+    assert_eq!(held.steps, [] as [zn_schema::Step; 0]);
+}
+
+#[test]
+fn a_new_numbered_field_beside_an_installed_one_is_planned_once_each() {
+    let code_field = string("code", 2, None);
+    let installed = json!([code_field, numbered(&series(&["code"], "year"))]);
+    let second = field(
+        "other",
+        4,
+        &json!({"kind": "string", "max": 32}),
+        &json!({"pii": false, "sequence": series(&[], "never")}),
+    );
+    let target = json!([code_field, numbered(&series(&["code"], "year")), second]);
+    let plan = numbered_plan(&installed, &target, false).expect("plans");
+    let subjects: Vec<(&str, &str)> = plan
+        .steps
+        .iter()
+        .filter(|s| s.stage == Stage::Index)
+        .map(|s| (s.subject.as_str(), s.reason.as_str()))
+        .collect();
+    assert_eq!(
+        subjects,
+        [
+            (
+                "demo:item.number",
+                "installed numbered field: its unique index where missing"
+            ),
+            ("the numbers of other", "new numbered field")
+        ]
+    );
+    let held = numbered_plan(&installed, &target, true).expect("plans");
+    assert_eq!(
+        held.steps
+            .iter()
+            .filter(|s| s.stage == Stage::Index)
+            .map(|s| s.subject.as_str())
+            .collect::<Vec<_>>(),
+        ["the numbers of other"]
+    );
+}
+
+#[test]
+fn an_installed_numbered_fields_index_name_is_taken_whether_or_not_it_is_built() {
+    let code_field = string("code", 2, None);
+    let fields = json!([code_field, numbered(&series(&["code"], "year"))]);
+    // A new unique constraint named after the field would claim the same index name.
+    let with_constraint = |f: &Value| {
+        demo(&json!([
+            model(
+                "demo:item",
+                1,
+                f,
+                &json!({"constraints": [{"kind": "unique", "name": "number",
+                    "fields": ["code"], "message": "m"}]})
+            ),
+            model("demo:tag", 2, &json!([text("name", 1)]), &json!({}))
+        ]))
+    };
+    let installed = item(&fields, &json!({}));
+    let target = with_constraint(&fields);
+    let catalog = common::catalog_after(&common::fresh(&installed), &Catalog::default());
+    for held in [true, false] {
+        let err = zn_schema::plan(&zn_schema::PlanInput {
+            installed: &installed,
+            catalog: &catalog,
+            target: &target,
+            retired: &Retired::default(),
+            app_role: &common::app_role(),
+            path_indexes: None,
+            older_files: false,
+            numbered_held: held,
+        })
+        .expect_err("the name is the numbered field's");
+        assert_eq!(codes(&err), [code::NAME_TAKEN], "held {held}");
+    }
 }

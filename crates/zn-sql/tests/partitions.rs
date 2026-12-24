@@ -960,7 +960,11 @@ async fn the_probe_of_an_install_runs_first_statement_says_when_the_step_has_wor
     m.ensure_ledger().await?;
     m.apply(&zn_sql::ddl::FrameworkMigration {
         id: "test-0001-release",
-        ops: zn_sql::control::release_tables()?,
+        ops: [
+            zn_sql::control::release_tables()?,
+            zn_sql::control::migrator::release_numbered_column()?,
+        ]
+        .concat(),
     })
     .await?;
     let ahead = Ahead::new(3)?;

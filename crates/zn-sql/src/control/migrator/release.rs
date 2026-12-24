@@ -30,10 +30,11 @@ pub const FLAG_TABLE: &str = "zn_flag";
 /// The flag of a dev database.
 pub const DEV: &str = "dev";
 
-const LATEST: &str = "SELECT \"id\", \"phase\", \"plan_sha256\", \"state\" \
+const LATEST: &str = "SELECT \"id\", \"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\" \
      FROM \"zn_schema_release\" ORDER BY \"id\" DESC LIMIT $1::int8";
-const INSERT: &str = "INSERT INTO \"zn_schema_release\" (\"phase\", \"plan_sha256\", \"state\") \
-     VALUES ($1::text, $2::text, $3::jsonb) RETURNING \"id\"";
+const INSERT: &str = "INSERT INTO \"zn_schema_release\" \
+     (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\") \
+     VALUES ($1::text, $2::text, $3::jsonb, true) RETURNING \"id\"";
 const SET_PHASE: &str =
     "UPDATE \"zn_schema_release\" SET \"phase\" = $2::text WHERE \"id\" = $1::int8";
 const HAS_FLAG: &str = "SELECT EXISTS (SELECT 1 FROM \"zn_flag\" WHERE \"name\" = $1::text)";
@@ -80,6 +81,12 @@ pub struct Release {
     pub plan_sha256: String,
     /// The install executor's state, opaque here.
     pub state: serde_json::Value,
+    /// Recorded by a framework whose plans build the unique index of every installed numbered
+    /// field that lacks it (docs/decisions.md 7.17 part 4, #573): `true` for every release this
+    /// crate records, `false` for one an older framework recorded (the column's default, which its
+    /// inserts leave). A column, not a key of `state`, so an older framework still reads the state
+    /// (`install-0008-numbered`).
+    pub numbered_indexes: bool,
 }
 
 /// The ops creating `zn_schema_release` and `zn_flag`, owner only. The install executor's framework
@@ -241,8 +248,8 @@ impl Migrator {
     }
 }
 
-/// A release of its row's `id`, `phase`, `plan_sha256` and `state` (also read beside the relaxed
-/// mark, `relaxed.rs`).
+/// A release of its row's `id`, `phase`, `plan_sha256`, `state` and `numbered_indexes` (also read
+/// beside the relaxed mark, `relaxed.rs`).
 pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
     match row {
         [
@@ -250,12 +257,14 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
             Some(Value::Text(phase)),
             Some(Value::Text(sha)),
             Some(Value::Json(state)),
+            Some(Value::Bool(numbered)),
         ] => Ok(Release {
             id: *id,
             phase: ReleasePhase::parse(phase)
                 .ok_or_else(|| DbError::Decode(format!("release phase {phase:?}")))?,
             plan_sha256: sha.clone(),
             state: state.clone(),
+            numbered_indexes: *numbered,
         }),
         _ => Err(DbError::Decode(
             "a release row has another shape".to_owned(),
@@ -278,7 +287,8 @@ impl Migrator {
         due: &super::Due,
     ) -> Result<(Vec<Release>, bool, bool), DbError> {
         let sql = format!(
-            "SELECT \"r\".\"id\", \"r\".\"phase\", \"r\".\"plan_sha256\", \"r\".\"state\", {}, {} \
+            "SELECT \"r\".\"id\", \"r\".\"phase\", \"r\".\"plan_sha256\", \"r\".\"state\", \
+             \"r\".\"numbered_indexes\", {}, {} \
              FROM (SELECT 1) AS \"one\" LEFT JOIN LATERAL ({LATEST}) AS \"r\" ON true \
              ORDER BY \"r\".\"id\" DESC",
             super::instances::holds_lock(2),
@@ -294,7 +304,7 @@ impl Migrator {
         let mut releases = Vec::with_capacity(rows.len());
         for row in rows {
             let Some((release, [Some(Value::Bool(h)), Some(Value::Bool(d))])) =
-                row.split_at_checked(4)
+                row.split_at_checked(5)
             else {
                 return Err(DbError::Decode(
                     "a release row beside the lock has another shape".to_owned(),
@@ -310,6 +320,30 @@ impl Migrator {
             seen.ok_or_else(|| DbError::Decode("no row came back beside the lock".to_owned()))?;
         Ok((releases, held, due))
     }
+}
+
+// ── which framework recorded a release | docs/decisions.md 7.17 part 4, #573 ──
+
+/// The column [`Release::numbered_indexes`] reads.
+pub const NUMBERED_COLUMN: &str = "numbered_indexes";
+
+/// The op adding [`NUMBERED_COLUMN`] to `zn_schema_release`: `boolean NOT NULL DEFAULT false`, a
+/// constant default, so the add is metadata only (no rewrite) and every release recorded before it
+/// reads as one an older framework recorded. The install executor's framework migration list holds
+/// it (`install-0008-numbered`).
+///
+/// # Errors
+/// Never in practice: the names are fixed and valid.
+pub fn release_numbered_column() -> Result<Vec<DdlOp>, IdentError> {
+    Ok(vec![DdlOp::AddColumn {
+        table: Ident::new(RELEASE_TABLE)?,
+        column: ddl::Column {
+            name: Ident::new(NUMBERED_COLUMN)?,
+            ty: ColumnType::Boolean,
+            not_null: true,
+            default: Some(DefaultExpr::Value(ddl::Literal::Bool(false))),
+        },
+    }])
 }
 
 #[cfg(test)]

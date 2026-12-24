@@ -420,7 +420,7 @@ a finished item moves to `docs/status-history.md`.
       `tests/maintain.rs`; the rev71 fixes: months ahead first and failures per step, the partition mark,
       the parent index's short lock wait and no expiry after a failed index step, `ZN_PARTITION_STATEMENT_MS`, the
       no-op run in 4 statements and 2 round trips, install failing only on a missing
-      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2's first pull request merged (#477): retention with drop records (`audit.drop`, written by the owner only, idempotent per partition; verification binds the first kept record to one; `HELD` gone), then the remaining writers (in progress on `feat/audit-writers`, #528: `zn secret set` and `delete`, the install run's `module.install` records, the password writers and one operator format for every command) and the read model in their own pull requests;
+      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2's first pull request merged (#477): retention with drop records (`audit.drop`, written by the owner only, idempotent per partition; verification binds the first kept record to one; `HELD` gone), then the remaining writers merged (#528: `zn secret set` and `delete`, the install run's `module.install` records, the password writers and one operator format for every command), the read model (#576) and the user writers (#582, #616); `session.revoke` and the audit writes metric are #618;
     - SDK-4: comments blanked in library text (#270), merged (#444; decisions 4 "Comments blanked in library
       text"): base `logic.js` 106,242 B to 78,145 B raw (-26.4 %), 27,725 B to 18,531 B gzip (-33.2 %), every
       line kept; tests in `packages/sdk/test/comments.test.ts`;
@@ -1611,7 +1611,9 @@ a finished item moves to `docs/status-history.md`.
       (the later job form); migrations: the control column and its writer, the host change trigger,
       `zn_generate_run` and its id runs `zn_generate_ids`.
     - Build: DD0 the mark and the demo checks; DD1 demo pages and `zn tenant demo load` (on #476, merged); DD2 `zn tenant demo remove`;
-      DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check`; DD5 `zn
+      DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check` (the SDK half first: `generator`, `extendGenerator`, `recipe` typed by the field's kind,
+      the fake catalogue, the counter-based generator and `spec/vectors/generate.json` from `tools/generate_vectors.py`;
+      then `zn-build`'s `dist/generators.*`, `zn check`'s codes and the Rust value function on the same vectors); DD5 `zn
       generate` with scenarios, resume and the golden digest. Issues: DD0 #521, DD1 #522, DD2 #523, DD3 #524, DD4
       #525, DD5 #526.
 

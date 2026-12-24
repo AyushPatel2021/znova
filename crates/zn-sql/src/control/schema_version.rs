@@ -188,6 +188,9 @@ fn push(version: &mut SchemaVersion, release: [Option<Value>; 4]) -> Result<(), 
                     .ok_or_else(|| DbError::Decode(format!("release phase {phase:?}")))?,
                 plan_sha256,
                 state,
+                // Not read on the control role: a start that does not migrate plans nothing, and the
+                // column may not exist yet while `install-0008-numbered` is pending.
+                numbered_indexes: false,
             });
             Ok(())
         }
