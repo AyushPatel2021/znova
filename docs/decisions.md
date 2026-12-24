@@ -9851,7 +9851,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     refusal. The page reads `limit + 1` rows and keeps them while their bytes (body, `via`, `subject` and
     96 per row) stay within the pool's answer budget (`ZN_ANSWER_BYTES`), the first always, so a page of
     records near `ZN_AUDIT_BODY_BYTES` (up to 1 MiB each) is cut, not built whole; `more` says a page
-    follows. `count: true` adds the count stopped one past `COUNT_CAP` (`capped`) in the same statement;
+    follows. `count: true` adds the count stopped one past `COUNT_CAP` (`capped`) in the same statement,
+    fenced with `OFFSET 0` so it runs once (#594: unfenced, the planner ran it once per row of the page, 379 ms
+    on a million records against 6.4 ms; `zn-sql/tests/audit.rs` holds the plan);
     the count route gives it exact with `exact`. The two byte figures are separate bounds: the 96 per row
     is the SQL statement's own cut against `ZN_ANSWER_BYTES`, made before any row is sent, and the 64 per
     record plus its values (*Answer memory* below) is the stream's count of the JSON it writes, held in
@@ -15873,7 +15875,14 @@ counts, the measured contention, the names of the functions and settings it adde
   that locks) never hold yet; `key::commit` puts the draw first in the wave that carries the request key's finish
   and `COMMIT` (or `COMMIT` alone), after every lock the write took: 1 statement and 0 round trips more for a write
   that numbers, nothing for one that does not. A schedule page sends it as its own statement before its job
-  commits, and shipped data before its load commits (1 statement, 1 round trip each). Riding in the insert and the
+  commits, and shipped data before its load commits (1 statement, 1 round trip each). The statement's `UPDATE`
+  reads each record's values from one source, never a join of one of its CTEs with another (#594, measured by the
+  review of 2026-12-24: the planner estimates a CTE at one row, so `FROM (SELECT id FROM r0) ids LEFT JOIN r0`
+  was a nested loop that removed 999,000 rows at 1,000 ids, 385 to 669 ms): a table that draws one field reads
+  its `r{i}` itself, and one that draws several reads one materialized CTE that joins their rows by id (`s{u}`,
+  `FULL JOIN ... USING (id)`, which the planner can only hash or merge, never loop); either way the update probes
+  the table's key once per record. A grouped source (`GROUP BY id`) made the planner scan the table once per
+  record (499,500 rows removed at 1,000 ids); `zn-sql/tests/sequence.rs` holds the plan at 1,000 ids. Riding in the insert and the
   parents' `FOR KEY SHARE` come with the wave-composed create, which can order the draw after every lock. Budgets:
   `crates/zn-server/tests/roundtrips.rs` counts the confirm (one statement more, no round trip more) and runs the
   order's create and update under the example's numbered `number`, at the plain field's counts (a create of an order

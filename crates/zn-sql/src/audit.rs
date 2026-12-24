@@ -39,6 +39,8 @@ pub use body::{
     append, appended, body_error,
 };
 pub use read::{After, Filter, MAX_MICROS, MIN_MICROS, Page, Record};
+// Appended: the page statement, for the plan tests (#594).
+pub use read::page_statement;
 pub use verify::{
     ANCHOR_LINE_MAX, Anchor, AnchorCheck, Break, Broken, Head, Verified, VerifyPage,
     VerifyStatement, verify,
