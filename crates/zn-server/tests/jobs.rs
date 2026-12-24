@@ -579,58 +579,44 @@ const JOB: u32 = 4;
 /// and a delete when it found rows, the jobs' purge one statement, the request keys one, and the
 /// follow-up one when a page came back full. With nothing to sweep 4; with every page but the keys'
 /// full 7, and the follow-up then runs only the full parts, one more page each, until none is full.
+/// Each count is asserted with its round trips: two fewer than the job's statements.
 #[test]
 fn a_sweep_job_sends_one_page_per_part_and_follows_up_for_the_full_ones() -> Result {
     zn_sql::block_on(async {
-        let (s, worker) = setup().await?;
+        let (s, worker, idle) = smallest_pages().await?;
         let t = s.acme.0;
-        let two = zn_jobs::Config {
-            sweep: zn_jobs::SweepConfig {
-                page: 2,
-                ..zn_jobs::SweepConfig::default()
-            },
-            ..quick()
-        };
-        let worker = zn_server::jobs::worker(
-            &s.state,
-            worker.db().clone(),
-            zn_auth::AuthConfig::default(),
-            two,
-        )?;
-        // The first passes tick every schedule and warm the statement caches.
-        worker.pass(s.acme).await?;
+        let cost = |sent: zn_testkit::Counts| added(idle, sent);
         let sweep = |payload: Json| NewJob::new(SWEEP_KIND, payload, RunAs::Framework);
-        add(&s, &sweep(json!({}))).await?;
-        worker.pass(s.acme).await?;
-        let (idle, idle_sent) = measure(worker.pass(s.acme)).await;
-        assert_eq!(idle?.outcomes, []);
-        let cost = |sent: zn_testkit::Counts| sent.statements - idle_sent.statements;
 
         add(&s, &sweep(json!({}))).await?;
         let (pass, sent) = measure(worker.pass(s.acme)).await;
         assert_eq!(pass?.outcomes.len(), 1);
-        assert_eq!(cost(sent), JOB + 4, "nothing to sweep");
+        assert_eq!(cost(sent), (JOB + 4, JOB + 2), "nothing to sweep");
 
-        // Three of each: a page of two leaves one of each for the follow-up.
+        // A page and one of each: a full page leaves one of each for the follow-up.
         s.owner(&format!(
             "INSERT INTO zn_credential (tenant_id, \"user\", login, password_hash, auth_epoch) \
              VALUES ({t}, 1, 'swept', 'h', 5); \
              INSERT INTO zn_session (tenant_id, token_sha256, \"user\", last_seen, expires_at, auth_epoch) \
              SELECT c.tenant_id, 'old' || g, c.\"user\", now(), now() - interval '1 hour', c.auth_epoch \
-             FROM (SELECT * FROM zn_credential WHERE tenant_id = {t} LIMIT 1) c, generate_series(1, 3) g; \
+             FROM (SELECT * FROM zn_credential WHERE tenant_id = {t} LIMIT 1) c, generate_series(1, 101) g; \
              INSERT INTO zn_login_failure (tenant_id, \"user\", prefix, failed_count, window_start, locked_until) \
              SELECT c.tenant_id, c.\"user\", 'p' || g, 3, now() - interval '1 day', NULL \
-             FROM (SELECT * FROM zn_credential WHERE tenant_id = {t} LIMIT 1) c, generate_series(1, 3) g; \
+             FROM (SELECT * FROM zn_credential WHERE tenant_id = {t} LIMIT 1) c, generate_series(1, 101) g; \
              DELETE FROM zn_job WHERE tenant_id = {t} AND state = 'done'; \
              INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at, state, finished_at) \
              SELECT {t}, 'probe', '{{}}', 3, now(), 'done', now() - interval '8 days' \
-             FROM generate_series(1, 3)"
+             FROM generate_series(1, 101)"
         ))
         .await?;
         let first = add(&s, &sweep(json!({}))).await?;
         let (pass, sent) = measure(worker.pass(s.acme)).await;
         assert_eq!(pass?.outcomes, [(first, Outcome::Done)]);
-        assert_eq!(cost(sent), JOB + 7, "every page but the keys' full");
+        assert_eq!(
+            cost(sent),
+            (JOB + 7, JOB + 5),
+            "every page but the keys' full"
+        );
         let left = |n: u32| {
             format!(
                 "(SELECT count(*) FROM zn_session WHERE tenant_id = {t}) = {n} \
@@ -639,7 +625,7 @@ fn a_sweep_job_sends_one_page_per_part_and_follows_up_for_the_full_ones() -> Res
                       AND finished_at < now() - interval '7 days') = {n}"
             )
         };
-        holds(&s, &left(1), "one of each left after a page of two").await?;
+        holds(&s, &left(1), "one of each left after a full page").await?;
         holds(
             &s,
             &format!(
@@ -653,12 +639,87 @@ fn a_sweep_job_sends_one_page_per_part_and_follows_up_for_the_full_ones() -> Res
         // The follow-up: the three full parts, one row each left, no page full, no further job.
         let (pass, sent) = measure(worker.pass(s.acme)).await;
         assert_eq!(pass?.outcomes.len(), 1);
-        assert_eq!(cost(sent), JOB + 5, "two selects and deletes and the purge");
+        assert_eq!(
+            cost(sent),
+            (JOB + 5, JOB + 3),
+            "two selects and deletes and the purge"
+        );
         holds(&s, &left(0), "nothing left to sweep").await?;
         let after = worker.pass(s.acme).await?;
         assert_eq!(after.outcomes, [], "nothing more is due");
         Ok(())
     })?
+}
+
+/// Exactly two pages of sessions: both jobs that read a full page follow up, the third finds nothing
+/// and no job follows it.
+#[test]
+fn a_backlog_of_whole_pages_ends_with_a_job_that_finds_nothing() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker, idle) = smallest_pages().await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO zn_credential (tenant_id, \"user\", login, password_hash, auth_epoch) \
+             VALUES ({t}, 1, 'swept', 'h', 5); \
+             INSERT INTO zn_session (tenant_id, token_sha256, \"user\", last_seen, expires_at, auth_epoch) \
+             SELECT {t}, 'two' || g, 1, now(), now() - interval '1 hour', 5 FROM generate_series(1, 200) g"
+        ))
+        .await?;
+        add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+        for (statements, why) in [
+            (
+                JOB + 6,
+                "a full page of sessions: select, delete, follow-up",
+            ),
+            (JOB + 3, "the follow-up: a full page again"),
+            (JOB + 1, "the last follow-up finds nothing"),
+        ] {
+            let (pass, sent) = measure(worker.pass(s.acme)).await;
+            assert_eq!(pass?.outcomes.len(), 1, "{why}");
+            assert_eq!(added(idle, sent), (statements, statements - 2), "{why}");
+        }
+        let after = worker.pass(s.acme).await?;
+        assert_eq!(after.outcomes, [], "no further follow-up");
+        holds(
+            &s,
+            &format!("(SELECT count(*) FROM zn_session WHERE tenant_id = {t}) = 0"),
+            "both pages swept",
+        )
+        .await
+    })?
+}
+
+/// A server whose worker sweeps at the smallest page, warmed, and what an idle visit of it costs.
+async fn smallest_pages() -> Result<(common::Server, zn_jobs::Worker, zn_testkit::Counts)> {
+    let (s, worker) = setup().await?;
+    let small = zn_jobs::Config {
+        sweep: zn_jobs::SweepConfig {
+            page: zn_jobs::MIN_SWEEP_PAGE,
+            ..zn_jobs::SweepConfig::default()
+        },
+        ..quick()
+    };
+    let worker = zn_server::jobs::worker(
+        &s.state,
+        worker.db().clone(),
+        zn_auth::AuthConfig::default(),
+        small,
+    )?;
+    // The first passes tick every schedule and warm the statement caches.
+    worker.pass(s.acme).await?;
+    add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+    worker.pass(s.acme).await?;
+    let (idle, idle_sent) = measure(worker.pass(s.acme)).await;
+    assert_eq!(idle?.outcomes, []);
+    Ok((s, worker, idle_sent))
+}
+
+/// (statements, round trips) a visit with one job adds to an idle one.
+fn added(idle: zn_testkit::Counts, sent: zn_testkit::Counts) -> (u32, u32) {
+    (
+        sent.statements - idle.statements,
+        sent.round_trips - idle.round_trips,
+    )
 }
 
 /// Fails with `why` unless `condition` (SQL, run as the owner) holds.

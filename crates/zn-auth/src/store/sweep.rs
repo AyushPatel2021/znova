@@ -17,7 +17,17 @@ use crate::error::AuthError;
 use crate::schema::Names;
 use crate::time::{micros, span};
 
-/// Deletes one page, at most `page`, of the tenant's dead sessions in `tx` as of `now`; how many.
+/// What one page did: the rows deleted, and whether it read as many rows as it may, so more may be
+/// left (a row read and then changed by another transaction is not deleted, so the two differ).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweptPage {
+    /// Rows deleted.
+    pub deleted: u64,
+    /// Whether the page was full.
+    pub full: bool,
+}
+
+/// Deletes one page, at most `page`, of the tenant's dead sessions in `tx` as of `now`.
 ///
 /// # Errors
 /// The database errors of the statements (`ZN-A` wrapping `ZN-S`).
@@ -26,7 +36,7 @@ pub async fn sweep_sessions(
     config: &AuthConfig,
     now: SystemTime,
     page: u32,
-) -> Result<u64, AuthError> {
+) -> Result<SweptPage, AuthError> {
     let n = Names::new().map_err(|_| AuthError::Config("table names"))?;
     let now = micros(now);
     let sessions = TableRef {
@@ -54,8 +64,7 @@ pub async fn sweep_sessions(
     Ok(delete_page(tx, &sessions, &n.id, &dead, page).await?)
 }
 
-/// Deletes one page, at most `page`, of the tenant's spent failure rows in `tx` as of `now`; how
-/// many.
+/// Deletes one page, at most `page`, of the tenant's spent failure rows in `tx` as of `now`.
 ///
 /// # Errors
 /// The database errors of the statements (`ZN-A` wrapping `ZN-S`).
@@ -64,7 +73,7 @@ pub async fn sweep_failures(
     config: &AuthConfig,
     now: SystemTime,
     page: u32,
-) -> Result<u64, AuthError> {
+) -> Result<SweptPage, AuthError> {
     let n = Names::new().map_err(|_| AuthError::Config("table names"))?;
     let now = micros(now);
     let failures = TableRef {
@@ -91,14 +100,14 @@ pub async fn sweep_failures(
 
 /// Deletes at most `page` rows of `from` matching `filter`: one statement selects their ids, and a
 /// second, only when there are any, deletes them (the filter again, so a row that changed in between
-/// stays); how many.
+/// stays). Full when the select read `page` rows.
 async fn delete_page(
     tx: &Tx,
     from: &TableRef,
     id: &Ident,
     filter: &Cond,
     page: u32,
-) -> Result<u64, DbError> {
+) -> Result<SweptPage, DbError> {
     let rows = tx
         .select(&Select {
             tenant: tx.tenant(),
@@ -120,14 +129,17 @@ async fn delete_page(
             _ => None,
         })
         .collect();
+    let full = rows.len() >= usize::try_from(page).unwrap_or(usize::MAX);
     if ids.is_empty() {
-        return Ok(0);
+        return Ok(SweptPage { deleted: 0, full });
     }
-    tx.delete(&Delete {
-        tenant: tx.tenant(),
-        from: from.clone(),
-        ids,
-        filter: filter.clone(),
-    })
-    .await
+    let deleted = tx
+        .delete(&Delete {
+            tenant: tx.tenant(),
+            from: from.clone(),
+            ids,
+            filter: filter.clone(),
+        })
+        .await?;
+    Ok(SweptPage { deleted, full })
 }

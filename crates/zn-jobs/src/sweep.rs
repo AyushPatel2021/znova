@@ -38,25 +38,32 @@ pub const KEEP_DONE: Duration = Duration::from_hours(7 * 24);
 /// How long `dead` jobs are kept by default (`ZN_JOBS_KEEP_DEAD_H`): thirty days, a dead letter list
 /// an administrator can read.
 pub const KEEP_DEAD: Duration = Duration::from_hours(30 * 24);
-/// The shortest keep period: an hour, the sweep's own period.
+/// The shortest keep period of a `dead` job: an hour, the sweep's own period.
 pub const MIN_KEEP: Duration = Duration::from_hours(1);
+/// The shortest keep period of a `done` job: a day, since its row is also what keeps its enqueue
+/// idempotency key taken (docs/decisions.md 2.3 "Idempotency keys").
+pub const MIN_KEEP_DONE: Duration = Duration::from_hours(24);
 /// The longest keep period: a year (the queue is history, not an archive; the job log is).
 pub const MAX_KEEP: Duration = Duration::from_hours(365 * 24);
-/// Rows one page of a part deletes by default (`ZN_JOBS_SWEEP_PAGE`): a few milliseconds of one
-/// statement on the parts' indexes.
+/// Rows one page of a part deletes by default (`ZN_JOBS_SWEEP_PAGE`). Finished jobs are read through
+/// their index; sessions and failed sign-ins have none for their filter yet and read the tenant's
+/// primary key range (#578).
 pub const SWEEP_PAGE: u32 = 1_000;
+/// The smallest page (`ZN_JOBS_SWEEP_PAGE`): every follow-up leaves a `done` row of its own, so a
+/// tiny page could chain for ever on the rows it makes itself.
+pub const MIN_SWEEP_PAGE: u32 = 100;
 /// The largest page (`ZN_JOBS_SWEEP_PAGE`).
 pub const MAX_SWEEP_PAGE: u32 = 10_000;
 
 /// The sweep's settings (rule 18), checked with the worker's (`ZN-J721`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SweepConfig {
-    /// How long `done` jobs are kept ([`KEEP_DONE`], [`MIN_KEEP`] to [`MAX_KEEP`]).
+    /// How long `done` jobs are kept ([`KEEP_DONE`], [`MIN_KEEP_DONE`] to [`MAX_KEEP`]).
     pub keep_done: Duration,
     /// How long `dead` jobs are kept ([`KEEP_DEAD`], [`MIN_KEEP`] to [`MAX_KEEP`]).
     pub keep_dead: Duration,
-    /// Rows one page of the sessions, failures and jobs parts deletes ([`SWEEP_PAGE`], 1 to
-    /// [`MAX_SWEEP_PAGE`]); request keys keep their own batch (`ZN_IDEMPOTENCY_SWEEP_BATCH`).
+    /// Rows one page of the sessions, failures and jobs parts deletes ([`SWEEP_PAGE`],
+    /// [`MIN_SWEEP_PAGE`] to [`MAX_SWEEP_PAGE`]); request keys keep their own batch (`ZN_IDEMPOTENCY_SWEEP_BATCH`).
     pub page: u32,
 }
 
@@ -98,10 +105,11 @@ pub struct Swept {
 }
 
 impl Swept {
-    /// Records one page of `part`: `deleted` rows of at most `page`. A full page may have left more.
-    pub fn page(&mut self, part: &'static str, deleted: u64, page: u32) {
+    /// Records one page of `part`: `deleted` rows. `full` when the page read as many rows as it may,
+    /// so more may be left (decided by the rows read: a row changed meanwhile is not deleted).
+    pub fn page(&mut self, part: &'static str, deleted: u64, full: bool) {
         self.deleted.push((part, deleted));
-        if deleted >= u64::from(page) {
+        if full {
             self.full.push(part);
         }
     }
@@ -165,32 +173,32 @@ pub async fn purge_page(tx: &Tx, config: &SweepConfig) -> Result<u64, JobsError>
     .await?)
 }
 
-/// `ZN-J721` unless both keep periods are [`MIN_KEEP`] to [`MAX_KEEP`] and the page 1 to
-/// [`MAX_SWEEP_PAGE`] rows.
+/// `ZN-J721` unless the `done` keep period is [`MIN_KEEP_DONE`] to [`MAX_KEEP`], the `dead` one
+/// [`MIN_KEEP`] to [`MAX_KEEP`], and the page [`MIN_SWEEP_PAGE`] to [`MAX_SWEEP_PAGE`] rows.
 ///
 /// # Errors
 /// `ZN-J721` naming the setting, its value (hours for the keep periods) and its range.
 pub(crate) fn check_sweep(config: &SweepConfig) -> Result<(), JobsError> {
     let hours = |d: Duration| d.as_secs() / 3600;
-    for (setting, keep) in [
-        ("ZN_JOBS_KEEP_DONE_H", config.keep_done),
-        ("ZN_JOBS_KEEP_DEAD_H", config.keep_dead),
+    for (setting, keep, min) in [
+        ("ZN_JOBS_KEEP_DONE_H", config.keep_done, MIN_KEEP_DONE),
+        ("ZN_JOBS_KEEP_DEAD_H", config.keep_dead, MIN_KEEP),
     ] {
-        if !(MIN_KEEP..=MAX_KEEP).contains(&keep) {
+        if !(min..=MAX_KEEP).contains(&keep) {
             return Err(JobsError::Poll {
                 setting,
                 value: hours(keep),
-                min: hours(MIN_KEEP),
+                min: hours(min),
                 max: hours(MAX_KEEP),
             });
         }
     }
     let page = u64::from(config.page);
-    if !(1..=u64::from(MAX_SWEEP_PAGE)).contains(&page) {
+    if !(u64::from(MIN_SWEEP_PAGE)..=u64::from(MAX_SWEEP_PAGE)).contains(&page) {
         return Err(JobsError::Poll {
             setting: "ZN_JOBS_SWEEP_PAGE",
             value: page,
-            min: 1,
+            min: u64::from(MIN_SWEEP_PAGE),
             max: u64::from(MAX_SWEEP_PAGE),
         });
     }

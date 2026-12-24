@@ -7,15 +7,15 @@ mod common;
 use std::time::{Duration, SystemTime};
 
 use common::{Result, T1, T2, config, database, expect};
-use zn_auth::{AuthConfig, sweep_failures, sweep_sessions};
+use zn_auth::{AuthConfig, SweptPage, sweep_failures, sweep_sessions};
 use zn_sql::Tx;
 use zn_sql::admin::Admin;
 
 /// One page of each table, as the job's handler runs them: (sessions, failures).
 async fn sweep(tx: &Tx, config: &AuthConfig, now: SystemTime, page: u32) -> Result<(u64, u64)> {
     Ok((
-        sweep_sessions(tx, config, now, page).await?,
-        sweep_failures(tx, config, now, page).await?,
+        sweep_sessions(tx, config, now, page).await?.deleted,
+        sweep_failures(tx, config, now, page).await?.deleted,
     ))
 }
 
@@ -101,10 +101,11 @@ async fn each_call_deletes_one_page_of_many_rows() -> Result {
     let mut pages = Vec::new();
     for _ in 0..4 {
         let tx = t.db().begin(T1).await?;
-        pages.push(sweep_sessions(&tx, &config(), later, page).await?);
+        let swept = sweep_sessions(&tx, &config(), later, page).await?;
+        pages.push((swept.deleted, swept.full));
         tx.commit().await?;
     }
-    assert_eq!(pages, [1000, 1000, 7, 0]);
+    assert_eq!(pages, [(1000, true), (1000, true), (7, false), (0, false)]);
     expect(
         &owner,
         "none left",
@@ -112,5 +113,60 @@ async fn each_call_deletes_one_page_of_many_rows() -> Result {
         "0",
     )
     .await?;
+    Ok(())
+}
+
+/// A row read by the page and renewed before the delete reaches it stays, and the page still counts
+/// as full (the chain goes on: more may be left).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_is_full_by_the_rows_it_read() -> Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(
+            "INSERT INTO zn_credential (tenant_id, \"user\", login, password_hash, auth_epoch) \
+             VALUES (1, 1, 'one', 'h', 5); \
+             INSERT INTO zn_session (tenant_id, token_sha256, \"user\", last_seen, expires_at, auth_epoch) \
+             SELECT 1, 'old' || g, 1, now(), now() - interval '1 hour', 5 FROM generate_series(1, 2) AS g",
+        )
+        .await?;
+    // Held open: the renewal commits only once the sweep's delete waits for the row.
+    owner
+        .script(
+            "BEGIN; \
+             UPDATE zn_session SET expires_at = now() + interval '1 day' WHERE token_sha256 = 'old1';",
+        )
+        .await?;
+    let observer = Admin::connect(t.owner_url()).await?;
+    let tx = t.db().begin(T1).await?;
+    let config = config();
+    let renew = async {
+        // `transactionid` locks carry no database, so the waiting session's database is checked.
+        while observer
+            .script(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a \
+                 ON a.pid = l.pid WHERE NOT l.granted AND a.datname = current_database()) THEN \
+                 RAISE EXCEPTION 'no waiter'; END IF; END $$",
+            )
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        owner.script("COMMIT").await
+    };
+    let (swept, committed) = tokio::join!(
+        sweep_sessions(&tx, &config, SystemTime::now(), 2),
+        tokio::time::timeout(Duration::from_secs(10), renew)
+    );
+    committed??;
+    assert_eq!(
+        swept?,
+        SweptPage {
+            deleted: 1,
+            full: true
+        }
+    );
+    tx.commit().await?;
     Ok(())
 }

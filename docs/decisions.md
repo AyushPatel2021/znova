@@ -869,7 +869,9 @@ only wake a worker sooner.
   NOTHING`); the key stays taken while the row exists. Schedule firings use `schedule:<id>:<minute>`.
 - **Retention.** `done` rows are deleted after 7 days and `dead` rows after 30 by the framework sweep
   (below), so the table holds recent history and a dead letter list an administrator can read; both are
-  settings (`ZN_JOBS_KEEP_DONE_H` 168 and `ZN_JOBS_KEEP_DEAD_H` 720 hours, 1 to 8,760, 2026-12-24, #561).
+  settings (`ZN_JOBS_KEEP_DONE_H` 168 hours, 24 to 8,760, and `ZN_JOBS_KEEP_DEAD_H` 720 hours, 1 to 8,760,
+  2026-12-24, #561). The `done` floor is a day because the row is also what keeps its enqueue idempotency
+  key taken (above): a shorter keep would let a repeated enqueue run the work again.
   The purge (zn-sql `queue::PURGE`, one page of `ZN_JOBS_SWEEP_PAGE` per sweep job) reads `zn_job__finished__ix (tenant_id, state,
   finished_at) WHERE state IN ('done', 'dead')` (framework migration `jobs-0003-purge`, risk R0, an index
   built concurrently, no rewrite; `ddl::IndexFilter::OneOf` renders the filter). Without it every hourly
@@ -1036,7 +1038,7 @@ only wake a worker sooner.
   queue's own finished rows past their retention, and expired request keys (decisions 3 "Request keys").
   *As built, bounded* (2026-12-24, #561; code review of 2026-12-24b): a sweep job deletes at most one page
   of each part (`zn_jobs::SWEEP_PARTS`: sessions, failures, jobs, keys; `ZN_JOBS_SWEEP_PAGE` rows, 1,000
-  by default, 1 to 10,000, and the request keys' own `ZN_IDEMPOTENCY_SWEEP_BATCH`), and the parts whose page
+  by default, 100 to 10,000, and the request keys' own `ZN_IDEMPOTENCY_SWEEP_BATCH`), and the parts whose page
   came back full get one follow-up `zn.sweep` job naming them (`{"parts": [...]}`, keyed
   `zn.sweep:more:<job id>` so a retried attempt adds none), committed with it (`zn_jobs::Swept`). Before,
   the sessions, failures and jobs deleted page after page inside the one job transaction, so a backlog
@@ -1044,11 +1046,19 @@ only wake a worker sooner.
   locks against the tenant's fair share; now each page commits in its own short job and the backlog drains
   job by job under the fair share, the way request keys already did. A row not yet swept is inert (an
   expired session or key signs nobody in, a spent failure row locks nobody out, a finished job is
-  history). A follow-up of the earlier form (`{"keys": true}`) still queued after an upgrade runs the keys
+  history). The page has a floor of 100 because every follow-up leaves a `done` row of its own, purgeable
+  after `ZN_JOBS_KEEP_DONE_H`: at a page of 1 each job deletes one row and adds one, so a backlog large
+  enough to outlast the keep period would chain for ever. A part is full by the rows its page read, not
+  the rows deleted (a session renewed between the two is kept, and the chain still goes on). While a
+  follow-up is pending or running, the hourly firing is skipped (a firing waits while its kind is busy),
+  so the other parts wait for the chain to end; their rows are inert meanwhile. The sessions and failures
+  parts have no index for their filter yet and read the tenant's primary key range on each page (#578).
+  A follow-up of the earlier form (`{"keys": true}`) still queued after an upgrade runs the keys
   part alone; part names a release does not know are skipped. Statements of one sweep job (rule 17,
   `crates/zn-server/tests/jobs.rs`): sessions and failures a select and, when it found rows, a delete each,
   the purge one, the keys one, the follow-up one when a page was full: 4 with nothing to sweep, 7 with
-  every page full. The settings are checked by the server at start (`ZN-H430`) and by the worker
+  every page full. A whole job, opening and completion included, is 8 statements in 6 round trips with
+  nothing to sweep, 11 in 9 with the sessions, failures and jobs full, and 9 in 7 for that follow-up. The settings are checked by the server at start (`ZN-H430`) and by the worker
   (`ZN-J721`), each tested at its limits and one past them.
 - **Role runs in the server** (2026-11-24): a schedule job is refused (`dead`) unless it runs as its
   schedule's declared role; the server builds its caller with `Caller::role` on `Ctx::role_run` (no

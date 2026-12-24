@@ -149,34 +149,34 @@ impl Handler for Sweep {
             let page = self.config.page;
             let mut swept = Swept::default();
             for part in sweep_parts(&job.payload) {
-                let (deleted, size) = match part {
-                    SWEEP_SESSIONS => (
-                        zn_auth::sweep_sessions(tx, &self.auth, now, page)
+                let (deleted, full) = match part {
+                    SWEEP_SESSIONS => {
+                        let p = zn_auth::sweep_sessions(tx, &self.auth, now, page)
                             .await
-                            .map_err(|e| retry(&e))?,
-                        page,
-                    ),
-                    SWEEP_FAILURES => (
-                        zn_auth::sweep_failures(tx, &self.auth, now, page)
+                            .map_err(|e| retry(&e))?;
+                        (p.deleted, p.full)
+                    }
+                    SWEEP_FAILURES => {
+                        let p = zn_auth::sweep_failures(tx, &self.auth, now, page)
                             .await
-                            .map_err(|e| retry(&e))?,
-                        page,
-                    ),
-                    SWEEP_JOBS => (
-                        zn_jobs::purge_page(tx, &self.config)
+                            .map_err(|e| retry(&e))?;
+                        (p.deleted, p.full)
+                    }
+                    SWEEP_JOBS => {
+                        let n = zn_jobs::purge_page(tx, &self.config)
                             .await
-                            .map_err(|e| retry(&e))?,
-                        page,
-                    ),
-                    SWEEP_KEYS => (
-                        zn_sql::request_key::sweep(tx, self.key_batch)
+                            .map_err(|e| retry(&e))?;
+                        (n, n >= u64::from(page))
+                    }
+                    SWEEP_KEYS => {
+                        let n = zn_sql::request_key::sweep(tx, self.key_batch)
                             .await
-                            .map_err(|e| retry(&e))?,
-                        self.key_batch,
-                    ),
+                            .map_err(|e| retry(&e))?;
+                        (n, n >= u64::from(self.key_batch))
+                    }
                     _ => continue,
                 };
-                swept.page(part, deleted, size);
+                swept.page(part, deleted, full);
             }
             let more = swept.follow_up(tx, job).await.map_err(|e| retry(&e))?;
             tracing::info!(

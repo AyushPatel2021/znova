@@ -1973,7 +1973,8 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
     - The framework sweep (#561, from the code review of 2026-12-24b): one page per part per `zn.sweep` job
       (sessions, failed sign-ins, finished jobs, request keys) and a keyed follow-up for the full parts, instead
       of a delete loop inside one job transaction; the keep periods and the page are settings
-      (`ZN_JOBS_KEEP_DONE_H`, `ZN_JOBS_KEEP_DEAD_H`, `ZN_JOBS_SWEEP_PAGE`; decisions 2.3 "The session sweep").
+      (`ZN_JOBS_KEEP_DONE_H`, `ZN_JOBS_KEEP_DEAD_H`, `ZN_JOBS_SWEEP_PAGE`; decisions 2.3 "The session sweep"). Open: indexes for the
+      sessions and failures pages (#578).
 
 ## Background 12: Open work of 2026-12-08
 

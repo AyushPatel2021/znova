@@ -56,9 +56,9 @@ pub use schedule::{
 };
 pub use serve::{DUE_PAGE, Due, DuePage, DueTenant, Resume};
 pub use sweep::{
-    KEEP_DEAD, KEEP_DONE, LEGACY_KEYS_ONLY, MAX_KEEP, MAX_SWEEP_PAGE, MIN_KEEP, PARTS_KEY,
-    SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS, SWEEP_PAGE, SWEEP_PARTS, SWEEP_SESSIONS, SweepConfig,
-    Swept, follow_up_key, purge_page, sweep_parts,
+    KEEP_DEAD, KEEP_DONE, LEGACY_KEYS_ONLY, MAX_KEEP, MAX_SWEEP_PAGE, MIN_KEEP, MIN_KEEP_DONE,
+    MIN_SWEEP_PAGE, PARTS_KEY, SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS, SWEEP_PAGE, SWEEP_PARTS,
+    SWEEP_SESSIONS, SweepConfig, Swept, follow_up_key, purge_page, sweep_parts,
 };
 pub use worker::{
     Admit, BURY_PAGE, Config, DEFAULT_EFFECTS, MAX_EFFECTS, MAX_VISIT, Outcome, Pass, Tenants,

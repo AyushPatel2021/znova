@@ -30,12 +30,13 @@ fn a_scheduled_run_takes_every_part_and_a_follow_up_its_own() {
 }
 
 #[test]
-fn a_page_is_full_at_its_size() {
+fn full_pages_are_counted_apart_from_deleted_rows() {
     let mut swept = Swept::default();
-    swept.page(SWEEP_SESSIONS, 2, 2);
-    swept.page(SWEEP_FAILURES, 1, 2);
-    swept.page(SWEEP_JOBS, 0, 2);
-    swept.page(SWEEP_KEYS, 5, 5);
+    // Full is the caller's word: a full page may delete fewer rows than it read.
+    swept.page(SWEEP_SESSIONS, 2, true);
+    swept.page(SWEEP_FAILURES, 1, false);
+    swept.page(SWEEP_JOBS, 0, false);
+    swept.page(SWEEP_KEYS, 5, true);
     assert_eq!(swept.full(), [SWEEP_SESSIONS, SWEEP_KEYS]);
     assert_eq!(
         SWEEP_PARTS.map(|p| swept.deleted(p)),
@@ -58,21 +59,22 @@ fn the_sweep_settings_are_checked_at_their_limits() {
         .map_err(|e| e.to_string())
     };
     assert_eq!(check_sweep(&SweepConfig::default()), Ok(()));
-    assert_eq!(with(MIN_KEEP, MIN_KEEP, 1), Ok(()));
+    assert_eq!(with(MIN_KEEP_DONE, MIN_KEEP, MIN_SWEEP_PAGE), Ok(()));
     assert_eq!(with(MAX_KEEP, MAX_KEEP, MAX_SWEEP_PAGE), Ok(()));
     let under = Duration::from_secs(3599);
+    let under_done = Duration::from_secs(24 * 3600 - 1);
     for (done, dead, page, wanted) in [
         (
-            under,
+            under_done,
             KEEP_DEAD,
             SWEEP_PAGE,
-            "ZN-J721: ZN_JOBS_KEEP_DONE_H must be between 1 and 8760, not 0",
+            "ZN-J721: ZN_JOBS_KEEP_DONE_H must be between 24 and 8760, not 23",
         ),
         (
             MAX_KEEP + Duration::from_hours(1),
             KEEP_DEAD,
             SWEEP_PAGE,
-            "ZN-J721: ZN_JOBS_KEEP_DONE_H must be between 1 and 8760, not 8761",
+            "ZN-J721: ZN_JOBS_KEEP_DONE_H must be between 24 and 8760, not 8761",
         ),
         (
             KEEP_DONE,
@@ -89,14 +91,14 @@ fn the_sweep_settings_are_checked_at_their_limits() {
         (
             KEEP_DONE,
             KEEP_DEAD,
-            0,
-            "ZN-J721: ZN_JOBS_SWEEP_PAGE must be between 1 and 10000, not 0",
+            MIN_SWEEP_PAGE - 1,
+            "ZN-J721: ZN_JOBS_SWEEP_PAGE must be between 100 and 10000, not 99",
         ),
         (
             KEEP_DONE,
             KEEP_DEAD,
             MAX_SWEEP_PAGE + 1,
-            "ZN-J721: ZN_JOBS_SWEEP_PAGE must be between 1 and 10000, not 10001",
+            "ZN-J721: ZN_JOBS_SWEEP_PAGE must be between 100 and 10000, not 10001",
         ),
     ] {
         assert_eq!(with(done, dead, page), Err(wanted.to_owned()));
