@@ -1568,7 +1568,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `pnpm`, `node`, `python`, `zn` or a repository tool needs `set -o pipefail` earlier in that script, else a failed
   check reads as success; a step's `shell: bash` is not read, so write the `set` line) and session signals
   (`check_backend_signals`: `pg_terminate_backend` or `pg_cancel_backend` directly after `WHERE`, `AND` or `OR`,
-  since SQL may run it before the filters beside it).
+  since SQL may run it before the filters beside it). Also bench baselines (`check_bench_baselines`: every
+  entry of `tools/bench-baselines.json` has a number for `ir` and `blocks`, so a null left for CI to fill fails
+  at commit, not in the perf job).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push

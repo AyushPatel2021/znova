@@ -271,7 +271,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_ts_whitespace(files, cwd) + check_upgrade_paths(files, cwd)
                 + check_test_util(files, cwd) + check_lock_members(files, cwd) + check_code_rows(files, cwd)
                 + check_password_literals(files, cwd) + check_unchecked_pipes(files, cwd)
-                + check_backend_signals(files, cwd))
+                + check_backend_signals(files, cwd) + check_bench_baselines(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -283,6 +283,7 @@ def self_test() -> None:
         ".cargo/config.toml": '[registry]\nglobal-min-publish-age = "7 days"\n',
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
         ".nvmrc": "26.13.1\n",
+        "tools/bench-baselines.json": "{}\n",
         "docs/error-codes.md": "| ZN-E101 | x |\n",
         "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n"
                              "packages/\n  sdk/\n",
@@ -561,6 +562,7 @@ def self_test() -> None:
     password_literals_self_test()
     unchecked_pipes_self_test()
     backend_signals_self_test()
+    bench_baselines_self_test()
     print("check_repo self-test passed")
 
 
@@ -3512,6 +3514,51 @@ def backend_signals_self_test() -> None:
             assert found(sql), sql
         for sql in good:
             assert not found(sql), sql
+
+
+# A baseline pushed as null "for CI to fill" is a red perf run by design: tools/bench.py refuses it only there,
+# after a build and a measurement. Get the numbers before the push that adds the bench.
+def check_bench_baselines(files: list[str], cwd: Path) -> list[str]:
+    path = "tools/bench-baselines.json"
+    text = read(path, cwd)
+    if text is None:
+        return [f"{path}: missing from the index, so the baseline gate cannot run"]
+    try:
+        baselines = json.loads(text)
+        entries = list(baselines.items())
+    except (ValueError, AttributeError):
+        return [f"{path}: does not parse as a JSON object"]
+    errors = []
+    for name, entry in entries:
+        for key in ("ir", "blocks"):
+            value = entry.get(key) if isinstance(entry, dict) else None
+            if type(value) not in (int, float):
+                errors.append(f"{path}: {name} has no number for `{key}`: measure it before the push")
+    return errors
+
+
+def bench_baselines_self_test() -> None:
+    path = "tools/bench-baselines.json"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "tools").mkdir()
+
+        def found(text: str) -> list[str]:
+            (root / path).write_text(text)
+            git("add", path, cwd=root)
+            return check_bench_baselines([path], root)
+
+        assert found('{"a": {"ir": 1.5, "blocks": 0}}') == []
+        for entry, keys in (('{"ir": null, "blocks": 1}', ["ir"]), ('{"ir": 1, "blocks": null}', ["blocks"]),
+                            ('{"ir": "1", "blocks": true}', ["ir", "blocks"]), ("{}", ["ir", "blocks"]),
+                            ("null", ["ir", "blocks"])):
+            errors = found(f'{{"a": {entry}}}')
+            assert [e.split("`")[1] for e in errors] == keys, (entry, errors)
+        for broken in ("[", "[]"):
+            assert "does not parse" in found(broken)[0], broken
+        git("rm", "-q", "-f", path, cwd=root)
+        assert "missing from the index" in check_bench_baselines([], root)[0]
 
 
 if __name__ == "__main__":

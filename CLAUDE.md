@@ -209,7 +209,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   Postgres clients only in zn-sql, outbound sockets only in `zn-egress`, `unsafe` only in `zn-runtime`'s
   `quickjs/raw.rs`, pools from `DbConfig::requests|jobs|install`, every `Semaphore::new` through `zn-fair` or
   `SEMAPHORE_ALLOWED`, secrets in `Debug` (write `Debug` by hand like zn-auth's `Token`), private paths, password-like
-  literals and account file paths, check commands piped without `pipefail`, session-ending calls in a condition,
+  literals and account file paths, check commands piped without `pipefail`, session-ending calls in a condition, null bench baselines,
   guide settings, tool self-tests, status rows and numbers, and raised codes (a code row of `docs/error-codes.md` must be
   raised in code or say reserved), and no tokio `test-util` in any manifest, `Cargo.lock` naming the
   dependencies of each member's manifest and one row per error code.
