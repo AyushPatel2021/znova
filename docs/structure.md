@@ -1299,7 +1299,8 @@ ZN_LOGIC_QUEUE_PER_TENANT 256,
 ZN_LOGIC_DEADLINE_MS 10000,
 ZN_LOGIC_LOAD_BACKOFF_MS 30000
 (1..3600000; the cap of a failed
-load's window, 1 s doubling),
+load's window, and of a tenant's
+failed build's, 1 s doubling),
 ZN_LOGIC_INPUT_BYTES 33554432
 (65536..67108864, ZN-L613; the
 largest batch a call carries,

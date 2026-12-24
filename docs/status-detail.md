@@ -1988,6 +1988,12 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
       `ZN-J712`, `ZN-J730`) and a schedule's logic calls keep the job's deadline (decisions 2.3). The start
       test of the limit has its own test binary, since the process's value is set once, and so does the
       test that a `zn` command applies it (`ZN-J731` on a second value).
+    - Failed builds back off (#559): an engine thread refuses a (tenant, module) whose runtime failed to build,
+      `logic.unavailable` with no build, for a window of 1 s doubling up to `ZN_LOGIC_LOAD_BACKOFF_MS` with up to
+      a fifth of jitter (`crates/zn-runtime/src/pool/failed.rs`; decisions 2.1 "Failed builds back off");
+      `zn_logic_loads_total{kind="build_refused"}` counts the refusals. The refusal carries the rest of its window
+      (`LogicError::retry_after`); an install's recompute page waits it out once and tries the same page again, and a
+      second refusal fails the step, resumed by the next run (decisions 5 "Recompute pages").
 
 ## Background 12: Open work of 2026-12-08
 

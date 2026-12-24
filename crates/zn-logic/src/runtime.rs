@@ -461,6 +461,21 @@ fn unanswered(
     }
 }
 
+// ── A refused build waited out once (#559) ──
+
+impl Runtime {
+    /// The cap of every backoff window the pool answers with ([`PoolConfig::load_backoff`],
+    /// `ZN_LOGIC_LOAD_BACKOFF_MS` on the server): the longest a caller that waits out a refused
+    /// build ([`zn_runtime::LogicError::retry_after`]) may wait. Zero for a runtime without logic,
+    /// which refuses no build.
+    #[must_use]
+    pub fn load_backoff(&self) -> Duration {
+        self.pool
+            .as_ref()
+            .map_or(Duration::ZERO, |p| p.config().load_backoff)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -677,6 +692,14 @@ mod tests {
             load_backoff,
             ..base
         }
+    }
+
+    #[test]
+    fn the_backoff_cap_is_the_pools_and_zero_without_logic() {
+        assert_eq!(Runtime::empty().load_backoff(), Duration::ZERO);
+        let cap = Duration::from_millis(1234);
+        let runtime = spinning(config(Duration::from_secs(1), Duration::from_secs(1), cap));
+        assert_eq!(runtime.load_backoff(), cap);
     }
 
     /// The sales module with a bundle whose top level never ends.
