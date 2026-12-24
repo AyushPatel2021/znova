@@ -19892,11 +19892,13 @@ do.
     `tree::is_asset_name`: both are pinned by `spec/vectors/template.json`, which also holds markup cases zn-template
     reads alone. The SDK's copies of `MAX_TEMPLATE_BYTES`, `MAX_CSS_BYTES`, `MAX_SUBJECT_CHARS` and
     `MAX_FILENAME_BYTES` (`template-limits.ts`) are compared with `limits.rs` by its tests.
-  - Base ships `base:address` (of `base:company`) and `base:signature` (of `base:user`), both public; `base:lines`,
-    `base:totals` and `base:notes` wait for a base model to root at (lines and totals belong to the modules that
-    have them). The company model declares `capabilities.brand` over its new `logo` (file), `color` and `accent`
-    (string, max 7) fields; the colours' hex form is checked by the writer at render (TP2, `ZN-H917`). The spec
-    example `base` ships `base:address` too, which the example report `sales:quotation` includes.
+  - base's public partials (`base:address` of `base:company`, `base:signature` of `base:user`) and the company's
+    `capabilities.brand` over new `logo` (file), `color` and `accent` (string, max 7) fields land in the pull request
+    after TP0, not in TP0: the upgrade gate (RO2) serves the upgraded database with the release before, whose
+    manifest reader refuses the keys `partials` and `brand` it does not know (`ZN-M079`), so a module may use a new
+    manifest key only one release after the reader that knows it. `base:lines`, `base:totals` and `base:notes` wait
+    for a base model to root at. The spec example `base` ships `base:address`, which the example report
+    `sales:quotation` includes (the examples are not installed by the gate).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

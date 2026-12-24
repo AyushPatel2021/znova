@@ -1535,8 +1535,8 @@ a finished item moves to `docs/status-history.md`.
     - TP0 in progress (#478): `zn-template` (reader, expression parser, allowlist checker, mail CSS, slots,
       patches, typed checks, the installation-wide check) behind `zn check` with `ZN-E495`-`ZN-E499`; the
       manifest's `reports`, `partials`, `patches`, the mail's `html`, `css`, `text` and `customize`, and
-      `capabilities.brand`; the SDK's `report()` and the template files read by zn-build; base's public
-      partials `base:address` and `base:signature` and the brand fields; the example report `sales:quotation`;
+      `capabilities.brand`; the SDK's `report()` and the template files read by zn-build; the example report
+      `sales:quotation`; next, one release later (the upgrade gate's old reader): base's public partials and brand;
       the shared vectors `spec/vectors/template.json`.
 
 ## Next 49: Usage metering
