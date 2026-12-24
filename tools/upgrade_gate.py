@@ -173,6 +173,15 @@ MODULE_UPGRADE: dict[str, str] = {
     "zn_audit_head.last_at": "the time of that record",
 }
 
+# What a run that records a new schema release rewrites by design, a release whose plan changed with no module
+# upgrade included (the first run of a framework that plans more, such as the installed numbered fields'
+# unique indexes, #573): {"table.column": reason}. Left out of check 2 only when the upgrade recorded a
+# zn_schema_release row, and the mark must then name the newest one; check 4 still compares them.
+RELEASE_RECORD: dict[str, str] = {
+    "zn_relaxed_mark.release_id": "a run that records a release marks it as the newest",
+    "zn_relaxed_mark.marked_at": "when that run marked it",
+}
+
 # Framework tables no path of the release before can write: {table: reason}.
 UNSEEDED: dict[str, str] = {
     "zn_blob_trash": "a blob reaches the trash only when its last file is deleted, which the release "
@@ -213,7 +222,7 @@ def allowlist_problems(framework_ids: set[str] | None = None,
             elif framework_ids is not None and MIGRATION_ID.match(mig) and mig not in framework_ids:
                 out.append(f"{name} {key}: migration {mig} is in no framework list")
     for name, entries in (("RUN_BOOKKEEPING", RUN_BOOKKEEPING), ("UPGRADE_RUN", UPGRADE_RUN), ("UNSEEDED", UNSEEDED),
-                          ("MODULE_UPGRADE", MODULE_UPGRADE)):
+                          ("MODULE_UPGRADE", MODULE_UPGRADE), ("RELEASE_RECORD", RELEASE_RECORD)):
         for key, reason in entries.items():
             if not str(reason).strip():
                 out.append(f"{name} {key}: no reason")
@@ -225,6 +234,7 @@ def allowlist_problems(framework_ids: set[str] | None = None,
             ("UPGRADE_RUN", UPGRADE_RUN),
             ("UNSEEDED", UNSEEDED),
             ("MODULE_UPGRADE", MODULE_UPGRADE),
+            ("RELEASE_RECORD", RELEASE_RECORD),
         ):
             for key in keys:
                 table, _, column = key.partition(".")
@@ -842,6 +852,7 @@ def value_problems(before: dict, after: dict, held: dict | None = None,
     others only on the rows of a tenant that moved one of them (`module_record_problems` checks those rows)."""
     out = []
     movers = moved_modules(before, after) if upgraded else {}
+    releases = recorded_releases(before, after)
     for t, b in before.items():
         skip = excluded(t)
         if "*" in skip or t in ROW_DROPS:
@@ -859,6 +870,12 @@ def value_problems(before: dict, after: dict, held: dict | None = None,
                 continue
             scope = tenant_of(row)  # "-" on a table of no tenant (the relax mark): it moves when any tenant did
             row_moved = moved if scope in movers or (scope == "-" and movers) else set()
+            if scope == "-" and releases:
+                row_moved = row_moved | release_columns(t)
+                if "release_id" in release_columns(t) and new.get("release_id") != row.get("release_id") \
+                        and new.get("release_id") != releases[-1]:
+                    out.append(f"check 2 (values kept): {t} row {k} marks release {new.get('release_id')}, not "
+                               f"the newest the upgrade recorded ({releases[-1]})")
             if t == "zn_module":
                 module = str(row.get("module"))
                 row_moved = moved if upgraded and module in upgraded else set()
@@ -1414,6 +1431,17 @@ def module_record_problems(before: dict, after: dict, upgraded: dict[str, str], 
     return out
 
 
+def release_columns(table: str) -> set[str]:
+    """`RELEASE_RECORD`'s columns of `table`."""
+    return {c for t, _, c in (k.partition(".") for k in RELEASE_RECORD) if t == table}
+
+
+def recorded_releases(before: dict, after: dict) -> list:
+    """The ids of the zn_schema_release rows the upgrade recorded, in order."""
+    old = set(before.get("zn_schema_release", {"rows": {}})["rows"])
+    return sorted(r.get("id") for k, r in after.get("zn_schema_release", {"rows": {}})["rows"].items() if k not in old)
+
+
 def moved_modules(before: dict, after: dict) -> dict[str, set[str]]:
     """Tenant to the modules whose installed manifest (zn_module.manifest_sha256) differs after the run, a new
     module included."""
@@ -1670,6 +1698,21 @@ def self_test() -> None:
     assert value_problems(mark_b, mark_a, upgraded=up) == []
     assert any("zn_relaxed_mark" in p for p in value_problems({**mark_b, "zn_module": mb["zn_module"]},
                                                               {**mark_a, "zn_module": mb["zn_module"]}, upgraded=up))
+    # A release recorded with no module upgrade (RELEASE_RECORD): the mark may move, to the newest release only.
+    rel_b = {**mark_b, "zn_module": mb["zn_module"], "zn_schema_release": {"columns": ["id"], "pk": ["id"],
+                                                                          "rows": {"[1]": {"id": 1}}}}
+    rel_a = {**rel_b, "zn_relaxed_mark": mark_a["zn_relaxed_mark"],
+             "zn_schema_release": {"columns": ["id"], "pk": ["id"], "rows": {"[1]": {"id": 1}, "[2]": {"id": 2}}}}
+    assert value_problems(rel_b, rel_a) == [], "a recorded release moves the mark"
+    wrong = json.loads(json.dumps(rel_a))
+    wrong["zn_relaxed_mark"]["rows"]['["r"]']["release_id"] = 1
+    wrong["zn_relaxed_mark"]["rows"]['["r"]']["marked_at"] = "t1"
+    assert value_problems(rel_b, wrong) == [], "a mark kept, its time moved, with a release recorded"
+    elsewhere = json.loads(json.dumps(rel_a))
+    elsewhere["zn_relaxed_mark"]["rows"]['["r"]']["release_id"] = 7
+    assert any("not the newest the upgrade recorded (2)" in p for p in value_problems(rel_b, elsewhere))
+    none = {**rel_a, "zn_schema_release": rel_b["zn_schema_release"]}
+    assert any("zn_relaxed_mark" in p for p in value_problems(rel_b, none)), "no release recorded, no move"
     # A manifest rewritten with other spacing or key order is no upgrade.
     with tempfile.TemporaryDirectory() as tmp:
         for side, text in (("a", '{"module": {"name": "m", "version": "1.0.0"}, "x": 1}'),

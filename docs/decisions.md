@@ -6740,8 +6740,9 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     must hold rows before the upgrade starts, in both framework tenants, or for the two hold tables in the held tenant
     (the pattern of zn-auth's isolation `TABLES`, but read from the database so a new table cannot be missed); a table
     no path of the release before can write is listed in `UNSEEDED` with its reason.
-  - *What is compared.* Six checks, each failing the job with a named reason. Six allowlists in
-    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UPGRADE_RUN`, `UNSEEDED`, `MODULE_UPGRADE`) follow the rules of the other
+  - *What is compared.* Six checks, each failing the job with a named reason. Seven allowlists in
+    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UPGRADE_RUN`, `UNSEEDED`, `MODULE_UPGRADE`,
+    `RELEASE_RECORD`) follow the rules of the other
     allowlists (an entry needs its reason: `seed-check` in the `repo` job fails one without it, and the gate fails one
     for a table or column the upgraded database does not have); an
     entry of `ROW_DROPS` or `VALUE_CHANGES` names the migration that does it and stays while that migration is listed,
@@ -6766,7 +6767,10 @@ needs them); API gateway (the new route joins `zn-server` like every route).
        installed manifest moves. Not in `RUN_BOOKKEEPING`: a second run upgrades nothing, so check 4 holds these
        columns still. `UPGRADE_RUN` (no migration to name) lists what the upgrade run may move on any release and a
        second run does not, left out of check 2 only: the tenant's sync key, which moves whenever a module's manifest
-       or zn-install's `SOURCES` or `SYNC_VERSION` changes (section 5 "Tenants already up to date"). A module the head
+       or zn-install's `SOURCES` or `SYNC_VERSION` changes (section 5 "Tenants already up to date"). `RELEASE_RECORD`
+       (#573): when the upgrade records a schema release with no module upgrade (the first run of a framework that
+       plans more, such as the installed numbered fields' unique indexes), the relax mark may move, and only to the
+       newest release the upgrade recorded; check 4 still holds it. A module the head
        no longer ships drops its zn_module rows, which check 1 refuses unless `ROW_DROPS` names the removal. The seeded records of every tenant not held are
        also read back through the new release's record API and must match the seed, and every seeded user there signs in
        with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
