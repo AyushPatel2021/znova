@@ -653,41 +653,59 @@ pub fn draw(d: &Draw<'_>) -> Result<Statement, RenderError> {
         }
         let drawing: Vec<&&(usize, &Ident, &Target<'_>)> =
             mine.iter().filter(|(_, _, t)| !t.ids.is_empty()).collect();
+        // The values to set, one row per record: the field's own `r{i}` when the table draws one
+        // field; with several, `s{u}`, their rows joined by id with `FULL JOIN`, which the planner
+        // can only hash or merge. Materialized, so the update reads a plain id and probes the
+        // table's key per record: a grouped or inlined source made it scan the table once per
+        // record, and a nested loop over CTEs (estimated at one row) grows with the square of the
+        // ids (#594).
+        let source = if let [(i, _, _)] = drawing.as_slice() {
+            format!("\"r{i}\"")
+        } else {
+            sep(&mut w);
+            let _ = write!(w.sql, "\"s{u}\" AS MATERIALIZED (SELECT \"id\"");
+            for n in 0..drawing.len() {
+                let _ = write!(
+                    w.sql,
+                    ", \"a{n}\".\"num\" AS \"num{n}\", \"a{n}\".\"d\" AS \"d{n}\""
+                );
+            }
+            w.push(" FROM ");
+            for (n, (i, _, _)) in drawing.iter().enumerate() {
+                if n > 0 {
+                    w.push(" FULL JOIN ");
+                }
+                let _ = write!(w.sql, "\"r{i}\" AS \"a{n}\"");
+                if n > 0 {
+                    w.push(" USING (\"id\")");
+                }
+            }
+            w.push(")");
+            format!("\"s{u}\"")
+        };
         sep(&mut w);
         let _ = write!(w.sql, "\"u{u}\" AS (UPDATE ");
         w.ident(table);
         w.push(" AS \"t\" SET ");
-        for (n, (i, _, t)) in drawing.iter().enumerate() {
+        let single = drawing.len() == 1;
+        for (n, (_, _, t)) in drawing.iter().enumerate() {
             if n > 0 {
                 w.push(", ");
             }
             w.ident(&t.field.column);
             w.push(" = COALESCE(");
-            number(
-                &mut w,
-                &t.field.parts,
-                &format!("\"r{i}\".\"num\""),
-                &format!("\"r{i}\".\"d\""),
-            )?;
+            let (num, d) = if single {
+                ("\"v\".\"num\"".to_owned(), "\"v\".\"d\"".to_owned())
+            } else {
+                (format!("\"v\".\"num{n}\""), format!("\"v\".\"d{n}\""))
+            };
+            number(&mut w, &t.field.parts, &num, &d)?;
             let _ = write!(w.sql, ", {})", qualified("t", &t.field.column));
         }
-        w.push(" FROM (");
-        for (n, (i, _, _)) in drawing.iter().enumerate() {
-            if n > 0 {
-                w.push(" UNION ");
-            }
-            let _ = write!(w.sql, "SELECT \"id\" FROM \"r{i}\"");
-        }
-        w.push(") AS \"ids\"");
-        for (i, _, _) in &drawing {
-            let _ = write!(
-                w.sql,
-                " LEFT JOIN \"r{i}\" ON \"r{i}\".\"id\" = \"ids\".\"id\""
-            );
-        }
+        let _ = write!(w.sql, " FROM {source} AS \"v\"");
         w.push(" WHERE \"t\".\"tenant_id\" = ");
         w.push(TENANT);
-        w.push(" AND \"t\".\"id\" = \"ids\".\"id\" RETURNING \"t\".\"id\")");
+        w.push(" AND \"t\".\"id\" = \"v\".\"id\" RETURNING \"t\".\"id\")");
         updates.push(u);
     }
     // The verdicts and the count of numbered records.
