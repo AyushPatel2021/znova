@@ -299,8 +299,8 @@ test("the typed registry lists every model's fields with their kinds", () => {
 const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen", "sales:order send_quote"]);
 /** Fields the privacy contract's examples added (`<model> <field>`): a sensitive field with lookup; the sequences contract's order company, the number's scope; and the brand fields of base's company (decisions 7.24, #554). */
 const NEW_FIELDS: ReadonlySet<string> = new Set(["contacts:contact tax_number", "sales:order company", "base:company logo", "base:company color", "base:company accent"]);
-/** Constraints added since (`<model> <constraint>`): the hex form of base's brand colours (#554). */
-const NEW_CONSTRAINTS: ReadonlySet<string> = new Set(["base:company color_format", "base:company accent_format"]);
+/** Constraints added since (`<model> <constraint>`): the hex form of base's brand colours (#554), and the layout store contract of base's preferences (#607). */
+const NEW_CONSTRAINTS: ReadonlySet<string> = new Set(["base:company color_format", "base:company accent_format", "base:user_preference panes_layout"]);
 /** Keys the privacy contract added (decisions 7.11), `ai` only as a field's `true`, never an action's mode; the sequences contract's `sequence` (decisions 7.17); and the templates contract's `capabilities.brand` (decisions 7.24), on base's company since #554. */
 const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention", "sequence", "brand"]);
 
