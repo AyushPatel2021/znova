@@ -1592,12 +1592,15 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
   `upgrade` takes the release before's (the first parent) from that cache after checking its stamp, else builds it.
   `upgrade_gate.py gate` then seeds `spec/upgrade/seed.json` and the fixture module `spec/upgrade/fixture/` through
-  the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`), both releases serve (the held
+  the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
+  may move on any release; a module whose manifest changed may move `MODULE_UPGRADE`'s columns, the audit head only
+  of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held), both releases serve (the held
   tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
   schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
   ones no path of the old release can write). Its `--self-test` (the `repo` job) proves each check fails on a
-  changed value, a lost row, a changed hold, a touched held tenant, a second run that did work and a schema
-  difference; `seed-check` (same job) fails a seed naming a model or field the head lacks and a compiled-in file
+  changed value, a lost row, a changed hold, a touched held tenant, a module upgrade's bookkeeping outside an
+  upgraded module or tenant, without its one record per tenant or with an audit head that moved past its records, a
+  manifest that only changed its spacing, a second run that did work and a schema difference; `seed-check` (same job) fails a seed naming a model or field the head lacks and a compiled-in file
   outside the cache inputs. `check_repo.py` fails a Rust file outside `PATHS` that builds framework migration steps.
   Run it locally with two binaries and a checkout of the release before:
   `python3 tools/upgrade_gate.py gate --old-zn <bin> --new-zn <bin> --old-tree <dir> --work <dir>
