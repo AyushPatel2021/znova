@@ -1266,7 +1266,7 @@ def gate(args: argparse.Namespace) -> int:
             hs = state.tenant(held_key)
             failures += refused_as_held(port, hs["host"], hs["admin"], hs["passwords"]["admin"])
 
-    phase("check 6: this release writes the seed entries the release before could not, then new tables")
+    phase("check 6, part 1: this release writes the seed entries the release before could not")
     head_dirs = [head / "modules", head / FIXTURE / "2"]
     head_models = manifests(head_dirs)
     part = deferred_part(load_seed(head), old_models, head_models, live)
@@ -1282,7 +1282,7 @@ def gate(args: argparse.Namespace) -> int:
     with new3.serve():
         failures += read_back(port, seed, state, [held_key], "check 2 (values kept), the held tenant after its fix")
 
-    phase("check 6: new framework tables hold rows (after the held tenant's release, reads only)")
+    phase("check 6, part 2: new framework tables hold rows (after the held tenant's release, reads only)")
     framework_now = framework_tables(tables(up), manifests([head / "modules", head / FIXTURE / "3"]))
     have = {t: tenants_with_rows(up, t) for t in framework_now if t not in before or t in UNSEEDED}
     six_ids = [tid[k] for k in framework_keys]
@@ -1754,6 +1754,13 @@ def self_test() -> None:
             "t_hold": {"rows": {"a": {"tenant_id": 4}}}, "t_listed": {"rows": {"a": {"tenant_id": 1}}},
             "t_filled": {"rows": {"a": {"tenant_id": 1}, "b": {"tenant_id": 2}}}}
     UNSEEDED.update({"t_listed": "a test", "t_filled": "a test"})
+    # A table in both HOLD_TABLES and UNSEEDED is filled when the held tenant holds rows, whatever the others do.
+    HOLD_TABLES["t_hold"] = "a test"
+    UNSEEDED["t_hold"] = "a test"
+    assert any("UNSEEDED t_hold is stale" in p for p in rows_problems(snap, ["t_hold"], ["1", "2"], "4"))
+    assert unseeded_filled(["t_hold"], {"t_hold": {"4"}}, ["1", "2"], "4") == ["t_hold"]
+    assert unseeded_filled(["t_hold"], {"t_hold": {"1", "2"}}, ["1", "2"], "4") == []
+    del UNSEEDED["t_hold"]
     got = rows_problems(snap, ["t_ok", "t_one", "t_hold", "t_listed", "t_filled"], ["1", "2"], "4")
     assert len(got) == 2 and any("t_one has no row in tenant(s) 2" in p for p in got) \
         and any("UNSEEDED t_filled is stale" in p for p in got), got
