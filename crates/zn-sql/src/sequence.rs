@@ -276,7 +276,7 @@ fn check_parts(parts: &[Part]) -> Result<(), RenderError> {
 
 /// The statement that renders counter `n` dated `date` (`YYYY-MM-DD`) for `parts` and builds the
 /// scope key of `scope` (each value bound with its [`ScopeKind`], `None` as NULL) and the period key
-/// of `reset`: one row `(text, scope, period)`. What the vectors (`spec/vectors/sequence.json`) are
+/// of `reset`: one row `(text, scope, period)`, as a wave item. What the vectors (`spec/vectors/sequence.json`) are
 /// checked against, through the same builders the draw uses.
 ///
 /// # Errors
@@ -288,7 +288,7 @@ pub fn probe(
     date: &str,
     scope: &[(ScopeKind, Option<String>)],
     reset: Reset,
-) -> Result<Statement, RenderError> {
+) -> Result<Fixed, RenderError> {
     // Placeholders are numbered by the order they are bound, not by where they stand in the text.
     let mut w = Writer::new(tenant.0);
     w.push("SELECT ");
@@ -317,7 +317,12 @@ pub fn probe(
     w.push(" AS \"n\", ");
     w.bound(Value::Date(date.to_owned()), "date", "");
     w.push(" AS \"d\") AS \"zn$v\"");
-    w.finish()
+    Ok(Fixed {
+        tenant,
+        statement: w.finish()?,
+        rows: true,
+        what: "sequence probe",
+    })
 }
 
 /// The date parts and counter `text` shows when it matches `parts`: literals exactly, each date part
