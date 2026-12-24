@@ -3637,22 +3637,28 @@ def code_rows_self_test() -> None:
 # module's lib/, models/ and logic/ (packages/sdk/src/tests.ts), all within those globs, so they are the one list.
 # Structure 6.6: a module's lib file has its test beside it (model files with behaviour are not gated here).
 TEST_FILE_SUFFIX = ".test.ts"
-MODULE_LIB = re.compile(r"modules/[^/]+/lib/.+\.ts$")
+MODULE_LIB = re.compile(r"modules/[^/]+/lib/[^/]+\.ts$")
+# lib/ is flat: no runner reads a test in a folder under it, so a nested lib file is refused.
+NESTED_LIB = re.compile(r"modules/[^/]+/lib/[^/]+/.+\.ts$")
 
 
 def test_globs(package_json: str) -> list[re.Pattern]:
     """The file arguments of the "test" script, each as a pattern: `*` and `?` stay within one path segment and
-    skip a leading dot, as in Node's globs. Empty when there is none, or one uses syntax this does not read."""
+    skip a leading dot, as in Node's globs. Empty when there is none, or one uses syntax this does not read: among
+    them an unquoted `**`, which sh expands as `*` before Node sees it."""
     try:
         script = json.loads(package_json)["scripts"]["test"]
-        words = [w for w in shlex.split(script) if w.endswith(".ts")]
+        # posix=False keeps a word's quotes, which say whether sh leaves it to Node.
+        raw = [(w, w[:1] in "\"'" and w[-1:] == w[:1]) for w in shlex.split(script, posix=False)]
+        words = [(w[1:-1] if quoted else w, quoted) for w, quoted in raw]
+        words = [(w, quoted) for w, quoted in words if w.endswith(".ts")]
     except (ValueError, KeyError, TypeError, AttributeError):
         return []
-    if any(c in w for w in words for c in "{[("):
+    if any(any(c in w for c in "{[(") or ("**" in w and not quoted) for w, quoted in words):
         return []
     wild = {"*": "[^/]*", "?": "[^/]"}
     patterns = []
-    for word in words:
+    for word, _ in words:
         parts = []
         for segment in word.removeprefix("./").split("/"):
             if segment == "**":
@@ -3670,14 +3676,18 @@ def check_test_files(files: list[str], cwd: Path) -> list[str]:
     if tests:
         globs = test_globs(read("package.json", cwd) or "")
         if not globs:
-            errors.append('package.json: cannot read the test globs from scripts.test (plain paths with `*`, `**` or '
-                          '`?`), so the test file gate cannot run')
+            errors.append('package.json: cannot read the test globs from scripts.test (plain paths with `*`, a quoted '
+                          '`**` or `?`), so the test file gate cannot run')
         else:
             errors += [f"{f}: `pnpm test` never runs it: no glob in package.json's test script matches; move it or add "
                        "the glob" for f in tests if not any(g.fullmatch(f) for g in globs)]
     tracked = set(files)
     for f in files:
-        if MODULE_LIB.match(f) and not f.endswith((TEST_FILE_SUFFIX, ".d.ts")):
+        if f.endswith((TEST_FILE_SUFFIX, ".d.ts")):
+            continue
+        if NESTED_LIB.match(f):
+            errors.append(f"{f}: a module's lib/ holds its files directly; move this one up")
+        elif MODULE_LIB.match(f):
             beside = f.removesuffix(".ts") + TEST_FILE_SUFFIX
             if beside not in tracked:
                 errors.append(f"{f}: a module's lib file needs its test beside it, {beside}")
@@ -3722,9 +3732,16 @@ def test_files_self_test() -> None:
         for path in ("modules/m/lib/c.ts", "modules/m/lib/c.server.ts"):
             errors = found({path: ""})
             assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib file needs"), errors
+        path = "modules/m/lib/deep/d.ts"
+        errors = found({path: ""})
+        assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib/ holds"), errors
+        # A quoted `**` reaches Node; an unquoted one is sh's to expand, as `*`.
+        deep = {"package.json": json.dumps({"scripts": {"test": script + ' "spec/**/*.test.ts"'}}), "spec/a/b.test.ts": ""}
+        assert found(deep) == [], "self-test: a quoted ** is not read"
         # A script that cannot be read fails closed.
         for text in ("", "{}", json.dumps({"scripts": {"test": "node --test"}}),
-                     json.dumps({"scripts": {"test": 'node --test "packages/{sdk}/test/*.test.ts"'}})):
+                     json.dumps({"scripts": {"test": 'node --test "packages/{sdk}/test/*.test.ts"'}}),
+                     json.dumps({"scripts": {"test": script + " spec/**/*.test.ts"}})):
             errors = found({"package.json": text})
             assert len(errors) == 1 and errors[0].startswith("package.json: cannot read"), (text, errors)
         # The whole run reaches the gate.

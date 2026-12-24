@@ -1577,7 +1577,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
 - Test files (`check_test_files`, #630), reading the index: every tracked `*.test.ts` matches a glob of the
   `test` script in `package.json`, read from there (`zn test` reads `lib/`, `models/` and `logic/` of a module,
   all within those globs), and every `modules/*/lib/*.ts` but a test or a `.d.ts` has `<name>.test.ts` beside
-  it. A script whose globs cannot be read fails.
+  it; a file nested under `lib/` is refused. A script whose globs cannot be read, or with an unquoted `**`, fails.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
