@@ -19,6 +19,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
   - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout.
+  - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -2206,7 +2207,9 @@ only wake a worker sooner.
   cluster apart, but a tenant moved to another cluster would collide with ids that cluster's sequences
   draw later, and ids cannot be renumbered (they are in URLs, API clients, webhooks, files and the change
   log); 2^40 ids per table per cell is 1.1e12, and 8,192 cells stay under 2^53, the safe-integer bound
-  the sandbox and JSON rely on. Tenant ids come from the cell's own ranged sequence until a global
+  the sandbox and JSON rely on. The last cell's range ends at 2^53 - 1, not 2^53 (2026-12-25, 4.3 part 7): 2^53
+  is not a safe integer (JavaScript reads 2^53 + 1 as the same number), and a client address takes only a positive
+  safe integer as an id. Tenant ids come from the cell's own ranged sequence until a global
   placement store assigns them. This replaces "an id range per future shard".
 - Tenancy: shared tables (pool) by default, a dedicated database (silo) for large tenants. Every pool
   database carries the schema of every module, so installing a module for a tenant is data only.
@@ -5875,7 +5878,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
   `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
   characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
   term; at most `SORT_TERMS_PER_SCREEN` 32, the default of `ZN_ORDER_TERMS`, so a stored sort is one a read accepts,
-  and no field twice; base 0.4.1, #632), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
+  and no field twice; base 0.4.1, #632; if an operator lowers `ZN_ORDER_TERMS` below 32, a stored sort longer than
+  the setting is refused by the read with `400 ZN-H412`, and the client treats that answer on a stored sort as stale
+  and reads with the view's own order, so a lowered setting never breaks a screen), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
   none twice) and `devices` (device key, at most `DEVICE_KEY_MAX` 64 letters, digits, `_` or `-`, to `{presentation:
   "cards" | "table", used: "YYYY-MM-DD"}`, at most `DEVICES_PER_SCREEN` 8). The code is the logic check `panes_layout`
   of `base:user_preference`: a write breaking any of it is answered `422 ZN-H422` with the constraint `panes_layout`
@@ -5928,7 +5933,7 @@ and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are 
   exactly one kind, so a kind's state is a key of its view's entry: two views of one kind keep two setups, and
   switching from the list to the calendar reads the calendar view's entry. An entry holds at most one kind key
   (`chart`, `calendar`, `timeline` or `pivot`), the one of its own view's kind; with part 8's four keys an entry has
-  at most five.
+  at most five keys today (4.1 part 2's parts layout joins later as one more).
 - **What persists.**
   - `chart`: `{type?, measures?}`, at least one of the two. `type` is the chart type the user picked, a name of the
     identifier form (`[a-z][a-z0-9_]*`) of at most `CHART_TYPE_MAX` (32) characters. The client draws `bar`, `line`
@@ -5943,7 +5948,11 @@ and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are 
     route's measure term `{agg, field?}`: `agg` one of `count`, `sum`, `avg`, `min`, `max`; `field` a field name (a
     field path without a dot, at most `FIELD_PATH_MAX` characters), required unless `agg` is `count`; no term twice
     (the same `agg` and `field`). The term itself is stored, never a label or a position, so a stored measure keeps
-    its meaning when the view reorders or relabels what it declares.
+    its meaning when the view reorders or relabels what it declares. A stored measure never widens what a user can
+    aggregate: the group route checks read permission on its field for the caller at every read (rule 9), as for
+    the view's own measures. If an operator lowers `ZN_GROUP_TERMS` below 8, a stored set longer than the setting is
+    refused by the group route with `400 ZN-H412`: the client treats that answer on a stored set as stale, like an
+    undeclared measure, and reads with the view's default measures, so a lowered setting never breaks a screen.
 - **What does not persist.** The pivot's axes and every grouping: they are the search bar's grouping (part 2), kept
   by saved views, never by the layout. Which headers a pivot or a grouped list has expanded: the session's, in
   memory. The date a calendar or a timeline shows, by this **anchor rule**: a calendar or a timeline opens on the
@@ -5954,8 +5963,8 @@ and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are 
   here.
 - **The view a screen opens in** (4.3 part 6). A screen of an app keeps the view the user last picked in a pick entry
   of the same `panes` map. Its key is the app's id and the screen's name joined by `/`: `<module>:<app>/<screen>`,
-  the identifier form on each side, at most `PICK_KEY_MAX` (192) characters (a 64-byte module name and two 63-byte
-  names with their separators). Its value is `{view}`, a view name of part 8's form and bound. The `/` sets a pick key
+  the identifier form on each side, at most `PICK_KEY_MAX` (192) characters (a 64-byte module name and an app and a
+  screen name of at most 63 bytes each, 4.3 part 3, with their separators). Its value is `{view}`, a view name of part 8's form and bound. The `/` sets a pick key
   apart from a view key, so the check tells the two kinds of entry apart by the key alone. The key holds the screen's
   name, not its path segment, so a changed segment (4.3 part 3) keeps the pick. A pick names a view, not a kind,
   because a screen may offer two views of one kind (part 1). One pick per screen for every device: the kind is what
@@ -6043,6 +6052,268 @@ pub/sub, stream processing, WebSockets (live updates stay 4.1 part 8's); circuit
 before the map, whose calls take `zn-egress`'s); search index, object storage, Bloom filter, NoSQL, CAP, leader
 election, saga, idempotency key, API gateway (nothing here needs them; the reads join `zn-server`'s existing
 routes).
+
+### 4.3 Client paths: design (2026-12-25, lead under autopilot, #626; built in its own pull requests)
+
+The client's addresses are plain paths, with no `#` and no query string (owner, 2026-12-24; docs/design.md "Clean
+URLs"). This section decides which requests get the entry page, how apps and screens name their path segments, how
+the client resolves an address, the two choices the issue left open, and the id segment, so the server half is built
+before the client (backend first). It builds on 8 "Client delivery" (the caching of the entry page and the files,
+recorded there), 4.1 part 2 (the user's layout) and part 3 (the screen index), 4.2 part 1 (a model offers exactly
+the kinds its code defines), 3 "Cells and id ranges" and rule 9, and re-decides none of them. Nothing here is built.
+`ZN-E510`-`ZN-E514` are reserved for `zn check` in `docs/error-codes.md`; the server needs no new code.
+
+**1. The address.**
+
+- `/` is home. `/<app>` is an app, `/<app>/<screen>` a screen's records in its main view, `/<app>/<screen>/<id>`
+  one record in the screen's form view, `/<app>/<screen>/new` a new record. Filters, grouping, sort, the page, the
+  kind and open parts are never in the address (docs/design.md); a query string the client is given is dropped, a
+  `#` is never written.
+- `/<app>` opens the app's first screen in the app's order, and the client replaces the address with that screen's
+  (a history replace, no new entry). One trailing slash is dropped the same way. Segments match exactly, case
+  included: one address per screen.
+- A fourth segment, or a third that is neither an id (part 7) nor `new`, is not found today. The saved views design
+  (docs/design.md "Saved views") gives a saved view its segment; it may not take a positive integer or `new` as a
+  third segment, so a record's address never changes meaning, and it may hold no `.`, since a last segment with a
+  `.` names a file (part 2) and would answer `404`.
+- The client's own pages (the Apps page, sign-in and resets, the user's own settings) take first segments from the
+  reserved list (part 3), so no app takes them.
+
+**2. The entry page: which requests get it** (adds to 8 "Client delivery", which sets its caching).
+
+- It is served on a tenant host only (the files origin serves only its own route, 7.8), behind the tenant layer and
+  the admission check like the API's routes (`/health` stays outside them): an unknown host and a suspended tenant answer `404 ZN-H404`, a held tenant
+  `503 ZN-H426`, exactly as the API does (`tenant::unknown_host_error`, `admission::Refused::api_error`), so rule
+  19's held and suspended tests apply unchanged. No session is needed: a signed-out user's pasted address loads the
+  client, which signs in and then opens the same address.
+- `GET` or `HEAD` of `/`, or of a path whose first segment is not a server root and whose last segment holds no `.`,
+  answers the entry page: the same bytes and the same status (`200`, or `304` on a matching `If-None-Match`)
+  whatever the path, the caller, and whether any app, screen or record it names exists. The server parses nothing
+  past the first and the last segment, holds no copy of the screen index, reads no record and checks no session;
+  only the client reads the address (part 5), and its record read goes through the one access path. So the entry
+  page can never tell whether a record exists (rule 9): it cannot know.
+- The server roots never answer the entry page: `api`, `assets`, `health` and `.well-known`. An unknown path under
+  them is `404 ZN-H418`, as today (`harden::no_route`), whatever the method. Reason for `.well-known`: a probe for a
+  protocol file the server does not serve must see a `404`, not a page that looks like success.
+- One handler per route takes every method (`any(entry)` for `/` and `/{*path}`, `any(file)` for
+  `/assets/{file}`), never `get` with axum's method fallback: a catch-all registered for `GET` alone would turn
+  today's `404` for `POST /api`, `POST /api/v2/x`, `POST /health/x` or `DELETE /assets/x` into a `405`. In order: a
+  first segment that is a server root answers `no_route` (`404 ZN-H418`) whatever the method (`/assets/{file}` is
+  under one, so its other methods answer `404` too); then `GET` and `HEAD` get the entry page or the file; any other
+  method on a client path gets `no_method` (`405 ZN-H418`) with no `Allow` header (an `Allow` header would name the
+  route's methods, which a `404` path must not show either).
+- A path whose last segment holds a `.` names a file: a file the client build wrote (fingerprinted under `/assets/`,
+  or one of the few fixed names at the root such as the icon, revalidated like the entry page) is served as 8
+  "Client delivery" says; any other is `404 ZN-H418`, never the entry page, so a missing chunk fails loudly and 8's
+  one reload applies. Files are found by exact name in a table the server builds once at its start from the
+  build's file list; a request path is never joined to a filesystem path, so no `..`, encoded slash or link reaches
+  a file the build did not write.
+- A server started without a client build (development) answers every client path and file `404 ZN-H418` and logs that once at its start; no
+  new code.
+- Headers, besides 8's (`Cache-Control: no-cache`, the strong `ETag`, `Content-Encoding` and `Vary:
+  Accept-Encoding`): `Content-Type: text/html; charset=utf-8`, `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: same-origin`, because an address names an app and a record id and a link the user follows to
+  another site must not carry them. The app origin's CSP stays to design with the client (8 "Client delivery"). One
+  page is served at every depth, so it names its files by absolute path (`/assets/...`; the build's base is `/`).
+- *Round trips*: zero statements. The host comes from the host cache (7.1 "Host lookups"; a cold host costs the one
+  control statement every route pays, shared by single flight). No request slot is taken (the slots guard the
+  record routes; this answer is bytes from memory, like `/health`). `tests/roundtrips.rs` holds a budget of 0 for
+  the three labels below with a warm host cache.
+- *Limits*: the handler looks at the first and the last segment only, inside a head hyper bounds (8 "Listener
+  limits", `ZN_HEADER_READ_TIMEOUT_MS`); the bytes are in memory or the binary; the connection cap and the request
+  deadline apply as to every route. Nothing grows with tenants, records or the path.
+- *Measured*: three route labels in `observe::ROUTES`: `GET /` (axum's catch-all does not match `/`, so `/` is its
+  own route with the same handler and its own row, which the test of declared routes then finds), `GET /{*path}`
+  (the entry page at any other path and the fixed root files) and `GET /assets/{file}` (the fingerprinted files).
+  `observe::route_id` counts `HEAD` as `GET`; a request with another method on these routes matches no row and
+  counts as `unmatched`, as an unknown path does today. So 8's per-label bytes and share of `304` answers come per
+  kind of file.
+
+**3. Path segments for apps and screens.**
+
+- Each app and each screen has a path segment, its optional `path` (part 4 for where it is written).
+- Grammar: lowercase ASCII words of letters and digits joined by single hyphens, starting with a letter,
+  `[a-z][a-z0-9]*(-[a-z0-9]+)*`, 1 to 32 bytes. Reason: one form a user reads, types and pastes, safe in any URL
+  position without escaping, never taken for an id (it starts with a letter) or a file (no dot); 32 bytes keep an
+  address short.
+- Reserved as an app's segment: the server roots `api`, `assets` and `health`, the client's own pages `apps`, `auth`,
+  `home` and `settings`, and `zn`, kept for the framework (`.well-known` cannot fit the grammar). The list is written
+  once in zn-engine's check and once in the SDK's address parser, kept equal by a zn-engine test that reads the SDK
+  file (the precedent of `RECORD_MEMBERS`, 4 "Names"); zn-server's roots are a constant a test keeps inside it.
+- Defaults: an app's segment is its name (the part after `<module>:`) and a screen's segment its name, each with `_`
+  turned into `-`. App and screen names are `snake_case` words (`[a-z][a-z0-9]*(_[a-z0-9]+)*`) of at most 63 bytes,
+  the identifier rule's length (4 "Names"), so a layout key naming them stays bounded (4.2 part 10's `PICK_KEY_MAX`);
+  a longer name is `ZN-E510`. A default always fits the grammar, except past 32 bytes, which is a finding: declare a
+  shorter `path`.
+- Unique: an app's segment among every app of the module set (the first segment alone names the app), a screen's
+  segment among the screens of its app, those other modules add included (part 4); former segments count with the
+  current ones. A clash is an error of `zn check` over the modules it is given (`ZN-E511`, `ZN-E512`), and the
+  registry load at install and at start runs the same check, so a module set with a clash never loads (the start's
+  `ZN-H432`). Reason for refusing over a first-come rule: which of two modules owns `/sales` would depend on load
+  order, and an address that changes meaning when a module is added is worse than a refusal an author fixes once.
+- Kept across a model rename: a screen's segment is its own `path` or its own name, never derived from its model's
+  id, so `zn rename` of a model (5, stable ids in `schema.lock.json`) changes no address, and a record's address
+  keeps its id, which never changes (3 "Cells and id ranges").
+- Former segments: a module that changes a segment lists the old one in `former` (at most 8 per app or screen, the
+  same grammar). The client resolves a former segment to the current one and replaces the address, so a saved link
+  keeps working. Nothing compares against earlier releases: dropping a former segment is the author's choice, and
+  it breaks only old links, never data. Reason: a lockfile entry per segment would turn every rename of a tab into
+  a build failure to answer, for a loss no larger than one redirect.
+
+**4. Where apps and screens are declared.**
+
+- The manifest has no apps and no views yet (4.2 part 9), so this is the smallest declaration that carries the
+  segments; the `menus` registry (4 "Registries") decides later which apps a user's launcher shows, by role, and
+  nothing here depends on it: an address opens whether or not the user's launcher shows its app, and every read
+  through it is checked by the one access path.
+- `apps.ts` at the module root: `app("<module>:<name>", { label, path?, former?, screens: [screen("<name>", { model,
+  label?, path?, former?, views? }), ...] })`, written to the manifest as `apps`, sorted by id; the screens keep
+  their written order, the order of the app's tabs (docs/design.md "App windows and tabs").
+- `model` is a model the module can see (4 "Visibility"). `views` (optional) names the main views the screen offers,
+  in order, each a main view of that model visible to the module (`<module>:<name>`); without it the screen offers
+  every main view of its model the module set can see (4.2 part 1), in the kind order list, board, calendar,
+  timeline, chart, pivot, map, by name within a kind. The screen's form view is the first form view in `views`, else
+  the model's form view (generated when it has none, 4 "Views"). `views` lands once views are in the manifest; until
+  then a screen offers its model's generated list and form.
+- Another module adds screens to an app it depends on with `extendApp("<module>:<name>", { screens: [...] })`. The
+  screens are named entries patched like 4.1 part 2's `<parts>`: `add` with a place (before or after a named
+  screen, start or end; end when none is given), `move`, `remove`, and `set` of `label`, `path` and `former`,
+  applied in dependency order. A screen's name is unique within its app, the added screens included (`ZN-E512`).
+- Bounds (rule 18): no manifest limit counts apps or screens today, so `zn check` gets two build limits of a
+  definition, constants like those of `ZN-E236` and `ZN-E375`: at most `MAX_APPS_PER_MODULE` (32) apps in one module
+  and `MAX_SCREENS_PER_APP` (128) screens in one app, counted after the other modules' extensions apply. Past
+  either is `ZN-E514`; the 8 former segments per app or screen (part 3) are `ZN-E510`'s. Reason: the screen index
+  carries every screen of an app with the app (4.1 part 3) and the client resolves an address by walking it, so
+  both stay small and linear; these bound declarations an author writes, never data (rule 18's "data is never
+  capped" holds: records under a screen page as always), and a module needing more splits an app in two.
+
+**5. How the client resolves an address.**
+
+From the screen index alone (4.1 part 3), which now also carries each app with its segment, former segments and
+screens (name, segment, former segments, model, views with their kinds, form view) and each model's home screen
+(part 6), all part of the compiled client of the module set: resolving sends no request.
+
+1. Split the path and drop one trailing slash; a former app or screen segment becomes the current one. Either
+   change replaces the address.
+2. An unknown app or screen, more than three segments, or a third that is neither `new` nor an id (part 7): the
+   not-found screen, with no request sent.
+3. `/<app>/<screen>`: the main view of part 6; its read and its chunk start together (4.1 part 4).
+4. `/<app>/<screen>/<id>`: the form view's record read, one request and one statement. Its `404 ZN-H406` (missing
+   or unreadable, one answer) shows the same not-found screen as step 2, so a user never tells an unknown address,
+   a missing record and an unreadable one apart.
+5. `/<app>/<screen>/new`: the form in create mode; a create the caller has no right to is refused by the write path
+   as always.
+
+**6. The two open choices.**
+
+- **The kind a screen path opens.** The address names no kind. A screen path opens the view the user last chose on
+  that screen, kept in the user's layout (4.1 part 2) as one pick entry keyed by app and screen name and holding the
+  view's name (4.2 part 10 gives its key, `<module>:<app>/<screen>`, and its bound, `PICK_KEY_MAX`); else the
+  screen's first view (the first in `views`, else the list view). An entry naming a view gone after an upgrade is
+  ignored and dropped on the next layout write (4.2 part 10), so the default applies. Reason: the kind is kept out of the address like the filter, the
+  sort and the grouping, and those already come from the user's layout; one rule for everything that is not in the
+  address is the simplest to predict, costs no read (the layout is read once per session) and opens a screen the
+  way that user left it. A link shared with someone else opens in their own kind, as it opens with their own
+  filters. Putting the kind in the address was rejected: the owner chose addresses without view state, and the same
+  screen would then have up to nine addresses.
+- **The screen a record reached by reference opens under** (a reference field, a related list's row, a link
+  counter's preview, a notification): the first rule that finds a screen whose model is the record's model wins.
+  1. The current app's first such screen, in the app's order. A launcher hit sits in its app's section (7.21), and
+     that app counts as the current one.
+  2. Else the model's home: the first such screen in the apps of the module that declares the model (apps by id,
+     screens in order).
+  3. Else the first such screen in any app of the module set (apps by id, screens in order).
+  4. Else the record has no screen: the reference shows its display name and is not a link.
+  The build computes rules 2 and 3 into the screen index per model, for the module set and not per user, so
+  resolving costs nothing at run time; the address is then `/<app>/<screen>/<id>` and opens by part 5 step 4 (an
+  unreadable record is the not-found screen, as everywhere). Reason: staying in the current app keeps the user's
+  context (their tabs live in that app's window); otherwise the declaring module's own app is where the model is
+  meant to be worked on, and the last rule is a fixed order. A module added later changes the answer only for a
+  model whose declaring module has no screen for it. Following the user's dock or last use was rejected: the same
+  click would open in different places for different users and from one day to the next.
+
+**7. The id segment.**
+
+- Decimal digits only, no sign and no leading zero, 1 to 16 digits, valued 1 to 2^53 - 1 (`Number.MAX_SAFE_INTEGER`):
+  the positive safe integers, the bound ids already keep through the sandbox and JSON (3 "Cells and id ranges", 2.2
+  "a stored id is a positive safe integer"). Anything else is the not-found screen with no request sent. The issue
+  said "up to 2^53": that one value is the last id of cell 8191, and it is not a safe integer, so that cell's range
+  now ends at 2^53 - 1 (recorded in 3 "Cells and id ranges") and no id needs it.
+- The API's record paths parse ids the same way: `path_id` (zn-server `records/mod.rs`) takes today any positive
+  `i64` that `str::parse` accepts, `+12` and `012` included, and sends a statement for an id no record can have.
+  One shared parser serves both, so a non-canonical or too large id names no record on any record path and is refused
+  as `404 ZN-H406` before any statement, the answer of a missing record. Ids in bodies, filters and MCP keep their
+  own checks.
+
+**8. Trace: `GET /sales/orders/1064` pasted into a new tab on `acme.example.com`.**
+
+1. The listener takes the connection under its cap; the host is not the files origin, so the request reaches the
+   main router. The deadline and the observation layers start.
+2. The route `/{*path}` matches and its label `GET /{*path}` is recorded; its handler finds the first segment
+   `sales` no server root, the method `GET` and the last segment `1064` without a `.`.
+3. The tenant layer finds `acme.example.com` in the host cache (no statement); admission finds the tenant neither
+   held nor suspended.
+4. The handler compares `If-None-Match` with the entry page's `ETag`: equal, `304` with no body; else `200` with the
+   brotli bytes the request accepts and part 2's headers. Zero statements; the same bytes for `/sales/orders/1`,
+   `/sales/orders/0` or `/nothing/here`.
+5. The browser takes the client's files from its cache (immutable names). The client calls `GET
+   /api/v1/auth/me`: signed out, it signs in and comes back to the same address.
+6. The client resolves the path from the screen index: app `sales`, screen `orders` (model `sales:order`), id
+   `1064` (canonical, within the bound), and starts the form view's record read and the form chunk together.
+7. The read is one statement through the one access path. A readable order renders; a missing order and one the
+   user may not read both answer `404 ZN-H406`, and the client shows the not-found screen. `/sales/orders/0`, or
+   `/sales/order/1064` (no such screen), shows that screen with no request at all.
+
+**9. Codes** (`zn check`, reserved in `docs/error-codes.md`; each build pull request adds its rows).
+
+- `ZN-E510`: a malformed segment of an app or a screen: outside the grammar, over 32 bytes (a default from a long
+  name too), a reserved app segment, or more than 8 former segments; or an app or screen name outside `snake_case`
+  or over 63 bytes (part 3).
+- `ZN-E511`: two apps of the module set share a segment, current or former.
+- `ZN-E512`: two screens of one app share a name or a segment (current or former), the screens other modules add
+  included.
+- `ZN-E513`: a screen names a model its module cannot see, or a view that is not a main view of that model or not
+  visible to the module; an `extendApp` names an app its module does not depend on, or a screen that does not exist
+  (in `move`, `remove`, `set` or a place).
+- `ZN-E514`: more than `MAX_APPS_PER_MODULE` (32) apps in one module, or more than `MAX_SCREENS_PER_APP` (128)
+  screens in one app, the screens other modules add included.
+
+**10. Build order.** Each step is its own pull request with its tests and docs.
+
+1. The id parser (part 7): one canonical parser for `path_id` and every id in a record path, tested at the edges (0,
+   1, 2^53 - 1, 2^53, `+1`, `01`, 17 digits) with the statement count (none for a refused id), and the last cell's
+   maximum where the cells brief sets the sequences. Server only, before the client.
+2. The entry page and files routes (part 2): `/`, `/{*path}` and `/assets/{file}`, each one `any` handler, the
+   server roots, serving a
+   client directory named by a new setting (`ZN_CLIENT_DIR`, unset meaning no client, documented in
+   `docs/structure.md` section 7; the binary embedding and the place per module set stay with 8 and the open item
+   "Compiled client per module set"), 8's caching headers and `304`, part 2's headers, the three labels in
+   `observe::ROUTES`, budgets of 0 in `tests/roundtrips.rs`. Tests: the same bytes and status for an existing
+   record's address, a missing one's, an unreadable one's and a nonsense path; `404` for an unknown file and under
+   every server root; `POST` and `DELETE` under each server root (`/api`, `/api/v2/x`, `/health/x`, `/assets/x`,
+   `/.well-known/x`) `404`; `POST` on a client path `405` with no `Allow` header; a held tenant `503`, a suspended tenant and an unknown host `404 ZN-H404`; signed out
+   served; the observe canary that no cookie reaches the request lines. Built on a fixture directory (a hand-written
+   entry page and one asset), so it comes before the client.
+3. The SDK and `zn check`: `apps.ts` (`app`, `screen`, `extendApp`), the manifest's `apps` and app extensions, the
+   defaults, `ZN-E510`-`ZN-E514`, the reserved list on both sides with its test, the same check in the registry
+   load. Server and SDK, before the client.
+4. With the client: the screen index carries apps, segments, former segments and each model's home (part 5, part
+   6), built per module set (4.1 build step 4); the client's address parser, its resolution and the pick entry in
+   the layout (4.2 part 10, build step 2), with `zn ui` tests: a pasted address, a former segment replaced, `/<app>` replaced, a bad id with no
+   request, a missing and an unreadable record alike, the kind taken from the layout and its fallback.
+5. `views` on a screen, once views are in the manifest (4.2 part 9): the kind order and the form view choice.
+
+**Section 12 concepts.** Apply: caching (the entry page revalidated by its `ETag`, the files immutable, the screen
+index cached under a fingerprinted name, the host cache; staleness: the entry page none, a former segment for as
+long as its module lists it); CDN (the entry page `no-cache`, so a CDN revalidates it; the files immutable, as 8
+says); API gateway (the routes join `zn-server` behind its tenant layer and admission); rate limiting (an unknown
+host's lookup under the per-network allowance, as built); monitoring (two route labels and their budgets of 0).
+Do not apply: database index, read replicas, SQL transactions, saga and idempotency key (the entry page reads and
+writes nothing; the record read is the existing route's); load balancer, sharding and consistent hashing (any
+instance serves the same bytes, and nothing changes placement); message queue, pub/sub, stream processing and
+WebSockets (nothing asynchronous); circuit breaker (no outbound call); search index, object storage, Bloom filter,
+NoSQL, CAP, replication and leader election (the client's files are build output in memory or the binary, not the
+filestore; nothing else here needs them).
 
 ## 5. Migrations and upgrades
 
@@ -22532,6 +22803,12 @@ measurement asks for one).
   - the entry page with `Cache-Control: no-cache` and its strong `ETag`, `304` when it matches, so a deploy reaches
     the next load at the cost of one revalidation;
   - an unknown asset name as `404`, never the entry page.
+  - *Which requests get the entry page* (2026-12-25, 4.3 part 2): on a tenant host, `GET` or `HEAD` of `/` or of a
+    path whose first segment is no server root (`api`, `assets`, `health`, `.well-known`) and whose last segment
+    holds no `.`, the same bytes for every such path, reading no record (rule 9); a path with a `.` is a file,
+    served or `404 ZN-H418`; every method in one handler, so a server root stays `404` for any method and another
+    method on a client path is `405` with no `Allow`. Labels `GET /`, `GET /{*path}` and `GET /assets/{file}`,
+    zero statements.
   - *Stale assets after a deploy*: a page open across a release asks for names that no longer exist. The server keeps
     serving the previous release's, and the previous module set's, fingerprinted assets for `ZN_ASSET_KEEP_S` (7
     days, 1 h to 90 d; docs/structure.md section 7), after which such a name is a `404`. The client reloads the entry
