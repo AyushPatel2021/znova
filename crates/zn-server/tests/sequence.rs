@@ -73,8 +73,7 @@ fn a_confirm_numbers_its_orders_once_without_a_gap_in_their_period() -> Result {
         assert_eq!(december, [json!("ORD-2612-0001"), json!("ORD-2612-0002")]);
         assert_eq!(record(&s, ids[2]).await?["number"], "ORD-2701-0001");
         assert_eq!(record(&s, ids[3]).await?["number"], Json::Null);
-        // Confirmed again later (the action's own refusal names it), it keeps its number; the next
-        // one of the month continues the series.
+        // The fourth order, confirmed later, continues December's series.
         let (status, body) = confirm(&s, &[ids[3]]).await?;
         assert!(status.is_success(), "{status} {body}");
         assert_eq!(record(&s, ids[3]).await?["number"], "ORD-2612-0003");
@@ -300,6 +299,198 @@ fn a_given_number_leaves_one_audit_record_and_a_drawn_one_none() -> Result {
             ],
         )
         .await?;
+        Ok(())
+    })?
+}
+
+// ── Concurrency and edges | docs/decisions.md 7.17 parts 3 and 4 ──
+
+#[test]
+fn two_confirms_of_one_quotation_at_once_draw_one_number() -> Result {
+    zn_sql::block_on(async {
+        let s = shop().await?;
+        let id = s
+            .create(ACME, ALICE, ORDER, &quote("2026-12-03", &json!({})))
+            .await?;
+        let ids = [id];
+        let (one, two) = tokio::join!(confirm(&s, &ids), confirm(&s, &ids));
+        let answers = [one?, two?];
+        assert!(
+            answers.iter().any(|(status, _)| status.is_success()),
+            "{answers:?}"
+        );
+        assert_eq!(record(&s, id).await?["number"], "ORD-2612-0001");
+        // The series moved once: the next order of the month takes the second number.
+        let next = s
+            .create(ACME, ALICE, ORDER, &quote("2026-12-04", &json!({})))
+            .await?;
+        let (status, body) = confirm(&s, &[next]).await?;
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(record(&s, next).await?["number"], "ORD-2612-0002");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_counter_held_past_the_lock_wait_answers_locked() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(300, &numbered_number).await?;
+        let held = s
+            .create(ACME, ALICE, ORDER, &quote("2026-12-03", &json!({})))
+            .await?;
+        let other = s
+            .create(ACME, ALICE, ORDER, &quote("2026-12-04", &json!({})))
+            .await?;
+        // Another transaction keeps a number of December's series and holds its counter row.
+        let registry = s.state.registry();
+        let model = registry.model(ORDER).ok_or("no order model")?;
+        let (_, numbered) = model
+            .numbered()?
+            .into_iter()
+            .next()
+            .ok_or("the order is not numbered")?;
+        let kept = zn_sql::sequence::kept(held, &numbered.parts, "ORD-2612-0005")
+            .ok_or("the number does not match")?;
+        let mut numbering = zn_sql::sequence::Numbering::default();
+        numbering.add(&model.table, numbered, &[], vec![kept]);
+        let tx = s.state.db().begin(s.acme).await?;
+        tx.draw(&numbering.draw(s.acme)).await?;
+        let answer = confirm(&s, &[other]).await?;
+        tx.rollback().await?;
+        assert_eq!(
+            (answer.0, err(&answer).1),
+            (axum::http::StatusCode::CONFLICT, "ZN-H454"),
+            "{answer:?}"
+        );
+        assert_eq!(record(&s, other).await?["number"], Json::Null);
+        // Once free, the confirm draws the first number (the held keep rolled back).
+        let (status, body) = confirm(&s, &[other]).await?;
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(record(&s, other).await?["number"], "ORD-2612-0001");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_numbered_order_never_changes_company_and_a_confirm_dates_an_undated_one_today() -> Result {
+    zn_sql::block_on(async {
+        let s = shop().await?;
+        let numbered = s
+            .create(ACME, ALICE, ORDER, &quote("2026-12-03", &json!({})))
+            .await?;
+        // Sold by company 1 (set by the owner: Alice reads no company record).
+        s.owner(&format!(
+            "UPDATE sales_order SET company = 1 WHERE id = {numbered}"
+        ))
+        .await?;
+        let (status, body) = confirm(&s, &[numbered]).await?;
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(record(&s, numbered).await?["number"], "ORD-2612-0001");
+        let version = record(&s, numbered).await?["version"].clone();
+        let moved = s
+            .patch(
+                ACME,
+                ALICE,
+                ORDER,
+                numbered,
+                &json!({ "version": version, "values": { "company": null } }),
+            )
+            .await?;
+        assert_eq!(
+            (moved.0, err(&moved).1),
+            (axum::http::StatusCode::CONFLICT, "ZN-H812"),
+            "a company is the order's scope: {moved:?}"
+        );
+        // An order without a date is dated the tenant's today when its confirm numbers it.
+        let undated = s
+            .create(
+                ACME,
+                ALICE,
+                ORDER,
+                &quote("", &json!({ "quoted_on": null })),
+            )
+            .await?;
+        assert_eq!(record(&s, undated).await?["quoted_on"], Json::Null);
+        let (status, body) = confirm(&s, &[undated]).await?;
+        assert!(status.is_success(), "{status} {body}");
+        let read = record(&s, undated).await?;
+        let day = read["quoted_on"].as_str().ok_or("no date written")?;
+        let (yy, month) = (day.get(2..4).ok_or("short")?, day.get(5..7).ok_or("short")?);
+        // Without a company, its own series: the first of its month.
+        assert_eq!(
+            read["number"],
+            json!(format!("ORD-{yy}{month}-0001")),
+            "{read}"
+        );
+        Ok(())
+    })?
+}
+
+/// The order numbered when it is cancelled, so the example's nightly expiry numbers what it cancels.
+fn numbered_on_cancel(sales: &mut Json) -> Result {
+    numbered_number(sales)?;
+    let order = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == ORDER))
+        .ok_or("no sales:order")?;
+    for f in order["fields"].as_array_mut().ok_or("no fields")? {
+        if f["name"] == "number" {
+            f["sequence"]["assign"] = json!({ "when": { "state": ["cancelled"] } });
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_schedule_page_draws_before_its_job_commits() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(10_000, &numbered_on_cancel).await?;
+        let across =
+            zn_sql::ddl::AppRole::new(zn_sql::Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+        zn_server::migrate::run(
+            s.db.owner_url(),
+            &[
+                zn_jobs::framework_migrations(&common::app_role()?)?,
+                zn_sql::across::framework_migrations(&common::app_role()?, &across)?,
+            ],
+        )
+        .await?;
+        // The job bounds of `common::jobs::setup`: a share of two writers per tenant.
+        let mut pool = zn_sql::DbConfig::jobs(s.db.app_url(), 3);
+        pool.waits.per_tenant = 2;
+        let db = zn_sql::Db::connect(&pool).await?;
+        let worker = zn_server::jobs::worker(
+            &s.state,
+            db,
+            zn_auth::AuthConfig::default(),
+            common::jobs::quick(),
+        )?;
+        let mut ids = Vec::new();
+        for day in ["2025-03-10", "2025-03-20"] {
+            ids.push(
+                s.create(ACME, ALICE, ORDER, &quote(day, &json!({})))
+                    .await?,
+            );
+        }
+        let job = common::jobs::add(
+            &s,
+            &zn_jobs::NewJob::new(
+                common::jobs::EXPIRE,
+                json!({}),
+                zn_jobs::RunAs::Role("sales:manager".into()),
+            ),
+        )
+        .await?;
+        let pass = worker.pass(s.acme).await?;
+        assert_eq!(pass.outcomes, [(job, zn_jobs::Outcome::Done)]);
+        let mut numbers = Vec::new();
+        for &id in &ids {
+            let read = record(&s, id).await?;
+            assert_eq!(read["state"], "cancelled", "{read}");
+            numbers.push(read["number"].clone());
+        }
+        numbers.sort_by_key(ToString::to_string);
+        assert_eq!(numbers, [json!("ORD-2503-0001"), json!("ORD-2503-0002")]);
         Ok(())
     })?
 }

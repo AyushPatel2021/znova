@@ -329,7 +329,10 @@ pub fn probe(
 /// The date parts and counter `text` shows when it matches `parts`: literals exactly, each date part
 /// as its digits, the counter as it renders (padded to its width, no other leading zero, 1 to
 /// [`COUNTER_MAX`]). `None` when it does not match: the value is kept and moves no counter
-/// (docs/decisions.md 7.17 part 4 "Import").
+/// (docs/decisions.md 7.17 part 4 "Import"). The counter holds the next number, at most
+/// [`COUNTER_MAX`], so the largest number a series issues or keeps is one below it: a kept
+/// [`COUNTER_MAX`] matches here and is refused by the draw (`ZN-S351`), loudly, never taken for a
+/// value outside the format.
 #[must_use]
 pub fn kept(id: i64, parts: &[Part], text: &str) -> Option<Kept> {
     let at = parts

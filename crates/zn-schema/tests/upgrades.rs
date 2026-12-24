@@ -772,3 +772,36 @@ fn an_installed_sequence_keeps_its_series() {
         "removing it"
     );
 }
+
+#[test]
+fn a_series_compares_its_fields_by_stable_key_not_by_name() {
+    let installed = json!([
+        string("code", 2, None),
+        string("alt", 4, None),
+        numbered(&series(&["code"], "year"))
+    ]);
+    // The scope field renamed (same stable id): the series is the same.
+    let renamed = json!([
+        string("ref", 2, None),
+        string("alt", 4, None),
+        numbered(&series(&["ref"], "year"))
+    ]);
+    let plan = ok(&installed, &renamed);
+    assert!(
+        plan.steps
+            .iter()
+            .all(|s| !format!("{s:?}").contains("number")),
+        "a rename keeps the series: {:?}",
+        plan.steps
+    );
+    // Two fields swap names: the scope's name now names another field, so another series.
+    let swapped = json!([
+        string("alt", 2, None),
+        string("code", 4, None),
+        numbered(&series(&["code"], "year"))
+    ]);
+    assert_eq!(
+        codes(&refused(&installed, &swapped)),
+        [code::SEQUENCE_CHANGED]
+    );
+}

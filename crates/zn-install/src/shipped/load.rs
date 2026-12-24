@@ -1028,20 +1028,22 @@ fn keep_series(
     writes: &mut Vec<(&Field, Option<Value>)>,
     moved: &[Numbered],
     numbers: &[Option<Value>],
-) -> usize {
+) -> u64 {
     let numbered: Vec<&Numbered> = moved
         .iter()
         .zip(numbers)
         .filter(|(_, number)| number.is_some())
         .map(|(n, _)| n)
         .collect();
-    let before = writes.len();
+    let mut dropped = 0;
     writes.retain(|(f, _)| {
-        f.column().is_none_or(|c| {
-            !numbered
+        let moves = f.column().is_some_and(|c| {
+            numbered
                 .iter()
                 .any(|n| n.scope.contains(c) || n.date.as_ref() == Some(c))
-        })
+        });
+        dropped += u64::from(moves);
+        !moves
     });
-    before - writes.len()
+    dropped
 }

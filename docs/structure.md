@@ -246,8 +246,9 @@ znova/
                                   row in one statement, `render/collisions.rs`), live in
                                   `tests/request_key.rs`; `sequence` (`zn_sequence_counter`,
                                   migration `sql-0010-sequence-counter`: the key builder, the
-                                  renderer, the draw, the date fills, `Numbering`; decisions
-                                  7.17), unit tests in `sequence/tests.rs`, live in
+                                  renderer, the draw, the date fills, `Numbering` with a
+                                  create's numbering and its `sequence.explicit` record;
+                                  decisions 7.17), unit tests in `sequence/tests.rs`, live in
                                   `tests/sequence.rs`; `principal` (the principal read: a
                                   session or a user with its companies and roles in one
                                   statement, `Db::principal`, text in `render/principal.rs`,

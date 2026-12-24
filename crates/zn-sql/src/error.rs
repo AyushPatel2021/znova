@@ -223,8 +223,9 @@ pub enum DbError {
     /// a kept number's date parts name another period than its record's date); at most 10 ids, never
     /// values. Nothing was committed.
     Series { rule: u32, ids: Vec<i64> },
-    /// `ZN-S351`: a series' counter would pass its maximum
-    /// ([`crate::sequence::COUNTER_MAX`]); never wrapped. Nothing was committed.
+    /// `ZN-S351`: a series' counter (the next number) would pass its maximum
+    /// ([`crate::sequence::COUNTER_MAX`]), so the largest number a series issues or keeps is one
+    /// below it; never wrapped. Nothing was committed.
     CounterMax,
 }
 
@@ -340,8 +341,10 @@ impl DbError {
             ),
             Self::CounterMax => write!(
                 f,
-                "a series' counter would pass its maximum of {}; nothing was committed",
-                crate::sequence::COUNTER_MAX
+                "a series' counter would pass its maximum of {} (the largest number a series \
+                 issues or keeps is {}); nothing was committed",
+                crate::sequence::COUNTER_MAX,
+                crate::sequence::COUNTER_MAX - 1
             ),
             _ => Ok(()),
         }
