@@ -8,7 +8,8 @@
     "pnpm": "12.30.1"
   },
   "scripts": {
-    "typecheck": "node packages/sdk/src/cli/zn-types.ts spec/examples modules && tsc -p packages/sdk && tsc -p spec && tsc -p modules",
+    "typecheck": "node packages/sdk/src/cli/zn-types.ts spec/examples modules && tsc -p packages/sdk && tsc -p spec && tsc -p modules && pnpm typecheck:upgrade",
+    "typecheck:upgrade": "node packages/sdk/src/cli/zn-types.ts spec/upgrade/fixture/*/ && for d in spec/upgrade/fixture/*/; do printf \"{\\\"extends\\\":\\\"../../../../tsconfig.fixture.json\\\"}\" > \"$d.gen/tsconfig.json\" && tsc -p \"$d.gen\" || exit 1; done",
     "test": "node --test --test-concurrency=$(node -p \"Math.max(2, os.availableParallelism() - 1)\") $TEST_FLAGS \"packages/sdk/test/*.test.ts\" \"modules/*.test.ts\" \"modules/*/lib/*.test.ts\" \"modules/*/models/*.test.ts\" \"modules/*/logic/*.test.ts\"",
     "build:examples": "node packages/sdk/src/cli/zn-build.ts spec/examples/*/",
     "build:modules": "node packages/sdk/src/cli/zn-build.ts modules/*/",
