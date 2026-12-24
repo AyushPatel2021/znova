@@ -17,7 +17,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
-  - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the chatter's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
+  - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -32,7 +32,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.9 API keys, session control and password rules: keys with narrowing scopes, ending sessions, strength and an offline breached list.
   - 7.10 Tenant lifecycle and feature flags: trial to deletion with a grace period and a proven purge, the control audit record, flags with a stable percent rollout.
   - 7.11 Privacy tools: personal and sensitive fields, field encryption with an equality hash, erasure of one person across models and every copy, retention run by `zn maintain`, the AI mask.
-  - 7.12 Chatter capabilities and mail: tracked fields into history inside the update statement, the `anchor` and `rich` field kinds, the `messaging` declaration of the `mail` module, followers, notifications and the inbox, mentions, mail out with DKIM, bounces and suppressions, mail in.
+  - 7.12 Discussion capabilities and mail: tracked fields into history inside the update statement, the `anchor` and `rich` field kinds, the `messaging` declaration of the `mail` module, followers, notifications and the inbox, mentions, mail out with DKIM, bounces and suppressions, mail in.
   - 7.13 Data protection: soft delete with a trash per model (rows kept in place, live indexes partial, hidden in every statement and by the policy), batches restored in one round trip by the Undo toast, the purge job, restoring a record to an earlier version from history, point-in-time recovery and what znova guarantees after it.
   - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
   - 7.15 Webhooks: endpoints with a signing secret per endpoint rotated with an overlap, subscriptions as 7.14 rules, bodies built once as the rule's principal, deliveries as effect jobs through egress with their own retry schedule, the endpoint breaker and auto-disable, the time-partitioned log and replay; incoming webhooks out of scope.
@@ -106,7 +106,7 @@ Decision: QuickJS-ng, one JS semantics in three tiers.
 Boundary:
 
 - Records cross as columns (typed arrays, offsets for one-to-many, a validity bitmap for nulls).
-- Computes, constraints and onchange handlers are pure: they receive only the fields they declare,
+- Computes, constraints and edit handlers are pure: they receive only the fields they declare,
   prefetched by Rust in one round trip. Batch reads from logic are allowed only in actions and schedules.
 - Rust owns the transaction. Actions return write sets, and every call runs in a savepoint, which also
   gives AI dry runs.
@@ -157,7 +157,7 @@ Boundary:
   the advisory's reachable shapes to the conformance suite (`tests/conformance/advisories.rs`), and a shape that
   needs a global logic lacks (`FinalizationRegistry`, `WeakRef`, `eval`) is proven absent instead.
 - The logic contract stays engine-neutral, so switching engines is a test run, not a rewrite:
-  - plain synchronous ES2023 (no async in computes, constraints or onchange)
+  - plain synchronous ES2023 (no async in computes, constraints or edit handlers)
   - no engine globals, only our host set
   - no `Intl`: formatting and time zones come from the host
   - data crosses only as columns and JSON values
@@ -808,7 +808,7 @@ only wake a worker sooner.
   the application role. Columns: `kind` (which handler runs it), `payload` (JSON), `run_as_user` or
   `run_as_role` (one of them, or neither for a framework job), `for_user` (planned with D3, section 2.3
   "External calls in a business flow": the queuing user of a `zn.call_as` job, only beside
-  `run_as_role`, framework migration `jobs-0003-call-user`), `state` (`ready`, `running`, `done`,
+  `run_as_role`, framework migration `jobs-0004-call-user`), `state` (`ready`, `running`, `done`,
   `dead`), `attempts`, `max_attempts`, `run_at`, `lease_until`, `lease_token`, `idempotency_key`,
   `last_error`, `created_at`, `finished_at`. Its schedule state is `zn_job_schedule (tenant_id, name)`
   with the cron it was computed from and `next_at`. The statements are fixed and parameterised in
@@ -1642,7 +1642,7 @@ only wake a worker sooner.
     job row holds only the user's id, a `for_user` column beside `run_as_role` (set by the host, null
     for every other kind), never the set itself, which has no size bound (section 7.1 "No cap on a
     user's companies"; rule 18, data never capped). The column comes with the framework migration
-    `jobs-0003-call-user` (zn-jobs, section 5; rev14d): `ADD COLUMN for_user bigint`, nullable with no
+    `jobs-0004-call-user` (zn-jobs, section 5; rev14d): `ADD COLUMN for_user bigint`, nullable with no
     default (R0, metadata only), and `CHECK (for_user IS NULL OR run_as_role IS NOT NULL)` added `NOT
     VALID` (R0) and then validated (R1, a scan that blocks no writer; every existing row is null),
     built from a new typed variant of `zn_sql::ddl::Check` (which has only `MaxChars`, `OneOf` and
@@ -1894,7 +1894,7 @@ only wake a worker sooner.
     11). `ctx.after.job` (`ZN-M053`) stays separate; calls do not need it.
   - *Build order.* (1) this contract, alone; (2) one `Egress` in the server from `ZN_EGRESS_*` settings,
     with the shares wired; (3) gates G1 and G3; (4) the `zn.call` and `zn.call_as` kinds and the
-    `zn_call` table, the `for_user` column (framework migration `jobs-0003-call-user`, *Who it runs as*) and
+    `zn_call` table, the `for_user` column (framework migration `jobs-0004-call-user`, *Who it runs as*) and
     `Ctx::role_run_for` (with `Ctx::company()` as `Option<i64>`), `Check::NullUnless`, the claim's
     role check, the paged halving write-back with `Finish::Page(pages)`, the page's statement bound
     and `ZN_CALL_PAGE_UNITS` (and `zn_sql::Opening`'s comment, which says bounds above the lane's,
@@ -4242,8 +4242,11 @@ measured unless marked as a guess.
     `on`; Vue treats `onX` props as listeners anyway), no `v-html`.
   - A model without views gets generated list, form and search views.
   - Patching: another module's `.vue` file with `<patch view="sales:order_form">` and operations
-    `before / after / inside (at first | last | index) / replace / set / move / wrap / hide` (`set`
-    changes attributes only). Every
+    `add (place above | below | start | end | index) / swap / remove / set / move / wrap` (`set` changes
+    attributes only; our own words, the same as the template patches of 7.24, decided 2026-12-24 under
+    autopilot: the earlier before, after, inside, replace and hide followed another platform's words; not built
+    yet, so nothing is migrated; views also have the place `index` and the operations set, move and wrap; templates use
+    add, swap and remove only). Every
     element has an id: explicit `id="..."`, or automatic (a field's name; a repeated field is `name@1`,
     `name@2`, with a zn check warning to give it an explicit id). Targets: `id`, `name@n`, `kind:id`
     (`tab:lines`) and paths (`tab:lines > group:main > field:discount`); a positional step (`group@2`) is
@@ -5243,6 +5246,11 @@ measured unless marked as a guess.
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without
   copying another platform's field set or lifecycle (no lead-to-opportunity conversion, stage "fold" or
   "expected revenue" fields). The guard bans the giveaway terms.
+  Renamed 2026-12-24 (lead under autopilot, system review 2026-12-24b): the record's message and history panel and
+  its capability are the *discussion* (7.12), the header counts of linked records are *link counters* (design.md),
+  and the handlers that recompute form values while the user edits are *edit handlers* (distinct from the live,
+  non-stored computes a form previews). The three borrowed words are now banned; the guard's history check starts
+  after the last commit before this change, since three older squashed messages hold them.
 
 - **Base units** (lead, 2026-12-17, SDK-12). A unit category has at most one base unit: `base:unit.base`
   (a bool, false by default) marks it, the stored compute `base_of` holds the unit's category when `base`
@@ -5302,7 +5310,7 @@ one of the owner's core additions of 2026-12-20 and gets its own design with tha
 This builds on what is recorded and re-decides nothing: views as Vue single files on our components with patches
 by id (4 "Views are Vue single files"), the typed registries (4 "Registries"), the record API's pages,
 continuations and capped counts (3 "No data caps"), the one access path (rule 9), AI acting as the user (6, rule
-10) with 7.11's AI mask, the chatter capability of the mail module (its decisions entry is in a pull request not
+10) with 7.11's AI mask, the discussion capability of the mail module (its decisions entry is in a pull request not
 merged yet), and the change log and realtime plans (3 "Change log and history", 12 "Pub/Sub" and "WebSockets").
 Nothing here is built; the client does not exist yet (status "Backend milestone"). Codes `ZN-E370`-`ZN-E379` for
 `zn check` and `ZN-H730`-`ZN-H739` for the server are reserved in `docs/error-codes.md`. Settings named here are
@@ -5334,10 +5342,10 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   stay proposals under 6's rules. A screen with no assistant view gets the framework's general chip set, which
   reads only the fields the main view shows.
 - **Part kinds from modules.** The view types registry (4 "Registries") accepts part kinds a module declares, with
-  their component and their read. The mail module declares two through its chatter capability: `timeline`
+  their component and their read. The mail module declares two through its discussion capability: `timeline`
   (messages, tracked changes and notes, read by the capability's timeline read) and `activities`. The framework
   ships insights, preview and assistant and names no module's kind (rule 5); a screen offers a module's part kind
-  only on the models that kind applies to (for the chatter kinds, the models that declare the capability).
+  only on the models that kind applies to (for the discussion kinds, the models that declare the capability).
 - A screen offers every part view of its model that its modules can see (4 "Visibility"). When a kind has several
   views for the model, each is offered by its name.
 
@@ -5345,7 +5353,7 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
 
 - The main view lists, by name, which parts the screen opens with, in a `<parts>` element of `<part
   view="<module>:<name>">` entries. Each entry is an element with an id (the view's name, a repeat `name@2` with
-  the usual warning), so another module adds, moves or hides one with an ordinary patch (`inside`, `move`, `hide`),
+  the usual warning), so another module adds, moves or removes one with an ordinary patch (`add`, `move`, `remove`),
   never by rewriting one attribute that would drop another module's additions. A part view that is not listed is
   still offered in the screen's part menu; listing only decides what is open at first.
 - Each user's layout is saved on top: which parts are open, where they are docked and how large, and the main
@@ -5384,7 +5392,7 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   request, one point read (prepared, 8 "Round-trip budgets as built"), or none when the list row already holds every
   field the preview shows; while the selection moves fast (arrow keys), the preview read waits for the selection to
   rest (150 ms) and a newer selection aborts the older read; assistant no request to show its chips, then one AI
-  call per chip used (the AI runtime's own budget); timeline one request, the chatter capability's one-statement
+  call per chip used (the AI runtime's own budget); timeline one request, the discussion capability's one-statement
   timeline read.
 - No prefetch on hover, for records or for code (owner, 2026-12-22): a hover is not an intent, and every speculative
   read costs the tenant's share and the database. The only prefetch is the record pager's (part 6).
@@ -5431,7 +5439,7 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   dimensions and measures, built and backfilled by section 5's expand and backfill like any planned object. Kept
   current from writes with no extra round trip: the create, update or delete statement of the model inserts signed
   deltas into an append-only delta table through a data-modifying CTE that reads `RETURNING old.*, new.*` (Postgres
-  18), as the chatter capability's tracked history does, so no write locks a shared summary row; folded deltas are deleted by the fold in the same transaction that merges them; a fold job per tenant
+  18), as the discussion capability's tracked history does, so no write locks a shared summary row; folded deltas are deleted by the fold in the same transaction that merges them; a fold job per tenant
   (`zn.summary.fold`, the jobs lane with its fair share) merges deltas into the summary rows, and a read sums the
   summary rows and the unfolded deltas, so the answer is exact at every moment. A summary whose dimensions or measures name a field the caller cannot
   read is not used for that caller and its cards are left out, as above. **Who may read a summary**: a
@@ -5487,7 +5495,7 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   cursors; 3 "Change log and history") is the source; one relay per cell publishes `(model, ids, txid)` per tenant
   on core NATS, never field values (12 "Pub/Sub"); one socket per tab carries them, filtered through the one access
   path with visibility checked per group of sockets that share an access signature, one batched read per group and
-  batch, never per socket, and a client resumes from its last `txid` (12 "WebSockets"). The chatter capability's
+  batch, never per socket, and a client resumes from its last `txid` (12 "WebSockets"). The discussion capability's
   inbox is the feed for notifications until then (its design, in a pull request).
 - **What an open screen subscribes to.** Each open screen sends its interest on the tab's socket: a list its model
   (any change may change its page); a record its model and id, plus the models of its loaded related lists, matched
@@ -10157,7 +10165,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     body is never decompressed (F239).
 - **Sanitising SVG and rich text.** In a wrapper crate `zn-sanitize`:
   - *Rich text*: replaced by the `rich` kind of 7.12 (changed 2026-12-22 by the lead under autopilot, from the
-    review of the chatter design): a document tree checked by shape at write, never stored HTML, so there is no
+    review of the discussion design): a document tree checked by shape at write, never stored HTML, so there is no
     rich-text HTML to sanitise on any write and `ammonia` is not needed. The rule that stays from this decision:
     HTML is only ever parsed by `html5ever`, a parser that follows the HTML standard, never by one of our own,
     since parser differences are how sanitisers get bypassed. `zn-sanitize` wraps it for the two places HTML
@@ -12288,7 +12296,7 @@ against a seal per value now); field-level encryption of file bytes (7.8's encry
 messages already delivered or files already downloaded (out of any system's reach; the audit records say where
 copies went).
 
-### 7.12 Chatter capabilities and mail: design (2026-12-22, lead under autopilot; built in its own pull requests)
+### 7.12 Discussion capabilities and mail: design (2026-12-22, lead under autopilot; built in its own pull requests)
 
 The owner's brief (2026-12-22): the framework gives field tracking into history (tracked fields declared in a
 model), mail transport in and out, delivery of notifications (the change feed now, realtime later), mentions
