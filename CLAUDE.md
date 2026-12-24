@@ -19,7 +19,8 @@ project with its own rules; these rules do not apply there and nothing from ther
    `docs/status-history.md`.
 4. Decisions, plans and progress live in these files and in the GitHub issues they cite, never only in the
    conversation.
-5. Before any UI or design work, read `docs/design.md` (the owner's direction for the client).
+5. Before any UI or design work, read `docs/design.md` (the client's direction and what the framework must provide
+   for it).
 6. For an overview of every file (purpose, public items, crate dependencies) grep
    `docs/generated/code-map.md`, never read it whole; it is regenerated at session start and after compaction
    (`tools/code_map.py`; rerun it after adding or renaming files). Use it to find the right file, then read that

@@ -2073,14 +2073,14 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
 
 ## Background 7: Design prototype
 
-7. Design prototype (branch `design/desktop-prototype`, no PR yet): home built per docs/design.md; launcher, tabs and
-   motion done; next the owner's launcher list and the audit. Reports/mail are recorded in decisions (owner,
-   2026-11-22).
+7. Design prototype: the owner's private design folder beside this repository (never part of it), worked on with
+   the owner on the laptop. Desktop and phone are prototyped there; what the backend must provide for it is kept
+   in `docs/design.md` "What the framework must provide" (updated 2026-12-24).
 
 ## Background 8: Frontend phase
 
-8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the client, then
-   `zn ui`; then the held UI-realtime functions.
+8. Frontend phase after the backend milestone: the client is built from the design prototype (its open needs in
+   `docs/design.md` get their decisions first), then `zn ui`; then the held UI-realtime functions.
 
 ## Background 10: Required, not optional
 
