@@ -2,6 +2,8 @@
 //! listed in `docs/error-codes.md`, so the API, MCP and UI expose them unchanged whatever engine ran.
 
 use std::fmt;
+use std::num::NonZeroU32;
+use std::time::Duration;
 
 /// The kind of a logic failure. Codes are never renumbered or reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,6 +118,9 @@ pub struct LogicError {
     pub message: String,
     /// Innermost frame first; empty when the failure has no source position.
     pub stack: Vec<Frame>,
+    /// [`LogicError::retry_after`] in whole milliseconds, rounded up: four bytes, so the error,
+    /// carried inside every caller's own error type, stays its size.
+    retry_ms: Option<NonZeroU32>,
 }
 
 /// At most this many frames are kept (deep recursion would otherwise produce thousands).
@@ -137,6 +142,7 @@ impl LogicError {
             code,
             message: cap(message.into()),
             stack: Vec::new(),
+            retry_ms: None,
         }
     }
 
@@ -152,6 +158,32 @@ impl LogicError {
 
     pub(crate) fn contract(message: impl Into<String>) -> Self {
         Self::new(LogicCode::Contract, message)
+    }
+
+    /// This error, saying the refused work may succeed when tried again after `wait`
+    /// ([`LogicError::retry_after`]; whole milliseconds, rounded up, at least one, at most
+    /// `u32::MAX`).
+    #[must_use]
+    pub fn retry_in(mut self, wait: Duration) -> Self {
+        let ms = wait.as_nanos().div_ceil(1_000_000);
+        self.retry_ms = Some(u32::try_from(ms).ok().and_then(NonZeroU32::new).unwrap_or(
+            if ms == 0 {
+                NonZeroU32::MIN
+            } else {
+                NonZeroU32::MAX
+            },
+        ));
+        self
+    }
+
+    /// How long until the refused work may succeed when tried again, when the refusal knows: the
+    /// rest of the window a failed build of the tenant's runtime is refused for
+    /// (`logic.unavailable`, docs/decisions.md 2.1 "Failed builds back off"), at most
+    /// `PoolConfig::load_backoff`. `None` for every other error.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        self.retry_ms
+            .map(|ms| Duration::from_millis(u64::from(ms.get())))
     }
 }
 
@@ -338,5 +370,28 @@ mod tests {
         assert_eq!((function.len(), frame.file.len()), (MAX_NAME, MAX_NAME));
         assert!(function.ends_with("...") && frame.file.ends_with("..."));
         assert_eq!((frame.line, frame.column), (3, 5));
+    }
+
+    #[test]
+    fn a_refusal_carries_its_wait_in_whole_milliseconds_rounded_up() {
+        let e = || LogicError::new(LogicCode::Unavailable, "refused");
+        assert_eq!(e().retry_after(), None, "none unless the refusal knows");
+        let ms = Duration::from_millis;
+        assert_eq!(e().retry_in(ms(250)).retry_after(), Some(ms(250)));
+        assert_eq!(
+            e().retry_in(Duration::from_micros(1200)).retry_after(),
+            Some(ms(2))
+        );
+        assert_eq!(e().retry_in(Duration::ZERO).retry_after(), Some(ms(1)));
+        assert_eq!(
+            e().retry_in(Duration::MAX).retry_after(),
+            Some(ms(u64::from(u32::MAX)))
+        );
+        // It never shows in the text, and the error stays its size inside callers' errors.
+        assert_eq!(e().retry_in(ms(5)).to_string(), e().to_string());
+        assert_eq!(
+            std::mem::size_of::<LogicError>(),
+            std::mem::size_of::<(LogicCode, String, Vec<Frame>)>()
+        );
     }
 }
