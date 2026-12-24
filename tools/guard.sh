@@ -25,6 +25,8 @@
 #   6. --text FILE (a body posted on the public repository's issues, pull requests and comments): rule 1, rule 4,
 #      and no private path (a path into the private notes folder or its handoff folder, a home directory:
 #      /home/, /Users/, ~/) and no email address. Hits are reported as line numbers only, never the text.
+#   7. No co-author trailer line in a commit message (CLAUDE.md "Working style"; the tool is the facilitator, not an
+#      author): --msg and --history refuse it, at the start of a line in any case.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -293,6 +295,14 @@ self_test() {
     && { echo "self-test FAILED: --history passed a banned word" >&2; exit 1; }
   (cd "$hist" && "$guard" --history 0000000000000000000000000000000000000000 >/dev/null 2>&1) \
     && { echo "self-test FAILED: --history passed a REV that is not a commit" >&2; exit 1; }
+  # Rule 7: a trailer line fails --msg and --history; the words inside a sentence do not.
+  printf 'feat: x\n\nCo-Authored-By: someone <x>\n' > "$body"
+  "$guard" --msg "$body" >/dev/null 2>&1 && { echo "self-test FAILED: --msg passed a co-author trailer" >&2; exit 1; }
+  printf 'docs: the guard refuses a co-authored-by trailer\n' > "$body"
+  "$guard" --msg "$body" >/dev/null 2>&1 || { echo "self-test FAILED: --msg refused the words in a sentence" >&2; exit 1; }
+  from="$(git -C "$hist" rev-parse HEAD)"; hc $'fix: y\n\n  co-authored-by: someone'
+  (cd "$hist" && "$guard" --history "$from" >/dev/null 2>&1) \
+    && { echo "self-test FAILED: --history passed a co-author trailer" >&2; exit 1; }
   echo "guard self-test passed"
 }
 
@@ -303,10 +313,21 @@ check_history() { # $1 = the last commit not checked (default HISTORY_FROM)
   log="$(git log --format=%B "$from..HEAD")" || rc=$?
   [ "$rc" = 0 ] || { report "the history check could not run (git log exit $rc)"; return; }
   check_text "commit history" <<<"$log"
+  check_trailer "commit history" <<<"$log"
+}
+
+# ── Co-author trailer (rule 7) | #564 ──
+check_trailer() { # $1 = label, stdin = commit message text
+  local rc=0; grep -P -i -q -- '^[ \t]*co-authored-by[ \t]*:' || rc=$?
+  case "$rc" in
+    0) report "$1 has a co-author trailer line (rule 7: commits carry no co-author)" ;;
+    1) ;;
+    *) report "the co-author check of $1 could not run (grep exit $rc)" ;;
+  esac
 }
 
 case "${1:-}" in
-  --msg)       check_text "commit message" < "$2" ;;
+  --msg)       check_text "commit message" < "$2"; check_trailer "commit message" < "$2" ;;
   --history)   check_history "${2:-}" ;;
   --text)      [ $# -eq 2 ] || { echo "usage: $0 --text FILE" >&2; exit 2; }; check_text_file "$2" ;;
   --self-test) self_test; exit 0 ;;
