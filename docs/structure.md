@@ -1462,7 +1462,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
   run of a pull request, never of `main`, where each commit is its own concurrency group, so every merge
   runs to the end and gets its verdict. `rust`, `perf` and `cargo-deny`
-  wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. Every
+  wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only; before the
+  cargo save (and on every run, so a pull request proves it) `cargo clean --workspace` drops the members' own
+  artifacts from `target/`, which a later run never reuses. The valgrind install has a step timeout and one more
+  try. Every
   checkout is a deliberately duplicated step: one more try after a failure or 3 minutes, inside a job
   timeout that holds both; the cargo-deny
   download retries (ci.yml and scan.yml). CI sets

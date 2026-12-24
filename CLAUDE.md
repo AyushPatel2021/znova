@@ -85,7 +85,7 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   follow the same rule.
 - **Every branch lands through a pull request:** push the branch, open a PR, the `reviewer` agent finds
   no must-fix, CI is green, then it is squash-merged into `main`, one at a time. Nothing merges on a red
-  or pending check; a broken `main` is fixed before anything else. The `upgrade` check (the upgrade test, RO2)
+  or pending check; a broken `main` is fixed before anything else. The check "upgrade test (RO2)" (job id `upgrade`)
   is not yet a required check: when it runs, watch it by name too and merge nothing while it is red or pending.
   Use the `merge-branch` and `run-builders` skills.
 - At most three Rust builders at once (8 GB machine: compile memory) plus one TypeScript builder, so a
