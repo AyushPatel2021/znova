@@ -277,8 +277,16 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
 
 
 def self_test() -> None:
-    # The fixtures hold none of these files; password_literals_self_test passes its own entries.
+    # The fixtures hold none of the allowed files; password_literals_self_test passes its own entries.
+    saved = dict(PASSWORD_ALLOWED)
     PASSWORD_ALLOWED.clear()
+    try:
+        fixtures_self_test()
+    finally:
+        PASSWORD_ALLOWED.update(saved)
+
+
+def fixtures_self_test() -> None:
     good = {
         ".cargo/config.toml": '[registry]\nglobal-min-publish-age = "7 days"\n',
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
@@ -3312,6 +3320,8 @@ def code_rows_self_test() -> None:
 PASSWORD_LITERAL = re.compile(
     r"""(?i)\w*pass(?:word|wd)\w*\\?["']?\s*(?::\s*(?:&\s*(?:'static\s+)?str|String|string)\s*=|[:=])\s*"""
     r"""\\?(["'`])(?!\$|\{)(?:(?!\1)[^\n]){3,}\1""")
+# Configuration and shell files write a value without quotes.
+UNQUOTED_PASSWORD = re.compile(r"""(?i)\w*pass(?:word|wd)\w*(?:=|:[ \t]+)(?![$"'`\[{<|>&*#])[^\s"'`;|&)]{3,}""")
 ACCOUNT_FILE = re.compile(r"/etc/(?:passwd|shadow)\b")
 PASSWORD_ALLOWED: dict[str, tuple[int, str]] = {
     "crates/zn-auth/tests/common/mod.rs": (1, "the fixture passphrase, older than the rule (#617)"),
@@ -3330,8 +3340,11 @@ def check_password_literals(files: list[str], cwd: Path,
     errors = []
     found = set()
     for f, text in read_many(files, cwd).items():
+        name = f.rsplit("/", 1)[-1]
+        unquoted = f.endswith((".yml", ".yaml", ".sh", ".env")) or name.startswith(".env") or f.startswith(".githooks/")
         hits = [n for n, line in enumerate(text.split("\n"), 1)
-                if PASSWORD_LITERAL.search(line) or ACCOUNT_FILE.search(line)]
+                if PASSWORD_LITERAL.search(line) or ACCOUNT_FILE.search(line)
+                or (unquoted and UNQUOTED_PASSWORD.search(line))]
         count, reason = allowed.get(f, (0, ""))
         if f in allowed:
             found.add(f)
@@ -3367,6 +3380,18 @@ def password_literals_self_test() -> None:
             assert found(f"{line}\n", {}), line
         for line in good:
             assert not found(f"{line}\n", {}), line
+        plain = [f'PG{word.upper()}=hunter2 psql', f'  POSTGRES_{word.upper()}: zn-dev-value']
+        fine = [f'PG{word.upper()}="$PW" psql', f'{word.upper()}=$(cat f)', f'  {word}: ${{{{ secrets.X }}}}',
+                f"--{word}-file=x", f"{word}:"]
+        for name in ("a.yml", "a.yaml", "a.sh", "a.env", ".env.local", ".githooks/pre-push"):
+            (root / name).parent.mkdir(exist_ok=True)
+            for lines, wanted in ((plain, True), (fine, False)):
+                for line in lines:
+                    (root / name).write_text(f"{line}\n")
+                    git("add", "-f", name, cwd=root)
+                    assert bool(check_password_literals([name], root, {})) == wanted, (name, line)
+        for line in plain:
+            assert not found(f"{line}\n", {}), line
         two = f"{bad[0]}\n{bad[1]}\n"
         assert found(two, {"a.rs": (2, "old")}) == []
         assert "a.rs:1,2: a password-like name" in found(two, {"a.rs": (1, "old")})[0]
@@ -3380,6 +3405,7 @@ def password_literals_self_test() -> None:
 # hook, a check command (cargo, pnpm, node, python, zn, a repository tool) is piped only after
 # `set -o pipefail` in the same script.
 CHECK_COMMAND = re.compile(r"""^\s*(?:\w+=\S*\s+)*(?:(?:env|time|nice|timeout\s+\S+|flock\s+\S+)\s+)*"""
+                           r"""(?:(?:ba)?sh\s+(?:-\w+\s+)*)?"""
                            r"""(?:(?:cargo|pnpm|node|python3?|zn)(?=\s|$)|["']?[\w$.{}/-]*tools/[\w./-]+)""")
 PIPEFAIL = re.compile(r"(?:^|;|&&)\s*set\s[^;&|\n]*?([-+])\w*o\s+pipefail\b")
 
@@ -3452,13 +3478,13 @@ def unchecked_pipes_self_test() -> None:
               "      X=1 timeout 5 node a.mjs | grep y\n",
         "a.sh": 'python3 gen.py \\\n  | sort\nif ! "$root/tools/guard.sh" 2>&1 | grep -q x; then :; fi\n'
                 'out="$(cargo metadata | wc -l)"\n',
-        ".githooks/pre-push": "tools/push_crates.py |& head -1\n",
+        ".githooks/pre-push": "tools/push_crates.py |& head -1\nbash tools/guard.sh | tail\nsh -e tools/x | cat\n",
     }
     good = {
         flow: "steps:\n  - run: df / | tail -1\n  - run: |\n      set -euo pipefail\n      cargo test | tee log\n"
               "  - run: cargo test || echo no\n",
         "a.sh": "# cargo test | head\nset -o pipefail\ncargo test | grep x\n",
-        ".githooks/pre-push": 'git log | tail -1\necho "cargo test | head"\ncase x in a|b) cargo test ;; esac\n'
+        ".githooks/pre-push": 'git log | tail -1\necho "cargo test | head"\necho "a; cargo test | head"\ncase x in a|b) cargo test ;; esac\n'
                               "cargo build >| log\n",
     }
     with tempfile.TemporaryDirectory() as tmp:
@@ -3474,14 +3500,14 @@ def unchecked_pipes_self_test() -> None:
             return check_unchecked_pipes(sorted(tree), root)
 
         at = [e.split(": ")[0] for e in found(bad)]
-        assert at == [".githooks/pre-push:1", f"{flow}:2", f"{flow}:5", f"{flow}:11", "a.sh:1", "a.sh:3", "a.sh:4"], at
+        assert at == [".githooks/pre-push:1", ".githooks/pre-push:2", ".githooks/pre-push:3", f"{flow}:2", f"{flow}:5", f"{flow}:11", "a.sh:1", "a.sh:3", "a.sh:4"], at
         assert found(good) == [], found(good)
 
 
 # SQL fixes no order inside one condition, so a function that ends or cancels a session beside a filter may run
 # before the filter does, on every session of the server: one test wait ended its own database's sessions. Pick
 # the pids in a MATERIALIZED CTE first and call the function over that.
-BACKEND_SIGNAL = re.compile(r"(?i)\b(?:where|and|or)(?:[\s\\]+not)?[\s\\]+(?:pg_catalog\.)?"
+BACKEND_SIGNAL = re.compile(r"(?i)\b(?:where|and|or)(?=[\s\\(])[\s\\(]*(?:not(?=[\s\\(])[\s\\(]*)?(?:pg_catalog\.)?"
                             r"pg_(?:terminate|cancel)_backend\s*\(")
 
 
@@ -3498,7 +3524,8 @@ def check_backend_signals(files: list[str], cwd: Path) -> list[str]:
 def backend_signals_self_test() -> None:
     end, cancel = "pg_term" + "inate_backend", "pg_can" + "cel_backend"
     bad = [f"SELECT 1 FROM pg_stat_activity WHERE {end}(pid)", f"WHERE a = 'x' AND NOT {end}(pid, 5000)",
-           f"where x \\\n             or pg_catalog.{cancel} (pid)", f"WHERE\n  {cancel}(pid)"]
+           f"where x or \\\n             pg_catalog.{cancel} (pid)", f"WHERE\n  {cancel}(pid)", f"WHERE ({end}(pid))",
+           f"AND(NOT ({end}(pid)))"]
     good = [f"SELECT {end}(pid, 5000) FROM pg_stat_activity WHERE application_name = $1",
             f"PERFORM {end}(pid) FROM picked;", f"never a filter beside `{end}` in one WHERE"]
     with tempfile.TemporaryDirectory() as tmp:
