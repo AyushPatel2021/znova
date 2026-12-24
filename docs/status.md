@@ -159,6 +159,10 @@ Next review: due by 2027-01-08, or after 15 more pull requests merged after this
 new builders start. Kind: measured (the kinds take turns; 2026-12-25 was read-only); it also
 re-checks the open items of the reviews before it.
 
+Hardening, third pass, second pull request (2026-12-25, in progress): a numbered field's index refused for repeated
+numbers logs each tenant to fix with its count; holding those tenants so the rest of the fleet goes on is decided and
+built next (decisions 7.17 part 4). Test: `zn-install/tests/numbered.rs`.
+
 ## Routines
 
 Rules: CLAUDE.md, "Routines". The lead updates the last done and next due columns.

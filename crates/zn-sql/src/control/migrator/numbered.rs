@@ -3,7 +3,7 @@
 //! concurrent build then fails with `23505` and leaves an `INVALID` index behind. The install run
 //! drops that index ([`Migrator::apply_op`] of a `DROP INDEX CONCURRENTLY`) and counts the numbers
 //! held more than once with [`Migrator::numbered_duplicates`], so its refusal names the field and
-//! how many, never a value.
+//! how many, never a value; the run logs each tenant whose rows repeat numbers with its count.
 //!
 //! The count is read tenant by tenant, each under its own row-level security (FORCE applies to the
 //! owner too), as the audit anchors are (`audit.rs`): a page of [`AUDIT_TENANT_PAGE`] tenant ids by
@@ -59,9 +59,9 @@ fn ids_page(after: i64, statement: StatementLimit) -> String {
 }
 
 impl Migrator {
-    /// How many numbers the rows of every tenant hold more than once under `index`, a numbered
-    /// field's unique index (`(tenant_id, scope columns..., column)`, nulls equal, unnumbered rows
-    /// left out, as the index compares them). Two round trips per [`AUDIT_TENANT_PAGE`] tenants;
+    /// The tenants whose rows hold numbers more than once under `index`, a numbered field's unique
+    /// index (`(tenant_id, scope columns..., column)`, nulls equal, unnumbered rows left out, as the
+    /// index compares them), each with how many numbers, by tenant id; the others are left out. Two round trips per [`AUDIT_TENANT_PAGE`] tenants;
     /// O(tenants) only here, after a failed build, never per request. Each statement runs under
     /// `statement` (`ZN_PARTITION_STATEMENT_MS`, the run's owner statement limit).
     ///
@@ -72,7 +72,7 @@ impl Migrator {
         &self,
         index: &PartialIndex,
         statement: StatementLimit,
-    ) -> Result<u64, DbError> {
+    ) -> Result<Vec<(i64, u64)>, DbError> {
         if counts_batch(index, &[]).is_none() {
             return Err(DbError::Decode(
                 "duplicates are counted only for a numbered field's unique index".to_owned(),
@@ -86,18 +86,18 @@ impl Migrator {
             .client
             .batch_execute("ROLLBACK; SET statement_timeout = 0")
             .await;
-        let total = counted?;
+        let repeated = counted?;
         restored?;
-        Ok(total)
+        Ok(repeated)
     }
 
     async fn count_pages(
         &self,
         index: &PartialIndex,
         statement: StatementLimit,
-    ) -> Result<u64, DbError> {
+    ) -> Result<Vec<(i64, u64)>, DbError> {
         let mut after = 0_i64;
-        let mut total = 0_u64;
+        let mut repeated = Vec::new();
         loop {
             let listed = {
                 let _sent = meter::send(2);
@@ -115,7 +115,7 @@ impl Migrator {
                 }
             }
             let Some(batch) = counts_batch(index, &ids).filter(|_| !ids.is_empty()) else {
-                return Ok(total);
+                return Ok(repeated);
             };
             let statements = u32::try_from(ids.len().saturating_mul(4)).unwrap_or(u32::MAX);
             let answers = {
@@ -129,14 +129,17 @@ impl Migrator {
                 if row.len() != 2 {
                     continue;
                 }
-                let count: u64 = row.get(1).and_then(|c| c.parse().ok()).ok_or_else(|| {
-                    DbError::Decode("a duplicate count came back of another shape".to_owned())
-                })?;
-                total = total.saturating_add(count);
+                let shape =
+                    || DbError::Decode("a duplicate count came back of another shape".to_owned());
+                let tenant: i64 = row.get(0).and_then(|t| t.parse().ok()).ok_or_else(shape)?;
+                let count: u64 = row.get(1).and_then(|c| c.parse().ok()).ok_or_else(shape)?;
+                if count > 0 {
+                    repeated.push((tenant, count));
+                }
             }
             match ids.last() {
                 Some(last) if ids.len() == AUDIT_TENANT_PAGE => after = *last,
-                _ => return Ok(total),
+                _ => return Ok(repeated),
             }
         }
     }

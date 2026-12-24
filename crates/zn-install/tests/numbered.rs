@@ -217,6 +217,12 @@ async fn numbers_held_twice_stop_the_run_with_the_field_and_the_count_only() -> 
     assert!(!text.contains("N000"), "no value in the text: {text}");
     let owner = Admin::connect(t.owner_url()).await?;
     assert_eq!(index(&owner).await?, None, "the invalid index was dropped");
+    // The run logged each tenant to fix with its count, from the same per-tenant read.
+    assert_eq!(
+        repeated(&t).await?,
+        [(1, 2), (2, 1), (501, 1)],
+        "the tenants whose numbers repeat, by id, each with its count"
+    );
     // Once the numbers are their own, the stopped release resumes and builds the index.
     owner
         .script(
@@ -229,6 +235,7 @@ async fn numbers_held_twice_stop_the_run_with_the_field_and_the_count_only() -> 
              UPDATE shop_item SET number = 'N03' || id WHERE number IS NOT NULL; END $zn$",
         )
         .await?;
+    assert!(repeated(&t).await?.is_empty(), "none left to fix");
     let resumed = run(&executor, &modules).await?;
     assert!(resumed.release.is_some());
     assert_eq!(index(&owner).await?, Some(true));
@@ -295,4 +302,25 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
     let again = run(&executor, &v2).await?;
     assert_eq!((again.release, again.ran), (None, 0));
     Ok(())
+}
+
+/// The tenants whose `shop:item.number` values repeat, each with how many numbers, as the run
+/// counts them when the field's unique index cannot be built.
+async fn repeated(t: &zn_testkit::TestDb) -> Result<Vec<(i64, u64)>> {
+    let id = |s: &str| zn_sql::Ident::new(s);
+    let index = zn_sql::ddl::PartialIndex {
+        index: zn_sql::ddl::Index {
+            name: id(INDEX)?,
+            table: id("shop_item")?,
+            columns: vec![id("tenant_id")?, id("number")?],
+            unique: true,
+            desc_nulls_last: vec![],
+        },
+        filter: zn_sql::ddl::IndexFilter::Numbered {
+            column: id("number")?,
+        },
+    };
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    let limit = zn_sql::partition::StatementLimit::DEFAULT;
+    Ok(m.numbered_duplicates(&index, limit).await?)
 }

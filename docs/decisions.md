@@ -7938,6 +7938,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   change. In the process that makes the change they are dropped at once: logout drops the session,
   `set_password` and `revoke_sessions` drop the user, and a committed record-API update, delete or
   action write on the principal or role model drops the tenant (`AppState::principals_changed`); a
+  module schedule never writes either (its run role may not, `ZN-E190`, refused when the registry
+  loads, so at install and at start); a
   read racing such a drop is not stored (a generation counter). A token the database refuses (unknown,
   expired, an inactive user) drops only its own entry, with no generation move, and is remembered as
   unknown for a moment (SEC-2, "Unknown tokens" below). Logout (a route with
@@ -16281,6 +16283,23 @@ counts, the measured contention, the names of the functions and settings it adde
   a second run plans nothing); consistency (what the releases record is the planner's only input); limits and timeouts (each count statement bounded, pages of
   500 tenants, two round trips each); scale (O(tenants) only on this failure path, the concurrent build never
   blocks writers); cache, queue, shard, replication: none.
+- Repeated numbers name their tenants, and hold them (2026-12-25, lead under autopilot; hardening). (1) Built:
+  the run logs each tenant whose rows repeat numbers with its count (a warning with the tenant id, the field and
+  the count, never a value), from the same per-tenant read (`Migrator::numbered_duplicates` returns the tenants
+  with repeats and their counts, by id); `ZN-H819`'s text still names the field and the total only. Test:
+  `zn-install/tests/numbered.rs` (the three tenants of the repeated-numbers test, each with its count, and none
+  once they are fixed). (2) Decided, built in its own pull request: such a tenant is held (`zn_tenant_hold`,
+  `ZN-H819`) and the rest of the fleet goes on, as a tenant whose data cannot move is (section 5 "Shipped
+  data"), instead of one tenant's records stopping every tenant's upgrade. The index is one object over every
+  tenant's rows, so a hold alone cannot let it build: the run finishes the release as an older framework's
+  (`numbered_indexes` false, recorded with the hash of its plan without those builds, so a contract plans again
+  to what it recorded, as for a release an older framework left), leaves the held tenants out of the move (a
+  move would release them), and the next run builds the index again; once the numbers are fixed it builds and
+  the held tenants move and are released. Until that pull request the run stops as described above. Reasons:
+  one tenant's old data must not stop the upgrade of every other, the other tenants' numbers stay guarded by
+  their draws as before this index existed, and the run never rewrites a number, so the held tenant's numbers
+  wait for an operator. Not chosen: an index that leaves the held tenants out (its predicate would change with
+  every hold, so each hold would rebuild it), and stopping the run as now (one tenant blocks the fleet).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
