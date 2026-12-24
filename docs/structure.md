@@ -107,7 +107,9 @@ znova/
                                   the four write routes (`records/key.rs`, the `ZN_IDEMPOTENCY_*`
                                   settings `Idempotency`, decisions 3 "Request keys") and per-row
                                   unique conflicts (`records/changes.rs` `conflicts`);
-                                  `tests/idempotency.rs`;
+                                  `tests/idempotency.rs`; gapless numbering on the write paths
+                                  (`records/sequence.rs`, the draw in `records/key.rs`' commit,
+                                  decisions 7.17), `tests/sequence.rs`;
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in
@@ -242,7 +244,11 @@ znova/
                                   `sql-0003-request-keys`: claim, guarded finish, look-up, sweep;
                                   wave item `Item::Fixed`) and `collisions` (unique conflicts per
                                   row in one statement, `render/collisions.rs`), live in
-                                  `tests/request_key.rs`; `principal` (the principal read: a
+                                  `tests/request_key.rs`; `sequence` (`zn_sequence_counter`,
+                                  migration `sql-0010-sequence-counter`: the key builder, the
+                                  renderer, the draw, the date fills, `Numbering`; decisions
+                                  7.17), unit tests in `sequence/tests.rs`, live in
+                                  `tests/sequence.rs`; `principal` (the principal read: a
                                   session or a user with its companies and roles in one
                                   statement, `Db::principal`, text in `render/principal.rs`,
                                   unit tests in `principal/tests.rs`; decisions 7.1); `secret`
