@@ -15,6 +15,7 @@ members = [
   "crates/zn-obs",
   "crates/zn-secret",
   "crates/zn-files",
+  "crates/zn-template",
 ]
 
 [workspace.package]

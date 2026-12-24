@@ -23,7 +23,9 @@ fn quote() -> Json {
     json!({"id": "sales:quote_sent", "label": "Quote sent", "help": "Sends the quote to the customer",
            "model": "sales:order", "records": "one", "stream": "transactional",
            "to": ["customer.email"], "roles": ["sales:user"], "subject": "Quote {number}",
-           "reads": ["customer.name", "number"], "ai": "confirm"})
+           "reads": ["customer.name", "number"], "ai": "confirm",
+           "html": "<p>Quote <z-field path=\"number\"/> for <z-field path=\"customer.name\"/></p>",
+           "css": ""})
 }
 
 /// A campaign over orders, sent by people only.
@@ -31,7 +33,7 @@ fn campaign() -> Json {
     json!({"id": "sales:season_offer", "label": "Season offer", "help": "Tells customers about the season",
            "model": "sales:order", "records": "many", "stream": "campaign",
            "to": ["customer.email"], "roles": ["sales:manager"], "subject": "Our offer",
-           "list": "offers", "ai": "never"})
+           "list": "offers", "ai": "never", "html": "<p>Our offer</p>", "css": ""})
 }
 
 /// A mailbox turning messages into draft orders.
@@ -141,28 +143,30 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
             p("from/path"),
             changed("from", json!({"path": "customer.name"})),
         ),
+        // The subject is a text template (ZN-E496, docs/decisions.md 7.24 part 3): its slots need no
+        // listing in `reads`, but each is a readable path of the model.
         (
-            code::MAIL_PATH,
+            code::TEMPLATE_EXPR,
             p("subject"),
-            changed("subject", json!("Quote {state}")),
+            changed("subject", json!("Quote {nope}")),
         ),
         (
-            code::MAIL_PATH,
+            code::TEMPLATE_EXPR,
             p("subject"),
             changed("subject", json!("Quote {number")),
         ),
         (
-            code::MAIL_PATH,
+            code::TEMPLATE_EXPR,
             p("subject"),
             changed("subject", json!("Quote number}")),
         ),
         (
-            code::MAIL_PATH,
+            code::TEMPLATE_EXPR,
             p("subject"),
             changed("subject", json!("Quote {Number}")),
         ),
         (
-            code::MAIL_PATH,
+            code::TEMPLATE_EXPR,
             p("subject"),
             changed("subject", json!("Quote {}")),
         ),
@@ -380,7 +384,11 @@ fn cases() -> Vec<(&'static str, String, Vec<Json>)> {
                 Json::Null,
             );
             let line = set(
-                set(line, "subject", json!("Line")),
+                set(
+                    set(line, "subject", json!("Line")),
+                    "html",
+                    json!("<p>Line</p>"),
+                ),
                 "id",
                 json!("sales:line_noted"),
             );
@@ -435,8 +443,11 @@ fn clean_definitions_resolve() {
                       "to": ["customer.email", "customer.employer.email"], "language": "customer.name",
                       "company": "currency", "from": {"path": "customer.email"}, "replies": "recipients",
                       "roles": ["sales:user"], "extra": ["sales:manager"],
-                      "subject": "Quote {number} for {customer.name}", "reads": ["customer.name", "number"],
-                      "data": "computeTotal", "expires_s": 72 * 3600, "timeline": true, "ai": "confirm"});
+                      "subject": "Quote {number} in {state}", "reads": ["customer.name", "number"],
+                      "data": "computeTotal", "expires_s": 72 * 3600, "timeline": true, "ai": "confirm",
+                      "customize": ["sales:manager"],
+                      "html": "<p class=\"lead\">Quote <z-field path=\"number\"/></p>",
+                      "css": ".lead { color: var(--z-brand-accent); }", "text": "Quote <z-field path=\"number\"/>"});
     let mut m = with(
         &[full, campaign()],
         &[set(

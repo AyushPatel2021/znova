@@ -15,6 +15,7 @@ import { mailFolders } from "../src/mail-files.ts";
 import type { MailboxDef } from "../src/mailbox.ts";
 import type { Batch, Params } from "../src/logic-types.ts";
 import * as records from "../src/records.ts";
+import { MAX_SUBJECT_CHARS } from "../src/template-limits.ts";
 import { build, MODULE_TS, REPO, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 const QUOTE: MailDef = {
@@ -132,7 +133,9 @@ test("mail() refuses what zn check refuses, with ZN-M105", () => {
     ["no roles", { roles: [] }, /roles must list the roles that may send it/],
     ["bad role", { roles: ["Sales User"] }, /role 0 "Sales User" is not a role/],
     ["reads twice", { reads: ["number", "number"] }, /reads lists number twice/],
-    ["unread slot", { subject: "Quote {name}" }, /the subject reads \{name\}, which reads does not list/],
+    ["long subject", { subject: "Q".repeat(MAX_SUBJECT_CHARS + 1) }, /the subject is 251 characters long, more than 250/],
+    ["customize not a list", { customize: "manager" }, /customize must be a list of roles/],
+    ["customize role", { customize: ["Sales Manager"] }, /customize role 0 "Sales Manager" is not a role/],
     ["open brace", { subject: "Quote {number" }, /has a "\{" that starts no slot/],
     ["close brace", { subject: "Quote number}" }, /has a "\}" that closes no slot/],
     ["slot not a path", { subject: "Quote {Number}" }, /\{Number\} in the subject is not a field path/],
@@ -163,6 +166,11 @@ test("mail() refuses what zn check refuses, with ZN-M105", () => {
   assert.equal(mail("sales:quote_sent", { ...QUOTE, to: Array.from({ length: MAX_MAIL_TO }, () => "customer.email") }).json.to?.length, MAX_MAIL_TO, "ten recipient paths pass");
   assert.equal(mail("sales:quote_sent", { ...QUOTE, reads: ["number", "customer.name", ...paths(62)] }).json.reads?.length, 64, "64 read paths pass");
   assert.throws(() => mail(`sales:${longest}x`, QUOTE), /ZN-M105: mail name "q.*" is 65 characters long, more than 64/);
+  // The subject is a text template: its slots need no listing in reads (decisions 7.24 part 3).
+  const { reads: _reads, ...unread } = QUOTE;
+  assert.equal(mail("sales:quote_sent", { ...unread, subject: "Quote {customer.name}" }).json.reads, undefined);
+  assert.equal(mail("sales:quote_sent", { ...QUOTE, subject: "Q".repeat(MAX_SUBJECT_CHARS) }).json.subject.length, MAX_SUBJECT_CHARS);
+  assert.deepEqual(mail("sales:quote_sent", { ...QUOTE, customize: ["manager", "contacts:manager"] }).json.customize, ["sales:manager", "contacts:manager"]);
 });
 
 test("expiry durations read minutes, hours and days, up to 72 hours", () => {
@@ -222,11 +230,11 @@ test("mailbox() refuses malformed definitions, with ZN-M107", () => {
 
 // ── The mail/ folder (ZN-M106) ──
 
-test("the mail folder holds one snake_case folder per mail with exactly its three files and an optional test", async () => {
+test("the mail folder holds one snake_case folder per mail with exactly its three files, an optional text part and an optional test", async () => {
   await withScratch(async (dir) => {
     const three = (name: string): Record<string, string> => ({ [`mail/${name}/${name}.ts`]: "", [`mail/${name}/${name}.html`]: "", [`mail/${name}/${name}.css`]: "" });
     assert.deepEqual(mailFolders(writeModule(join(dir, "none"), { "module.ts": "" })), []);
-    assert.deepEqual(mailFolders(writeModule(join(dir, "ok"), { ...three("quote_sent"), ...three("order_done"), "mail/order_done/order_done.test.ts": "" })), ["order_done", "quote_sent"]);
+    assert.deepEqual(mailFolders(writeModule(join(dir, "ok"), { ...three("quote_sent"), ...three("order_done"), "mail/order_done/order_done.test.ts": "", "mail/quote_sent/quote_sent.txt": "" })), ["order_done", "quote_sent"]);
     const cases: readonly [string, Record<string, string>, RegExp][] = [
       ["file", { "mail/quote_sent.ts": "" }, /mail\/quote_sent\.ts is a file/],
       ["name", { ...three("QuoteSent") }, /mail\/QuoteSent is not a snake_case folder name/],
@@ -234,6 +242,7 @@ test("the mail folder holds one snake_case folder per mail with exactly its thre
       ["no html or css", { "mail/quote_sent/quote_sent.ts": "" }, /mail\/quote_sent has no quote_sent\.css, quote_sent\.html/],
       ["extra", { ...three("quote_sent"), "mail/quote_sent/logo.png": "" }, /mail\/quote_sent holds logo\.png, which a mail folder does not have/],
       ["other test", { ...three("quote_sent"), "mail/quote_sent/other.test.ts": "" }, /holds other\.test\.ts/],
+      ["other text", { ...three("quote_sent"), "mail/quote_sent/other.txt": "" }, /holds other\.txt/],
       ["nested", { ...three("quote_sent"), "mail/quote_sent/parts/a.html": "" }, /holds parts/],
     ];
     for (const [name, files, message] of cases) {
@@ -323,6 +332,8 @@ test("a build carries mails, mailboxes, action sends and timeline roles into the
     assert.deepEqual(new SchemaSet(SPEC).validate("manifest.schema.json", m), []);
     assert.deepEqual(Object.keys(m).slice(-3), ["mails", "mailboxes", "logic"], "after schedules, before logic, as the engine writes them");
     assert.deepEqual(m.mails?.map((x) => [x.id, x.to, x.roles]), [["crm:lead_welcome", ["email"], ["crm:user"]]]);
+    // The files' texts, as the build read them from the folder.
+    assert.deepEqual(m.mails?.map((x) => [x.html, x.css, x.text]), [[crm()["mail/lead_welcome/lead_welcome.html"], crm()["mail/lead_welcome/lead_welcome.css"], undefined]]);
     assert.deepEqual(m.mailboxes?.map((x) => [x.id, x.role, x.acknowledge, x.writes]), [["crm:leads_in", "crm:user", "crm:lead_welcome", ["email", "name", "note"]]]);
     const lead = m.models?.find((x) => x.id === "crm:lead");
     assert.deepEqual(lead?.capabilities?.timeline, { post: "crm:user", internal: "crm:manager" });

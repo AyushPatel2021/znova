@@ -28,6 +28,7 @@ import { type BuildWarning, CODES, DefinitionError } from "./errors.ts";
 import { type Decisions, EMPTY_LOCK, type Lockfile, own, parseLock, reconcile } from "./lock.ts";
 import { requireDisabledFiles, requireModelFiles } from "./load.ts";
 import { requireMailFiles } from "./mail-files.ts";
+import { requireReportFiles, withTemplateFiles } from "./template-files.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
@@ -151,6 +152,7 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
   requireDisabledFiles(dir, template.name, template.disabled);
   requireModelFiles(dir, template);
   requireMailFiles(dir, template.name, template.json.mails ?? []);
+  requireReportFiles(dir, template.name, template.json.reports ?? []);
   const lockPath = join(dir, "schema.lock.json");
   const before = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : undefined;
   const owners = ownerKeys(
@@ -175,7 +177,8 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
       CODES.lockStale,
     );
   }
-  const numbered = numberTemplate(template, lock, owners);
+  // The template files' texts come from the real folder, never from the sandbox.
+  const numbered = withTemplateFiles(dir, numberTemplate(template, lock, owners));
   // Paths through a dependency's relations reach a disabled extension's field too: read their manifests.
   const dependencies = template.disabled.length === 0 ? [] : manifestsOf(dir, template.depends, modulePath, given);
   requireNoDisabledReferences(numbered, template.disabled, kept, dependencies);

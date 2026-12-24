@@ -3,7 +3,7 @@
 //! engine-neutral [`LogicEngine`] trait.
 //!
 //! - [`Batch`]: records cross as columns (typed arrays, validity bitmaps, offsets for one-to-many).
-//! - [`Call`] / [`Expect`] / [`Output`]: computes and onchange-style calls return columns, constraints
+//! - [`Call`] / [`Expect`] / [`Output`]: computes and edit-handler calls return columns, constraints
 //!   return violations, actions return a [`WriteSet`]. Every result is checked; a wrong shape is
 //!   `logic.contract`.
 //! - [`Limits`]: a CPU deadline per call, a memory limit and a stack limit per runtime.

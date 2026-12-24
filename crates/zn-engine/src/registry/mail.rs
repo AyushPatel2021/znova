@@ -33,6 +33,7 @@ impl Builder<'_> {
             );
             let roles = self.mail_roles(module, &mail.roles, &format!("{at}/roles"));
             let extra = self.mail_roles(module, &mail.extra, &format!("{at}/extra"));
+            let customize = self.mail_roles(module, &mail.customize, &format!("{at}/customize"));
             if let (true, Some(model)) = (ok, model) {
                 self.reg
                     .mail_index
@@ -58,6 +59,10 @@ impl Builder<'_> {
                     expires_s: mail.expires_s,
                     timeline: mail.timeline,
                     ai: mail.ai,
+                    customize,
+                    html: mail.html.clone(),
+                    css: mail.css.clone(),
+                    text: mail.text.clone(),
                     origin: origin(module, &at),
                 });
             }
@@ -138,7 +143,7 @@ impl Builder<'_> {
     }
 
     /// Label and help; `true` when one is blank.
-    fn mail_texts(&mut self, module: &str, label: &str, help: &str, at: &str) -> bool {
+    pub(super) fn mail_texts(&mut self, module: &str, label: &str, help: &str, at: &str) -> bool {
         let mut blank = false;
         for (key, text) in [("label", label), ("help", help)] {
             if is_blank(text) {
@@ -157,7 +162,7 @@ impl Builder<'_> {
         blank
     }
 
-    fn mail_roles(&mut self, module: &str, ids: &[String], at: &str) -> Vec<RoleRef> {
+    pub(super) fn mail_roles(&mut self, module: &str, ids: &[String], at: &str) -> Vec<RoleRef> {
         ids.iter()
             .enumerate()
             .filter_map(|(j, id)| {

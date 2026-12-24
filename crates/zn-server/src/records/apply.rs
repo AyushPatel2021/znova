@@ -35,12 +35,14 @@ use zn_sql::{Ident, Tx};
 
 use super::attach::Attaching;
 use super::changes::{self, Changes, Links};
+use super::sequence;
 use super::values::from_json;
 use super::{col, id_in, id_is, ident, related_scope, root, sys};
 use crate::caller::Caller;
 use crate::clock;
 use crate::error::{ApiError, code};
 use crate::state::AppState;
+use zn_sql::sequence::{self as numbering, Numbering};
 
 pub(crate) fn int(v: Option<&Option<Value>>) -> Option<i64> {
     match v {
@@ -192,6 +194,8 @@ pub(crate) struct Writer<'a> {
     /// unique rule (`23505`): what [`Writer::collided`] hands to the conflict probe.
     created: Vec<Created>,
     collided: bool,
+    /// The records this write numbers at its commit (docs/decisions.md 7.17).
+    numbering: Numbering,
     /// The attach guard of the file ids this write sets ([`Writer::attach`]), sent with the next
     /// create's insert or update's version read.
     attaching: Option<Attaching>,
@@ -224,6 +228,7 @@ impl<'a> Writer<'a> {
             guard: None,
             created: Vec::new(),
             collided: false,
+            numbering: Numbering::default(),
             attaching: None,
         }
     }
@@ -275,6 +280,7 @@ impl<'a> Writer<'a> {
             params: &self.params,
         };
         prepare(&create, model, &mut rows).await.map_err(fault)?;
+        let (numbered, due, fills) = self.numbering_rows(model, &drafts, &mut rows)?;
         let names: BTreeSet<&String> = rows.iter().flat_map(|r| r.values.keys()).collect();
         let mut columns = Vec::with_capacity(names.len() + 2);
         for name in &names {
@@ -319,17 +325,21 @@ impl<'a> Writer<'a> {
             returning: vec![ident("id")?],
         };
         let tx = self.tx;
-        let inserted = self.attached(tx.insert(&insert)).await?.map_err(|e| {
-            // Only a unique rule's index: another `23505` (a primary key, a link table) is
-            // answered as it is, without the per-row probe.
-            self.collided |= changes::unique_rule(&e, model).is_some();
-            changes::db_error(&e, model, false)
-        })?;
+        let inserted = self
+            .attached(tx.insert_filling(&insert, &fills))
+            .await?
+            .map_err(|e| {
+                // Only a unique rule's index: another `23505` (a primary key, a link table) is
+                // answered as it is, without the per-row probe.
+                self.collided |= changes::unique_rule(&e, model).is_some();
+                changes::db_error(&e, model, false)
+            })?;
         // In insert order: `Tx::insert` matches each returned row to its row by number.
         let ids: Vec<i64> = inserted.iter().filter_map(|r| int(r.first())).collect();
         if ids.len() != drafts.len() {
             return Err(ApiError::internal("insert returned another number of ids"));
         }
+        self.note_created(model, numbered, &due, &rows, &ids);
         self.create_links(model, &drafts, &ids).await?;
         self.effects
             .note(model.handle(), &ids, &Change::Created)
@@ -399,23 +409,38 @@ impl<'a> Writer<'a> {
             op: CmpOp::Eq,
             value: Value::Int(current),
         };
+        // A numbered record keeps its series (`ZN-H812`, in the guard); a write putting a record at
+        // a `when` value makes it due and fills its null series date (docs/decisions.md 7.17).
+        let (guards, due, fills) = sequence::update(model, &columns, &values)?;
+        let series_guarded = !guards.is_empty();
+        let mut filter = vec![self.guarded(model, scope, id), same_version];
+        filter.extend(guards);
         let affected = self
             .tx
-            .update(&Update {
-                tenant: self.caller.tenant(),
-                from: root(model)?,
-                columns,
-                computed: Vec::new(),
-                rows: vec![(id, values)],
-                filter: Cond::And(vec![self.guarded(model, scope, id), same_version]),
-                old: Vec::new(),
-            })
+            .update_filling(
+                &Update {
+                    tenant: self.caller.tenant(),
+                    from: root(model)?,
+                    columns,
+                    computed: Vec::new(),
+                    rows: vec![(id, values)],
+                    filter: Cond::And(filter),
+                    old: Vec::new(),
+                },
+                &fills,
+            )
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
         if affected == 0 {
+            if series_guarded && self.still_at(model, scope, id, current).await? {
+                return Err(sequence::series_moved(id));
+            }
             // Changed since the read above: refused by the guard when it no longer meets its rows.
             let refused = self.refusal(model, scope, id).await?;
             return Err(refused.unwrap_or_else(|| conflict(id)));
+        }
+        for n in due {
+            self.numbering.add(&model.table, n, &[id], Vec::new());
         }
         self.unguard(model, id);
         for (field, change) in &link_sets {
@@ -1066,6 +1091,9 @@ impl Writer<'_> {
                 model.handle(),
                 &run_names(first),
             )
+            || sequence::numbered(model)?
+                .iter()
+                .any(|(_, n)| numbering::moves_series(n, &first.columns))
         {
             return Ok(None);
         }
@@ -1166,13 +1194,23 @@ impl Writer<'_> {
             .await
             .map_err(fault)?;
         let q = self.run_update(model, filter, rows, |id| versions.get(&id).copied())?;
+        let numbered = sequence::numbered(model)?;
+        let fills = numbering::update_fills(numbered.iter().map(|(_, n)| n), &q.columns);
         let affected = self
             .tx
-            .update(&q)
+            .update_filling(&q, &fills)
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
         if usize::try_from(affected).ok() != Some(ids.len()) {
             return self.unwrite().await;
+        }
+        for (_, n) in numbered {
+            let due: Vec<i64> = rows
+                .iter()
+                .filter(|(_, c)| numbering::update_picks(&n, &c.columns, &c.values))
+                .map(|(id, _)| *id)
+                .collect();
+            self.numbering.add(&model.table, n, &due, Vec::new());
         }
         self.effects.keep();
         for id in &ids {
@@ -1457,6 +1495,137 @@ fn run_deletes(registry: &Registry, model: &Model) -> Option<Vec<Ident>> {
         }
     }
     Some(tables)
+}
+
+// ── gapless numbering | docs/decisions.md 7.17 ──
+impl Writer<'_> {
+    /// The numbered fields of `model` for a create of `rows`: the rows due for each one's number,
+    /// and the series dates to fill (each date field written by every row, `None` where not given).
+    /// A number given by a row needs `sequence.manage`.
+    ///
+    /// # Errors
+    /// `403 ZN-H810` for a number given by a caller who does not manage sequences; a broken
+    /// declaration (`500`).
+    #[allow(
+        clippy::type_complexity,
+        reason = "the three parts a create threads through its insert, named at the call"
+    )]
+    fn numbering_rows<'m>(
+        &self,
+        model: &'m Model,
+        drafts: &[Draft<'_>],
+        rows: &mut [NewRow],
+    ) -> Result<
+        (
+            Vec<(&'m Field, zn_sql::sequence::Numbered)>,
+            Vec<Vec<bool>>,
+            Vec<zn_sql::sequence::InsertFill>,
+        ),
+        ApiError,
+    > {
+        let numbered = sequence::numbered(model)?;
+        let mut due = Vec::with_capacity(numbered.len());
+        let mut fills = Vec::new();
+        for (field, n) in &numbered {
+            let given = |r: usize| matches!(rows[r].values.get(&field.name), Some(Some(_)));
+            if let Some(r) = (0..rows.len()).find(|r| given(*r))
+                && !sequence::manages(self.state, self.caller)?
+            {
+                let at = drafts.get(r).map_or("/values", |d| d.at.as_str());
+                return Err(sequence::explicit_refused(model, field, at));
+            }
+            let when = field.sequence_when();
+            let (d, filled) = numbering::create_due(
+                n,
+                rows.len(),
+                |r| when.and_then(|w| rows[r].values.get(w)),
+                given,
+                &mut fills,
+            );
+            if let (true, Some(date)) = (filled, field.sequence_date()) {
+                for row in rows.iter_mut() {
+                    row.values.entry(date.to_owned()).or_insert(None);
+                }
+            }
+            due.push(d);
+        }
+        Ok((numbered, due, fills))
+    }
+
+    /// Notes the created `ids` due for a number, the numbers their rows gave (kept when they match
+    /// the format) and, for the write's `sequence.explicit` record, which rows gave one.
+    fn note_created(
+        &mut self,
+        model: &Model,
+        numbered: Vec<(&Field, zn_sql::sequence::Numbered)>,
+        due: &[Vec<bool>],
+        rows: &[NewRow],
+        ids: &[i64],
+    ) {
+        for ((field, n), due) in numbered.into_iter().zip(due) {
+            let given = |r: usize| {
+                rows.get(r)
+                    .and_then(|r| r.values.get(&field.name)?.as_ref())
+            };
+            let (gave, kept) = self.numbering.created(&model.table, n, (due, ids), given);
+            self.numbering
+                .give(self.caller.user, &model.id, &field.name, &gave, kept);
+        }
+    }
+
+    /// Whether record `id` of `model` is still inside `scope` and the guard at `version`: an update
+    /// it then refused met its series guard (`ZN-H812`).
+    async fn still_at(
+        &self,
+        model: &Model,
+        scope: &Scope,
+        id: i64,
+        version: i64,
+    ) -> Result<bool, ApiError> {
+        let rows = self
+            .tx
+            .select(&Select {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                columns: vec![sys("version")?],
+                filter: Cond::And(vec![
+                    self.guarded(model, scope, id),
+                    id_is(id)?,
+                    Cond::Cmp {
+                        col: sys("version")?,
+                        op: CmpOp::Eq,
+                        value: Value::Int(version),
+                    },
+                ]),
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
+    /// What this write numbers at its commit, taken out of the writer.
+    pub fn numbering(&mut self) -> Numbering {
+        std::mem::take(&mut self.numbering)
+    }
+
+    /// Draws now, in a statement of its own: for a transaction its caller commits (a schedule page).
+    ///
+    /// # Errors
+    /// `409 ZN-H812` a record to number without a series date or keeping a number of another period,
+    /// `409 ZN-S351` a counter at its maximum, database errors.
+    pub async fn draw_now(&mut self) -> Result<(), ApiError> {
+        let numbering = self.numbering();
+        if numbering.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .draw(&numbering.draw(self.caller.tenant()))
+            .await
+            .map(|_| ())
+            .map_err(|e| sequence::draw_error(&e))
+    }
 }
 
 // ── The attach guard rides the write's first statement | filestore step 3b ──

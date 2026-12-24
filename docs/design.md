@@ -17,7 +17,7 @@ backend milestone (`status.md`).
 - **App windows and tabs:** each open app carries its own menus as tabs inside its window, never in the top bar.
   Any list, record or view can stay open in its own tab, with an overview of open tabs to jump between them.
 - **Records:** a record screen is a main view plus parts beside it (timeline, assistant, related lists, insights,
-  preview) that the user opens, docks, resizes or folds to a strip on an edge. Smart buttons in the header show a
+  preview) that the user opens, docks, resizes or folds to a strip on an edge. Link counters in the header show a
   count of linked records and preview the latest few on hover. Previous and next walk the list the record was
   opened from.
 - **Lists:** inline editing with the same field kit as forms, a filter panel (filters, group by, saved views), a
@@ -57,7 +57,7 @@ Needed by the prototype, not decided yet (each gets its design in `decisions.md`
   their owner; a shared view is read-only for others.
 - **Filters as data:** the custom filter's nested groups and its rules per field type (between, is in, is set,
   contains) map onto the query model's filter; date group by intervals map onto the read's grouping.
-- **Smart buttons:** a capped count per linked model in the record's read, and the latest few linked records on
+- **Link counters:** a capped count per linked model in the record's read, and the latest few linked records on
   demand, through the one access path.
 - **Record pager:** previous and next in the order of the list the record came from, as keyset reads, never by
   loading the whole list.
@@ -66,3 +66,28 @@ Needed by the prototype, not decided yet (each gets its design in `decisions.md`
 - **Tenant settings over user preferences:** an admin can lock a preference for everyone (the wallpaper first);
   a locked preference is not offered to members at all.
 - **Notifications:** sticky or timed, with their time shown, fed by the realtime plans (decisions 12).
+- **Pager (owner chose option A, 2026-12-24):** a capsule "1-80 / 10,000+ < >" at the right of a list's tools
+  row, also on lines, related lists and the record picker dialog; it matches decisions 4.1 part 7 (keyset pages,
+  capped count, exact on demand, `page` 80 for lists and 40 for lines). New: a click on the range types a new
+  range or page size. A typed start without a kept cursor needs a **skip read** along the sort order's index
+  (keys only, from the nearest kept cursor), which part 7 does not allow today ("no page-number jumps"); also a
+  backward read for previous and last, and a user's own page size per view in layout preferences, capped by
+  `ZN_PAGE_MAX` / `ZN_RELATED_PAGE_MAX`.
+- **Select all over the filter:** "select all 10,000+" turns the selection into the filter, so a bulk action
+  runs over the filter on the server (an action of any size in two transactions, rule 17), never over ids sent
+  by the client.
+- **Clean URLs (owner, 2026-12-24):** the client's addresses are plain paths, for example `/sales/orders` and
+  `/sales/orders/1064` (a record is always named by its id, never by its name or reference), never a `#` route and
+  never a query string. Filters, group by, sort, the page and
+  open parts live in the client's state and the user's layout preferences, not in the address; a saved view
+  may be named by a path segment holding its id. The server answers every client path with the app shell (cached as decisions
+  8 "Client delivery" says); an address naming an unreadable record answers exactly like a missing one (rule 9).
+- **More view kinds to come:** today the prototype has lists, forms, the Apps page and record parts; calendar,
+  board, chart and pivot, timeline and map views come later. The view types registry (decisions 4 "Registries")
+  already takes new kinds; the reads they will need: grouped aggregates over a filter (chart, pivot), records in a
+  date range with their spans (calendar, timeline), a card's few fields per record (board), each through the one
+  access path with a statement budget.
+- **Record ahead:** the phone prototype builds the next record while a swipe settles; the record pager may read
+  the neighbour record ahead (one read, inside the screen's budget), never more than one in each direction.
+- **Debug view (last, not needed now):** an operator or developer switch that shows each field's technical name,
+  model and view id in the UI, read-only, for those with the right; it waits until the client exists.

@@ -692,6 +692,7 @@ async fn run(
     // Before anything reads it: the defaults would be fixed by the first request otherwise.
     state.set_reads(config.reads);
     state.set_idempotency(config.idempotency);
+    state.set_audit_body(config.audit.body);
     state.set_in_flight(
         inflight::InFlight::new(config.listeners.in_flight()).map_err(|e| {
             StartError::Config(config::ConfigError {

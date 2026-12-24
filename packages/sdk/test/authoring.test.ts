@@ -299,8 +299,8 @@ test("the typed registry lists every model's fields with their kinds", () => {
 const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen", "sales:order send_quote"]);
 /** Fields the privacy contract's examples added (`<model> <field>`): a sensitive field with lookup; and the sequences contract's order company, the number's scope. */
 const NEW_FIELDS: ReadonlySet<string> = new Set(["contacts:contact tax_number", "sales:order company"]);
-/** Keys the privacy contract added (decisions 7.11), `ai` only as a field's `true`, never an action's mode; and the sequences contract's `sequence` (decisions 7.17). */
-const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention", "sequence"]);
+/** Keys the privacy contract added (decisions 7.11), `ai` only as a field's `true`, never an action's mode; the sequences contract's `sequence` (decisions 7.17); and the templates contract's `capabilities.brand` (decisions 7.24). */
+const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention", "sequence", "brand" /* (used from the base brand PR, #554) */]);
 
 function comparable(m: ManifestJson): unknown {
   const json = JSON.parse(JSON.stringify(m)) as Record<string, unknown> & {
@@ -312,6 +312,10 @@ function comparable(m: ManifestJson): unknown {
   // Mail definitions are new in the mail contract; `timeline: true` now reads back as `{}`.
   delete json["mails"];
   delete json["mailboxes"];
+  // Reports, partials and patches are new in the templates contract (decisions 7.24).
+  delete json["reports"];
+  delete json["partials"];
+  delete json["patches"];
   json.access?.sort((a, b) => `${a.model} ${a.role}`.localeCompare(`${b.model} ${b.role}`));
   json.rules?.sort((a, b) => `${a.model} ${a.name}`.localeCompare(`${b.model} ${b.name}`));
   for (const model of json.models ?? []) {

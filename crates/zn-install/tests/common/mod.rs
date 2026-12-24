@@ -422,6 +422,8 @@ pub fn listings() -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
         &audit_role()?,
         zn_sql::partition::Month::now(),
     )?);
+    // Shipped data numbers its records (docs/decisions.md 7.17): the counter table.
+    out.extend(zn_sql::sequence::framework_migrations(&app)?);
     Ok(out)
 }
 

@@ -17,7 +17,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
-  - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the chatter's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
+  - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -32,7 +32,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.9 API keys, session control and password rules: keys with narrowing scopes, ending sessions, strength and an offline breached list.
   - 7.10 Tenant lifecycle and feature flags: trial to deletion with a grace period and a proven purge, the control audit record, flags with a stable percent rollout.
   - 7.11 Privacy tools: personal and sensitive fields, field encryption with an equality hash, erasure of one person across models and every copy, retention run by `zn maintain`, the AI mask.
-  - 7.12 Chatter capabilities and mail: tracked fields into history inside the update statement, the `anchor` and `rich` field kinds, the `messaging` declaration of the `mail` module, followers, notifications and the inbox, mentions, mail out with DKIM, bounces and suppressions, mail in.
+  - 7.12 Discussion capabilities and mail: tracked fields into history inside the update statement, the `anchor` and `rich` field kinds, the `messaging` declaration of the `mail` module, followers, notifications and the inbox, mentions, mail out with DKIM, bounces and suppressions, mail in.
   - 7.13 Data protection: soft delete with a trash per model (rows kept in place, live indexes partial, hidden in every statement and by the policy), batches restored in one round trip by the Undo toast, the purge job, restoring a record to an earlier version from history, point-in-time recovery and what znova guarantees after it.
   - 7.14 Automations: module triggers declared beside their method and no-code rules, events captured in the write without a read, commit or after-commit runs as the caller or a named role, loops and depth, the run log and dead letter.
   - 7.15 Webhooks: endpoints with a signing secret per endpoint rotated with an overlap, subscriptions as 7.14 rules, bodies built once as the rule's principal, deliveries as effect jobs through egress with their own retry schedule, the endpoint breaker and auto-disable, the time-partitioned log and replay; incoming webhooks out of scope.
@@ -106,7 +106,7 @@ Decision: QuickJS-ng, one JS semantics in three tiers.
 Boundary:
 
 - Records cross as columns (typed arrays, offsets for one-to-many, a validity bitmap for nulls).
-- Computes, constraints and onchange handlers are pure: they receive only the fields they declare,
+- Computes, constraints and edit handlers are pure: they receive only the fields they declare,
   prefetched by Rust in one round trip. Batch reads from logic are allowed only in actions and schedules.
 - Rust owns the transaction. Actions return write sets, and every call runs in a savepoint, which also
   gives AI dry runs.
@@ -157,7 +157,7 @@ Boundary:
   the advisory's reachable shapes to the conformance suite (`tests/conformance/advisories.rs`), and a shape that
   needs a global logic lacks (`FinalizationRegistry`, `WeakRef`, `eval`) is proven absent instead.
 - The logic contract stays engine-neutral, so switching engines is a test run, not a rewrite:
-  - plain synchronous ES2023 (no async in computes, constraints or onchange)
+  - plain synchronous ES2023 (no async in computes, constraints or edit handlers)
   - no engine globals, only our host set
   - no `Intl`: formatting and time zones come from the host
   - data crosses only as columns and JSON values
@@ -808,7 +808,7 @@ only wake a worker sooner.
   the application role. Columns: `kind` (which handler runs it), `payload` (JSON), `run_as_user` or
   `run_as_role` (one of them, or neither for a framework job), `for_user` (planned with D3, section 2.3
   "External calls in a business flow": the queuing user of a `zn.call_as` job, only beside
-  `run_as_role`, framework migration `jobs-0003-call-user`), `state` (`ready`, `running`, `done`,
+  `run_as_role`, framework migration `jobs-0004-call-user`), `state` (`ready`, `running`, `done`,
   `dead`), `attempts`, `max_attempts`, `run_at`, `lease_until`, `lease_token`, `idempotency_key`,
   `last_error`, `created_at`, `finished_at`. Its schedule state is `zn_job_schedule (tenant_id, name)`
   with the cron it was computed from and `next_at`. The statements are fixed and parameterised in
@@ -1642,7 +1642,7 @@ only wake a worker sooner.
     job row holds only the user's id, a `for_user` column beside `run_as_role` (set by the host, null
     for every other kind), never the set itself, which has no size bound (section 7.1 "No cap on a
     user's companies"; rule 18, data never capped). The column comes with the framework migration
-    `jobs-0003-call-user` (zn-jobs, section 5; rev14d): `ADD COLUMN for_user bigint`, nullable with no
+    `jobs-0004-call-user` (zn-jobs, section 5; rev14d): `ADD COLUMN for_user bigint`, nullable with no
     default (R0, metadata only), and `CHECK (for_user IS NULL OR run_as_role IS NOT NULL)` added `NOT
     VALID` (R0) and then validated (R1, a scan that blocks no writer; every existing row is null),
     built from a new typed variant of `zn_sql::ddl::Check` (which has only `MaxChars`, `OneOf` and
@@ -1894,7 +1894,7 @@ only wake a worker sooner.
     11). `ctx.after.job` (`ZN-M053`) stays separate; calls do not need it.
   - *Build order.* (1) this contract, alone; (2) one `Egress` in the server from `ZN_EGRESS_*` settings,
     with the shares wired; (3) gates G1 and G3; (4) the `zn.call` and `zn.call_as` kinds and the
-    `zn_call` table, the `for_user` column (framework migration `jobs-0003-call-user`, *Who it runs as*) and
+    `zn_call` table, the `for_user` column (framework migration `jobs-0004-call-user`, *Who it runs as*) and
     `Ctx::role_run_for` (with `Ctx::company()` as `Option<i64>`), `Check::NullUnless`, the claim's
     role check, the paged halving write-back with `Finish::Page(pages)`, the page's statement bound
     and `ZN_CALL_PAGE_UNITS` (and `zn_sql::Opening`'s comment, which says bounds above the lane's,
@@ -4242,8 +4242,11 @@ measured unless marked as a guess.
     `on`; Vue treats `onX` props as listeners anyway), no `v-html`.
   - A model without views gets generated list, form and search views.
   - Patching: another module's `.vue` file with `<patch view="sales:order_form">` and operations
-    `before / after / inside (at first | last | index) / replace / set / move / wrap / hide` (`set`
-    changes attributes only). Every
+    `add (place above | below | start | end | index) / swap / remove / set / move / wrap` (`set` changes
+    attributes only; our own words, the same as the template patches of 7.24, decided 2026-12-24 under
+    autopilot: the earlier before, after, inside, replace and hide followed another platform's words; not built
+    yet, so nothing is migrated; views also have the place `index` and the operations set, move and wrap; templates use
+    add, swap and remove only). Every
     element has an id: explicit `id="..."`, or automatic (a field's name; a repeated field is `name@1`,
     `name@2`, with a zn check warning to give it an explicit id). Targets: `id`, `name@n`, `kind:id`
     (`tab:lines`) and paths (`tab:lines > group:main > field:discount`); a positional step (`group@2`) is
@@ -5018,7 +5021,8 @@ measured unless marked as a guess.
     mail uses the codes reserved for its branch, `ZN-E300`-`E309` and `ZN-M105`-`M108`, in place of the
     design's draft E280-E289, which stay free):
     - Layout: `mail/<name>/<name>.ts` exports exactly one `mail("<module>:<name>", {...})`, beside
-      `<name>.html` and `<name>.css`, an optional `<name>.test.ts` and nothing else (ZN-M106);
+      `<name>.html` and `<name>.css`, an optional `<name>.txt` (a text part written by hand, 7.24), an
+      optional `<name>.test.ts` and nothing else (ZN-M106);
       `mailboxes.ts` exports `mailbox(...)` results (ZN-M107). A role name without a module is the
       module's own. The sandbox loads the mail files like model files and the build checks again that
       every folder gave its definition.
@@ -5027,9 +5031,11 @@ measured unless marked as a guess.
       `campaign`, paired with one and many), `to` (1 to 10 paths ending in `email` fields), optional
       `language`, `company` and `from` (`company`, the default and left out, `user` or `{ path }`),
       `replies` (`anyone` or `recipients`), `roles` (at least one), `extra` (roles that may add their
-      own addresses, transactional only), `subject` with `{path}` slots each listed in `reads`,
-      `data` (an exported function), `list` (campaign only), `expires_s` and `timeline`, and `ai`
-      (`confirm` or `never`; campaigns `never`). A mailbox holds id, label, help, model, `role` (its
+      own addresses, transactional only), `subject` (a text template with `{path}` slots, 7.24 part 3;
+      its paths need no listing), `reads` (what `data` needs), `data` (an exported function), `list` (campaign only), `expires_s` and `timeline`, and `ai`
+      (`confirm` or `never`; campaigns `never`), then `customize` (roles that may save a tenant's
+      override), `html`, `css` and `text` (the files' texts, written by the build, 7.24 "As built"). A
+      mailbox holds id, label, help, model, `role` (its
       functions run as that role, never as a user), `accept` (`anyone`, the default, `known` or
       `aligned`), `create`, `reply`, `acknowledge` (a transactional mail on the same model) and
       `writes` (sorted, at least one). `capabilities.timeline` is an object `{ post?, internal? }` of
@@ -5064,7 +5070,8 @@ measured unless marked as a guess.
       rule of 72 hours; the rule stands, because a message still undelivered after three days (a quote,
       a reset link) is stale by the time it arrives.
     - `zn check`: E300 paths (resolved as the module sees them, at most 4 steps, ending in the right
-      kind, never a secret, every subject slot read, at most 64 reads), E301 shape, E302 expiry, E303 a
+      kind, never a secret, at most 64 reads; the subject and the body are templates, ZN-E495-ZN-E499
+      since TP0), E301 shape, E302 expiry, E303 a
       model or role unknown or not visible (mails, mailboxes, timeline roles), E304 `sends`, E305
       `sends` against the AI mode, E306 mailboxes (writes stored, non-computed, non-file fields, the
       role may create, and update when `reply` is set, the acknowledgement fits), E308 (a warning: no
@@ -5239,6 +5246,11 @@ measured unless marked as a guess.
   (never the reference platform's word for them); sales vocabulary uses generic terms (lead, stage, quote, order, invoice) without
   copying another platform's field set or lifecycle (no lead-to-opportunity conversion, stage "fold" or
   "expected revenue" fields). The guard bans the giveaway terms.
+  Renamed 2026-12-24 (lead under autopilot, system review 2026-12-24b): the record's message and history panel and
+  its capability are the *discussion* (7.12), the header counts of linked records are *link counters* (design.md),
+  and the handlers that recompute form values while the user edits are *edit handlers* (distinct from the live,
+  non-stored computes a form previews). The three borrowed words are now banned; the guard's history check starts
+  after the last commit before this change, since three older squashed messages hold them.
 
 - **Base units** (lead, 2026-12-17, SDK-12). A unit category has at most one base unit: `base:unit.base`
   (a bool, false by default) marks it, the stored compute `base_of` holds the unit's category when `base`
@@ -5298,7 +5310,7 @@ one of the owner's core additions of 2026-12-20 and gets its own design with tha
 This builds on what is recorded and re-decides nothing: views as Vue single files on our components with patches
 by id (4 "Views are Vue single files"), the typed registries (4 "Registries"), the record API's pages,
 continuations and capped counts (3 "No data caps"), the one access path (rule 9), AI acting as the user (6, rule
-10) with 7.11's AI mask, the chatter capability of the mail module (its decisions entry is in a pull request not
+10) with 7.11's AI mask, the discussion capability of the mail module (its decisions entry is in a pull request not
 merged yet), and the change log and realtime plans (3 "Change log and history", 12 "Pub/Sub" and "WebSockets").
 Nothing here is built; the client does not exist yet (status "Backend milestone"). Codes `ZN-E370`-`ZN-E379` for
 `zn check` and `ZN-H730`-`ZN-H739` for the server are reserved in `docs/error-codes.md`. Settings named here are
@@ -5330,10 +5342,10 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   stay proposals under 6's rules. A screen with no assistant view gets the framework's general chip set, which
   reads only the fields the main view shows.
 - **Part kinds from modules.** The view types registry (4 "Registries") accepts part kinds a module declares, with
-  their component and their read. The mail module declares two through its chatter capability: `timeline`
+  their component and their read. The mail module declares two through its discussion capability: `timeline`
   (messages, tracked changes and notes, read by the capability's timeline read) and `activities`. The framework
   ships insights, preview and assistant and names no module's kind (rule 5); a screen offers a module's part kind
-  only on the models that kind applies to (for the chatter kinds, the models that declare the capability).
+  only on the models that kind applies to (for the discussion kinds, the models that declare the capability).
 - A screen offers every part view of its model that its modules can see (4 "Visibility"). When a kind has several
   views for the model, each is offered by its name.
 
@@ -5341,7 +5353,7 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
 
 - The main view lists, by name, which parts the screen opens with, in a `<parts>` element of `<part
   view="<module>:<name>">` entries. Each entry is an element with an id (the view's name, a repeat `name@2` with
-  the usual warning), so another module adds, moves or hides one with an ordinary patch (`inside`, `move`, `hide`),
+  the usual warning), so another module adds, moves or removes one with an ordinary patch (`add`, `move`, `remove`),
   never by rewriting one attribute that would drop another module's additions. A part view that is not listed is
   still offered in the screen's part menu; listing only decides what is open at first.
 - Each user's layout is saved on top: which parts are open, where they are docked and how large, and the main
@@ -5380,7 +5392,7 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   request, one point read (prepared, 8 "Round-trip budgets as built"), or none when the list row already holds every
   field the preview shows; while the selection moves fast (arrow keys), the preview read waits for the selection to
   rest (150 ms) and a newer selection aborts the older read; assistant no request to show its chips, then one AI
-  call per chip used (the AI runtime's own budget); timeline one request, the chatter capability's one-statement
+  call per chip used (the AI runtime's own budget); timeline one request, the discussion capability's one-statement
   timeline read.
 - No prefetch on hover, for records or for code (owner, 2026-12-22): a hover is not an intent, and every speculative
   read costs the tenant's share and the database. The only prefetch is the record pager's (part 6).
@@ -5427,7 +5439,7 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   dimensions and measures, built and backfilled by section 5's expand and backfill like any planned object. Kept
   current from writes with no extra round trip: the create, update or delete statement of the model inserts signed
   deltas into an append-only delta table through a data-modifying CTE that reads `RETURNING old.*, new.*` (Postgres
-  18), as the chatter capability's tracked history does, so no write locks a shared summary row; folded deltas are deleted by the fold in the same transaction that merges them; a fold job per tenant
+  18), as the discussion capability's tracked history does, so no write locks a shared summary row; folded deltas are deleted by the fold in the same transaction that merges them; a fold job per tenant
   (`zn.summary.fold`, the jobs lane with its fair share) merges deltas into the summary rows, and a read sums the
   summary rows and the unfolded deltas, so the answer is exact at every moment. A summary whose dimensions or measures name a field the caller cannot
   read is not used for that caller and its cards are left out, as above. **Who may read a summary**: a
@@ -5483,7 +5495,7 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   cursors; 3 "Change log and history") is the source; one relay per cell publishes `(model, ids, txid)` per tenant
   on core NATS, never field values (12 "Pub/Sub"); one socket per tab carries them, filtered through the one access
   path with visibility checked per group of sockets that share an access signature, one batched read per group and
-  batch, never per socket, and a client resumes from its last `txid` (12 "WebSockets"). The chatter capability's
+  batch, never per socket, and a client resumes from its last `txid` (12 "WebSockets"). The discussion capability's
   inbox is the feed for notifications until then (its design, in a pull request).
 - **What an open screen subscribes to.** Each open screen sends its interest on the tab's socket: a list its model
   (any change may change its page); a record its model and id, plus the models of its loaded related lists, matched
@@ -9417,7 +9429,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
   create, roles and disable); the hold release (the same transaction as today, one statement more, its budget
   restated); `zn tenant token --reset-password` (`via` `cli:<operator>`; the stderr warning stays); the
   install executor once per tenant and run (`module.install` with the module versions, in the run's last
-  transaction of that tenant). Section 7.6's secret actions write it when that slice lands. Creating and
+  transaction of that tenant). Section 7.6's secret actions write it when that slice lands. A record create
+  that keeps numbers its caller gave writes `sequence.explicit` in its commit wave (7.17 part 5, SQ1). Creating and
   deleting a tenant leave no tenant chain to write to (it does not exist yet, or no longer), so they wait for a
   control-side record, kept as a follow-up (designed in section 7.10, "The control audit record").
 - *The hold release table.* The first migration makes the monthly partitions from the oldest `released_at`
@@ -10168,7 +10181,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     body is never decompressed (F239).
 - **Sanitising SVG and rich text.** In a wrapper crate `zn-sanitize`:
   - *Rich text*: replaced by the `rich` kind of 7.12 (changed 2026-12-22 by the lead under autopilot, from the
-    review of the chatter design): a document tree checked by shape at write, never stored HTML, so there is no
+    review of the discussion design): a document tree checked by shape at write, never stored HTML, so there is no
     rich-text HTML to sanitise on any write and `ammonia` is not needed. The rule that stays from this decision:
     HTML is only ever parsed by `html5ever`, a parser that follows the HTML standard, never by one of our own,
     since parser differences are how sanitisers get bypassed. `zn-sanitize` wraps it for the two places HTML
@@ -12310,7 +12323,7 @@ against a seal per value now); field-level encryption of file bytes (7.8's encry
 messages already delivered or files already downloaded (out of any system's reach; the audit records say where
 copies went).
 
-### 7.12 Chatter capabilities and mail: design (2026-12-22, lead under autopilot; built in its own pull requests)
+### 7.12 Discussion capabilities and mail: design (2026-12-22, lead under autopilot; built in its own pull requests)
 
 The owner's brief (2026-12-22): the framework gives field tracking into history (tracked fields declared in a
 model), mail transport in and out, delivery of notifications (the change feed now, realtime later), mentions
@@ -15601,6 +15614,76 @@ counts, the measured contention, the names of the functions and settings it adde
   also excludes U+00AD, U+061C, U+180E, U+FFF9-U+FFFB and the tag characters U+E0000-U+E007F, on both sides and in
   the refused vectors. The manifest's `date` key is required in Rust as in the schema (a missing key is refused,
   `null` is the tenant's today), and the schema's `when` holds exactly one field of distinct values.
+- SQ1 (gapless numbering; builder under autopilot, 2026-12-24). `zn_sql::sequence` holds the counter table
+  (`sql-0010-sequence-counter`: `zn_sequence_counter`, FORCE RLS, `DELETE` revoked from the application role,
+  fillfactor 70, `next BETWEEN 1 AND 999999999999999999` as `zn_sequence_counter__next__ck`), the one key builder,
+  the SQL renderer, the draw statement and the date fills; the server's write path is `records/sequence.rs` with
+  the writer (`records/apply.rs`). Settled here: (1) **The draw is always the one draw statement, pipelined with
+  `COMMIT`**: every write path sends its statements one round trip at a time (insert, links, recomputes, logic
+  constraints, scope checks), so the conditions under which the draw could ride in the insert (no later statement
+  that locks) never hold yet; `key::commit` puts the draw first in the wave that carries the request key's finish
+  and `COMMIT` (or `COMMIT` alone), after every lock the write took: 1 statement and 0 round trips more for a write
+  that numbers, nothing for one that does not. A schedule page sends it as its own statement before its job
+  commits, and shipped data before its load commits (1 statement, 1 round trip each). Riding in the insert and the
+  parents' `FOR KEY SHARE` come with the wave-composed create, which can order the draw after every lock. Budgets:
+  `crates/zn-server/tests/roundtrips.rs` counts the confirm (one statement more, no round trip more) and runs the
+  order's create and update under the example's numbered `number`, at the plain field's counts (a create of an order
+  numbers nothing: the order is numbered on confirm); a create giving a number sends the draw and its
+  `sequence.explicit` record in the commit wave (two statements more, no round trip more). (2) The series key's model and field are the stable keys
+  as text, `<module>:<model stable id>` and `<declaring module>:<field stable id>`, so a rename keeps the series.
+  (3) The draw's verdicts are `ZNV07` (`zn_guard`'s pattern widened to `ZNV01`-`ZNV07`, re-created by the
+  migration): rule 0 a record to number without its date, rule 1 a kept number of another period, both
+  `ZN-S353` and answered `409 ZN-H812`. (4) A kept number is parsed in Rust (`zn_sql::sequence::kept`: the literal
+  parts exactly, the fixed-width date parts from both ends, the counter in the middle canonical, no sign, no leading
+  zero past its width); its agreement with its record's date is checked in SQL with the draw; no `LIKE` is used
+  and every literal of a format is a bound parameter, never pasted (the SQ0 review). A value that does not match
+  the format is kept as given and moves no counter. A format that shows the month under `reset: year` names its
+  period by the year, but the draw's kept-period rule compares every date part the number shows, so
+  `ORD-2612-0040` on a record dated in March 2026 is refused (`ZN-H812`): the number would read as another
+  month's. The counter holds the next number, at most 999,999,999,999,999,999, so the largest number a series
+  issues or keeps is one below; a kept number at the maximum matches the format and is refused by the draw
+  (`ZN-S351`), never taken for a value outside the format. (5) `sequence.manage` until SQ3 is the account-wide
+  administrator (the update right on the principal model not narrowed by a record rule, a signed-in user): the gate
+  of the password route, 7.9. A number given on a create by anyone else is `403 ZN-H810`. A create that keeps
+  given numbers appends one `sequence.explicit` record (7.7) after the draw in the same commit wave, by the caller
+  through `api`, about the first field's model, with per field its model, name, the records as ascending runs
+  `[first, last]` (a create of consecutive records stays two numbers long whatever its size; a record over
+  `ZN_AUDIT_BODY_BYTES` refuses the write, never truncated) and `kept`, how many given numbers match the format:
+  each raises its series' counter past it when the counter is below, and the counter rows themselves show where
+  each series stands (the record is written in the same wave as the draw, so it cannot carry the draw's answer).
+  Shipped data is trusted like the install and writes none (its `module.install` record covers the run); logic never sets a
+  numbered field (`logic.contract`, `records/ops.rs`); any update writing one is `409 ZN-H811` (also while the
+  record is unnumbered: a number is given only on a create). (6) `ZN-H812` is a guard of the single update: when it
+  writes a scope field or the date of a numbered field, the record must be unnumbered or keep every scope value and
+  its date inside the period of the new date (first to last day, so year 9999 needs no next year); a refused update
+  that still matches its read is answered `ZN-H812` (one statement more, only on the refusal). An update run that
+  writes a scope field or a series date goes op by op, where the guard answers per record. (7) The tenant's today is
+  `(now() AT TIME ZONE 'UTC')::date` in exactly one function, `zn_sql::sequence::today`, whose comment names the
+  `COALESCE` scalar subquery over `zn_tenant_locale` that replaces it when MO5 lands (7.20). (8) The planner builds
+  the unique index of a new numbered field, `<table>__<column>__uq` on `(tenant_id, scope columns, column) NULLS NOT
+  DISTINCT WHERE column IS NOT NULL`, concurrently; a field installed numbered by SQ0 has none (a development
+  or upgrade-gate database can hold one; the plan step that adds it when missing is #573). `ZN-H818` refuses a change of `kind`, `scope`,
+  `reset`, `date` or `assign`, and adding or removing `sequence`, on an installed field (the scope, date and
+  `when` fields compared by their stable keys, so a rename keeps the series and another field under an old name
+  does not). The migration's `CREATE OR REPLACE` of `zn_guard` (its verdict pattern widened to `ZNV07`) rewrites
+  the function `sql-0002-guard` made; harmless, the earlier verdicts keep their meaning. A shipped update that
+  would write a scope field or the series date of a record already numbered keeps the tenant's value (counted as
+  kept, as a value the tenant changed is), so a release never moves a numbered record into another series.
+  The upgrade gate (RO2) lists `zn_tenant_sync.sync_sha256` in `VALUE_CHANGES` under `sql-0010-sequence-counter`:
+  zn-install's data half numbers shipped records now, its sources changed, so every tenant runs it once more. (9) A `fast` field is drawn like a gapless one until SQ2 brings its blocks, which continue the same counter
+  row. Follow-ups, each named so nothing is lost: riding in the insert with the parents' `FOR KEY SHARE` (the
+  wave-composed create); MO5 swapping `today()` for the tenant's zone; import pages (3.1) drawing per page with the
+  kept values' period rule as a row error; the drawn number's `update` event for 7.14 runs (`ZN-E390`,
+  `ZN-H764`); the change log CTE in the draw; the metrics (`zn_sequence_draws_total`, `zn_sequence_refused_total`)
+  and the draw's render bench with its valgrind baseline (#557); a scope field changed by a recompute (a stored
+  formula over a scope field) is not guarded yet (#558); no AI path writes records yet, so none is refused `ZN-H810`.
+  Contention, measured once on the development machine (a debug build, Postgres 18 in `dev/compose.yaml`, another
+  build running), one series, each transaction `BEGIN`, an insert, the draw and `COMMIT` sent one after another
+  (so the counter row is held across a round trip, longer than on the server's path, where the draw rides with
+  `COMMIT`), 200 transactions per writer: 1 writer 225 per second (longest 12 ms), 4 writers 257 per second
+  (longest 516 ms), 16 writers 336 per second (longest 363 ms). One series serialises on its counter row as
+  designed; the throughput does not fall as writers grow, and separate series (another company or month) never
+  wait on each other.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -19411,9 +19494,10 @@ mail, its text part and its preview never disagree, and each writer has one esca
   the model it is rooted at, and `public="true"` puts it in the module's public surface (rule 5: other modules
   include only public partials). Base ships the ready-made blocks as public partials (`base:address`, `base:lines`,
   `base:totals`, `base:notes`, `base:signature`), not the framework, since the framework never imports a module.
-- **Patches:** `patches/<name>.html` holding `<z-patch template="<id>">` with the view patch operations on block
-  names (`before`, `after`, `inside`, `replace`, `hide`; 4 "Views"), applied over the module set in dependency order
-  like view patches, the same conflict rule included.
+- **Patches:** `patches/<name>.html` holding `<z-patch template="<id>">` with operations on block names, in our own
+  words (rule 1; TP0 "As built"): `<z-add block place="above|below|start|end">`, `<z-swap block>` and
+  `<z-remove block/>`, applied over the module set in dependency order like view patches, the same conflict rule
+  included.
 - **Tenant overrides:** a tenant changes a mail or report with the same patch language, stored in
   `zn_template_override` (part 17) and applied after the module set's patches. Reason for patches over a stored copy
   of the whole file: a module upgrade still reaches every block the tenant did not touch. An operation whose block
@@ -19426,8 +19510,9 @@ mail, its text part and its preview never disagree, and each writer has one esca
   applies, else `422 ZN-H911` names the path. Reason: an override is text other people's mails and prints carry, so
   its author must not place a field there that the author could never read; at render each reader's own rights still
   apply (part 9). A tenant holds at most `ZN_TEMPLATE_OVERRIDES_PER_TENANT` overrides (`409 ZN-H913`).
-- Every template file is in the module's contents list and hashed (7.16); the build copies it into `dist/` like the
-  other files; TypeScript never parses a template, so there is one parser.
+- Every template file is in the module's contents list and hashed (7.16); the build writes its text into
+  `dist/manifest.json` (TP0, see "As built": the manifest is the one artifact `zn check`, the registry, the install and
+  the upgrade gate carry and hash); TypeScript never parses a template, so there is one parser.
 
 **4. The template language.**
 
@@ -19507,13 +19592,18 @@ mail, its text part and its preview never disagree, and each writer has one esca
   E300 bound), and never ends at or crosses a `secret` field (`ZN-E496`); functions get arguments of their kinds;
   conditions are booleans; a loop's source is a relation or a data list; an include names a public partial of a
   module the template's module sees, bound to a `ref` of the partial's model, with no cycle and at most 4 deep
-  (`ZN-E497`); a patch names a known template and block (`ZN-E498`).
+  (`ZN-E497`); a patch names a known template and block (`ZN-E498`). A path whose first name is both a root
+  (`brand`, `recipient`, `doc`, `data`, `loop`, `more`) and a field of the scope's model is refused (`ZN-E496`), so
+  a root never silently hides a field.
 - Contract constants, not settings, since a template that passes `zn check` on one server must pass on every other
   (the reason 4 "Mail definitions" gives): `MAX_TEMPLATE_BYTES` 256 KiB per file, `MAX_TEMPLATE_NODES` 10,000,
   `MAX_TEMPLATE_DEPTH` 32, `MAX_LOOP_DEPTH` 3, `MAX_LOOP_LIMIT` 1,000, `MAX_LOOP_ROWS` 10,000 (the product along a
   chain of nested loops), `MAX_INCLUDE_DEPTH` 4, `MAX_TEMPLATE_PATHS` 256, `MAX_EXPR_NODES` 64, `MAX_CSS_BYTES`
-  64 KiB, `MAX_SUBJECT_CHARS` 250 and `MAX_FILENAME_BYTES` 200 (`ZN-E495` to `ZN-E497`). Each is tested at the limit
-  and one past it, and the SDK test reads the Rust constants.
+  64 KiB, `MAX_SUBJECT_CHARS` 250 and `MAX_FILENAME_BYTES` 200 (`ZN-E495` to `ZN-E497`); once patches apply,
+  `MAX_MERGED_DEPTH` 64 levels and `MAX_MERGED_NODES` 50,000 per template (`ZN-E498`, at the patch operation that
+  crosses); per module `MAX_TEMPLATE_FILES` 128 partials and, separately, 128 patches (`ZN-E497`, `ZN-E498`), and
+  `MAX_REPORT_ASSETS` 64 images per report (`ZN-E499`). Each is tested at the limit and one past it, and the SDK test
+  reads the Rust constants.
 - **Mail CSS** is checked too (`ZN-E495`), by an allowlist over its parsed rules, never a text scan: selectors of
   element names, classes and ids with the descendant and child combinators; properties from a fixed list (colours,
   backgrounds as colours only, fonts by family name, text, spacing, borders, sizes, alignment, `display` of `block`,
@@ -19874,6 +19964,71 @@ report run failed: a part of one row still past a worker limit, or the worker cr
 **As built.** Each build pull request records here what it settled where this design left room (measured numbers,
 the font, the OS layer, the exact statement counts, the names of the functions and settings it added), as 7.6 and 7.7
 do.
+
+- TP0 (#478), the contract:
+  - `zn-template` has no dependency: `markup` (the strict reader: no doctype, CDATA or processing instruction,
+    lowercase names, quoted unique attributes, the five named entities and numeric ones, no control, bidi or
+    noncharacter, no byte order mark; `<` is allowed inside a quoted attribute value, which is never markup), `expr`
+    (the grammar of part 4 and its 15 functions), `css` (the mail allowlist: 43 properties, `rgb`, `rgba` and
+    `var()` of the three brand variables `--z-brand-color`, `--z-brand-accent`, `--z-brand-muted` only), `url` (the
+    static link schemes `https`, `http`, `mailto`, `tel`, `cid` after the WHATWG preprocessing steps; relative and
+    protocol-relative links refused; TP2 replaces it with the `url` crate's parse), `slots`, `tree` (the allowlists
+    per output kind and the checked tree), `patch`, `types` (the typed checks against the manifest through a
+    `Schema` trait, which zn-engine's `check::templates` implements over the registry), `set` (every template of an
+    installation at once: parse, apply patches in source order, check merged trees) and `limits`.
+  - The template files travel as text inside `dist/manifest.json`: the mail's `html`, `css` and `text`, the report's
+    `layout` and `assets` (the file names of `assets/`, sorted), and top-level `partials` and `patches`
+    (`{id, source}`), all written by zn-build from the real folder (`template-files.ts`, which also refuses a file
+    over `MAX_TEMPLATE_BYTES` or `MAX_CSS_BYTES`, not UTF-8 or with a byte order mark, `ZN-E495`); a sandbox
+    reporting `partials` or `patches` is refused. Reason: `zn check`, the registry, the install and the upgrade gate
+    already read, carry and hash the manifest; separate files in `dist/` would need a second reader on each path.
+    The asset bytes are not in the manifest: TP1 reads and sniffs them (7.8) when the worker first embeds one.
+  - The text part `<name>.txt` uses the template markup of kind `text`: template elements only (`z-field`,
+    `z-block`, `z-group`, loops with `z-limit` and `z-more`), no HTML element.
+  - Patch operations are elements: `<z-patch template="<id>">` holding `<z-add place="above|below|start|end">`
+    (`place` required: next to the block, or inside it at its start or end), `<z-swap>` (in the block's place) and
+    `<z-remove/>`, each with `block="<name>"`; a patch applies to a template of a module its own module sees, in the
+    modules' dependency order. Reason for these names: our own vocabulary, rule 1 (the first names, before, after,
+    inside, replace and hide, followed another business platform's view-inheritance words too closely; renamed
+    before TP5 builds on them). None collides with an element of the template grammar. View patches (4 "Views")
+    keep their own operation names for now.
+  - Merged trees are bounded (rule 18): a template of one file is bounded by `MAX_TEMPLATE_DEPTH` and
+    `MAX_TEMPLATE_NODES`, but patches stack, so `patch::apply` keeps the merged tree's depth and node count after
+    each operation (the depth from the level of the block found plus the depth of what is added, the nodes added
+    and removed counted exactly) and refuses the operation that crosses `MAX_MERGED_DEPTH` or `MAX_MERGED_NODES`
+    (`ZN-E498` at that operation in the patch file). The rest of that patch and every later patch of the template
+    are not applied, and the template is checked no further (a partial so grown is not walked through its
+    includes either). Every walker of a merged tree (`patch`, `set`, `types`) recurses, which is safe because the
+    depth it sees is at most the bound plus one file; a test checks and drops five trees of the bound's depth
+    chained through four includes on the default 2 MiB test thread. A module ships at most `MAX_TEMPLATE_FILES`
+    partials and as many patches (zn-build and the registry; the registry reads the first ones and refuses the
+    list), and a report at most `MAX_REPORT_ASSETS` images, now checked by the registry as well as zn-build.
+  - zn-build judges a template file's size on the open file (`fstat`, opened without following a link) before it
+    reads it, like `ZN-M095`, and reads at most one byte past the limit, so a file that grows after the check (or
+    reports size 0) is still refused unread beyond it.
+  - Report classes are a fixed list until the design pass adds report CSS: `amount center heading label lead muted
+    note number right small strong subtitle title total value`. `z-columns count` is 2 to 4, `z-spacer height` 1 to
+    500 mm, `z-page margin` 0 to 100 mm.
+  - `data.*` paths are typed as any value until a data function declares its shape.
+  - A partial is checked as kind `shared` and then fitted to each includer's kind; its paths count against its own
+    `MAX_TEMPLATE_PATHS`, not the includer's. A partial whose file does not read, or rooted at no model, is reported
+    once at its file, and an include of it is not reported again.
+  - A report with `reads` and no `data` is refused (`ZN-E499`); a mail with `reads` and no `data` is not yet (the
+    existing mails' `reads` stay valid until N1 composes the read).
+  - Partial ids and the `partials/` folder use `ZN-E497`, patch ids and the `patches/` folder `ZN-E498`, the report
+    definition and folder `ZN-E499`; zn-build raises the same codes for the folders and `report(...)`.
+  - The SDK's `subjectSlots` and zn-template's `slots` read one grammar, and zn-build's asset-name rule equals
+    `tree::is_asset_name`: both are pinned by `spec/vectors/template.json`, which also holds markup cases zn-template
+    reads alone. The SDK's copies of `MAX_TEMPLATE_BYTES`, `MAX_CSS_BYTES`, `MAX_SUBJECT_CHARS`,
+    `MAX_FILENAME_BYTES`, `MAX_REPORT_ASSETS` and `MAX_TEMPLATE_FILES` (`template-limits.ts`) are compared with
+    `limits.rs` by its tests.
+  - base's public partials (`base:address` of `base:company`, `base:signature` of `base:user`) and the company's
+    `capabilities.brand` over new `logo` (file), `color` and `accent` (string, max 7) fields land in the pull request
+    after TP0, not in TP0: the upgrade gate (RO2) serves the upgraded database with the release before, whose
+    manifest reader refuses the keys `partials` and `brand` it does not know (`ZN-M079`), so a module may use a new
+    manifest key only one release after the reader that knows it. `base:lines`, `base:totals` and `base:notes` wait
+    for a base model to root at. The spec example `base` ships `base:address`, which the example report
+    `sales:quotation` includes (the examples are not installed by the gate).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

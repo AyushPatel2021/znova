@@ -4,7 +4,7 @@
 use zn_engine::manifest::{Constraint, Model};
 use zn_engine::physical::{FieldKey, ModelKey, ObjectKind, object_name};
 use zn_sql::Ident;
-use zn_sql::ddl::{DdlOp, Index, TENANT_COLUMN};
+use zn_sql::ddl::{DdlOp, Index, IndexFilter, PartialIndex, TENANT_COLUMN};
 
 use crate::code;
 use crate::column::{Storage, storage};
@@ -207,4 +207,74 @@ fn resolve(
                 .flatten()
         })
         .collect()
+}
+
+// ── gapless numbering | docs/decisions.md 7.17 part 4 ──
+impl Planner<'_> {
+    /// The unique index of every new numbered field: `(tenant_id, scope columns..., column)
+    /// NULLS NOT DISTINCT WHERE column IS NOT NULL`, built concurrently, whole through the trash. A
+    /// field installed numbered keeps the index it was installed with; gaining or losing a sequence
+    /// on an installed field is refused (`ZN-H818`, `diff.rs`).
+    pub(crate) fn sequences(&mut self) {
+        let fields: Vec<_> = self
+            .new
+            .fields
+            .iter()
+            .filter(|(key, e)| e.field.sequence.is_some() && !self.old.fields.contains_key(*key))
+            .map(|(k, e)| (k.clone(), e.clone()))
+            .collect();
+        for (key, entry) in fields {
+            let Some(seq) = &entry.field.sequence else {
+                continue;
+            };
+            let (Some(table), Some(col)) = (
+                self.tables.get(&key.model).cloned(),
+                self.columns.get(&key).cloned(),
+            ) else {
+                continue;
+            };
+            let at = format!("{}/sequence", entry.pointer);
+            let scope: Option<Vec<Ident>> = seq
+                .scope
+                .iter()
+                .map(|name| {
+                    self.new
+                        .fields_of(&key.model)
+                        .find(|(_, e)| e.field.name == *name)
+                        .and_then(|(k, _)| self.columns.get(k).cloned())
+                })
+                .collect();
+            // A scope field without a column is the check's finding (`ZN-E433`), never planned.
+            let Some(scope) = scope else {
+                continue;
+            };
+            let module = key.declared_by.clone();
+            let resolved = object_name(&table, col.as_str(), ObjectKind::Unique);
+            let Some(name) = self.ident(resolved, &module, &at, "sequence index") else {
+                continue;
+            };
+            let Some(tenant) = self.ident(Ident::new(TENANT_COLUMN), &module, &at, "tenant column")
+            else {
+                continue;
+            };
+            let subject = format!("the numbers of {}", entry.field.name);
+            if !self.take_relation(&name, subject.clone(), &module, &at) {
+                continue;
+            }
+            let mut columns = vec![tenant];
+            columns.extend(scope);
+            columns.push(col.clone());
+            let op = DdlOp::CreatePartialIndex(PartialIndex {
+                index: Index {
+                    name,
+                    table: table.clone(),
+                    columns,
+                    unique: true,
+                    desc_nulls_last: Vec::new(),
+                },
+                filter: IndexFilter::Numbered { column: col },
+            });
+            self.step(Stage::Index, &table, op, &subject, "new numbered field");
+        }
+    }
 }
