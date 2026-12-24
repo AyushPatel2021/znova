@@ -365,7 +365,7 @@ znova/
                                   its lease), schedule `tick` (a firing skipped while its kind is pending),
                                   admission per tenant (`Admit`: a suspended one gets framework work
                                   only), a shutdown grace, the queue migration, the framework sweep
-                                  and `purge`; all SQL in `zn_sql::queue`; job slots on `zn-fair`
+                                  (`sweep.rs`: `SweepConfig`, `Swept`, `sweep_parts`, `purge_page`); all SQL in `zn_sql::queue`; job slots on `zn-fair`
                                   (one per writer, a share per tenant), the continuous loop in
                                   `serve.rs` (`Due` listing, round robin, visit bounds, jobs cut at
                                   shutdown released), spread firings (`tick_spread`, `offset`), the
@@ -1145,6 +1145,14 @@ ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
 ZN_JOBS_BURY_PAGE 1000 (1..10000; jobs
 whose lease ran out on their last attempt
 one lease buries, later leases the rest);
+the framework sweep, decisions 2.3 "The
+session sweep": ZN_JOBS_KEEP_DONE_H 168
+(24..8760; hours a done job is kept),
+ZN_JOBS_KEEP_DEAD_H 720 (24..8760; hours a
+dead job is kept; a kept job's enqueue
+idempotency key stays taken), ZN_JOBS_SWEEP_PAGE 1000
+(100..10000; rows one sweep job deletes per
+part, a full page enqueues a follow-up);
 job metrics, decisions 8 "Job and sandbox
 metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
 kinds labelled by name, the rest other),

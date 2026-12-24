@@ -32,6 +32,7 @@ pub fn quick() -> zn_jobs::Config {
         effects_per_tenant: None,
         metric_kinds: zn_jobs::DEFAULT_METRIC_KINDS,
         bury_page: zn_jobs::BURY_PAGE,
+        sweep: zn_jobs::SweepConfig::default(),
     }
 }
 
