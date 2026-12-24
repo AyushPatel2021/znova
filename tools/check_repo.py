@@ -256,6 +256,10 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
     # so `read` gives it exactly as before.
     INDEX_TEXT[cwd] = {p: t for p, t in read_many(files, cwd).items() if t and "\ufffd" not in t}
     try:
+        # The checks below parse the manifests: a broken one is named here instead of ending in a traceback.
+        broken = check_manifests(files, cwd)
+        if broken:
+            return broken
         return (check_config(files, cwd) + check_docs(files, cwd, staged, base) + check_unsafe(files, cwd)
                 + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
                 + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
@@ -3077,20 +3081,38 @@ def dependency_tables(manifest: dict) -> list[dict]:
     return [s.get(k, {}) for s in scopes for k in ("dependencies", "dev-dependencies", "build-dependencies")]
 
 
+def real_name(key: str, spec: object, shared: dict) -> str:
+    """The crate a dependency entry names: its `package`, else the inherited workspace entry's, else its key."""
+    spec = spec if isinstance(spec, dict) else {}
+    base = shared.get(key) if spec.get("workspace") else None
+    return spec.get("package") or (base.get("package") if isinstance(base, dict) else None) or key
+
+
+def check_manifests(files: list[str], cwd: Path) -> list[str]:
+    errors: list[str] = []
+    for f in ["Cargo.toml", *(f for f in files if f.endswith("/Cargo.toml"))]:
+        parsed_toml(f, cwd, "manifest", errors)
+    return errors
+
+
 def check_test_util(files: list[str], cwd: Path) -> list[str]:
+    errors: list[str] = []
+    root = parsed_toml("Cargo.toml", cwd, "test-util", errors)
+    if root is None:
+        return errors
+    shared = root.get("workspace", {}).get("dependencies", {})
     crates, _ = rust_crates(files, cwd)
-    errors = []
     for path in ["Cargo.toml", *(f"{d}/Cargo.toml" for d in sorted(crates))]:
-        manifest = tomllib.loads(read(path, cwd) or "")
-        tables = [*dependency_tables(manifest), manifest.get("workspace", {}).get("dependencies", {})]
+        manifest = root if path == "Cargo.toml" else parsed_toml(path, cwd, "test-util", errors)
+        if manifest is None:
+            continue
         names = {"tokio"}
         on = False
-        for table in tables:
+        for table in [*dependency_tables(manifest), manifest.get("workspace", {}).get("dependencies", {})]:
             for key, spec in table.items():
-                if isinstance(spec, dict) and spec.get("package", key) == "tokio":
+                if real_name(key, spec, shared) == "tokio":
                     names.add(key)
-                if key in names and isinstance(spec, dict):
-                    on = on or "test-util" in spec.get("features", [])
+                    on = on or (isinstance(spec, dict) and "test-util" in spec.get("features", []))
         wanted = {f"{name}{mark}/test-util" for name in names for mark in ("", "?")}
         on = on or any(wanted & set(values) for values in manifest.get("features", {}).values())
         if on:
@@ -3102,13 +3124,15 @@ def test_util_self_test() -> None:
     bad = {"a": '[dev-dependencies]\ntokio = { version = "1", features = ["test-util"] }\n',
            "b": '[target.x.dependencies]\nrt = { package = "tokio", version = "1", features = ["test-util"] }\n',
            "c": '[features]\nfast = ["tokio?/test-util"]\n',
-           "d": '[build-dependencies.tokio]\nworkspace = true\nfeatures = ["test-util"]\n'}
+           "d": '[build-dependencies.tokio]\nworkspace = true\nfeatures = ["test-util"]\n',
+           "da": '[dev-dependencies]\nrt = { workspace = true, features = ["test-util"] }\n'}
     good = {"e": '[dev-dependencies]\ntokio = { workspace = true, features = ["macros"] }\n'
                  '# never test-util\nother = { version = "1", features = ["test-util"] }\n'}
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         git("init", "-q", cwd=root)
-        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\n'
+                                         'rt = { package = "tokio", version = "1" }\n')
         for name, body in {**bad, **good}.items():
             (root / f"crates/{name}").mkdir(parents=True)
             (root / f"crates/{name}/Cargo.toml").write_text(body)
@@ -3120,24 +3144,53 @@ def test_util_self_test() -> None:
                                          'tokio = { version = "1", features = ["test-util"] }\n')
         git("add", "Cargo.toml", cwd=root)
         assert f"Cargo.toml: {TEST_UTIL}" in check_test_util(files, root)
+        # A broken or missing manifest is a named error, never clean and never a traceback.
+        for path in ("crates/e/Cargo.toml", "Cargo.toml"):
+            (root / path).write_text("[broken\n")
+            git("add", path, cwd=root)
+            found = check_test_util(files, root)
+            assert any(e.startswith(f"{path}: does not parse as TOML") for e in found), found
+            found = run(root, staged=False)
+            assert any(e.startswith(f"{path}: does not parse as TOML") for e in found), found
+        git("rm", "-q", "-f", "--cached", "Cargo.toml", cwd=root)
+        found = check_test_util(files, root)
+        assert found and found[0].startswith("Cargo.toml: missing from the index"), found
 
 
 # A manifest's dependency change staged without its Cargo.lock change leaves the pull request with a lock that no
 # longer matches (CI builds with the committed one). So each workspace member's `dependencies` in the index's
 # Cargo.lock names exactly the crates its manifest declares (an optional one may be absent). A change of version or
 # features alone is not seen here.
+def workspace_members(files: list[str], cwd: Path, workspace: dict) -> list[str]:
+    """The directories `[workspace]` members names, less the excluded ones (a literal member beats an exclude, as
+    in Cargo)."""
+    manifests = [f.rsplit("/", 1)[0] for f in files if f.endswith("/Cargo.toml")]
+    members = [m.rstrip("/") for m in workspace.get("members", [])]
+    patterns = [re.escape(m).replace(r"\*", "[^/]*").replace(r"\?", "[^/]") for m in members]
+
+    def under(path: str, entries: list[str]) -> bool:
+        return any(path == e or path.startswith(f"{e}/") for e in entries)
+
+    excluded = [e.rstrip("/") for e in workspace.get("exclude", [])]
+    return sorted(d for d in manifests if any(re.fullmatch(p, d) for p in patterns)
+                  and (under(d, members) or not under(d, excluded)))
+
+
 def check_lock_members(files: list[str], cwd: Path) -> list[str]:
-    crates, _ = rust_crates(files, cwd)
     errors: list[str] = []
+    root = parsed_toml("Cargo.toml", cwd, "lock", errors)
     lock = parsed_toml("Cargo.lock", cwd, "lock", errors)
-    if lock is None:
+    if root is None or lock is None:
         return errors
     locked = {p.get("name"): {d.split()[0] for d in p.get("dependencies", [])}
               for p in lock.get("package", []) if "source" not in p}
-    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
-    for d in sorted(crates):
+    workspace = root.get("workspace", {})
+    shared = workspace.get("dependencies", {})
+    for d in workspace_members(files, cwd, workspace):
         path = f"{d}/Cargo.toml"
-        manifest = tomllib.loads(read(path, cwd) or "")
+        manifest = parsed_toml(path, cwd, "lock", errors)
+        if manifest is None:
+            continue
         name = manifest.get("package", {}).get("name")
         if name not in locked:
             errors.append(f"{path}: Cargo.lock has no package {name!r}: stage Cargo.lock with the manifest")
@@ -3145,10 +3198,8 @@ def check_lock_members(files: list[str], cwd: Path) -> list[str]:
         required, optional = set(), set()
         for table in dependency_tables(manifest):
             for key, spec in table.items():
-                spec = spec if isinstance(spec, dict) else {}
-                base = shared.get(key) if spec.get("workspace") else None
-                real = spec.get("package") or (base.get("package") if isinstance(base, dict) else None) or key
-                (optional if spec.get("optional") else required).add(real)
+                is_optional = isinstance(spec, dict) and spec.get("optional")
+                (optional if is_optional else required).add(real_name(key, spec, shared))
         for dep in sorted(required - locked[name]):
             errors.append(f"{path}: {dep} is not in {name}'s Cargo.lock dependencies: stage Cargo.lock with "
                           "the manifest")
@@ -3185,14 +3236,39 @@ def lock_members_self_test() -> None:
         assert check_lock_members(files, root) == found
         git("add", "Cargo.lock", cwd=root)
         assert check_lock_members(files, root) == []
-        git("rm", "-q", "--cached", "Cargo.lock", cwd=root)
-        assert check_lock_members(files, root), "a missing Cargo.lock must fail"
+        # Only workspace members: an excluded crate the lock does not know is ignored, unless named literally.
+        (root / "crates/x").mkdir()
+        (root / "crates/x/Cargo.toml").write_text('[package]\nname = "x"\n')
+        manifest = (root / "Cargo.toml").read_text()
+        (root / "Cargo.toml").write_text(manifest.replace('["crates/*"]', '["crates/*"]\nexclude = ["crates/x"]'))
+        git("add", ".", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        assert check_lock_members(files, root) == [], check_lock_members(files, root)
+        (root / "Cargo.toml").write_text(manifest.replace('["crates/*"]',
+                                                          '["crates/*", "crates/x"]\nexclude = ["crates/x"]'))
+        git("add", "Cargo.toml", cwd=root)
+        assert any("no package 'x'" in e for e in check_lock_members(files, root))
+        (root / "Cargo.toml").write_text(manifest)
+        git("rm", "-q", "-r", "-f", "crates/x", cwd=root)
+        git("add", "Cargo.toml", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        # Fails closed: a broken member or root manifest, a missing Cargo.lock.
+        for path in ("crates/b/Cargo.toml", "Cargo.toml"):
+            (root / path).write_text("[broken\n")
+            git("add", path, cwd=root)
+            found = check_lock_members(files, root)
+            assert any(e.startswith(f"{path}: does not parse as TOML") for e in found), found
+        git("rm", "-q", "-f", "--cached", "Cargo.lock", cwd=root)
+        found = check_lock_members(files, root)
+        assert any(e.startswith("Cargo.lock: missing from the index") for e in found), found
 
 
 # Parallel branches each take "the next free" error code from the same main, so two can register one code; when the
 # rows merge without a text conflict the code means two things. One code, one row of docs/error-codes.md.
 def check_code_rows(files: list[str], cwd: Path) -> list[str]:
-    text = read("docs/error-codes.md", cwd) or ""
+    text = read("docs/error-codes.md", cwd)
+    if text is None:
+        return ["docs/error-codes.md: missing from the index, so the error code gate cannot run"]
     first: dict[str, int] = {}
     errors = []
     for m in UNRAISED_ROW.finditer(text):
@@ -3214,6 +3290,9 @@ def code_rows_self_test() -> None:
         git("add", ".", cwd=root)
         found = check_code_rows([], root)
         assert found == ["docs/error-codes.md:5: ZN-E101 already has a row on line 1: take a free code"], found
+        git("rm", "-q", "-f", "--cached", "docs/error-codes.md", cwd=root)
+        found = check_code_rows([], root)
+        assert found == ["docs/error-codes.md: missing from the index, so the error code gate cannot run"], found
 
 
 if __name__ == "__main__":
