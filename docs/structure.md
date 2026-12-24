@@ -1574,6 +1574,20 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `CLOCK_BOUND_OPEN` the bounds from before the gate, each classed as a timeout proof or a speed assert (#612).
   An entry is a function, the count of bounds it holds and a reason: one more is refused, one fewer is stale.
   With `--base`, a `CLOCK_BOUND_OPEN` key or count that the base commit did not have fails: the list only shrinks.
+- RO6 gates of 2026-12-25 in `check_repo.py`, each reading the index: password literals
+  (`check_password_literals`: a name holding `password` or `passwd` next to a string literal, or the path of the
+  system's account or shadow file, in any tracked file, and in `.yml`, `.sh`, `.env` files and hooks an
+  unquoted value too; an external scanner fails a pull request on either for
+  good, so only a new branch clears it. An interpolated value passes. `PASSWORD_ALLOWED` holds the older lines as
+  a count per file with its reason, a count above or below what the file holds fails, and with `--base` a new key
+  or a higher count fails, #617), unchecked pipes
+  (`check_unchecked_pipes`: in a workflow `run:` script, a tracked `.sh` file or a hook, a pipe from `cargo`,
+  `pnpm`, `node`, `python`, `zn` or a repository tool needs `set -o pipefail` earlier in that script, else a failed
+  check reads as success; a step's `shell: bash` is not read, so write the `set` line) and session signals
+  (`check_backend_signals`: `pg_terminate_backend` or `pg_cancel_backend` directly after `WHERE`, `AND` or `OR`,
+  since SQL may run it before the filters beside it). Also bench baselines (`check_bench_baselines`: every
+  entry of `tools/bench-baselines.json` has a number for `ir` and `blocks`, so a null left for CI to fill fails
+  at commit, not in the perf job).
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
