@@ -15,6 +15,9 @@
 //! POST   /api/v1/models/{model}/records/{id}/password  {password}
 //! POST   /api/v1/models/{model}/actions/{name}         {ids?, args?}
 //! POST   /api/v1/models/{model}/records/{id}/related/{field}  {fields?, limit?, after?}
+//! POST   /api/v1/audit/search                 {kind?, actor?, subject?, from?, to?, limit?,
+//!                                              after?, count?}
+//! POST   /api/v1/audit/count                  {kind?, actor?, subject?, from?, to?, exact?}
 //! ```
 //!
 //! No route refuses or cuts data for its size (`docs/decisions.md` section 3 "No data caps"): reads
@@ -46,6 +49,9 @@ pub use json::undercounted;
 
 // Appended: `Idempotency-Key` (request keys).
 pub mod key;
+
+// Appended: the audit log's read model (docs/decisions.md 7.7 "Reading").
+mod audit;
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -98,6 +104,8 @@ pub fn routes() -> Router<AppState> {
             "/models/{model}/records/{id}/related/{field}",
             post(related::page),
         )
+        .route("/audit/search", post(audit::search))
+        .route("/audit/count", post(audit::count))
 }
 
 /// A name this crate builds; an error only if a framework invariant broke.

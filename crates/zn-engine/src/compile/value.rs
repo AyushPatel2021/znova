@@ -115,7 +115,7 @@ pub(crate) fn is_decimal(s: &str) -> bool {
 }
 
 /// RFC 3339 instant: `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)`.
-pub(crate) fn is_timestamp(s: &str) -> bool {
+pub fn is_timestamp(s: &str) -> bool {
     let (Some(day), Some(rest)) = (s.get(..10), s.get(10..)) else {
         return false;
     };

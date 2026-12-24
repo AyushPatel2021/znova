@@ -45,6 +45,8 @@ const LOGIN: &str = "POST /auth/login";
 const LIVE: &str = "GET /health/live";
 const READY: &str = "GET /health/ready";
 const UPLOAD: &str = "POST /files";
+const AUDIT_SEARCH: &str = "POST /audit/search";
+const AUDIT_COUNT: &str = "POST /audit/count";
 
 /// One measured call.
 struct Case {
@@ -653,7 +655,8 @@ fn every_route_has_a_budget() -> Result {
         .chain(paging_cases(1, &json!("x"), &json!("x"), &json!("x")))
         .chain(health_cases())
         .chain(signed_cases("cookie"))
-        .chain(upload_cases());
+        .chain(upload_cases())
+        .chain(audit_cases());
     let cases: Vec<Case> = cases.collect();
     if let Some(c) = cases.iter().find(|c| !exercises(c)) {
         let (what, route) = (c.what, c.route);
@@ -788,6 +791,13 @@ const CELLS: &[(&str, Cells, &str)] = &[
         Cells::At(6),
         "the file: id, name, previews (none yet), size, state and type",
     ),
+    (
+        AUDIT_SEARCH,
+        Cells::At(70_003),
+        "limit (<= ZN_PAGE_MAX, at most 10,000) x 7 (seq, at, kind, actor, via, subject, detail) \
+         + count, capped and more, the page also cut where its bytes pass ZN_ANSWER_BYTES",
+    ),
+    (AUDIT_COUNT, Cells::At(2), "the count and capped"),
 ];
 
 /// Whether `case` sends what its `route` names: the same method, and a path (under `/api/v1` unless
@@ -1687,4 +1697,59 @@ fn a_write_that_attaches_a_file_costs_one_statement_and_no_round_trip() -> Resul
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
     })?
+}
+
+// ── the audit log's read model (docs/decisions.md 7.7 "Reading") ──
+
+/// A search with its capped count and a count, as the account-wide administrator Mia: one
+/// statement each; as Alice, who lacks `audit.read`: refused before any database work.
+fn audit_cases() -> Vec<Case> {
+    let case = |what, route, budget, path: &str, user: &str, body: Json, want| Case {
+        what,
+        route,
+        budget,
+        method: Method::POST,
+        path: api(path),
+        user: user.to_owned(),
+        body: Some(body),
+        want,
+    };
+    vec![
+        case(
+            "an audit page with its count",
+            AUDIT_SEARCH,
+            budget(1, 1),
+            "/audit/search",
+            MIA,
+            json!({ "kind": "password.reset", "count": true }),
+            StatusCode::OK,
+        ),
+        case(
+            "an exact audit count",
+            AUDIT_COUNT,
+            budget(1, 1),
+            "/audit/count",
+            MIA,
+            json!({ "exact": true }),
+            StatusCode::OK,
+        ),
+        case(
+            "an audit page without audit.read",
+            AUDIT_SEARCH,
+            budget(0, 0),
+            "/audit/search",
+            ALICE,
+            json!({}),
+            StatusCode::NOT_FOUND,
+        ),
+    ]
+}
+
+#[test]
+fn the_audit_read_stays_within_its_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        run(&s, &audit_cases(), false).await?;
+        Ok(())
+    })
 }
