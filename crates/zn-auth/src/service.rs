@@ -4,6 +4,8 @@
 
 mod login;
 
+pub use login::SignInStats;
+
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -104,6 +106,11 @@ struct Inner<S: PrincipalSource> {
     breached: Breached,
     /// The sign-in lookups' last logged state, so a failing list warns once, not per sign-in.
     sign_in_lookups: LookupState,
+    /// Failed sign-ins answered `ZN-A501` whose count could not be written ([`login`]).
+    uncounted: login::Uncounted,
+    /// Compare-and-swap rounds of a failure count; a test sets 0 to force `ZN-A515`.
+    #[cfg(test)]
+    cas_tries: std::sync::atomic::AtomicUsize,
 }
 
 /// Whose allowance a session lookup spends when it finds no session.
@@ -172,6 +179,9 @@ impl<S: PrincipalSource> Auth<S> {
                 lookups,
                 breached,
                 sign_in_lookups: LookupState::default(),
+                uncounted: login::Uncounted::default(),
+                #[cfg(test)]
+                cas_tries: std::sync::atomic::AtomicUsize::new(store::CAS_TRIES),
             }),
         })
     }

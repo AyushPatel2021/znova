@@ -12,6 +12,8 @@
 //! - [`store`]: set, list and delete a tenant's secrets, and the start's key check ([`store::Keys`]).
 //! - [`limits`]: the settings (`ZN_KEY_FILE`, `ZN_KEY_VERSION`, `ZN_SECRET_*`).
 //!
+//! - [`checked`]: the one checked open of a file holding a secret (the key file, the operator
+//!   listener's token file).
 //! - [`attach`]: what a call job's claim fetches and what its perform hands egress; egress opens a
 //!   secret only right before a hop's connection, for one of its bound origins (slice 2).
 //!
@@ -28,6 +30,8 @@ pub mod rules;
 pub mod store;
 // ── egress attaches secrets | decisions 7.6 slice 2 ──
 pub mod attach;
+// ── one checked open for secret files (the key file, the metrics token file) ──
+pub mod checked;
 
 pub use cipher::Plain;
 pub use error::SecretError;

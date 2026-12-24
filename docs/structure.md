@@ -119,7 +119,12 @@ znova/
                                   `tests/password_log.rs`); `metrics`: the operator listener
                                   (`ZN_METRICS_ADDR`, `GET /metrics`, bearer token, rate, one scrape
                                   at a time) and every `stats()` read at scrape; `logging` also
-                                  `start` (JSON or text through the log queue) and `request`; benches
+                                  `start` (JSON or text through the log queue), `request` and
+                                  `panic_hook` (a panic logs `ZN-H499`, its thread and location,
+                                  never its message; both binaries install it); `harden::caught`
+                                  (a panicking handler answers `500 ZN-H499`, or `503 ZN-H455`
+                                  after its `COMMIT` was sent, `harden::panicked`;
+                                  `tests/panics.rs`, its own binary for the process-wide hook); benches
                                   `line` (the request line) and `layer` (observation around a stub
                                   router) for `tools/bench.py`; `listener`: both listeners' accept
                                   loop on hyper's HTTP/1 server connection (connection slots, the
@@ -203,6 +208,11 @@ znova/
                                   LOCKED`, idempotent enqueue, the tick lock, purge), `meter`
                                   (statements, syncs and round trips per task; feature `meter`, tests only),
                                   `tls` (rustls connector; `sslmode`, `sslrootcert`, decisions 7.3);
+                                  `task` (`task::stopped`: the fixed text of a joined task that
+                                  panicked or was cancelled, used by every crate that joins one, so
+                                  a panic's payload never reaches an error or a log line; here
+                                  beside `block_on`, as the one runtime helper every such crate
+                                  already depends on);
                                   formula computes (`query::Expr`, `Recompute`, `computed` on
                                   `Insert`/`Update`) rendered in `render/expr.rs`, unit tests in
                                   `render/tests/expr.rs`, live digits and tenant isolation in
@@ -419,7 +429,10 @@ znova/
                                   token; unit tests in `cache/tests.rs`), the hash pool's per-tenant share on
                                   `zn-fair` (`password.rs`; `tests/fairness.rs`); later passkeys,
                                   OAuth 2.1 server, API keys
-    zn-secret/                  ● stored secrets (decisions 7.6): `keys` (the key file `ZN_KEY_FILE`
+    zn-secret/                  ● stored secrets (decisions 7.6): `checked` (the one checked open of a
+                                  file holding a secret: regular file or a link to one, a nonblocking
+                                  open, owner and mode checked on the open file; `ZN_KEY_FILE` and
+                                  zn-server's `ZN_METRICS_TOKEN_FILE`), `keys` (the key file `ZN_KEY_FILE`
                                   checked on the open file, `keygen`, the `Wrapper` trait, data keys),
                                   `cipher` (AES-256-GCM-SIV through aws-lc-rs, the format, `wipe`,
                                   `Plain`), `binding` (labelled length-prefixed associated data),
@@ -1036,7 +1049,8 @@ ZN_ADMIN_DATABASE_URL refuses the start,
 ZN-H503; zn migrate needs it, ZN-C720),
 ZN_KEY_FILE (unset: secrets refused, ZN-G840,
 the server still starts; a bad file refuses
-the start, ZN-G841 to ZN-G845; a wrong key
+the start, ZN-G841 to ZN-G845, through the
+one checked open zn_secret::checked; a wrong key
 refuses every secret use, ZN-G846),
 ZN_KEY_VERSION 1, ZN_SECRET_MAX_BYTES 8192
 (1..65536), ZN_SECRET_ORIGINS 16 (1..256),
@@ -1211,7 +1225,9 @@ ZN_LOG_REQUESTS all|slow|errors|off,
 ZN_LOG_SLOW_MS 500, ZN_LOG_QUEUE 8192,
 ZN_LOG_QUEUE_BYTES 4194304, ZN_METRICS_ADDR
 (unset: no operator listener),
-ZN_METRICS_TOKEN_FILE (required off loopback; mode 600 or 640, others never read it),
+ZN_METRICS_TOKEN_FILE (required off loopback; a regular file or a link to one, owned by
+the server's user or root, mode 600 or 640, others never read it; the checked open of
+ZN_KEY_FILE, zn_secret::checked, so a FIFO never hangs the start; ZN-H430),
 ZN_METRICS_PER_SECOND 10,
 ZN_METRICS_TIMEOUT_MS 5000,
 ZN_TRACE_TRUST_PARENT false;
@@ -1597,12 +1613,15 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
   `upgrade` takes the release before's (the first parent) from that cache after checking its stamp, else builds it.
   `upgrade_gate.py gate` then seeds `spec/upgrade/seed.json` and the fixture module `spec/upgrade/fixture/` through
-  the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`), both releases serve (the held
+  the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
+  may move on any release; a module whose manifest changed may move `MODULE_UPGRADE`'s columns, the audit head only
+  of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held), both releases serve (the held
   tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
   schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
   ones no path of the old release can write). Its `--self-test` (the `repo` job) proves each check fails on a
-  changed value, a lost row, a changed hold, a touched held tenant, a second run that did work and a schema
-  difference; `seed-check` (same job) fails a seed naming a model or field the head lacks and a compiled-in file
+  changed value, a lost row, a changed hold, a touched held tenant, a module upgrade's bookkeeping outside an
+  upgraded module or tenant, without its one record per tenant or with an audit head that moved past its records, a
+  manifest that only changed its spacing, a second run that did work and a schema difference; `seed-check` (same job) fails a seed naming a model or field the head lacks and a compiled-in file
   outside the cache inputs. `check_repo.py` fails a Rust file outside `PATHS` that builds framework migration steps.
   Run it locally with two binaries and a checkout of the release before:
   `python3 tools/upgrade_gate.py gate --old-zn <bin> --new-zn <bin> --old-tree <dir> --work <dir>

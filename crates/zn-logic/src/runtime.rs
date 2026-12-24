@@ -269,7 +269,12 @@ impl Runtime {
             this.install(&name)
         })
         .await
-        .map_err(|e| LogicError::new(LogicCode::Unavailable, format!("loading the module: {e}")))?
+        .map_err(|e| {
+            LogicError::new(
+                LogicCode::Unavailable,
+                format!("loading the module: {}", zn_sql::task::stopped(&e)),
+            )
+        })?
     }
 
     /// Installs `module`'s bytecode in the pool for every tenant and records the outcome. Blocking.

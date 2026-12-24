@@ -15,8 +15,8 @@ use zn_sql::Db;
 use zn_sql::query::{Cond, Insert, Select, TableRef, TenantId, Update, Value};
 
 use super::{
-    CAS_TRIES, Credential, col, credential_by_login, eq, finish, instant, int,
-    is_foreign_key_violation, is_unique_violation, ts, update_credential,
+    Credential, col, credential_by_login, eq, finish, instant, int, is_foreign_key_violation,
+    is_unique_violation, ts, update_credential,
 };
 use crate::error::AuthError;
 use crate::schema::Names;
@@ -150,15 +150,17 @@ pub(crate) fn next_backstop(
     (count, since, lock)
 }
 
-/// Counts one failed sign-in of `cred` from `prefix` against both counters.
+/// Counts one failed sign-in of `cred` from `prefix` against both counters, each compare-and-swap
+/// given up after `tries` rounds ([`super::CAS_TRIES`] outside tests).
 pub(crate) async fn record_failure(
     db: &Db,
     n: &Names,
     cred: &Credential,
     failure: Failure<'_>,
+    tries: usize,
 ) -> Result<(), AuthError> {
-    record_network(db, n, cred.user, failure, CAS_TRIES).await?;
-    record_backstop(db, n, cred, failure, CAS_TRIES).await
+    record_network(db, n, cred.user, failure, tries).await?;
+    record_backstop(db, n, cred, failure, tries).await
 }
 
 /// The per-network counter: insert the first failure, compare-and-swap the next ones.

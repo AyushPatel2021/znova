@@ -280,7 +280,12 @@ impl Executor {
         let all = modules.to_vec();
         let bundles = tokio::task::spawn_blocking(move || check_bundles(&all))
             .await
-            .map_err(|e| InstallError::Record(format!("checking the logic bundles: {e}")))??;
+            .map_err(|e| {
+                InstallError::Record(format!(
+                    "checking the logic bundles: {}",
+                    zn_sql::task::stopped(&e)
+                ))
+            })??;
         let mut raw = Vec::new();
         for module in modules {
             raw.extend(shipped::read(module)?);
@@ -654,7 +659,12 @@ async fn runtime(
     }
     let built = tokio::task::spawn_blocking(move || Runtime::new(pool, &registry, &bundles))
         .await
-        .map_err(|e| InstallError::Record(format!("compiling the logic bundles: {e}")))?;
+        .map_err(|e| {
+            InstallError::Record(format!(
+                "compiling the logic bundles: {}",
+                zn_sql::task::stopped(&e)
+            ))
+        })?;
     Ok(built?)
 }
 

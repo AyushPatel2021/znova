@@ -81,3 +81,7 @@ codegen-units = 1
 opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
+# QuickJS's C code (its cc build script reads OPT_LEVEL) runs module logic: unoptimised, a test that
+# evaluates many records takes a minute.
+[profile.dev.package.rquickjs-sys]
+opt-level = 3

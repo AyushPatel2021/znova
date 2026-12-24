@@ -6698,8 +6698,8 @@ needs them); API gateway (the new route joins `zn-server` like every route).
     must hold rows before the upgrade starts, in both framework tenants, or for the two hold tables in the held tenant
     (the pattern of zn-auth's isolation `TABLES`, but read from the database so a new table cannot be missed); a table
     no path of the release before can write is listed in `UNSEEDED` with its reason.
-  - *What is compared.* Five checks, each failing the job with a named reason. Four allowlists in
-    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UNSEEDED`) follow the rules of the other
+  - *What is compared.* Five checks, each failing the job with a named reason. Six allowlists in
+    `tools/upgrade_gate.py` (`ROW_DROPS`, `VALUE_CHANGES`, `RUN_BOOKKEEPING`, `UPGRADE_RUN`, `UNSEEDED`, `MODULE_UPGRADE`) follow the rules of the other
     allowlists (an entry needs its reason: `seed-check` in the `repo` job fails one without it, and the gate fails one
     for a table or column the upgraded database does not have); an
     entry of `ROW_DROPS` or `VALUE_CHANGES` names the migration that does it and stays while that migration is listed,
@@ -6714,7 +6714,18 @@ needs them); API gateway (the new route joins `zn-server` like every route).
        tables included (rows the upgrade adds, such as its audit records, are left to check 1); a column a migration
        changes on purpose (a rehash, a re-encryption, a new column's backfill) is listed in `VALUE_CHANGES`,
        `table.column` with the migration and the reason, and left out of both digests, as are the `RUN_BOOKKEEPING`
-       columns and the columns the upgrade adds (they have no "before"). The seeded records of every tenant not held are
+       columns and the columns the upgrade adds (they have no "before"). As built (2026-12-24, the first module version
+       bump since the audit head moved with module records, #574): when a module's `dist/manifest.json` differs between
+       the two releases (compared parsed, keys sorted, so spacing or key order alone is no upgrade),
+       `MODULE_UPGRADE`'s columns move too: zn_module's version, digests, manifest and time on that module's rows only
+       (whose version must be the head manifest's), the relax mark, and the audit head only of a tenant that moved a
+       module, whose head must advance by exactly its new audit records, all `module.install`; every tenant not held
+       gains exactly one `module.install` record per upgraded module, the held tenant none, and no other module's
+       installed manifest moves. Not in `RUN_BOOKKEEPING`: a second run upgrades nothing, so check 4 holds these
+       columns still. `UPGRADE_RUN` (no migration to name) lists what the upgrade run may move on any release and a
+       second run does not, left out of check 2 only: the tenant's sync key, which moves whenever a module's manifest
+       or zn-install's `SOURCES` or `SYNC_VERSION` changes (section 5 "Tenants already up to date"). A module the head
+       no longer ships drops its zn_module rows, which check 1 refuses unless `ROW_DROPS` names the removal. The seeded records of every tenant not held are
        also read back through the new release's record API and must match the seed, and every seeded user there signs in
        with the seed's password, so the access path and sign-in, not only the rows, survive (a rehash listed in
        `VALUE_CHANGES` must still verify).
@@ -7994,6 +8005,19 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     `ZN-A505` and `ZN-A532` are held to the same floor, so under a saturated pool a locked login and an
     unknown one answer alike (2026-12-12; closes the batch B follow-up). A sign-in whose credential changed after verification
     (epoch or hash) never writes its rehash and answers `ZN-A501`.
+    As built (2026-12-24, hardening): once the login is found, reading or writing its failure counts can
+    fail only for an existing login (a database error or timeout, or `ZN-A515` when the compare-and-swap
+    rounds run out under concurrent failures), so such a failure answers `ZN-A501` like the wrong
+    password it follows, behind the same floor, never `503`. A failed read of the network's count
+    refuses the attempt (the lock cannot be told) after the same hash-pool admission as a locked one,
+    a correct password included; a failed write leaves the attempt uncounted. Each is logged as a
+    warning with its code only and counted in `zn_auth_sign_in_uncounted_total{reason}` (`contention`,
+    `database`; `Auth::sign_in_stats`), so operators see it and callers never do. A database that does
+    not answer at all still answers `ZN-A512` to every sign-in at the credential read every login makes,
+    so an outage stays visible. Chosen over flooring every non-success answer: a floored `503` would
+    still differ from the unknown login's `401` in its code. The statement count is unchanged (rule
+    17). Tested with the compare-and-swap rounds set to none, and with the application role's rights
+    on the failure table revoked (`service/login.rs`).
   - Lockout (lead decision 2026-11-21, ASVS 5.0 level 3). A lock keyed on the login alone lets anyone
     who knows a login keep its owner out, so locks are keyed on `(tenant, login, client network)`,
     the network being the /32 of IPv4 and the /64 of IPv6 (one host usually holds a whole /64):
@@ -8925,8 +8949,10 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   file of exactly 32 bytes has no room for it); the key file may be read by its group (secret mounts use one)
   but never written by it (a group member could put their own key in place), and others get no permission
   at all (`mode & 0o027` refused, `ZN-G844`); it is opened with `O_NONBLOCK` (std has no constant, so the
-  kernel's generic value on the Linux architectures listed in `keys.rs`, the flag left out elsewhere; a C
-  binding crate is not worth one flag), so a FIFO swapped in after the kind check cannot block the start;
+  kernel's generic value on the Linux architectures listed in `checked.rs`, the flag left out elsewhere; a C
+  binding crate is not worth one flag), so a FIFO swapped in after the kind check cannot block the start
+  (2026-12-24, hardening: the checks and the open are one public helper, `zn_secret::checked::open`,
+  which `ZN_METRICS_TOKEN_FILE` uses too, each file keeping its own codes);
   the server loads it first thing, before the database and the schema wait, so a bad file refuses the
   start at once, and checks it against the stored value once the schema fits; a set `ZN_KEY_FILE` that is unusable refuses the start (`ZN-G841` to
   `ZN-G845`), an unset one starts without secrets (`ZN-G840`), a wrong key starts and refuses every use
@@ -11808,6 +11834,17 @@ the jobs, and `ZN-E260`-`ZN-E269` for `zn check` (both reserved in `docs/error-c
   ZN-H687`, naming the field and the operator, never a value. Read permission rules are unchanged and come first:
   filtering on a sensitive field needs read permission on it, and a field the caller cannot read answers as
   today, so the refusal code tells a reader nothing new.
+  As built (2026-12-24, hardening): the compiler refuses it for every caller (`Reader::Roles`), so every
+  channel inherits it: a condition other than `= null` and `!= null`, or `=` and `in` on a lookup field,
+  at the leaf of any path (`compile/filter.rs` `sensitive_condition`, after the unreadable and
+  not-stored checks), and a sort term (`compile/order.rs`; a term of the model's default order, which
+  `zn check` refuses with `ZN-E262`, is left out like an unreadable reference, so a default order never
+  fails a caller). The group route refuses a group or a measure on such a field, a count of it
+  included, through the engine's `sensitive_unusable`, so the code and the wording are the compiler's.
+  A module's own filters (record rules, constraints) stay `zn check`'s (`ZN-E262`), compiled as
+  written; a schedule's filter, compiled for its run role, is refused at run time too, and `zn check`
+  reports it once, as `ZN-E262`. Until the sealed storage of part 2 is built, `=` and `in` on a lookup field compare the
+  stored value; with it they compare the hash.
 - **Write and read path.** The write path seals each sensitive value (and hashes it under every lookup version not
   retired, so a field with two fills both columns) before binding it, in the server; the read path opens only the
   sensitive fields the caller reads, after the statement. Nothing else ever sees the plain value: no statement text,
@@ -15643,8 +15680,10 @@ counts, the measured contention, the names of the functions and settings it adde
   the function `sql-0002-guard` made; harmless, the earlier verdicts keep their meaning. A shipped update that
   would write a scope field or the series date of a record already numbered keeps the tenant's value (counted as
   kept, as a value the tenant changed is), so a release never moves a numbered record into another series.
-  The upgrade gate (RO2) lists `zn_tenant_sync.sync_sha256` in `VALUE_CHANGES` under `sql-0010-sequence-counter`:
-  zn-install's data half numbers shipped records now, its sources changed, so every tenant runs it once more. (9) A `fast` field is drawn like a gapless one until SQ2 brings its blocks, which continue the same counter
+  zn-install's data half numbers shipped records now, its sources changed, so every tenant runs it once more: the
+  upgrade gate (RO2) leaves the sync key `zn_tenant_sync.sync_sha256` out of check 2 through `UPGRADE_RUN` (section
+  5 "What is compared"; first listed in `VALUE_CHANGES` under this migration, moved to `UPGRADE_RUN` by the gate's
+  module-upgrade fix). (9) A `fast` field is drawn like a gapless one until SQ2 brings its blocks, which continue the same counter
   row. Follow-ups, each named so nothing is lost: riding in the insert with the parents' `FOR KEY SHARE` (the
   wave-composed create); MO5 swapping `today()` for the tenant's zone; import pages (3.1) drawing per page with the
   kept values' period rule as a row error; the drawn number's `update` event for 7.14 runs (`ZN-E390`,
@@ -21492,6 +21531,24 @@ measurement asks for one).
     cookie, credential or key, in any case; the text format applies the same rule (`text_fields`).
     The queue and its writer thread swap two deques made once (room for 1,024 lines), so queuing a
     line allocates only the line. Lines still queued after 2 s at exit are reported as `ZN-V906`.
+  - Panics (2026-12-24, hardening): both binaries replace the panic hook at start
+    (`zn_server::logging::panic_hook`) with one that logs `ZN-H499`, the thread's name and the location
+    (`file:line:column`) through the log queue, never the payload, since a panic message may carry a
+    value, a token or a statement (rule 11); a panic while that line is written writes a fixed line to
+    stderr. The hook is the first thing `main` does, before the settings are read; a panic before any
+    log subscriber is set writes the same line, plain, to stderr. The router catches a panicking handler inside the hardening layer (`harden::caught`, a
+    `catch_unwind` around each poll of the request's future, pinned on the stack: no allocation and no
+    dependency; tower-http's catch-panic layer would add a crate for twenty lines) and answers a JSON
+    `500 ZN-H499` that the observe layer gives its request id, so the client gets an answer instead of
+    a closed connection and the request line, the error counter and the request id all agree; a
+    handler that panicked after its `COMMIT` was sent answers `503 ZN-H455` like a deadline cut
+    there (the change may be saved: read before you repeat; `harden::panicked`, the request's
+    `CommitWatch`, uploads included). The payload is dropped unread. A joined task that panicked
+    (`spawn_blocking`, `spawn`) is worded by `zn_sql::task::stopped` ("the task panicked" or "the task
+    was cancelled") in every crate, never by the `JoinError`'s own text, which holds the payload.
+    `tests/panics.rs` panics a handler, a handler after its commit and a thread with a canary payload
+    and finds it in no answer and no log line; `zn_sql::task` and `zn-files` `store/tests.rs` do the
+    same for a joined task.
   - Postgres logs slow statements (`log_min_duration_statement=250ms`) without their bind parameters
     (`log_parameter_max_length=0`: values, password hashes and token digests never reach the
     Postgres log, rule 11; `dev/compose.yaml`, and the same setting for every deployment).

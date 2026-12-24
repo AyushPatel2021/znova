@@ -36,7 +36,14 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
             }
             Err(errors) => {
                 let fat = format!("{at}/filter");
-                findings.extend(errors.into_iter().map(|e| finding(e, module, &fat)));
+                // A sensitive field past what 7.11 allows is the privacy check's `ZN-E262`, once;
+                // the compiler's caller refusal (`ZN-H687`) would report the same condition again.
+                findings.extend(
+                    errors
+                        .into_iter()
+                        .filter(|e| e.code != code::SENSITIVE)
+                        .map(|e| finding(e, module, &fat)),
+                );
             }
         }
         paths(
