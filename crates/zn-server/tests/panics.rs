@@ -59,6 +59,8 @@ type Answer = (StatusCode, HeaderMap, String);
 struct Seen {
     canary: String,
     panicked: Answer,
+    /// A handler that panicked after its `COMMIT` was sent.
+    committed: Answer,
     after: Answer,
     thread_joined_with_a_panic: bool,
     logs: String,
@@ -88,19 +90,37 @@ fn run() -> Result<Seen> {
     let seen = zn_sql::block_on(async {
         let s = Server::new().await?;
         let payload = canary.clone();
+        let (db, tenant) = (s.state.db().clone(), s.acme);
         let app = zn_server::app_with(
             s.state.clone(),
             Duration::from_secs(10),
             64 * 1024,
             Settings::default(),
             move |r| {
-                let payload = payload.clone();
+                let (boom, late) = (payload.clone(), payload.clone());
                 r.route(
                     "/boom",
                     get(move || {
-                        let payload = payload.clone();
+                        let payload = boom.clone();
                         async move {
                             assert!(payload.is_empty(), "the handler broke holding {payload}");
+                            StatusCode::OK
+                        }
+                    }),
+                )
+                .route(
+                    "/commit-then-boom",
+                    get(move || {
+                        let (payload, db) = (late.clone(), db.clone());
+                        async move {
+                            let committed = match db.begin(tenant).await {
+                                Ok(tx) => tx.commit().await.is_ok(),
+                                Err(_) => false,
+                            };
+                            assert!(
+                                !committed || payload.is_empty(),
+                                "the handler broke after its commit holding {payload}"
+                            );
                             StatusCode::OK
                         }
                     }),
@@ -109,8 +129,9 @@ fn run() -> Result<Seen> {
             },
         );
         let panicked = send(&app, "/api/v1/boom").await?;
+        let committed = send(&app, "/api/v1/commit-then-boom").await?;
         let after = send(&app, "/health/live").await?;
-        Ok::<_, Box<dyn std::error::Error>>((panicked, after))
+        Ok::<_, Box<dyn std::error::Error>>((panicked, committed, after))
     });
     let thread_payload = canary.clone();
     let thread_joined_with_a_panic = std::thread::Builder::new()
@@ -126,10 +147,11 @@ fn run() -> Result<Seen> {
     let logs = log_text();
     // Taken away before any assertion, so a failing one prints its message.
     drop(std::panic::take_hook());
-    let (panicked, after) = seen??;
+    let (panicked, committed, after) = seen??;
     Ok(Seen {
         canary,
         panicked,
+        committed,
         after,
         thread_joined_with_a_panic,
         logs,
@@ -185,7 +207,7 @@ fn a_panic_answers_500_with_its_request_id_and_never_shows_its_message() -> Resu
                     .is_some_and(|m| m.contains("a thread panicked"))
         })
         .collect();
-    assert_eq!(hooked.len(), 2, "{}", seen.logs);
+    assert_eq!(hooked.len(), 3, "{}", seen.logs);
     for l in &hooked {
         assert_eq!(l["level"], "ERROR", "{l}");
         let location = l["location"].as_str().unwrap_or_default();
@@ -202,5 +224,11 @@ fn a_panic_answers_500_with_its_request_id_and_never_shows_its_message() -> Resu
         .ok_or("no request line for the panicked request")?;
     assert_eq!(request["code"], "ZN-H499", "{request}");
     assert_eq!(request["class"], "5xx", "{request}");
+    // Panicked after its commit was sent: the change may be saved, so read before you repeat.
+    let (status, _, body) = &seen.committed;
+    assert_eq!(*status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let json: Json = serde_json::from_str(body)?;
+    assert_eq!(json["code"], "ZN-H455", "{body}");
+    assert!(!body.contains(&seen.canary), "{body}");
     Ok(())
 }

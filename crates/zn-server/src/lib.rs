@@ -625,7 +625,7 @@ async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, Sta
         Ok(modules)
     })
     .await
-    .map_err(|e| StartError::Logic(e.to_string()))?
+    .map_err(|e| StartError::Logic(zn_sql::task::stopped(&e).to_owned()))?
     .map_err(StartError::Install)
 }
 
@@ -819,7 +819,7 @@ async fn compile_logic(
             .map_err(|e| StartError::Logic(e.to_string()))
     })
     .await
-    .map_err(|e| StartError::Logic(e.to_string()))?
+    .map_err(|e| StartError::Logic(zn_sql::task::stopped(&e).to_owned()))?
 }
 
 /// Serves `state` behind `auth` on `bound` (the API listener a start waiting for `zn migrate` already

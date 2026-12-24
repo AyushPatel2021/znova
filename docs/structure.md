@@ -114,7 +114,12 @@ znova/
                                   `tests/password_log.rs`); `metrics`: the operator listener
                                   (`ZN_METRICS_ADDR`, `GET /metrics`, bearer token, rate, one scrape
                                   at a time) and every `stats()` read at scrape; `logging` also
-                                  `start` (JSON or text through the log queue) and `request`; benches
+                                  `start` (JSON or text through the log queue), `request` and
+                                  `panic_hook` (a panic logs `ZN-H499`, its thread and location,
+                                  never its message; both binaries install it); `harden::caught`
+                                  (a panicking handler answers `500 ZN-H499`, or `503 ZN-H455`
+                                  after its `COMMIT` was sent, `harden::panicked`;
+                                  `tests/panics.rs`, its own binary for the process-wide hook); benches
                                   `line` (the request line) and `layer` (observation around a stub
                                   router) for `tools/bench.py`; `listener`: both listeners' accept
                                   loop on hyper's HTTP/1 server connection (connection slots, the
@@ -196,6 +201,11 @@ znova/
                                   LOCKED`, idempotent enqueue, the tick lock, purge), `meter`
                                   (statements, syncs and round trips per task; feature `meter`, tests only),
                                   `tls` (rustls connector; `sslmode`, `sslrootcert`, decisions 7.3);
+                                  `task` (`task::stopped`: the fixed text of a joined task that
+                                  panicked or was cancelled, used by every crate that joins one, so
+                                  a panic's payload never reaches an error or a log line; here
+                                  beside `block_on`, as the one runtime helper every such crate
+                                  already depends on);
                                   formula computes (`query::Expr`, `Recompute`, `computed` on
                                   `Insert`/`Update`) rendered in `render/expr.rs`, unit tests in
                                   `render/tests/expr.rs`, live digits and tenant isolation in

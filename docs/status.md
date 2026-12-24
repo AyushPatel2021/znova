@@ -156,8 +156,8 @@ re-checks the open items of the reviews before it.
 
 Hardening of 2026-12-24, one pull request: sign-in answers a failure count it cannot write like a wrong password
 (`zn_auth::SignInStats`), a panic prints only its location and answers `500 ZN-H499`, sensitive fields take only the
-operators decisions 7.11 allows (`ZN-H687`), and secret files open through one checked open (`zn_secret::checked`). Tests: `zn-server/tests/panics.rs`,
-`zn-engine/tests/sensitive.rs`.
+operators decisions 7.11 allows (`ZN-H687`), and secret files open through one checked open (`zn_secret::checked`). A joined task that panicked is worded by `zn_sql::task::stopped`.
+Tests: `zn-server/tests/panics.rs`, `zn-engine/tests/sensitive.rs`.
 
 ## Routines
 

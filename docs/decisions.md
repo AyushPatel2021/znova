@@ -21323,13 +21323,20 @@ measurement asks for one).
     (`zn_server::logging::panic_hook`) with one that logs `ZN-H499`, the thread's name and the location
     (`file:line:column`) through the log queue, never the payload, since a panic message may carry a
     value, a token or a statement (rule 11); a panic while that line is written writes a fixed line to
-    stderr. The router catches a panicking handler inside the hardening layer (`harden::caught`, a
+    stderr. The hook is the first thing `main` does, before the settings are read; a panic before any
+    log subscriber is set writes the same line, plain, to stderr. The router catches a panicking handler inside the hardening layer (`harden::caught`, a
     `catch_unwind` around each poll of the request's future, pinned on the stack: no allocation and no
     dependency; tower-http's catch-panic layer would add a crate for twenty lines) and answers a JSON
     `500 ZN-H499` that the observe layer gives its request id, so the client gets an answer instead of
-    a closed connection and the request line, the error counter and the request id all agree. The
-    payload is dropped unread. `tests/panics.rs` panics a handler and a thread with a canary payload
-    and finds it in no answer and no log line.
+    a closed connection and the request line, the error counter and the request id all agree; a
+    handler that panicked after its `COMMIT` was sent answers `503 ZN-H455` like a deadline cut
+    there (the change may be saved: read before you repeat; `harden::panicked`, the request's
+    `CommitWatch`, uploads included). The payload is dropped unread. A joined task that panicked
+    (`spawn_blocking`, `spawn`) is worded by `zn_sql::task::stopped` ("the task panicked" or "the task
+    was cancelled") in every crate, never by the `JoinError`'s own text, which holds the payload.
+    `tests/panics.rs` panics a handler, a handler after its commit and a thread with a canary payload
+    and finds it in no answer and no log line; `zn_sql::task` and `zn-files` `store/tests.rs` do the
+    same for a joined task.
   - Postgres logs slow statements (`log_min_duration_statement=250ms`) without their bind parameters
     (`log_parameter_max_length=0`: values, password hashes and token digests never reach the
     Postgres log, rule 11; `dev/compose.yaml`, and the same setting for every deployment).

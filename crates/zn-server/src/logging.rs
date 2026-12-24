@@ -770,8 +770,9 @@ thread_local! {
 /// `ZN-H499`, the thread's name and where it panicked (`file:line:column`), never the payload: a
 /// panic message may carry a value, a token or a statement (CLAUDE.md rule 11), and the default hook
 /// would print it to stderr. A panic while that line is written (inside the logging itself) writes
-/// a fixed line to stderr instead. Call once at the start of `main`, after the logs are set up (both
-/// binaries do); the server's catch layer ([`crate::harden::caught`]) answers the request.
+/// a fixed line to stderr instead, and a panic before any subscriber is set writes the same line,
+/// plain, to stderr. Call first thing in `main`, before the settings are read (both binaries do);
+/// the server's catch layer ([`crate::harden::caught`]) answers the request.
 pub fn panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         if IN_HOOK.with(|h| h.replace(true)) {
@@ -789,6 +790,15 @@ pub fn panic_hook() {
             None => location.push_str("unknown"),
         }
         let thread = std::thread::current();
+        if !tracing::dispatcher::has_been_set() {
+            // Before the logs start (settings still being read): the same line, plain, on stderr.
+            let _ = writeln!(
+                std::io::stderr(),
+                "ZN-H499: a thread panicked at {location}; its message is not logged"
+            );
+            IN_HOOK.with(|h| h.set(false));
+            return;
+        }
         tracing::error!(
             location = location.as_str(),
             thread = thread.name().unwrap_or("unnamed"),

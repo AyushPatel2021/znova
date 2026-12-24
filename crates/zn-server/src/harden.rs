@@ -43,7 +43,8 @@ const HEADERS: [(HeaderName, &str); 8] = [
     ),
 ];
 
-/// Middleware: answers `500 ZN-H499` when a handler panics ([`caught`]), `503 ZN-H419` when the
+/// Middleware: answers `500 ZN-H499` when a handler panics ([`caught`]; `503 ZN-H455` when it
+/// panicked after its `COMMIT` was sent, [`panicked`]), `503 ZN-H419` when the
 /// request runs past `deadline` (an upload excepted:
 /// [`crate::files::exempt`]), and sets the security headers on every answer. A request cut off drops its open transaction, which rolls it back. One
 /// cut off after its `COMMIT` was sent (the commit runs on to its answer, `Tx::commit`) may have
@@ -53,7 +54,9 @@ pub async fn layer(State(deadline): State<Duration>, req: Request, next: Next) -
     // An upload is bounded by its own settings instead (`ZN_FILES_UPLOAD_TIMEOUT_MS` and the
     // minimum rate, `crate::files`).
     if crate::files::exempt(&req) {
-        let mut response = caught(next.run(req)).await;
+        let commits = CommitWatch::default();
+        let run = caught(commits.watch(next.run(req))).await;
+        let mut response = run.unwrap_or_else(|| panicked(&commits));
         let headers = response.headers_mut();
         for (name, value) in HEADERS {
             headers.insert(name, HeaderValue::from_static(value));
@@ -67,7 +70,8 @@ pub async fn layer(State(deadline): State<Duration>, req: Request, next: Next) -
         commits.watch(next.run(req)),
     ));
     let mut response = match tokio::time::timeout(deadline, run).await {
-        Ok(response) => response,
+        Ok(Some(response)) => response,
+        Ok(None) => panicked(&commits),
         Err(_) if commits.sent() => ApiError::db(&DbError::CommitUnknown(
             "the request deadline passed while its commit was in flight".to_owned(),
         ))
@@ -158,14 +162,13 @@ pub fn json_body(
 
 // ── a panicking handler answers 500, its message never shown ──
 
-/// Runs `run`, answering `500 ZN-H499` when it panics: the process's panic hook
-/// ([`crate::logging::panic_hook`]) logged where, and the payload is dropped unread, so no value,
-/// token or statement a panic message carries reaches the answer or the logs. The client gets a JSON
-/// answer with the request id (added by [`crate::observe::layer`]) instead of a closed connection.
-/// No allocation: the future stays pinned on this one's stack.
-pub async fn caught(run: impl Future<Output = Response>) -> Response {
+/// Runs `run`, or `None` when it panics: the process's panic hook ([`crate::logging::panic_hook`])
+/// logged where, and the payload is dropped unread, so no value, token or statement a panic message
+/// carries reaches the answer or the logs; the caller answers with [`panicked`]. No allocation: the
+/// future stays pinned on this one's stack.
+pub async fn caught(run: impl Future<Output = Response>) -> Option<Response> {
     let mut run = std::pin::pin!(run);
-    let polled = std::future::poll_fn(|cx| {
+    std::future::poll_fn(|cx| {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run.as_mut().poll(cx))) {
             Ok(Poll::Ready(response)) => Poll::Ready(Some(response)),
             Ok(Poll::Pending) => Poll::Pending,
@@ -175,15 +178,27 @@ pub async fn caught(run: impl Future<Output = Response>) -> Response {
             }
         }
     })
-    .await;
-    polled.unwrap_or_else(|| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            code::INTERNAL,
-            "internal error",
-        )
-        .into_response()
-    })
+    .await
+}
+
+/// The answer to a request whose handler panicked: `500 ZN-H499`, or `503 ZN-H455` (read before you
+/// repeat) when its `COMMIT` had been sent, since the change may be saved. A JSON answer the observe
+/// layer gives its request id ([`crate::observe::layer`]), so the client gets an answer instead of a
+/// closed connection.
+#[must_use]
+pub fn panicked(commits: &CommitWatch) -> Response {
+    if commits.sent() {
+        return ApiError::db(&DbError::CommitUnknown(
+            "the request panicked after its commit was sent".to_owned(),
+        ))
+        .into_response();
+    }
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        code::INTERNAL,
+        "internal error",
+    )
+    .into_response()
 }
 
 #[cfg(test)]
@@ -230,7 +245,7 @@ mod tests {
 
     #[test]
     fn a_panicking_future_answers_500_and_others_pass_through() {
-        let answer = |r: Response| (r.status(), r.headers().get(CONTENT_TYPE).cloned());
+        let status = |r: Option<Response>| r.map(|r| r.status());
         let ran = zn_sql::block_on(async {
             let fine = caught(async { StatusCode::ACCEPTED.into_response() }).await;
             // Pending once, then ready: polled again through the catch.
@@ -251,16 +266,17 @@ mod tests {
                 StatusCode::OK.into_response()
             })
             .await;
-            (answer(fine), answer(later), broke)
+            (status(fine), status(later), broke.is_none())
         });
-        let Ok((fine, later, broke)) = ran else {
-            panic!("the runtime");
-        };
-        assert_eq!(fine.0, StatusCode::ACCEPTED);
-        assert_eq!(later.0, StatusCode::CREATED);
-        assert_eq!(broke.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(
-            broke
+            ran,
+            Ok((Some(StatusCode::ACCEPTED), Some(StatusCode::CREATED), true))
+        );
+        // Nothing committed: 500, as JSON. After a commit was sent: `tests/panics.rs` (`ZN-H455`).
+        let answer = panicked(&CommitWatch::default());
+        assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            answer
                 .headers()
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok()),
