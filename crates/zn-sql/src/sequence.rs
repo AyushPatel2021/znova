@@ -1,0 +1,1024 @@
+//! Gapless numbering (docs/decisions.md 7.17 parts 3 and 4, SQ1): the counter table
+//! `zn_sequence_counter` in the framework migration `sql-0010-sequence-counter`, the one key builder
+//! of a series (its `scope` array and `period` text, built only in SQL), the format renderer in SQL,
+//! the tenant's today, and the draw: one statement per transaction that numbers every numbered
+//! record of it, of every model, sequence and series.
+//!
+//! The draw ([`draw`]): (1) picks the records to number `FOR NO KEY UPDATE`, in (table, id) order,
+//! with their number still null (and, for a `when` assignment, the enum at one of its values); (2)
+//! builds each record's series key through [`scope_key`] and [`period_key`] and its position in its
+//! series (`row_number()` by id, so in insert order); groups the counts per series together with the
+//! counters kept values raise; (3) moves every counter row in one `INSERT ... SELECT ... ORDER BY
+//! model, field, scope, period ... ON CONFLICT DO UPDATE`, so every counter locks in the full key
+//! order after every record lock (no counter-versus-counter cycle); (4) sets each record's number
+//! from its series' first value plus its position, rendered by [`number`]; a record whose declared
+//! date is null raises `ZNV07` (`ZN-S353`), and so does a kept value whose date parts disagree with
+//! its record's date. Nothing else is written: `version`, `updated_at` and `updated_by` stay as the
+//! transaction's first write set them.
+//!
+//! Format literals are bound as parameters, never pasted into SQL text; a counter is padded only
+//! when shorter than its width (Postgres's `lpad` would cut a longer one, rule 18).
+
+use std::fmt::Write as _;
+
+use crate::IdentError;
+use crate::db::Fixed;
+use crate::ddl::{
+    AppRole, Check, Column, ColumnType, CreateTable, DdlOp, FrameworkMigration, NamedCheck,
+    PrimaryKey, TENANT_COLUMN, TableColumn,
+};
+use crate::error::RenderError;
+use crate::ident::Ident;
+use crate::query::{Statement, TenantId, Value};
+use crate::render::writer::{TENANT, Writer};
+
+/// The counter table.
+pub const TABLE: &str = "zn_sequence_counter";
+/// The migration that creates it (and lets `zn_guard` raise `ZNV07`).
+pub const MIGRATION: &str = "sql-0010-sequence-counter";
+/// The largest value a counter's `next` may hold (18 digits); a draw past it is refused
+/// (`ZN-S351`), never wrapped.
+pub const COUNTER_MAX: i64 = 999_999_999_999_999_999;
+/// The widest counter padding.
+pub const WIDTH_MAX: u8 = 18;
+/// The counter table's fill factor: a hot row's updates stay HOT (no indexed column changes).
+pub const FILL_FACTOR: u8 = 70;
+/// The SQLSTATE the draw raises through `zn_guard` for a record it cannot number in its series
+/// (`ZN-S353`): rule [`DATE_NULL`] or [`KEPT_PERIOD`].
+pub const SERIES_STATE: &str = "ZNV07";
+/// `ZNV07` rule 0: a record to number whose declared series date is null at the draw.
+pub const DATE_NULL: u32 = 0;
+/// `ZNV07` rule 1: a kept number whose date parts name another period than its record's date.
+pub const KEPT_PERIOD: u32 = 1;
+/// The name of the counter's range check, whose violation is `ZN-S351`.
+pub const NEXT_CHECK: &str = "zn_sequence_counter__next__ck";
+
+/// One part of a format (`zn_engine::manifest::sequence::Part`, carried over by the server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Part {
+    /// Literal text, bound as one parameter.
+    Text(String),
+    /// The counter, zero-padded to at least `width` digits (1 to [`WIDTH_MAX`]).
+    Counter { width: u8 },
+    /// 4 digits of the year.
+    Year,
+    /// The last 2 digits of the year.
+    Yy,
+    /// 2 digits.
+    Month,
+    /// 2 digits.
+    Day,
+}
+
+/// When a series starts again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reset {
+    Never,
+    Year,
+    Month,
+    Day,
+}
+
+/// The type a scope value is bound with when it enters as a parameter rather than a column: a
+/// `ref` or `int` field as `int8`, an `enum` or `string` field as `text`, so a number, a text and an
+/// id give the same key whichever path made the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeKind {
+    Int,
+    Text,
+}
+
+/// When a record of a numbered field gets its number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Assign {
+    /// In the write that creates it.
+    Create,
+    /// In the write that leaves the enum `column` at one of `values` while the number is null.
+    When { column: Ident, values: Vec<String> },
+}
+
+/// A numbered field as the draw needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Numbered {
+    /// The model's stable key (`<module>:<stable id>`), so a rename keeps its series.
+    pub model: String,
+    /// The field's stable key (`<declaring module>:<stable id>`).
+    pub field: String,
+    /// The numbered column.
+    pub column: Ident,
+    pub parts: Vec<Part>,
+    pub reset: Reset,
+    /// The scope columns, in declaration order (0 to 4).
+    pub scope: Vec<Ident>,
+    /// The series date column; `None`: the tenant's today.
+    pub date: Option<Ident>,
+    pub assign: Assign,
+    /// The first number of a new series (1 to [`COUNTER_MAX`]).
+    pub start: i64,
+}
+
+/// A number a write keeps (an explicit value matching the format): its record, its counter and the
+/// date parts its text shows ([`kept`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kept {
+    pub id: i64,
+    pub n: i64,
+    pub year: Option<i32>,
+    pub yy: Option<i32>,
+    pub month: Option<i32>,
+    pub day: Option<i32>,
+}
+
+/// One numbered field's records in a draw: those that may draw (`ids`; the draw keeps only those
+/// still unnumbered and, for `when`, at one of its values) and the numbers kept by this write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target<'a> {
+    pub field: &'a Numbered,
+    pub ids: Vec<i64>,
+    pub kept: Vec<Kept>,
+}
+
+/// Every numbered record of one transaction, per table (a table's targets are its numbered fields).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draw<'a> {
+    pub tenant: TenantId,
+    pub tables: Vec<(Ident, Vec<Target<'a>>)>,
+}
+
+impl Draw<'_> {
+    /// Whether there is nothing to draw or raise.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tables.iter().all(|(_, targets)| {
+            targets
+                .iter()
+                .all(|t| t.ids.is_empty() && t.kept.is_empty())
+        })
+    }
+}
+
+fn refused(what: impl Into<String>) -> RenderError {
+    RenderError::Sequence(what.into())
+}
+
+/// The tenant's today, read inside the writing statement (docs/decisions.md 7.17 part 2 "The
+/// tenant's today"), `now()` being the transaction's start. UTC until the tenant's time zone exists
+/// (decisions 7.20, MO5); that step replaces this one expression with the scalar subquery
+/// `(now() AT TIME ZONE COALESCE((SELECT tz FROM zn_tenant_locale WHERE tenant_id = $1), 'UTC'))::date`
+/// on the table's tenant-led key, so every statement that fills a date or draws follows it.
+#[must_use]
+pub fn today() -> &'static str {
+    "(now() AT TIME ZONE 'UTC')::date"
+}
+
+/// The series' period key of the date expression `date`: `''` (never), `YYYY`, `YYYY-MM` or
+/// `YYYY-MM-DD`; NULL for a NULL date.
+#[must_use]
+pub fn period_key(reset: Reset, date: &str) -> String {
+    match reset {
+        // A constant, so a NULL date still has one key; the draw refuses a NULL declared date
+        // (`ZN-S353`) before it could matter.
+        Reset::Never => "''::text".to_owned(),
+        Reset::Year => format!("to_char({date}, 'YYYY')"),
+        Reset::Month => format!("to_char({date}, 'YYYY-MM')"),
+        Reset::Day => format!("to_char({date}, 'YYYY-MM-DD')"),
+    }
+}
+
+/// The series' scope key: the `jsonb` array of the scope values in declaration order, each an SQL
+/// expression of its declared type (a column, or a parameter cast to [`ScopeKind`]). The one key
+/// builder: every statement that names a series builds its `scope` here.
+#[must_use]
+pub fn scope_key(values: &[String]) -> String {
+    if values.is_empty() {
+        return "'[]'::jsonb".to_owned();
+    }
+    format!("jsonb_build_array({})", values.join(", "))
+}
+
+/// `"alias"."column"`.
+fn qualified(alias: &str, column: &Ident) -> String {
+    format!("\"{alias}\".\"{}\"", column.as_str())
+}
+
+/// The text of counter `n` dated `date` (SQL expressions of `int8` and `date`) for `parts`, each
+/// literal bound as a `text` parameter: the counter padded only when shorter than its width, never
+/// cut. NULL when `n` or a shown date part is NULL.
+///
+/// # Errors
+/// `ZN-S350`: no parts, not exactly one counter, a width outside 1 to [`WIDTH_MAX`], an empty
+/// literal.
+pub(crate) fn number(
+    w: &mut Writer,
+    parts: &[Part],
+    n: &str,
+    date: &str,
+) -> Result<(), RenderError> {
+    check_parts(parts)?;
+    w.push("(");
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            w.push(" || ");
+        }
+        match part {
+            Part::Text(t) => w.bound(Value::Text(t.clone()), "text", ""),
+            Part::Counter { width: 1 } => {
+                let _ = write!(w.sql, "({n})::text");
+            }
+            Part::Counter { width } => {
+                let _ = write!(
+                    w.sql,
+                    "CASE WHEN length(({n})::text) < {width} THEN lpad(({n})::text, {width}, '0') \
+                     ELSE ({n})::text END"
+                );
+            }
+            Part::Year => {
+                let _ = write!(w.sql, "to_char({date}, 'YYYY')");
+            }
+            Part::Yy => {
+                let _ = write!(w.sql, "to_char({date}, 'YY')");
+            }
+            Part::Month => {
+                let _ = write!(w.sql, "to_char({date}, 'MM')");
+            }
+            Part::Day => {
+                let _ = write!(w.sql, "to_char({date}, 'DD')");
+            }
+        }
+    }
+    w.push(")");
+    Ok(())
+}
+
+fn check_parts(parts: &[Part]) -> Result<(), RenderError> {
+    let counters = parts
+        .iter()
+        .filter(|p| matches!(p, Part::Counter { .. }))
+        .count();
+    if counters != 1 {
+        return Err(refused(format!(
+            "a format holds {counters} counters, never exactly one"
+        )));
+    }
+    for part in parts {
+        match part {
+            Part::Counter { width } if !(1..=WIDTH_MAX).contains(width) => {
+                return Err(refused(format!(
+                    "a counter width of {width}, outside 1 to {WIDTH_MAX}"
+                )));
+            }
+            Part::Text(t) if t.is_empty() => return Err(refused("an empty literal part")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The statement that renders counter `n` dated `date` (`YYYY-MM-DD`) for `parts` and builds the
+/// scope key of `scope` (each value bound with its [`ScopeKind`], `None` as NULL) and the period key
+/// of `reset`: one row `(text, scope, period)`. What the vectors (`spec/vectors/sequence.json`) are
+/// checked against, through the same builders the draw uses.
+///
+/// # Errors
+/// `ZN-S350` as [`number`].
+pub fn probe(
+    tenant: TenantId,
+    parts: &[Part],
+    n: i64,
+    date: &str,
+    scope: &[(ScopeKind, Option<String>)],
+    reset: Reset,
+) -> Result<Statement, RenderError> {
+    // Placeholders are numbered by the order they are bound, not by where they stand in the text.
+    let mut w = Writer::new(tenant.0);
+    w.push("SELECT ");
+    number(&mut w, parts, "\"zn$v\".\"n\"", "\"zn$v\".\"d\"")?;
+    w.push(" AS \"text\", ");
+    let mut values = Vec::with_capacity(scope.len());
+    for (kind, value) in scope {
+        let cast = match kind {
+            ScopeKind::Int => "int8",
+            ScopeKind::Text => "text",
+        };
+        let before = w.sql.len();
+        match value {
+            Some(v) => w.bound(Value::Text(v.clone()), cast, ""),
+            None => {
+                let _ = write!(w.sql, "NULL::{cast}");
+            }
+        }
+        values.push(w.sql.split_off(before));
+    }
+    w.push(&scope_key(&values));
+    w.push("::text AS \"scope\", ");
+    w.push(&period_key(reset, "\"zn$v\".\"d\""));
+    w.push(" AS \"period\" FROM (SELECT ");
+    w.bound(Value::Int(n), "int8", "");
+    w.push(" AS \"n\", ");
+    w.bound(Value::Date(date.to_owned()), "date", "");
+    w.push(" AS \"d\") AS \"zn$v\"");
+    w.finish()
+}
+
+/// The date parts and counter `text` shows when it matches `parts`: literals exactly, each date part
+/// as its digits, the counter as it renders (padded to its width, no other leading zero, 1 to
+/// [`COUNTER_MAX`]). `None` when it does not match: the value is kept and moves no counter
+/// (docs/decisions.md 7.17 part 4 "Import").
+#[must_use]
+pub fn kept(id: i64, parts: &[Part], text: &str) -> Option<Kept> {
+    let at = parts
+        .iter()
+        .position(|p| matches!(p, Part::Counter { .. }))?;
+    let (before, rest) = parts.split_at(at);
+    let (counter, after) = rest.split_first()?;
+    let Part::Counter { width } = counter else {
+        return None;
+    };
+    let mut out = Kept {
+        id,
+        n: 0,
+        year: None,
+        yy: None,
+        month: None,
+        day: None,
+    };
+    let mut middle = text;
+    for part in before {
+        middle = take_front(part, middle, &mut out)?;
+    }
+    for part in after.iter().rev() {
+        middle = take_back(part, middle, &mut out)?;
+    }
+    if middle.is_empty() || !middle.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = middle.parse().ok()?;
+    if !(1..=COUNTER_MAX).contains(&n) {
+        return None;
+    }
+    let canonical = format!("{n:0>width$}", width = usize::from(*width));
+    (canonical == middle).then_some(Kept { n, ..out })
+}
+
+/// The width of a date part, `None` for a literal or the counter.
+fn digits(part: &Part) -> Option<usize> {
+    match part {
+        Part::Year => Some(4),
+        Part::Yy | Part::Month | Part::Day => Some(2),
+        Part::Text(_) | Part::Counter { .. } => None,
+    }
+}
+
+fn set_part(part: &Part, value: &str, out: &mut Kept) -> Option<()> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v: i32 = value.parse().ok()?;
+    match part {
+        Part::Year if v >= 1 => out.year = Some(v),
+        Part::Yy => out.yy = Some(v),
+        Part::Month if (1..=12).contains(&v) => out.month = Some(v),
+        Part::Day if (1..=31).contains(&v) => out.day = Some(v),
+        _ => return None,
+    }
+    Some(())
+}
+
+fn take_front<'t>(part: &Part, text: &'t str, out: &mut Kept) -> Option<&'t str> {
+    if let Part::Text(t) = part {
+        return text.strip_prefix(t.as_str());
+    }
+    let n = digits(part)?;
+    let head = text.get(..n)?;
+    set_part(part, head, out)?;
+    text.get(n..)
+}
+
+fn take_back<'t>(part: &Part, text: &'t str, out: &mut Kept) -> Option<&'t str> {
+    if let Part::Text(t) = part {
+        return text.strip_suffix(t.as_str());
+    }
+    let n = digits(part)?;
+    let split = text.len().checked_sub(n)?;
+    let tail = text.get(split..)?;
+    set_part(part, tail, out)?;
+    text.get(..split)
+}
+
+/// `{1,NULL,3}`: an `int8[]` (or `int4[]`) literal of optional numbers.
+fn optional_array(values: impl IntoIterator<Item = Option<i64>>) -> String {
+    let mut out = String::from("{");
+    for (i, v) in values.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match v {
+            Some(v) => {
+                let _ = write!(out, "{v}");
+            }
+            None => out.push_str("NULL"),
+        }
+    }
+    out.push('}');
+    out
+}
+
+/// A `text[]` literal, every element quoted and escaped.
+fn text_array(values: &[String]) -> String {
+    let mut out = String::from("{");
+    for (i, v) in values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for c in v.chars() {
+            if c == '"' || c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push('"');
+    }
+    out.push('}');
+    out
+}
+
+/// The date expression a target's records are dated by, on `alias`.
+fn date_of(field: &Numbered, alias: &str) -> String {
+    match &field.date {
+        Some(d) => qualified(alias, d),
+        None => today().to_owned(),
+    }
+}
+
+/// The scope key of a target's records on `alias`.
+fn scope_of(field: &Numbered, alias: &str) -> String {
+    let cols: Vec<String> = field.scope.iter().map(|c| qualified(alias, c)).collect();
+    scope_key(&cols)
+}
+
+/// The draw statement: one row `(refused, numbered)`. See the module documentation.
+///
+/// # Errors
+/// `ZN-S350` (a format that cannot render, a start outside 1 to [`COUNTER_MAX`], nothing to draw),
+/// `ZN-S306` too many parameters.
+#[allow(clippy::too_many_lines)]
+pub fn draw(d: &Draw<'_>) -> Result<Statement, RenderError> {
+    if d.is_empty() {
+        return Err(refused("a draw with nothing to number"));
+    }
+    let mut tables: Vec<&(Ident, Vec<Target<'_>>)> = d
+        .tables
+        .iter()
+        .filter(|(_, ts)| ts.iter().any(|t| !t.ids.is_empty() || !t.kept.is_empty()))
+        .collect();
+    tables.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+    let mut w = Writer::new(d.tenant.0);
+    w.push("WITH ");
+    let mut first = true;
+    let mut sep = |w: &mut Writer| {
+        if !first {
+            w.push(", ");
+        }
+        first = false;
+    };
+    // (i, table, target) in (table, field) order.
+    let mut all: Vec<(usize, &Ident, &Target<'_>)> = Vec::new();
+    for (table, targets) in &tables {
+        for t in targets {
+            if t.ids.is_empty() && t.kept.is_empty() {
+                continue;
+            }
+            check_parts(&t.field.parts)?;
+            if !(1..=COUNTER_MAX).contains(&t.field.start) {
+                return Err(refused(format!(
+                    "a start of {}, outside 1 to {COUNTER_MAX}",
+                    t.field.start
+                )));
+            }
+            all.push((all.len(), table, t));
+        }
+    }
+    let mut keys = Vec::with_capacity(all.len());
+    for (i, table, t) in &all {
+        let f = t.field;
+        let (m, fk) = (
+            {
+                let before = w.sql.len();
+                w.bound(Value::Text(f.model.clone()), "text", "");
+                w.sql.split_off(before)
+            },
+            {
+                let before = w.sql.len();
+                w.bound(Value::Text(f.field.clone()), "text", "");
+                w.sql.split_off(before)
+            },
+        );
+        keys.push((m.clone(), fk.clone()));
+        // (1) the records that draw, locked in id order.
+        sep(&mut w);
+        let _ = write!(w.sql, "\"p{i}\" AS (SELECT \"t\".* FROM ");
+        w.ident(table);
+        w.push(" AS \"t\" WHERE \"t\".\"tenant_id\" = ");
+        w.push(TENANT);
+        w.push(" AND \"t\".\"id\" = ANY(");
+        w.bound(
+            Value::Text(crate::param::id_array_text(&t.ids)),
+            "int8",
+            "[])",
+        );
+        let _ = write!(w.sql, " AND {} IS NULL", qualified("t", &f.column));
+        if let Assign::When { column, values } = &f.assign {
+            let _ = write!(w.sql, " AND {} = ANY(", qualified("t", column));
+            w.bound(Value::Text(text_array(values)), "text", "[])");
+        }
+        w.push(" ORDER BY \"t\".\"id\" FOR NO KEY UPDATE OF \"t\")");
+        // (2) each record's series key, date and place in its series.
+        let date = date_of(f, "p");
+        sep(&mut w);
+        let _ = write!(
+            w.sql,
+            "\"k{i}\" AS (SELECT \"x\".*, row_number() OVER (PARTITION BY \"x\".\"scope\", \
+             \"x\".\"period\" ORDER BY \"x\".\"id\") AS \"pos\" FROM (SELECT \"p\".\"id\", {} AS \
+             \"scope\", COALESCE({}, '') AS \"period\", {date} AS \"d\" FROM \"p{i}\" AS \"p\") AS \
+             \"x\")",
+            scope_of(f, "p"),
+            period_key(f.reset, &date),
+        );
+        // The numbers this write keeps, with the date parts their text shows.
+        sep(&mut w);
+        let _ = write!(w.sql, "\"v{i}\" AS (SELECT \"v\".* FROM unnest(");
+        let column = |pick: fn(&Kept) -> Option<i64>| optional_array(t.kept.iter().map(pick));
+        w.bound(Value::Text(column(|k| Some(k.id))), "int8", "[], ");
+        w.bound(Value::Text(column(|k| Some(k.n))), "int8", "[], ");
+        w.bound(
+            Value::Text(column(|k| k.year.map(i64::from))),
+            "int4",
+            "[], ",
+        );
+        w.bound(Value::Text(column(|k| k.yy.map(i64::from))), "int4", "[], ");
+        w.bound(
+            Value::Text(column(|k| k.month.map(i64::from))),
+            "int4",
+            "[], ",
+        );
+        w.bound(Value::Text(column(|k| k.day.map(i64::from))), "int4", "[]");
+        w.push(") AS \"v\" (\"id\", \"n\", \"year\", \"yy\", \"month\", \"day\"))");
+        let kdate = date_of(f, "t");
+        sep(&mut w);
+        let _ = write!(
+            w.sql,
+            "\"q{i}\" AS (SELECT \"t\".\"id\", {} AS \"scope\", COALESCE({}, '') AS \"period\", \
+             \"v\".\"n\", ((\"v\".\"year\" IS NULL OR \"v\".\"year\" = extract(year FROM {kdate})) \
+             AND (\"v\".\"yy\" IS NULL OR \"v\".\"yy\" = extract(year FROM {kdate})::int4 % 100) \
+             AND (\"v\".\"month\" IS NULL OR \"v\".\"month\" = extract(month FROM {kdate})) \
+             AND (\"v\".\"day\" IS NULL OR \"v\".\"day\" = extract(day FROM {kdate}))) IS TRUE AS \
+             \"ok\" FROM \"v{i}\" AS \"v\" JOIN ",
+            scope_of(f, "t"),
+            period_key(f.reset, &kdate),
+        );
+        w.ident(table);
+        w.push(" AS \"t\" ON \"t\".\"tenant_id\" = ");
+        w.push(TENANT);
+        w.push(" AND \"t\".\"id\" = \"v\".\"id\")");
+    }
+    // The count and the highest kept number of every series, one row each.
+    sep(&mut w);
+    w.push(
+        "\"g\" AS (SELECT \"a\".\"model\", \"a\".\"field\", \"a\".\"scope\", \"a\".\"period\", \
+         sum(\"a\".\"n\")::int8 AS \"n\", max(\"a\".\"kept\")::int8 AS \"kept\", \
+         max(\"a\".\"start\")::int8 AS \"start\" FROM (",
+    );
+    for (n, ((i, _, t), (m, fk))) in all.iter().zip(&keys).enumerate() {
+        if n > 0 {
+            w.push(" UNION ALL ");
+        }
+        let start = t.field.start;
+        let _ = write!(
+            w.sql,
+            "SELECT {m} AS \"model\", {fk} AS \"field\", \"k\".\"scope\", \"k\".\"period\", 1 AS \
+             \"n\", 0::int8 AS \"kept\", {start}::int8 AS \"start\" FROM \"k{i}\" AS \"k\" WHERE \
+             \"k\".\"d\" IS NOT NULL UNION ALL SELECT {m}, {fk}, \"q\".\"scope\", \"q\".\"period\", \
+             0, \"q\".\"n\", {start}::int8 FROM \"q{i}\" AS \"q\" WHERE \"q\".\"ok\""
+        );
+    }
+    w.push(
+        ") AS \"a\" GROUP BY \"a\".\"model\", \"a\".\"field\", \"a\".\"scope\", \"a\".\"period\")",
+    );
+    // (3) every counter row, in the full key order.
+    sep(&mut w);
+    let _ = write!(
+        w.sql,
+        "\"c\" AS (INSERT INTO \"{TABLE}\" AS \"c\" (\"tenant_id\", \"model\", \"field\", \"scope\", \
+         \"period\", \"next\", \"drawn_at\") SELECT {TENANT}, \"g\".\"model\", \"g\".\"field\", \
+         \"g\".\"scope\", \"g\".\"period\", GREATEST(\"g\".\"start\", \"g\".\"kept\" + 1) + \
+         \"g\".\"n\", CASE WHEN \"g\".\"n\" > 0 THEN now() END FROM \"g\" ORDER BY \"g\".\"model\", \
+         \"g\".\"field\", \"g\".\"scope\", \"g\".\"period\" ON CONFLICT (\"tenant_id\", \"model\", \
+         \"field\", \"scope\", \"period\") DO UPDATE SET (\"next\", \"drawn_at\") = (SELECT \
+         GREATEST(\"c\".\"next\", \"h\".\"kept\" + 1) + \"h\".\"n\", CASE WHEN \"h\".\"n\" > 0 THEN \
+         now() ELSE \"c\".\"drawn_at\" END FROM \"g\" AS \"h\" WHERE \"h\".\"model\" = \
+         EXCLUDED.\"model\" AND \"h\".\"field\" = EXCLUDED.\"field\" AND \"h\".\"scope\" = \
+         EXCLUDED.\"scope\" AND \"h\".\"period\" = EXCLUDED.\"period\") RETURNING \"c\".\"model\", \
+         \"c\".\"field\", \"c\".\"scope\", \"c\".\"period\", \"c\".\"next\")"
+    );
+    // Each drawing record's counter value.
+    for ((i, _, _), (m, fk)) in all.iter().zip(&keys) {
+        sep(&mut w);
+        let _ = write!(
+            w.sql,
+            "\"r{i}\" AS (SELECT \"k\".\"id\", \"k\".\"d\", \"c\".\"next\" - \"g\".\"n\" + \
+             \"k\".\"pos\" - 1 AS \"num\" FROM \"k{i}\" AS \"k\" JOIN \"g\" ON \"g\".\"model\" = {m} \
+             AND \"g\".\"field\" = {fk} AND \"g\".\"scope\" = \"k\".\"scope\" AND \"g\".\"period\" \
+             = \"k\".\"period\" JOIN \"c\" ON \"c\".\"model\" = \"g\".\"model\" AND \"c\".\"field\" \
+             = \"g\".\"field\" AND \"c\".\"scope\" = \"g\".\"scope\" AND \"c\".\"period\" = \
+             \"g\".\"period\")"
+        );
+    }
+    // (4) one update per table, setting each numbered column it draws.
+    let mut updates = Vec::new();
+    for (u, (table, _)) in tables.iter().enumerate() {
+        let mine: Vec<&(usize, &Ident, &Target<'_>)> =
+            all.iter().filter(|(_, t, _)| *t == table).collect();
+        if mine.iter().all(|(_, _, t)| t.ids.is_empty()) {
+            continue;
+        }
+        let drawing: Vec<&&(usize, &Ident, &Target<'_>)> =
+            mine.iter().filter(|(_, _, t)| !t.ids.is_empty()).collect();
+        sep(&mut w);
+        let _ = write!(w.sql, "\"u{u}\" AS (UPDATE ");
+        w.ident(table);
+        w.push(" AS \"t\" SET ");
+        for (n, (i, _, t)) in drawing.iter().enumerate() {
+            if n > 0 {
+                w.push(", ");
+            }
+            w.ident(&t.field.column);
+            w.push(" = COALESCE(");
+            number(
+                &mut w,
+                &t.field.parts,
+                &format!("\"r{i}\".\"num\""),
+                &format!("\"r{i}\".\"d\""),
+            )?;
+            let _ = write!(w.sql, ", {})", qualified("t", &t.field.column));
+        }
+        w.push(" FROM (");
+        for (n, (i, _, _)) in drawing.iter().enumerate() {
+            if n > 0 {
+                w.push(" UNION ");
+            }
+            let _ = write!(w.sql, "SELECT \"id\" FROM \"r{i}\"");
+        }
+        w.push(") AS \"ids\"");
+        for (i, _, _) in &drawing {
+            let _ = write!(
+                w.sql,
+                " LEFT JOIN \"r{i}\" ON \"r{i}\".\"id\" = \"ids\".\"id\""
+            );
+        }
+        w.push(" WHERE \"t\".\"tenant_id\" = ");
+        w.push(TENANT);
+        w.push(" AND \"t\".\"id\" = \"ids\".\"id\" RETURNING \"t\".\"id\")");
+        updates.push(u);
+    }
+    // The verdicts and the count of numbered records.
+    let union = |prefix: &str, cond: &str| {
+        let mut s = String::new();
+        for (n, (i, _, _)) in all.iter().enumerate() {
+            if n > 0 {
+                s.push_str(" UNION ALL ");
+            }
+            let _ = write!(s, "SELECT \"id\" FROM \"{prefix}{i}\" WHERE {cond}");
+        }
+        s
+    };
+    let _ = write!(
+        w.sql,
+        " SELECT zn_guard(ARRAY(SELECT \"z\".\"id\" FROM ({}) AS \"z\" ORDER BY \"z\".\"id\" LIMIT \
+         10), '{SERIES_STATE}', 0, {DATE_NULL}) + zn_guard(ARRAY(SELECT \"z\".\"id\" FROM ({}) AS \
+         \"z\" ORDER BY \"z\".\"id\" LIMIT 10), '{SERIES_STATE}', 0, {KEPT_PERIOD}) AS \"refused\", \
+         (0",
+        union("k", "\"d\" IS NULL"),
+        union("q", "NOT \"ok\""),
+    );
+    for u in updates {
+        let _ = write!(w.sql, " + (SELECT count(*) FROM \"u{u}\")");
+    }
+    w.push(")::int8 AS \"numbered\"");
+    w.finish()
+}
+
+/// The draw as a wave item, for the wave that carries `COMMIT` (0 round trips more).
+///
+/// # Errors
+/// As [`draw`].
+pub fn draw_item(d: &Draw<'_>) -> Result<Fixed, RenderError> {
+    Ok(Fixed {
+        tenant: d.tenant,
+        statement: draw(d)?,
+        rows: true,
+        what: "sequence draw",
+    })
+}
+
+impl crate::Tx {
+    /// Sends the draw `d` on its own, as the transaction's last statement before its end (a
+    /// schedule page, shipped data); returns how many records it numbered.
+    ///
+    /// # Errors
+    /// `ZN-S353` a record that cannot be numbered in its series, `ZN-S351` a counter past its
+    /// maximum, `ZN-S350`, and the transaction's other errors (a lock wait past `lock_timeout`).
+    pub async fn draw(&self, d: &Draw<'_>) -> Result<u64, crate::DbError> {
+        let rows = self.rows(d.tenant, draw(d)).await?;
+        match rows.first().and_then(|r| r.get(1)) {
+            Some(Some(Value::Int(n))) => Ok(u64::try_from(*n).unwrap_or(0)),
+            _ => Err(crate::DbError::Decode(
+                "a sequence draw answered another shape".to_owned(),
+            )),
+        }
+    }
+}
+
+// ── The counter table and its migration ──
+
+fn id(name: &str) -> Result<Ident, IdentError> {
+    Ident::new(name)
+}
+
+/// `zn_sequence_counter__<subject>__<kind>`, as `zn_engine::physical::object_name` names it.
+fn object(subject: &str, kind: &str) -> Result<Ident, IdentError> {
+    id(&format!("{TABLE}__{subject}__{kind}"))
+}
+
+fn column(name: &str, ty: ColumnType, not_null: bool) -> Result<TableColumn, IdentError> {
+    Ok(TableColumn::Plain(Column {
+        name: id(name)?,
+        ty,
+        not_null,
+        default: None,
+    }))
+}
+
+/// The counter table: tenant-led primary key `(tenant_id, model, field, scope, period)`, FORCE RLS
+/// with the one tenant policy, `next` within 1 to [`COUNTER_MAX`], fill factor [`FILL_FACTOR`], and
+/// the application role's `DELETE` revoked (a series is never forgotten, so a counter can never
+/// restart under numbers already issued). No foreign key: a series belongs to the registry.
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn table(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
+    let create = CreateTable {
+        table: id(TABLE)?,
+        columns: vec![
+            column(TENANT_COLUMN, ColumnType::Bigint, true)?,
+            column("model", ColumnType::Text, true)?,
+            column("field", ColumnType::Text, true)?,
+            column("scope", ColumnType::Jsonb, true)?,
+            column("period", ColumnType::Text, true)?,
+            column("next", ColumnType::Bigint, true)?,
+            column("drawn_at", ColumnType::Timestamptz, false)?,
+        ],
+        primary_key: PrimaryKey {
+            name: object("series", "pk")?,
+            columns: vec![
+                id(TENANT_COLUMN)?,
+                id("model")?,
+                id("field")?,
+                id("scope")?,
+                id("period")?,
+            ],
+        },
+        checks: vec![
+            NamedCheck {
+                name: id(NEXT_CHECK)?,
+                check: Check::Between {
+                    column: id("next")?,
+                    min: 1,
+                    max: COUNTER_MAX,
+                },
+            },
+            NamedCheck {
+                name: object("period", "ck")?,
+                check: Check::Octets {
+                    column: id("period")?,
+                    min: 0,
+                    max: 10,
+                },
+            },
+        ],
+        app_role: app_role.clone(),
+    };
+    Ok(vec![
+        DdlOp::CreateTable(create),
+        DdlOp::FillFactor {
+            table: id(TABLE)?,
+            percent: FILL_FACTOR,
+        },
+        DdlOp::NoDelete {
+            table: id(TABLE)?,
+            app_role: app_role.clone(),
+        },
+    ])
+}
+
+/// zn-sql's sequence migration: `sql-0010-sequence-counter`, the counter table, and `zn_guard`
+/// replaced so it raises `ZNV07` too (after `sql-0002-guard`, [`crate::wave::framework_migrations`]).
+///
+/// # Errors
+/// Never in practice (see [`table`]).
+pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration>, String> {
+    let mut ops = table(app_role).map_err(|e| e.to_string())?;
+    ops.push(crate::wave::function(app_role).map_err(|e| e.to_string())?);
+    Ok(vec![FrameworkMigration { id: MIGRATION, ops }])
+}
+
+#[cfg(test)]
+mod tests;
+
+// ── The date fill in the assigning write (docs/decisions.md 7.17 part 2) ──
+
+/// An insert's fill of a series date: `column` written as the tenant's today where its value is
+/// NULL, in the rows `rows` flags (by index; those that draw at this insert).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertFill {
+    pub column: Ident,
+    pub rows: Vec<bool>,
+}
+
+/// An update's fill of a series date: `column` set to the tenant's today where it would be NULL
+/// after the update, on the rows a `when` of `when` picks (its number still null and its enum,
+/// after the update, at one of the values), in a `CASE` of the update's `SET`, so other rows keep
+/// their date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateFill {
+    pub column: Ident,
+    pub when: Vec<FillWhen>,
+}
+
+/// One numbered field whose `when` assignment fills an [`UpdateFill`]'s date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FillWhen {
+    /// The numbered column, still null on a row that draws.
+    pub number: Ident,
+    /// The `when` enum column and its values.
+    pub enum_column: Ident,
+    pub values: Vec<String>,
+}
+
+/// Per column of `columns`, the rows a fill flags; `ZN-S350` for a fill of a column not written or
+/// of another number of rows, or two fills of one column.
+pub(crate) fn fill_rows<'f>(
+    columns: &[Ident],
+    rows: usize,
+    fill: &'f [InsertFill],
+) -> Result<Vec<Option<&'f [bool]>>, RenderError> {
+    let mut out: Vec<Option<&[bool]>> = vec![None; columns.len()];
+    for f in fill {
+        let Some(i) = columns.iter().position(|c| *c == f.column) else {
+            return Err(refused(format!(
+                "a date fill of {}, which the insert does not write",
+                f.column.as_str()
+            )));
+        };
+        if f.rows.len() != rows || out[i].is_some() {
+            return Err(refused(format!(
+                "a date fill of {} for {} rows of {rows}, or twice",
+                f.column.as_str(),
+                f.rows.len()
+            )));
+        }
+        out[i] = Some(f.rows.as_slice());
+    }
+    Ok(out)
+}
+
+/// Whether row `row` of column `col` is filled.
+pub(crate) fn filled(fills: &[Option<&[bool]>], col: usize, row: usize) -> bool {
+    fills
+        .get(col)
+        .copied()
+        .flatten()
+        .and_then(|rows| rows.get(row))
+        .copied()
+        .unwrap_or(false)
+}
+
+/// A value of an insert's row: `COALESCE(<value>, <today>)` when `fill`, else the value or `NULL`.
+pub(crate) fn cell(w: &mut Writer, v: Option<&Value>, fill: bool) {
+    if fill {
+        w.push("COALESCE(");
+    }
+    match v {
+        Some(v) => w.value(v),
+        None if fill => w.push("NULL::date"),
+        None => w.push("NULL"),
+    }
+    if fill {
+        w.push(", ");
+        w.push(today());
+        w.push(")");
+    }
+}
+
+/// `ZN-S350` for a fill without a `when`, or two fills of one column.
+pub(crate) fn check_fills(fill: &[UpdateFill]) -> Result<(), RenderError> {
+    for (i, f) in fill.iter().enumerate() {
+        if f.when.is_empty() || f.when.iter().any(|w| w.values.is_empty()) {
+            return Err(refused(format!(
+                "a date fill of {} without its condition",
+                f.column.as_str()
+            )));
+        }
+        if fill[..i].iter().any(|g| g.column == f.column) {
+            return Err(refused(format!("two date fills of {}", f.column.as_str())));
+        }
+    }
+    Ok(())
+}
+
+/// The value column `c` holds after an update: the row's new value, NULL, or the stored one.
+fn after_update(
+    c: &Ident,
+    alias: &Ident,
+    columns: &[Ident],
+    kinds: &[Option<crate::param::Kind>],
+    rows: &str,
+) -> String {
+    match columns.iter().position(|x| x == c) {
+        Some(i) if kinds.get(i).copied().flatten().is_some() => {
+            format!("{rows}.\"{}\"", c.as_str())
+        }
+        Some(_) => "NULL".to_owned(),
+        None => qualified(alias.as_str(), c),
+    }
+}
+
+/// `CASE WHEN <a when picks the row> THEN COALESCE(<date after>, <today>) ELSE <date after> END`.
+pub(crate) fn fill_set(
+    w: &mut Writer,
+    f: &UpdateFill,
+    alias: &Ident,
+    columns: &[Ident],
+    kinds: &[Option<crate::param::Kind>],
+    rows: &str,
+) {
+    let date = after_update(&f.column, alias, columns, kinds, rows);
+    w.push("CASE WHEN ");
+    for (i, when) in f.when.iter().enumerate() {
+        if i > 0 {
+            w.push(" OR ");
+        }
+        let _ = write!(
+            w.sql,
+            "({} IS NULL AND ({})::text = ANY(",
+            qualified(alias.as_str(), &when.number),
+            after_update(&when.enum_column, alias, columns, kinds, rows)
+        );
+        w.bound(Value::Text(text_array(&when.values)), "text", "[]))");
+    }
+    let _ = write!(w.sql, " THEN COALESCE({date}, {}) ELSE {date} END", today());
+}
+
+impl crate::Tx {
+    /// [`crate::Tx::insert`] with the series dates `fill` names filled with the tenant's today.
+    ///
+    /// # Errors
+    /// As [`crate::Tx::insert`]; `ZN-S350` a malformed fill.
+    pub async fn insert_filling(
+        &self,
+        q: &crate::query::Insert,
+        fill: &[InsertFill],
+    ) -> Result<Vec<crate::Row>, crate::DbError> {
+        if fill.is_empty() {
+            return self.insert(q).await;
+        }
+        let rows = self
+            .rows(q.tenant, crate::render::insert_with(q, fill))
+            .await?;
+        if q.returning.is_empty() {
+            return Ok(rows);
+        }
+        crate::db::in_insert_order(rows, q.rows.len())
+    }
+
+    /// [`crate::Tx::update`] with the series dates `fill` names filled with the tenant's today.
+    ///
+    /// # Errors
+    /// As [`crate::Tx::update`]; `ZN-S350` a malformed fill.
+    pub async fn update_filling(
+        &self,
+        q: &crate::query::Update,
+        fill: &[UpdateFill],
+    ) -> Result<u64, crate::DbError> {
+        if fill.is_empty() {
+            return self.update(q).await;
+        }
+        if !q.old.is_empty() {
+            return Err(crate::DbError::Render(RenderError::WrongMethod(
+                "an update returning its old values answers rows: use Tx::update_old",
+            )));
+        }
+        self.count(q.tenant, crate::render::update_with(q, fill))
+            .await
+    }
+}

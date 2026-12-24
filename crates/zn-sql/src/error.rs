@@ -53,6 +53,10 @@ pub enum RenderError {
     /// `ZN-S315`: a statement sent through a method that would drop its answer (`why` names the
     /// statement and the method to use).
     WrongMethod(&'static str),
+    /// `ZN-S350`: a sequence format or draw that cannot be rendered (`what` says why: a part outside
+    /// the grammar, a width out of range, a start out of range, nothing to draw); refused before
+    /// anything is sent.
+    Sequence(String),
 }
 
 impl RenderError {
@@ -75,6 +79,7 @@ impl RenderError {
             Self::Guard(_) => "ZN-S317",
             Self::TooManyRows { .. } => "ZN-S314",
             Self::WrongMethod(_) => "ZN-S315",
+            Self::Sequence(_) => "ZN-S350",
         }
     }
 }
@@ -114,6 +119,7 @@ impl fmt::Display for RenderError {
                 )
             }
             Self::WrongMethod(why) => write!(f, "sent through the wrong method: {why}"),
+            Self::Sequence(what) => write!(f, "a sequence draw cannot be rendered: {what}"),
         }
     }
 }
@@ -212,6 +218,14 @@ pub enum DbError {
     /// [`crate::control::ConcurrentLock::MAX_MS`], or not a whole number of milliseconds; `given` is
     /// the text as written, cut at 32 characters.
     ConcurrentLockSetting { given: String },
+    /// `ZN-S353`: the sequence draw found records it cannot number in their series (`rule`
+    /// [`crate::sequence::DATE_NULL`]: the declared series date is null; [`crate::sequence::KEPT_PERIOD`]:
+    /// a kept number's date parts name another period than its record's date); at most 10 ids, never
+    /// values. Nothing was committed.
+    Series { rule: u32, ids: Vec<i64> },
+    /// `ZN-S351`: a series' counter would pass its maximum
+    /// ([`crate::sequence::COUNTER_MAX`]); never wrapped. Nothing was committed.
+    CounterMax,
 }
 
 impl DbError {
@@ -239,6 +253,8 @@ impl DbError {
             Self::MigrationLockBusy { .. } => "ZN-S395",
             Self::LockWaitSetting { .. } => "ZN-S396",
             Self::ConcurrentLockSetting { .. } => "ZN-S397",
+            Self::Series { .. } => "ZN-S353",
+            Self::CounterMax => "ZN-S351",
         }
     }
 
@@ -250,6 +266,8 @@ impl DbError {
             Self::ReadLocked { .. } => Some(LOCK_NOT_AVAILABLE),
             Self::Verdict { verdict, .. } => Some(verdict.sqlstate()),
             Self::LockCap { .. } => Some(LOCK_CAP_STATE),
+            Self::Series { .. } => Some(crate::sequence::SERIES_STATE),
+            Self::CounterMax => Some("23514"),
             _ => None,
         }
     }
@@ -300,6 +318,30 @@ impl DbError {
                  whole number of milliseconds from {} to {}",
                 crate::control::ConcurrentLock::MIN_MS,
                 crate::control::ConcurrentLock::MAX_MS
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl DbError {
+    /// The text of the sequence draw's refusals ([`DbError::Series`], [`DbError::CounterMax`]),
+    /// after their code.
+    fn fmt_sequence(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Series { rule, ids } => write!(
+                f,
+                "records {ids:?} cannot be numbered in their series ({})",
+                if *rule == crate::sequence::KEPT_PERIOD {
+                    "a kept number names another period than its record's date"
+                } else {
+                    "the series date is null"
+                }
+            ),
+            Self::CounterMax => write!(
+                f,
+                "a series' counter would pass its maximum of {}; nothing was committed",
+                crate::sequence::COUNTER_MAX
             ),
             _ => Ok(()),
         }
@@ -400,6 +442,7 @@ impl fmt::Display for DbError {
                     "every permit is in use"
                 }
             ),
+            Self::Series { .. } | Self::CounterMax => self.fmt_sequence(f),
         }
     }
 }
@@ -419,6 +462,12 @@ impl From<tokio_postgres::Error> for DbError {
                 Self::Ended(format!("{} ({})", db.message(), db.code().code()))
             }
             Some(db) if let Some(v) = verdict(db.code().code(), db.detail()) => v,
+            Some(db)
+                if db.code().code() == "23514"
+                    && db.constraint() == Some(crate::sequence::NEXT_CHECK) =>
+            {
+                Self::CounterMax
+            }
             Some(db) => {
                 let sqlstate = db.code().code();
                 Self::Query {
@@ -444,7 +493,7 @@ const ENDED: [&str; 2] = ["25P03", "25P04"];
 /// The SQLSTATE `zn_guard` raises when a [`crate::query::Lock`] matched more rows than its cap.
 pub(crate) const LOCK_CAP_STATE: &str = "ZNV06";
 
-/// A `zn_guard` raise (`ZNV01`-`ZNV06`, `DETAIL` `{"op": n, "rule": n, "ids": [...]}`) as its
+/// A `zn_guard` raise (`ZNV01`-`ZNV07`, `DETAIL` `{"op": n, "rule": n, "ids": [...]}`) as its
 /// error; `None` for any other SQLSTATE, or a `DETAIL` that is not ours (then it stays a plain
 /// [`DbError::Query`], which keeps its SQLSTATE).
 fn verdict(sqlstate: &str, detail: Option<&str>) -> Option<DbError> {
@@ -467,6 +516,9 @@ fn verdict(sqlstate: &str, detail: Option<&str>) -> Option<DbError> {
         .collect::<Option<Vec<i64>>>()?;
     if sqlstate == LOCK_CAP_STATE {
         return Some(DbError::LockCap { cap: rule });
+    }
+    if sqlstate == crate::sequence::SERIES_STATE {
+        return Some(DbError::Series { rule, ids });
     }
     Verdict::from_sqlstate(sqlstate, rule).map(|verdict| DbError::Verdict { verdict, op, ids })
 }

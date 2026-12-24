@@ -1,0 +1,404 @@
+//! The sequence module's pure parts: kept values against a format, the renderer's text, the draw's
+//! shape and refusals, the date fills, the counter table's DDL. Against Postgres: `tests/sequence.rs`.
+
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use crate::ddl::AppRole;
+
+fn ident(s: &str) -> Ident {
+    Ident::new(s).unwrap()
+}
+
+/// `ORD-{yy}{month}-{n:4}`.
+fn order_parts() -> Vec<Part> {
+    vec![
+        Part::Text("ORD-".into()),
+        Part::Yy,
+        Part::Month,
+        Part::Text("-".into()),
+        Part::Counter { width: 4 },
+    ]
+}
+
+fn numbered(assign: Assign) -> Numbered {
+    Numbered {
+        model: "sales:2".into(),
+        field: "sales:12".into(),
+        column: ident("number"),
+        parts: order_parts(),
+        reset: Reset::Month,
+        scope: vec![ident("company")],
+        date: Some(ident("quoted_on")),
+        assign,
+        start: 1,
+    }
+}
+
+#[test]
+fn a_kept_value_names_its_counter_and_date_parts() {
+    let k = kept(7, &order_parts(), "ORD-2612-0040").unwrap();
+    assert_eq!(
+        k,
+        Kept {
+            id: 7,
+            n: 40,
+            year: None,
+            yy: Some(26),
+            month: Some(12),
+            day: None
+        }
+    );
+    // Past its width the counter grows; padded to its width only.
+    assert_eq!(kept(1, &order_parts(), "ORD-2612-12345").unwrap().n, 12345);
+    for bad in [
+        "ORD-2612-040",                 // shorter than its width
+        "ORD-2612-00040",               // a leading zero past the width
+        "ORD-2612-0000",                // zero
+        "ORD-2613-0001",                // month 13
+        "ord-2612-0001",                // literal case
+        "ORD-2612-",                    // no counter
+        "ORD-26x2-0001",                // a date part not digits
+        "XORD-2612-0001",               // a literal off by one
+        "ORD-2612-0001 ",               // trailing text
+        "ORD-2612-1000000000000000000", // past the counter's maximum
+    ] {
+        assert_eq!(kept(1, &order_parts(), bad), None, "{bad}");
+    }
+    // A counter between fixed-width parts on both sides.
+    let parts = vec![
+        Part::Year,
+        Part::Text("/".into()),
+        Part::Counter { width: 1 },
+        Part::Text("-".into()),
+        Part::Day,
+    ];
+    let k = kept(3, &parts, "2027/42-31").unwrap();
+    assert_eq!((k.year, k.n, k.day), (Some(2027), 42, Some(31)));
+    // Literals that look like the parts are matched exactly, never as patterns.
+    let tricky = vec![Part::Text("%_'".into()), Part::Counter { width: 2 }];
+    assert_eq!(kept(1, &tricky, "%_'07").unwrap().n, 7);
+    assert_eq!(kept(1, &tricky, "a_'07"), None);
+    assert_eq!(kept(1, &[Part::Text("x".into())], "x"), None);
+}
+
+#[test]
+fn the_renderer_binds_literals_and_pads_only_when_shorter() {
+    let mut w = Writer::new(1);
+    number(&mut w, &order_parts(), "n", "d").unwrap();
+    let st = w.finish().unwrap();
+    assert_eq!(
+        st.sql,
+        "($2::text || to_char(d, 'YY') || to_char(d, 'MM') || $3::text || CASE WHEN \
+         length((n)::text) < 4 THEN lpad((n)::text, 4, '0') ELSE (n)::text END)"
+    );
+    assert_eq!(
+        st.params,
+        vec![
+            Some(Value::Int(1)),
+            Some(Value::Text("ORD-".into())),
+            Some(Value::Text("-".into()))
+        ]
+    );
+    let mut w = Writer::new(1);
+    number(
+        &mut w,
+        &[Part::Counter { width: 1 }, Part::Year, Part::Day],
+        "n",
+        "d",
+    )
+    .unwrap();
+    assert_eq!(
+        w.finish().unwrap().sql,
+        "((n)::text || to_char(d, 'YYYY') || to_char(d, 'DD'))"
+    );
+}
+
+#[test]
+fn a_format_that_cannot_render_is_refused_before_sending() {
+    for parts in [
+        vec![],
+        vec![Part::Text("A".into())],
+        vec![Part::Counter { width: 1 }, Part::Counter { width: 2 }],
+        vec![Part::Counter { width: 0 }],
+        vec![Part::Counter { width: 19 }],
+        vec![Part::Text(String::new()), Part::Counter { width: 1 }],
+    ] {
+        let mut w = Writer::new(1);
+        let e = number(&mut w, &parts, "n", "d").unwrap_err();
+        assert_eq!(e.code(), "ZN-S350", "{parts:?}");
+    }
+}
+
+#[test]
+fn period_and_scope_keys_are_built_in_sql() {
+    assert_eq!(period_key(Reset::Never, "d"), "''::text");
+    assert_eq!(period_key(Reset::Year, "d"), "to_char(d, 'YYYY')");
+    assert_eq!(period_key(Reset::Month, "d"), "to_char(d, 'YYYY-MM')");
+    assert_eq!(period_key(Reset::Day, "d"), "to_char(d, 'YYYY-MM-DD')");
+    assert_eq!(scope_key(&[]), "'[]'::jsonb");
+    assert_eq!(
+        scope_key(&["a".into(), "b".into()]),
+        "jsonb_build_array(a, b)"
+    );
+    assert_eq!(today(), "(now() AT TIME ZONE 'UTC')::date");
+}
+
+#[test]
+fn a_draw_locks_records_first_then_every_counter_in_key_order() {
+    let create = numbered(Assign::Create);
+    let d = Draw {
+        tenant: TenantId(4),
+        tables: vec![(
+            ident("sales_order"),
+            vec![Target {
+                field: &create,
+                ids: vec![10, 11],
+                kept: vec![],
+            }],
+        )],
+    };
+    let st = draw(&d).unwrap();
+    let sql = &st.sql;
+    let at = |s: &str| sql.find(s).unwrap_or_else(|| panic!("{s} in {sql}"));
+    assert!(at("FOR NO KEY UPDATE OF \"t\"") < at("INSERT INTO \"zn_sequence_counter\""));
+    assert!(sql.contains(
+        "ORDER BY \"g\".\"model\", \"g\".\"field\", \"g\".\"scope\", \"g\".\"period\" ON CONFLICT"
+    ));
+    assert!(sql.contains("jsonb_build_array(\"p\".\"company\")"));
+    assert!(sql.contains("to_char(\"p\".\"quoted_on\", 'YYYY-MM')"));
+    assert!(sql.contains("'ZNV07', 0, 0)"));
+    assert!(sql.contains("'ZNV07', 0, 1)"));
+    assert!(sql.contains("UPDATE \"sales_order\" AS \"t\" SET \"number\" = COALESCE("));
+    // Every statement is tenant-filtered and literals are parameters.
+    assert_eq!(st.params[0], Some(Value::Int(4)));
+    assert!(st.params.contains(&Some(Value::Text("ORD-".into()))));
+    assert!(!sql.contains("ORD-"));
+    assert!(sql.contains("\"t\".\"tenant_id\" = $1::int8"));
+    // A `when` assignment picks only the records at its values.
+    let when = numbered(Assign::When {
+        column: ident("state"),
+        values: vec!["confirmed".into()],
+    });
+    let d = Draw {
+        tenant: TenantId(4),
+        tables: vec![(
+            ident("sales_order"),
+            vec![Target {
+                field: &when,
+                ids: vec![10],
+                kept: vec![],
+            }],
+        )],
+    };
+    let st = draw(&d).unwrap();
+    assert!(st.sql.contains("AND \"t\".\"state\" = ANY("));
+    assert!(
+        st.params
+            .contains(&Some(Value::Text("{\"confirmed\"}".into())))
+    );
+}
+
+#[test]
+fn a_draw_of_two_tables_takes_them_in_name_order_and_one_update_each() {
+    let a = numbered(Assign::Create);
+    let mut b = numbered(Assign::Create);
+    b.model = "sales:9".into();
+    b.field = "sales:1".into();
+    b.date = None;
+    b.scope = vec![];
+    let d = Draw {
+        tenant: TenantId(1),
+        tables: vec![
+            (
+                ident("sales_quote"),
+                vec![Target {
+                    field: &b,
+                    ids: vec![1],
+                    kept: vec![],
+                }],
+            ),
+            (
+                ident("sales_order"),
+                vec![Target {
+                    field: &a,
+                    ids: vec![2],
+                    kept: vec![],
+                }],
+            ),
+        ],
+    };
+    let sql = draw(&d).unwrap().sql;
+    assert!(sql.find("FROM \"sales_order\"").unwrap() < sql.find("FROM \"sales_quote\"").unwrap());
+    assert_eq!(sql.matches("UPDATE \"").count(), 2);
+    assert!(sql.contains("'[]'::jsonb"));
+    assert!(sql.contains(today()));
+}
+
+#[test]
+fn a_draw_with_only_kept_numbers_raises_counters_and_updates_nothing() {
+    let f = numbered(Assign::Create);
+    let d = Draw {
+        tenant: TenantId(1),
+        tables: vec![(
+            ident("sales_order"),
+            vec![Target {
+                field: &f,
+                ids: vec![],
+                kept: vec![kept(5, &f.parts, "ORD-2612-0040").unwrap()],
+            }],
+        )],
+    };
+    let st = draw(&d).unwrap();
+    assert!(!st.sql.contains("UPDATE \""));
+    assert!(st.params.contains(&Some(Value::Text("{40}".into()))));
+    assert!(st.params.contains(&Some(Value::Text("{26}".into()))));
+    assert!(st.params.contains(&Some(Value::Text("{NULL}".into()))));
+}
+
+#[test]
+fn an_empty_draw_or_a_bad_start_is_refused() {
+    let mut f = numbered(Assign::Create);
+    let empty = Draw {
+        tenant: TenantId(1),
+        tables: vec![(
+            ident("sales_order"),
+            vec![Target {
+                field: &f,
+                ids: vec![],
+                kept: vec![],
+            }],
+        )],
+    };
+    assert!(empty.is_empty());
+    assert_eq!(draw(&empty).unwrap_err().code(), "ZN-S350");
+    for start in [0, COUNTER_MAX + 1] {
+        f.start = start;
+        let d = Draw {
+            tenant: TenantId(1),
+            tables: vec![(
+                ident("sales_order"),
+                vec![Target {
+                    field: &f,
+                    ids: vec![1],
+                    kept: vec![],
+                }],
+            )],
+        };
+        assert_eq!(draw(&d).unwrap_err().code(), "ZN-S350", "{start}");
+    }
+}
+
+#[test]
+fn fills_name_their_columns_and_rows() {
+    let columns = [ident("a"), ident("quoted_on")];
+    let fill = [InsertFill {
+        column: ident("quoted_on"),
+        rows: vec![true, false],
+    }];
+    let rows = fill_rows(&columns, 2, &fill).unwrap();
+    assert!(filled(&rows, 1, 0) && !filled(&rows, 1, 1) && !filled(&rows, 0, 0));
+    assert!(!filled(&rows, 9, 0));
+    // A column the insert does not write, the wrong number of rows, twice.
+    for bad in [
+        vec![InsertFill {
+            column: ident("b"),
+            rows: vec![true, true],
+        }],
+        vec![InsertFill {
+            column: ident("a"),
+            rows: vec![true],
+        }],
+        vec![
+            InsertFill {
+                column: ident("a"),
+                rows: vec![true, true],
+            },
+            InsertFill {
+                column: ident("a"),
+                rows: vec![true, true],
+            },
+        ],
+    ] {
+        assert_eq!(fill_rows(&columns, 2, &bad).unwrap_err().code(), "ZN-S350");
+    }
+    let mut w = Writer::new(1);
+    cell(&mut w, None, true);
+    cell(&mut w, None, false);
+    cell(&mut w, Some(&Value::Date("2026-12-31".into())), true);
+    assert_eq!(
+        w.sql,
+        format!(
+            "COALESCE(NULL::date, {t})NULLCOALESCE($2::date, {t})",
+            t = today()
+        )
+    );
+}
+
+#[test]
+fn an_update_fill_sets_the_date_only_on_rows_that_draw() {
+    let fill = UpdateFill {
+        column: ident("quoted_on"),
+        when: vec![FillWhen {
+            number: ident("number"),
+            enum_column: ident("state"),
+            values: vec!["confirmed".into()],
+        }],
+    };
+    let mut w = Writer::new(1);
+    let columns = [ident("state")];
+    let kinds = [Some(crate::param::Kind::Text)];
+    fill_set(&mut w, &fill, &ident("t"), &columns, &kinds, "\"zn$rows\"");
+    assert_eq!(
+        w.sql,
+        format!(
+            "CASE WHEN (\"t\".\"number\" IS NULL AND (\"zn$rows\".\"state\")::text = \
+             ANY($2::text[])) THEN COALESCE(\"t\".\"quoted_on\", {t}) ELSE \"t\".\"quoted_on\" END",
+            t = today()
+        )
+    );
+    assert!(check_fills(std::slice::from_ref(&fill)).is_ok());
+    let bad = [
+        UpdateFill {
+            column: ident("d"),
+            when: vec![],
+        },
+        fill.clone(),
+    ];
+    assert_eq!(check_fills(&bad[..1]).unwrap_err().code(), "ZN-S350");
+    assert_eq!(
+        check_fills(&[fill.clone(), fill]).unwrap_err().code(),
+        "ZN-S350"
+    );
+}
+
+#[test]
+fn the_counter_table_is_tenant_led_never_deleted_and_hot() {
+    let app = AppRole::new(ident("zn_app")).unwrap();
+    let lists = framework_migrations(&app).unwrap();
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].id, MIGRATION);
+    let sql: Vec<String> = lists[0].ops.iter().map(DdlOp::unit).collect();
+    let all = sql.join("\n");
+    for want in [
+        "CREATE TABLE \"zn_sequence_counter\"",
+        "PRIMARY KEY (\"tenant_id\", \"model\", \"field\", \"scope\", \"period\")",
+        "\"next\" BETWEEN 1 AND 999999999999999999",
+        "FORCE ROW LEVEL SECURITY",
+        "SET (fillfactor = 70)",
+        "REVOKE DELETE ON \"zn_sequence_counter\" FROM \"zn_app\"",
+        "'^ZNV0[1-7]$'",
+    ] {
+        assert!(all.contains(want), "{want} in {all}");
+    }
+}
+
+#[test]
+fn optional_and_text_arrays_are_literals_postgres_reads() {
+    assert_eq!(optional_array([Some(1), None, Some(-3)]), "{1,NULL,-3}");
+    assert_eq!(optional_array([]), "{}");
+    assert_eq!(
+        text_array(&["a\"b".into(), "c\\d".into(), "x,y".into()]),
+        r#"{"a\"b","c\\d","x,y"}"#
+    );
+}

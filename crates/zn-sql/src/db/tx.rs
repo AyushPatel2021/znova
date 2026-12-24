@@ -512,7 +512,7 @@ impl Drop for Pending<'_> {
 
 /// The rows of a numbered insert ([`render::INSERT_ORDER`] first) in the order of their numbers,
 /// without the number: exactly one row per number from 1 to `count`.
-pub(super) fn in_insert_order(rows: Vec<Row>, count: usize) -> Result<Vec<Row>, DbError> {
+pub(crate) fn in_insert_order(rows: Vec<Row>, count: usize) -> Result<Vec<Row>, DbError> {
     let unmatched = |what: &str| {
         DbError::Decode(format!(
             "an insert of {count} rows returned {what}, so its rows cannot be matched to the \
