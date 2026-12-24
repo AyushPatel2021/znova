@@ -11,6 +11,7 @@ use super::{Report, TemplateFile};
 use crate::check::names::is_snake;
 use crate::check::{Finding, code};
 use crate::manifest::{Ai, Manifest};
+use zn_template::limits::{MAX_REPORT_ASSETS, MAX_TEMPLATE_FILES};
 
 impl Builder<'_> {
     pub(super) fn templates(&mut self, m: &Manifest) {
@@ -76,7 +77,8 @@ impl Builder<'_> {
             }
         }
         let mut ids = HashSet::new();
-        for (i, p) in m.partials.iter().enumerate() {
+        self.too_many(module, "partials", m.partials.len(), code::TEMPLATE_LOOP);
+        for (i, p) in m.partials.iter().take(MAX_TEMPLATE_FILES).enumerate() {
             let at = format!("/partials/{i}");
             if self.template_id(module, "partial", &p.id, &at, &mut ids, code::TEMPLATE_LOOP) {
                 self.reg.partials.push(TemplateFile {
@@ -87,7 +89,8 @@ impl Builder<'_> {
             }
         }
         let mut ids = HashSet::new();
-        for (i, p) in m.patches.iter().enumerate() {
+        self.too_many(module, "patches", m.patches.len(), code::TEMPLATE_BLOCK);
+        for (i, p) in m.patches.iter().take(MAX_TEMPLATE_FILES).enumerate() {
             let at = format!("/patches/{i}");
             if self.template_id(module, "patch", &p.id, &at, &mut ids, code::TEMPLATE_BLOCK) {
                 self.reg.template_patches.push(TemplateFile {
@@ -147,9 +150,24 @@ impl Builder<'_> {
             .collect()
     }
 
-    /// The asset names: files of `assets/`, sorted, each once, PNG, JPEG or SVG.
+    /// The asset names: at most [`MAX_REPORT_ASSETS`] files of `assets/`, sorted, each once, PNG, JPEG
+    /// or SVG.
     fn report_assets(&mut self, module: &str, assets: &[String], at: &str) {
-        for (j, name) in assets.iter().enumerate() {
+        if assets.len() > MAX_REPORT_ASSETS {
+            self.findings.push(
+                Finding::error(
+                    code::REPORT,
+                    module,
+                    format!("{at}/assets"),
+                    format!(
+                        "the report lists {} assets, more than {MAX_REPORT_ASSETS}",
+                        assets.len()
+                    ),
+                )
+                .fix("keep only the images the layout shows in assets/"),
+            );
+        }
+        for (j, name) in assets.iter().take(MAX_REPORT_ASSETS).enumerate() {
             let why = if !zn_template::tree::is_asset_name(name) {
                 format!("asset {name:?} is not a .png, .jpg, .jpeg or .svg file name")
             } else if j > 0 && assets.get(j - 1).is_some_and(|before| before >= name) {
@@ -161,6 +179,18 @@ impl Builder<'_> {
                 Finding::error(code::REPORT, module, format!("{at}/assets/{j}"), why).fix(
                     "keep only images in assets/, named in lower case; the build lists them sorted",
                 ),
+            );
+        }
+    }
+
+    /// A module's `partials/` or `patches/` over [`MAX_TEMPLATE_FILES`]: refused at the list; the first
+    /// ones are still read, so the rest of the check stays bounded.
+    fn too_many(&mut self, module: &str, what: &str, n: usize, code: &'static str) {
+        let max = MAX_TEMPLATE_FILES;
+        if n > max {
+            self.findings.push(
+                Finding::error(code, module, format!("/{what}"), format!("{module} ships {n} {what}, more than {max}"))
+                    .fix(format!("keep at most {max} {what} in one module: merge them, or move some to a module of their own")),
             );
         }
     }

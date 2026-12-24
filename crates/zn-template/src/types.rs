@@ -219,7 +219,7 @@ pub fn check(items: &[Item], ctx: &Ctx<'_>) -> (Vec<Located>, BTreeSet<String>) 
     if w.paths.len() > MAX_TEMPLATE_PATHS {
         w.out.push(Located {
             origin: 0,
-            problem: Problem::new(Code::Expr, None, format!("the template reads {} field paths, over the {MAX_TEMPLATE_PATHS} one render may read", w.paths.len()))
+            problem: Problem::new(Code::Expr, None, format!("the template reads {} field paths, over the {MAX_TEMPLATE_PATHS} one template may read", w.paths.len()))
                 .fix("compute what the template needs in the data step, or split it into partials"),
         });
     }
@@ -821,6 +821,27 @@ impl Walker<'_> {
                 ),
                 _ => Some((Ty::Any, var.steps, String::new())),
             };
+        }
+        // A root named like a field of the model would hide the field: neither is read.
+        if ROOTS.contains(&first.as_str())
+            && matches!(
+                self.ctx
+                    .schema
+                    .field(self.viewer(origin, scope), &scope.model, first),
+                Lookup::Found(_) | Lookup::Hidden { .. }
+            )
+        {
+            return refuse(
+                self,
+                format!(
+                    "{text} starts with {first}, which is both a root of the template language and a field of {}",
+                    scope.model
+                ),
+                format!(
+                    "rename the field {first} of {}: the root {first} has the same name and would hide it",
+                    scope.model
+                ),
+            );
         }
         let roots = match first.as_str() {
             "loop" if scope.vars.is_empty() => {

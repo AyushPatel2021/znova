@@ -28,3 +28,13 @@ pub const MAX_SUBJECT_CHARS: usize = 250;
 pub const MAX_FILENAME_BYTES: usize = 200;
 /// Fields one path may chain from the template's model, loop sources included (mail's `ZN-E300` bound).
 pub const MAX_PATH_STEPS: usize = 4;
+/// Levels of nodes nested inside each other in a template once its patches apply (a top-level node
+/// at 1, a text inside it at 2): a patch adds to a tree that one file's [`MAX_TEMPLATE_DEPTH`] no
+/// longer bounds, and every check walks it.
+pub const MAX_MERGED_DEPTH: usize = 64;
+/// Nodes of a template once its patches apply.
+pub const MAX_MERGED_NODES: usize = 50_000;
+/// Files of one module's `partials/` folder, and separately of its `patches/` folder.
+pub const MAX_TEMPLATE_FILES: usize = 128;
+/// Images of one report's `assets/` folder.
+pub const MAX_REPORT_ASSETS: usize = 64;

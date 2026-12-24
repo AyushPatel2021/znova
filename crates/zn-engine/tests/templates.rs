@@ -10,6 +10,7 @@ use zn_engine::check::{check, code};
 use zn_engine::manifest::ReportRecords;
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
+use zn_template::limits::{MAX_REPORT_ASSETS, MAX_TEMPLATE_FILES};
 
 const SALES: usize = 1;
 const SALES_INVOICING: usize = 3;
@@ -48,7 +49,7 @@ fn quote() -> Json {
 /// A patch of the quote mail by the module that bridges sales and invoicing.
 fn terms_patch() -> Json {
     json!({"id": "sales_invoicing:quote_terms",
-           "source": "<z-patch template=\"sales:quote_sent\"><z-replace block=\"terms\"><p>Pay within a month</p></z-replace></z-patch>"})
+           "source": "<z-patch template=\"sales:quote_sent\"><z-swap block=\"terms\"><p>Pay within a month</p></z-swap></z-patch>"})
 }
 
 /// The fixtures with the clean definitions above.
@@ -259,7 +260,9 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str, Vec<Json>)> {
             "/patches/0/source",
             patch(
                 "source",
-                json!("<z-patch template=\"sales:quote_sent\"><z-hide block=\"nope\"/></z-patch>"),
+                json!(
+                    "<z-patch template=\"sales:quote_sent\"><z-remove block=\"nope\"/></z-patch>"
+                ),
             ),
         ),
         (
@@ -268,7 +271,7 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str, Vec<Json>)> {
             "/patches/0/source",
             patch(
                 "source",
-                json!("<z-patch template=\"sales:nope\"><z-hide block=\"terms\"/></z-patch>"),
+                json!("<z-patch template=\"sales:nope\"><z-remove block=\"terms\"/></z-patch>"),
             ),
         ),
         (
@@ -276,6 +279,25 @@ fn cases() -> Vec<(&'static str, &'static str, &'static str, Vec<Json>)> {
             "sales_invoicing",
             "/patches/0/id",
             patch("id", json!("sales_invoicing:Terms")),
+        ),
+        // A module's partials and patches, and a report's assets, past their contract constants.
+        (
+            code::TEMPLATE_LOOP,
+            "sales",
+            "/partials",
+            files(MAX_TEMPLATE_FILES + 1).0,
+        ),
+        (
+            code::TEMPLATE_BLOCK,
+            "sales_invoicing",
+            "/patches",
+            files(MAX_TEMPLATE_FILES + 1).1,
+        ),
+        (
+            code::REPORT,
+            "sales",
+            "/reports/0/assets",
+            report("assets", assets(MAX_REPORT_ASSETS + 1)),
         ),
         // The report definition (ZN-E499).
         (
@@ -511,4 +533,35 @@ fn the_brand_is_the_company_models() {
             .any(|f| f.0 == code::REPORT && f.2 == format!("/models/{other}/capabilities/brand")),
         "{found:?}"
     );
+}
+
+/// The clean installation with `n` partials in sales (the card first), and with `n` patches in
+/// `sales_invoicing` (the terms patch first).
+fn files(n: usize) -> (Vec<Json>, Vec<Json>) {
+    let mut partials = vec![card()];
+    let mut patches = vec![terms_patch()];
+    for i in 1..n {
+        partials.push(json!({"id": format!("sales:extra_{i}"),
+            "source": "<z-partial of=\"contacts:contact\"><p>x</p></z-partial>"}));
+        patches.push(json!({"id": format!("sales_invoicing:extra_{i}"),
+            "source": "<z-patch template=\"sales:quote_sent\"><z-add block=\"greeting\" place=\"below\"><p>x</p></z-add></z-patch>"}));
+    }
+    let mut with_partials = clean();
+    with_partials[SALES]["partials"] = Json::Array(partials);
+    let mut with_patches = clean();
+    with_patches[SALES_INVOICING]["patches"] = Json::Array(patches);
+    (with_partials, with_patches)
+}
+
+/// `n` asset names, sorted.
+fn assets(n: usize) -> Json {
+    Json::Array((0..n).map(|i| json!(format!("a{i:03}.png"))).collect())
+}
+
+#[test]
+fn template_files_at_their_limits_pass() {
+    let (partials, patches) = files(MAX_TEMPLATE_FILES);
+    assert_eq!(findings(partials), []);
+    assert_eq!(findings(patches), []);
+    assert_eq!(findings(report("assets", assets(MAX_REPORT_ASSETS))), []);
 }

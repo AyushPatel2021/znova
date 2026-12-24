@@ -42,6 +42,8 @@ pub(crate) fn kind_of(model: &str, name: &str) -> Option<(FieldKind, bool)> {
         ("contacts:contact", "company", r("base:company"), false),
         ("base:company", "name", FieldKind::Text, false),
         ("base:company", "parent", r("base:company"), false),
+        ("sales:product", "name", FieldKind::Text, false),
+        ("sales:product", "brand", r("base:company"), false),
     ];
     // Every model of the table has its system column `id`.
     if name == "id" && table.iter().any(|(m, ..)| *m == model) {
@@ -503,6 +505,8 @@ fn includes_are_checked() {
         "<div z-for=\"l in lines\" z-limit=\"3\"><z-include partial=\"sales:parts\" of=\"l\"/></div><z-more/>",
         Kind::Mail,
     );
+    // sales:d2 to sales:d5: includes nested exactly MAX_INCLUDE_DEPTH deep.
+    passes("<z-include partial=\"sales:d2\"/>", Kind::Mail);
     for (src, text) in [
         ("<z-include partial=\"base:none\"/>", "no partial base:none"),
         (
@@ -680,4 +684,39 @@ fn helpers() {
     ] {
         assert_ne!(ty.name(), "");
     }
+}
+
+#[test]
+fn a_root_named_like_a_field_of_the_model_is_refused() {
+    let t = template(
+        "<p><z-field path=\"brand.color\"/><z-field path=\"brand.name\"/><z-field path=\"name\"/></p>",
+        Kind::Mail,
+    );
+    let partials = BTreeMap::new();
+    let ctx = Ctx {
+        schema: &Shop,
+        kind: Kind::Mail,
+        model: "sales:product",
+        data: false,
+        viewers: &["sales"],
+        partials: &partials,
+        broken: &BTreeSet::new(),
+        assets: None,
+    };
+    let (problems, _) = check(&t.items, &ctx);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(
+        problems.iter().all(|l| l.problem.code == Code::Expr
+            && l.problem.message.contains(
+                "starts with brand, which is both a root of the template language and a field of sales:product"
+            )
+            && l
+                .problem
+                .fix
+                .as_deref()
+                .is_some_and(|f| f.contains("rename the field brand of sales:product"))),
+        "{problems:?}"
+    );
+    // On a model without a field of that name the root reads as before.
+    passes("<z-field path=\"brand.color\"/>", Kind::Mail);
 }

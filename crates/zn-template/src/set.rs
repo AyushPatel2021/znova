@@ -107,9 +107,16 @@ struct Target {
     /// Sources of the patches applied, by origin (origin 0 is the template).
     origins: Vec<usize>,
     css: Option<css::Css>,
+    /// A patch grew it past a merged bound (reported at that patch): nothing more applies to it and it
+    /// is checked no further.
+    over: bool,
 }
 
 /// Check every template of an installation. `sources` come in the modules' dependency order.
+///
+/// A partial rooted at no model is skipped here, and an include of it is not reported: its finding is
+/// its caller's (zn-engine `check::templates::partial_models`, `ZN-E497`). A caller other than
+/// `zn check` (a tenant override's save) checks the partials' models too, or calls through that check.
 #[must_use]
 #[allow(
     clippy::too_many_lines,
@@ -146,6 +153,7 @@ pub fn check(sources: &[Source<'_>], schema: &dyn Schema) -> Vec<Finding> {
                         assets: None,
                         items,
                         origins: vec![i],
+                        over: false,
                         css: None,
                     };
                     partials.insert(id.to_owned(), (i, target, head));
@@ -188,6 +196,7 @@ pub fn check(sources: &[Source<'_>], schema: &dyn Schema) -> Vec<Finding> {
                         assets: None,
                         items: t.items,
                         origins: vec![i],
+                        over: false,
                         css: sheet,
                     }),
                     Err(p) => push(&mut out, i, Part::Html, p),
@@ -203,6 +212,7 @@ pub fn check(sources: &[Source<'_>], schema: &dyn Schema) -> Vec<Finding> {
                             assets: None,
                             items: t.items,
                             origins: vec![i],
+                            over: false,
                             css: None,
                         }),
                         Err(p) => push(&mut out, i, Part::Text, p),
@@ -237,6 +247,7 @@ pub fn check(sources: &[Source<'_>], schema: &dyn Schema) -> Vec<Finding> {
                         assets: Some(assets.to_vec()),
                         items: t.items,
                         origins: vec![i],
+                        over: false,
                         css: None,
                     }),
                     Err(p) => push(&mut out, i, Part::Layout, p),
@@ -311,14 +322,25 @@ pub fn check(sources: &[Source<'_>], schema: &dyn Schema) -> Vec<Finding> {
                 .iter_mut()
                 .find(|x| x.source == t && matches!(x.part, Part::Html | Part::Layout)),
         };
-        // A template that did not parse is reported already.
-        if let Some(target) = target {
+        // A template that did not parse is reported already, and one a patch grew past a merged bound
+        // too.
+        if let Some(target) = target
+            && !target.over
+        {
             let origin = target.origins.len();
             target.origins.push(*i);
-            let problems = patch::apply(&mut target.items, p, origin);
-            push(&mut out, *i, Part::Source, problems);
+            let applied = patch::apply(&mut target.items, p, origin);
+            target.over = applied.over;
+            push(&mut out, *i, Part::Source, applied.problems);
         }
     }
+    // A partial grown past a merged bound is not walked, nor through its includes.
+    partials.retain(|id, (_, target, _)| {
+        if target.over {
+            broken.insert(id.clone());
+        }
+        !target.over
+    });
     // Check every merged tree.
     let partial_refs: BTreeMap<String, PartialRef<'_>> = partials
         .iter()
@@ -333,7 +355,10 @@ pub fn check(sources: &[Source<'_>], schema: &dyn Schema) -> Vec<Finding> {
             )
         })
         .collect();
-    let all = targets.iter().chain(partials.values().map(|(_, t, _)| t));
+    let all = targets
+        .iter()
+        .filter(|t| !t.over)
+        .chain(partials.values().map(|(_, t, _)| t));
     for target in all {
         let viewers: Vec<&str> = target
             .origins
@@ -409,6 +434,7 @@ fn text_slots(
                 assets: None,
                 items,
                 origins: vec![source],
+                over: false,
                 css: None,
             });
         }
