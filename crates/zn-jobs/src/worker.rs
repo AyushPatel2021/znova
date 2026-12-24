@@ -215,7 +215,7 @@ impl Tenants for zn_sql::control::Control {
 
 pub(crate) struct Inner {
     pub(crate) db: Db,
-    handlers: Handlers,
+    pub(crate) handlers: Handlers,
     schedules: Vec<Schedule>,
     pub(crate) config: Config,
     /// Jobs one tenant runs at once.
@@ -303,7 +303,8 @@ impl Worker {
     /// with one slot per writer connection of `db`.
     ///
     /// # Errors
-    /// `ZN-J713` when a caller-carrying kind is no framework kind or has no principal reader;
+    /// `ZN-J713` when a caller-carrying kind is no framework kind or has no principal reader, or an
+    /// effect kind has no key source;
     /// `ZN-J715` when the effects or their share per tenant is outside its range ([`check_effects`]);
     /// `ZN-J708` when `config.per_tenant` is 0 or above the pool's share per tenant; `ZN-J719` when
     /// `config.spread` is above [`MAX_SPREAD`]; `ZN-J720` when the due listing's window cannot cover

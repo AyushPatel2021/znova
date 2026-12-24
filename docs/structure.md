@@ -376,7 +376,8 @@ znova/
                                   migration `jobs-0003-purge`; effect jobs (`handler.rs`
                                   `EffectHandler`, `Finish`, `Callers`; `effect.rs` the three-phase
                                   runner: claim on a writer slot, perform on an effect slot with no
-                                  transaction, record always, `OutcomeSink`, `EffectKeys`;
+                                  transaction, record always, `OutcomeSink`, `EffectKeys` keyed by
+                                  the host's `EffectKeyer` (`Handlers::with_effect_keys`);
                                   `tests/effects.rs`), caller-carrying `zn.*` kinds
                                   (`enqueue_caller`, the principal reloaded at run);
                                   `metrics.rs` (rule 20: outcomes, retries, run time, queue wait and
@@ -440,7 +441,8 @@ znova/
                                   open, owner and mode checked on the open file; `ZN_KEY_FILE` and
                                   zn-server's `ZN_METRICS_TOKEN_FILE`), `keys` (the key file `ZN_KEY_FILE`
                                   checked on the open file, `keygen`, the `Wrapper` trait, data keys),
-                                  `cipher` (AES-256-GCM-SIV through aws-lc-rs, the format, `wipe`,
+                                  `keyed` (derived keys, one per `Purpose`, and their HMAC-SHA256
+                                  `Keyed::digest`), `cipher` (AES-256-GCM-SIV through aws-lc-rs, the format, `wipe`,
                                   `Plain`), `binding` (labelled length-prefixed associated data),
                                   `rules` (names, canonical origins and uses), `limits`
                                   (`ZN_KEY_VERSION`, `ZN_SECRET_*`), `store` (`Keys` and the start's

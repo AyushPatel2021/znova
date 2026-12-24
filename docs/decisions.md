@@ -1258,13 +1258,20 @@ only wake a worker sooner.
   the handler's, under its claim token: the handler's own claim expiry (mail's `claim_until`) lets
   a later claim take them again (review of #58; tested: a failed record on the last attempt
   leaves the units claimed and not done). Every unit has a stable effect key
-  (`EffectKeys::key(unit)`: tenant, job id and the unit's own identity, its row id or its index in
-  the job's full unit list fixed at enqueue, never its position in a claim, which after partial
-  progress would hand a later unit an earlier unit's key; review of #58), which the handler passes
-  to the receiver's own deduplication (an idempotency header, a fixed Message-ID), so a re-run
+  (`EffectKeys::key(unit)`, made of the tenant, the job id and the unit's own identity, its row id or
+  its index in the job's full unit list fixed at enqueue, never its position in a claim, which after
+  partial progress would hand a later unit an earlier unit's key; review of #58), which the handler
+  passes to the receiver's own deduplication (an idempotency header, a fixed Message-ID), so a re-run
   never acts twice where the receiver deduplicates (lead, 2026-12-12; tested: a re-run after
   `ZN-J714`, after a crash and after partial progress hands each unit its own key, and a re-sent
-  unit the same key).
+  unit the same key). A key leaves the process, so it shows nothing of what it is made of: `zn-` and
+  32 hex digits (128 bits) of the host's keyed digest of the three as fixed-width numbers
+  (`Handlers::with_effect_keys`; the server's is HMAC-SHA256 under the derived key
+  `zn-jobs/effect-key/v1`, 7.6 "Derived keys"), never a tenant id, a job id or a count a receiver
+  could read, and the worker refuses effect kinds without a key source (`ZN-J713`). A restarted
+  server reads the same key file, so a re-run keeps its keys (tested across a worker restart). No key
+  of the earlier form was ever handed to a receiver: no effect kind is shipped and no running server
+  starts a worker yet, so nothing in flight needed carrying over (lead, 2026-12-25).
   `Finish::Done` completes the job; `Finish::Later(wait)` puts it back `ready` `wait` after the
   record transaction's now (the database clock, no skew) and gives back the attempt its lease took
   (`zn_sql::queue::later`: `attempts - 1`), so a rate limit, an open breaker or deferred units wait
@@ -1770,8 +1777,8 @@ only wake a worker sooner.
   - *Two keys.* The queue key (`(tenant_id, idempotency_key)` of `zn_job`, so one action never enqueues
     twice) and the receiver key, what the other side deduplicates on: always `SHA-256` of the tenant
     id, the call id and the action's `key`, or `EffectKeys::key(unit)` in its place when there is no
-    `key`, length-prefixed and hex-encoded (rev14c). Nothing raw is ever sent: neither the `key` nor
-    the fallback, whose text `zn-{tenant}-{job}-{unit}` would tell the receiver our tenant and job ids.
+    `key`, length-prefixed and hex-encoded (rev14c). Nothing raw is ever sent: never the `key`, and the
+    fallback is itself a keyed digest that shows no tenant or job id (2.3 "Effect jobs").
     Reason: record ids are not promised distinct across tenants (today one identity sequence per table hands
     out distinct ids, 7.1 "Record ids across tenants"), so `register:${inv.id}` alone could collide at one
     receiver. The key is the same on every re-run; a manual "try again" (an action the module offers)
@@ -9456,6 +9463,15 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   key is held in a type with a hand-written `Debug` (section 7.5), and a label names its purpose and version,
   so no two uses share a key. A master key rotation derives under the current and the accepted key, so links
   verify under either until the old key is dropped.
+  Built first for effect keys (2026-12-25, 2.3 "Effect jobs"), with two choices made then:
+  `MasterKey::keyed(Purpose)` gives a `Keyed`, an aws-lc-rs HMAC key whose `digest` is HMAC-SHA256 under it,
+  rather than 32 raw bytes, so a derived key's bytes never leave zn-secret either; and `Purpose` is a closed
+  list, each with one label that is never changed or reused (`zn-jobs/effect-key/v1` first; the files' links
+  add theirs). The master key's 32 random bytes are the pseudorandom key itself, so there is no extract
+  step; a known-answer test computed apart from the code pins the derivation and the label. Effect keys
+  follow the master key, so a job re-run after phase (c) of a rotation hands its remaining units new keys,
+  which a deduplicating receiver takes as new: the rotation build keeps the old key's effect keyer for jobs
+  that first ran under it, or holds phase (c) until none is unfinished (recorded for it).
 ### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
 
 Rule 19 asks every admin action to leave an audit record. Today only the hold release has one

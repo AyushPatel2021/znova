@@ -40,7 +40,7 @@ mod worker;
 use zn_engine::cron::Cron;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
 
-pub use effect::{EffectKeys, MAX_LATER, MIN_LATER, OutcomeSink, RECORD_TRIES};
+pub use effect::{EffectKeyer, EffectKeys, MAX_LATER, MIN_LATER, OutcomeSink, RECORD_TRIES};
 pub use error::{JobsError, code};
 pub use handler::{
     Acting, Callers, Claiming, EffectHandler, Failure, Finish, Handler, Handlers, Loading,

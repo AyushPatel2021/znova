@@ -163,6 +163,10 @@ Hardening of 2026-12-24, one pull request: sign-in answers a failure count it ca
 operators decisions 7.11 allows (`ZN-H687`), and secret files open through one checked open (`zn_secret::checked`). A joined task that panicked is worded by `zn_sql::task::stopped`.
 Tests: `zn-server/tests/panics.rs`, `zn-engine/tests/sensitive.rs`.
 
+Hardening, third pass (2026-12-25, one pull request, in progress): effect keys are `zn-` and a keyed digest under a key
+derived from the master key (`zn_secret::keyed`, decisions 7.6 "Derived keys"; `Handlers::with_effect_keys`, `ZN-J713`
+without one). Tests: `zn-secret` `keyed` (a known answer), `zn-jobs/tests/effects.rs`.
+
 ## Routines
 
 Rules: CLAUDE.md, "Routines". The lead updates the last done and next due columns.

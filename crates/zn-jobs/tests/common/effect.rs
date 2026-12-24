@@ -18,6 +18,21 @@ use zn_sql::{Db, Ident, Tx};
 
 use super::Result;
 
+/// The effect keys' keyed digest the server hands the worker: HMAC-SHA256 under the effect keys'
+/// key derived from the master key. One fixed test key, as a restarted server reads the same key
+/// file: a worker started after a crash hands the same keys.
+pub fn keyer() -> impl zn_jobs::EffectKeyer {
+    let keyed = zn_secret::Version::new(1)
+        .ok_or_else(|| "version 1".to_owned())
+        .and_then(|v| zn_secret::MasterKey::from_bytes([0x5a; 32], v).map_err(|e| e.to_string()))
+        .and_then(|m| {
+            m.keyed(zn_secret::Purpose::EffectKeys)
+                .map_err(|e| e.to_string())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    move |m: &[u8]| keyed.digest(m)
+}
+
 /// The units of effect jobs, as a mail send's deliveries.
 pub const UNITS: &str = "CREATE TABLE effect_unit (tenant_id bigint NOT NULL, id bigint NOT NULL, \
      job bigint NOT NULL, token text, done boolean NOT NULL DEFAULT false, \
