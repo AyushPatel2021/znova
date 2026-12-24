@@ -5672,7 +5672,7 @@ lists what the backend has and what is missing, each piece to get its own issue.
   one group holding every record of the filter.
 - How many terms a kind shows: a list, a chart and a pivot show every term (nested); a board and a timeline show the
   first term (their columns, their rows), and the search bar marks later terms as not shown by this kind, which
-  then change nothing in its read. Board swimlanes (a second term) are not decided.
+  then change nothing in its read. Board swimlanes (a second term) are open (part 9).
 - Access as built on the group route: grouping on a field needs read permission on it, grouping on a `ref` read
   access to every target (`ZN-H421`); unreadable means not found (rule 9).
 
@@ -5680,7 +5680,7 @@ lists what the backend has and what is missing, each piece to get its own issue.
 
 - One read: the group route takes a `records` part, `POST .../group` with `{filter?, group_by, measures?, limit?,
   after?, records: {fields, order?, limit}}`. It answers a page of groups in key order (keyset over the keys, `next`,
-  as built), each with its capped count, its measures and its first `records.limit` records in `records.order` (the
+  as built), each with its count (the group's count measure, exact, from the same aggregate), its measures and its first `records.limit` records in `records.order` (the
   view's order, which ends in `id`) with their refs and display names, and with its own `next`, the cursor after its
   last record when the group holds more. One statement: the group page, then a lateral read per group of its first
   page plus one row, under the caller's read scope (rule 17; a test counts one statement for one group and for a
@@ -5689,8 +5689,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
   keyset pager as a list. Its next page is a `search` with the screen's filter plus the group's key condition (equal
   to the key, not set for the null group, the bucket's range for a bucket), the same order and `after` the group's
   cursor: one statement, built. A cursor names its compiled order, so the continuation sends the same order
-  (`ZN-H457` otherwise). The group's head shows its capped count; the exact count is `count {exact: true}` with the
-  key condition, built.
+  (`ZN-H457` otherwise). The group's head shows that exact count, so a group needs no count read of its own; the
+  capped count stays the ungrouped list's.
 - **A fixed number of cards** (owner, 2026-12-24): a board view sets `page`, the cards a column shows (20 by default,
   at most `ZN_RELATED_PAGE_MAX`), and `columns`, the groups of one group page (20 by default, at most `ZN_PAGE_MAX`);
   a timeline view the same per row. More columns come from the group page's `next`. Never a refusal for size, never
@@ -5712,9 +5712,10 @@ lists what the backend has and what is missing, each piece to get its own issue.
   with `next` and the capped count: `search`, one statement, built.
 - A month: the grouped records read with the start's `day` bucket as its only term and the window in the filter,
   `records.limit` 3, so a day shows its count and its first three, and its "+N more" is that day's continuation (a
-  `search` over the day's range). Records that start before the window and still run are their own group. One
-  statement. The calendar's day axis belongs to the kind; it is not a grouping, so the search bar's grouping stays
-  free (what it does on a calendar, colours perhaps, is not decided).
+  `search` over the day's range). A record that starts before the window and still runs is bucketed by
+  `greatest(start, window start)`, so it lands on the window's first day. One statement. The calendar's day axis
+  belongs to the kind; it is not a grouping, so the search bar's grouping stays free (what it does on a calendar is
+  open, part 9).
 
 **5. Chart.**
 
@@ -5745,7 +5746,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
 - The read, when built: a location field kind with a spatial index led by `tenant_id`; the records inside the
   visible box grouped by a grid cell of the box (a count and a centre per cell) and a page of the box's records with
   the capped count, one request and one statement (both scan the same box). The list beside the map pages like any
-  list.
+  list. A GiST index led by `tenant_id` needs the `btree_gist` extension: the map's pull request decides it as a
+  dependency under rule 15 (decisions 10, `DEPENDENCIES.md`).
 
 **8. Lists** (owner, 2026-12-24).
 
@@ -5754,9 +5756,12 @@ lists what the backend has and what is missing, each piece to get its own issue.
 - On each device the user picks card rows or the table for lists. The choice is kept in the same layout entry under
   a device key the client makes and keeps in the browser; a browser with no key yet starts from the default (card
   rows at phone width, the table otherwise). So one layout entry holds, per screen, its columns with their widths,
-  its sort, a board's folded columns, and per device key the presentation. A device entry not used for 90 days is
-  dropped when the client next saves the record, so old devices do not grow it; past that, the move to one row per
-  screen of 4.1 part 2 applies.
+  its sort, a board's folded columns, and per device key the presentation. Two bounds keep old devices from growing
+  it (lead, 2026-12-24): a screen entry keeps at most `DEVICES_PER_SCREEN` (8, a named constant of the layout store
+  contract) device entries, the most recently used, and the client drops any entry unused for 90 days when it next
+  saves the record. The base preference record's write refuses an entry past the eight, or a device key over its
+  length bound, with a code (reserved when built), never a silent cut, so a client that does not prune cannot grow
+  it. Past that, the move to one row per screen of 4.1 part 2 applies.
 - No read changes: widths and presentation cost no request (the layout is read once per session), and card rows
   read the fields of the table.
 
@@ -5770,8 +5775,11 @@ lists what the backend has and what is missing, each piece to get its own issue.
   groups (part 3's read, nothing more); the pie's order by a measure and `others` fold on the group route; the
   pivot's grouping sets with totals and its two-axis page; the axis on a group term; the aggregate limits of 4.1
   part 5 (statement timeout, in-flight share through `zn-fair`) for every aggregate read, not only insights; the
-  layout store contract's widths and per-device presentation; the map's location kind, spatial index, cell grouping
+  layout store contract's widths and per-device presentation, with `DEVICES_PER_SCREEN` and the preference write's
+  refusal; the map's location kind, spatial index, cell grouping
   and self-hosted tiles and geocoding (after the first customer).
+- Open, each to get its issue: board swimlanes (a board showing a second grouping term); what the search bar's
+  grouping does on a calendar (colours, perhaps).
 
 **Section 12 concepts.** Apply: database index (the timeline's and calendar's date fields as declared paths, a
 spatial index led by `tenant_id` for the map; group keys and per-group pages ride the order indexes); caching (the
