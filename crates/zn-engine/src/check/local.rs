@@ -303,7 +303,8 @@ impl Local<'_> {
                 let message = format!("disabled entry {path:?} is not a file the build loads");
                 let fix = format!(
                     "name a file as <folder>/<snake_case>.ts, folder one of: {}, or a view as \
-                     {DISABLED_VIEWS}/<snake_case>.vue",
+                     {DISABLED_VIEWS}/<snake_case>.vue (at most 63 bytes, or 70 for a generated \
+                     view's name ending in _list, _form or _search)",
                     DISABLED_FOLDERS.join(", ")
                 );
                 self.error(code::DISABLED_ENTRY, at, message, fix);

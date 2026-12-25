@@ -114,7 +114,14 @@ struct TermObject {
 impl Serialize for GroupTerm {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Field(name) => serializer.serialize_str(name),
+            // A term with neither a bucket nor an axis is a plain term: written as its name, the one
+            // form the reader takes for it.
+            Self::Field(name)
+            | Self::Term {
+                field: name,
+                bucket: None,
+                axis: None,
+            } => serializer.serialize_str(name),
             Self::Term {
                 field,
                 bucket,

@@ -56,6 +56,9 @@ test("the schema takes views as the engine writes them and refuses the rest", ()
   };
   const generated: ViewJson = { id: `contacts:${`a${"b".repeat(62)}`}_search`, kind: "search", model: "contacts:contact" };
   assert.deepEqual(schemas.validate("manifest.schema.json", withViews([board, generated])), []);
+  // Eight default terms pass; the ninth is refused below.
+  const eight = { ...board, group_by: Array.from({ length: MAX_GROUP_DEFAULT_TERMS }, (_, i) => `f${i}`) };
+  assert.deepEqual(schemas.validate("manifest.schema.json", withViews([eight])), []);
   const bad: readonly unknown[] = [
     [],
     [{ ...board, colour: "red" }],
@@ -71,6 +74,10 @@ test("the schema takes views as the engine writes them and refuses the rest", ()
     [{ ...board, page: "10" }],
     [{ ...board, kind: "" }],
     [{ ...generated, id: `contacts:${`a${"b".repeat(63)}`}_search` }],
+    [{ ...board, id: "contacts:contact__board" }],
+    [{ ...board, id: "contacts:contact_" }],
+    [{ ...board, id: "contacts:_board" }],
+    [{ ...board, id: "contacts:Board" }],
   ];
   for (const views of bad) {
     assert.notEqual(schemas.validate("manifest.schema.json", withViews(views as readonly unknown[])).length, 0, JSON.stringify(views).slice(0, 200));
@@ -79,4 +86,16 @@ test("the schema takes views as the engine writes them and refuses the rest", ()
   const many = Array.from({ length: MAX_VIEWS + 1 }, (_, i) => ({ id: `contacts:v${i}`, kind: "list", model: "contacts:contact" }));
   assert.deepEqual(schemas.validate("manifest.schema.json", withViews(many.slice(0, MAX_VIEWS))), []);
   assert.notEqual(schemas.validate("manifest.schema.json", withViews(many)).length, 0);
+});
+
+test("the schema takes a disabled view file up to 70 bytes of name, in snake case", () => {
+  const schemas = new SchemaSet(SPEC);
+  const manifest = readJson(join(SPEC, "examples", "contacts", "dist/manifest.json")) as Record<string, unknown>;
+  const module = manifest["module"] as Record<string, unknown>;
+  const disabled = (files: readonly string[]): Record<string, unknown> => ({ ...manifest, module: { ...module, disabled: files } });
+  const seventy = `views/a${"b".repeat(62)}_search.vue`;
+  assert.deepEqual(schemas.validate("manifest.schema.json", disabled(["logic/rank.ts", "models/contact.ts", "views/contact_list.vue", seventy])), []);
+  for (const file of [`views/a${"b".repeat(63)}_search.vue`, "views/contact_list.ts", "views/Contact.vue", "views/contact__list.vue", "views/.vue", "views/a/b.vue", "models/contact.vue"]) {
+    assert.notEqual(schemas.validate("manifest.schema.json", disabled([file])).length, 0, file);
+  }
 });

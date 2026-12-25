@@ -7572,7 +7572,8 @@ filestore; nothing else here needs them).
   constraints are refused (`ZN-M060`) until the filter compiler renders DDL checks. `zn check` refuses the same (`ZN-E335`, one predicate `Constraint::planner_renders` and one fix text in zn-engine, so the two never drift); only `check()` (the CLI) reports it, never the registry load every runtime path shares, which would refuse the spec examples; their contract test exempts it.
 - **Disabled files (owner, 2026-11-22): a debugging switch, never a drop.** `defineModule({ disabled:
   ["models/order_line.ts", "logic/order.ts"] })` switches module files off temporarily. Each entry names an
-  existing file in a folder the build loads (`models/`, `logic/`; `views/` once views exist); a malformed,
+  existing file in a folder the build loads (`models/`, `logic/`, and `views/<name>.vue`, which `zn check` and the
+  manifest schema accept since #600 and the build with VK1's TypeScript half); a malformed,
   repeated or missing entry fails the build (`ZN-M041`, which lists the files that exist). A listed file
   is not evaluated (models) or bundled (logic); what it defined is known from the file name the build
   already requires (`models/<entity>.ts` is `<module>:<entity>`, `models/<owner>_<entity>.ts` the

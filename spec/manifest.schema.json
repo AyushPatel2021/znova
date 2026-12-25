@@ -52,10 +52,10 @@
         "depends": { "type": "array", "items": { "$ref": "#/$defs/snake" } },
         "bridge": { "description": "Installs automatically once every dependency is installed.", "type": "boolean" },
         "disabled": {
-          "description": "Module files switched off for debugging, sorted and unique (order and uniqueness enforced by the build and zn check, ZN-E185): their definitions are not loaded, their tables and data stay. Non-empty means a dev build, never applied to a non-dev database.",
+          "description": "Module files switched off for debugging, sorted and unique (order and uniqueness enforced by the build and zn check, ZN-E185): models/<snake>.ts, logic/<snake>.ts or views/<snake>.vue (a view's name up to 70 bytes here; zn check holds a name that is not a generated view's to 63). Their definitions are not loaded, their tables and data stay. Non-empty means a dev build, never applied to a non-dev database.",
           "type": "array",
           "minItems": 1,
-          "items": { "type": "string", "pattern": "^(models|logic)/[a-z][a-z0-9]*(_[a-z0-9]+)*\\.ts$" }
+          "items": { "type": "string", "pattern": "^((models|logic)/[a-z][a-z0-9]*(_[a-z0-9]+)*\\.ts|views/(?=[a-z0-9_]{1,70}\\.vue$)[a-z][a-z0-9]*(_[a-z0-9]+)*\\.vue)$" }
         }
       }
     },
@@ -577,11 +577,11 @@
       "required": ["id", "kind", "model"],
       "additionalProperties": false,
       "properties": {
-        "id": { "description": "<module>:<file name>; a generated view's name may run to 70 bytes.", "type": "string", "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*:[a-z][a-z0-9_]{0,69}$" },
+        "id": { "description": "<module>:<file name>, the name in snake case up to 70 bytes; zn check holds a name that is not a generated view's (_list, _form, _search) to 63.", "type": "string", "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*:(?=[a-z0-9_]{1,70}$)[a-z][a-z0-9]*(_[a-z0-9]+)*$" },
         "kind": { "description": "board for <board-view>, mail:timeline for <mail-timeline-view>; any string, so an unknown kind reaches zn check.", "type": "string", "minLength": 1 },
         "model": { "$ref": "#/$defs/qualified" },
         "label": { "description": "What the kind switcher shows when a model offers several views of one kind.", "$ref": "#/$defs/text" },
-        "group_by": { "description": "The default grouping as the query model's group_by takes it; the terms after the first axis term are a pivot's columns.", "type": "array", "items": { "$ref": "#/$defs/group_term" }, "minItems": 1, "maxItems": 8 },
+        "group_by": { "description": "The default grouping as the query model's group_by takes it; a term with axis: columns is a pivot's column term, rows when axis is absent.", "type": "array", "items": { "$ref": "#/$defs/group_term" }, "minItems": 1, "maxItems": 8 },
         "page": { "$ref": "#/$defs/view_size" },
         "columns": { "$ref": "#/$defs/view_size" },
         "lanes": { "$ref": "#/$defs/view_size" },

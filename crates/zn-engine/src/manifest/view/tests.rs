@@ -154,3 +154,25 @@ fn the_limits_are_the_decided_values() {
     assert_eq!(MAX_GROUP_DEFAULT_TERMS, 8);
     assert_eq!(MAX_VIEW_PAGE, 10_000);
 }
+
+#[test]
+fn a_term_with_neither_bucket_nor_axis_writes_its_bare_name() {
+    let plain = GroupTerm::Term {
+        field: "state".into(),
+        bucket: None,
+        axis: None,
+    };
+    let text = serde_json::to_string(&plain).expect("serializes");
+    assert_eq!(text, r#""state""#);
+    let back: GroupTerm = serde_json::from_str(&text).expect("reads back");
+    assert_eq!(back, GroupTerm::Field("state".into()));
+    let bucketed = GroupTerm::Term {
+        field: "since".into(),
+        bucket: Some(Bucket::Week),
+        axis: None,
+    };
+    assert_eq!(
+        serde_json::to_string(&bucketed).expect("serializes"),
+        r#"{"field":"since","bucket":"week"}"#
+    );
+}
