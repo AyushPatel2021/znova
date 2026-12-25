@@ -70,7 +70,15 @@ declare module "node:fs" {
   export function readFileSync(path: string): Uint8Array;
   export function writeFileSync(path: string, data: Uint8Array): void;
   export function writeSync(fd: number, data: Uint8Array, offset: number, length: number): number;
-  export const constants: { readonly O_RDONLY: number; readonly O_NOFOLLOW: number; readonly O_NONBLOCK: number };
+  export const constants: {
+    readonly O_RDONLY: number;
+    readonly O_NOFOLLOW: number;
+    readonly O_NONBLOCK: number;
+    readonly O_WRONLY: number;
+    readonly O_CREAT: number;
+    readonly O_EXCL: number;
+    readonly O_DIRECTORY: number;
+  };
   /** The first folder it made, `undefined` when every folder existed. */
   export function mkdirSync(path: string, options: { recursive?: boolean; mode: number }): string | undefined;
   export function writeFileSync(path: string, data: string, options: { mode: number; flag?: "wx" }): void;
@@ -80,6 +88,11 @@ declare module "node:fs" {
   export function utimesSync(path: string, atime: number, mtime: number): void;
   export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number;
   export function chmodSync(path: string, mode: number): void;
+  export function openSync(path: string, flags: number, mode: number): number;
+  export function writeFileSync(fd: number, data: string): void;
+  export function fsyncSync(fd: number): void;
+  export function unlinkSync(path: string): void;
+  export function mkdirSync(path: string): void;
 }
 
 declare module "node:crypto" {

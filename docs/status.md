@@ -183,6 +183,11 @@ visit found nothing for one poll, never one short of effect slots (`zn_jobs_visi
 key migrations move to `jobs-0005-call-user` and `jobs-0006-run-as-key`. Tests: `zn-jobs/tests/unhandled.rs`,
 `barren.rs`, `zn-sql/tests/queue_plans.rs`.
 
+Hardening, sixth pass (2026-12-25): zn-build writes each output whole (a new temporary file beside it, flushed, then
+renamed into place), the lockfile and bundle before the manifest, and only into a real module folder and `dist/` over
+regular files (`ZN-E525`, looked at for every folder before any is evaluated; `packages/sdk/src/outputs.ts`). Test:
+`packages/sdk/test/outputs.test.ts`.
+
 ## Routines
 
 Rules: CLAUDE.md, "Routines". The lead updates the last done and next due columns.

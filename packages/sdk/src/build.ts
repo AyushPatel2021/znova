@@ -16,7 +16,7 @@
 // is written.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import process from "node:process";
 
@@ -34,6 +34,7 @@ import { requireReportFiles, withTemplateFiles } from "./template-files.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
+import { checkOutputs, type Output, writeOutputs } from "./outputs.ts";
 import { buildLimits, bundleOf, type ReportBounds, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
 import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
@@ -205,13 +206,13 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
   const generatorsPath = join(dir, GENERATORS_FILE);
   const manifestText = toJson(manifest);
   const generatorsText = generators.length === 0 ? undefined : toJson(generators);
-  mkdirSync(join(dir, "dist"), { recursive: true });
-  writeFileSync(manifestPath, manifestText);
-  if (logic === undefined) rmSync(logicPath, { recursive: true, force: true });
-  else writeFileSync(logicPath, logic.text);
-  if (generatorsText === undefined) rmSync(generatorsPath, { recursive: true, force: true });
-  else writeFileSync(generatorsPath, generatorsText);
-  if (lockChanged) writeFileSync(lockPath, lockText);
+  // Each output whole, into real folders only, the manifest last (outputs.ts).
+  writeOutputs(dir, [
+    generatorsText === undefined ? { path: GENERATORS_FILE, kind: "remove" } : { path: GENERATORS_FILE, kind: "write", text: generatorsText },
+    logic === undefined ? { path: LOGIC_FILE, kind: "remove" } : { path: LOGIC_FILE, kind: "write", text: logic.text },
+    lockChanged ? { path: LOCK_FILE, kind: "write", text: lockText } : { path: LOCK_FILE, kind: "keep" },
+    { path: MANIFEST_FILE, kind: "write", text: manifestText },
+  ]);
   const result: BuildResult = {
     manifest,
     lock,
@@ -420,6 +421,9 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
   const dirs = options.dirs.map((d) => realpathSync(resolve(d)));
   const twice = dirs.find((d, i) => dirs.indexOf(d) !== i);
   if (twice !== undefined) throw new DefinitionError(`the module folder ${twice} is given twice`, "give each module folder once", CODES.buildOrder);
+  // Every folder's outputs are where zn-build may write them (ZN-E525), before any is evaluated, reused or written;
+  // each write checks again (outputs.ts).
+  for (const dir of dirs) checkOutputs(dir, OUTPUT_PATHS);
   const limits = buildLimits(options.definitionLimits);
   let bounds: ReportBounds = {
     ...(options.parser === undefined ? {} : { parser: options.parser }),
@@ -771,3 +775,10 @@ function reuse(node: Reused, given: Given): BuildResult {
     reused: true,
   };
 }
+
+// ── The output paths (outputs.ts) ──
+
+const MANIFEST_FILE = "dist/manifest.json";
+const LOCK_FILE = "schema.lock.json";
+/** Every output of a build, only checked. */
+const OUTPUT_PATHS: readonly Output[] = [GENERATORS_FILE, LOGIC_FILE, LOCK_FILE, MANIFEST_FILE].map((path) => ({ path, kind: "keep" }));
