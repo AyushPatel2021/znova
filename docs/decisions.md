@@ -23709,8 +23709,8 @@ measurement asks for one).
     (the bound over the tenants holding entries, within both caps) evicts its own, from the class it asks for
     first and from the other only when that holds no bucket (a portal flood never evicts its tenant's staff while
     portal buckets are left), and one at or below it evicts from the largest holder above the share (an ordered
-    `(count, tenant)` set, walked only while above the share), else its own, else the largest holder's bucket or,
-    holding only ledgers, its ledger. An evicted bucket's debt moves to
+    `(count, tenant)` set, walked only while above the share), else its own, else another holder's bucket, and
+    only when no bucket is left another tenant's ledger, never the asking tenant's own. An evicted bucket's debt moves to
     one of 16 slots of its tenant's and class's ledger (a keyed hash), which refills like a bucket and lowers a new
     bucket's start, so churning new principals sheds no debt; so nothing is refused for room and no tenant can
     refuse another's principals. Buckets refilled whole are dropped a few per call, and a map that shrank to a

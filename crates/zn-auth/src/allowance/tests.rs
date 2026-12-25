@@ -511,3 +511,58 @@ fn a_time_read_before_a_later_one_never_moves_a_bucket_back() {
     let left = a.tokens(T, U, Lane::Interactive, late);
     assert!((left - 54.0).abs() < 1e-9, "{left}");
 }
+
+#[test]
+fn a_tenant_holding_only_its_debt_ledger_makes_room_from_another_holders_bucket() {
+    let a = Allowance::new(AllowanceSettings {
+        principals: 4,
+        tenant_staff: 4,
+        tenant_portal: 4,
+        ..settings(60)
+    });
+    let now = Instant::now();
+    // The largest tenant id, so it is the largest holder when every holder is at the share.
+    let asking = TenantId(9);
+    // User 1 deep in debt (one burst below zero), then user 2: user 1 is the least recently used.
+    assert_eq!(
+        a.take(asking, Actor::User(1), Lane::Interactive, 1, now),
+        Ok(())
+    );
+    let _ = a.settle(asking, Actor::User(1), Lane::Interactive, 200, now);
+    assert_eq!(
+        a.take(asking, Actor::User(2), Lane::Interactive, 1, now),
+        Ok(())
+    );
+    for other in [1, 2, 3] {
+        assert_eq!(
+            a.take(TenantId(other), U, Lane::Interactive, 1, now),
+            Ok(())
+        );
+    }
+    // The third other tenant pushed both of the asking tenant's buckets out: its debt is in its
+    // ledger, and every holder is at the share of one.
+    let held = a.stats();
+    assert_eq!((a.entries(), held.ledgers, held.staff), (4, 1, 3));
+    assert!(
+        a.tokens(asking, Actor::User(1), Lane::Interactive, now)
+            .abs()
+            < 1e-9
+    );
+    // A portal account of the asking tenant: no bucket of its own to evict, so another holder's
+    // bucket goes and its debt ledger stays.
+    assert_eq!(
+        a.take(asking, Actor::Portal(1), Lane::Interactive, 1, now),
+        Ok(())
+    );
+    let after = a.stats();
+    assert_eq!(
+        (a.entries(), after.ledgers, after.staff, after.portal),
+        (4, 1, 2, 1)
+    );
+    assert!(
+        a.tokens(asking, Actor::User(1), Lane::Interactive, now)
+            .abs()
+            < 1e-9,
+        "the debt was not shed"
+    );
+}

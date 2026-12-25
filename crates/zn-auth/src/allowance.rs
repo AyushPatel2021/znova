@@ -418,21 +418,38 @@ impl State {
                 self.evict(v, from, hasher, now);
                 continue;
             }
-            let Some(&(_, largest)) = self.holders.iter().next_back() else {
+            // Another holder's bucket before any ledger, so no debt is forgiven while a bucket can
+            // go. Reached only when every holder is at the share and the tenant holds no bucket;
+            // holders without a bucket hold only ledgers (two entries at most), so the walk passes
+            // only those.
+            let other = self
+                .holders
+                .iter()
+                .rev()
+                .map(|(_, t)| TenantId(*t))
+                .filter(|t| *t != tenant)
+                .find_map(|t| Some((t, self.class_to_evict(t, tenant, class)?)));
+            if let Some((v, from)) = other {
+                self.evict(v, from, hasher, now);
+                continue;
+            }
+            // Only ledgers are left (each refills within a period): the largest other holder's goes,
+            // never the asking tenant's own, so admission still never refuses for room. With none
+            // (the tenant's own ledgers are the whole bound, below `MIN_ENTRIES`) there is room.
+            let Some(v) = self
+                .holders
+                .iter()
+                .rev()
+                .map(|(_, t)| TenantId(*t))
+                .find(|t| *t != tenant)
+            else {
                 return;
             };
-            let largest = TenantId(largest);
-            if let Some(from) = self.class_to_evict(largest, tenant, class) {
-                self.evict(largest, from, hasher, now);
-            } else {
-                // The largest holder holds only ledgers (each refills within a period): one goes,
-                // so admission still never refuses for room.
-                self.change(largest, |t| {
-                    if t.portal.ledger.take().is_none() {
-                        t.staff.ledger = None;
-                    }
-                });
-            }
+            self.change(v, |t| {
+                if t.portal.ledger.take().is_none() {
+                    t.staff.ledger = None;
+                }
+            });
         }
     }
 
