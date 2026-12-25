@@ -326,7 +326,7 @@ async fn each_arm_reads_its_own_list_index_in_the_order() -> Result {
 /// the rows it removes.
 #[tokio::test]
 async fn sparse_arms_among_the_oldest_rows_remove_no_row() -> Result {
-    // 60,000 rows in tenant 1; 600 of seller 1 and 480 drafts among the oldest 3,000.
+    // 60,000 rows in tenant 1; 600 of seller 1 and 600 drafts among its oldest 3,000.
     let t = fixture(72_000, 3_600).await?;
     let arms = [seller(1), draft()];
     let first = page(&arms, None, 50, None);
