@@ -7276,7 +7276,9 @@ filestore; nothing else here needs them).
       the data steps of the release that contract would close (its recomputes and records still read
       what the contract retires). When only a new release can fix the held tenants' data, an
       operator releases their holds (below) and deploys it; the run then retries them against it.
-      A released hold is not counted here.
+      A released hold is not counted here, nor is a hold for repeated numbers (`ZN-H819`, section
+      7.17 "Repeated numbers name their tenants, and hold them" (2)); a tenant held for another reason
+      keeps that hold, and it holds back the contract as before.
     - **Releasing a hold** (lead, 2026-12-16; replaces deleting the `zn_tenant_hold` row by hand):
       `zn tenant release <host> --reason <text>` (`zn_install::Executor::release_hold`,
       `zn_install::Release`). Name: it acts on one tenant addressed by its host like `zn tenant
@@ -16826,7 +16828,7 @@ counts, the measured contention, the names of the functions and settings it adde
   the hash of its plan without those builds, `Migrator::mark_release_older`, one guarded statement; an approval of
   the old hash carries over to the new one), and resumes it once, which finishes it without the index, so a
   contract plans again to what it recorded, as for a release an older framework left. Such a hold differs from the
-  others in two ways, both needed so the next run can build again: it never holds back the contract (a later
+  others in two ways, both needed so the next run can build again: it never holds back the contract nor refuses a new target with `ZN-M091` (a later
   release contracts the one before first, and waiting for these tenants would stop every later run before its
   build), and a held tenant's data moves like any other's, while the move keeps its hold and records no target for
   it until the serving release built the index (`Schema::numbered`), so every run visits it. Each later run builds
