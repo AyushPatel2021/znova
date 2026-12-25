@@ -515,3 +515,14 @@ renamed into place), the lockfile and bundle before the manifest, removals last,
 `dist/` over regular files (`ZN-E525`, looked at for every folder before any is evaluated; `packages/sdk/src/outputs.ts`);
 zn-types writes `.gen/models.d.ts` the same way. Leftover temporary files are ignored by git and left out of the copy
 and the build cache's hash (decisions 4, the build sandbox). Test: `packages/sdk/test/outputs.test.ts`.
+
+Hardening, fifth pass (2026-12-25, #692): the query model's `Bump` raises a counter in SQL in one wave statement
+(decisions 8 "Waves", *Bumps*; `zn-sql/src/render/bump.rs`, `tests/wave.rs`); turning a user off ends their sessions in
+the same commit, the bump right after the draw and before every audit append (decisions 7.7 "Ending sessions";
+`zn-server/tests/user_disable.rs`); one account administrator rule for every account-wide gate, user creates, deletes
+and changes of roles, companies, the active marker or the login need it (`ZN-A630`, a user made as another record's
+child too), `zn check` warns at a record rule writing user records (`ZN-E520`) and refuses a cascading reference on
+the user model (`ZN-E521`) and a computed `login`, `active`, `roles` or `companies` (`ZN-E183`; decisions 7.9 "Account
+administration"; `zn-server/tests/account_admin.rs`); the principal cache follows every model a write touched, the
+company model included, after every commit attempt, and a replay of a keyed write (decisions 7.1 "Principal cache";
+`zn-server/tests/principal_cache.rs`).
