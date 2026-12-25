@@ -1292,6 +1292,11 @@ writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3
 "Writes in runs");
+deletes, decisions 2.2 "On the write path":
+ZN_CASCADE_INLINE 10000 or ZN_LOCK_CAP if
+lower (1 to ZN_LOCK_CAP; the ids a delete's
+walk reads and notes per page, a walk
+reaching more read page by page);
 install, decisions 5 "Recompute pages":
 ZN_INSTALL_PAGE_ROWS 2000 (1 to 10000,
 ZN-M110; zn migrate --page-rows),

@@ -984,3 +984,7 @@ fn returning_old(w: &mut Writer, old: &[Ident]) -> Result<(), RenderError> {
 // ── Counter bumps (docs/decisions.md 7.7 "Ending sessions") ──
 mod bump;
 pub use bump::bump;
+
+// ── What a delete reaches (docs/decisions.md 2.2 "On the write path, as built") ──
+mod reach;
+pub use reach::{ReachCursor, close_reach, declare_reach, fetch_reach, reach};
