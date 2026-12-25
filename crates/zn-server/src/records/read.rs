@@ -118,11 +118,23 @@ pub async fn fetch<'a>(
     let order = compiler
         .order(scope, &q.order)
         .map_err(|e| ApiError::compile(&e, "/order"))?;
+    let filter = Cond::And(vec![scope.rows.clone(), q.filter]);
+    // A search reads an `OR` of conditions each on an index in the page's order (several sole
+    // record rules) as one branch per condition, when they fit the page's branch budget
+    // (`ZN_KEYSET_SPLIT_BRANCHES`, shared with the keyset's split below; docs/decisions.md
+    // section 5 "Indexes for declared paths", *One branch per rule*). A read of ids holds at most
+    // its ids.
+    let budget = state.reads().keyset_split_branches;
+    let arms = match q.paging {
+        Paging::Search => Some(model.arms(&filter, &order)).filter(|a| a.len() <= budget),
+        Paging::Ids(_) | Paging::One => None,
+    }
+    .unwrap_or_default();
     let root = Select {
         tenant: caller.tenant(),
         from: root(model)?,
         columns: sel.columns.clone(),
-        filter: Cond::And(vec![scope.rows.clone(), q.filter]),
+        filter,
         order,
         limit: Some(q.limit),
         offset: q.offset,
@@ -137,6 +149,9 @@ pub async fn fetch<'a>(
         q.related_limit,
     )?;
     plan.read.count = q.count.then_some(COUNT_CAP);
+    // Each arm reads the keyset's branches, so together they stay within the budget.
+    let split_budget = budget / arms.len().max(1);
+    plan.read.arms = arms;
     // Before the keyset: a page's fit reads its columns and limits only, so a trusted copy of the
     // read (below) keeps the same fit.
     page::fit(&mut plan.read, state.db().answer_cells(), 0)?;
@@ -159,7 +174,7 @@ pub async fn fetch<'a>(
             after,
             reads.cursor_max_bytes,
             held,
-            reads.keyset_split_branches,
+            split_budget,
             trust.as_deref(),
         )?;
     }
@@ -432,6 +447,7 @@ pub async fn count(
                 count: Some(COUNT_CAP),
                 names: zn_sql::query::Names::default(),
                 keyset: None,
+                arms: Vec::new(),
             })
             .await?;
         found.count.map_or((0, false), |c| (c.n, c.capped))

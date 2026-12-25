@@ -6566,8 +6566,12 @@ filestore; nothing else here needs them).
     restriction (a rule of no roles), which every read meets, or a rule that reads and is the only
     rule reading its model for one of the roles it names (roles counted by name over every installed
     module, implied roles not followed), and the condition outside any `or` of the rule's filter. A
-    role with two rules reads through their `or`, and an `or` reads each side in no order, so no
-    single index hands either in the default order. A column another index already covers (a
+    role with two rules reads through their `or`, so neither rule is carried and neither gets this
+    index. A principal holding two roles, each with its own sole rule, also reads through an `or`, of
+    two rules that each have their index: Postgres reads an `or` in no order (it walks the order's
+    index past every row neither rule holds; it never picked a bitmap `or` there, and one forced
+    read every row of both and sorted them), so such a list reads one ordered branch per rule (*One
+    branch per rule*, below). A column another index already covers (a
     reference, `index: true`) gets it too, since that one holds no order. Kept plain: a schedule's
     condition (its pages are read in `id` order, below), a range or `in` (no order survives it), a
     condition reached through a relation (the semijoin reads it in no order), a column unique on its
@@ -6601,6 +6605,55 @@ filestore; nothing else here needs them).
     nothing. The old release reads its old index until the contract.
     Cost: one more index where a carried rule is on a reference or `index: true` field, and a wider
     one elsewhere (*Measured cost* above).
+  - *One branch per rule* (2026-12-25, #652, from the measured review of 2026-12-25b): a search
+    whose filter holds an `or` each of whose conditions has, among its own conjuncts, `<column> =
+    <value>` on a column that leads an index the planner builds whose other columns hold the whole
+    page order (`zn_engine::registry::Model::arms`, read from the same planned keys as
+    `Model::held`), reads one ordered, limited branch per condition and keeps the first rows of
+    their union once each (`zn_sql::query::Read::arms`, `render/read.rs` `union_page`): a principal
+    with several sole rules, each on its list index (*Filter in the default order*), or a model
+    ordered by `id` alone with a `(column, id)` per condition. Still one statement:
+
+    ```text
+    SELECT DISTINCT ON (<order columns>) * FROM (
+      (SELECT <columns> FROM <root> AS t0 WHERE <filter> AND <arm 0> ORDER BY <order> LIMIT n)
+      UNION ALL (... AND <arm 1> ... LIMIT n)) AS t0 ORDER BY <order> LIMIT n
+    ```
+
+    Each branch is `<filter> AND <arm>`, never the arm alone, so the union can only narrow the
+    filter, whatever the arms hold (Postgres drops the `or` from a branch, as the arm implies it). A
+    row among the union's first `n` is among its own arm's first `n`, so the page is exact; the order
+    ends in `id`, so `DISTINCT ON` its columns keeps a row both arms hold once without comparing any
+    other column, in the page's own sort. Deduplicating by excluding earlier arms (`AND NOT <arm
+    0>`) was rejected: a branch would walk past every row both arms hold, unbounded. A keyset page
+    gives every branch the keyset: its one branch in each arm's filter, or its split (section 3
+    "Keyset pages split by runs") as a chain inside each arm (parts `zn$a<k>b<i>`); arms and the
+    split share `ZN_KEYSET_SPLIT_BRANCHES` (more arms than it reads the `or` whole, and each arm
+    splits within the budget divided by the arms), since planning grows with the branches. Read as
+    the `or` whole: a read of ids, a group, the count, an offset, a page not cut first, a caller
+    order no arm's index holds, and an `or` with one arm no index hands in order (that branch would
+    walk the order's index past every row it does not match, where the `or` stops at the first rows
+    of any). The count stays the plain filter, one scan, so it counts each row once (Postgres reads
+    it as a bitmap `or` of the two indexes, since it needs no order).
+    *Measured* (2026-12-25, dev Postgres 18 in Docker on the VM, warm, 1M orders shaped like the
+    sales order with the order's index and both rules' list indexes; an old seller's 3,304 orders
+    and 3,439 drafts, both in the oldest year, 33 in both; page of 50, the range of four to seven
+    runs, other builds running):
+
+    | Read | `or` whole (before) | One branch per rule |
+    |---|---|---|
+    | first page | 974 to 1,416 ms, 668,981 rows removed by the filter | 0.30 to 0.67 ms, 25 + 26 index rows, a merge append |
+    | a page 2,000 rows deep (split by runs) | 9.7 to 18.9 ms, 2,380 rows removed | 0.80 to 1.8 ms |
+    | the same page, nested keyset (no split) | 1,139 to 1,327 ms, 768,215 rows removed | (not sent) |
+    | count, capped at 10,000 | 19 to 21 ms (bitmap `or`; unchanged) | unchanged |
+
+    Statement counts unchanged (`roundtrips.rs`). Planning: the first page 0.42 to 1.0 ms against
+    0.42 to 0.45; the deep page 1.2 to 2.2 ms against 2.7 to 4.0 (each arm's chain plans on its
+    own index).
+    *Toolkit* (section 12): database index applies (each branch one range of an index the planner
+    already builds, no new index), round trips (one statement), bounded work (each branch reads at
+    most the page; the branches are bounded by the operator's `ZN_KEYSET_SPLIT_BRANCHES`);
+    caching, queues, partitioning and the rest do not apply (a read's plan, nothing stored).
   - *Names*: `<table>__<columns>__px`, the columns joined by `__`, a descending one followed by
     `0desc` (`zn_schema::DESC_MARK`), a trailing ascending `id` left out (`demo_item__state__px`,
     `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds

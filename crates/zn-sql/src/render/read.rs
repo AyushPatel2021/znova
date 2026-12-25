@@ -175,6 +175,7 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
         _ => and_filter(w, &root.filter)?,
     }
     let filter = w.sql.split_off(mark);
+    let arms = arm_texts(w, q, mark)?;
     let mut parts = Vec::new();
     if let Some(branches) = chain {
         w.reuse_values(true);
@@ -227,7 +228,9 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
         // and Postgres drops the outputs nothing uses. It needs the app role's table-level SELECT
         // (column grants are only the cross-tenant role's, decisions 7.1).
         w.push("(");
-        if parts.is_empty() {
+        if !arms.is_empty() {
+            union_page(w, q, &filter, &parts, &arms)?;
+        } else if parts.is_empty() {
             w.push("SELECT ");
             w.ident(&root.from.alias);
             w.push(".* FROM ");
@@ -452,6 +455,20 @@ fn chain(q: &Read) -> Option<&[Cond]> {
 /// no more in the parts than the page reads, and a page whose columns an index holds stays an
 /// index-only scan.
 fn chain_page(w: &mut Writer, q: &Read, filter: &str, parts: &[String]) -> Result<(), RenderError> {
+    let text = page_text(w, q)?;
+    chain_parts(w, q, &text, filter, parts, "");
+    Ok(())
+}
+
+/// The text a page cut first pastes into each of its parts: the order, the page's size (bound
+/// once) and the root columns a part selects ([`read_columns`]).
+struct PageText {
+    ordered: String,
+    limit: String,
+    columns: String,
+}
+
+fn page_text(w: &mut Writer, q: &Read) -> Result<PageText, RenderError> {
     let root = &q.root;
     let mark = w.sql.len();
     order(w, &root.order)?;
@@ -467,22 +484,46 @@ fn chain_page(w: &mut Writer, q: &Read, filter: &str, parts: &[String]) -> Resul
         w.ident(c);
     }
     let columns = w.sql.split_off(mark);
+    Ok(PageText {
+        ordered,
+        limit,
+        columns,
+    })
+}
+
+/// [`chain_page`]'s `WITH ... UNION ALL ... LIMIT n`, its parts named `"zn$<tag>b<i>"` and its
+/// remainders `"zn$<tag>r<i>"` (`tag` empty for the page's own chain, `a<k>` inside arm `k`).
+fn chain_parts(
+    w: &mut Writer,
+    q: &Read,
+    text: &PageText,
+    filter: &str,
+    parts: &[String],
+    tag: &str,
+) {
+    let root = &q.root;
+    let name = |w: &mut Writer, kind: &str, i: usize| {
+        w.push("\"zn$");
+        w.push(tag);
+        w.push(kind);
+        w.push(&i.to_string());
+        w.push("\"");
+    };
     w.push("WITH ");
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
             // What the parts before this one left: n, then the last remainder, less the last part.
-            w.push(", \"zn$r");
-            w.push(&i.to_string());
-            w.push("\" AS MATERIALIZED (SELECT ");
-            remaining(w, i - 1, &limit);
-            w.push(" - (SELECT count(*) FROM \"zn$b");
-            w.push(&(i - 1).to_string());
-            w.push("\") AS \"r\"), ");
+            w.push(", ");
+            name(w, "r", i);
+            w.push(" AS MATERIALIZED (SELECT ");
+            remaining(w, i - 1, &text.limit, tag);
+            w.push(" - (SELECT count(*) FROM ");
+            name(w, "b", i - 1);
+            w.push(") AS \"r\"), ");
         }
-        w.push("\"zn$b");
-        w.push(&i.to_string());
-        w.push("\" AS MATERIALIZED (SELECT ");
-        w.push(&columns);
+        name(w, "b", i);
+        w.push(" AS MATERIALIZED (SELECT ");
+        w.push(&text.columns);
         w.push(" FROM ");
         w.ident(&root.from.table);
         w.push(" AS ");
@@ -490,31 +531,31 @@ fn chain_page(w: &mut Writer, q: &Read, filter: &str, parts: &[String]) -> Resul
         w.push(" WHERE ");
         w.push(filter);
         w.push(part);
-        w.push(&ordered);
+        w.push(&text.ordered);
         w.push(" LIMIT ");
-        remaining(w, i, &limit);
+        remaining(w, i, &text.limit, tag);
         w.push(")");
     }
     for i in 0..parts.len() {
         w.push(if i == 0 {
-            " SELECT * FROM \"zn$b"
+            " SELECT * FROM "
         } else {
-            " UNION ALL SELECT * FROM \"zn$b"
+            " UNION ALL SELECT * FROM "
         });
-        w.push(&i.to_string());
-        w.push("\"");
+        name(w, "b", i);
     }
     w.push(" LIMIT ");
-    w.push(&limit);
-    Ok(())
+    w.push(&text.limit);
 }
 
 /// What part `i` may still read: the page's `n` for the first, else the remainder `"zn$r<i>"`.
-fn remaining(w: &mut Writer, i: usize, limit: &str) {
+fn remaining(w: &mut Writer, i: usize, limit: &str, tag: &str) {
     if i == 0 {
         w.push(limit);
     } else {
-        w.push("(SELECT \"r\" FROM \"zn$r");
+        w.push("(SELECT \"r\" FROM \"zn$");
+        w.push(tag);
+        w.push("r");
         w.push(&i.to_string());
         w.push("\")");
     }
@@ -681,4 +722,100 @@ fn file_columns(w: &mut Writer, files: &[FileJoin], n: &mut usize) {
             out(w, n);
         }
     }
+}
+
+// ── One branch per rule (docs/decisions.md section 5 "Indexes for declared paths", *One branch per rule*) ──
+
+/// Whether the page reads its arms ([`Read::arms`]): two or more, on a page cut first without an
+/// offset whose order ends in the root's `id`, so two rows with the same sort keys are one row.
+fn unions(q: &Read) -> bool {
+    q.arms.len() > 1
+        && cuts_first(q)
+        && q.root.offset.is_none()
+        && q.root
+            .order
+            .last()
+            .is_some_and(|o| o.col.column.as_str() == "id")
+}
+
+/// Each arm as ` AND <arm>` text, written while only the root alias is in scope (after the page's
+/// filter, before its joins), its values shared with the chain's; empty when the page reads no arms.
+fn arm_texts(w: &mut Writer, q: &Read, mark: usize) -> Result<Vec<String>, RenderError> {
+    let mut texts = Vec::new();
+    if !unions(q) {
+        return Ok(texts);
+    }
+    w.reuse_values(true);
+    for a in &q.arms {
+        if let Err(e) = and_filter(w, a) {
+            w.reuse_values(false);
+            return Err(e);
+        }
+        texts.push(w.sql.split_off(mark));
+    }
+    w.reuse_values(false);
+    Ok(texts)
+}
+
+/// The page cut first as one ordered, limited branch per arm, the first `n` rows of their union
+/// kept once each:
+///
+/// ```text
+/// SELECT DISTINCT ON (<order columns>) * FROM (
+///   (SELECT <columns> FROM <root> AS "t0" WHERE <filter> AND <arm 0> ORDER BY <order> LIMIT n)
+///   UNION ALL (SELECT ... AND <arm 1> ... LIMIT n) ...
+/// ) AS "t0" ORDER BY <order> LIMIT n
+/// ```
+///
+/// Each branch reads the first `n` rows of its arm on that arm's index, so the first `n` rows of
+/// the union are among them: a row among the union's first `n` is among its own arm's first `n`.
+/// The order ends in `id` ([`unions`]), so `DISTINCT ON` the order's columns keeps a row two arms
+/// both hold once, in the same sort as the page, and compares no other column. With a keyset read
+/// as a chain, each branch is that chain inside its arm (parts `"zn$a<k>b<i>"`).
+fn union_page(
+    w: &mut Writer,
+    q: &Read,
+    filter: &str,
+    parts: &[String],
+    arms: &[String],
+) -> Result<(), RenderError> {
+    let root = &q.root;
+    let text = page_text(w, q)?;
+    w.push("SELECT DISTINCT ON (");
+    for (k, o) in root.order.iter().enumerate() {
+        if k > 0 {
+            w.push(", ");
+        }
+        w.col(&o.col)?;
+    }
+    w.push(") * FROM (");
+    for (k, arm) in arms.iter().enumerate() {
+        if k > 0 {
+            w.push(" UNION ALL ");
+        }
+        w.push("(");
+        let narrowed = [filter, arm].concat();
+        if parts.is_empty() {
+            w.push("SELECT ");
+            w.push(&text.columns);
+            w.push(" FROM ");
+            w.ident(&root.from.table);
+            w.push(" AS ");
+            w.ident(&root.from.alias);
+            w.push(" WHERE ");
+            w.push(&narrowed);
+            w.push(&text.ordered);
+            w.push(" LIMIT ");
+            w.push(&text.limit);
+        } else {
+            chain_parts(w, q, &text, &narrowed, parts, &format!("a{k}"));
+        }
+        w.push(")");
+    }
+    w.push(") AS ");
+    w.ident(&root.from.alias);
+    w.push(&text.ordered);
+    w.push(" LIMIT ");
+    w.push(&text.limit);
+    Ok(())
 }

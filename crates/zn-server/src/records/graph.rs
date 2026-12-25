@@ -364,6 +364,7 @@ pub fn plan<'a>(
             count: None,
             names: names(sel),
             keyset: None,
+            arms: Vec::new(),
         },
         refs,
         nested: shapes,
