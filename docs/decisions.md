@@ -953,8 +953,10 @@ only wake a worker sooner.
   first generic plan costs 3.7 to 7.3 ms once per connection, and once more after an invalidation (DDL
   on `zn_job`, or its `ANALYZE`). It holds about 0.7 MB per backend (`CachedPlanSource`, `CachedPlanQuery`
   and `CachedPlan` contexts), once per writer connection that leased. The design:
-  - Which statements: a closed set, `zn_sql::db::Generic` (one variant now, `Lease`), named by a
-    `Fixed` item built only in this crate (`queue::lease_item` sets it). The cache is per writer
+  - Which statements: a closed set, the crate's own `Generic` (`db/generic.rs`, one variant now,
+    `Lease`), each recognised by its text: an item whose SQL is exactly one of the set's crate
+    constants (`queue::LEASE`, sent only by `queue::lease_item` and `queue::lease`), so no caller
+    outside `zn-sql` can name a statement into it and no `Fixed` literal changes. The cache is per writer
     connection (`lane::Pooled`), one slot per variant, so its bound is the set itself: no eviction, no
     text hashing, nothing a caller can grow; it lives and dies with its connection. Readers keep their
     own LRU (8 "Round-trip budgets as built").
@@ -985,13 +987,14 @@ only wake a worker sooner.
   - Deployment as for the readers: Postgres directly, or PgBouncer 1.21 or later with
     `max_prepared_statements` above zero; any other pooler makes every hit a `26000`, retried, correct
     but slower.
-  - Proof (rule 20): with one writer, N leases send 4 statements each and one prepare in all
-    (`Counts::prepares`), and `pg_prepared_statements` read on that connection holds the lease once
-    with `custom_plans = 0` and `generic_plans = N - 1` (planning skipped, counted, never timed); a
-    `DEALLOCATE ALL` and a result type change between two leases are each retried once and the lease
-    answers; a mixed wave and a later wave run unnamed. Writer prepares are counted per pool for the
-    metrics (`WaveStats`, read by `metrics.rs`). Also tested then (rv659b): a lease that times out
-    marks its visit starved (`worker.rs`, `Visit::timed_out`). Before both (2026-12-06: as
+  - Proof (rule 20): with one writer, 6 leases send 4 statements each and one prepare in all
+    (`Counts::prepares`; `tests/lease_prepared.rs`); on one connection 6 runs of a generic statement
+    leave `pg_prepared_statements` at `custom_plans = 0`, `generic_plans = 5` (planning skipped,
+    counted, never timed), and a `DEALLOCATE ALL` refuses the hit with a stale code (`db/generic.rs`);
+    a result type change between two leases is resent once and the lease answers; a mixed wave and a
+    later wave run unnamed. Writer prepares are counted per pool for the metrics (`WaveStats`,
+    `zn_db_wave_prepares_total` in `metrics.rs`). Also tested then (rv659b): a visit whose lease timed
+    out is never skipped (`Visit::timed_out` marks it starved; `tests/barren.rs`). Before both (2026-12-06: as
   `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)` a plan that ran the subquery
   again per row skipped the rows the statement had just updated and leased more than `n`, a CI flake in
   `deadline.rs`); each lease counts an attempt, sets `lease_until` from the database clock (no clock
