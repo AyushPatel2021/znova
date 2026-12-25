@@ -48,6 +48,10 @@ Passwords
                                       build the breached-password list (ZN_BREACHED_FILE)
   passwords check <file>              verify a breached-password list and print its count and age
 
+Jobs
+  jobs requeue <host> (--id N | --kind K [--after N]) [--dry-run] [--json]
+                                      make dead jobs of the tenant ready again (audited per page)
+
 Run `zn <command> --help` for the options of one command.
 Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, and the
 optional settings of zn-server, from the environment; serve also ZN_BREACHED_FILE (a list or off,
@@ -458,6 +462,43 @@ ZN_BREACHED_MAX_BYTES (68719476736, 1024 to 1099511627776) and ZN_BREACHED_MAX_S
 fails is ZN-A622 with the reason, as the server would refuse it. Build monthly from a fresh download and check before renaming in.
 ";
 
+pub const JOBS: &str = "\
+zn jobs requeue <host> (--id <job id> | --kind <kind> [--after <job id>]) [--dry-run] [--json]
+
+requeue: makes dead jobs of the tenant of that host ready again, in place: attempts restart at 0,
+the job runs as soon as a worker polls, and its id, payload, principal and idempotency key stay (so
+an enqueue of the same key still adds nothing, and an effect job's effect keys are the same on the
+rerun). Only a dead job buried inside the keep period (ZN_JOBS_KEEP_DEAD_H) is taken; older ones
+are the purge's.
+  --id      that one job (ZN-J840 when the tenant has no such dead job inside the keep period:
+            missing, another tenant's, not dead or past the keep period all answer alike).
+  --kind    every dead job of that kind, in pages of ZN_JOBS_REQUEUE_PAGE (500 by default, 1 to
+            1000) by id, page after page until a page comes back short; --after starts after
+            that id, so a stopped run resumes with the cursor its last page printed.
+Refused before any page: a kind no handler of this release runs (ZN-J841), a page whose largest
+audit record would be over ZN_AUDIT_BODY_BYTES or a page setting out of range (ZN-J844), a held or
+suspended tenant (the admission's code), and a ZN_MODULE_PATH that is not the installed release
+(ZN-C708). A job whose principal does not fit its kind stays dead (ZN-J842: by --id refused, by
+--kind listed under its page while the rest is taken). A page that meets a lock wait or a deadlock
+is rolled back whole and tried again 3 times with jitter, then ZN-J843 names the --after to resume
+from; the pages before it stay done.
+
+Each page is one transaction of the tenant, as the application role under row-level security, on
+the request writers' bounds (ZN_DB_STATEMENT_TIMEOUT_MS, ZN_DB_LOCK_TIMEOUT_MS), with one
+job.requeue audit record naming its ids ($USER on this machine as the operator). One line per page:
+  page N: requeued C (ids A..B), left L, next --after B, audit record S
+each left job under it with its code and why, then the totals. A job's payload, key and last error
+are never printed.
+
+Options
+  --dry-run   pick and report what would be taken and left, change nothing, write no record
+  --json      each page as one JSON line (taken, left, next, more, record, kind, retries), then
+              the totals
+Needs ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, never ZN_ADMIN_DATABASE_URL: the
+installed release is read on the control role as zn serve reads it, and the pages run as the
+application role.
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,12 +523,13 @@ mod tests {
             "secret list",
             "secret delete",
             "audit verify",
+            "jobs requeue",
         ] {
             assert!(MAIN.contains(&format!("  {command}")), "{command}");
         }
         for text in [
             NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT, MAINTAIN, SECRET, AUDIT,
-            PASSWORDS,
+            PASSWORDS, JOBS,
         ] {
             assert!(text.starts_with("zn "), "{text}");
             assert!(text.ends_with('\n'));

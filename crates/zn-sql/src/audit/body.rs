@@ -88,10 +88,13 @@ pub enum Kind {
     UserDelete,
     /// A user record's companies changed (#669).
     UserCompanies,
+    /// A page of dead jobs made ready again by an operator (docs/decisions.md 2.3 "Requeue of a dead
+    /// job", #660).
+    JobRequeue,
 }
 
 /// Every kind, the fixed label set of `zn_audit_writes_total{kind}` (rule 20).
-pub const KINDS: [Kind; 20] = [
+pub const KINDS: [Kind; 21] = [
     Kind::PasswordSet,
     Kind::PasswordReset,
     Kind::SessionRevoke,
@@ -112,6 +115,7 @@ pub const KINDS: [Kind; 20] = [
     Kind::UserLogin,
     Kind::UserDelete,
     Kind::UserCompanies,
+    Kind::JobRequeue,
 ];
 
 impl Kind {
@@ -145,6 +149,7 @@ impl Kind {
             Self::UserLogin => "user.login",
             Self::UserDelete => "user.delete",
             Self::UserCompanies => "user.companies",
+            Self::JobRequeue => "job.requeue",
         }
     }
 }
@@ -729,6 +734,27 @@ impl Body {
         body.kind = Kind::UserCompanies;
         Ok(body)
     }
+
+    // ── Dead jobs requeued | #660 ──
+
+    /// One page of dead jobs of `kind` made ready again through `via` (`job.requeue`, no actor from the
+    /// command): about the kind, with exactly the page's `ids` and how they were chosen (`scope`: by
+    /// id or by kind). Ids only: never a payload, a key or a job's last error.
+    ///
+    /// # Errors
+    /// `ZN-A562`: a kind over [`SUBJECT_CHARS_MAX`] characters or holding NUL.
+    pub fn job_requeue(
+        actor: Option<i64>,
+        via: Via,
+        kind: &str,
+        ids: &[i64],
+        scope: RequeuedBy,
+    ) -> Result<Self, AuditError> {
+        let mut detail = Map::new();
+        detail.insert("ids".to_owned(), Json::from(ids.to_vec()));
+        detail.insert("scope".to_owned(), Json::from(scope.as_str()));
+        Self::new(Kind::JobRequeue, actor, via, Some(kind), detail)
+    }
 }
 
 /// What a write gave a user's roles ([`Body::user_roles`]) or companies ([`Body::user_companies`]).
@@ -937,4 +963,24 @@ fn runs(ids: &[i64]) -> Json {
             .map(|(a, b)| Json::Array(vec![Json::from(a), Json::from(b)]))
             .collect(),
     )
+}
+
+/// How a requeue chose its jobs ([`Body::job_requeue`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequeuedBy {
+    /// One job named by its id.
+    Id,
+    /// The jobs of one kind.
+    Kind,
+}
+
+impl RequeuedBy {
+    /// The name the record stores.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Kind => "kind",
+        }
+    }
 }

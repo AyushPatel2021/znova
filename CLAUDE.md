@@ -322,7 +322,8 @@ cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, 
                                                  (the audit log's hash chains, optionally
                                                  through an anchor or a file of them),
                                                  passwords build|check (the breached
-                                                 password list) (zn help;
+                                                 password list), jobs requeue (dead
+                                                 jobs ready again) (zn help;
                                                  docs/structure.md section 7)
 ```
 
