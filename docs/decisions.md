@@ -916,7 +916,7 @@ only wake a worker sooner.
   parking moves `run_at` and so delays the job for the workers that do run its kind (a newer release),
   and a parked row comes back for ever; a buried one keeps its payload and its idempotency key in the
   dead letter list for `ZN_JOBS_KEEP_DEAD_H` (720 hours, 30 days, by default), so enqueueing the same
-  keyed job again adds nothing meanwhile; an admin action that requeues a dead job is #660.
+  keyed job again adds nothing meanwhile; an admin action requeues a dead job ("Requeue of a dead job" below, #660).
   `zn_jobs_unhandled_total` counts them, and the `ZN-J820` log line names the tenant, the count and
   the first 10 of their kinds by name (`zn_sql::queue::UNHANDLED_NAMES`, bounded however many kinds). Until the grace ends, the worker skips a listed tenant whose
   last visit (less than a poll ago) leased, buried and enqueued nothing although listed with due jobs
@@ -1075,6 +1075,151 @@ only wake a worker sooner.
   scan without it; a page of due jobs in proportion to the page) and the upgrade over the previous
   release with data in `crates/zn-jobs/tests/queue.rs` (only the new step pending, a valid index, the
   purge keeps what is not due, a second run applies nothing).
+- **Requeue of a dead job** (designed 2026-12-25, lead under autopilot, #660; built in its own pull request).
+  A dead job keeps its row, payload and idempotency key for `ZN_JOBS_KEEP_DEAD_H`, but nothing ran it again, and
+  enqueueing the same keyed work adds nothing while the row holds the key. So a job buried in a rolling deploy
+  (`ZN-J820`) or one that spent its attempts on a bug since fixed was recoverable only by hand. The design:
+  - *What it takes.* A `dead` row of the tenant whose `finished_at` is inside the keep period (`finished_at >=
+    now() - ZN_JOBS_KEEP_DEAD_H`), whatever buried it: spent attempts, `ZN-J704`, `ZN-J820`, a handler that said
+    it can never succeed, `ZN-J717`. The reason is no gate because the requeued row passes every gate of the
+    lease again (its kind's handler, the admission, the principal reloaded at the claim), so a requeue can never
+    run what the worker would refuse; a job whose user can no longer act is simply buried again with `ZN-J717`.
+    Refused, so nothing is requeued only to be buried at once: a kind no handler of this release runs (`ZN-J841`;
+    the kinds are those of the `Handlers` the server's worker builds over the installed registry,
+    `zn_server::jobs::handlers`, never a second list, and the command refuses a `ZN_MODULE_PATH` that is not the
+    installed release, as `zn tenant create` does), and a row whose principal does not fit its kind, the shape
+    the worker buries with `ZN-J707` (`ZN-J842`; one check, `Handlers::fits`, which the worker's burial calls
+    too). A row past the keep period is not taken: it is the purge's, and taking only rows inside it keeps the
+    two sets apart (below). `done`, `ready` and `running` rows are never touched.
+  - *What resets, in place.* `state = 'ready'`, `attempts = 0`, `run_at = now()`, `finished_at = NULL`; the id,
+    `kind`, `payload`, `run_as_user`, `run_as_role`, `for_user`, `max_attempts`, `created_at` and
+    `idempotency_key` stay, and so does `last_error` until the job's next end overwrites it (a ready row with a
+    `last_error` is already a retry's shape, and the operator still sees why it died). `lease_until` and
+    `lease_token` are already null on a dead row. Attempts must restart: left at `max_attempts`, the first lease
+    would make them `max_attempts + 1` and any failure, or a lease that runs out (`attempts >= max_attempts`, the
+    burial's `x`), would bury it at once. `run_at = now()` also restarts `ZN_JOBS_UNHANDLED_GRACE_H`, which counts
+    a ready job from its `run_at`. In place rather than a new row and a delete: the key never frees, so a
+    concurrent enqueue of the same key meets the row in every instant (before, the dead row; during, the row the
+    requeue is updating, whose `ON CONFLICT` check waits for that transaction and then sees the key either way;
+    after, the ready row) and adds nothing: exactly one row holds a key, race-free. And the id stays, so an
+    effect job's effect keys (made of the tenant, the job id and the unit) are the same on the rerun and a
+    receiver that deduplicates drops the units already delivered. When finished jobs move to `zn_job_log` (Scale,
+    *Finished jobs*), the requeue moves the row back under its id and the key held in `zn_job_key`; that change
+    is made with that move.
+  - *Scope.* By job id (`--id N`), or by kind for the tenant (`--kind K`), in keyset pages by id: `id > after
+    ORDER BY id LIMIT page`, page after page until a page comes back short, each page its own transaction and
+    audit record, so a large set is any number of pages and never refused, and a stopped run resumes with
+    `--after <last id>` (each page prints it). No filter on the error code: it is not indexed and would walk the
+    kind's other dead rows inside one page; a kind is what `ZN-J820` buries, so the kind scope covers the rolling
+    deploy. By kind reads the new partial index `zn_job__dead_kind__ix (tenant_id, kind, id) WHERE state = 'dead'`
+    (framework migration `jobs-0007-dead-kind`, or the next free id when it lands; risk R0, built concurrently, no
+    rewrite; rule 18: an index for every declared filter). Without it a page would read the purge index
+    `(tenant_id, state, finished_at)`, filter the kind after it and sort ties of `finished_at` (one burial gives up
+    to `ZN_JOBS_BURY_PAGE` rows the same instant). The cost: a death writes one index entry more.
+  - *Statements and round trips* (rule 17). Two waves per page, one transaction: (1) `Db::open`: the `BEGIN`
+    with the tenant, the write bounds below in its settings (`Opening`, no statement more), and the pick,
+    `SELECT id, kind, run_as_user, run_as_role FROM zn_job WHERE tenant_id = $1 AND state = 'dead' AND kind = $2
+    AND id > $3 AND finished_at >= now() - $keep ORDER BY id LIMIT $page FOR UPDATE` (by id: `id = $3`, a primary
+    key probe); Rust then sorts the rows into taken and left by `Handlers::fits`; (2) `Tx::finish` with the
+    update of exactly the taken ids (`zn_sql::queue::requeue_item`: `UPDATE ... WHERE tenant_id = $1 AND id =
+    ANY($2) AND state = 'dead'`, guarded through `zn_guard` like `queue::complete_held`, so a count other than the
+    ids raises and the `COMMIT` behind it answers `ROLLBACK`: no record without its action), the audit append
+    pushed last (7.7 "Round trips and ordering"), and the `COMMIT`. A page that requeues is 6 statements in 2
+    round trips whatever its size; a page with nothing to take (a short last page empty, every row left, a
+    refused id, `--dry-run`) sends no update and no record: 4 in 2, ended by `COMMIT` or `ROLLBACK`. One wave is
+    not possible: the record's body names the ids, and the body is bound before it is sent (7.7, no hashing or
+    canonical JSON in SQL). Picking first also lets the shape check stay the worker's Rust check rather than a
+    copy in SQL. The pick waits on a locked row rather than skipping it: `SKIP LOCKED` would move the cursor
+    past a row another transaction held and lose it if that transaction rolled back, a silent cut. A row's only
+    other lockers are the purge and another requeue: another requeue's row fails the recheck once it commits
+    (`state` is no longer `dead`) and drops out; the plan is `Limit` over `LockRows`, so a row dropped by the
+    recheck is replaced by the next one and the page stays full while rows remain, and its short end means the
+    set is done. Setup, once per command: the control lookup of the host, the tenant's holds and the suspended
+    view (as `zn tenant token`), and the installed release; the budget test counts the pages on the tenant pool.
+  - *The purge rechecks its row.* `queue::PURGE` deletes by `id IN (subquery)`, and Postgres rechecks only the
+    target's own conditions on a row another transaction changed while the delete waited, so a row the requeue
+    made ready right at the keep boundary could still be deleted. The build makes the outer `DELETE` repeat the
+    state and time conditions, so a row that left `dead` is never deleted (no statement more; the plan gate keeps
+    its numbers). The requeue's pick and the purge then take disjoint sets except at that boundary.
+  - *Limits* (rule 18). `ZN_JOBS_REQUEUE_PAGE` (500 by default, 1 to 1,000) rows a page; the builder measures
+    pages of 500 and 1,000 beside 100,000 dead jobs and records the numbers here. Every page carries
+    `statement_timeout` `ZN_DB_STATEMENT_TIMEOUT_MS` and `lock_timeout` `ZN_DB_LOCK_TIMEOUT_MS` in its `BEGIN`,
+    the request writers' bounds, whatever lane the command's pool has (the install pool's are minutes long). A
+    page that meets `55P03` (a row the purge holds past the lock wait) or `40P01` is rolled back whole and tried
+    again at most 3 times with full jitter from 100 ms; then `ZN-J843` names the cursor to resume from. The
+    largest record of a page must fit `ZN_AUDIT_BODY_BYTES`: the command refuses before connecting when it would
+    not (`ZN-J844`, naming both settings; at the defaults a page's body is far under it), and a page size outside
+    its range is `ZN-J844` too.
+  - *Access* (rules 9 and 19). The command runs as the application role in a transaction of the one tenant,
+    under FORCE row-level security and the tenant filter of every statement, never the owner (rule 19 keeps the
+    owner for the planner, the install executor and `zn maintain`). The host's tenant goes through
+    `tenant_admission` as every channel: a held or suspended tenant is refused with the admission's code, and its
+    dead jobs wait for the release (inside the keep period). Another tenant's job, a missing id, a row that is
+    not dead and one past the keep period all answer `ZN-J840` from the same statement, with the same statement
+    count, so no answer tells them apart. The right: holding the deployment's settings (the application role's
+    credentials), as for `zn tenant release` and `zn secret set`. No rate limit in the command: it runs one page
+    at a time on one connection, and its operator can reach the database anyway. The admin route comes later on
+    the same contract (`zn_jobs::requeue`: a tenant, a scope, a cursor and a page size in; the taken ids, the left
+    ids with their codes, the next cursor and the record's `seq` out), behind the account-wide administrator
+    gate like `audit.read` (without it, an answer like a missing route), on the request lane's limits and fair
+    share, and `ai: never` (rule 10: AI has no admin path, and rerunning work is not a proposal).
+  - *Audit* (7.7). Kind `job.requeue`, one record per page in the page's own transaction: per job would be a
+    statement per row (rule 17), and one per command would commit pages before their record. `actor` none from the
+    command (the route: the user), `via` `cli:<operator>`, `subject` the job kind (at most 128 characters, the
+    column's check, under `SUBJECT_CHARS_MAX`), detail `{"ids": [...], "scope": "id" | "kind"}`, ids only: never
+    the payload, a key or `last_error`, which may hold a handler's text (a canary test).
+  - *The command* (zn-cli; help text and `docs/structure.md` section 7 with the build). `zn jobs requeue <host>
+    (--id N | --kind K [--after N]) [--dry-run] [--json]`. `--dry-run` sends the same pick and rolls back: what
+    would be taken and left, no record. Output on stdout, one line per page: `page N: requeued C (ids A..B), left
+    L, next --after B, audit record S`, each left id with its code, and a last line with the totals; `--json` prints
+    each page as the route's answer instead. Payloads are never printed; Debug of the page types leaves them out.
+    The command does not wake a worker (another process): a requeued job is leased within the worker's poll,
+    as after a lost wake-up.
+  - *The next runs*, traced through the lease. The requeued row enters `zn_job__kind_ready__ix` and the due
+    listing's ready index, so the next poll lists the tenant and the lease's `p` or `f` set takes it (its kind is
+    known, `run_at` has passed): `attempts` 1, a lease and a token. A failure releases it `ready` with backoff
+    while `attempts < max_attempts`; the fifth buries it by the handler's release or, if its lease runs out on
+    that attempt, by the lease's `x` (`ZN-J704`), with a new `finished_at`, so it re-enters the dead index and the
+    keep period starts again; it can be requeued again, each time with its record. A worker of an older release
+    during a rolling deploy that lacks the kind buries it again after the grace, counted from the requeue
+    (*Kinds no worker runs*; every worker of one release runs the same kinds). A module schedule's job requeued
+    while its schedule fires makes that firing skip (a job of its kind is pending, *No pile-up*). None of this
+    changes a gate: the lease, burial and purge statements are as they are, the purge's recheck aside.
+  - *Codes* (`docs/error-codes.md`, reserved until built): `ZN-J840` no dead job with that id inside the keep
+    period for this tenant; `ZN-J841` no handler of this release runs the kind; `ZN-J842` a row whose principal
+    does not fit its kind, left dead (by id refused, by kind reported per row); `ZN-J843` a page that met a lock
+    or a deadlock after its tries, rolled back whole, with the cursor; `ZN-J844` the page setting out of range or
+    its largest record over `ZN_AUDIT_BODY_BYTES`; `ZN-J845` the guarded update changed another count of rows
+    than it locked (an invariant broke; rolled back). `ZN-J846`-`ZN-J849` stay free. Arguments (neither or both of
+    `--id` and `--kind`, `--after` without `--kind`) use the CLI's own argument codes.
+  - *Tests the builder writes.* zn-sql: the pick and the guarded update (a count mismatch raises), the plan gate
+    in `tests/queue_plans.rs` (100,000 dead jobs of other kinds and 100,000 of the kind: a page reads in
+    proportion to the page, never to either set; by id a primary key probe), the purge's recheck (a row made
+    ready while the purge waits on it is kept), and the upgrade over the previous release for the index. zn-jobs:
+    `Handlers::fits` shared with the worker's burial; a requeued job is leased, fails to its last attempt, is
+    buried again with a fresh `finished_at` and requeued again; a requeued effect job keeps its effect keys; an
+    enqueue of the same key before, during (two connections, the requeue's transaction held open) and after the
+    requeue adds nothing. zn-cli: the statement counts (by id 6 in 2; 250 dead jobs at a page of 100: 18 in 6; 200
+    of them: 16 in 6, the empty third page included; a refused id and a dry run page 4 in 2); `ZN-J840` the same
+    for a missing id, another tenant's id, a ready row and one past the keep period, with the same count; held
+    and suspended tenants refused before any page; an unknown kind refused before any page; a row of the wrong
+    shape left with `ZN-J842` while the rest of its page is requeued; a page holding a row the purge has locked
+    past the lock wait retried then `ZN-J843`, nothing of it changed; a resumed run with `--after` takes the
+    rest exactly once; one `job.requeue` record per requeuing page naming exactly its ids and none for an empty
+    or dry page; a canary in a payload and a `last_error` never on stdout, stderr, the logs or the record; the
+    page setting at 1 and 1,000 and refused one past each, and a body limit too small for the page refused.
+  - *Toolkit* (rule 21, section 12). Applies: database index (the dead-kind index, the plan gate); message queue
+    (the dead letter list gets its way back, through the lease's own gates); idempotency key (kept in place, so
+    one row per key in every instant, and effect keys stable across the rerun); SQL transactions (a page with its
+    record is one transaction, guarded, rolled back whole on a lock or deadlock); rate limiting, partly (none in
+    the command, reasoned above; the route takes the request lane's share); monitoring (the record counts in
+    `zn_audit_writes_total{kind}`; the page lines carry the counts; a requeued job's runs are counted by the
+    worker's job metrics as any job's). Does not apply: caching (nothing is read twice; the kinds come from the
+    installed registry each run), load balancer, CDN, sharding, read replicas, consistent hashing, pub/sub,
+    stream processing, WebSockets (no traffic, no fan-out, no live view; every read is on the primary inside the
+    write's transaction), circuit breaker (no outbound call), replication, leader election and CAP (two requeues
+    meet on row locks, no leader is needed), NoSQL, saga (one transaction per page), object storage, search
+    index, Bloom filter (an exact index probe is already cheap).
 - **Every job runs as a principal** (rules 9 and 10): the user who enqueued it, loaded again through
   the principal reader when it runs (a user who can no longer sign in makes the job `dead`), or a
   schedule's declared role. A job runs as a user only when its kind carries its caller ("Caller-carrying
@@ -10505,8 +10650,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
   the kind's detail. `kind` is a framework name (`password.set`, `password.reset`, `session.revoke`,
   `user.create`, `user.roles`, `user.disable`, `user.enable`, `sequence.explicit`, `secret.set`,
   `secret.origins`, `secret.uses`, `secret.delete`, `secret.rotate`, `key.rewrap`, `tenant.hold_release`,
-  `module.install`, `audit.drop` (retention, written by the owner only); a new kind is added in code with its
-  test). A body never holds a secret, a token or a password, even hashed (rules 11, 19; a canary test per
+  `module.install`, `audit.drop` (retention, written by the owner only), `job.requeue` (section 2.3 "Requeue of a
+  dead job", when built); a new kind is added in code with its test). A body never holds a secret, a token or a password, even hashed (rules 11, 19; a canary test per
   kind).
 - *Personal data.* A body holds ids and framework names only: `actor` a user id, `subject` a model and id or
   a framework name, never an email, a login or a person's name. The one exception is `via` `cli:<operator>`,
@@ -10559,7 +10704,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
   restated); `zn tenant token --reset-password` (`via` `cli:<operator>`; the stderr warning stays); the
   install executor once per tenant and run (`module.install` with the module versions, in the run's last
   transaction of that tenant). Section 7.6's secret actions write it when that slice lands. A record create
-  that keeps numbers its caller gave writes `sequence.explicit` in its commit wave (7.17 part 5, SQ1). Creating and
+  that keeps numbers its caller gave writes `sequence.explicit` in its commit wave (7.17 part 5, SQ1). `zn jobs
+  requeue` writes `job.requeue`, one record per page in the page's transaction (2.3 "Requeue of a dead job", when
+  built). Creating and
   deleting a tenant leave no tenant chain to write to (it does not exist yet, or no longer), so they wait for a
   control-side record, kept as a follow-up (designed in section 7.10, "The control audit record").
 - *The hold release table.* The first migration makes the monthly partitions from the oldest `released_at`
