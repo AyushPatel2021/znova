@@ -149,7 +149,7 @@ pub async fn run(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliE
 ///
 /// # Errors
 /// `ZN-C707` for a host that is not one.
-fn host(given: &str) -> Result<String, CliError> {
+pub(crate) fn host(given: &str) -> Result<String, CliError> {
     normal_host(given)
         .filter(|h| !h.contains(':'))
         .ok_or_else(|| {

@@ -103,6 +103,8 @@ fn help_for_every_command() {
         (&["serve", "--help"], crate::help::SERVE),
         (&["tenant", "create", "--help"], crate::help::TENANT),
         (&["help", "help"], crate::help::MAIN),
+        (&["jobs", "requeue", "--help"], crate::help::JOBS),
+        (&["help", "jobs"], crate::help::JOBS),
     ] {
         let (status, out, err) = zn(args, dir.path(), &[]);
         assert_eq!(

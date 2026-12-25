@@ -718,9 +718,14 @@ fn give_back(n: u32) -> String {
 /// writes there.
 const PER_PICKED: u64 = 4;
 
+/// Dead `work` jobs past the keep period that the purge has not deleted yet: one sweep page
+/// (`ZN_JOBS_SWEEP_PAGE`, 1,000) behind.
+const BACKLOG: u64 = 1_000;
+
 /// A database with the queue and its indexes up to `jobs-0005-dead-kind`, holding, for tenant 1,
 /// 100,000 dead `work` jobs and 100,000 dead jobs of fifty other kinds, interleaved by id and buried
-/// within the last day, vacuumed.
+/// within the last day, behind [`BACKLOG`] more of each past the keep period with the lowest ids (a
+/// sweep one page behind, which the first page walks before it finds a row to take), vacuumed.
 async fn dead_jobs() -> Result<(TestDb, Client)> {
     let t = TestDb::new("sqlplan", "SELECT 1").await?;
     let app = AppRole::new(id(
@@ -739,8 +744,9 @@ async fn dead_jobs() -> Result<(TestDb, Client)> {
         &owner,
         "INSERT INTO zn_job (tenant_id, kind, payload, run_as_role, max_attempts, attempts, state, \
          finished_at) SELECT 1, CASE WHEN g % 2 = 0 THEN 'work' ELSE 'other' || (g % 50) END, \
-         '{}', 'sales:manager', 3, 3, 'dead', now() - make_interval(secs => g % 80000) \
-         FROM generate_series(1, 200000) AS g",
+         '{}', 'sales:manager', 3, 3, 'dead', CASE WHEN g <= 2000 THEN now() - interval '40 days' \
+         ELSE now() - make_interval(secs => g % 80000) END \
+         FROM generate_series(1, 202000) AS g",
     )
     .await?;
     for (id, ops) in [
@@ -780,7 +786,9 @@ async fn a_requeue_page_reads_in_proportion_to_the_page_never_to_the_dead_jobs()
     for (after, page) in [(0, 500), (0, 1000), (100_000, 500), (100_000, 1000)] {
         buffers(&c, &pick_kind(after, page)).await?;
         let (read, plan) = buffers(&c, &pick_kind(after, page)).await?;
-        let most = MOST + PER_PICKED * u64::from(page);
+        // The first page also walks the backlog past the keep period (decisions 2.3 "Scope").
+        let walked = if after == 0 { BACKLOG } else { 0 };
+        let most = MOST + PER_PICKED * (u64::from(page) + walked);
         assert!(
             read < most,
             "a page of {page} after {after} read {read} buffers, at most {most}:\n{plan}"

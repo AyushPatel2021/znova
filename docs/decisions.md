@@ -1075,7 +1075,8 @@ only wake a worker sooner.
   scan without it; a page of due jobs in proportion to the page) and the upgrade over the previous
   release with data in `crates/zn-jobs/tests/queue.rs` (only the new step pending, a valid index, the
   purge keeps what is not due, a second run applies nothing).
-- **Requeue of a dead job** (designed 2026-12-25, lead under autopilot, #660; built in its own pull request).
+- **Requeue of a dead job** (designed 2026-12-25, lead under autopilot, #660; built 2026-12-25 in its own pull
+  request: `zn_sql::queue` `pick_item`/`requeue_item`, `zn_jobs::requeue`, `zn jobs requeue`).
   A dead job keeps its row, payload and idempotency key for `ZN_JOBS_KEEP_DEAD_H`, but nothing ran it again, and
   enqueueing the same keyed work adds nothing while the row holds the key. So a job buried in a rolling deploy
   (`ZN-J820`) or one that spent its attempts on a bug since fixed was recoverable only by hand. The design:
@@ -1112,7 +1113,7 @@ only wake a worker sooner.
     `--after <last id>` (each page prints it). No filter on the error code: it is not indexed and would walk the
     kind's other dead rows inside one page; a kind is what `ZN-J820` buries, so the kind scope covers the rolling
     deploy. By kind reads the new partial index `zn_job__dead_kind__ix (tenant_id, kind, id) WHERE state = 'dead'`
-    (framework migration `jobs-0007-dead-kind`, or the next free id when it lands; risk R0, built concurrently, no
+    (framework migration `jobs-0005-dead-kind`, the next free id when it landed; risk R0, built concurrently, no
     rewrite; rule 18: an index for every declared filter). Without it a page would read the purge index
     `(tenant_id, state, finished_at)`, filter the kind after it and sort ties of `finished_at` (one burial gives up
     to `ZN_JOBS_BURY_PAGE` rows the same instant). The cost: a death writes one index entry more. The keep
@@ -1137,7 +1138,12 @@ only wake a worker sooner.
     (`state` is no longer `dead`) and drops out; the plan is `Limit` over `LockRows`, so a row dropped by the
     recheck is replaced by the next one and the page stays full while rows remain, and its short end means the
     set is done. Setup, once per command: the control lookup of the host, the tenant's holds and the suspended
-    view (as `zn tenant token`), and the installed release; the budget test counts the pages on the tenant pool.
+    view (as `zn tenant token`), and the installed release, read from the install ledger through the install
+    executor as `zn tenant create` and `zn tenant token` read it (so the command needs `ZN_ADMIN_DATABASE_URL`;
+    the owner reads that ledger only, every page runs as the application role); the budget test counts the
+    pages on the tenant pool. As built, the counts are proved on `zn_jobs::requeue` itself
+    (`crates/zn-jobs/tests/requeue.rs`), where a page runs without the command's setup statements, and the
+    command's test (`crates/zn-cli/tests/jobs.rs`) proves its output, refusals and records.
   - *The purge rechecks its row.* `queue::PURGE` deletes by `id IN (subquery)`, and Postgres rechecks only the
     target's own conditions on a row another transaction changed while the delete waited, so a row the requeue
     made ready right at the keep boundary could still be deleted. The build makes the outer `DELETE` repeat the
@@ -1145,8 +1151,15 @@ only wake a worker sooner.
     its numbers). The requeue's pick and the purge then take disjoint sets except at that boundary. With the
     repeated conditions a purge page can delete fewer than its `LIMIT` while due rows remain (a row its subquery
     chose was requeued meanwhile): that sweep then stops early and the next one finishes; a row left is inert.
-  - *Limits* (rule 18). `ZN_JOBS_REQUEUE_PAGE` (500 by default, 1 to 1,000) rows a page; the builder measures
-    pages of 500 and 1,000 beside 100,000 dead jobs and records the numbers here. Every page carries
+  - *Limits* (rule 18). `ZN_JOBS_REQUEUE_PAGE` (500 by default, 1 to 1,000) rows a page. Measured (2026-12-25,
+    the 8 GB laptop, the dev Postgres 18, a debug build, two rounds each): 100,000 dead jobs of one kind beside
+    100,000 of fifty other kinds, the whole kind requeued at a page of 100 took 7.0 to 7.3 s (a page's median
+    7 ms), 250: 4.8 to 5.0 s (11 ms), 500: 3.8 to 3.9 s (17 ms, p95 20 ms), 1,000: 3.3 to 4.7 s (33 to 35 ms,
+    p95 40 to 121 ms). 500 keeps the default: it takes nearly all the throughput 1,000 has while each page holds
+    its row locks (which a purge or an enqueue of a same key waits on) half as long, with a steadier tail. The
+    plan gate reads 1,057 buffers for a page of 500 from the start (past a backlog of 1,000 rows beyond the
+    keep period) and 1,022 from a middle cursor, 2,075 and 2,040 for 1,000: about two a row, never in
+    proportion to either set; a pick by id reads 6. Every page carries
     `statement_timeout` `ZN_DB_STATEMENT_TIMEOUT_MS` and `lock_timeout` `ZN_DB_LOCK_TIMEOUT_MS` in its `BEGIN`,
     the request writers' bounds, whatever lane the command's pool has (the install pool's are minutes long). A
     page that meets `55P03` (a row the purge holds past the lock wait) or `40P01` is rolled back whole and tried
@@ -1192,7 +1205,7 @@ only wake a worker sooner.
     (*Kinds no worker runs*; every worker of one release runs the same kinds). A module schedule's job requeued
     while its schedule fires makes that firing skip (a job of its kind is pending, *No pile-up*). None of this
     changes a gate: the lease, burial and purge statements are as they are, the purge's recheck aside.
-  - *Codes* (`docs/error-codes.md`, reserved until built): `ZN-J840` no dead job with that id inside the keep
+  - *Codes* (`docs/error-codes.md`, raised since the build): `ZN-J840` no dead job with that id inside the keep
     period for this tenant; `ZN-J841` no handler of this release runs the kind; `ZN-J842` a row whose principal
     does not fit its kind, left dead (by id refused, by kind reported per row); `ZN-J843` a page that met a lock
     or a deadlock after its tries, rolled back whole, with the cursor; `ZN-J844` the page setting out of range or

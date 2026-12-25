@@ -16,6 +16,7 @@
 //! - [`secret`]: `zn secret keygen|set|list|delete`, the master key file and a tenant's secrets.
 //! - [`audit`]: `zn audit verify`, the hash-chained audit log checked, optionally against an anchor.
 //! - [`passwords`]: `zn passwords build|check`, the offline breached-password list.
+//! - [`jobs`]: `zn jobs requeue`, dead jobs made `ready` again in place, audited per page.
 #![forbid(unsafe_code)]
 
 pub mod args;
@@ -40,6 +41,8 @@ pub mod audit;
 pub mod passwords;
 // Appended: the operator every audit record names (docs/decisions.md 7.7).
 mod operator;
+// Appended: `zn jobs requeue` (docs/decisions.md 2.3 "Requeue of a dead job").
+pub mod jobs;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -163,6 +166,7 @@ async fn dispatch(args: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, Cli
         }
         "audit" => audit::run(rest, env, io).await,
         "passwords" => passwords::run(rest, env, io).await,
+        "jobs" => jobs::run(rest, env, io).await,
         other => Err(CliError::Usage(format!(
             "unknown command {other:?}; run zn help for the list"
         ))),
@@ -185,6 +189,7 @@ fn topic(command: &str) -> Result<&'static str, CliError> {
         "secret" => help::SECRET,
         "audit" => help::AUDIT,
         "passwords" => help::PASSWORDS,
+        "jobs" => help::JOBS,
         other => {
             return Err(CliError::Usage(format!(
                 "unknown command {other:?}; run zn help for the list"

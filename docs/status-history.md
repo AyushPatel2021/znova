@@ -546,3 +546,7 @@ The page's own statements are proved in `crates/zn-sql/tests/requeue.rs` (a pick
 the guarded update raises on another count, the purge keeps a row a requeue made ready while it waited)
 and its plan in `crates/zn-sql/tests/queue_plans.rs` (a page reads in proportion to the page beside
 200,000 dead jobs).
+`zn jobs requeue <host> (--id N | --kind K [--after N]) [--dry-run] [--json]` is in `crates/zn-cli/src/jobs.rs`,
+proved in `crates/zn-cli/tests/jobs.rs` (pages with their cursor, refusals before any page, held and
+suspended tenants, the page setting at 1 and 1,000, no payload printed); the page default of 500 was
+measured beside 100,000 dead jobs (decisions 2.3 *Limits*).
