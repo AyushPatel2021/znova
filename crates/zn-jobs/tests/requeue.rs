@@ -2,7 +2,8 @@
 //! #660), as `zn_app` under FORCE row-level security: what a page takes and leaves, the statements it
 //! sends (counted, never timed), one `job.requeue` record per page that takes something, the refusals
 //! that answer alike, a lock held past the wait, the cursor of a resumed run, the idempotency key held
-//! in every instant, and a requeued job's next runs through the worker.
+//! in every instant, a requeued job's next runs through the worker, and a requeued effect job's
+//! units keeping their keys.
 
 mod common;
 
@@ -474,6 +475,61 @@ async fn a_requeued_job_runs_again_is_buried_again_and_can_be_requeued_again() -
             assert!(error.is_some_and(|e| e.contains("still broken")));
         }
         assert_eq!(records(t.db(), T1).await?.len(), 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_requeued_effect_job_hands_its_units_the_same_keys() -> Result {
+    use common::effect::{Phase, Plan, Units, add_units, done_units, keyer, units_table};
+    use zn_jobs::{NewJob, Outcome, RunAs, enqueue};
+    const SEND: &str = "test:send";
+    with_audit(async |t| {
+        units_table(t.owner_url()).await?;
+        let effect = |units: &Units| {
+            Handlers::new()
+                .with_effect_keys(keyer())
+                .with_effect(SEND, units.clone())
+        };
+        // One attempt: the process dies after the perform, before the record, and the lease runs
+        // out on that last attempt, so the job is buried with its units performed but not recorded.
+        let tx = t.db().begin(T1).await?;
+        let mut job = NewJob::new(SEND, common::nothing(), RunAs::Role("test:sender".into()));
+        job.max_attempts = 1;
+        let id = enqueue(&tx, &job).await?.ok_or("the key was taken")?;
+        tx.commit().await?;
+        add_units(t.owner_url(), T1, id, 1, 3).await?;
+        let crashing = Units::new(Plan {
+            hang: true,
+            ..Plan::default()
+        });
+        let w = Worker::new(t.db().clone(), effect(&crashing), vec![], quick())?;
+        let run = tokio::spawn({
+            let w = w.clone();
+            async move { w.pass(T1).await }
+        });
+        crashing.reached(Phase::Performed).await?;
+        run.abort();
+        let _ = run.await;
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        assert_eq!(w.pass(T1).await?.expired, 1);
+        assert_eq!(row(t.db(), T1, id).await?.0, "dead");
+        // Requeued in place: the same id, so the rerun's units get the keys the first run sent.
+        let rerun = Units::new(Plan::default());
+        let handlers = effect(&rerun);
+        let via = via()?;
+        let scope = RequeueScope::Id(id);
+        let done = requeue(t.db(), &handlers, &ask(T1, &scope, 500, &via)?).await?;
+        assert_eq!(done.taken, [id]);
+        let w = Worker::new(t.db().clone(), handlers, vec![], quick())?;
+        assert_eq!(w.pass(T1).await?.outcomes, [(id, Outcome::Done)]);
+        let keys = |u: &Units| -> Vec<(i64, String)> {
+            u.sent().into_iter().map(|s| (s.unit, s.key)).collect()
+        };
+        assert_eq!(keys(&rerun).len(), 3);
+        assert_eq!(keys(&crashing), keys(&rerun));
+        assert_eq!(done_units(t.db(), T1).await?, [1, 2, 3]);
         Ok(())
     })
     .await
