@@ -27,12 +27,20 @@ pub enum Failure {
     Retry(String),
     /// Can never succeed as it is (a bad payload, a principal who can no longer act): buried now.
     Never(String),
+    /// Not a failure: the job must wait (a spent shared budget, #703). Its transaction rolls back
+    /// and the job is `ready` again this long after the release's now (the database clock), the
+    /// attempt its lease took given back and its last error kept, so waiting never spends the
+    /// attempts. As [`Finish::Later`]: at least [`crate::MIN_LATER`] (a shorter wait is raised to
+    /// it) and at most [`crate::MAX_LATER`] (`ZN-J713` otherwise, and the job is buried); the
+    /// handler's own give-up time bounds how often it waits.
+    Later(Duration),
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Retry(m) | Self::Never(m) => f.write_str(m),
+            Self::Later(wait) => write!(f, "waits {} s", wait.as_secs_f64()),
         }
     }
 }
@@ -401,6 +409,10 @@ mod tests {
         assert_eq!(format!("{h:?}"), "Handlers([\"a\", \"b\"])");
         assert_eq!(Failure::Retry("busy".into()).to_string(), "busy");
         assert_eq!(Failure::Never("bad".into()).to_string(), "bad");
+        assert_eq!(
+            Failure::Later(Duration::from_millis(1500)).to_string(),
+            "waits 1.5 s"
+        );
         let db = Failure::from(zn_sql::DbError::Connect("down".into()));
         assert!(matches!(db, Failure::Retry(m) if m.contains("down")));
     }

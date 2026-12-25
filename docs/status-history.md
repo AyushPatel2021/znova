@@ -550,3 +550,12 @@ and its plan in `crates/zn-sql/tests/queue_plans.rs` (a page reads in proportion
 proved in `crates/zn-cli/tests/jobs.rs` (pages with their cursor, refusals before any page, held and
 suspended tenants, the page setting at 1 and 1,000, no payload printed); the page default of 500 was
 measured beside 100,000 dead jobs (decisions 2.3 *Limits*).
+
+## A plain handler's wait (#703, 2026-12-25)
+
+A plain job handler returns `Failure::Later(wait)` to wait for a spent shared budget: its work rolls back and
+the job is `ready` again after the wait with its attempt given back (`Worker::release_later` in
+`crates/zn-jobs/src/worker.rs`, the bounds shared with effect jobs in `later_delay`). Proved in
+`crates/zn-jobs/tests/queue.rs` (one attempt, six waits, a wait past a week buried with `ZN-J713`) and
+`crates/zn-jobs/tests/budget.rs` (a waiting job costs what a failed one does). Decisions 2.3 "Effect jobs",
+*A plain handler waits too*.

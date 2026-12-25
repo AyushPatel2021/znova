@@ -410,7 +410,8 @@ enum Tried {
     /// Worth another try (the database, a writer slot, the bound, the handler's `Retry` or panic):
     /// its code.
     Again(&'static str),
-    /// The handler says it can never record.
+    /// The handler says it can never record ([`Failure::Never`]), or that the job must wait
+    /// ([`Failure::Later`]): released without another try.
     Never(Failure),
 }
 
@@ -488,9 +489,11 @@ async fn record_once<H: EffectHandler>(
                 drop(tx.rollback().await);
                 Err(Tried::Again(code::FAILED))
             }
-            Some(Err(never @ Failure::Never(_))) => {
+            // A wait asked as a failure rolls the record back like a plain job's (#703): the
+            // outcomes go with it and the units run again; `Finish::Later` keeps them.
+            Some(Err(ended @ (Failure::Never(_) | Failure::Later(_)))) => {
                 drop(tx.rollback().await);
-                Err(Tried::Never(never))
+                Err(Tried::Never(ended))
             }
             None => {
                 // Caught like a perform's panic; closing the connection drops the transaction.
@@ -525,26 +528,18 @@ async fn finish_job(tx: Tx, row: &Leased, finish: Finish) -> Result<Outcome, DbE
     let why;
     let (how, outcome) = match finish {
         Finish::Done => (Release::Complete, Outcome::Done),
-        Finish::Later(wait) if wait <= MAX_LATER => (
-            Release::Later {
-                delay: wait.max(MIN_LATER),
-            },
-            Outcome::Later,
-        ),
-        Finish::Later(wait) => {
-            why = format!(
-                "{}: the handler asked to wait {} s, above the most of {} s",
-                code::EFFECT_MISUSE,
-                wait.as_secs(),
-                MAX_LATER.as_secs()
-            );
-            tracing::warn!(
-                code = code::EFFECT_MISUSE,
-                job = row.id,
-                "an effect handler asked for too long a wait; the job is buried"
-            );
-            (Release::Bury { error: &why }, Outcome::Buried)
-        }
+        Finish::Later(wait) => match later_delay(wait) {
+            Ok(delay) => (Release::Later { delay }, Outcome::Later),
+            Err(too_long) => {
+                why = too_long;
+                tracing::warn!(
+                    code = code::EFFECT_MISUSE,
+                    job = row.id,
+                    "an effect handler asked for too long a wait; the job is buried"
+                );
+                (Release::Bury { error: &why }, Outcome::Buried)
+            }
+        },
     };
     let mut wave = Wave::new();
     let at = wave.push(Item::Fixed(queue::release_item(
@@ -580,6 +575,21 @@ impl<F: Fn(&[u8]) -> [u8; 32] + Send + Sync + 'static> EffectKeyer for F {
     fn digest(&self, message: &[u8]) -> [u8; 32] {
         self(message)
     }
+}
+
+/// The delay of a handler's wait (an effect handler's [`Finish::Later`], any handler's
+/// [`Failure::Later`]): at least [`MIN_LATER`] (a shorter one, zero included, is raised to it); a
+/// wait above [`MAX_LATER`] is a handler bug, refused with the buried job's last error (`ZN-J713`).
+pub(crate) fn later_delay(wait: Duration) -> Result<Duration, String> {
+    if wait > MAX_LATER {
+        return Err(format!(
+            "{}: the handler asked to wait {} s, above the most of {} s",
+            code::EFFECT_MISUSE,
+            wait.as_secs(),
+            MAX_LATER.as_secs()
+        ));
+    }
+    Ok(wait.max(MIN_LATER))
 }
 
 #[cfg(test)]
@@ -692,5 +702,20 @@ mod tests {
         assert_eq!(MIN_LATER.as_secs(), 1);
         assert_eq!(MAX_LATER.as_secs(), 604_800);
         assert_eq!(RECORD_TRIES, 3);
+    }
+
+    #[test]
+    fn a_wait_is_raised_to_a_second_and_refused_past_a_week() {
+        assert_eq!(later_delay(Duration::ZERO), Ok(MIN_LATER));
+        assert_eq!(later_delay(Duration::from_millis(999)), Ok(MIN_LATER));
+        assert_eq!(
+            later_delay(Duration::from_secs(60)),
+            Ok(Duration::from_secs(60))
+        );
+        assert_eq!(later_delay(MAX_LATER), Ok(MAX_LATER));
+        assert_eq!(
+            later_delay(MAX_LATER + Duration::from_secs(1)),
+            Err("ZN-J713: the handler asked to wait 604801 s, above the most of 604800 s".into())
+        );
     }
 }
