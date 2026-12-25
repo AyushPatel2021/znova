@@ -61,6 +61,7 @@ declare module "node:fs" {
     isSymbolicLink(): boolean;
   }
   export function lstatSync(path: string): Stats;
+  export function lstatSync(path: string, options: { throwIfNoEntry: false }): Stats | undefined;
   export function fstatSync(fd: number): Stats;
   export function openSync(path: string, flags: number): number;
   export function closeSync(fd: number): void;

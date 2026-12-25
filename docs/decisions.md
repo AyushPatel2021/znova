@@ -4408,6 +4408,9 @@ measured unless marked as a guess.
   - Written per record, run per batch: functions take one record; the runtime calls them over the batch in
     one sandbox call with every declared `uses` path prefetched in bulk; a `batch` form stays for
     set-level logic.
+  - `models/` is flat (#647): `snake_case.ts` files and their `<name>.test.ts`, nothing else; a nested folder, another
+    file, a link or `models` not being a folder is `ZN-M038`, checked on the sandbox's copy and on the real folder.
+    Reason: such a file used to drop out of the build quietly and have its lockfile entry retired.
   - Computes: `formula` (a recorded expression compiled to SQL and to browser JavaScript, no sandbox call)
     or `get` (any TypeScript, in the sandbox). Pure; computes run live in the form and again on save.
     Live in the form: `formula` runs in the browser on the form's own values; a `get` compute runs on the
