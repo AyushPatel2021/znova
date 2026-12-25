@@ -141,7 +141,10 @@ def self_test() -> None:
                'bash -c "git commit --no-verify"', "sh -c 'git commit -n'", 'eval "git commit --no-v"',
                "echo $(git commit -n -m x)", 'echo "$(git commit -n -m x)"', 'echo "a `git add -A` b"',
                'x="$(echo $(git push --force))"', 'echo "$(git commit --no-veri)"',
-               'echo "$(git -c alias.ci=\'commit -n\' ci)"',
+               'echo "$(git -c alias.ci=\'commit -n\' ci)"', 'x="$(git commit --no-verify -m x)"',
+               'x="$(git push --force)"', 'x="$(git add -A)"', 'x="$(git reset --hard)"', 'echo "`git push --force`"',
+               'x="$(git config alias.cc \'commit --no-verify\')"', 'echo ok # don\'t\nx="$(git push --force)"',
+               'x="$(git commit -m \')\' -n)"',
                 "git commit --no-ve -m x", "git commit --no-ver -m x",
                "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
@@ -169,6 +172,8 @@ def self_test() -> None:
                "git commit --no-verbose -m x", "git commit -m 'about --no-veri'",
                "git config alias.st 'status --no-verbose'", 'git commit "--message=a -n b"',
                "git commit -m 'git config alias.cc --no-verify'",
+               "git commit -m 'about git config alias.cc --no-verify'", 'git commit -m "built on $(date)"',
+
                "git config alias.st 'status -s'", "git config alias.co checkout", "git -c alias.lg='log --oneline' lg",
                "echo '$(git add -A)'", 'git commit -m "mentions \\`git add -A\\` only"',
                'git commit -m "$(cat <<\'EOF\'\nci: about git add -A\nEOF\n)"',
@@ -466,7 +471,8 @@ def gh_text_self_test() -> None:
 # ── Command substitutions | #676 ──
 def substitutions(command: str) -> list[str]:
     """The inside of every `$(...)` and backtick pair the shell would run, the ones in double quotes too (quoted text
-    is otherwise data); not the ones in single quotes or behind a backslash."""
+    is otherwise data); not the ones in single quotes, in a comment or behind a backslash. Not covered, as contrived:
+    a command fed to `xargs` from a here-string."""
     found = []
     i, single, double = 0, False, False
     while i < len(command):
@@ -479,13 +485,14 @@ def substitutions(command: str) -> list[str]:
             double = not double
         elif char == "'" and not double:
             single = True
+        elif char == "#" and not double and (i == 0 or command[i - 1] in " \t\n;&|("):
+            # A comment runs to the line's end; an apostrophe in it opens no quote.
+            end = command.find("\n", i)
+            i = len(command) if end < 0 else end
         elif command.startswith("$(", i):
-            end, depth = i + 2, 1
-            while end < len(command) and depth:
-                depth += {"(": 1, ")": -1}.get(command[end], 0)
-                end += 1
-            found.append(command[i + 2:end - 1 if not depth else end])
-            i = end - 1
+            end = closing_paren(command, i + 2)
+            found.append(command[i + 2:end])
+            i = end
         elif char == "`":
             end = command.find("`", i + 1)
             end = len(command) if end < 0 else end
@@ -493,6 +500,27 @@ def substitutions(command: str) -> list[str]:
             i = end
         i += 1
     return found
+
+
+def closing_paren(command: str, start: int) -> int:
+    """Where the `)` closing a substitution opened before `start` stands (or the end): quoted ones close nothing."""
+    depth, quote, i = 1, "", start
+    while i < len(command):
+        char = command[i]
+        if char == "\\" and quote != "'":
+            i += 1
+        elif quote:
+            quote = "" if char == quote else quote
+        elif char in "\"'":
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if not depth:
+                return i
+        i += 1
+    return len(command)
 
 
 if __name__ == "__main__":
