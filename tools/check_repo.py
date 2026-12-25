@@ -277,7 +277,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_password_literals(files, cwd, base=base) + check_unchecked_pipes(files, cwd)
                 + check_backend_signals(files, cwd) + check_bench_baselines(files, cwd)
                 + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd)
-                + check_decimal_context(files, cwd) + check_review_section(files, cwd))
+                + check_decimal_context(files, cwd) + check_review_section(files, cwd)
+                + check_code_settings(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -290,7 +291,7 @@ def self_test() -> None:
         "tools/bench-baselines.json": "{}\n",
         "docs/error-codes.md": "| ZN-E101 | x |\n",
         "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n"
-                             "packages/\n  sdk/\n",
+                             "packages/\n  sdk/\n\n### Server and build settings\n\n```\n```\n",
         "DEPENDENCIES.md": "| serde | crates.io |\n",
         "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t/"]\n\n'
                       '[workspace.dependencies]\nserde = "1"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
@@ -584,6 +585,7 @@ def self_test() -> None:
     test_files_self_test()
     decimal_context_self_test()
     review_section_self_test()
+    code_settings_self_test()
     print("check_repo self-test passed")
 
 
@@ -4414,6 +4416,74 @@ def review_section_self_test() -> None:
     # A paragraph between table rows is refused too, and the next section's paragraphs are not this gate's.
     split = head.replace("| 1 | 2 |\n", "| 1 | 2 |\n\nStray.\n\n| 3 | 4 |\n") + "Next review: x.\n" + tail
     assert len(review_section_errors(split)) == 1, review_section_errors(split)
+
+
+# Every setting the code reads is documented (#690): a `ZN_*` name in a string literal of a source file under
+# `crates/`, `packages/` or `tools/zn-t/` must be named in docs/structure.md's settings subsection or CLAUDE.md's
+# Commands, the other direction of check_guide_settings. Comments and markdown are not read: only quoted literals.
+CODE_SETTING = re.compile(r"[\"'](ZN_[A-Z0-9_]*[A-Z0-9])[\"']")
+CODE_SETTING_ROOTS = ("crates/", "packages/", "tools/zn-t/")
+CODE_SETTING_SUFFIXES = (".rs", ".ts")
+
+
+def code_settings_errors(sources: dict[str, str], known: str) -> list[str]:
+    names = set(re.findall(r"\bZN_[A-Z0-9_]*[A-Z0-9]\b", known))
+    errors = []
+    for path, text in sorted(sources.items()):
+        for n, line in enumerate(text.splitlines(), 1):
+            for m in CODE_SETTING.finditer(line):
+                if m.group(1) not in names:
+                    errors.append(f"{path}:{n}: {m.group(1)} is read by the code but named in neither docs/structure.md's "
+                                  "settings nor CLAUDE.md's Commands; document it (a test or bench setting goes in the "
+                                  "\"Test and bench settings\" block)")
+    return errors
+
+
+def check_code_settings(files: list[str], cwd: Path) -> list[str]:
+    sources = [f for f in files if f.startswith(CODE_SETTING_ROOTS) and f.endswith(CODE_SETTING_SUFFIXES)]
+    if not sources:
+        return []
+    settings = settings_section(read("docs/structure.md", cwd) or "")
+    if settings is None:
+        return ["docs/structure.md: no `### Server and build settings` subsection to check the code's settings against"]
+    known = settings + "\n" + (commands_section(read("CLAUDE.md", cwd) or "") or "")
+    texts = {f: read(f, cwd) for f in sources}
+    return [f"{f}: cannot read it from the index, so the code settings gate cannot check it"
+            for f, text in texts.items() if text is None] \
+        + code_settings_errors({f: text for f, text in texts.items() if text is not None}, known)
+
+
+def code_settings_self_test() -> None:
+    known = "ZN_LISTEN 1, ZN_FILTER_NODES 200\n"
+    sources = {"a.rs": 'let x = var("ZN_LISTEN");\n// a comment naming `ZN_GONE` is not read\n',
+               "b.ts": "const y = env['ZN_FILTER_NODES'];\nconst z = env[\"ZN_UNDOCUMENTED\"];\n",
+               "c.rs": 'msg.starts_with("ZN-M152: ZN_NOT_A_LITERAL must be")\n'}
+    found = code_settings_errors(sources, known)
+    assert [e.split(" is ")[0] for e in found] == ["b.ts:2: ZN_UNDOCUMENTED"], found
+    assert code_settings_errors({"d.rs": 'var("ZN_FILTER_NODE")\n'}, known), "a prefix of a known name is not known"
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "crates/zn-a/src").mkdir(parents=True)
+        (root / "docs").mkdir()
+        (root / "CLAUDE.md").write_text("# x\n## Commands\n```\nZN_FROM_COMMANDS 1\n```\n## Working\n")
+        (root / "docs/structure.md").write_text("# s\n### Server and build settings\n```\nZN_FROM_STRUCTURE 1\n```\n"
+                                                "## 8. Next\nZN_AFTER_SECTION\n")
+        (root / "crates/zn-a/src/lib.rs").write_text('a("ZN_FROM_COMMANDS"); b("ZN_FROM_STRUCTURE");\n'
+                                                     'c("ZN_AFTER_SECTION");\n')
+        (root / "docs/note.rs").write_text('d("ZN_OUTSIDE_ROOTS");\n')
+        git("add", "CLAUDE.md", "docs", "crates", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_code_settings(files, root)
+        assert [e.split(" is ")[0] for e in found] == ["crates/zn-a/src/lib.rs:2: ZN_AFTER_SECTION"], found
+        assert check_code_settings([*files, "crates/zn-a/src/ghost.rs"], root)[0].startswith(
+            "crates/zn-a/src/ghost.rs: cannot read"), "an unreadable source fails"
+        (root / "docs/structure.md").write_text("# s\n")
+        git("add", "docs/structure.md", cwd=root)
+        assert check_code_settings(files, root)[0].startswith("docs/structure.md: no `### Server and build"), \
+            "a missing settings subsection fails"
 
 
 if __name__ == "__main__":
