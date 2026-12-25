@@ -329,7 +329,7 @@ impl Executor {
         options: &Options,
     ) -> Result<Outcome, InstallError> {
         let target = input.target;
-        let (installed, due) = self.first_read(m, options).await?;
+        let (installed, due, unbuilt) = self.first_read(m, options).await?;
         let before =
             Registry::load(target, &installed.catalog()?).map_err(InstallError::Manifests)?;
         // Shipped data is checked before anything is applied; demo files are checked even unloaded.
@@ -353,11 +353,7 @@ impl Executor {
                 .filter(|(h, released)| !released && h.code != hold::NUMBERS)
                 .map(|(h, _)| h.tenant.0)
                 .collect(),
-            numbers_held: found
-                .iter()
-                .filter(|(h, _)| h.code == hold::NUMBERS)
-                .map(|(h, _)| h.tenant.0)
-                .collect(),
+            numbers_held: self.numbers_held(&found, &stale, unbuilt).await?,
             relax_wait: options.relax_wait,
             #[cfg(feature = "test-clock")]
             relax_sleep: options.relax_sleep.clone(),
@@ -725,8 +721,13 @@ impl Executor {
         field: &str,
         tenants: &[(i64, u64)],
     ) -> Result<Numbers, InstallError> {
+        // Forgotten first, every one of them: a run that stops between two holds, or after one
+        // found already written, leaves no held tenant recorded as up to date.
+        let ids: Vec<TenantId> = tenants.iter().map(|&(t, _)| TenantId(t)).collect();
+        m.forget_synced(&ids).await.map_err(InstallError::db(
+            "forgetting the targets of the tenants whose numbers repeat",
+        ))?;
         let mut out = Numbers::default();
-        let mut forget = Vec::new();
         for &(tenant, count) in tenants {
             let tenant = TenantId(tenant);
             let why = InstallError::NumbersHeld {
@@ -734,26 +735,38 @@ impl Executor {
                 count,
             };
             match hold::hold_numbers(&self.db, tenant, &why).await? {
-                hold::NumbersHold::Held(h) => {
-                    forget.push(tenant);
-                    out.held.push(h);
-                }
-                hold::NumbersHold::Same(h) => out.held.push(h),
+                hold::NumbersHold::Held(h) | hold::NumbersHold::Same(h) => out.held.push(h),
                 hold::NumbersHold::Kept(h) => {
                     tracing::warn!(
                         tenant = tenant.0,
                         code = h.code,
                         "a tenant's records hold numbers more than once; it keeps its earlier hold"
                     );
-                    forget.push(tenant);
                 }
             }
             out.repeating.insert(tenant, why);
         }
-        if !forget.is_empty() {
-            m.forget_synced(&forget).await.map_err(InstallError::db(
-                "forgetting the targets of the tenants held for repeated numbers",
-            ))?;
+        Ok(out)
+    }
+
+    /// The tenants held for repeated numbers (`ZN-H819`, released or not), by id: those among
+    /// `found` (the holds of the run's tenants), and, when the settled release did not build the
+    /// numbered fields' indexes (`unbuilt`), every other held tenant of the database too
+    /// ([`hold::numbers_held_beyond`]), so a run for a few tenants (a tenant created) waits for
+    /// the repeats like a run for all of them. Nothing is read when the indexes are built.
+    async fn numbers_held(
+        &self,
+        found: &[(Hold, bool)],
+        stale: &[TenantId],
+        unbuilt: bool,
+    ) -> Result<Vec<i64>, InstallError> {
+        let mut out: Vec<i64> = found
+            .iter()
+            .filter(|(h, _)| h.code == hold::NUMBERS)
+            .map(|(h, _)| h.tenant.0)
+            .collect();
+        if unbuilt {
+            out.extend(hold::numbers_held_beyond(&self.db, stale).await?);
         }
         Ok(out)
     }
@@ -936,17 +949,20 @@ impl Executor {
     /// The run's first statement after the lock: the installed state, the check that its backend
     /// holds the lock (`ZN-M166`), and whether the partition step has work, as the month it works
     /// from (`None`: nothing to do, so an idle run skips the step; rule 17, docs/decisions.md 5
-    /// "Tenants already up to date").
+    /// "Tenants already up to date"), and whether the settled release did not build the numbered
+    /// fields' unique indexes (7.17 part 4).
     async fn first_read(
         &self,
         m: &Migrator,
         options: &Options,
-    ) -> Result<(release::State, Option<zn_sql::partition::Month>), InstallError> {
+    ) -> Result<(release::State, Option<zn_sql::partition::Month>, bool), InstallError> {
         let now = zn_sql::partition::Month::now();
         let due =
             zn_sql::control::migrator::Due::of(self.partitioned, options.partitions_ahead, now);
         let (releases, partitions_due) = apply::held_releases(m, &due).await?;
-        Ok((releases.state, partitions_due.then_some(now)))
+        // The settled release did not build the numbered fields' indexes (7.17 part 4).
+        let unbuilt = releases.settled.is_some() && !releases.numbered.settled;
+        Ok((releases.state, partitions_due.then_some(now), unbuilt))
     }
 
     /// The tenants of `tenants` whose data half has not reached `input.key`, and how many have: one

@@ -174,9 +174,10 @@ pub struct Gate {
     /// Tenants held when the run started ([`crate::hold`]): no contract step runs while any is, since
     /// a held tenant has not finished the data steps of the release the contract would close.
     pub held: Vec<i64>,
-    /// Tenants among the run's held for repeated numbers (`ZN-H819`, released or not): while any is,
-    /// a run whose only change is the numbered fields' index builds counts the repeats first and,
-    /// while they last, plans without the builds (docs/decisions.md 7.17 part 4).
+    /// Tenants held for repeated numbers (`ZN-H819`, released or not): the run's, and every other
+    /// one while the settled release did not build the numbered fields' indexes. While any is, a run
+    /// whose only change is those builds counts the repeats first and, while they last, plans
+    /// without the builds (docs/decisions.md 7.17 part 4).
     pub numbers_held: Vec<i64>,
     /// How long the run waits after recording the columns it makes nullable, before the expand
     /// steps drop their `NOT NULL` (`ZN_RELAX_WAIT_MS`, [`crate::RELAX_WAIT`] by default).
@@ -1141,15 +1142,17 @@ pub(crate) fn carry(approved: Option<&str>, full: &Plan, reduced: &Plan) -> Opti
 }
 
 /// The plan without the numbered fields' unique index builds, and the repeats that keep them
-/// waiting, when tenants held for repeated numbers are among the run's ([`Gate::numbers_held`]),
-/// no release is resumed, the target is the installed one and those builds are the plan's only
-/// change: each numbered index `plan` builds is counted in order until one repeats, and the run
-/// then plans without the builds, so it records no release and tries no build its rows refuse
-/// (docs/decisions.md 7.17 part 4). `None`, so the plan runs as it is, otherwise: nothing repeats
-/// any more, or a count failed (logged; the build then finds out). A new target is never held back
-/// here: it records its release and tries the build once, as any run. The count is
-/// [`Migrator::numbered_duplicates`]: two round trips per page of 500 tenants and one to restore
-/// the session, per index counted.
+/// waiting, when the target is the installed one, no release is resumed and those builds are the
+/// plan's only change, while tenants are held for repeated numbers ([`Gate::numbers_held`]) or held
+/// for another reason ([`Gate::held`]) (docs/decisions.md 7.17 part 4). Each numbered index `plan`
+/// builds is counted in order until one repeats; then the run plans without the builds, so it
+/// records no release and tries no build its rows refuse, and the repeats name the tenants to hold.
+/// With a tenant held for another reason the run plans without the builds whatever the count says,
+/// so the hold never refuses the run (`ZN-M091`) and the walk moves that tenant first; the next run
+/// builds. Otherwise the plan runs as it is when nothing repeats any more or a count failed
+/// (logged; the build then finds out). A new target is never held back here: it records its
+/// release and tries the build once, as any run. The count is [`Migrator::numbered_duplicates`]:
+/// two round trips per page of 500 tenants and one to restore the session, per index counted.
 async fn while_repeating(
     m: &Migrator,
     r: &Releases,
@@ -1157,7 +1160,8 @@ async fn while_repeating(
     gate: &Gate,
     plan: Plan,
 ) -> Result<(Plan, Option<Repeats>), InstallError> {
-    let waits = !gate.numbers_held.is_empty()
+    let held = !gate.held.is_empty();
+    let waits = (held || !gate.numbers_held.is_empty())
         && r.expanding.is_none()
         && r.settled.is_some()
         && r.state.target == target
@@ -1186,12 +1190,13 @@ async fn while_repeating(
                 return Ok((reduced, Some(Repeats { field, tenants })));
             }
             Err(error) => {
-                tracing::warn!(step = %step.note(), %error, "counting the numbers held twice before the build; the build runs");
+                tracing::warn!(step = %step.note(), %error, "counting the numbers held twice before the build");
                 break;
             }
         }
     }
-    Ok((plan, None))
+    // Held tenants never wait on a build that is the only change: the walk moves them first.
+    Ok(if held { (reduced, None) } else { (plan, None) })
 }
 
 /// The plan from the installed state toward `target` ([`plan_toward`]), without the numbered
