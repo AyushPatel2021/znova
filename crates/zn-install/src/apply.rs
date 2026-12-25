@@ -171,9 +171,6 @@ pub struct Gate {
     /// Accept a target that drops an installed module or lowers its version.
     pub downgrade: bool,
     pub retry: Retry,
-    /// Tenants held when the run started ([`crate::hold`]): no contract step runs while any is, since
-    /// a held tenant has not finished the data steps of the release the contract would close.
-    pub held: Vec<i64>,
     /// Tenants held for repeated numbers (`ZN-H819`, released or not): the run's, and every other
     /// one while the settled release did not build the numbered fields' indexes. While any is, a run
     /// whose only change is those builds counts the repeats first and, while they last, plans
@@ -303,13 +300,15 @@ pub(crate) fn versions(installed: &[Manifest], target: &[Manifest]) -> Versions 
     out
 }
 
-/// Plans and applies the schema for `target` under the lock `m` holds.
+/// Plans and applies the schema for `target` under the lock `m` holds. No contract step runs while
+/// a tenant is held when the run starts (`holds`; [`crate::hold::ContractHolds`]), since a held
+/// tenant has not finished the data steps of the release the contract would close; the tenants
+/// held outside the run are read only once the plan shows the run would contract.
 pub(crate) async fn schema(
     m: &Migrator,
-    target: &[Manifest],
-    retired: &Retired,
-    app_role: &AppRole,
+    (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
     gate: &Gate,
+    holds: &mut crate::hold::ContractHolds<'_>,
 ) -> Result<Schema, InstallError> {
     let dev = m
         .has_flag(DEV)
@@ -335,7 +334,7 @@ pub(crate) async fn schema(
         return marked(m, out, newest, &view).await;
     }
     let (plan, sha, older_expanding, repeats) =
-        planned(m, &r, (target, retired, app_role), gate).await?;
+        planned(m, &r, (target, retired, app_role), gate, holds.known()).await?;
     out.repeats = repeats;
     out.plan = plan.clone();
     out.plan_sha256.clone_from(&sha);
@@ -351,19 +350,23 @@ pub(crate) async fn schema(
         .settled
         .as_ref()
         .filter(|s| s.phase == ReleasePhase::Expanded);
+    // Every held tenant holds back a contract, the ones outside a run for some tenants too (#672):
+    // read only when this run would contract (the pending release's, or its own when asked).
+    let contracts = (pending.is_some() && (changed || gate.contract)) || (changed && gate.contract);
+    let held = holds.when(contracts).await?;
     if let Some(release) = pending
         && changed
-        && !gate.held.is_empty()
+        && !held.is_empty()
     {
         // A new release contracts the one before first; that waits for the held tenants.
         return Err(InstallError::ContractHeld {
             release: release.id,
-            tenants: gate.held.clone(),
+            tenants: held,
         });
     }
     if let Some(release) = pending
         && (changed || gate.contract)
-        && gate.held.is_empty()
+        && held.is_empty()
     {
         let numbered = (r.numbered.before, r.numbered.settled);
         let previous = plan_recorded((&r.before, &state), numbered, app_role)?;
@@ -403,7 +406,7 @@ pub(crate) async fn schema(
     relax(m, &plan, id, &view, gate).await?;
     out.ran += run(m, &plan, Phase::Expand, gate).await?;
     (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
-    if gate.contract && gate.held.is_empty() {
+    if gate.contract && held.is_empty() {
         set_phase(m, id, ReleasePhase::Expanded).await?;
         out.ran += run(m, &plan, Phase::Contract, gate).await?;
         forget_relaxed(m, id).await?;
@@ -1144,8 +1147,9 @@ pub(crate) fn carry(approved: Option<&str>, full: &Plan, reduced: &Plan) -> Opti
 /// The plan without the numbered fields' unique index builds, and the repeats that keep them
 /// waiting, when the target is the installed one, no release is resumed and those builds are the
 /// plan's only change, while tenants are held for repeated numbers ([`Gate::numbers_held`]) or held
-/// for another reason ([`Gate::held`]) under a settled release still expanded (docs/decisions.md
-/// 7.17 part 4). Each numbered index `plan`
+/// for another reason (`held`, those known when the run starts: every one while the builds are
+/// unbuilt, [`crate::hold::ContractHolds::known`]) under a settled release still expanded
+/// (docs/decisions.md 7.17 part 4). Each numbered index `plan`
 /// builds is counted in order until one repeats; then the run plans without the builds, so it
 /// records no release and tries no build its rows refuse, and the repeats name the tenants to hold.
 /// With a tenant held for another reason the run plans without the builds whatever the count says,
@@ -1158,12 +1162,12 @@ async fn while_repeating(
     m: &Migrator,
     r: &Releases,
     (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
-    gate: &Gate,
+    (gate, held): (&Gate, &[i64]),
     plan: Plan,
 ) -> Result<(Plan, Option<Repeats>), InstallError> {
     // Only a settled release still expanded makes a hold refuse the run (`ZN-M091`, its contract
     // runs first); once it is contracted a new release's contract waits for the held tenant anyway.
-    let held = !gate.held.is_empty()
+    let held = !held.is_empty()
         && r.settled
             .as_ref()
             .is_some_and(|s| s.phase == ReleasePhase::Expanded);
@@ -1216,9 +1220,11 @@ async fn planned(
     r: &Releases,
     (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
     gate: &Gate,
+    held: &[i64],
 ) -> Result<(Plan, String, bool, Option<Repeats>), InstallError> {
     let (plan, older_expanding) = plan_toward(r, target, retired, app_role)?;
-    let (plan, repeats) = while_repeating(m, r, (target, retired, app_role), gate, plan).await?;
+    let (plan, repeats) =
+        while_repeating(m, r, (target, retired, app_role), (gate, held), plan).await?;
     let sha = plan_sha256(&plan);
     if let Some((release, recorded, _)) = &r.expanding
         && *recorded != sha

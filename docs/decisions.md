@@ -7681,6 +7681,36 @@ filestore; nothing else here needs them).
       A released hold is not counted here, nor is a hold for repeated numbers (`ZN-H819`, section
       7.17 "Repeated numbers name their tenants, and hold them" (2)); a tenant held for another reason
       keeps that hold, and it holds back the contract as before.
+      - **Every tenant, not only the run's** (review of the install holds, 2026-12-25; #672): a run for some
+        tenants (`zn migrate` for a few, `zn tenant create`) decided from the holds among its own tenants, so a
+        tenant held outside it was not seen and a subset run whose plan changed on the same target (path
+        indexes, file handles) contracted the pending release past it. Now every run that would contract (a
+        pending release with a changed plan or `Options::contract`, or its own release with
+        `Options::contract`) builds its held set from the reviewed cross-tenant listing (section 7.1 "Held
+        tenants listed across tenants", tenant ids only; no new definer) and reads each listed tenant outside
+        the run as that tenant, to leave out released holds and holds for repeated numbers
+        (`hold::ContractHolds`). The read is lazy: it happens in the schema half once the plan shows the run
+        would contract, at most once a run, and a run whose numbered indexes are unbuilt reuses the same reads
+        it already made for 7.17 part 4. So a subset run with a tenant held outside it does not contract, and
+        is refused with `ZN-M091` naming that tenant when it needs a new target, as a run for every tenant is.
+        The listing is keyset paged (10,000 a page), so the held set is never capped.
+        - *Round trips* (rule 17): a run that would not contract sends nothing more. One that would adds one
+          listing statement per 10,000 held tenants of the database and one statement per held tenant outside
+          the run: each hold is read by a select that sets the tenant itself (one round trip, no transaction
+          to open and end; 4 statements in 3 round trips each before, also for the 7.17 reads). Measured
+          exactly in `crates/zn-install/tests/release.rs` (a run for T2 with nothing to move: 7 statements in 7
+          round trips whether or not T1 is held; asked to contract with T1 held, 9; with T1 and T3, 10; a
+          run for T2 to a new target with no release pending, asked to contract, T1 held: 55 statements in 47
+          round trips, its own release left `Expanded`). With the numbered index unbuilt the run asked to
+          contract reuses the 7.17 reads: it sends what the same run not asked to contract sends (30 in 16
+          for an idle run of T3, T1 held outside it), one statement more per further held tenant outside
+          (`crates/zn-install/tests/numbered.rs`).
+        - *Tests*: `crates/zn-install/tests/release.rs` (T1 held outside a run for T2: the contract asked for
+          waits, a new target is refused with `ZN-M091` naming T1 and T3, a released hold lets the contract run
+          and T1 stays held until a run for every tenant moves it) and `crates/zn-install/tests/install.rs` (a
+          same-target plan that adds a path index: the run for T2, like the run for both, is refused naming
+          T1 with nothing applied; released, the run for T2 contracts and builds the index). A full run is
+          unchanged (its tenants' holds were always seen).
     - **Releasing a hold** (lead, 2026-12-16; replaces deleting the `zn_tenant_hold` row by hand):
       `zn tenant release <host> --reason <text>` (`zn_install::Executor::release_hold`,
       `zn_install::Release`). Name: it acts on one tenant addressed by its host like `zn tenant
@@ -17404,7 +17434,8 @@ counts, the measured contention, the names of the functions and settings it adde
     whose hold is never lifted does not keep the others held for numbers they fixed.
   - While the settled release did not build the numbered indexes, a run also counts the tenants outside its own
     that are under an unreleased hold of another code as held (from the same reads as the repeats below), so a
-    run for a few tenants (a tenant created) never contracts past a held tenant nor records a release per run.
+    run for a few tenants (a tenant created) never records a release per run. (Any run that would contract reads
+    the tenants held outside it too, built or not: section 5 "A hold holds back the contract", #672.)
     Such a run whose target is new is refused with `ZN-M091` for those tenants, as section 5 requires of any
     run whose contract would pass a held tenant.
   - The targets of every tenant found repeating are forgotten first, before any hold is written, so a run that
@@ -17447,7 +17478,8 @@ counts, the measured contention, the names of the functions and settings it adde
   transaction per tenant found, with a write only when a count changed; no release row, no contract, no build.
   While the settled release did not build the numbered indexes, a run also lists the held tenants of the database
   (one round trip per page of `zn_sql::across::MAX_HELD_LIMIT` held tenants, ids only) and reads the hold of each
-  one outside its own tenants (three round trips each: `BEGIN`, the read, `ROLLBACK`), which gives both the
+  one outside its own tenants (one statement each that sets the tenant itself; three round trips each before
+  #672: `BEGIN`, the read, `ROLLBACK`), which gives both the
   tenants held for repeated numbers and those under another unreleased hold; once the indexes are built,
   nothing. A run without tenants held for repeated
   numbers and with the indexes built sends nothing more. Tests: `zn-install/tests/numbered.rs` (the three tenants held with their counts and no value, the release

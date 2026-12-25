@@ -343,18 +343,15 @@ impl Executor {
         // repeated numbers (that tenant's data moves like any other's).
         let found = hold::holds_among(&self.db, &stale).await?;
         let (numbers_held, held_beyond) = self.numbers_held(&found, &stale, unbuilt).await?;
+        // The held tenants outside the run hold back a contract too (#672): read when the run
+        // would contract, unless the numbers' reads above read them already.
+        let mut contract_holds = hold::ContractHolds::new(&self.db, &stale, &found, held_beyond);
         let gate = apply::Gate {
             allowed: options.allowed,
             approved: options.approved.clone(),
             contract: options.contract,
             downgrade: options.downgrade,
             retry: options.retry,
-            held: found
-                .iter()
-                .filter(|(h, released)| !released && h.code != hold::NUMBERS)
-                .map(|(h, _)| h.tenant.0)
-                .chain(held_beyond)
-                .collect(),
             numbers_held,
             relax_wait: options.relax_wait,
             #[cfg(feature = "test-clock")]
@@ -362,7 +359,9 @@ impl Executor {
             statement: options.partition_statement,
         };
         let mut holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
-        let (schema, numbers) = self.schema_holding(m, input, &gate).await?;
+        let (schema, numbers) = self
+            .schema_holding(m, input, &gate, &mut contract_holds)
+            .await?;
         // The tenants held for repeated numbers now, so the move keeps them held.
         holds.retain(|h| !numbers.held.iter().any(|n| n.tenant == h.tenant));
         holds.extend(numbers.held.iter().cloned());
@@ -674,24 +673,22 @@ impl Executor {
         m: &Migrator,
         input: &Input<'_>,
         gate: &apply::Gate,
+        holds: &mut hold::ContractHolds<'_>,
     ) -> Result<(apply::Schema, Numbers), InstallError> {
         let planning = (input.target, input.retired, &self.app_role);
-        let (field, tenants) =
-            match apply::schema(m, input.target, input.retired, &self.app_role, gate).await {
-                Ok(schema) => {
-                    let numbers = match &schema.repeats {
-                        Some(r) => self.hold_numbers(m, &r.field, &r.tenants).await?,
-                        None => Numbers::default(),
-                    };
-                    return Ok((schema, numbers));
-                }
-                Err(InstallError::NumberedDuplicates { field, tenants, .. })
-                    if !tenants.is_empty() =>
-                {
-                    (field, tenants)
-                }
-                Err(e) => return Err(e),
-            };
+        let (field, tenants) = match apply::schema(m, planning, gate, holds).await {
+            Ok(schema) => {
+                let numbers = match &schema.repeats {
+                    Some(r) => self.hold_numbers(m, &r.field, &r.tenants).await?,
+                    None => Numbers::default(),
+                };
+                return Ok((schema, numbers));
+            }
+            Err(InstallError::NumberedDuplicates { field, tenants, .. }) if !tenants.is_empty() => {
+                (field, tenants)
+            }
+            Err(e) => return Err(e),
+        };
         let numbers = self.hold_numbers(m, &field, &tenants).await?;
         let remarked = apply::without_numbered(m, planning, gate.approved.as_deref()).await?;
         // The migrator's record of the re-mark: the release row itself, and this line (hashes are
@@ -709,7 +706,7 @@ impl Executor {
         if let Some(approved) = remarked.approved {
             gate.approved = Some(approved);
         }
-        let schema = apply::schema(m, input.target, input.retired, &self.app_role, &gate).await?;
+        let schema = apply::schema(m, planning, &gate, holds).await?;
         Ok((schema, numbers))
     }
 
@@ -755,25 +752,26 @@ impl Executor {
     /// `found` (the holds of the run's tenants), and, when the settled release did not build the
     /// numbered fields' indexes (`unbuilt`), every other held tenant of the database too; with
     /// them, from the same reads, the other tenants outside the run under an unreleased hold of
-    /// another code ([`hold::held_beyond`]). So a run for a few tenants (a tenant created) waits
-    /// for the repeats and for the held tenants like a run for all of them: it never contracts past
-    /// a held tenant, nor records a release per run. Nothing is read when the indexes are built.
+    /// another code ([`hold::held_beyond`]), `None` when not read. So a run for a few tenants (a
+    /// tenant created) waits for the repeats like a run for all of them, nor records a release per
+    /// run. Nothing is read when the indexes are built; a run that would contract then reads the
+    /// held tenants outside it on its own ([`hold::ContractHolds::every`]).
     async fn numbers_held(
         &self,
         found: &[(Hold, bool)],
         stale: &[TenantId],
         unbuilt: bool,
-    ) -> Result<(Vec<i64>, Vec<i64>), InstallError> {
+    ) -> Result<(Vec<i64>, Option<Vec<i64>>), InstallError> {
         let mut numbers: Vec<i64> = found
             .iter()
             .filter(|(h, _)| h.code == hold::NUMBERS)
             .map(|(h, _)| h.tenant.0)
             .collect();
-        let mut held = Vec::new();
+        let mut held = None;
         if unbuilt {
             let beyond = hold::held_beyond(&self.db, stale).await?;
             numbers.extend(beyond.numbers);
-            held = beyond.held;
+            held = Some(beyond.held);
         }
         Ok((numbers, held))
     }
