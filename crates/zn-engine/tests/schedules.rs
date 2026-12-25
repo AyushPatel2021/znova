@@ -508,7 +508,7 @@ fn a_run_role_may_hold_a_write_on_the_users_own_record() {
     );
     assert_eq!(
         narrowed(json!(["id", "=", {"$ctx": "user"}])),
-        [rule.clone()],
+        std::slice::from_ref(&rule),
         "own record"
     );
     assert_eq!(
@@ -529,13 +529,13 @@ fn a_run_role_may_hold_a_write_on_the_users_own_record() {
 
 /// `with_people_roles()` with one rule on `model` for `people:reader`, its `ops` as given: the
 /// findings, every severity.
-fn with_rule(model: &str, ops: Json) -> Vec<(&'static str, String, String, bool)> {
+fn with_rule(model: &str, ops: &Json) -> Vec<(&'static str, String, String, bool)> {
     let mut m = with_people_roles();
     m[0]["access"][2]["update"] = json!(true);
     m[0]["access"][2]["create"] = json!(true);
     m[0]["access"][2]["delete"] = json!(true);
     m[0]["rules"] = json!([{"name": "own_user", "model": model, "roles": ["people:reader"],
-                            "filter": ["id", "=", {"$ctx": "user"}], "ops": ops}]);
+                            "filter": ["id", "=", {"$ctx": "user"}], "ops": ops.clone()}]);
     let manifests: Vec<_> = m.into_iter().map(manifest).collect();
     check(&manifests)
         .into_iter()
@@ -559,15 +559,19 @@ fn a_rule_writing_user_records_warns_that_its_roles_administer_no_account() {
         json!({"read": true, "update": true, "create": true, "delete": true}),
     ] {
         assert_eq!(
-            with_rule("people:user", ops.clone()),
-            [warning.clone()],
+            with_rule("people:user", &ops),
+            std::slice::from_ref(&warning),
             "{ops}"
         );
     }
     // Reading users through a rule, and writing another model through one, are no finding.
-    assert_eq!(with_rule("people:user", json!({"read": true})), [], "reads");
     assert_eq!(
-        with_rule("people:company", json!({"update": true})),
+        with_rule("people:user", &json!({"read": true})),
+        [],
+        "reads"
+    );
+    assert_eq!(
+        with_rule("people:company", &json!({"update": true})),
         [],
         "another model"
     );
