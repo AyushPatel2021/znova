@@ -221,12 +221,12 @@ impl<'a> Effects<'a> {
     /// delete with them (`on_delete: cascade`, recursively) and every reference it will empty
     /// (`set_null`). Call it before the delete: walking back needs the rows.
     ///
-    /// One recursive statement reads every row reached, each once ([`zn_sql::query::Reach`]): a
-    /// row two paths reach is noted once and a cycle in the data ends. Up to a page
-    /// ([`Effects::reach_page`]) it is read capped, one statement; past it the same walk runs
-    /// behind a cursor of the transaction and is read and noted page by page, then the cursor is
-    /// closed, so no more than a page of the walk's ids is held at a time and nothing is left out at
-    /// any size (CLAUDE.md rules 17 and 18).
+    /// One statement reads every row reached, each once ([`zn_sql::query::Reach`]): a row two
+    /// paths reach is noted once and a cycle in the data ends. It runs behind a cursor of the
+    /// transaction, declared with its first page ([`Effects::reach_page`] rows) in one round trip;
+    /// a walk longer than a page is read and noted page by page, then the cursor is closed, so no
+    /// more than a page of the walk's ids is held at a time and nothing is left out at any size
+    /// (CLAUDE.md rules 17 and 18).
     ///
     /// # Errors
     /// Database errors.
@@ -245,32 +245,28 @@ impl<'a> Effects<'a> {
             edges,
         };
         let page = self.reach_page.max(1);
-        let first = self
+        let (cursor, mut rows) = self
             .tx
-            .reach(&reach, page.saturating_add(1))
+            .declare_reach(&reach, page)
             .await
             .map_err(LogicFault::db("walking a delete"))?;
-        if first.len() <= page as usize {
-            return self.noted(model, &meanings, &first).await;
-        }
-        // More than a page: the capped read is dropped unnoted and the walk runs again behind a
-        // cursor, noted page by page, then closed.
-        drop(first);
-        let cursor = self
-            .tx
-            .declare_reach(&reach)
-            .await
-            .map_err(LogicFault::db("walking a delete"))?;
+        let mut more = false;
         loop {
-            let rows = self
-                .tx
-                .fetch_reach(&cursor, page)
-                .await
-                .map_err(LogicFault::db("walking a delete"))?;
             self.noted(model, &meanings, &rows).await?;
             if rows.len() < page as usize {
                 break;
             }
+            more = true;
+            rows = self
+                .tx
+                .fetch_reach(&cursor, page)
+                .await
+                .map_err(LogicFault::db("walking a delete"))?;
+        }
+        if !more {
+            // Done within its first page: it holds less than a page, left to the transaction's end.
+            drop(cursor);
+            return Ok(());
         }
         self.tx
             .close_reach(cursor)

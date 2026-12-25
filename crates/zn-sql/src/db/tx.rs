@@ -8,7 +8,8 @@ use tokio_postgres::error::{Severity, SqlState};
 
 use super::lane::{Pooled, Share};
 use super::read::{Decoder, Fit, Sink};
-use super::{Leased, Opening, ReadRows, Row, execute, run, stream_raw};
+use super::wave::{Raw, statement, together, unanswered};
+use super::{Leased, Opening, ReadRows, Row, decode_row, execute, run, stream_raw};
 use crate::audit::Kind;
 use crate::error::{DbError, RenderError};
 use crate::meter;
@@ -490,6 +491,40 @@ impl Tx {
     /// The next cursor number of this transaction: each call a new one, whoever asks.
     pub(crate) fn next_cursor(&self) -> u32 {
         self.cursors.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Runs `first` (its count dropped) and then `second`, both sent together: one round trip, two
+    /// statements. The rows of `second`.
+    ///
+    /// # Errors
+    /// As [`Tx::select`]; the transaction is then aborted.
+    pub(crate) async fn count_then_rows(
+        &self,
+        tenant: TenantId,
+        first: &Statement,
+        second: &Statement,
+    ) -> Result<Vec<Row>, DbError> {
+        let client = self.client(tenant)?;
+        let guard = Pending::arm(&self.failed);
+        let mut replies = together(
+            vec![
+                statement(client, first, false),
+                statement(client, second, true),
+            ],
+            unanswered,
+        )
+        .await
+        .into_iter();
+        let r = match (replies.next().flatten(), replies.next().flatten()) {
+            (Some(Ok(_)), Some(Ok(Raw::Rows(rows)))) => rows.iter().map(decode_row).collect(),
+            (Some(Err(e)), _) | (_, Some(Err(e))) => Err(DbError::from(e)),
+            _ => Err(DbError::Decode(
+                "two statements sent together did not both answer".to_owned(),
+            )),
+        };
+        let r = self.lane.seen(ended(r));
+        guard.settle(r.is_ok());
+        r
     }
 }
 

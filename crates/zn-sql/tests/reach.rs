@@ -1,8 +1,9 @@
 //! What a delete reaches, as `zn_app` (docs/decisions.md 2.2 "On the write path, as built"): one
-//! recursive statement over every edge, through several levels, reaches each row once (a diamond
-//! counts once and a cycle in the data ends), reads an emptied reference one level deep and never
-//! another tenant's rows; capped it stops at its cap, and behind a cursor it is read page by page,
-//! one statement a page, each row once, whatever the page size, then closed in one more; each walk
+//! statement over every edge, through several levels, in either form (levels for a tree or a
+//! diamond, recursive for a cycle), reaches each row once (a diamond counts once and a cycle in the
+//! data ends), reads an emptied reference one level deep and never another tenant's rows; declared
+//! with its first page in one round trip, it is read on page by page, one statement a page, each
+//! row once, whatever the page size, then closed in one more; each walk
 //! of a transaction takes a new cursor, also after a savepoint's rollback closed the one before.
 mod common;
 
@@ -61,8 +62,8 @@ fn edge(from: i64, table: &str, column: &str, tag: i64) -> ReachEdge {
     }
 }
 
-/// A delete of `walk_a` row 1 in tenant 1: `walk_a` is tag 0, `walk_b` 1, `walk_c` 2, and the
-/// emptied `walk_d` references 3.
+/// A delete of `walk_a` row 1 in tenant 1 with a cycle (`walk_c.parent`, the recursive form):
+/// `walk_a` is tag 0, `walk_b` 1, `walk_c` 2, and the emptied `walk_d` references 3.
 fn reach() -> Reach {
     Reach {
         tenant: TenantId(1),
@@ -93,18 +94,89 @@ fn expected() -> BTreeSet<(i64, i64)> {
     ])
 }
 
+/// [`reach`] without the cycle: a diamond (`walk_c` from `walk_a` and from `walk_b`), the level
+/// form.
+fn diamond() -> Reach {
+    Reach {
+        edges: reach()
+            .edges
+            .into_iter()
+            .filter(|e| e.column.as_str() != "parent")
+            .collect(),
+        ..reach()
+    }
+}
+
+/// [`diamond`]'s rows: 102 is reached through the cycle only, so it is not here.
+fn diamond_rows() -> BTreeSet<(i64, i64)> {
+    expected().into_iter().filter(|r| *r != (2, 102)).collect()
+}
+
+/// `walk_b` and the `walk_d` references to it: a tree, the level form.
+fn tree() -> Reach {
+    Reach {
+        edges: vec![
+            edge(Reach::ROOT, "walk_b", "a_id", 1),
+            edge(1, "walk_d", "b_id", 2),
+        ],
+        ..reach()
+    }
+}
+
+fn tree_rows() -> BTreeSet<(i64, i64)> {
+    BTreeSet::from([(0, 1), (1, 10), (1, 11), (2, 1000), (2, 1001)])
+}
+
+/// Every shape with what it reaches.
+fn shapes() -> [(&'static str, Reach, BTreeSet<(i64, i64)>); 3] {
+    [
+        ("cycle", reach(), expected()),
+        ("diamond", diamond(), diamond_rows()),
+        ("tree", tree(), tree_rows()),
+    ]
+}
+
+/// Reads all of `q` from a cursor in pages of `page`: the rows, and the fetches after the first.
+async fn read_all(
+    tx: &zn_sql::Tx,
+    q: &Reach,
+    page: u32,
+) -> std::result::Result<(Vec<(i64, i64)>, u32), zn_sql::DbError> {
+    let (walk, mut rows) = tx.declare_reach(q, page).await?;
+    let mut all = Vec::new();
+    let mut fetches = 0;
+    loop {
+        assert!(rows.len() <= page as usize);
+        let last = rows.len() < page as usize;
+        all.extend(rows);
+        if last {
+            break;
+        }
+        rows = tx.fetch_reach(&walk, page).await?;
+        fetches += 1;
+    }
+    tx.close_reach(walk).await?;
+    Ok((all, fetches))
+}
+
 #[tokio::test]
-async fn one_statement_reaches_every_level_each_row_once_within_its_tenant() -> Result {
+async fn every_shape_is_declared_with_its_first_page_in_one_round_trip_each_row_once() -> Result {
     let t = TestDb::new("sql", &setup()).await?;
     let tx = t.db().begin(TenantId(1)).await?;
-    let (rows, counts) = zn_sql::meter::measure(tx.reach(&reach(), 100)).await;
-    let rows = rows?;
-    assert_eq!(counts.statements, 1, "{counts}");
-    let got: BTreeSet<(i64, i64)> = rows.iter().copied().collect();
-    assert_eq!(got.len(), rows.len(), "a row came twice: {rows:?}");
-    assert_eq!(got, expected());
-    // At its cap Postgres stops: no more rows than asked.
-    assert_eq!(tx.reach(&reach(), 3).await?.len(), 3);
+    for (shape, q, want) in shapes() {
+        let (first, counts) = zn_sql::meter::measure(tx.declare_reach(&q, 100)).await;
+        let (walk, rows) = first?;
+        // The declare and the first fetch, sent together.
+        assert_eq!(
+            (counts.statements, counts.round_trips),
+            (2, 1),
+            "{shape}: {counts}"
+        );
+        let got: BTreeSet<(i64, i64)> = rows.iter().copied().collect();
+        assert_eq!(got.len(), rows.len(), "{shape}: a row came twice: {rows:?}");
+        assert_eq!(got, want, "{shape}");
+        tx.close_reach(walk).await?;
+    }
     tx.rollback().await?;
     Ok(())
 }
@@ -112,47 +184,40 @@ async fn one_statement_reaches_every_level_each_row_once_within_its_tenant() -> 
 #[tokio::test]
 async fn behind_a_cursor_the_walk_is_read_page_by_page_each_row_once() -> Result {
     let t = TestDb::new("sql", &setup()).await?;
-    for page in [1_u32, 3, 8, 9] {
-        let tx = t.db().begin(TenantId(1)).await?;
-        let walk = tx.declare_reach(&reach()).await?;
-        let mut all = Vec::new();
-        let mut fetches = 0;
-        let (done, counts) = zn_sql::meter::measure(async {
-            loop {
-                let rows = tx.fetch_reach(&walk, page).await?;
-                fetches += 1;
-                assert!(rows.len() <= page as usize);
-                let last = rows.len() < page as usize;
-                all.extend(rows);
-                if last {
-                    return Ok::<_, zn_sql::DbError>(());
-                }
-            }
-        })
-        .await;
-        done?;
-        // One statement a page: the pages that held a full page and the one after them.
-        assert_eq!(counts.statements, fetches, "page {page}: {counts}");
-        assert_eq!(fetches as usize, 8 / page as usize + 1, "page {page}");
-        let got: BTreeSet<(i64, i64)> = all.iter().copied().collect();
-        assert_eq!(got.len(), all.len(), "page {page}: a row came twice");
-        assert_eq!(got, expected(), "page {page}");
-        // Closing it is one statement more.
-        let (closed, counts) = zn_sql::meter::measure(tx.close_reach(walk)).await;
-        closed?;
-        assert_eq!(counts.statements, 1, "{counts}");
-        // Each walk of the transaction takes the next cursor: two are open at once, each read on
-        // its own.
-        let second = tx.declare_reach(&reach()).await?;
-        let third = tx.declare_reach(&reach()).await?;
-        assert_ne!(second, third);
-        assert_eq!(tx.fetch_reach(&third, 100).await?.len(), 8);
-        assert_eq!(tx.fetch_reach(&second, 3).await?.len(), 3);
-        tx.close_reach(third).await?;
-        assert_eq!(tx.fetch_reach(&second, 100).await?.len(), 5);
-        tx.close_reach(second).await?;
-        tx.rollback().await?;
+    for (shape, q, want) in shapes() {
+        let n = want.len();
+        for page in [1_u32, 3, 8, 9] {
+            let tx = t.db().begin(TenantId(1)).await?;
+            let (done, counts) = zn_sql::meter::measure(read_all(&tx, &q, page)).await;
+            let (all, fetches) = done?;
+            // The declare with the first page, one statement a page after it, and the close.
+            assert_eq!(fetches as usize, n / page as usize, "{shape}, page {page}");
+            assert_eq!(
+                counts.statements,
+                2 + fetches + 1,
+                "{shape}, page {page}: {counts}"
+            );
+            let got: BTreeSet<(i64, i64)> = all.iter().copied().collect();
+            assert_eq!(
+                got.len(),
+                all.len(),
+                "{shape}, page {page}: a row came twice"
+            );
+            assert_eq!(got, want, "{shape}, page {page}");
+            tx.rollback().await?;
+        }
     }
+    // Each walk of a transaction takes the next cursor: two are open at once, each read on its own.
+    let tx = t.db().begin(TenantId(1)).await?;
+    let (second, rows) = tx.declare_reach(&reach(), 3).await?;
+    assert_eq!(rows.len(), 3);
+    let (third, rows) = tx.declare_reach(&reach(), 100).await?;
+    assert_ne!(second, third);
+    assert_eq!(rows.len(), 8);
+    assert_eq!(tx.fetch_reach(&second, 100).await?.len(), 5);
+    tx.close_reach(third).await?;
+    tx.close_reach(second).await?;
+    tx.rollback().await?;
     Ok(())
 }
 
@@ -160,18 +225,28 @@ async fn behind_a_cursor_the_walk_is_read_page_by_page_each_row_once() -> Result
 async fn another_tenants_walk_reaches_only_its_rows() -> Result {
     let t = TestDb::new("sql", &setup()).await?;
     let tx = t.db().begin(TenantId(2)).await?;
-    let other = Reach {
-        tenant: TenantId(2),
-        ..reach()
-    };
-    let got: BTreeSet<(i64, i64)> = tx.reach(&other, 100).await?.into_iter().collect();
-    assert_eq!(got, BTreeSet::from([(0, 1), (1, 13), (2, 103), (3, 1003)]));
+    for (shape, q, want) in [
+        (
+            "cycle",
+            reach(),
+            BTreeSet::from([(0, 1), (1, 13), (2, 103), (3, 1003)]),
+        ),
+        ("tree", tree(), BTreeSet::from([(0, 1), (1, 13), (2, 1003)])),
+    ] {
+        let other = Reach {
+            tenant: TenantId(2),
+            ..q
+        };
+        let (walk, rows) = tx.declare_reach(&other, 100).await?;
+        let got: BTreeSet<(i64, i64)> = rows.into_iter().collect();
+        assert_eq!(got, want, "{shape}");
+        tx.close_reach(walk).await?;
+    }
     // A statement for another tenant than the transaction's is refused before it is sent.
-    assert!(tx.reach(&reach(), 100).await.is_err());
+    assert!(tx.declare_reach(&reach(), 100).await.is_err());
     tx.rollback().await?;
     Ok(())
 }
-
 #[tokio::test]
 async fn a_walk_declared_after_a_savepoint_goes_with_its_rollback_and_the_next_one_is_new() -> Result
 {
@@ -204,13 +279,13 @@ async fn a_walk_declared_after_a_savepoint_goes_with_its_rollback_and_the_next_o
         .savepoint_then_select_skip_locked(&point, &lock, RowLock::Update)
         .await?;
     assert_eq!(locked.map(|rows| rows.len()), Some(1));
-    let undone = tx.declare_reach(&reach()).await?;
+    let (undone, _) = tx.declare_reach(&reach(), 1).await?;
     tx.rollback_to_savepoint(&point).await?;
     // The rollback closed it (fetching it now fails the transaction, so it is left alone); the
     // walk after it takes a new cursor and reads everything.
-    let walk = tx.declare_reach(&reach()).await?;
+    let (walk, rows) = tx.declare_reach(&reach(), 100).await?;
     assert_ne!(walk, undone);
-    let all: BTreeSet<(i64, i64)> = tx.fetch_reach(&walk, 100).await?.into_iter().collect();
+    let all: BTreeSet<(i64, i64)> = rows.into_iter().collect();
     assert_eq!(all, expected());
     tx.close_reach(walk).await?;
     tx.rollback().await?;

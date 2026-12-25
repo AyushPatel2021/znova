@@ -87,28 +87,36 @@ async fn delete_a_group(page: Option<u32>) -> Result<Counts> {
 fn a_delete_reaching_more_than_a_page_recomputes_every_row_it_reaches() -> Result {
     zn_sql::block_on(async {
         let default = delete_a_group(None).await?;
-        // The delete with its checks and recomputes; its walk is one statement of them.
-        assert_eq!((default.statements, default.round_trips), (11, 10));
-        // At the limit: a page of exactly the rows reached is still one capped read.
+        // The delete with its checks and recomputes; its walk is the declare and the first page,
+        // sent together: two statements of one round trip.
+        assert_eq!((default.statements, default.round_trips), (12, 10));
+        // A page one row larger than the walk still holds all of it.
+        let roomy = delete_a_group(Some(ROWS + 1)).await?;
+        assert_eq!(
+            roomy, default,
+            "a walk shorter than a page sends what the default sends"
+        );
+        // At the limit: a page of exactly the rows reached is full, so one more fetch finds the
+        // walk done (empty) and it is closed: two statements and round trips more.
         let exact = delete_a_group(Some(ROWS)).await?;
         assert_eq!(
-            exact, default,
-            "a walk that fits a page sends what the default sends"
+            (exact.statements, exact.round_trips),
+            (default.statements + 2, default.round_trips + 2),
+            "a full first page reads on: {exact} against {default}"
         );
-        // One row more than a page: the walk again behind a cursor, read in pages of five and
-        // closed (the declare, two fetches and the close: four statements more), the second page
+        // One row more than a page: the second page (one row) and the close, the second page
         // noted on its own.
         let over = delete_a_group(Some(ROWS - 1)).await?;
         assert_eq!(
             (over.statements, over.round_trips),
-            (default.statements + 4, default.round_trips + 4),
+            (default.statements + 2, default.round_trips + 2),
             "past a page the walk is read page by page: {over} against {default}"
         );
-        // Pages of two: the declare, four fetches (the last one empty) and the close.
+        // Pages of two: three fetches after the first (the last one empty) and the close.
         let small = delete_a_group(Some(2)).await?;
         assert_eq!(
             (small.statements, small.round_trips),
-            (default.statements + 6, default.round_trips + 6),
+            (default.statements + 4, default.round_trips + 4),
             "smaller pages send more: {small} against {over}"
         );
         Ok(())
