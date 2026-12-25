@@ -606,10 +606,12 @@ impl Worker {
         // module logic time is the job's (rule 20).
         let begin = zn_obs::Begin::new(zn_obs::Channel::Job).tenant(Some(tenant.0));
         let (outcome, done) = zn_obs::scope(begin, async {
-            let run = std::pin::pin!(self.run(tenant, row, deadline));
+            // Boxed: the run holds the job's whole transaction and handler (`large_futures`), one
+            // allocation per job.
+            let mut run = Box::pin(self.run(tenant, row, deadline));
             // A panicking handler is caught here, so the owed tick is settled and the slot given
             // back whatever the job did; its lease runs out and it is leased again.
-            caught(run).await.unwrap_or_else(|| {
+            caught(run.as_mut()).await.unwrap_or_else(|| {
                 tracing::error!(code = code::PANICKED, job = id, "a job handler panicked");
                 (id, Outcome::Abandoned)
             })

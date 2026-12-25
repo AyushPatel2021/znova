@@ -197,7 +197,9 @@ znova/
                                   stored sum moved by its owners' deltas; `render/links.rs`:
                                   `InsertLinks`, the links of many records of one `ref_many` field in
                                   one statement (two arrays); point lookups prepared per reader
-                                  in `db/prepared.rs`; three lanes, point readers, leased range
+                                  in `db/prepared.rs`, and the job lease once per writer
+                                  connection on a generic plan in `db/generic.rs` (proved by
+                                  `tests/lease_prepared.rs`); three lanes, point readers, leased range
                                   scanners and writers, each with its server-side bounds as startup
                                   options in `db/limits.rs` (`Limits`, `Waits`, `Opening`,
                                   `DbConfig::requests|jobs|install|check`), the per-tenant share,
