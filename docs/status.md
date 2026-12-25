@@ -182,6 +182,10 @@ visit found nothing for one poll, never one short of effect slots (`zn_jobs_visi
 key migrations move to `jobs-0005-call-user` and `jobs-0006-run-as-key`. Tests: `zn-jobs/tests/unhandled.rs`,
 `barren.rs`, `zn-sql/tests/queue_plans.rs`.
 
+Prepared job lease (2026-12-25, #661): each writer connection prepares the job lease once and runs it on a generic plan
+(`zn-sql/src/db/generic.rs`; the plan mode set for the opening wave's transaction only, a stale statement resent once),
+so a lease skips its 2.1 to 2.3 ms of planning (decisions 2.3 "Leases", *Prepared lease*; `zn_db_wave_prepares_total`).
+
 ## Routines
 
 Rules: CLAUDE.md, "Routines". The lead updates the last done and next due columns.
