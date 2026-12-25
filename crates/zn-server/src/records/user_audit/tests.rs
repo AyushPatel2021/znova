@@ -211,7 +211,7 @@ fn each_delete_is_one_record_per_user_and_ends_no_session_of_its_own() {
     a.deleted("base:user", 6, false);
     assert_eq!(kinds(&a), ["UserDelete", "UserDelete"]);
     // The credential went with the record, its sessions with it: no bump, no session revoke.
-    assert!(a.disabled().is_empty());
+    assert_eq!(a.disabled(), Vec::<i64>::new());
     assert_eq!(a.revoke(T).map(|b| b.is_none()).ok(), Some(true));
 }
 

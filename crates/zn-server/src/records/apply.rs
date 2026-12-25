@@ -468,8 +468,8 @@ impl<'a> Writer<'a> {
             let renamed = zn_auth::credential::rename(self.tx, id, &login)
                 .await
                 .map_err(|e| auth_error(&e))?;
-            let changed = was.login.as_deref() != Some(login.as_str());
-            self.audits.login(&model.id, id, changed, renamed);
+            let differs = was.login.as_deref() != Some(login.as_str());
+            self.audits.login(&model.id, id, differs, renamed);
         }
         self.effects
             .note(model.handle(), &[id], &names)
