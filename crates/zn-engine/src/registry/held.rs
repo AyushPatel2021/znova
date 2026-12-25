@@ -1,7 +1,8 @@
 //! The index keys a page may be split on (docs/decisions.md section 3 "Keyset pages split by
 //! runs"): per model, the keys of the indexes the planner builds ([`crate::paths::keys`]: a default
 //! order's index, a filter path's `(column, id)` and a sole rule's list index, its column then the
-//! default order without it) and the primary key, read once with the registry, so the reader splits a keyset page only on an index the planner and the database hold.
+//! default order without it) and the primary key, read once with the registry, so the reader
+//! splits a keyset page only on an index the planner and the database hold.
 //! The same keys tell which arms of an `OR` a list may read as one ordered branch each
 //! ([`Model::arms`]; section 5 "Indexes for declared paths", *One branch per rule*).
 
@@ -98,17 +99,17 @@ fn held_by(key: &[(Ident, bool)], order: &[OrderBy]) -> usize {
 
 impl Model {
     /// The arms a list of this model read under `filter` in `order` (a compiled order) may read as
-    /// one ordered branch each (`zn_sql::query::Read::arms`): the conditions of the first `OR` among
-    /// `filter`'s conjuncts (through nested `AND`s) that has two or more (through nested `OR`s), each
-    /// holding, among its own conjuncts, an equality of a root column with a value that leads a key
-    /// of an index the planner builds whose other columns hold the whole of `order` (but its terms
-    /// on that column, which the equality fixes), as [`Model::held`] counts it. So each branch is one range of its own index, already in the
-    /// page's order: a principal with several sole record rules (each rule's list index, section 5
-    /// *Filter in the default order*), or a model ordered by `id` alone with a `(column, id)` index
-    /// per condition. Empty when no `OR` qualifies: an arm no index hands in order would walk the
-    /// order's index past every row it does not match, where the `OR` stops at the first rows of
-    /// any. The arms are conjuncts of `filter`'s `OR`, so reading `filter AND arm` per arm never
-    /// widens it.
+    /// one ordered branch each (`zn_sql::query::Read::arms`): the conditions of the first `OR`
+    /// among `filter`'s conjuncts (through nested `AND`s) that has two or more (through nested
+    /// `OR`s), each holding, among its own conjuncts, an equality of a root column with a value
+    /// that leads a key of an index the planner builds whose other columns hold the whole of
+    /// `order` (but its terms on that column, which the equality fixes), as [`Model::held`] counts
+    /// it. So each branch is one range of its own index, already in the page's order: a principal
+    /// with several sole record rules (each rule's list index, section 5 *Filter in the default
+    /// order*), or a model ordered by `id` alone with a `(column, id)` index per condition. Empty
+    /// when no `OR` qualifies: an arm no index hands in order would walk the order's index past
+    /// every row it does not match, where the `OR` stops at the first rows of any. The arms are
+    /// conjuncts of `filter`'s `OR`, so reading `filter AND arm` per arm never widens it.
     #[must_use]
     pub fn arms(&self, filter: &Cond, order: &[OrderBy]) -> Vec<Cond> {
         if order.is_empty() {
