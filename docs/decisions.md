@@ -23006,6 +23006,13 @@ measurement asks for one).
     more than the pool's cap is `ZN-S334` before sending). It protects one statement,
     never the data: a write over more rows than the cap hands the work to a job that walks them in keyset
     pages (the fan-out job of section 4), each page its own wave.
+  - *Bumps.* `Bump` raises an `int8` counter in SQL, `SET c = GREATEST(a.c + 1, $floor), <set> WHERE
+    a.tenant_id = $1 AND a.<key> = ANY($keys::int8[])`, and answers the rows changed (added for 7.7 "Ending
+    sessions", a query-model change made first and alone). The new value comes from the row as the UPDATE finds
+    it under its lock, never from a value read before, so it is above every committed value and never one the
+    column held; with no read first it joins a wave as one statement (rule 17). Reason: `Update` sets values
+    keyed by ids the caller already knows, and an epoch moved from a value read in the same transaction could
+    land equal to one a concurrent write committed in between. Tests: `render/bump.rs`, `tests/wave.rs`.
   - *Prepared texts wait for C4b.* Write texts still change with the row count (one `VALUES` row per
     record), so preparing them per writer would only churn the cache; C4b binds arrays and makes the text
     stable, then point-shaped writes are prepared like the readers'. One exception already: the job lease,

@@ -206,6 +206,9 @@ renamed into place), the lockfile and bundle before the manifest, removals last,
 zn-types writes `.gen/models.d.ts` the same way. Leftover temporary files are ignored by git and left out of the copy
 and the build cache's hash (decisions 4, the build sandbox). Test: `packages/sdk/test/outputs.test.ts`.
 
+Hardening, fifth pass (2026-12-25, in progress): the query model's `Bump` raises a counter in SQL in one wave statement
+(decisions 8 "Waves", *Bumps*; `zn-sql/src/render/bump.rs`, `tests/wave.rs`).
+
 ## Routines
 
 Rules: CLAUDE.md, "Routines". The lead updates the last done and next due columns.

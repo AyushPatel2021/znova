@@ -43,7 +43,8 @@ use crate::error::DbError;
 use crate::meter;
 use crate::param::texts;
 use crate::query::{
-    Delete, DeleteLinks, Guard, Insert, Lock, Read, Recompute, Select, Statement, TenantId, Update,
+    Bump, Delete, DeleteLinks, Guard, Insert, Lock, Read, Recompute, Select, Statement, TenantId,
+    Update,
 };
 use crate::render;
 
@@ -120,6 +121,8 @@ pub enum Item {
     /// [`Answer::Rows`] or [`Answer::Count`]: a fixed statement of this crate (a request key's
     /// claim and finish, [`crate::request_key`]).
     Fixed(Fixed),
+    /// [`Answer::Count`]: the rows whose counter was raised.
+    Bump(Bump),
 }
 
 impl Item {
@@ -135,6 +138,7 @@ impl Item {
             Self::Guard(q) => q.tenant,
             Self::Lock(q) => q.tenant,
             Self::Fixed(q) => q.tenant,
+            Self::Bump(q) => q.tenant,
         }
     }
 
@@ -152,6 +156,7 @@ impl Item {
             Self::Guard(_) => "guard",
             Self::Lock(_) => "lock",
             Self::Fixed(q) => q.what,
+            Self::Bump(_) => "bump",
         }
     }
 
@@ -161,7 +166,7 @@ impl Item {
             Self::Read(_) | Self::Select(_) | Self::Recompute(_) | Self::Lock(_) => true,
             Self::Insert(q) => !q.returning.is_empty(),
             Self::Update(q) => !q.old.is_empty(),
-            Self::Delete(_) | Self::DeleteLinks(_) | Self::Guard(_) => false,
+            Self::Delete(_) | Self::DeleteLinks(_) | Self::Guard(_) | Self::Bump(_) => false,
             Self::Fixed(q) => q.rows,
         }
     }
@@ -189,6 +194,7 @@ impl Item {
                 render::lock(q)?
             }
             Self::Fixed(q) => q.statement.clone(),
+            Self::Bump(q) => render::bump(q)?,
         })
     }
 
@@ -860,7 +866,11 @@ fn answer(item: &Item, raw: Raw) -> Result<Answer, DbError> {
         (Item::Fixed(q), Raw::Rows(rows)) if q.rows => decoded(&rows).map(Answer::Rows),
         (Item::Fixed(q), Raw::Count(n)) if !q.rows => Ok(Answer::Count(n)),
         (
-            Item::Insert(_) | Item::Update(_) | Item::Delete(_) | Item::DeleteLinks(_),
+            Item::Insert(_)
+            | Item::Update(_)
+            | Item::Delete(_)
+            | Item::DeleteLinks(_)
+            | Item::Bump(_),
             Raw::Count(n),
         ) => Ok(Answer::Count(n)),
         (item, _) => Err(DbError::Decode(format!(
