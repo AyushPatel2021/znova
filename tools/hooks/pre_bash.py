@@ -167,7 +167,9 @@ def self_test() -> None:
                "echo it\\'s; git push --force; echo \\'", "echo $'\\''; git push --force; echo ''",
                "echo $'\\''; x=$(git push --force); echo ''", "echo it\\'s; x=$(git add -A); echo \\'",
                "echo \\\"; git add -A; echo \\\"", "echo ${x:- #}; git push --force", "(true)# it's\ngit push --force",
-               "(true)#'\ngit add -A", "echo 'unclosed\ngit push --force",
+               "(true)#'\ngit add -A", "echo 'unclosed\ngit push --force", "(true)# it's\ngit push --force\necho 'x'",
+               "(true)#'\ngit add -A\necho 'x'", "case a in a)# it's\ngit push --force;; esac; echo 'y'",
+               "cat <(true)#; git push --force", "echo $((1))#; git push --force",
                 "git commit --no-ve -m x", "git commit --no-ver -m x",
                "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
@@ -538,9 +540,12 @@ def quote_spans(text: str) -> list[tuple[int, int, str]]:
     last two read backslash escapes, so `\\'` inside `$'...'` does not close it), and `#` comments to the line's end.
     A backslash outside quotes escapes the next character, so `\\'` opens nothing. An unclosed quote is no data: the
     shell refuses such a command anyway, and judging the rest as command text means no misread comment or quote can
-    hide a later line. A `#` inside `${...}` starts no comment."""
+    hide a later line. A `#` inside `${...}` starts no comment; a `#` right after the `)` of a subshell, a group or a
+    `case` pattern starts one, but not after the `)` of a `$(...)`, `<(...)` or `>(...)`, where it continues the word."""
     spans: list[tuple[int, int, str]] = []
     i, escaped, braces = 0, -1, 0
+    parens: list[bool] = []  # True for a substitution's `(`, False for a subshell's or group's
+    comment_after = -1  # the index after a `)` that ends a subshell, group or case pattern
     while i < len(text):
         char = text[i]
         if char == "\\":
@@ -551,6 +556,13 @@ def quote_spans(text: str) -> list[tuple[int, int, str]]:
             i += 2
         elif char == "}" and braces:
             braces -= 1
+            i += 1
+        elif char == "(":
+            parens.append(i > 0 and text[i - 1] in "$<>" and escaped != i - 1)
+            i += 1
+        elif char == ")":
+            if not (parens and parens.pop()):
+                comment_after = i + 1
             i += 1
         elif char in "'\"":
             ansi = char == "'" and i > 0 and text[i - 1] == "$" and escaped != i - 1
@@ -563,7 +575,7 @@ def quote_spans(text: str) -> list[tuple[int, int, str]]:
                 continue
             spans.append((i - 1 if ansi else i, j + 1, "$" if ansi else char))
             i = j + 1
-        elif char == "#" and not braces and (i == 0 or text[i - 1] in " \t\n;&|("):
+        elif char == "#" and not braces and (i == 0 or text[i - 1] in " \t\n;&|(" or i == comment_after):
             end = text.find("\n", i)
             end = len(text) if end < 0 else end
             spans.append((i, end, "#"))
