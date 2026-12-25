@@ -6328,8 +6328,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
 Switching kinds brings back each kind's own setup without a saved view: a calendar opens in the mode the user left,
 a chart in its type with its measures, a timeline at its zoom, a pivot with its measures, and a screen in the view the
 user last picked (4.3 part 6). All of it is kept in the user's layout (4.1 part 2, part 8 above) beside the columns
-and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are reserved for `zn check` in
-`docs/error-codes.md` (`ZN-E515` and `ZN-E516` named here, `ZN-E517`-`ZN-E519` by part 11); the layout's write needs
+and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are reserved for `zn check` and zn-build
+in `docs/error-codes.md` (`ZN-E515` and `ZN-E516` named here, `ZN-E517`-`ZN-E519` by part 11); the layout's write needs
 no new code.
 
 - **Where it lives.** The layout keeps one entry per main view, keyed by the view's name (part 8), and a view has
@@ -6463,8 +6463,8 @@ by part 10. Nothing here is built.
   (#642), part 10's `mode`, `zoom`, `type` and measures (#627 build step 1, `ZN-E515`, `ZN-E516`), the
   declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
   5) and the part kinds (4.1 steps 2 and 3). Reason: one manifest change now for every root key already decided,
-  and the tree once something reads it, so its shape is designed against its readers. The views pipeline has no
-  issue yet; the lead files it.
+  and the tree once something reads it, so its shape is designed against its readers. The views pipeline is
+  #710.
 
 **11.1 The files and the parse.**
 
