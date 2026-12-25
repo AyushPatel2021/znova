@@ -12429,7 +12429,11 @@ depend on the record, so it answers the same bytes for the caller's own record, 
 one (rule 9); the record API makes it before it checks the records a body names (no statement sent, tested by
 count), and the writer makes it again on every create, update and delete of the principal model, so an action's
 ops and nested records meet it too (principal writes always go op by op, 2.3). A role run has no user and its
-role may not write users at all (`ZN-E190`). `zn check` warns (`ZN-E520`) at every record rule granting
+role may not write users at all (`ZN-E190`). A condition the gate relies on: a user's roles and companies change only through writes
+to the principal model, because a link table is named after the model that owns the field and no other field
+shares one (no inverse `ref_many` writes the principal's links); `crates/zn-engine/tests/modules.rs`
+`only_the_principal_model_writes_the_principals_link_tables` fails the day a shipped module breaks it, and the
+gate is extended to that write first. `zn check` warns (`ZN-E520`) at every record rule granting
 create, update or delete on the principal model, since every role it names stops being an administrator. Rule
 17: no statement more on any path; the gate is a scope compile in memory. Tests:
 `crates/zn-server/tests/account_admin.rs` (each guarded field on three ids, byte-identical and at the
