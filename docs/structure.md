@@ -1700,8 +1700,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   alone (`cargo check -p <member> --lib`: features unify across the workspace build, so a crate that builds only
   beside others fails).
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` and every
-  shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole option counts, and so does
-  an alias holding one), force pushes, `git
+  shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole option counts; an
+  alias's value is judged as the command it stands for, and so is every `$(...)` and backtick the shell would run), force pushes, `git
   stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
   by every worktree), `git checkout -- <file>`, `checkout -f` and `git restore` without `--staged` (they drop every
   uncommitted change in the file; a `checkout <file>` without `--` reads like a branch and passes),

@@ -59,11 +59,11 @@ QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 # A quoted word that is a whole option is still the option (`git commit "--no-verify"`), unlike quoted text; an
 # option's value stays data.
 QUOTED_OPTION = re.compile(r"(?<![^\s;&|(])([\"'])(-{1,2}[\w-]+)(=(?:(?!\1).)*)?\1(?![^\s;&|)])")
-# An alias holding the flag skips the hooks each time it runs: `git config alias.x '...'` or `git -c alias.x=...`.
+# An alias runs its command under another name, so its value is judged as that command: `git config alias.x '...'` or
+# `git -c alias.x=...`.
 ALIAS = re.compile(r"\bgit\b[^\n|;&\"']*?(?:\sconfig\b[^\n|;&\"']*?\s|\s-c\s*)"
                    r"(?:\"alias\.[\w.-]+=((?:\\.|[^\"\\])*)\"|'alias\.[\w.-]+=([^']*)'"
                    r"|alias\.[\w.-]+(?:=|\s+)(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|(\S+)))")
-NO_VERIFY = re.compile(r"--no-v(?:e(?:r(?:i(?:f(?:y)?)?)?)?)?\b")
 # A command handed to another shell as one quoted argument is checked as a command of its own.
 NESTED = re.compile(r"(?:\b(?:ba|z|da)?sh\s+-[a-z]*c|\beval)\s+(?:'([^']*)'|\"((?:\\.|[^\"\\])*)\")")
 # A quoted value of git's -c option is a setting, not data: `git -c "core.hooksPath=/dev/null" commit`.
@@ -96,11 +96,20 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
     reason = gh_text_verdict(command, cwd or os.getcwd())
     if reason:
         return reason
+    for inner in substitutions(command):
+        reason = verdict(inner, cwd)
+        if reason:
+            return reason
     # A `git` inside quoted text is data (a message naming an alias).
     quoted = [q.span() for q in QUOTED.finditer(command)]
     for alias in ALIAS.finditer(command):
-        if not any(a < alias.start() < b for a, b in quoted) and any(value and NO_VERIFY.search(value) for value in alias.groups()):
-            return "an alias that skips the hooks; fix what the guard or checks report"
+        if any(a < alias.start() < b for a, b in quoted):
+            continue
+        value = next((group for group in alias.groups() if group), "")
+        # `!` makes the value a shell command; anything else is git's own arguments.
+        reason = verdict(value[1:] if value.startswith("!") else f"git {value}", cwd)
+        if reason:
+            return f"an alias of a refused command: {reason}"
     if QUOTED_SETTING.search(command):
         return "never skip the hooks; fix what the guard or checks report"
     for inner in NESTED.finditer(command):
@@ -127,7 +136,13 @@ def self_test() -> None:
                "git am --no-v x.patch", 'git commit "--no-verify" -m x', 'git commit "--no-verif"',
                "git commit '-n' -m x", 'git push "--force" origin x', "git config alias.cc 'commit --no-verify'",
                'git config --global alias.cc "commit --no-veri"', "git -c alias.cc='commit --no-verify' cc",
-               'git -c "alias.cc=commit --no-v" cc', "git commit --no-ve -m x", "git commit --no-ver -m x",
+               'git -c "alias.cc=commit --no-v" cc', "git config alias.ci 'commit -n'", "git -c alias.ci='commit -n' ci",
+               "git config alias.a 'add -A'", "git config alias.x '!git push --force'",
+               'bash -c "git commit --no-verify"', "sh -c 'git commit -n'", 'eval "git commit --no-v"',
+               "echo $(git commit -n -m x)", 'echo "$(git commit -n -m x)"', 'echo "a `git add -A` b"',
+               'x="$(echo $(git push --force))"', 'echo "$(git commit --no-veri)"',
+               'echo "$(git -c alias.ci=\'commit -n\' ci)"',
+                "git commit --no-ve -m x", "git commit --no-ver -m x",
                "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
                "git reset --hard HEAD~1", "git clean -fd", "gh pr merge 5", "gh pr merge 5 --squash --admin",
@@ -154,6 +169,9 @@ def self_test() -> None:
                "git commit --no-verbose -m x", "git commit -m 'about --no-veri'",
                "git config alias.st 'status --no-verbose'", 'git commit "--message=a -n b"',
                "git commit -m 'git config alias.cc --no-verify'",
+               "git config alias.st 'status -s'", "git config alias.co checkout", "git -c alias.lg='log --oneline' lg",
+               "echo '$(git add -A)'", 'git commit -m "mentions \\`git add -A\\` only"',
+               'git commit -m "$(cat <<\'EOF\'\nci: about git add -A\nEOF\n)"',
                "git push", "git commit -m \"fix: -A and --force in text\"", "pnpm install", "cargo build", "git status --short", "echo npxs", "gh pr merge 5 --squash --delete-branch",
                "git -C /x/y log --oneline -3", "git -C . status --short", "git push -u origin feat/x",
                "git commit -m 'core.hooksPath in a message'", "git merge --no-edit origin/main",
@@ -443,6 +461,38 @@ def gh_text_self_test() -> None:
         for cmd in allowed:
             assert verdict(cmd) is None, f"should allow: {cmd} ({verdict(cmd)})"
 
+
+
+# ── Command substitutions | #676 ──
+def substitutions(command: str) -> list[str]:
+    """The inside of every `$(...)` and backtick pair the shell would run, the ones in double quotes too (quoted text
+    is otherwise data); not the ones in single quotes or behind a backslash."""
+    found = []
+    i, single, double = 0, False, False
+    while i < len(command):
+        char = command[i]
+        if single:
+            single = char != "'"
+        elif char == "\\":
+            i += 1
+        elif char == '"':
+            double = not double
+        elif char == "'" and not double:
+            single = True
+        elif command.startswith("$(", i):
+            end, depth = i + 2, 1
+            while end < len(command) and depth:
+                depth += {"(": 1, ")": -1}.get(command[end], 0)
+                end += 1
+            found.append(command[i + 2:end - 1 if not depth else end])
+            i = end - 1
+        elif char == "`":
+            end = command.find("`", i + 1)
+            end = len(command) if end < 0 else end
+            found.append(command[i + 1:end])
+            i = end
+        i += 1
+    return found
 
 
 if __name__ == "__main__":
