@@ -125,14 +125,12 @@ pub async fn fetch<'a>(
     // section 5 "Indexes for declared paths", *One branch per rule*), and few enough for the
     // filter's size (`zn_sql::render::arms_fit`, the renderer's own bound, so the split is divided
     // only when the page reads them). A read of ids holds at most its ids.
-    let (arms, split_budget) = branches(q.paging, state.reads().keyset_split_branches, || {
-        let arms = model.arms(&filter, &order);
-        if zn_sql::render::arms_fit(&filter, arms.len()) {
-            arms
-        } else {
-            Vec::new()
-        }
-    });
+    let (arms, split_budget) = branches(
+        q.paging,
+        state.reads().keyset_split_branches,
+        &filter,
+        || model.arms(&filter, &order),
+    );
     let root = Select {
         tenant: caller.tenant(),
         from: root(model)?,
@@ -511,13 +509,21 @@ fn query_limit(query: Option<&str>) -> Result<Option<u32>, ApiError> {
 /// The arms a read sends (`zn_sql::query::Read::arms`, from `arms`, asked only for a search) and the
 /// keyset split budget each arm gets, within `budget` (`ZN_KEYSET_SPLIT_BRANCHES`, the most branches
 /// one page sends): a search whose arms fit reads them, each splitting a cursor within `budget`
-/// divided by the arms; more arms than `budget`, or a read of ids or of one record, reads the `or`
-/// whole with the whole budget, never a refusal. The split is divided whenever there are arms: a
+/// divided by the arms; more arms than `budget`, more than `filter`'s size allows
+/// (`zn_sql::render::arms_fit`, the renderer's own bound), or a read of ids or of one record, reads
+/// the `or` whole with the whole budget, never a refusal. The split is divided whenever there are arms: a
 /// page continues after a cursor only without an offset (a search takes one or the other), and
 /// every search page is cut first, so the renderer reads such a page as its arms.
-fn branches(paging: Paging, budget: usize, arms: impl FnOnce() -> Vec<Cond>) -> (Vec<Cond>, usize) {
+fn branches(
+    paging: Paging,
+    budget: usize,
+    filter: &Cond,
+    arms: impl FnOnce() -> Vec<Cond>,
+) -> (Vec<Cond>, usize) {
     let arms = match paging {
-        Paging::Search => Some(arms()).filter(|a| a.len() <= budget),
+        Paging::Search => {
+            Some(arms()).filter(|a| a.len() <= budget && zn_sql::render::arms_fit(filter, a.len()))
+        }
         Paging::Ids(_) | Paging::One => None,
     }
     .unwrap_or_default();

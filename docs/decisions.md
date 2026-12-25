@@ -6836,7 +6836,9 @@ filestore; nothing else here needs them).
     grow with arms times filter nodes. Past `zn_sql::render::MAX_ARM_NODES` (8,192) the page reads
     the filter whole (`render::arms_fit`, checked by the renderer and by the server before it
     divides the keyset split), which gives the same rows: arms only change the plan's shape, so
-    nothing is refused or cut (rule 18). Measured (2026-12-25, release build, the arms fixture of
+    nothing is refused or cut (rule 18). It is a constant, not a `ZN_` setting: a threshold between
+    two plan shapes that answer the same rows, never a protection limit that refuses or cuts, so
+    rule 18's operator settings do not apply. Measured (2026-12-25, release build, the arms fixture of
     72,000 rows on the dev Postgres 18, best of three, `seller` arms beside `in` lists), render and
     planning against the plain read: 9 arms of 31 nodes 0.2 + 3.4 ms against 0.04 + 1.1; 9 of 211
     nodes 1.9 + 19 ms against 0.15 + 2.7; 9 of 1,811 nodes 18 + 155 ms against 1.1 + 18; 9 of 10,011

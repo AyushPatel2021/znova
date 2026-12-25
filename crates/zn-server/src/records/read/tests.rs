@@ -106,17 +106,54 @@ fn arms(n: usize) -> Vec<Cond> {
 #[test]
 fn arms_fit_the_branch_budget_or_the_or_is_read_whole() {
     // No arms: the whole budget for the keyset's split.
-    assert_eq!(branches(Paging::Search, 9, Vec::new), (Vec::new(), 9));
+    assert_eq!(
+        branches(Paging::Search, 9, &Cond::True, Vec::new),
+        (Vec::new(), 9)
+    );
     // At the budget: every arm, each splitting within the budget divided by the arms.
-    assert_eq!(branches(Paging::Search, 2, || arms(2)), (arms(2), 1));
-    assert_eq!(branches(Paging::Search, 9, || arms(2)), (arms(2), 4));
-    assert_eq!(branches(Paging::Search, 9, || arms(9)), (arms(9), 1));
+    assert_eq!(
+        branches(Paging::Search, 2, &Cond::True, || arms(2)),
+        (arms(2), 1)
+    );
+    assert_eq!(
+        branches(Paging::Search, 9, &Cond::True, || arms(2)),
+        (arms(2), 4)
+    );
+    assert_eq!(
+        branches(Paging::Search, 9, &Cond::True, || arms(9)),
+        (arms(9), 1)
+    );
     // One past it: the `or` whole, with the whole budget; a budget of 1 never reads arms.
-    assert_eq!(branches(Paging::Search, 2, || arms(3)), (Vec::new(), 2));
-    assert_eq!(branches(Paging::Search, 9, || arms(10)), (Vec::new(), 9));
-    assert_eq!(branches(Paging::Search, 1, || arms(2)), (Vec::new(), 1));
+    assert_eq!(
+        branches(Paging::Search, 2, &Cond::True, || arms(3)),
+        (Vec::new(), 2)
+    );
+    assert_eq!(
+        branches(Paging::Search, 9, &Cond::True, || arms(10)),
+        (Vec::new(), 9)
+    );
+    assert_eq!(
+        branches(Paging::Search, 1, &Cond::True, || arms(2)),
+        (Vec::new(), 1)
+    );
+    // Past the renderer's node bound (arms times filter nodes, #666): the `or` whole with the
+    // whole budget; exactly at it, the arms. Two arms of an `AND` of `n` conditions: `n + 1` nodes.
+    let sized = |n: usize| Cond::And(vec![Cond::True; n]);
+    let at = sized(zn_sql::render::MAX_ARM_NODES / 2 - 1);
+    assert_eq!(branches(Paging::Search, 9, &at, || arms(2)), (arms(2), 4));
+    let past = sized(zn_sql::render::MAX_ARM_NODES / 2);
+    assert_eq!(
+        branches(Paging::Search, 9, &past, || arms(2)),
+        (Vec::new(), 9)
+    );
     // A read of ids or of one record never asks for arms.
     let never = || -> Vec<Cond> { panic!("arms asked for a read that never reads them") };
-    assert_eq!(branches(Paging::Ids(3), 9, never), (Vec::new(), 9));
-    assert_eq!(branches(Paging::One, 9, never), (Vec::new(), 9));
+    assert_eq!(
+        branches(Paging::Ids(3), 9, &Cond::True, never),
+        (Vec::new(), 9)
+    );
+    assert_eq!(
+        branches(Paging::One, 9, &Cond::True, never),
+        (Vec::new(), 9)
+    );
 }
