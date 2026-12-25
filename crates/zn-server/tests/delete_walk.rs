@@ -97,26 +97,26 @@ fn a_delete_reaching_more_than_a_page_recomputes_every_row_it_reaches() -> Resul
             "a walk shorter than a page sends what the default sends"
         );
         // At the limit: a page of exactly the rows reached is full, so one more fetch finds the
-        // walk done (empty) and it is closed: two statements and round trips more.
+        // walk done (empty): one statement and round trip more. The finished walk is parked, to be
+        // closed with the transaction's next walk or its end, so no close is sent.
         let exact = delete_a_group(Some(ROWS)).await?;
         assert_eq!(
             (exact.statements, exact.round_trips),
-            (default.statements + 2, default.round_trips + 2),
+            (default.statements + 1, default.round_trips + 1),
             "a full first page reads on: {exact} against {default}"
         );
-        // One row more than a page: the second page (one row) and the close, the second page
-        // noted on its own.
+        // One row more than a page: the second page (one row), noted on its own.
         let over = delete_a_group(Some(ROWS - 1)).await?;
         assert_eq!(
             (over.statements, over.round_trips),
-            (default.statements + 2, default.round_trips + 2),
+            (default.statements + 1, default.round_trips + 1),
             "past a page the walk is read page by page: {over} against {default}"
         );
-        // Pages of two: three fetches after the first (the last one empty) and the close.
+        // Pages of two: three fetches after the first (the last one empty).
         let small = delete_a_group(Some(2)).await?;
         assert_eq!(
             (small.statements, small.round_trips),
-            (default.statements + 4, default.round_trips + 4),
+            (default.statements + 3, default.round_trips + 3),
             "smaller pages send more: {small} against {over}"
         );
         Ok(())
@@ -308,6 +308,33 @@ fn a_write_set_deleting_several_roots_past_a_page_recomputes_every_owner() -> Re
         // Every lot and lined lot went: order 1 keeps line 4 alone, order 2 picks nothing.
         assert_eq!(sums(&s, 1).await?.0, "1");
         assert_eq!(sums(&s, 2).await?.1, "0");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_write_set_of_deletes_on_several_models_closes_each_walk_with_the_next() -> Result {
+    zn_sql::block_on(async {
+        // Each delete's walk is parked when it is done and closed in the round trip of the next
+        // one's declare: a close of a walk that is not open would fail the write set. At the
+        // default page every walk ends in its first page; at two, the shelf's reads on.
+        for page in [None, Some(2)] {
+            let s = stocked(page).await?;
+            let ops = json!([
+                {"op": "delete", "model": "sales:lot", "id": "3"},
+                {"op": "delete", "model": "sales:shelf", "id": "1"},
+                {"op": "delete", "model": "sales:order_line", "id": "4"},
+                {"op": "delete", "model": "sales:shelf", "id": "2"},
+            ]);
+            let body = json!({ "ids": [1], "args": { "ops": ops.to_string() } });
+            let (status, answer) = s
+                .post(ACME, MIA, "sales:order", "actions/run_ops", &body)
+                .await?;
+            assert_eq!(status, StatusCode::OK, "page {page:?}: {answer}");
+            // Every line went (lines 1 to 3 with their lots, line 4 on its own).
+            assert_eq!(sums(&s, 1).await?.0, "0", "page {page:?}");
+            assert_eq!(sums(&s, 2).await?.1, "0", "page {page:?}");
+        }
         Ok(())
     })?
 }
