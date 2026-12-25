@@ -89,6 +89,10 @@ a finished item moves to `docs/status-history.md`.
    order at a required single-column unique term, then the duplicate order indexes (currency `code`, role
    `key`, unit category `name`) are dropped in a contract; the nullable split scan and extended statistics
    with `order-index`.
+   List indexes (#383): an `=` condition of a record rule every read of one of its roles carries, on a
+   model with a default order, gets `(tenant_id, column, <default order>, id)` (`zn_engine::paths`,
+   `listed`), since an own-orders rule walked the order index (1.1 s at 1M orders, 1.1 ms with it); not
+   for schedules, whose list index measured a doubled write cost (decisions 5 *Measured cost*).
 
 ## Next 9: R4: the per-request compile of filters, order and access rules
 
@@ -1613,7 +1617,9 @@ a finished item moves to `docs/status-history.md`.
     - Build: DD0 the mark and the demo checks; DD1 demo pages and `zn tenant demo load` (on #476, merged); DD2 `zn tenant demo remove`;
       DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check` (the SDK half first: `generator`, `extendGenerator`, `recipe` typed by the field's kind,
       the fake catalogue, the counter-based generator and `spec/vectors/generate.json` from `tools/generate_vectors.py`;
-      then `zn-build`'s `dist/generators.*`, `zn check`'s codes and the Rust value function on the same vectors); DD5 `zn
+      then `zn-build`'s `dist/generators.json`, the codes `ZN-E505` and `ZN-E509` in the SDK and recipes for the spec
+      examples; left for the Rust half: `zn check`'s `ZN-E505`-`ZN-E509` against the registry and the Rust value
+      function on the same vectors; `dist/generators.js` comes with DD5); DD5 `zn
       generate` with scenarios, resume and the golden digest. Issues: DD0 #521, DD1 #522, DD2 #523, DD3 #524, DD4
       #525, DD5 #526.
 
@@ -1988,6 +1994,12 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
       `ZN-J712`, `ZN-J730`) and a schedule's logic calls keep the job's deadline (decisions 2.3). The start
       test of the limit has its own test binary, since the process's value is set once, and so does the
       test that a `zn` command applies it (`ZN-J731` on a second value).
+    - Failed builds back off (#559): an engine thread refuses a (tenant, module) whose runtime failed to build,
+      `logic.unavailable` with no build, for a window of 1 s doubling up to `ZN_LOGIC_LOAD_BACKOFF_MS` with up to
+      a fifth of jitter (`crates/zn-runtime/src/pool/failed.rs`; decisions 2.1 "Failed builds back off");
+      `zn_logic_loads_total{kind="build_refused"}` counts the refusals. The refusal carries the rest of its window
+      (`LogicError::retry_after`); an install's recompute page waits it out once and tries the same page again, and a
+      second refusal fails the step, resumed by the next run (decisions 5 "Recompute pages").
 
 ## Background 12: Open work of 2026-12-08
 

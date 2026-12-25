@@ -804,6 +804,7 @@ pub(crate) fn auth_error(e: &zn_auth::AuthError) -> ApiError {
         return ApiError::internal(&e.to_string());
     }
     let mut err = ApiError::new(status, e.code(), e.public_message());
+    err.retry_after = e.retry_after();
     if let Some(p) = e.pointer() {
         err = err.at(p);
     }

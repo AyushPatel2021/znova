@@ -28,7 +28,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use zn_fair::Share;
@@ -51,21 +51,38 @@ pub const MIN_LATER: Duration = Duration::from_secs(1);
 pub const RECORD_TRIES: u32 = 3;
 /// The upper end of the first wait between record tries, doubled per try (full jitter).
 const RECORD_BACKOFF: Duration = Duration::from_millis(100);
+/// Digest bytes an effect key shows (128 bits: no two units of any tenant meet).
+const KEY_DIGEST_BYTES: usize = 16;
 
 /// The stable keys of an effect job's units: the same tenant, job and unit give the same key on every
 /// run of the job (a re-run after a crash or a failed record), so a handler passes it to the
 /// receiver's own deduplication (an idempotency header, a fixed message id) and a re-run never acts
 /// twice where the receiver deduplicates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// A key leaves the process, so it shows nothing of what it was made of: it is `zn-` and 32 hex
+/// digits of the host's keyed digest ([`EffectKeyer`]) of the tenant, the job and the unit, never
+/// a tenant id, a job id or a count a receiver could read (docs/decisions.md 2.3 "Effect jobs").
+#[derive(Clone)]
 pub struct EffectKeys {
+    keyer: Arc<dyn EffectKeyer>,
     tenant: TenantId,
     job: i64,
 }
 
+impl std::fmt::Debug for EffectKeys {
+    /// The tenant and the job: the keyer is the host's and shows nothing.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EffectKeys")
+            .field("tenant", &self.tenant.0)
+            .field("job", &self.job)
+            .finish_non_exhaustive()
+    }
+}
+
 impl EffectKeys {
-    #[must_use]
-    pub fn of(job: &Job) -> Self {
+    pub(crate) fn of(job: &Job, keyer: &Arc<dyn EffectKeyer>) -> Self {
         Self {
+            keyer: keyer.clone(),
             tenant: job.tenant,
             job: job.id,
         }
@@ -77,7 +94,20 @@ impl EffectKeys {
     /// earlier unit's key, which a deduplicating receiver drops.
     #[must_use]
     pub fn key(&self, unit: i64) -> String {
-        format!("zn-{}-{}-{unit}", self.tenant.0, self.job)
+        use std::fmt::Write as _;
+        // Fixed widths, so no two (tenant, job, unit) give one message.
+        let mut message = [0_u8; 24];
+        let parts = [self.tenant.0, self.job, unit];
+        for (slot, part) in message.as_chunks_mut::<8>().0.iter_mut().zip(parts) {
+            slot.copy_from_slice(&part.to_be_bytes());
+        }
+        let digest = self.keyer.digest(&message);
+        let mut key = String::with_capacity(3 + 2 * KEY_DIGEST_BYTES);
+        key.push_str("zn-");
+        for byte in digest.iter().take(KEY_DIGEST_BYTES) {
+            let _ = write!(key, "{byte:02x}");
+        }
+        key
     }
 }
 
@@ -135,6 +165,8 @@ pub(crate) struct Phases<'a> {
     pub(crate) row: &'a Leased,
     /// The hard deadline: the lease's end less the margin.
     pub(crate) deadline: Instant,
+    /// The keys of the job's units.
+    pub(crate) keys: EffectKeys,
 }
 
 /// The future of [`Effect::phases`].
@@ -185,10 +217,19 @@ pub(crate) async fn run(
         Ok(job) => job,
         Err(failure) => return release_held(worker, tenant, row, &failure, slot).await,
     };
+    // Worker::new refuses effect kinds without a key source (Handlers::check), so this never fires.
+    let Some(keyer) = worker.inner.handlers.effect_keys() else {
+        let why = format!(
+            "{}: effect kinds need the host's key source (Handlers::with_effect_keys)",
+            code::EFFECT_MISUSE
+        );
+        return release_held(worker, tenant, row, &never(why), slot).await;
+    };
     let at = Phases {
         worker,
         row,
         deadline,
+        keys: EffectKeys::of(&job, keyer),
     };
     effect.phases(&job, at, slot).await
 }
@@ -315,7 +356,7 @@ async fn run_phases<H: EffectHandler>(
         .unwrap_or(at.deadline)
         .max(Instant::now());
     let stop = {
-        let perform = handler.perform(job, &claim, EffectKeys::of(job), soft, &sink);
+        let perform = handler.perform(job, &claim, at.keys.clone(), soft, &sink);
         let perform = std::pin::pin!(perform);
         let mut cut = worker.inner.cut.subscribe();
         let cut = async move {
@@ -525,6 +566,22 @@ async fn finish_job(tx: Tx, row: &Leased, finish: Finish) -> Result<Outcome, DbE
     }
 }
 
+// ── the keyed digest of effect keys (docs/decisions.md 2.3 "Effect jobs") ──
+
+/// The host's keyed digest for [`EffectKeys`]: the same message gives the same digest for as long
+/// as the host's key is unchanged, and nobody without that key can tell what a digest stands for.
+/// The server hands HMAC-SHA256 under a key derived from the master key
+/// (`zn_secret::MasterKey::keyed`); any `Fn(&[u8]) -> [u8; 32]` is one.
+pub trait EffectKeyer: Send + Sync + 'static {
+    fn digest(&self, message: &[u8]) -> [u8; 32];
+}
+
+impl<F: Fn(&[u8]) -> [u8; 32] + Send + Sync + 'static> EffectKeyer for F {
+    fn digest(&self, message: &[u8]) -> [u8; 32] {
+        self(message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -547,10 +604,24 @@ mod tests {
         let Some(job) = Job::of(TenantId(3), &leased, Instant::now()) else {
             panic!("one principal");
         };
-        let keys = EffectKeys::of(&job);
-        assert_eq!(keys.key(1), "zn-3-7-1");
-        assert_eq!(keys.key(41), "zn-3-7-41");
+        let keyer = keyer();
+        let keys = EffectKeys::of(&job, &keyer);
+        assert_eq!(keys.key(1), keys.key(1));
+        assert_eq!(
+            keys.key(1).len(),
+            35,
+            "zn- and 32 hex digits: {}",
+            keys.key(1)
+        );
+        assert!(
+            keys.key(1)
+                .strip_prefix("zn-")
+                .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit())),
+            "{}",
+            keys.key(1)
+        );
         assert_ne!(keys.key(1), keys.key(2), "each unit its own key");
+        assert_eq!(format!("{keys:?}"), "EffectKeys { tenant: 3, job: 7, .. }");
         // Another attempt of the same job: the same keys.
         let again = Job::of(
             TenantId(3),
@@ -561,10 +632,45 @@ mod tests {
             },
             Instant::now(),
         );
-        assert_eq!(again.map(|j| EffectKeys::of(&j)), Some(keys));
-        let other =
-            Job::of(TenantId(4), &leased, Instant::now()).map(|j| EffectKeys::of(&j).key(1));
-        assert_eq!(other.as_deref(), Some("zn-4-7-1"));
+        let again = again.map(|j| EffectKeys::of(&j, &keyer).key(41));
+        assert_eq!(again, Some(keys.key(41)));
+        let other = Job::of(TenantId(4), &leased, Instant::now())
+            .map(|j| EffectKeys::of(&j, &keyer).key(1));
+        assert!(other.is_some_and(|k| k != keys.key(1)), "per tenant");
+        let later = Job::of(TenantId(3), &Leased { id: 8, ..leased }, Instant::now())
+            .map(|j| EffectKeys::of(&j, &keyer).key(1));
+        assert!(later.is_some_and(|k| k != keys.key(1)), "per job");
+        // The keyer sees fixed-width parts, so (tenant, job, unit) never runs into another triple.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let saw = seen.clone();
+        let recording: Arc<dyn EffectKeyer> = Arc::new(move |m: &[u8]| {
+            saw.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(m.to_vec());
+            [0; 32]
+        });
+        assert_eq!(
+            EffectKeys::of(&job, &recording).key(-1),
+            format!("zn-{}", "0".repeat(32))
+        );
+        let message = seen.lock().unwrap_or_else(PoisonError::into_inner).concat();
+        let mut want = 3_i64.to_be_bytes().to_vec();
+        want.extend(7_i64.to_be_bytes());
+        want.extend((-1_i64).to_be_bytes());
+        assert_eq!(message, want);
+    }
+
+    /// A keyed digest for the tests: the standard library's `SipHash` under fixed keys, widened.
+    fn keyer() -> Arc<dyn EffectKeyer> {
+        Arc::new(|m: &[u8]| {
+            use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+            let mut out = [0_u8; 32];
+            for (i, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let h = BuildHasherDefault::<DefaultHasher>::default().hash_one((i, m));
+                chunk.copy_from_slice(&h.to_be_bytes());
+            }
+            out
+        })
     }
 
     #[test]

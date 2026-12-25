@@ -507,6 +507,7 @@ fn no_secret_header_path_query_or_value_is_written() -> Result {
             "zn_auth_live_held{unit=\"entries\"}",
             "zn_auth_lookup_total{outcome=\"refused\"}",
             "zn_auth_lookup_networks",
+            "zn_auth_password_set_refusals_total",
         ] {
             assert!(text.contains(series), "{series}: {text}");
         }
@@ -597,7 +598,7 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
             s.state.runtime().stats().is_some(),
             "{text}"
         );
-        for kind in ["trial", "expired"] {
+        for kind in ["trial", "expired", "build_refused"] {
             assert_eq!(
                 text.contains(&format!("zn_logic_loads_total{{kind=\"{kind}\"}}")),
                 s.state.runtime().stats().is_some(),

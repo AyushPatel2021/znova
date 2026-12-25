@@ -1371,3 +1371,86 @@ async fn a_row_membership_reads_a_page_of_pairs_through_the_key() -> Result {
     }
     Ok(())
 }
+
+/// The list index of an `=` condition (docs/decisions.md section 5 "Indexes for declared paths",
+/// *Filter in the default order*): the matching rows sit at the end of the default order
+/// (`n DESC NULLS LAST, id`), so its own index is walked past every other row, and
+/// `(tenant_id, column, id)` cannot give the order. `(tenant_id, column, n DESC NULLS LAST, id)`
+/// reads the page alone. `state` stands for a declared filter and `m` for a rule's column.
+#[tokio::test]
+async fn a_list_index_reads_a_skewed_equality_filter_without_walking_the_order() -> Result {
+    let schema = PX_ROWS.replace("{policy}", zn_sql::TENANT_POLICY_EXPR);
+    let t = TestDb::new("sql", &format!("{}{schema}", setup())).await?;
+    let (owner, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    owner
+        .batch_execute("UPDATE px_row SET state = 100, m = 5000 WHERE n < 50")
+        .await?;
+    let listed = |column: &str| {
+        zn_sql::ddl::DdlOp::CreateIndex(zn_sql::ddl::Index {
+            name: px_ident(&format!("px_row__{column}__n__0desc__px")),
+            table: px_ident("px_row"),
+            columns: ["tenant_id", column, "n", "id"].map(px_ident).to_vec(),
+            unique: false,
+            desc_nulls_last: vec![px_ident("n")],
+        })
+    };
+    path_index(&owner, "n", true).await?;
+    for column in ["state", "m"] {
+        path_index(&owner, column, false).await?;
+    }
+    owner.batch_execute("VACUUM ANALYZE px_row").await?;
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let explain = async |column: &str, value: i64| -> Result<String> {
+        let rule = Cond::Cmp {
+            col: col("p", column),
+            op: CmpOp::Eq,
+            value: Value::Int(value),
+        };
+        let st = scoped_select(&px_select(rule, px_order("n", Dir::Desc), None))?;
+        let sql = format!(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+            st.sql
+        );
+        let lines: Vec<String> = query(&c, &sql, &texts(&st)?)
+            .await?
+            .iter()
+            .map(|r| r.try_get(0))
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(lines.join("\n"))
+    };
+    // The most rows any filter of the plan threw away.
+    let removed = |plan: &str| {
+        plan.lines()
+            .filter_map(|l| l.trim().strip_prefix("Rows Removed by Filter: "))
+            .filter_map(|n| n.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+    };
+    for (column, value) in [("state", 100), ("m", 5000)] {
+        let before = explain(column, value).await?;
+        assert!(
+            removed(&before) > 10_000,
+            "{column}: without the list index the order is walked:\n{before}"
+        );
+        for statement in listed(column).statements() {
+            owner.batch_execute(&statement).await?;
+        }
+        owner.batch_execute("ANALYZE px_row").await?;
+        let after = explain(column, value).await?;
+        let index = format!("px_row__{column}__n__0desc__px");
+        assert!(
+            after.contains(&format!("Index Scan using {index} on px_row"))
+                || after.contains(&format!("Index Only Scan using {index} on px_row")),
+            "{column}:\n{after}"
+        );
+        assert!(!after.contains("Sort"), "no sort:\n{after}");
+        assert_eq!(removed(&after), 0, "{column}:\n{after}");
+    }
+    Ok(())
+}

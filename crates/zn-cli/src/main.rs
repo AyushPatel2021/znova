@@ -50,8 +50,18 @@ fn main() -> ExitCode {
         logging::init(env.var("ZN_LOG").as_deref(), fallback);
         None
     };
+    // The blocking pool's size, as the server binary sizes it (`zn serve` checks it against the
+    // filestore's settings again with the rest).
+    let blocking = match zn_server::config::blocking_threads(&|k: &str| env.var(k)) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = writeln!(stderr, "{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .max_blocking_threads(blocking)
         .build()
     {
         Ok(r) => r,

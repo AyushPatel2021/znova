@@ -21,3 +21,5 @@ zn-obs = { path = "../zn-obs" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 zn-sql = { path = "../zn-sql", features = ["admin"] }
 zn-testkit = { path = "../zn-testkit" }
+# The effect tests key their effect keys as the server does (HMAC-SHA256 under a derived key).
+zn-secret = { path = "../zn-secret" }

@@ -32,6 +32,7 @@ fn config(threads: usize) -> PoolConfig {
         call_deadline: Duration::from_secs(30),
         load_backoff: Duration::from_secs(30),
         tenant_memory: 64 << 30,
+        first_build_window: Duration::from_secs(1),
     }
 }
 

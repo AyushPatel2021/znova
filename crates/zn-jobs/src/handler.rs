@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use zn_sql::query::TenantId;
 use zn_sql::{Db, DbError, Tx};
 
-use crate::effect::{Effect, EffectKeys, OutcomeSink};
+use crate::effect::{Effect, EffectKeyer, EffectKeys, OutcomeSink};
 use crate::error::JobsError;
 use crate::job::{FRAMEWORK_KINDS, Job};
 
@@ -70,6 +70,8 @@ pub(crate) struct Entry {
 pub struct Handlers {
     kinds: HashMap<String, Entry>,
     callers: Option<Arc<dyn Callers>>,
+    /// The host's keyed digest of effect keys: effect kinds need one (`ZN-J713`).
+    keys: Option<Arc<dyn EffectKeyer>>,
 }
 
 impl Handlers {
@@ -296,7 +298,25 @@ impl Handlers {
                     .to_owned(),
             ));
         }
+        if !self.effect_kinds().is_empty() && self.keys.is_none() {
+            return Err(JobsError::Misuse(
+                "effect kinds need the host's key source (Handlers::with_effect_keys)".to_owned(),
+            ));
+        }
         Ok(())
+    }
+
+    /// The host's keyed digest of effect keys ([`crate::EffectKeys`]): the server's is HMAC-SHA256
+    /// under a key derived from the master key (`zn_secret::MasterKey::keyed`). Effect kinds need
+    /// one: [`crate::Worker::new`] refuses them without it (`ZN-J713`).
+    #[must_use]
+    pub fn with_effect_keys(mut self, keyer: impl EffectKeyer) -> Self {
+        self.keys = Some(Arc::new(keyer));
+        self
+    }
+
+    pub(crate) fn effect_keys(&self) -> Option<&Arc<dyn EffectKeyer>> {
+        self.keys.as_ref()
     }
 }
 
@@ -389,6 +409,17 @@ mod tests {
         );
         let h = h.with_callers(NoOne);
         assert!(h.callers().is_some());
+        // ... and effect kinds the host's key source.
+        let keyless = h.check().map_err(|e| e.to_string());
+        assert!(
+            keyless
+                .as_ref()
+                .is_err_and(|e| e.starts_with("ZN-J713: ") && e.contains("with_effect_keys")),
+            "{keyless:?}"
+        );
+        assert!(h.effect_keys().is_none());
+        let h = h.with_effect_keys(|_: &[u8]| [9; 32]);
+        assert!(h.effect_keys().is_some_and(|k| k.digest(b"m") == [9; 32]));
         assert_eq!(h.check(), Ok(()));
         // ... and must be a framework kind.
         let outside = Handlers::new()
