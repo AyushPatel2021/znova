@@ -7,7 +7,7 @@ mod common;
 use std::fmt::Write as _;
 
 use common::{Result, Shop, T1, T2, database, insert, run, txt};
-use zn_install::{InstallError, Module};
+use zn_install::Module;
 use zn_sql::admin::Admin;
 use zn_sql::control::{Migrator, ReleasePhase};
 use zn_sql::query::TenantId;
@@ -174,7 +174,7 @@ async fn an_index_already_built_is_kept_and_the_release_records_it() -> Result {
 }
 
 #[tokio::test]
-async fn numbers_held_twice_stop_the_run_with_the_field_and_the_count_only() -> Result {
+async fn numbers_held_twice_hold_their_tenants_while_the_rest_upgrade() -> Result {
     let (t, executor) = database().await?;
     // Past one page of tenants (500), so the count reads two.
     tenants(&t, 501).await?;
@@ -201,29 +201,25 @@ async fn numbers_held_twice_stop_the_run_with_the_field_and_the_count_only() -> 
     numbered(&t, TenantId(501), &[Some("N0009"), Some("N0009")]).await?;
     // The run's log, kept as text: a current-thread test, so every event of the run lands here.
     let capture = Capture::default();
-    let refused = {
+    let first = {
         let _logging = tracing::dispatcher::set_default(&tracing::Dispatch::new(capture.clone()));
-        run(&executor, &modules).await.err()
+        run(&executor, &modules).await?
     };
-    let Some(e @ InstallError::NumberedDuplicates { .. }) = refused else {
-        panic!("not ZN-H819: {refused:?}");
-    };
-    assert_eq!(e.code(), "ZN-H819");
-    assert_eq!(
-        e,
-        InstallError::NumberedDuplicates {
-            field: "shop:item.number".to_owned(),
-            count: Some(4),
-        }
-    );
-    let text = e.to_string();
-    assert!(
-        text.contains("shop:item.number holds 4 number(s)"),
-        "{text}"
-    );
-    assert!(!text.contains("N000"), "no value in the text: {text}");
+    // Each tenant whose numbers repeat is held with its own count, never a value; the release is
+    // finished without the index, as an older framework's, so the other tenants upgrade.
+    let expected = [(1, 2), (2, 1), (501, 1)];
+    assert_eq!(held_counts(&first.held), expected, "{:?}", first.held);
+    assert!(first.release.is_some(), "the release was finished");
+    assert!(!newest_numbered(&t).await?, "recorded without the index");
     let owner = Admin::connect(t.owner_url()).await?;
     assert_eq!(index(&owner).await?, None, "the invalid index was dropped");
+    for h in &first.held {
+        assert!(
+            !h.message.contains("N0"),
+            "no value in a hold: {}",
+            h.message
+        );
+    }
     // The run logged each tenant to fix with its count, one line each, and no value in any line.
     let lines = capture.lines();
     let tenants: Vec<&String> = lines
@@ -231,7 +227,7 @@ async fn numbers_held_twice_stop_the_run_with_the_field_and_the_count_only() -> 
         .filter(|l| l.contains("hold numbers more than once"))
         .collect();
     assert_eq!(tenants.len(), 3, "{lines:#?}");
-    for (line, (tenant, count)) in tenants.iter().zip([(1, 2), (2, 1), (501, 1)]) {
+    for (line, (tenant, count)) in tenants.iter().zip(expected) {
         assert!(
             line.contains(&format!(
                 "tenant={tenant} count={count} field=shop:item.number "
@@ -246,10 +242,23 @@ async fn numbers_held_twice_stop_the_run_with_the_field_and_the_count_only() -> 
     // From the same per-tenant read the operator can run again.
     assert_eq!(
         repeated(&t).await?,
-        [(1, 2), (2, 1), (501, 1)],
+        expected,
         "the tenants whose numbers repeat, by id, each with its count"
     );
-    // Once the numbers are their own, the stopped release resumes and builds the index.
+    // The next run builds the index again; refused again, it holds them again, and the held
+    // tenants among the run's are visited but stay held, their target not recorded.
+    let again = run(&executor, &modules).await?;
+    assert_eq!(held_counts(&again.held), expected);
+    assert!(again.release.is_some());
+    assert!(!newest_numbered(&t).await?);
+    assert!(
+        again.tenants.is_empty(),
+        "no held tenant moved: {:?}",
+        again.tenants
+    );
+    assert_eq!(held_counts(&again.holds), expected);
+    // Once the numbers are their own, the next run builds the index, and the held tenants among
+    // its own move and are released.
     owner
         .script(
             "DO $zn$ BEGIN \
@@ -262,11 +271,45 @@ async fn numbers_held_twice_stop_the_run_with_the_field_and_the_count_only() -> 
         )
         .await?;
     assert!(repeated(&t).await?.is_empty(), "none left to fix");
-    let resumed = run(&executor, &modules).await?;
-    assert!(resumed.release.is_some());
+    let built = run(&executor, &modules).await?;
+    assert!(built.release.is_some());
+    assert!(built.held.is_empty(), "{:?}", built.held);
     assert_eq!(index(&owner).await?, Some(true));
     assert!(newest_numbered(&t).await?);
+    let moved: Vec<i64> = built.tenants.iter().map(|r| r.tenant.0).collect();
+    assert_eq!(moved, [1, 2], "the run's held tenants moved");
+    assert!(
+        built.holds.is_empty(),
+        "and were released: {:?}",
+        built.holds
+    );
+    // Nothing left: the next run plans and moves nothing.
+    let idle = run(&executor, &modules).await?;
+    assert_eq!((idle.release, idle.ran), (None, 0));
+    assert_eq!(idle.tenants.len(), 0, "nothing moved");
     Ok(())
+}
+
+/// Each hold's tenant and the count its text names, by tenant, checking every one is `ZN-H819`.
+fn held_counts(holds: &[zn_install::Hold]) -> Vec<(i64, u64)> {
+    let mut found: Vec<(i64, u64)> = holds
+        .iter()
+        .filter(|h| h.code == "ZN-H819")
+        .filter_map(|h| {
+            let count = h
+                .message
+                .split("hold ")
+                .nth(1)?
+                .split(' ')
+                .next()?
+                .parse()
+                .ok()?;
+            Some((h.tenant.0, count))
+        })
+        .collect();
+    assert_eq!(found.len(), holds.len(), "{holds:?}");
+    found.sort_unstable();
+    found
 }
 
 #[tokio::test]

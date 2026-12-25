@@ -31,6 +31,11 @@ pub struct Hold {
     pub message: String,
 }
 
+/// The code of a hold for repeated numbers ([`InstallError::NumbersHeld`], docs/decisions.md 7.17
+/// part 4): it never holds back the contract, since the tenant's data moves like any other's, and a
+/// move keeps it until the release serving builds the numbered fields' unique indexes.
+pub(crate) const NUMBERS: &str = "ZN-H819";
+
 /// Whether `e`, failing one tenant's data steps, holds only that tenant: its shipped data or its
 /// recomputed values meet the tenant's own records, or one of its rows alone takes a compute past
 /// the logic deadline (a page of more rows is halved first, never held). Every other error stops
@@ -604,5 +609,14 @@ mod tests {
             "an operator too"
         );
         assert!(Release::new(&over, "r").is_err());
+    }
+    #[test]
+    fn a_hold_for_repeated_numbers_has_its_own_code() {
+        let held = InstallError::NumbersHeld {
+            field: "demo:item.number".to_owned(),
+            count: 2,
+        };
+        assert_eq!(held.code(), NUMBERS);
+        assert!(!holds(&held), "never from a tenant's data steps");
     }
 }

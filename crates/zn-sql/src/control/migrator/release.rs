@@ -346,6 +346,33 @@ pub fn release_numbered_column() -> Result<Vec<DdlOp>, IdentError> {
     }])
 }
 
+// ── a release whose numbered builds were refused | docs/decisions.md 7.17 part 4 ──
+
+/// Marks an expanding release as an older framework's: its numbered indexes not built, its plan the
+/// one without those builds. Guarded, so only the expanding release that recorded them changes.
+const MARK_OLDER: &str = "UPDATE \"zn_schema_release\" SET \"numbered_indexes\" = false, \
+     \"plan_sha256\" = $2::text WHERE \"id\" = $1::int8 AND \"phase\" = 'expanding' \
+     AND \"numbered_indexes\"";
+
+impl Migrator {
+    /// Records the expanding release `id` as one that does not build its installed numbered fields'
+    /// indexes, with `plan_sha256`, the hash of its plan without them, so the run finishes it and a
+    /// contract plans again to that hash, as for a release an older framework left (the rows of
+    /// one tenant refused a build; docs/decisions.md 7.17 part 4). One statement.
+    ///
+    /// # Errors
+    /// `ZN-S321`; `ZN-S322` when no such expanding release recorded its numbered indexes.
+    pub async fn mark_release_older(&self, id: i64, plan_sha256: &str) -> Result<(), DbError> {
+        let params = vec![Value::Int(id), Value::Text(plan_sha256.to_owned())];
+        match execute(&self.client, &stmt(MARK_OLDER, params)).await? {
+            1 => Ok(()),
+            n => Err(DbError::Decode(format!(
+                "marking release {id} as built without its numbered indexes changed {n} rows"
+            ))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -163,6 +163,11 @@ Hardening, third pass, second pull request (2026-12-25, in progress): a numbered
 numbers logs each tenant to fix with its count; holding those tenants so the rest of the fleet goes on is decided and
 built next (decisions 7.17 part 4). Test: `zn-install/tests/numbered.rs`.
 
+Hardening, third pass, holds for repeated numbers (2026-12-25, its own pull request): each tenant whose numbers repeat is
+held with `ZN-H819`, the release is finished without the index and the rest of the fleet upgrades; the next run builds
+it again, and moves and releases the held tenants once it is built (decisions 7.17 part 4 (2)). Test:
+`zn-install/tests/numbered.rs`.
+
 ## Routines
 
 Rules: CLAUDE.md, "Routines". The lead updates the last done and next due columns.

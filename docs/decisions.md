@@ -16292,18 +16292,30 @@ counts, the measured contention, the names of the functions and settings it adde
   with repeats and their counts, by id); `ZN-H819`'s text still names the field and the total only. Test:
   `zn-install/tests/numbered.rs` captures the run's log: one warning each for the three tenants of the
   repeated-numbers test with its count, no number value in any line, the same tenants from the read, and none
-  once they are fixed. (2) Decided, built in its own pull request: such a tenant is held (`zn_tenant_hold`,
-  `ZN-H819`) and the rest of the fleet goes on, as a tenant whose data cannot move is (section 5 "Shipped
-  data"), instead of one tenant's records stopping every tenant's upgrade. The index is one object over every
-  tenant's rows, so a hold alone cannot let it build: the run finishes the release as an older framework's
-  (`numbered_indexes` false, recorded with the hash of its plan without those builds, so a contract plans again
-  to what it recorded, as for a release an older framework left), leaves the held tenants out of the move (a
-  move would release them), and the next run builds the index again; once the numbers are fixed it builds and
-  the held tenants move and are released. Until that pull request the run stops as described above. Reasons:
-  one tenant's old data must not stop the upgrade of every other, the other tenants' numbers stay guarded by
-  their draws as before this index existed, and the run never rewrites a number, so the held tenant's numbers
-  wait for an operator. Not chosen: an index that leaves the held tenants out (its predicate would change with
-  every hold, so each hold would rebuild it), and stopping the run as now (one tenant blocks the fleet).
+  once they are fixed. (2) Built (2026-12-25): such a tenant is held (`zn_tenant_hold`, `ZN-H819`, the text
+  naming the field and that tenant's count, never a value) and the rest of the fleet goes on, as a tenant whose
+  data cannot move is (section 5 "Shipped data"), instead of one tenant's records stopping every tenant's
+  upgrade. The index is one object over every tenant's rows, so a hold alone cannot let it build: the run
+  forgets the held tenants' finished targets, records the expanding release as an older framework's
+  (`numbered_indexes` false and the hash of its plan without those builds, `Migrator::mark_release_older`, one
+  guarded statement; an approval of the old hash carries over to the new one), and resumes it once, which
+  finishes it without the index, so a contract plans again to what it recorded, as for a release an older
+  framework left. Such a hold differs from the others in two ways, both needed so the next run can build again:
+  it never holds back the contract (a later release contracts the one before first, and waiting for these
+  tenants would stop every later run before its build), and a held tenant's data moves like any other's, while
+  the move keeps its hold and records no target for it until the serving release built the index
+  (`Schema::numbered`), so every run visits it. Each later run builds the index again; refused, it holds the
+  tenants again; built, the run moves the held tenants and releases them. When the drop of the index the build
+  left or the count fails, no tenant is known and the run stops with `ZN-H819` as before. Reasons: one tenant's old data
+  must not stop the upgrade of every other, the other tenants' numbers stay guarded by their draws as before
+  this index existed, and the run never rewrites a number, so the held tenant's numbers wait for an operator. Not
+  chosen: an index that leaves the held tenants out (its predicate would change with every hold, so each hold
+  would rebuild it), stopping the run (one tenant blocks the fleet), and leaving the held tenants out of the move
+  with an ordinary hold (decided first, then found to block every later run on the contract). Cost: only on this
+  failure path, one transaction per held tenant and two statements for the release; an idle run sends nothing
+  more. Test: `zn-install/tests/numbered.rs` (the three tenants held with their counts and no value, the release
+  finished without the index, held again by the next run with the held tenants visited but not moved, then
+  built, moved and released once the numbers are fixed, and an idle run after it).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

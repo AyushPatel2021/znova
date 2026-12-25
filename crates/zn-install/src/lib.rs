@@ -326,7 +326,7 @@ impl Executor {
         tenants: &[TenantId],
         options: &Options,
     ) -> Result<Outcome, InstallError> {
-        let (target, retired) = (input.target, input.retired);
+        let target = input.target;
         let (installed, due) = self.first_read(m, options).await?;
         let before =
             Registry::load(target, &installed.catalog()?).map_err(InstallError::Manifests)?;
@@ -337,7 +337,8 @@ impl Executor {
             .collect();
         let (stale, skipped) = Self::stale(m, input, tenants, options).await?;
         // A held tenant never has a finished target, so the holds are among the others. A hold an
-        // operator released still holds its tenant but no longer the contract.
+        // operator released still holds its tenant but no longer the contract, nor does one for
+        // repeated numbers (that tenant's data moves like any other's).
         let found = hold::holds_among(&self.db, &stale).await?;
         let gate = apply::Gate {
             allowed: options.allowed,
@@ -347,7 +348,7 @@ impl Executor {
             retry: options.retry,
             held: found
                 .iter()
-                .filter(|(_, released)| !released)
+                .filter(|(h, released)| !released && h.code != hold::NUMBERS)
                 .map(|(h, _)| h.tenant.0)
                 .collect(),
             relax_wait: options.relax_wait,
@@ -355,13 +356,16 @@ impl Executor {
             relax_sleep: options.relax_sleep.clone(),
             statement: options.partition_statement,
         };
-        let holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
-        let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
+        let mut holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
+        let (schema, numbers) = self.schema_holding(m, input, &gate).await?;
+        // The tenants held for repeated numbers now, so the move keeps them held.
+        holds.retain(|h| !numbers.iter().any(|n| n.tenant == h.tenant));
+        holds.extend(numbers.iter().cloned());
         let partitions = self.tables_ready(m, options, &stale, due).await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
         let todo = if schema.older { &[][..] } else { &stale[..] };
-        let moved = if todo.is_empty() {
+        let mut moved = if todo.is_empty() {
             Moved {
                 reports: Vec::new(),
                 held: Vec::new(),
@@ -397,9 +401,16 @@ impl Executor {
                 clock: recompute::Clock::of(options),
                 audit_body: self.audit_body,
             };
-            self.move_tenants(m, input.key, &context, todo, holds)
+            self.move_tenants(m, input.key, &context, todo, (holds, schema.numbered))
                 .await?
         };
+        // The tenants this run held for repeated numbers, also those it did not move.
+        for h in numbers {
+            if !moved.holds.iter().any(|o| o.tenant == h.tenant) {
+                moved.holds.push(h.clone());
+            }
+            moved.held.push(h);
+        }
         Ok(Outcome {
             state: schema.state,
             dev: schema.dev,
@@ -422,14 +433,15 @@ impl Executor {
     /// first, so a tenant this run stops part way, or holds, is never skipped by a later run; the
     /// tenants moved in full are recorded with `key` in one statement at the end, also when a later
     /// tenant stops the run (a record lost to a crash only moves that tenant again). `holds` are the
-    /// holds among `todo` before.
+    /// holds among `todo` before; `numbered`, whether the serving release built the numbered
+    /// fields' unique indexes ([`apply::Schema::numbered`]).
     async fn move_tenants(
         &self,
         m: &Migrator,
         key: &str,
         context: &tenant::Context<'_>,
         todo: &[TenantId],
-        holds: Vec<Hold>,
+        (holds, numbered): (Vec<Hold>, bool),
     ) -> Result<Moved, InstallError> {
         m.forget_synced(todo).await.map_err(InstallError::db(
             "forgetting the targets of the tenants to move",
@@ -441,7 +453,9 @@ impl Executor {
             held: Vec::new(),
             holds: Vec::new(),
         };
-        let walked = self.walk(context, todo, &mut before, &mut moved).await;
+        let walked = self
+            .walk(context, (todo, numbered), &mut before, &mut moved)
+            .await;
         let done: Vec<TenantId> = moved.reports.iter().map(|r| r.tenant).collect();
         let marked = m.mark_synced(&done, key).await;
         walked?;
@@ -451,10 +465,12 @@ impl Executor {
     }
 
     /// The walk of [`Executor::move_tenants`]: each tenant's data half, then its release or its hold.
+    /// A tenant held for repeated numbers stays held, its target not recorded (so every run visits
+    /// it), until `numbered`.
     async fn walk(
         &self,
         context: &tenant::Context<'_>,
-        todo: &[TenantId],
+        (todo, numbered): (&[TenantId], bool),
         before: &mut HashMap<TenantId, Hold>,
         moved: &mut Moved,
     ) -> Result<(), InstallError> {
@@ -478,6 +494,13 @@ impl Executor {
                         cancels = p.cancels,
                         "tenant data steps done"
                     );
+                    if !numbered && before.get(&tenant).is_some_and(|h| h.code == hold::NUMBERS) {
+                        tracing::info!(
+                            tenant = tenant.0,
+                            "tenant still held: its numbers repeat until a run builds the index"
+                        );
+                        continue;
+                    }
                     if hold::release(&self.db, tenant).await? {
                         tracing::info!(tenant = tenant.0, "tenant released");
                     }
@@ -620,6 +643,50 @@ impl Executor {
             "tenant hold released by an operator; the next install run moves it"
         );
         Ok(released)
+    }
+
+    // ── repeated numbers hold their tenants (docs/decisions.md 7.17 part 4) ──
+
+    /// [`apply::schema`]; when the rows of some tenants refuse a numbered field's unique index,
+    /// each of them is held (`ZN-H819`, [`InstallError::NumbersHeld`]) and its finished target
+    /// forgotten, so every later run visits it, and the release is finished without the index
+    /// ([`apply::without_numbered`]; an approval of its plan carries over to the plan without the
+    /// builds), so one tenant's records never stop the others' upgrade; the next run builds it
+    /// again. Returns the holds it wrote; without a tenant to hold (the count failed) the run stops
+    /// with `ZN-H819`.
+    async fn schema_holding(
+        &self,
+        m: &Migrator,
+        input: &Input<'_>,
+        gate: &apply::Gate,
+    ) -> Result<(apply::Schema, Vec<Hold>), InstallError> {
+        let (target, retired) = (input.target, input.retired);
+        let first = apply::schema(m, target, retired, &self.app_role, gate).await;
+        let (field, tenants) = match first {
+            Err(InstallError::NumberedDuplicates { field, tenants, .. }) if !tenants.is_empty() => {
+                (field, tenants)
+            }
+            other => return other.map(|s| (s, Vec::new())),
+        };
+        let mut held = Vec::with_capacity(tenants.len());
+        for (tenant, count) in tenants {
+            let why = InstallError::NumbersHeld {
+                field: field.clone(),
+                count,
+            };
+            held.push(hold::hold(&self.db, TenantId(tenant), &why).await?);
+        }
+        let ids: Vec<TenantId> = held.iter().map(|h| h.tenant).collect();
+        m.forget_synced(&ids).await.map_err(InstallError::db(
+            "forgetting the targets of the tenants held for repeated numbers",
+        ))?;
+        let (was, now) = apply::without_numbered(m, target, retired, &self.app_role).await?;
+        let mut gate = gate.clone();
+        if gate.approved.as_deref() == Some(was.as_str()) {
+            gate.approved = Some(now);
+        }
+        let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
+        Ok((schema, held))
     }
 }
 

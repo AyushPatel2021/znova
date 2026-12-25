@@ -139,6 +139,10 @@ pub struct Schema {
     /// The target is an older release of the installed modules (a rolling deploy restarting an older
     /// process): nothing was planned or applied, and the per-tenant steps are skipped.
     pub older: bool,
+    /// The release serving after this run built the installed numbered fields' unique indexes
+    /// (docs/decisions.md 7.17 part 4): until one does, a tenant held for repeated numbers stays held.
+    /// A release this run recorded builds them; a resumed one did as it recorded.
+    pub numbered: bool,
 }
 
 /// The approval rules and the shape of the run.
@@ -293,8 +297,7 @@ pub(crate) async fn schema(
         .await
         .map_err(InstallError::db("reading the dev flag"))?;
     let (r, mark) = releases_marked(m).await?;
-    let newest = newest(&r);
-    let view = View::new(gate, mark);
+    let (newest, view) = (newest(&r), View::new(gate, mark));
     let state = r.state.clone();
     let mut out = Schema {
         state: state.clone(),
@@ -305,6 +308,7 @@ pub(crate) async fn schema(
         contracted: None,
         ran: 0,
         older: false,
+        numbered: r.numbered.settled,
     };
     if serves_as_is(&r, &state, target, gate)? {
         out.older = true;
@@ -384,7 +388,7 @@ pub(crate) async fn schema(
     };
     relax(m, &plan, id, &view, gate).await?;
     out.ran += run(m, &plan, Phase::Expand, gate).await?;
-    out.release = Some(id);
+    (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
     if gate.contract && gate.held.is_empty() {
         set_phase(m, id, ReleasePhase::Expanded).await?;
         out.ran += run(m, &plan, Phase::Contract, gate).await?;
@@ -1011,8 +1015,9 @@ const UNIQUE_VIOLATION: &str = "23505";
 /// A numbered field's unique index whose build its rows refused (`23505`): the `INVALID` index
 /// the build left is dropped (a failure there is logged; the next run drops it before it builds
 /// again), the numbers held more than once are counted tenant by tenant (each tenant with repeats
-/// logged with its count), and the run stops with `ZN-H819`, which names the field and the count,
-/// never a value or a tenant (docs/decisions.md 7.17 part 4, #573).
+/// logged with its count), and the answer is `ZN-H819`, which names the field and the count, never a
+/// value or a tenant, and carries the tenants to hold (docs/decisions.md 7.17 part 4, #573): none
+/// when the drop or the count failed, since a release finished without the index needs it gone.
 async fn numbers_repeat(
     m: &Migrator,
     step: &Step,
@@ -1022,10 +1027,14 @@ async fn numbers_repeat(
     let drop = DdlOp::DropIndex {
         name: index.index.name.clone(),
     };
-    if let Err(error) = m.apply_op(&drop).await {
-        tracing::warn!(step = %step.note(), %error, "dropping the index a failed build left");
-    }
-    let count = match m.numbered_duplicates(index, statement).await {
+    let dropped = match m.apply_op(&drop).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(step = %step.note(), %error, "dropping the index a failed build left");
+            false
+        }
+    };
+    let (count, tenants) = match m.numbered_duplicates(index, statement).await {
         Ok(repeated) => {
             // The operator's list of tenants to fix: a tenant id and a count, never a value.
             for (tenant, count) in &repeated {
@@ -1036,17 +1045,51 @@ async fn numbers_repeat(
                     "a tenant's records hold numbers more than once; the field's unique index cannot be built"
                 );
             }
-            Some(repeated.iter().map(|(_, n)| n).sum())
+            let count = Some(repeated.iter().map(|(_, n)| n).sum());
+            (count, if dropped { repeated } else { Vec::new() })
         }
         Err(error) => {
             tracing::warn!(step = %step.note(), %error, "counting the numbers held twice");
-            None
+            (None, Vec::new())
         }
     };
     InstallError::NumberedDuplicates {
         field: step.subject.clone(),
         count,
+        tenants,
     }
+}
+
+/// After the rows of some tenants refused a numbered field's unique index (the executor held them):
+/// records the expanding release as one that does not build the installed numbered fields'
+/// indexes, with the hash of its plan without them, so the next [`schema`] finishes it as a release
+/// an older framework left and a contract plans again to that hash; the next run builds them again
+/// (docs/decisions.md 7.17 part 4). Returns the hash it replaced and the one it recorded. Two
+/// statements: the releases read, then the mark.
+///
+/// # Errors
+/// `ZN-M079` without an expanding release; the plan's errors; `ZN-M080`.
+pub(crate) async fn without_numbered(
+    m: &Migrator,
+    target: &[Manifest],
+    retired: &Retired,
+    app_role: &AppRole,
+) -> Result<(String, String), InstallError> {
+    let mut r = releases(m).await?;
+    let Some((id, recorded, _)) = r.expanding.clone() else {
+        return Err(InstallError::Record(
+            "no expanding release to finish without its numbered indexes".to_owned(),
+        ));
+    };
+    r.numbered.expanding = false;
+    let (plan, _) = plan_toward(&r, target, retired, app_role)?;
+    let sha = plan_sha256(&plan);
+    m.mark_release_older(id, &sha)
+        .await
+        .map_err(InstallError::db(
+            "recording the release without its numbered indexes",
+        ))?;
+    Ok((recorded, sha))
 }
 
 #[cfg(test)]
