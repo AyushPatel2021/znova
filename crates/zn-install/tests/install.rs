@@ -677,3 +677,70 @@ async fn a_version_too_long_to_record_is_refused_before_any_ddl() -> Result {
     )
     .await
 }
+
+// ── held tenants outside a run | docs/decisions.md 5 "A hold holds back the contract" (#672) ──
+
+/// The same target on a database from before path indexes, with release 1 still to contract: the
+/// plan changes an index, so the run would contract release 1 first. With T1 held, a run for T2
+/// alone is refused with `ZN-M091` naming T1 as a run for both is, nothing applied; once the hold
+/// is released the run for T2 contracts release 1 and builds the index, and T1 stays held.
+#[tokio::test]
+async fn a_run_for_some_tenants_never_contracts_past_a_tenant_held_outside_it() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let modules = shop_sorted(&path, Shop::V1, true)?;
+    run(&executor, &modules).await?;
+    recorded_before_path_indexes(&t, &modules).await?;
+    insert(
+        t.db(),
+        T1,
+        "zn_tenant_hold",
+        &["code", "message"],
+        vec![vec![
+            Some(txt("ZN-M130")),
+            Some(txt("ZN-M130: held by the test")),
+        ]],
+    )
+    .await?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    // A held tenant never has a finished target.
+    m.forget_synced(&[T1]).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let held_back =
+        |refused: std::result::Result<zn_install::Outcome, zn_install::InstallError>| match refused
+        {
+            Err(zn_install::InstallError::ContractHeld { release, tenants }) => {
+                Some((release, tenants))
+            }
+            _ => None,
+        };
+    let options = zn_install::Options::default();
+    for tenants in [&[T2][..], &[T1, T2][..]] {
+        let refused = executor.run(&modules, tenants, &options).await;
+        assert_eq!(held_back(refused), Some((1, vec![T1.0])), "{tenants:?}");
+        assert!(
+            !exists(&owner, "shop_item__price__px").await?,
+            "nothing applied"
+        );
+        let latest = m.latest_releases(1).await?;
+        assert_eq!(
+            latest.first().map(|r| (r.id, r.phase)),
+            Some((1, ReleasePhase::Expanded))
+        );
+    }
+
+    // Released: the run for T2 contracts release 1 and builds the index; T1 is still held.
+    let release = zn_install::Release::new("ops on test-host", "fixed by hand")?;
+    executor.release_hold(T1, &release).await?;
+    let moved = executor.run(&modules, &[T2], &options).await?;
+    assert_eq!(moved.contracted, Some(1));
+    assert!(valid_px(&owner).await?);
+    assert_eq!(moved.state.path_indexes, Some(price_index()));
+    let held = zn_install::held(t.db(), &[T1, T2]).await?;
+    assert_eq!(
+        held.iter().map(|h| h.tenant).collect::<Vec<_>>(),
+        [T1],
+        "still refused until a run moves it"
+    );
+    Ok(())
+}

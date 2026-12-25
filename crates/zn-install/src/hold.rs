@@ -82,32 +82,19 @@ struct Row {
 /// The transaction's tenant's hold row; with `lock`, locked until the transaction ends (`FOR NO
 /// KEY UPDATE`), so a release decides on the row it then writes.
 async fn read(tx: &Tx, n: &HoldNames, lock: bool) -> Result<Option<Row>, InstallError> {
-    let q = Select {
-        tenant: tx.tenant(),
-        from: from(n),
-        columns: vec![
-            col(n, &n.id),
-            col(n, &n.code),
-            col(n, &n.message),
-            col(n, &n.held_at),
-            col(n, &n.released_at),
-        ],
-        filter: Cond::Cmp {
-            col: col(n, &n.tenant),
-            op: CmpOp::Eq,
-            value: Value::Int(tx.tenant().0),
-        },
-        order: vec![],
-        limit: Some(1),
-        offset: None,
-    };
+    let q = row_select(n, tx.tenant());
     let read = if lock {
         tx.select_for_update(&q).await
     } else {
         tx.select(&q).await
     };
     let rows = read.map_err(InstallError::db("reading the tenant's hold"))?;
-    let Some(row) = rows.into_iter().next() else {
+    decode(rows.into_iter().next())
+}
+
+/// A hold row as [`row_select`] reads it, if there is one.
+fn decode(row: Option<zn_sql::Row>) -> Result<Option<Row>, InstallError> {
+    let Some(row) = row else {
         return Ok(None);
     };
     match row.as_slice() {
@@ -574,8 +561,8 @@ pub(crate) async fn hold_numbers(
 /// (`ZN-H819`, released or not), and those under an unreleased hold of any other code. Every held
 /// tenant of the database is listed through the cross-tenant listing (tenant ids only, one
 /// statement per page of [`zn_sql::across::MAX_HELD_LIMIT`]) and the hold of each one outside
-/// `known` is read as that tenant (`BEGIN`, the read, `ROLLBACK`), so the cost follows the number
-/// of held tenants outside `known`, never the number of tenants.
+/// `known` is read as that tenant in one statement that sets the tenant itself ([`read_alone`]),
+/// so the cost follows the number of held tenants outside `known`, never the number of tenants.
 ///
 /// # Errors
 /// `ZN-M080` for a database error, `ZN-M079` for a row this crate did not write.
@@ -590,11 +577,7 @@ pub(crate) async fn held_beyond(db: &Db, known: &[TenantId]) -> Result<Beyond, I
     let n = names()?;
     let mut out = Beyond::default();
     for tenant in others {
-        let step = "reading the tenant's hold";
-        let tx = db.begin(tenant).await.map_err(InstallError::db(step))?;
-        let row = read(&tx, &n, false).await;
-        tx.rollback().await.map_err(InstallError::db(step))?;
-        match row? {
+        match read_alone(db, &n, tenant).await? {
             Some(r) if r.code == NUMBERS => out.numbers.push(tenant.0),
             Some(r) if r.released_at.is_none() => out.held.push(tenant.0),
             _ => {}
@@ -610,6 +593,99 @@ pub(crate) struct Beyond {
     pub numbers: Vec<i64>,
     /// Under an unreleased hold of any other code.
     pub held: Vec<i64>,
+}
+
+// ── the holds that hold back a contract | docs/decisions.md 5 "A hold holds back the contract" (#672) ──
+
+/// The select of `tenant`'s hold row (at most one: the table is keyed by its tenant).
+fn row_select(n: &HoldNames, tenant: TenantId) -> Select {
+    Select {
+        tenant,
+        from: from(n),
+        columns: vec![
+            col(n, &n.id),
+            col(n, &n.code),
+            col(n, &n.message),
+            col(n, &n.held_at),
+            col(n, &n.released_at),
+        ],
+        filter: Cond::Cmp {
+            col: col(n, &n.tenant),
+            op: CmpOp::Eq,
+            value: Value::Int(tenant.0),
+        },
+        order: vec![],
+        limit: Some(1),
+        offset: None,
+    }
+}
+
+/// `tenant`'s hold row in one statement that sets the tenant itself (row-level security scopes
+/// it; one round trip, no transaction to open and end).
+async fn read_alone(db: &Db, n: &HoldNames, tenant: TenantId) -> Result<Option<Row>, InstallError> {
+    let rows = db
+        .select(&row_select(n, tenant))
+        .await
+        .map_err(InstallError::db("reading the tenant's hold"))?;
+    decode(rows.into_iter().next())
+}
+
+/// The tenants whose holds hold back a contract (docs/decisions.md 5 "A hold holds back the
+/// contract"): every tenant under an unreleased hold of a code other than repeated numbers, the
+/// run's own and every other one. The run's own are known when the run starts (its walk needs
+/// them); the others are read at most once, and only by a run that would contract
+/// ([`ContractHolds::every`]), so a run for a few tenants (a tenant created) never contracts past
+/// a tenant held outside it, and a run that would not contract reads nothing more.
+pub(crate) struct ContractHolds<'a> {
+    db: &'a Db,
+    /// The run's tenants, whose holds are in `held` already.
+    run: &'a [TenantId],
+    /// The tenants known to hold back a contract, by id: the run's, then the others once read.
+    held: Vec<i64>,
+    /// Whether the tenants outside the run were read.
+    outside: bool,
+}
+
+impl<'a> ContractHolds<'a> {
+    /// `held`, the run's tenants (`run`) that hold back a contract; `outside`, the others when the
+    /// run read them already (the numbered fields' indexes unbuilt, [`held_beyond`]).
+    pub(crate) fn new(
+        db: &'a Db,
+        run: &'a [TenantId],
+        held: Vec<i64>,
+        outside: Option<Vec<i64>>,
+    ) -> Self {
+        let read = outside.is_some();
+        let mut held = held;
+        held.extend(outside.unwrap_or_default());
+        Self {
+            db,
+            run,
+            held,
+            outside: read,
+        }
+    }
+
+    /// The tenants known so far to hold back a contract, without a read: the run's own, and the
+    /// others when they were read.
+    pub(crate) fn known(&self) -> &[i64] {
+        &self.held
+    }
+
+    /// Every tenant that holds back a contract, the ones outside the run read on the first call:
+    /// one listing statement per page of [`zn_sql::across::MAX_HELD_LIMIT`] held tenants of the
+    /// database, then one statement per held tenant outside the run ([`held_beyond`]).
+    ///
+    /// # Errors
+    /// `ZN-M080` for a database error, `ZN-M079` for a row this crate did not write.
+    pub(crate) async fn every(&mut self) -> Result<&[i64], InstallError> {
+        if !self.outside {
+            let beyond = held_beyond(self.db, self.run).await?;
+            self.held.extend(beyond.held);
+            self.outside = true;
+        }
+        Ok(&self.held)
+    }
 }
 
 #[cfg(test)]
