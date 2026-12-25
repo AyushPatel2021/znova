@@ -18,7 +18,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
-  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, and the read each kind needs.
+  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout.
   - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
@@ -5439,8 +5439,8 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   never by rewriting one attribute that would drop another module's additions. A part view that is not listed is
   still offered in the screen's part menu; listing only decides what is open at first.
 - Each user's layout is saved on top: which parts are open, where they are docked and how large, and the main
-  view's columns (with their widths) and sort as the user changed them, and per device card rows or the table (4.2
-  part 8). It is stored per screen (keyed by the main view's name) in the
+  view's columns (with their widths) and sort as the user changed them, per device card rows or the table (4.2
+  part 8), each kind's own state and the view each app screen opens in (4.2 part 10). It is stored per screen (keyed by the main view's name) in the
   user's preference record, `base:user_preference.panes`, which already exists for this (docs/design.md
   "Workspace"). The client reaches it through a layout store contract that base provides, so the framework client
   names no module (rule 5). The preference record is read once per session (the home screen needs it for the dock
@@ -5879,7 +5879,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
   `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
   characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
   term; at most `SORT_TERMS_PER_SCREEN` 32, the default of `ZN_ORDER_TERMS`, so a stored sort is one a read accepts,
-  and no field twice; base 0.4.1, #632), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
+  and no field twice; base 0.4.1, #632; if an operator lowers `ZN_ORDER_TERMS` below 32, a stored sort longer than
+  the setting is refused by the read with `400 ZN-H412`, and the client treats that answer on a stored sort as stale
+  and reads with the view's own order, so a lowered setting never breaks a screen), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
   none twice) and `devices` (device key, at most `DEVICE_KEY_MAX` 64 letters, digits, `_` or `-`, to `{presentation:
   "cards" | "table", used: "YYYY-MM-DD"}`, at most `DEVICES_PER_SCREEN` 8). The code is the logic check `panes_layout`
   of `base:user_preference`: a write breaking any of it is answered `422 ZN-H422` with the constraint `panes_layout`
@@ -5896,8 +5898,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
   hold a place for ever; it drops entries used 90 days or more before `day`, keeps the eight most recently used with
   the current device always among them, then keeps only what `cleanLayouts` keeps, so what it returns always passes
   the check); the server never drops an entry, so a device's clock is never trusted with deleting data. An unknown key
-  is refused too: the screen parts' layout (4.1 part 2) joins the entry as a new key of the contract with the client
-  that writes it.
+  is refused too: the screen parts' layout (4.1 part 2), each kind's own state and the screen's pick entry (part 10)
+  join the contract as new keys with the client that writes them.
 - No read changes: widths and presentation cost no request (the layout is read once per session), and card rows
   read the fields of the table.
 
@@ -5914,9 +5916,131 @@ lists what the backend has and what is missing, each piece to get its own issue.
   (statement timeout, in-flight share through `zn-fair`) for every aggregate read, not only insights; the map's
   location kind, spatial index, cell grouping and self-hosted tiles and geocoding (after the first customer); board
   lanes (part 3 "Board lanes": the lane key page and the cells with their heads on part 6's two-axis page, after the
-  grouped records read and the pivot read) and the board view's declared grouping and order as indexed paths.
+  grouped records read and the pivot read) and the board view's declared grouping and order as indexed paths; each
+  kind's own state and the screen's pick in the layout (part 10: the view defaults first, the layout keys with the
+  client).
 - Nothing open: board lanes (part 3 "Board lanes", #609) and the calendar's colours (part 4, #610) were decided on
   2026-12-25. The colours are client work over reads already listed.
+
+**10. Each kind's own state in the layout** (lead under autopilot, 2026-12-25, #627).
+
+Switching kinds brings back each kind's own setup without a saved view: a calendar opens in the mode the user left,
+a chart in its type with its measures, a timeline at its zoom, a pivot with its measures, and a screen in the view the
+user last picked (4.3 part 6). All of it is kept in the user's layout (4.1 part 2, part 8 above) beside the columns
+and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are reserved for `zn check` in
+`docs/error-codes.md` (`ZN-E515` and `ZN-E516` named); the layout's write needs no new code.
+
+- **Where it lives.** The layout keeps one entry per main view, keyed by the view's name (part 8), and a view has
+  exactly one kind, so a kind's state is a key of its view's entry: two views of one kind keep two setups, and
+  switching from the list to the calendar reads the calendar view's entry. An entry holds at most one kind key
+  (`chart`, `calendar`, `timeline` or `pivot`), the one of its own view's kind; with part 8's four keys an entry has
+  at most five keys today (4.1 part 2's parts layout joins later as one more).
+- **What persists.**
+  - `chart`: `{type?, measures?}`, at least one of the two. `type` is the chart type the user picked, a name of the
+    identifier form (`[a-z][a-z0-9_]*`) of at most `CHART_TYPE_MAX` (32) characters. The client draws `bar`, `line`
+    and `pie` (part 5) to start with. A type is a name, not a closed list, so a type the client registers later
+    changes no contract; mode and zoom below are closed because each value is a different read.
+  - `calendar`: `{mode}`, one of `month`, `week`, `day` (part 4's windows).
+  - `timeline`: `{zoom}`, one of `day`, `week`, `month`, `quarter`, `year`: the span of time one screen width shows,
+    in the bucket words of 4.1 part 1; it sets the window of part 3's read.
+  - `pivot`: `{measures}`.
+  - A measure list (a chart's and a pivot's): 1 to `MEASURES_PER_SCREEN` (8, the default of `ZN_GROUP_TERMS`, so a
+    stored set is one the group route accepts, as part 8 does for the sort) terms in the order shown, each the group
+    route's measure term `{agg, field?}`: `agg` one of `count`, `sum`, `avg`, `min`, `max`; `field` a field name (a
+    field path without a dot, at most `FIELD_PATH_MAX` characters), required unless `agg` is `count`; no term twice
+    (the same `agg` and `field`). The term itself is stored, never a label or a position, so a stored measure keeps
+    its meaning when the view reorders or relabels what it declares. A stored measure never widens what a user can
+    aggregate: the group route checks read permission on its field for the caller at every read (rule 9), as for
+    the view's own measures. If an operator lowers `ZN_GROUP_TERMS` below 8, a stored set longer than the setting is
+    refused by the group route with `400 ZN-H412`: the client treats that answer on a stored set as stale, like an
+    undeclared measure, and reads with the view's default measures, so a lowered setting never breaks a screen.
+- **What does not persist.** The pivot's axes and every grouping: they are the search bar's grouping (part 2), kept
+  by saved views, never by the layout. Which headers a pivot or a grouped list has expanded: the session's, in
+  memory. The date a calendar or a timeline shows, by this **anchor rule**: a calendar or a timeline opens on the
+  window holding today in the user's time zone (7.20), in the stored mode or zoom; the window the user moves to is
+  kept in memory for the session, so switching kinds and back returns to it, and it is never written. Reason: a
+  stored date is stale the next day, a calendar opened weeks later on an old week surprises, and saving every move
+  would turn browsing into writes. Where a week starts follows the `week` bucket's rule (4.1 part 1), not decided
+  here.
+- **The view a screen opens in** (4.3 part 6). A screen of an app keeps the view the user last picked in a pick entry
+  of the same `panes` map. Its key is the app's id and the screen's name joined by `/`: `<module>:<app>/<screen>`,
+  the identifier form on each side, at most `PICK_KEY_MAX` (192) characters (a 64-byte module name and an app and a
+  screen name of at most 63 bytes each, 4.3 part 3, with their separators). Its value is `{view}`, a view name of part 8's form and bound. The `/` sets a pick key
+  apart from a view key, so the check tells the two kinds of entry apart by the key alone. The key holds the screen's
+  name, not its path segment, so a changed segment (4.3 part 3) keeps the pick. A pick names a view, not a kind,
+  because a screen may offer two views of one kind (part 1). One pick per screen for every device: the kind is what
+  the user chose to see, and part 8's presentation already fits a list to each device. The client writes a pick only
+  when the user picks a view; a screen without one opens in its first view (4.3 part 6).
+- **Defaults, when an entry has no key for its kind.** A view may declare its own on its root, like `group-by`
+  (part 2): `<calendar-view mode="week">`, `<timeline-view zoom="week">`, `<chart-view type="line">`. Without one a
+  calendar opens in `month`, a timeline at `month` and a chart as `bar`. The measures a chart or a pivot offers are
+  the ones its view declares (parts 5 and 6), each a group route measure term; the view marks the ones shown by
+  default (at most `MEASURES_PER_SCREEN`), its first measure when it marks none. The syntax lands with views in the
+  manifest (part 9); `zn check` refuses a malformed default (`ZN-E515`) or a malformed measure declaration
+  (`ZN-E516`).
+- **Bounds and the refusal** (rule 18). Each bound above is a named constant of the contract
+  (`modules/base/lib/layout.ts`) and is checked by the logic check `panes_layout`, as part 8 says. A write that
+  breaks one (a mode outside its three, a zoom outside its five, a type over 32 characters or outside the identifier
+  form, an empty measure list or a ninth measure, a repeated measure, a measure without a field where it needs one,
+  an unknown key at any level, two kind keys in one entry, a pick key over 192 characters or of another form, a pick
+  without a view name or with another key) is answered `422 ZN-H422` with the constraint `panes_layout` and a message
+  naming the first thing wrong, and the whole write rolls back; nothing is cut. No new error code: the layout's one
+  refusal already names what is wrong. The number of entries, view or pick, keeps part 8's rule: no bound of its
+  own, one write's `ZN_BODY_LIMIT_BYTES` bounds it.
+- **A stale value is ignored on read and dropped on the next write.** The check proves shapes, never meaning: it
+  cannot know which views, screens, measures or chart types exist. Meaning is the client's, from the screen index
+  (4.1 part 3, built per module set, never per user) and its own registries. On read the client ignores, never shows
+  as an error: the entry of a view the module set no longer has; a kind key that is not its view's kind (a module
+  changed a view's kind and kept its name); a chart type it does not draw (the view's default type then); a measure
+  the view no longer declares, the rest kept in order (none left means the view's default measures); a pick for a
+  screen that is gone, or naming a view the screen no longer offers (the screen's first view then). Every write of
+  the layout replaces the whole value (part 8), and the client writes it without those values, so a stale value lasts
+  until the user next changes any part of their layout and never longer. One case is accepted: right after a release,
+  a tab still running the older client can drop what only the newer one knows (a new view's entry, a new chart type);
+  the loss is one preference, picked again, never an error or a refusal. A value that breaks the contract (a key this
+  client's base does not know) is left out by `cleanLayouts` as part 8 says, and its entry is written fresh.
+- **Existing rows and the version.** Every new key is optional, so a value stored before (base 0.4.1 and earlier)
+  keeps the contract as it is and reads as the defaults above. The check only widens: new optional keys and one new
+  entry form, and the one-kind-key rule cannot fail on a value with no kind key, so no stored value turns invalid.
+  Nothing is migrated and no field or table changes (`schema.lock.json` stays as it is); the upgrade gate (RO2) has no
+  value change to record. Each build raises base's minor version (the contract widens), updates the `panes` help
+  text and ships in the module set with the client that writes the keys, so the client and the check always come from
+  one base (the client imports `layout.ts`, part 8).
+- **Round trips** (rule 17): none added. The layout comes with the preference record, read once per session (4.1
+  part 2), so opening a view or a screen reads nothing for its state. A pick, a mode, a zoom, a type or a measure
+  change marks the layout changed, and the client's save sends it in the preference record's one write, batched after
+  the user stops changing it, never one write per click; that write's statement count in `roundtrips.rs` stays the
+  same. The reads each state chooses are the ones already decided (part 4's `search` or grouped read per mode, part
+  3's window, part 5's group route and pie order, part 6's measures), so no state changes a read's count. The check
+  costs the one sandbox call per write it costs today, linear in the value, under the body limit and the logic call's
+  deadline (2.1).
+- **Tests**, when built: `layout.test.ts` at every bound (8 measures pass and 9 are refused; a type of 32 characters
+  passes and 33 is refused; a pick key of 192 characters passes and 193 is refused; each closed set's values pass and
+  one outside is refused; two kind keys refused; a pick with a second key refused; `count` without a field passes and
+  `sum` without one is refused; a repeated measure and an empty list refused), a stored value without any new key
+  passing unchanged, `cleanLayouts` keeping entries with the new keys, and `user_preference.test.ts` through the
+  check itself; on the client, `zn ui` tests: switching kinds and back restores each setup, a calendar opened on a
+  later day shows today's window, a stale measure and a stale pick are ignored and gone after the next
+  write, and a user with no layout opens the defaults.
+- **Build steps.** Part 8 adds a key to the contract only with the client that writes it, so no key exists that
+  nothing writes; what can land before the client is the authoring half.
+  1. Before the client, once views are in the manifest (part 9): the view root defaults (`mode`, `zoom`, `type`) and
+     the declared measures with their default marks in the SDK and `zn check`, with `ZN-E515` and `ZN-E516` and
+     their rows. Nothing writes the layout here.
+  2. With the client's kind switcher (4.3 build step 4): the pick entry in `layout.ts` with `PICK_KEY_MAX`, the
+     client's reading, writing and cleaning of it, its tests and a base minor bump.
+  3. With each kind's client view: that kind's key in `layout.ts` with its constants and tests, the client code that
+     reads, writes and cleans it, and a base minor bump (one bump for kinds that land together). Each of these pull
+     requests updates part 8's "As built" paragraph and the `panes` help text.
+- **Section 12 concepts** for this part. Apply: caching (the state rides the preference record read once per session;
+  no server cache; staleness is the session's, so a change made on another device shows at the next session);
+  monitoring (no new route; the preference write keeps its statement count in `roundtrips.rs`). Do not apply:
+  database index and read replicas (no new read: a few keys inside one row's value); SQL transactions, idempotency
+  key and saga (the existing write replaces the whole value, so a repeat is harmless); rate limiting (an ordinary
+  record write under the existing fair share); load balancer, sharding, consistent hashing, CDN and API gateway (no
+  new route or placement); message queue, pub/sub, stream processing and WebSockets (nothing asynchronous); circuit
+  breaker (no outbound call); search index, object storage, Bloom filter, NoSQL, CAP, replication and leader election
+  (no new store).
 
 **Section 12 concepts.** Apply: database index (the timeline's and calendar's date fields as declared paths, a board
 view's declared grouping and order as one, a spatial index led by `tenant_id` for the map; group keys and per-group
@@ -6018,8 +6142,10 @@ the kinds its code defines), 3 "Cells and id ranges" and rule 9, and re-decides 
   once in zn-engine's check and once in the SDK's address parser, kept equal by a zn-engine test that reads the SDK
   file (the precedent of `RECORD_MEMBERS`, 4 "Names"); zn-server's roots are a constant a test keeps inside it.
 - Defaults: an app's segment is its name (the part after `<module>:`) and a screen's segment its name, each with `_`
-  turned into `-`. App and screen names are `snake_case` words (`[a-z][a-z0-9]*(_[a-z0-9]+)*`), so a default always
-  fits the grammar, except past 32 bytes, which is a finding: declare a shorter `path`.
+  turned into `-`. App and screen names are `snake_case` words (`[a-z][a-z0-9]*(_[a-z0-9]+)*`) of at most 63 bytes,
+  the identifier rule's length (4 "Names"), so a layout key naming them stays bounded (4.2 part 10's `PICK_KEY_MAX`);
+  a longer name is `ZN-E510`. A default always fits the grammar, except past 32 bytes, which is a finding: declare a
+  shorter `path`.
 - Unique: an app's segment among every app of the module set (the first segment alone names the app), a screen's
   segment among the screens of its app, those other modules add included (part 4); former segments count with the
   current ones. A clash is an error of `zn check` over the modules it is given (`ZN-E511`, `ZN-E512`), and the
@@ -6082,10 +6208,10 @@ screens (name, segment, former segments, model, views with their kinds, form vie
 **6. The two open choices.**
 
 - **The kind a screen path opens.** The address names no kind. A screen path opens the view the user last chose on
-  that screen, kept in the user's layout (4.1 part 2) as one entry keyed by app and screen name and holding the
-  view's name; else the screen's first view (the first in `views`, else the list view). An entry naming a view gone
-  after an upgrade is ignored, as 4.1 part 2 already says for parts and columns, so the default applies; the entry
-  sits under the layout store's existing limits. Reason: the kind is kept out of the address like the filter, the
+  that screen, kept in the user's layout (4.1 part 2) as one pick entry keyed by app and screen name and holding the
+  view's name (4.2 part 10 gives its key, `<module>:<app>/<screen>`, and its bound, `PICK_KEY_MAX`); else the
+  screen's first view (the first in `views`, else the list view). An entry naming a view gone after an upgrade is
+  ignored and dropped on the next layout write (4.2 part 10), so the default applies. Reason: the kind is kept out of the address like the filter, the
   sort and the grouping, and those already come from the user's layout; one rule for everything that is not in the
   address is the simplest to predict, costs no read (the layout is read once per session) and opens a screen the
   way that user left it. A link shared with someone else opens in their own kind, as it opens with their own
@@ -6142,7 +6268,8 @@ screens (name, segment, former segments, model, views with their kinds, form vie
 **9. Codes** (`zn check`, reserved in `docs/error-codes.md`; each build pull request adds its rows).
 
 - `ZN-E510`: a malformed segment of an app or a screen: outside the grammar, over 32 bytes (a default from a long
-  name too), a reserved app segment, or more than 8 former segments.
+  name too), a reserved app segment, or more than 8 former segments; or an app or screen name outside `snake_case`
+  or over 63 bytes (part 3).
 - `ZN-E511`: two apps of the module set share a segment, current or former.
 - `ZN-E512`: two screens of one app share a name or a segment (current or former), the screens other modules add
   included.
@@ -6172,8 +6299,8 @@ screens (name, segment, former segments, model, views with their kinds, form vie
    defaults, `ZN-E510`-`ZN-E514`, the reserved list on both sides with its test, the same check in the registry
    load. Server and SDK, before the client.
 4. With the client: the screen index carries apps, segments, former segments and each model's home (part 5, part
-   6), built per module set (4.1 build step 4); the client's address parser, its resolution and the kind entry in
-   the layout, with `zn ui` tests: a pasted address, a former segment replaced, `/<app>` replaced, a bad id with no
+   6), built per module set (4.1 build step 4); the client's address parser, its resolution and the pick entry in
+   the layout (4.2 part 10, build step 2), with `zn ui` tests: a pasted address, a former segment replaced, `/<app>` replaced, a bad id with no
    request, a missing and an unreadable record alike, the kind taken from the layout and its fallback.
 5. `views` on a screen, once views are in the manifest (4.2 part 9): the kind order and the form view choice.
 
