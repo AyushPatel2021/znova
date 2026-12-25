@@ -93,14 +93,14 @@ impl Slots {
 
 /// The request of the generic statement `g` (`st`, its rendered text and parameters) on `client`:
 /// the named statement when `slots` holds it (`true`, a hit), else the unnamed one with its prepare
-/// in the same pipeline, the prepared statement kept in `slots` and counted in `prepares`.
+/// in the same pipeline, the prepared statement kept in `slots` and counted in `counter`.
 pub(super) fn request<'c>(
     client: &'c Client,
     slots: &'c Slots,
     g: Generic,
     st: &'c Statement,
     rows: bool,
-    prepares: &'c AtomicU64,
+    counter: &'c AtomicU64,
 ) -> (Request<'c>, bool) {
     if let Some(prepared) = slots.get(g) {
         let request: Request<'c> = Box::pin(async move {
@@ -134,7 +134,7 @@ pub(super) fn request<'c>(
         // next opening wave misses again.
         if let Ok(prepared) = prepared {
             slots.set(g, Some(prepared));
-            prepares.fetch_add(1, Ordering::Relaxed);
+            counter.fetch_add(1, Ordering::Relaxed);
         }
         reply
     });
