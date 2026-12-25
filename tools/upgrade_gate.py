@@ -1268,7 +1268,10 @@ def gate(args: argparse.Namespace) -> int:
 
     phase("the upgrade: the head's roles and migrate (expand only)")
     up.script(head / "dev/initdb/01-roles.sql")
+    old_indexes = indexes(up)
     out = new2.migrate()
+    for line in path_index_lines(old_indexes, indexes(up), before):
+        log(line)
     if out["held"] != [int(tid[held_key])]:
         failures.append(f"upgrade: the new run held {out['held']}, not only the held tenant {tid[held_key]}")
     after = snapshot(up)
@@ -1377,6 +1380,39 @@ def resolve_ids(v, ids):
         got = [resolve_ids(x, ids) for x in v]
         return None if any(g is None for g in got) else got
     return v
+
+
+# ── the indexes the upgrade built (decisions 5 "Indexes for declared paths") ──
+
+# Every index that is not unique, a partitioned table's once, as its parent's: (index, table).
+INDEXES_SQL = """
+SELECT i.relname, t.relname
+FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid
+  JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE n.nspname = 'public' AND NOT x.indisunique AND NOT t.relispartition
+ORDER BY 1
+"""
+# A name too long for Postgres is cut and ends in a hash, so it loses its kind's suffix (zn-engine `physical`).
+CUT_NAME = re.compile(r"(?=.{63}$).*_[0-9a-f]{8}")
+
+
+def indexes(pg: Pg) -> dict[str, str]:
+    return {name: table for name, table in pg.query(INDEXES_SQL)}
+
+
+def path_index_lines(old: dict[str, str], new: dict[str, str], before: dict) -> list[str]:
+    """The log of the path indexes the upgrade's expand built: each with the rows its table held
+    before the upgrade, so a concurrent build over seeded rows shows. A cut name cannot be told from
+    another kind's, so it is listed and marked."""
+    lines = []
+    for name, table in sorted(new.items()):
+        cut = CUT_NAME.fullmatch(name) is not None
+        if name in old or not (name.endswith("__px") or cut):
+            continue
+        rows_before = len(before.get(table, {"rows": {}})["rows"])
+        lines.append(f"  path index built: {name} on {table}, {rows_before} row(s)"
+                     + (" (cut name: may be another kind of index)" if cut else ""))
+    return lines or ["  path index built: none"]
 
 
 # ── the self-test ──
@@ -1620,6 +1656,15 @@ def release_rows(before: dict, after: dict) -> tuple[list[str], list[str]]:
 
 
 def self_test() -> None:
+    cut = "a" * 54 + "_0123abcd"
+    built = path_index_lines({"old__x__px": "old"},
+                             {"old__x__px": "old", "m_a__state__px": "m_a", "m_a__ref__ix": "m_a",
+                              "m_b__n__px": "m_b", cut: "m_a"},
+                             {"m_a": {"rows": {"[1]": {}, "[2]": {}}}})
+    assert built == [f"  path index built: {cut} on m_a, 2 row(s) (cut name: may be another kind of index)",
+                     "  path index built: m_a__state__px on m_a, 2 row(s)",
+                     "  path index built: m_b__n__px on m_b, 0 row(s)"], built
+    assert path_index_lines({"a__px": "a"}, {"a__px": "a"}, {}) == ["  path index built: none"]
     assert triggered([]), "an empty list runs the gate"
     assert triggered(["crates/zn-sql/src/ddl.rs"])
     assert triggered(["crates/zn-install/tests/skip.rs"])

@@ -1611,12 +1611,15 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `with localcontext` of such a `Context`, or `getcontext().traps[...] = True` for both), since the default one
   keeps 28 digits and rounds silently. Defining the context without installing it fails, as does installing it in a
   function nothing in the file calls by name, setting either trap to False, or a file that does not parse or cannot
-  be read. Reachability by name is an approximation and nothing proves every computation runs under the context, so
-  a generator's `Fraction` check stays the backstop. `DECIMAL_CONTEXT_ALLOWED` names a file that needs none, with its reason; a stale entry fails.
+  be read. So do, at their own line, a `clear_traps()` and any other `setcontext` or `localcontext` whose context does
+  not trap both, a bare `localcontext()` among them. Reachability by name is an approximation and nothing proves every
+  computation runs under the context, so a generator's `Fraction` check stays the backstop. `DECIMAL_CONTEXT_ALLOWED`
+  names a file that needs none, with its reason; a stale entry fails.
 - Test files (`check_test_files`, #630), reading the index: every tracked `*.test.ts` matches a glob of the
   `test` script in `package.json`, read from there (`zn test` reads `lib/`, `models/` and `logic/` of a module,
   all within those globs), and every `modules/*/lib/*.ts` but a test or a `.d.ts` has `<name>.test.ts` beside
-  it; a file nested under `lib/` is refused. A script whose globs cannot be read, or with an unquoted `**`, fails.
+  it; a file nested under `lib/` is refused. A script whose globs cannot be read, with an unquoted `**` or with a
+  partly quoted word, fails.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
@@ -1719,21 +1722,22 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   recorded with no module upgrade may move the relax mark to it, `RELEASE_RECORD`; the recorded releases are logged and
   the newest must have `numbered_indexes` true), both releases serve (the held
   tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
-  schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
-  ones no path of the old release can write), and check 6 holds a framework table the head adds to the same rule
-  in its own pull request: the head writes the seed entries the old release could not (`deferred_part`) and each
-  new table must then hold rows in both framework tenants or be in `UNSEEDED` (read after the held tenant's fix);
-  an `UNSEEDED` table the seed now fills is logged so its entry goes in the next change, whose rows check then fails
-  the entry as stale. Its `--self-test` (the `repo` job) proves each check fails on a
-  changed value, a lost row, a changed hold, a touched held tenant, a module upgrade's bookkeeping outside an
-  upgraded module or tenant, without its one record per tenant or with an audit head that moved past its records, a
-  manifest that only changed its spacing, a second run that did work, a schema difference and a new framework
-  table without rows; `seed-check` (same job) fails a seed naming a model or field the head lacks and a compiled-in file
-  outside the cache inputs. `check_repo.py` fails a Rust file outside `PATHS` that builds framework migration steps.
-  Run it locally with two binaries and a checkout of the release before:
-  `python3 tools/upgrade_gate.py gate --old-zn <bin> --new-zn <bin> --old-tree <dir> --work <dir>
-  --pg-container znova-dev-postgres-1 --db-prefix zn_t_<name>` (drops and creates `<prefix>_up` and `<prefix>_fresh`).
-  Not a required check until the owner adds it: the merge flow watches it by name.
+  schema equals a fresh install's. The log also names each path index the upgrade's expand built (`__px`, or a cut
+  name) with the rows its table held before. Every framework table must hold rows before the upgrade (`UNSEEDED`
+  lists the ones no path of the old release can write), and check 6 holds a framework table the head adds to the
+  same rule in its own pull request: the head writes the seed entries the old release could not (`deferred_part`)
+  and each new table must then hold rows in both framework tenants or be in `UNSEEDED` (read after the held tenant's
+  fix); an `UNSEEDED` table the seed now fills is logged so its entry goes in the next change, whose rows check then
+  fails the entry as stale. Its `--self-test` (the `repo` job) proves each check fails on a changed value, a lost
+  row, a changed hold, a touched held tenant, a module upgrade's bookkeeping outside an upgraded module or tenant,
+  without its one record per tenant or with an audit head that moved past its records, a manifest that only changed
+  its spacing, a second run that did work, a schema difference and a new framework table without rows; `seed-check`
+  (same job) fails a seed naming a model or field the head lacks and a compiled-in file outside the cache inputs.
+  `check_repo.py` fails a Rust file outside `PATHS` that builds framework migration steps. Run it locally with two
+  binaries and a checkout of the release before: `python3 tools/upgrade_gate.py gate --old-zn <bin> --new-zn <bin>
+  --old-tree <dir> --work <dir> --pg-container znova-dev-postgres-1 --db-prefix zn_t_<name>` (drops and creates
+  `<prefix>_up` and `<prefix>_fresh`). Not a required check until the owner adds it: the merge flow watches it by
+  name.
 - `.githooks/pre-push` (routine RO6: pushing before clippy finished turned CI red twice): `cargo clippy
   --all-targets -- -D warnings` over the members the pushed commits change since they left `origin/main` (a
   file outside `crates/`, such as `docs/error-codes.md` or a spec example's `dist/`, counts for every member
