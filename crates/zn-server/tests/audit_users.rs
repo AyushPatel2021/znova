@@ -623,14 +623,6 @@ fn each_user_deleted_writes_one_record_through_its_path() -> Result {
 fn a_refused_login_companies_or_delete_write_appends_nothing() -> Result {
     zn_sql::block_on(async {
         let s = people_admin().await?;
-        let first = s
-            .create(
-                ACME,
-                ALICE,
-                "sales:order",
-                &order("S1", RICH, &[("Pen", "1", "2")]),
-            )
-            .await?;
         credential(&s, 2, "bob@example.org").await?;
         credential(&s, 3, "mia@example.org").await?;
         let before = verified(&s).await?;
@@ -661,18 +653,67 @@ fn a_refused_login_companies_or_delete_write_appends_nothing() -> Result {
         }
         let (status, found) = s.delete(ACME, MIA, USER, 999_999).await?;
         assert_eq!(status.as_u16(), 404, "{found}");
-        // A login another user holds (the record's unique rule), and a stale version.
+        // A login another user's record holds (the record's unique rule), one only Mia's credential
+        // holds once normalized (`ZN-A517`), and a stale version.
         let ((status, found), _) = patch(&s, 2, json!({ "login": "mia@example.org" })).await?;
-        assert!(status >= 400, "{status} {found}");
+        assert_eq!(
+            (status, &found["code"]),
+            (409, &json!("ZN-H416")),
+            "{found}"
+        );
+        let ((status, found), _) = patch(&s, 2, json!({ "login": "MIA@example.org" })).await?;
+        assert_eq!(
+            (status, &found["code"]),
+            (409, &json!("ZN-A517")),
+            "{found}"
+        );
         let stale = version(&s, 2).await?.as_i64().ok_or("no version")? + 1;
         let stale = json!({ "version": stale, "values": { "login": "y@example.org" } });
         let (status, found) = s.patch(ACME, MIA, USER, 2, &stale).await?;
         assert_eq!(status.as_u16(), 409, "{found}");
-        // An action failing after its writes: the login, the companies and a delete roll back.
+        user_records(&s, &[]).await?;
+        assert_eq!(
+            verified(&s).await?,
+            before,
+            "no record of any refused write"
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn an_action_failing_after_a_login_companies_and_delete_write_appends_nothing() -> Result {
+    zn_sql::block_on(async {
+        let s = people_admin().await?;
+        let first = s
+            .create(
+                ACME,
+                ALICE,
+                "sales:order",
+                &order("S1", RICH, &[("Pen", "1", "2")]),
+            )
+            .await?;
+        credential(&s, 2, "bob@example.org").await?;
+        // The login, the companies and a delete, then a failing write: all roll back.
+        let gone = s
+            .create(
+                ACME,
+                MIA,
+                USER,
+                &json!({ "name": "Rae", "login": "rae@example.org" }),
+            )
+            .await?;
+        let made = vec![record(
+            "user.create",
+            "api",
+            gone,
+            &json!({ "active": true, "roles": [] }),
+        )];
+        let before = verified(&s).await?;
         let failing = json!([
             { "op": "update", "model": USER, "id": "2", "values": { "login": "z@example.org" } },
-            { "op": "update", "model": USER, "id": "1", "values": { "companies": [1, 2] } },
-            { "op": "delete", "model": USER, "id": "2" },
+            { "op": "update", "model": USER, "id": "2", "values": { "companies": [1, 2] } },
+            { "op": "delete", "model": USER, "id": gone.to_string() },
             { "op": "update", "model": "sales:order", "id": "999999", "values": { "terms": "x" } },
         ]);
         let body = json!({ "ids": [first], "args": { "ops": failing.to_string() } });
@@ -686,12 +727,32 @@ fn a_refused_login_companies_or_delete_write_appends_nothing() -> Result {
             json!("bob@example.org"),
             "rolled back"
         );
-        user_records(&s, &[]).await?;
+        user_records(&s, &made).await?;
         assert_eq!(
             verified(&s).await?,
             before,
-            "no record of any refused write"
+            "no record of the rolled back writes"
         );
+        // The same three user writes without the failing one commit and write their three records:
+        // the failing action ran them before it failed, and its rollback took their records too.
+        let ops = Json::Array(failing.as_array().ok_or("ops")?[..3].to_vec());
+        let body = json!({ "ids": [first], "args": { "ops": ops.to_string() } });
+        let (status, found) = s
+            .post(ACME, MIA, "sales:order", "actions/run_ops", &body)
+            .await?;
+        assert_eq!(status.as_u16(), 200, "{found}");
+        let mut want = made;
+        want.extend([
+            record("user.login", "action", 2, &json!({ "credential": true })),
+            record("user.companies", "action", 2, &json!({ "set": [[1, 2]] })),
+            record(
+                "user.delete",
+                "action",
+                gone,
+                &json!({ "credential": false }),
+            ),
+        ]);
+        user_records(&s, &want).await?;
         Ok(())
     })?
 }

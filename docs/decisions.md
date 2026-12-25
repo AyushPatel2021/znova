@@ -11235,8 +11235,11 @@ that framework migrations and the partition run use; the zn-schema planner does 
       (`zn_auth::credential::rename` already answers whether it renamed). Its detail is `{"credential"}`,
       whether the credential was renamed with it (false for a user without one, or for a change of case the
       normalized sign-in name already had). Never the login, old or new: a login is personal data and
-      "Personal data" above keeps bodies to ids and framework names; the record's own history (section 3)
-      keeps the values for whoever may read them. A save sending the login it holds writes none.
+      "Personal data" above keeps bodies to ids and framework names. So a `user.login` record tells who
+      changed which user's login and when, and whether the sign-in name moved with it, never what the login
+      was or became. The values are kept only where the login field is tracked (7.12 "Tracked fields"),
+      in the record's history, for whoever may read it; `base`'s user login is not tracked today, so nothing
+      keeps the old value. A save sending the login it holds writes none.
     - `user.delete` for each user record deleted, one record per user, never one per write: a subject is
       `<model>/<id>`, so the log's `subject` filter finds a user's whole history, create to delete, as it does
       for every other user kind; a delete of a principal record already goes op by op (`delete_run` refuses
@@ -11265,11 +11268,13 @@ that framework migrations and the partition run use; the zn-schema planner does 
       order with roles, companies, login and a disable), `crates/zn-server/tests/audit_users.rs` (each action
       one record with its body, through the record API and an action; a login canary in no record; a login
       and companies in one write; `ZN-A630` for a caller whose update right a rule narrows, a missing user,
-      a login another user holds, a stale version and an action failing after all three writes leave none;
-      the chain verifies).
+      a login another user's record holds (`409 ZN-H416`) or only another user's credential holds once
+      normalized (`409 ZN-A517`), a stale version, and an action failing after all three writes leave none,
+      while the same three writes alone commit their three records; the chain verifies).
     - Not here: a company or role record deleted removes its link rows to users through the link table's
       cascade, a change of a user's companies or roles that no user write makes and no record shows (it only
-      narrows what the user holds); kept as a follow-up.
+      narrows what the user holds); and a `user.create` does not name the companies the user was created
+      with. Both are #701.
     - Design toolkit (rule 21): consistency (each record commits with its write); round trips (one statement
       more per record, none more per write); locking (unchanged: the audit head last); limits (the body limit
       and `MAX_IDS`, no new one); idempotency (a keyed replay appends nothing again); privacy (no login in a
