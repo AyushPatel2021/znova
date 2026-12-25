@@ -647,16 +647,22 @@ pub(crate) struct ContractHolds<'a> {
 }
 
 impl<'a> ContractHolds<'a> {
-    /// `held`, the run's tenants (`run`) that hold back a contract; `outside`, the others when the
-    /// run read them already (the numbered fields' indexes unbuilt, [`held_beyond`]).
+    /// From `found`, the holds of the run's tenants (`run`) with whether each was released, those
+    /// that hold back a contract (unreleased, of a code other than repeated numbers); `outside`, the
+    /// others when the run read them already (the numbered fields' indexes unbuilt,
+    /// [`held_beyond`]).
     pub(crate) fn new(
         db: &'a Db,
         run: &'a [TenantId],
-        held: Vec<i64>,
+        found: &[(Hold, bool)],
         outside: Option<Vec<i64>>,
     ) -> Self {
         let read = outside.is_some();
-        let mut held = held;
+        let mut held: Vec<i64> = found
+            .iter()
+            .filter(|(h, released)| !released && h.code != NUMBERS)
+            .map(|(h, _)| h.tenant.0)
+            .collect();
         held.extend(outside.unwrap_or_default());
         Self {
             db,
@@ -685,6 +691,19 @@ impl<'a> ContractHolds<'a> {
             self.outside = true;
         }
         Ok(&self.held)
+    }
+
+    /// [`ContractHolds::every`] when the run would contract (`contracts`), else
+    /// [`ContractHolds::known`].
+    ///
+    /// # Errors
+    /// As [`ContractHolds::every`].
+    pub(crate) async fn when(&mut self, contracts: bool) -> Result<Vec<i64>, InstallError> {
+        if contracts {
+            Ok(self.every().await?.to_vec())
+        } else {
+            Ok(self.known().to_vec())
+        }
     }
 }
 

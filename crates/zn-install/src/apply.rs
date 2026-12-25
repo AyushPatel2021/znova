@@ -353,11 +353,7 @@ pub(crate) async fn schema(
     // Every held tenant holds back a contract, the ones outside a run for some tenants too (#672):
     // read only when this run would contract (the pending release's, or its own when asked).
     let contracts = (pending.is_some() && (changed || gate.contract)) || (changed && gate.contract);
-    let held = if contracts {
-        holds.every().await?.to_vec()
-    } else {
-        holds.known().to_vec()
-    };
+    let held = holds.when(contracts).await?;
     if let Some(release) = pending
         && changed
         && !held.is_empty()

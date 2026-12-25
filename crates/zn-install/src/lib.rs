@@ -345,16 +345,7 @@ impl Executor {
         let (numbers_held, held_beyond) = self.numbers_held(&found, &stale, unbuilt).await?;
         // The held tenants outside the run hold back a contract too (#672): read when the run
         // would contract, unless the numbers' reads above read them already.
-        let mut contract_holds = hold::ContractHolds::new(
-            &self.db,
-            &stale,
-            found
-                .iter()
-                .filter(|(h, released)| !released && h.code != hold::NUMBERS)
-                .map(|(h, _)| h.tenant.0)
-                .collect(),
-            held_beyond,
-        );
+        let mut contract_holds = hold::ContractHolds::new(&self.db, &stale, &found, held_beyond);
         let gate = apply::Gate {
             allowed: options.allowed,
             approved: options.approved.clone(),
