@@ -975,3 +975,66 @@ async fn a_tenant_held_after_the_contract_never_keeps_fixed_numbers_waiting_for_
     );
     Ok(())
 }
+
+// ── the held tenants outside a run read once | #672 ──
+
+/// While the settled release did not build the numbered index, a run reads the tenants held outside
+/// it for 7.17 part 4; one asked to contract reuses those reads (no second listing), so it sends
+/// what the same run not asked to contract sends, and each further tenant held outside the run
+/// costs one statement in one round trip (a select that sets the tenant itself). The runs are for
+/// T3, already moved, so nothing else differs between them (the repeats' count grows with the
+/// tenants, two round trips per page of them).
+#[tokio::test]
+async fn a_run_asked_to_contract_reuses_the_reads_of_the_tenants_held_outside_it() -> Result {
+    let (t, executor, path) = repeating_in(false).await?;
+    let modules = shop_numbered(&path, Shop::V1)?;
+    ordinary_hold(&t).await?;
+    let first = executor
+        .run(&modules, &[T2], &zn_install::Options::default())
+        .await?;
+    assert_eq!(first.release, Some(2));
+    let t3 = new_tenant(&t, 3).await?;
+    executor
+        .run(&modules, &[t3], &zn_install::Options::default())
+        .await?;
+    let measured = |options: zn_install::Options| {
+        let executor = &executor;
+        let modules = &modules;
+        async move {
+            let (done, sent) =
+                zn_testkit::measure(Box::pin(executor.run(modules, &[t3], &options))).await;
+            let done = done?;
+            assert_eq!(
+                (done.release, done.contracted, done.tenants.len()),
+                (None, None, 0)
+            );
+            Result::<_>::Ok(sent)
+        }
+    };
+    let quiet = measured(zn_install::Options::default()).await?;
+    let asked = measured(contract()).await?;
+    assert_eq!(asked, quiet, "no second listing");
+    // The run's constant part, the repeats' count (the index waits) and the 7.17 reads: one listing
+    // and one statement for T1.
+    zn_testkit::Budget {
+        statements: 30,
+        round_trips: 16,
+    }
+    .check("a run for T3 asked to contract, T1 held outside it", asked)?;
+    // A further tenant held outside the run: one statement more.
+    insert(
+        t.db(),
+        TenantId(50),
+        "zn_tenant_hold",
+        &["code", "message"],
+        vec![vec![Some(txt("ZN-M090")), Some(txt("ZN-M090: refused"))]],
+    )
+    .await?;
+    let more = measured(contract()).await?;
+    assert_eq!(
+        (more.statements, more.round_trips),
+        (asked.statements + 1, asked.round_trips + 1),
+        "{more:?}"
+    );
+    Ok(())
+}

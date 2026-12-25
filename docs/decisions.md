@@ -7699,7 +7699,12 @@ filestore; nothing else here needs them).
           the run: each hold is read by a select that sets the tenant itself (one round trip, no transaction
           to open and end; 4 statements in 3 round trips each before, also for the 7.17 reads). Measured
           exactly in `crates/zn-install/tests/release.rs` (a run for T2 with nothing to move: 7 statements in 7
-          round trips whether or not T1 is held; asked to contract with T1 held, 9; with T1 and T3, 10).
+          round trips whether or not T1 is held; asked to contract with T1 held, 9; with T1 and T3, 10; a
+          run for T2 to a new target with no release pending, asked to contract, T1 held: 55 statements in 47
+          round trips, its own release left `Expanded`). With the numbered index unbuilt the run asked to
+          contract reuses the 7.17 reads: it sends what the same run not asked to contract sends (30 in 16
+          for an idle run of T3, T1 held outside it), one statement more per further held tenant outside
+          (`crates/zn-install/tests/numbered.rs`).
         - *Tests*: `crates/zn-install/tests/release.rs` (T1 held outside a run for T2: the contract asked for
           waits, a new target is refused with `ZN-M091` naming T1 and T3, a released hold lets the contract run
           and T1 stays held until a run for every tenant moves it) and `crates/zn-install/tests/install.rs` (a

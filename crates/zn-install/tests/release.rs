@@ -705,3 +705,58 @@ async fn a_run_for_some_tenants_waits_for_the_tenants_held_outside_it() -> Resul
     );
     Ok(())
 }
+
+/// What a run for T2 to a new target sends with no release pending, asked to contract, T1 held
+/// outside it: the schema half (its expand steps), T2's walk and the read of the tenants held
+/// outside the run (one listing and one statement for T1), measured once.
+const OWN_RELEASE_HELD: zn_testkit::Budget = zn_testkit::Budget {
+    statements: 55,
+    round_trips: 47,
+};
+
+/// With no release pending, a run for T2 to a new target asked to contract would contract its own
+/// release right after its expand steps: T1, held outside the run, holds it back, so the release
+/// ends `Expanded` and nothing is contracted; T2 moves to it all the same.
+#[tokio::test]
+async fn a_run_for_some_tenants_leaves_its_own_release_expanded_while_a_tenant_outside_is_held()
+-> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let contract = Options {
+        contract: true,
+        ..Options::default()
+    };
+    let first = executor
+        .run(&path.shop(Shop::V1)?, &[T1, T2], &contract)
+        .await?;
+    assert_eq!(first.contracted, first.release, "nothing left pending");
+    insert(
+        t.db(),
+        T1,
+        "zn_tenant_hold",
+        &["code", "message"],
+        vec![vec![
+            Some(txt("ZN-M090")),
+            Some(txt("ZN-M090: held by the test")),
+        ]],
+    )
+    .await?;
+    // A held tenant never has a finished target.
+    Migrator::connect(t.owner_url(), 2000)
+        .await?
+        .forget_synced(&[T1])
+        .await?;
+    let v2 = path.shop(Shop::V2)?;
+    let (outcome, sent) = zn_testkit::measure(Box::pin(executor.run(&v2, &[T2], &contract))).await;
+    let outcome = outcome?;
+    let own = outcome.release.ok_or("no release recorded")?;
+    assert_eq!(outcome.contracted, None, "no contract past T1");
+    assert_eq!(
+        phase(&t, own).await?,
+        zn_sql::control::ReleasePhase::Expanded
+    );
+    let tenants: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(tenants, [T2]);
+    OWN_RELEASE_HELD.check("a run for T2 to V2 asked to contract, T1 held", sent)?;
+    Ok(())
+}
