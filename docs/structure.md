@@ -1004,7 +1004,7 @@ next to `zn` (above its binary, or in the repository it was built in; never one 
 on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
 `$NVM_DIR`'s, `~/.nvm` by default), passing it only `PATH`, `HOME`, `NVM_DIR`, `ZN_NODE`, `ZN_LOG`,
 `ZN_MODULE_PATH`, `TMPDIR`, `XDG_CACHE_HOME`, `ZN_BUILD_DEFINITION_DEPTH`, `ZN_BUILD_DEFINITION_NODES`,
-`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS` and `ZN_BUILD_CHECK_REQUEST_MS` (as
+`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS` and `ZN_BUILD_VIEW_HEAP_MB` (as
 `zn help build` lists them); `zn check` runs no Node.js. `zn check` points each finding at the source file and line
 (`check/locate.rs`: the model, security or principal file, else the line in `dist/manifest.json`).
 `zn test` checks the bundle as an install does, has the SDK build a test module (`tests.ts`: the bundle,
@@ -1050,7 +1050,7 @@ the sandbox only reads, pruned after 30 idle days: decisions 4
 "The compile cache"), never in the
 repository, and CI sets it `off`, so CI always builds; a cache folder another user could write to is not
 used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`,
-`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
+`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
 `ZN-M123`, a setting out of range `ZN-M122`. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
@@ -1117,9 +1117,8 @@ ZN_BUILD_RESULT_BYTES 16777216
 (Vue's parse of one view file, in a worker
 thread; past it the file is ZN-E519;
 100..3600000), ZN_BUILD_VIEW_HEAP_MB 256 (that
-worker's heap, 64..4096; both read by zn-build
-and the pnpm builds, not yet passed by
-`zn build`), ZN_BUILD_CACHE
+worker's heap, 64..4096; both read by zn-build,
+the pnpm builds and `zn build`), ZN_BUILD_CACHE
 ($XDG_CACHE_HOME/znova/zn-build, else
 ~/.cache/znova/zn-build; off, or an
 absolute path; ZN-M122; CI: off; its
