@@ -158,9 +158,20 @@ pub enum InstallError {
     /// `ZN-H819`: the unique index of the numbered field `field` (`model.field`) cannot be built:
     /// its rows hold `count` numbers more than once (`None` when counting them failed too), which
     /// a field installed numbered before the planner built that index can (docs/decisions.md 7.17
-    /// part 4, #573). The run dropped the index the failed build left and stopped there; never a
-    /// value in the text.
-    NumberedDuplicates { field: String, count: Option<u64> },
+    /// part 4, #573). The run dropped the index the failed build left; `tenants` are the tenants
+    /// whose rows repeat with their counts, by id (empty when counting failed), which the executor
+    /// holds ([`InstallError::NumbersHeld`]) before it finishes the release without the index, and
+    /// stops with this error only when it knows none. Never a value, nor a tenant, in the text.
+    NumberedDuplicates {
+        field: String,
+        count: Option<u64>,
+        tenants: Vec<(i64, u64)>,
+    },
+    /// `ZN-H819`, a tenant's hold: its rows hold `count` numbers of the numbered field `field` more
+    /// than once, so the field's unique index cannot be built; the tenant stays held until its
+    /// numbers are its own and a run builds the index (docs/decisions.md 7.17 part 4). Never a value
+    /// in the text.
+    NumbersHeld { field: String, count: u64 },
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -246,7 +257,7 @@ impl InstallError {
             Self::RelaxClock { .. } => "ZN-M163",
             Self::LockNotHeld => "ZN-M166",
             Self::Audit(e) => e.code(),
-            Self::NumberedDuplicates { .. } => "ZN-H819",
+            Self::NumberedDuplicates { .. } | Self::NumbersHeld { .. } => "ZN-H819",
         }
     }
 
@@ -360,7 +371,7 @@ impl fmt::Display for InstallError {
                 "the data steps must run as a role row-level security filters: {m}"
             ),
             Self::Partitions(_) | Self::Audit(_) => self.fmt_coded(f),
-            Self::NumberedDuplicates { .. } => self.fmt_numbered(f),
+            Self::NumberedDuplicates { .. } | Self::NumbersHeld { .. } => self.fmt_numbered(f),
             Self::RelaxBeforeView { .. } | Self::RelaxClock { .. } | Self::LockNotHeld => {
                 self.fmt_relax(f)
             }
@@ -685,7 +696,15 @@ impl InstallError {
 
     /// The text of a numbered field whose numbers repeat (`ZN-H819`).
     fn fmt_numbered(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self::NumberedDuplicates { field, count } = self else {
+        if let Self::NumbersHeld { field, count } = self {
+            return write!(
+                f,
+                "this tenant's records hold {count} number(s) of the numbered field {field} more \
+                 than once, so its unique index cannot be built; the tenant is held until they have \
+                 numbers of their own and a run builds the index"
+            );
+        }
+        let Self::NumberedDuplicates { field, count, .. } = self else {
             return Ok(());
         };
         let held = match count {
@@ -977,6 +996,7 @@ mod tests {
         let counted = InstallError::NumberedDuplicates {
             field: "demo:item.number".to_owned(),
             count: Some(4),
+            tenants: vec![(1, 3), (2, 1)],
         }
         .to_string();
         assert!(
@@ -988,6 +1008,7 @@ mod tests {
         let failed = InstallError::NumberedDuplicates {
             field: "demo:item.number".to_owned(),
             count: None,
+            tenants: vec![],
         }
         .to_string();
         assert!(
@@ -998,5 +1019,27 @@ mod tests {
             "{failed}"
         );
         assert!(failed.ends_with("then run again"), "{failed}");
+        assert!(
+            !counted.contains("(1, 3)"),
+            "no tenant in the text: {counted}"
+        );
+    }
+
+    #[test]
+    fn a_tenant_held_for_repeated_numbers_names_the_field_and_its_count() {
+        let held = InstallError::NumbersHeld {
+            field: "demo:item.number".to_owned(),
+            count: 2,
+        };
+        assert_eq!(held.code(), "ZN-H819");
+        let text = held.to_string();
+        assert!(
+            text.starts_with(
+                "ZN-H819: this tenant's records hold 2 number(s) of the numbered field \
+                 demo:item.number more than once"
+            ),
+            "{text}"
+        );
+        assert!(text.ends_with("a run builds the index"), "{text}");
     }
 }

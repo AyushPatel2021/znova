@@ -73,8 +73,10 @@ pub fn handlers(state: &AppState, auth: AuthConfig, sweep: SweepConfig) -> Handl
         config: sweep,
     };
     let mut handlers = Handlers::new().with(SWEEP_KIND, sweep);
+    // Module schedules run module logic: tenant work, never leased for a tenant admitted for
+    // framework work only (decisions 2.3 "Admission").
     for s in state.registry().schedules() {
-        handlers = handlers.with(
+        handlers = handlers.with_tenant_work(
             s.id.clone(),
             ModuleSchedule {
                 state: state.clone(),

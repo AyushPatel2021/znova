@@ -113,7 +113,34 @@ fn a_schedule_job_runs_only_as_its_own_role() -> Result {
             &NewJob::new(EXPIRE, json!({}), RunAs::Role("sales:user".into())),
         )
         .await?;
-        let as_alice = add(&s, &NewJob::new(EXPIRE, json!({}), RunAs::User(1))).await?;
+        // A module kind never runs as a user (only a kind that loads its user again does): the
+        // queue refuses it, and a row written past that check is buried.
+        let refused = add(&s, &NewJob::new(EXPIRE, json!({}), RunAs::User(1))).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().starts_with("ZN-J707: ")),
+            "{refused:?}"
+        );
+        let as_alice = {
+            let tx = s.db.db().begin(s.acme).await?;
+            let id = zn_sql::queue::enqueue(
+                &tx,
+                &zn_sql::queue::Enqueue {
+                    kind: EXPIRE.into(),
+                    payload: json!({}),
+                    run_as_user: Some(1),
+                    run_as_role: None,
+                    max_attempts: 5,
+                    delay_secs: 0,
+                    idempotency_key: None,
+                },
+            )
+            .await?
+            .ok_or("not enqueued")?;
+            tx.commit().await?;
+            id
+        };
         let bad_page = add(
             &s,
             &NewJob::new(
@@ -141,6 +168,11 @@ fn a_schedule_job_runs_only_as_its_own_role() -> Result {
             error
                 .as_deref()
                 .is_some_and(|e| e.starts_with("ZN-J703: ") && e.contains("sales:manager")),
+            "{error:?}"
+        );
+        let (_, error) = job(&s, as_alice).await?;
+        assert!(
+            error.as_deref().is_some_and(|e| e.starts_with("ZN-J707: ")),
             "{error:?}"
         );
         assert_eq!(
