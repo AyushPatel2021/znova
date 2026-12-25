@@ -6478,8 +6478,10 @@ by part 10. Nothing here is built.
   can set `innerHTML` or an `on` key at run time. The guard gains the three as text patterns with self-tests,
   anchored to an attribute inside a tag (`<[a-z][^>]*\s(:|v-bind:|\.)on[a-z]`, `<[a-z][^>]*\sv-bind\s*=` and
   `<[a-z][^>]*\s(:|v-bind:)\[`, any case where it applies) or to an attribute on its own line, Vue's usual layout
-  (`^\s*(:|v-bind:|\.)on[a-z]`, `^\s*v-bind\s*=` and `^\s*(:|v-bind:)\[`), with a self-test of each in the
-  one-attribute-per-line layout, so script code such as `a ? b :[c]` never matches (a script line that would start
+  (`^\s*(:|v-bind:|\.)on[a-z][\w-]*\s*=`, `^\s*v-bind\s*=` and `^\s*(:|v-bind:)\[`; the first needs the `=`, and all three apply only
+  between `<template>` and `</template>`, so script lines such as `  .once(...)` or `  .onerror = ...` are never
+  read as attributes), with a self-test of each in the one-attribute-per-line layout and one with `  .once(handler)`
+  and `  .onerror = f` script lines that must pass, so script code such as `a ? b :[c]` never matches (a script line that would start
   `:[` is written with a space after the colon);
   the last two apply to `.vue` files under `modules/` and `spec/` only, where module views live, because core
   components may forward props with `v-bind="forwarded"`, the idiom of Reka UI, which decisions 10 allows inside
