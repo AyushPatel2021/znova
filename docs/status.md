@@ -170,8 +170,14 @@ counted in `zn_auth_password_set_refusals_total`). Tests: `zn-secret` `keyed` (a
 `zn-jobs/tests/effects.rs`, `zn-files` `steps` and `store/tests.rs`, `zn-server/tests/passwords.rs`, `secrets.rs`.
 
 Hardening, third pass, second pull request (2026-12-25, #641): a numbered field's index refused for repeated numbers
-logs each tenant to fix with its count; holding those tenants so the rest of the fleet goes on is decided and built next
+logs each tenant to fix with its count; holding those tenants so the rest of the fleet goes on is the next entry
 (decisions 7.17 part 4). Test: `zn-install/tests/numbered.rs`.
+
+Hardening, third pass, holds for repeated numbers (2026-12-25, #655): each tenant whose numbers repeat is held with
+`ZN-H819` (a tenant held for another reason keeps that hold), the release is finished without the index and the rest
+of the fleet upgrades; while the numbers still repeat a run of the same target counts them and records no release, and
+once none repeats it builds the index and moves and releases the held tenants (decisions 7.17 part 4 (2)). Tests:
+`zn-install/tests/numbered.rs`, `zn-sql/tests/control.rs`.
 
 Job lease and kinds no worker runs (2026-12-25, #598): the lease's expired branch is one range per kind and the burial
 reads only last attempts (`jobs-0004-lease-kinds`, two partial indexes), both walked only once a lease ran out, so a
