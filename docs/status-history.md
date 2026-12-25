@@ -534,3 +534,11 @@ with its attempt not counted, in one statement per tenant (`zn-sql/src/queue/giv
 `zn-jobs/src/worker/give_back_tests.rs`); a schedule tick is two
 waves, the busy check folded into the firings' insert (`zn-sql/src/queue/tick.rs`, its plan in
 `zn-sql/tests/queue_plans.rs`). Decisions 2.3 "Leases", "No pile-up, suspended tenants, shutdown" and "Round trips".
+
+Hardening, seventh pass (2026-12-25): write allowances per principal. Every write route and upload takes a token of
+the signed-in user's interactive allowance before its handler reads anything (`429 ZN-H443` with `Retry-After`, the
+same answer whatever the target, before the request key's claim), and every `ZN_WRITE_ROWS_PER_TOKEN` rows a write
+answers cost one more, settled when the request's bill drops; job pages bill their starter's job lane. Buckets in
+memory per process, staff and portal maps per tenant under one global bound with a debt ledger, so nothing is refused
+for room and no tenant can refuse another's principals (decisions 8 "Writes per principal";
+`zn-auth/src/allowance.rs`, `zn-server/src/writes.rs`, `zn-server/tests/write_allowance.rs`).

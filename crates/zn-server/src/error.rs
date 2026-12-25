@@ -119,6 +119,9 @@ pub mod code {
     /// or its roles, companies, active marker or login changed) by a caller who is not one
     /// (`records/apply.rs`, [`crate::caller::Caller::account_admin`], docs/decisions.md 7.9).
     pub const ACCOUNT_ADMIN: &str = "ZN-A630";
+    /// `429` with `Retry-After`: the caller's write allowance is spent for now (`writes.rs`,
+    /// docs/decisions.md 8 "Writes per principal").
+    pub const WRITE_ALLOWANCE: &str = "ZN-H443";
 }
 
 impl ApiError {
@@ -290,8 +293,8 @@ impl ApiError {
                     "the outcome is unknown: the change may or may not have been saved",
                 )
                 .fix(
-                    "repeat it with the same Idempotency-Key, or read the record first when you \
-                     sent none",
+                    "repeat it with the same Idempotency-Key (after a 429, wait its Retry-After), \
+                     or read the record first when you sent none",
                 )
             }
             DbError::Connect(_) => {

@@ -1474,7 +1474,19 @@ timeouts above on both listeners),
 ZN_SHUTDOWN_GRACE_MS 15000 (0..600000; the API
 listener's; the stop timeout of the
 orchestrator must be above it); at the cap the
-connection idle longest is closed)
+connection idle longest is closed);
+writes per principal, decisions 8 "Writes per
+principal": ZN_WRITES_PER_MINUTE 1200
+(1..1000000; a user's interactive writes a
+minute, then 429 ZN-H443), ZN_WRITE_JOB_PER_MINUTE
+6000 (101..1000000, at least a job page's cost
+of 1 + ZN_LOCK_CAP / ZN_WRITE_ROWS_PER_TOKEN),
+ZN_WRITE_ROWS_PER_TOKEN 100 (1..1000000),
+ZN_WRITE_PRINCIPALS 100000 (4..1000000; buckets
+and ledgers held in all), ZN_WRITE_TENANT_STAFF
+10000 and ZN_WRITE_TENANT_PORTAL 10000
+(4..ZN_WRITE_PRINCIPALS; one tenant's user and
+key buckets, its portal account buckets)
 ```
 
 Planned, not yet read by any code (decisions 3.1; each build pull request moves its settings into the block above

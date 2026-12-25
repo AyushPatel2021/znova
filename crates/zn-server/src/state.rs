@@ -81,6 +81,8 @@ struct Inner {
     /// The audit body limit of the record writes' records ([`AppState::set_audit_body`]); the
     /// default until set.
     audit_body: OnceLock<zn_sql::audit::BodyLimit>,
+    /// The write allowances per principal ([`AppState::set_writes`]); the defaults until set.
+    writes: OnceLock<crate::writes::Writes>,
 }
 
 impl AppState {
@@ -146,6 +148,7 @@ impl AppState {
                 relaxed_pages: crate::relaxed::Pages::default(),
                 files: OnceLock::new(),
                 audit_body: OnceLock::new(),
+                writes: OnceLock::new(),
             }),
         }
     }
@@ -531,6 +534,24 @@ impl AppState {
             .inner
             .audit_body
             .get_or_init(zn_sql::audit::BodyLimit::default)
+    }
+
+    // ── Writes per principal (docs/decisions.md 8 "Writes per principal") ──
+
+    /// Sets the write allowances (`ZN_WRITE*`); as [`AppState::set_reads`], only the first call
+    /// counts and it must come before the first request.
+    pub fn set_writes(&self, writes: crate::writes::Writes) {
+        if self.inner.writes.set(writes).is_err() {
+            tracing::warn!("the write allowances were already fixed; the later ones are ignored");
+        }
+    }
+
+    /// The write allowances (the defaults of [`crate::writes::WriteSettings`] unless set first).
+    #[must_use]
+    pub fn writes(&self) -> &crate::writes::Writes {
+        self.inner
+            .writes
+            .get_or_init(|| crate::writes::Writes::new(crate::writes::WriteSettings::default()))
     }
 }
 

@@ -31,6 +31,7 @@ use super::{Sees, root, sys};
 use crate::caller::Caller;
 use crate::error::{ApiError, code};
 use crate::state::AppState;
+use crate::writes::Meter;
 
 /// Most records one page of a schedule reads.
 pub const PAGE: u32 = 1000;
@@ -96,7 +97,8 @@ async fn page(
     ))
 }
 
-/// Runs the page of `schedule` after `after` in `tx` as `caller`; the caller commits or rolls back.
+/// Runs the page of `schedule` after `after` in `tx` as `caller`, its rows counted on `meter` (the
+/// job's bill); the caller commits or rolls back.
 ///
 /// # Errors
 /// `ZN-H405` when the caller may not read the model or it is not installed, the filter's compile errors, the logic's own
@@ -108,9 +110,10 @@ pub async fn run(
     caller: &Caller,
     schedule: &Schedule,
     after: Option<i64>,
+    meter: &Meter,
 ) -> Result<Ran, ApiError> {
     let registry = state.registry();
-    let mut w = Writer::new(state, tx, caller);
+    let mut w = Writer::new(state, tx, caller, meter);
     let (batch, ids) = match schedule.model.and_then(|m| registry.get(m)) {
         Some(model) => {
             let (ids, matched) = page(state, tx, caller, schedule, model, after).await?;

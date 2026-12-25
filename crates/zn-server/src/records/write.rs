@@ -36,6 +36,7 @@ use crate::caller::Caller;
 use crate::error::{ApiError, json as respond};
 use crate::harden::json_body;
 use crate::state::AppState;
+use crate::writes::MeterRef;
 
 /// Fails when a record left its scope (one statement per model and scope), so the handler rolls
 /// back.
@@ -201,6 +202,7 @@ pub async fn create(
     caller: Caller,
     Path(model_id): Path<String>,
     headers: HeaderMap,
+    meter: MeterRef,
     bytes: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     let keyed = Keyed::read(
@@ -225,7 +227,7 @@ pub async fn create(
             return key::replay(tx, created_again(&state, &caller, c.model, &stored)).await;
         }
     };
-    let mut w = Writer::new(&state, &tx, &caller);
+    let mut w = Writer::new(&state, &tx, &caller, &meter);
     w.attach(c.attaching.take());
     let done = create_in(&mut w, c.model, &c.scope, &c.changes, &c.children).await;
     let created = w.collided();
@@ -422,6 +424,7 @@ pub async fn update(
     caller: Caller,
     Path((model_id, id)): Path<(String, String)>,
     headers: HeaderMap,
+    meter: MeterRef,
     bytes: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     let keyed = Keyed::read(
@@ -447,7 +450,7 @@ pub async fn update(
             return key::replay(tx, updated_again(&state, &caller, model, &stored)).await;
         }
     };
-    let mut w = Writer::new(&state, &tx, &caller);
+    let mut w = Writer::new(&state, &tx, &caller, &meter);
     w.attach(u.attaching);
     let done = async {
         w.update(model, &u.scope, id, Some(u.version), u.changes)
@@ -519,6 +522,7 @@ pub async fn delete(
     caller: Caller,
     Path((model_id, id)): Path<(String, String)>,
     headers: HeaderMap,
+    meter: MeterRef,
 ) -> Result<Response, ApiError> {
     let keyed = Keyed::read(
         &state,
@@ -547,7 +551,7 @@ pub async fn delete(
             return Ok(key::replay(tx, async { again }).await);
         }
     };
-    let mut w = Writer::new(&state, &tx, &caller);
+    let mut w = Writer::new(&state, &tx, &caller, &meter);
     let done = async {
         if !w.delete(model, &scope, id).await? {
             return Err(ApiError::no_record(id));

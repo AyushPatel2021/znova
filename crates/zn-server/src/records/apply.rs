@@ -43,6 +43,7 @@ use crate::caller::Caller;
 use crate::clock;
 use crate::error::{ApiError, code};
 use crate::state::AppState;
+use crate::writes::Meter;
 use zn_sql::sequence::{self as numbering, Numbering};
 
 pub(crate) fn int(v: Option<&Option<Value>>) -> Option<i64> {
@@ -206,6 +207,9 @@ pub(crate) struct Writer<'a> {
     /// Every model this write inserted into, updated or deleted from, children included: what
     /// the principal cache is told after the commit ([`Writer::touched`], docs/decisions.md 7.1).
     touched: BTreeSet<String>,
+    /// The bill's meter: every statement's rows are reserved before it is sent and replaced by its
+    /// answer's (docs/decisions.md 8 "Writes per principal").
+    meter: &'a Meter,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -217,7 +221,7 @@ pub(crate) struct Created {
 }
 
 impl<'a> Writer<'a> {
-    pub fn new(state: &'a AppState, tx: &'a Tx, caller: &'a Caller) -> Self {
+    pub fn new(state: &'a AppState, tx: &'a Tx, caller: &'a Caller, meter: &'a Meter) -> Self {
         let params = params(caller, SystemTime::now());
         let effects = Effects::new(
             tx,
@@ -239,6 +243,7 @@ impl<'a> Writer<'a> {
             attaching: None,
             audits: UserAudits::new(caller.user).for_operator(caller.operator()),
             touched: BTreeSet::new(),
+            meter,
         }
     }
 
@@ -336,6 +341,7 @@ impl<'a> Writer<'a> {
             returning: vec![ident("id")?],
         };
         let tx = self.tx;
+        let held = self.meter.reserve(drafts.len());
         let inserted = self
             .attached(tx.insert_filling(&insert, &fills))
             .await?
@@ -345,6 +351,7 @@ impl<'a> Writer<'a> {
                 self.collided |= changes::unique_rule(&e, model).is_some();
                 changes::db_error(&e, model, false)
             })?;
+        self.meter.answer(held, wide(inserted.len()));
         // In insert order: `Tx::insert` matches each returned row to its row by number.
         let ids: Vec<i64> = inserted.iter().filter_map(|r| int(r.first())).collect();
         if ids.len() != drafts.len() {
@@ -424,6 +431,7 @@ impl<'a> Writer<'a> {
         let series_guarded = !guards.is_empty();
         let mut filter = vec![self.guarded(model, scope, id), same_version];
         filter.extend(guards);
+        let held = self.meter.reserve(1);
         let affected = self
             .tx
             .update_filling(
@@ -440,6 +448,7 @@ impl<'a> Writer<'a> {
             )
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
+        self.meter.answer(held, affected);
         if affected == 0 {
             if series_guarded && self.still_at(model, scope, id, current).await? {
                 return Err(sequence::series_moved(id));
@@ -511,6 +520,7 @@ impl<'a> Writer<'a> {
         } else {
             false
         };
+        let held = self.meter.reserve(1);
         let deleted = self
             .tx
             .delete(&Delete {
@@ -521,6 +531,7 @@ impl<'a> Writer<'a> {
             })
             .await
             .map_err(|e| changes::db_error(&e, model, true))?;
+        self.meter.answer(held, deleted);
         if deleted == 0 {
             // Changed between the check above and the delete (it waited for the other request): the
             // guard's answer when it is still in scope, like an update, never "not found". Defence in
@@ -688,6 +699,8 @@ impl<'a> Writer<'a> {
             let Some(of) = self.state.registry().get(target) else {
                 return Err(ApiError::internal("model handle from another registry"));
             };
+            // The links it removes are known only from its answer.
+            let held = self.meter.reserve(0);
             removed = self
                 .tx
                 .keep_links(&KeepLinks {
@@ -702,6 +715,7 @@ impl<'a> Writer<'a> {
                 })
                 .await
                 .map_err(mapped)?;
+            self.meter.answer(held, removed);
         }
         Ok(self.add_links(model, field, source, targets).await? || removed > 0)
     }
@@ -743,6 +757,7 @@ impl<'a> Writer<'a> {
         let (s, t): (Ident, Ident) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
         let mut removed = 0;
         if !remove.is_empty() {
+            let held = self.meter.reserve(remove.len());
             removed = self
                 .tx
                 .delete_links(&DeleteLinks {
@@ -755,6 +770,7 @@ impl<'a> Writer<'a> {
                 })
                 .await
                 .map_err(mapped)?;
+            self.meter.answer(held, removed);
         }
         Ok(self.add_links(model, field, source, add).await? || removed > 0)
     }
@@ -816,7 +832,9 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         let table = link_table(field)?;
-        self.tx
+        let held = self.meter.reserve(pairs.len());
+        let added = self
+            .tx
             .insert_links(&InsertLinks {
                 tenant: self.caller.tenant(),
                 table: table.table,
@@ -826,6 +844,7 @@ impl<'a> Writer<'a> {
             })
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
+        self.meter.answer(held, added);
         Ok(())
     }
 }
@@ -1241,11 +1260,13 @@ impl Writer<'_> {
         let q = self.run_update(model, filter, rows, |id| versions.get(&id).copied())?;
         let numbered = sequence::numbered(model)?;
         let fills = numbering::update_fills(numbered.iter().map(|(_, n)| n), &q.columns);
+        let held = self.meter.reserve(ids.len());
         let affected = self
             .tx
             .update_filling(&q, &fills)
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
+        self.meter.answer(held, affected);
         if usize::try_from(affected).ok() != Some(ids.len()) {
             return self.unwrite().await;
         }
@@ -1305,6 +1326,7 @@ impl Writer<'_> {
             .deleting(model.handle(), ids)
             .await
             .map_err(fault)?;
+        let held = self.meter.reserve(ids.len());
         let deleted = self
             .tx
             .delete(&Delete {
@@ -1315,6 +1337,7 @@ impl Writer<'_> {
             })
             .await
             .map_err(|e| changes::db_error(&e, model, true))?;
+        self.meter.answer(held, deleted);
         if usize::try_from(deleted).ok() != Some(ids.len()) {
             return self.unwrite().await;
         }
@@ -1934,6 +1957,13 @@ impl Writer<'_> {
             .principal()
             .is_some_and(|p| p.model == model.handle() && p.companies == field.name)
     }
+}
+
+// ── Writes per principal | docs/decisions.md 8 "Writes per principal" ──
+
+/// A row count as the meter counts it.
+fn wide(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 #[cfg(test)]
