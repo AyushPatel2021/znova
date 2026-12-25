@@ -1839,13 +1839,15 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   and the operator listener's token, rate and single scrape; `observe::codes()` reads every `ZN-H`,
   `ZN-A` and `ZN-F` code from `docs/error-codes.md` (compiled in), and a test fails on a declared
   route missing from `observe::ROUTES`.
-- Manual bench measurement (`.github/workflows/bench-measure.yml`, `workflow_dispatch` with `ref`): builds and
-  measures a branch or commit of this repository as the `perf` job does (`tools/bench.py measure`), compares
+- Manual bench measurement (`.github/workflows/bench-measure.yml`, `workflow_dispatch`, no inputs): builds and
+  measures the branch it is dispatched on (`--ref <branch>`; no SHA, and no fork's commit can be named) as
+  the `perf` job does (`tools/bench.py measure`), compares
   nothing, and uploads `bench-measured.json` in the shape of `tools/bench-baselines.json`. Red only on a real
-  error (build failure, no valgrind, a bench that dies, nothing measured). It refuses a commit no branch here
-  holds, restores the perf job's cargo cache and never saves it. `tools/check_repo.py` (`check_bench_measure`,
+  error (build failure, no valgrind, a bench that dies, nothing measured). It runs in the branch's own
+  cache scope, restores the perf job's cargo cache and never saves it. The branch must hold the workflow file
+  (merge `main` first if it predates it). `tools/check_repo.py` (`check_bench_measure`,
   self-tested) fails when its toolchain or valgrind step, cache paths and key, runner or build settings differ
-  from the perf job's. It measures the ref itself, while the gate measures the merge with `main`: bring the
+  from the perf job's. It measures the branch itself, while the gate measures the merge with `main`: bring the
   branch up to date first.
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src`
   (test modules aside) is either in `zn_install::sync::SOURCES`, whose text is in the run's key so a change

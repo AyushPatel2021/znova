@@ -557,9 +557,9 @@ jobs:
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
-    # 31: 25 for the steps (room for a cold cache) and 6 for two checkouts; a hung valgrind run still frees the
-    # runner soon. A timeout on a cache-miss run is re-run, never shortened.
-    timeout-minutes: 31
+    # 35: 29 for the steps (room for a cold cache and three valgrind install tries) and 6 for two checkouts; a
+    # hung valgrind run still frees the runner soon. A timeout on a cache-miss run is re-run, never shortened.
+    timeout-minutes: 35
     permissions:
       contents: read
     steps:

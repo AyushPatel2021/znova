@@ -2,18 +2,15 @@
 # baseline, without a red pull request run (docs/decisions.md section 8 "Observability"). Red only on a real
 # error. The toolchain, cache and valgrind steps and the build settings are the perf job's, and
 # tools/check_repo.py fails when they drift apart.
-#   gh workflow run bench-measure.yml -f ref=<branch or SHA>
+# It measures the branch it is dispatched on, with that branch's copy of this file, in that branch's own
+# cache scope; there is no other input.
+#   gh workflow run bench-measure.yml --ref <branch>
 #   gh run list --workflow bench-measure.yml --limit 3
 #   gh run download <run id> -n bench-measured
 name: bench measure
-run-name: bench measure ${{ inputs.ref }}
+run-name: bench measure ${{ github.ref_name }}
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: a branch or commit SHA of this repository
-        required: true
-        type: string
 permissions: {}
 env:
   CARGO_TERM_COLOR: always
@@ -25,7 +22,7 @@ jobs:
   measure:
     name: measure benches
     runs-on: ubuntu-24.04
-    timeout-minutes: 31
+    timeout-minutes: 35
     permissions:
       contents: read
     steps:
@@ -33,16 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         timeout-minutes: 3
         with:
-          ref: ${{ inputs.ref }}
-          fetch-depth: 0
           persist-credentials: false
-      # This run has the default branch's cache scope, so only this repository's own commits are built: a
-      # commit that no branch here holds (a fork's) is refused before any of its code runs.
-      - name: the ref is on a branch of this repository
-        run: |
-          holders=$(git branch -r --contains HEAD)
-          [ -n "$holders" ] || { echo "no branch of this repository holds this commit"; exit 1; }
-          git log -1 --format='measuring %H %s'
       - name: toolchain (the pinned channel, no editor components)
         run: |
           ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')

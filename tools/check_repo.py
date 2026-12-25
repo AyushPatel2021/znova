@@ -596,7 +596,8 @@ def self_test() -> None:
 
 # A baseline measured by .github/workflows/bench-measure.yml is only good when that workflow builds and measures
 # as ci.yml's perf job does, so the parts that move a count are the same lines in both.
-BENCH_SETTINGS = re.compile(r"^\s*(runs-on|CARGO_INCREMENTAL|CARGO_PROFILE_\w+|ZN_BUILD_CACHE|ZN_BENCH_JOBS):")
+BENCH_SETTINGS = re.compile(r"^\s*(runs-on|CARGO_INCREMENTAL|CARGO_PROFILE_\w+|CARGO_BUILD_\w+|CARGO_ENCODED_RUSTFLAGS"
+                            r"|RUSTFLAGS|RUSTC_WRAPPER|ZN_BUILD_CACHE|ZN_BENCH_JOBS):")
 
 
 def bench_parts(job: str, workflow: str) -> dict[str, list[str]]:
@@ -660,7 +661,10 @@ def bench_measure_self_test() -> None:
                                ("run: apt", "run: apt other", "valgrind step"), ("key: k", "key: j", "cargo cache step"),
                                ("ZN_BENCH_JOBS: 4", "ZN_BENCH_JOBS: 2", "build settings"),
                                ('CARGO_INCREMENTAL: "0"', 'CARGO_INCREMENTAL: "1"', "build settings"),
-                               ("- name: valgrind", "- name: other", "valgrind step")):
+                               ("- name: valgrind", "- name: other", "valgrind step"),
+                               *(('CARGO_INCREMENTAL: "0"', f'CARGO_INCREMENTAL: "0"\n  {name}: x', "build settings")
+                                 for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+                                              "RUSTC_WRAPPER"))):
             errors = found(good.replace(old, new))
             assert len(errors) == 1 and part in errors[0], (old, errors)
 

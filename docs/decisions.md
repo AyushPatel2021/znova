@@ -23939,7 +23939,9 @@ measurement asks for one).
     iteration above by 2 % or below by 5 % fail, heap blocks exact); `crates/zn-server/tests/observe.rs`
     proves the lines, series, ids, cut requests, the canaries and the listener. A manual workflow
     (`bench-measure.yml`) measures a branch without comparing (2026-12-26, #688, #707): valgrind runs only in CI,
-    so reading new numbers from the perf job meant a red run each time. Postgres measures what
+    so reading new numbers from the perf job meant a red run each time. It takes no input and measures the branch
+    it is dispatched on, so only a branch of this repository can be named and it runs in that branch's cache scope.
+    Postgres measures what
     it measures best (slow statements, lock waits, query ids, I/O timing, `pg_stat_statements`:
     `dev/compose.yaml`).
   - Overhead, budget (the design's overhead section, private research notes) against measured, instructions (Ir) and
