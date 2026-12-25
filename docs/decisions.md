@@ -7939,7 +7939,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `set_password` and `revoke_sessions` drop the user, and a committed record-API update, delete or
   action write on the principal or role model drops the tenant (`AppState::principals_changed`); a
   module schedule never writes either (its run role may not, `ZN-E190`, refused when the registry
-  loads, so at install and at start); a
+  loads, so at install and at start), nor does a framework job kind (`zn.*`, host code): the sweep deletes
+  only ended sessions, spent failure rows, finished jobs and expired request keys, none of which a cached
+  principal outlives, and no caller-carrying kind is registered yet; one that writes the principal or role
+  model calls `AppState::principals_changed` after its commit, as the record API does; a
   read racing such a drop is not stored (a generation counter). A token the database refuses (unknown,
   expired, an inactive user) drops only its own entry, with no generation move, and is remembered as
   unknown for a moment (SEC-2, "Unknown tokens" below). Logout (a route with
@@ -16287,8 +16290,9 @@ counts, the measured contention, the names of the functions and settings it adde
   the run logs each tenant whose rows repeat numbers with its count (a warning with the tenant id, the field and
   the count, never a value), from the same per-tenant read (`Migrator::numbered_duplicates` returns the tenants
   with repeats and their counts, by id); `ZN-H819`'s text still names the field and the total only. Test:
-  `zn-install/tests/numbered.rs` (the three tenants of the repeated-numbers test, each with its count, and none
-  once they are fixed). (2) Decided, built in its own pull request: such a tenant is held (`zn_tenant_hold`,
+  `zn-install/tests/numbered.rs` captures the run's log: one warning each for the three tenants of the
+  repeated-numbers test with its count, no number value in any line, the same tenants from the read, and none
+  once they are fixed. (2) Decided, built in its own pull request: such a tenant is held (`zn_tenant_hold`,
   `ZN-H819`) and the rest of the fleet goes on, as a tenant whose data cannot move is (section 5 "Shipped
   data"), instead of one tenant's records stopping every tenant's upgrade. The index is one object over every
   tenant's rows, so a hold alone cannot let it build: the run finishes the release as an older framework's
