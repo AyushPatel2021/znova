@@ -4,7 +4,7 @@
 // build cache's stamp covers the file; the refusals carry ZN-E505 (a recipe) and ZN-E509 (a definition).
 
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -195,6 +195,9 @@ test("requireGeneratorFiles: every generators/ file of the real folder has its e
     const file = join(dir, "file");
     writeModule(file, { generators: "x" });
     assert.throws(() => requireGeneratorFiles(file, []), coded("ZN-E509", /generators is not a folder/));
+    const dangling = writeModule(join(dir, "dangling"), { "module.ts": "x" });
+    symlinkSync("gone", join(dangling, "generators"));
+    assert.throws(() => requireGeneratorFiles(dangling, []), coded("ZN-E509", /generators is not a folder/));
   });
 });
 

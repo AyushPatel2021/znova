@@ -73,3 +73,11 @@ test("a build refuses a nested model file instead of retiring its lockfile entry
     assert.equal(readFileSync(first.lockPath, "utf8"), lock);
   });
 });
+
+test("a build's parent check refuses what the sandbox's copy leaves out", async () => {
+  await withScratch(async (dir) => {
+    // models/dist is not copied, so the sandbox evaluates the module and only the real folder shows it.
+    const root = moduleWith(dir, { "models/dist/note.ts": MODEL_TS("crm:note", ["body"]) });
+    await assert.rejects(() => build({ dir: root }), /ZN-M038: models\/dist is a folder/);
+  });
+});
