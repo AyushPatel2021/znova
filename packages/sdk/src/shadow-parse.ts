@@ -83,12 +83,12 @@ import {
   isVariableDeclaration,
 } from "typescript/ast/is";
 import { API } from "typescript/async";
-import { createFileSystem, type FileSystemCallbacks, serverFS } from "typescript/fs";
 
 import { type ArithmeticHint, arithmeticHints, MAX_HINTS } from "./arithmetic.ts";
 import { type Facts, factsOf, findImpureComputes, isAssigned, note, type ParsedFile, PURITY_CODES, UNPARSED_BUNDLED } from "./purity.ts";
 import { COMPILER_STALLED, MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow, STAGE_MARK } from "./shadow.ts";
 import { CHECK_REQUEST_MS } from "./settings.ts";
+import { sourcesOnly } from "./shadow-host.ts";
 
 /** The SDK functions a recorded lambda may call by name; the recorder always takes them as the SDK's own. */
 const BUILDERS: ReadonlySet<string> = new Set(["today", "always", "never"]);
@@ -108,22 +108,6 @@ const RESERVED_PREFIX = "__zn";
 const GLOBALS: ReadonlySet<string> = new Set(JSON.parse(readFileSync(fileURLToPath(new URL("./runtime-globals.json", import.meta.url)), "utf8")) as string[]);
 /** Where the sources sit in the parser's virtual file system; nothing else is in it. */
 const VIRTUAL_ROOT = "/zn-shadow";
-/**
- * The compiler's host file system: nothing exists, nothing is written. The sources reach the compiler only
- * as the snapshot's full request file system (`createFileSystem`), which the compiler treats as total, so
- * this is the second line: should the compiler ever look past that file system, it finds nothing on disk
- * (no callback answers `serverFS.useOS`).
- */
-const NO_HOST_FILES: FileSystemCallbacks = {
-  directoryExists: () => false,
-  fileExists: () => false,
-  getAccessibleEntries: () => ({ files: [], directories: [], symlinks: undefined }),
-  readFile: () => undefined,
-  realpath: serverFS.identity,
-  stat: () => undefined,
-  writeFile: serverFS.noop,
-  removeFile: serverFS.noop,
-};
 
 /** `text` stripped as Node strips it when it loads the file, or why it cannot be. */
 function stripped(text: string): { readonly text: string } | { readonly error: string } {
@@ -192,13 +176,15 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
     return answers;
   }
   const listed = groups.map(() => 0);
-  const api = new API({ cwd: VIRTUAL_ROOT, fs: NO_HOST_FILES, ...(compiler === undefined ? {} : { tsserverPath: compiler }) });
+  // The compiler reads these sources and nothing else, on the disk or anywhere (`shadow-host.ts`).
+  const files = sourcesOnly(texts);
+  const api = new API({ cwd: VIRTUAL_ROOT, fs: files.host, ...(compiler === undefined ? {} : { tsserverPath: compiler }) });
   const total = `${String(virtual.size)} ${virtual.size === 1 ? "file" : "files"}`;
   let read = 0;
   try {
     // The compiler starts with this request, so its deadline covers the start too.
     mark(`started the compiler and asked it for the syntax trees of ${total}`);
-    const snapshot = await answered("the syntax trees", api.createSnapshot({ openFiles: [...virtual.keys()], fileSystem: createFileSystem([...texts]) }), requestMs * groups.length);
+    const snapshot = await answered("the syntax trees", api.createSnapshot({ openFiles: [...virtual.keys()], fileSystem: files.request }), requestMs * groups.length);
     mark("had the syntax trees");
     for (const [path, { group, name }] of virtual) {
       const answer = answers[group];

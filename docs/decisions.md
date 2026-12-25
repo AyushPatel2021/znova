@@ -5086,8 +5086,8 @@ measured unless marked as a guess.
       Node's own `stripTypeScriptTypes` in strip mode (what Node runs when it loads the file; offsets
       and lines kept), and that JavaScript parsed by TypeScript's own parser (the native compiler
       behind `typescript/async`, handed the sources as a full request file system, which it treats as total,
-      with host file system callbacks that answer that nothing exists as the second line, so it reads nothing
-      from disk; TypeScript 7.1 replaced the virtual file system whose missing file fell back to disk)
+      with host file system callbacks that serve only those sources as the second line (`shadow-host.ts`; no
+      callback is or returns `serverFS.useOS`, and each line is tested alone), so it reads nothing from disk; TypeScript 7.1 replaced the virtual file system whose missing file fell back to disk)
       as an ES module (`.mjs`: JavaScript mode, so `a < b > (c)` is
       two comparisons and a leftover type is a syntax error; module mode, so a file with no import or
       export reads `await /re/` as Node does). So a class `extends (...)` or an instantiation `f<T>`
