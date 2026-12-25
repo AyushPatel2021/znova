@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.4.2",
+    "version": "0.5.0",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, roles, companies, currencies, countries, languages and units of measure"

@@ -580,3 +580,13 @@ more in the same round trips; `zn-sql/tests/reach.rs`; `zn-server/tests/delete_w
 than the walk sends what the default sends, a full or overflowing first page reads on and closes, every row reached
 is recomputed at every page size, and rows a cascade deletes two levels down make owners due through a `children`
 relation and a `ref_many` link).
+
+## Views in the manifest: the contract (#600 PR 1, 2026-12-26)
+
+The manifest's `views` (decisions 4.2 part 11.3): `crates/zn-engine/src/manifest/view.rs` holds `View`, `GroupTerm`
+and VK1's limits, mirrored in `packages/sdk/src/manifest.ts` and `packages/sdk/src/view-limits.ts` and described in
+`spec/manifest.schema.json` (parity in `crates/zn-engine/tests/contract.rs`). `ZN-E185` accepts a disabled
+`views/<name>.vue` and refuses a manifest that still holds that view. The layout's screen keys run to 134
+characters (base 0.5.0, an edge test at 134 and 135), and `ZN-E517` to `E519` are named for the later pull
+requests. The TypeScript half (the build reading `views/`) and the Rust half (`zn check`, the view types
+registry) follow.

@@ -6319,8 +6319,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
   length bound, with a code, never a silent cut, so a client that does not prune cannot grow
   it. Past that, the move to one row per screen of 4.1 part 2 applies.
 - As built (#607): the contract is `modules/base/lib/layout.ts`, a plain lib file the client imports too. `panes` maps
-  a screen key (the main view's name, `<module>:<name>`, at most 128 characters; 134 once part 11's contract pull
-  request raises it, so a generated view's id fits) to an entry of at most four keys:
+  a screen key (the main view's name, `<module>:<name>`, at most 134 characters since part 11's contract pull
+  request, base 0.5.0, #600, so a generated view's id fits; 128 before, and the check only widened) to an entry of
+  at most four keys:
   `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
   characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
   term; at most `SORT_TERMS_PER_SCREEN` 256, the largest `ZN_ORDER_TERMS` can be set to, and no field twice; base
@@ -7617,7 +7618,8 @@ filestore; nothing else here needs them).
   constraints are refused (`ZN-M060`) until the filter compiler renders DDL checks. `zn check` refuses the same (`ZN-E335`, one predicate `Constraint::planner_renders` and one fix text in zn-engine, so the two never drift); only `check()` (the CLI) reports it, never the registry load every runtime path shares, which would refuse the spec examples; their contract test exempts it.
 - **Disabled files (owner, 2026-11-22): a debugging switch, never a drop.** `defineModule({ disabled:
   ["models/order_line.ts", "logic/order.ts"] })` switches module files off temporarily. Each entry names an
-  existing file in a folder the build loads (`models/`, `logic/`; `views/` once views exist); a malformed,
+  existing file in a folder the build loads (`models/`, `logic/`, and `views/<name>.vue`, which `zn check` and the
+  manifest schema accept since #600 and the build with VK1's TypeScript half); a malformed,
   repeated or missing entry fails the build (`ZN-M041`, which lists the files that exist). A listed file
   is not evaluated (models) or bundled (logic); what it defined is known from the file name the build
   already requires (`models/<entity>.ts` is `<module>:<entity>`, `models/<owner>_<entity>.ts` the

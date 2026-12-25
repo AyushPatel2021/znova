@@ -4,9 +4,9 @@ use std::collections::HashSet;
 
 use zn_sql::{IdentError, ident::MAX_IDENT_LEN};
 
-use super::names::{is_blank, is_semver, is_snake, is_version_range, scoped};
+use super::names::{is_blank, is_semver, is_snake, is_version_range, is_view_name, scoped};
 use super::{Finding, code};
-use crate::manifest::{DISABLED_FOLDERS, MANIFEST_FORMAT, Manifest};
+use crate::manifest::{DISABLED_FOLDERS, DISABLED_VIEWS, MANIFEST_FORMAT, Manifest};
 use crate::physical;
 
 pub(super) struct Local<'a> {
@@ -292,12 +292,19 @@ impl Local<'_> {
         for (i, path) in disabled.iter().enumerate() {
             let at = format!("/module/disabled/{i}");
             let well_formed = path.split_once('/').is_some_and(|(folder, file)| {
-                DISABLED_FOLDERS.contains(&folder) && file.strip_suffix(".ts").is_some_and(is_snake)
+                if folder == DISABLED_VIEWS {
+                    file.strip_suffix(".vue").is_some_and(is_view_name)
+                } else {
+                    DISABLED_FOLDERS.contains(&folder)
+                        && file.strip_suffix(".ts").is_some_and(is_snake)
+                }
             });
             if !well_formed {
                 let message = format!("disabled entry {path:?} is not a file the build loads");
                 let fix = format!(
-                    "name a file as <folder>/<snake_case>.ts, folder one of: {}",
+                    "name a file as <folder>/<snake_case>.ts, folder one of: {}, or a view as \
+                     {DISABLED_VIEWS}/<snake_case>.vue (at most 63 bytes, or 70 for a generated \
+                     view's name ending in _list, _form or _search)",
                     DISABLED_FOLDERS.join(", ")
                 );
                 self.error(code::DISABLED_ENTRY, at, message, fix);
@@ -321,6 +328,19 @@ impl Local<'_> {
             if m.disables_model(id) {
                 let message = format!("{id} is in the manifest, but its file is disabled");
                 self.error(code::DISABLED_ENTRY, at, message, rebuild);
+            }
+        }
+        // A disabled view writes no entry (docs/decisions.md 4.2 part 11.3).
+        for (i, view) in m.views.iter().enumerate() {
+            let file = scoped(&view.id).map(|(_, name)| format!("{DISABLED_VIEWS}/{name}.vue"));
+            if file.is_some_and(|f| disabled.contains(&f)) {
+                let message = format!("{} is in the manifest, but its file is disabled", view.id);
+                self.error(
+                    code::DISABLED_ENTRY,
+                    format!("/views/{i}"),
+                    message,
+                    rebuild,
+                );
             }
         }
         for (i, file) in m.logic.iter().flat_map(|l| l.files.iter()).enumerate() {

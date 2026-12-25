@@ -200,7 +200,11 @@ znova/
                                   `manifest/sequence.rs` (`Sequence`, the format parser and renderer,
                                   `Reset::period`, `Date`; unit tests in `manifest/sequence/tests.rs`),
                                   `check/sequence.rs` (`ZN-E430`-`E437`, `E439`), `tests/sequence.rs`
-                                  (the findings and `spec/vectors/sequence.json`)
+                                  (the findings and `spec/vectors/sequence.json`); views (decisions
+                                  4.2 part 11): `manifest/view.rs` (`View`, `GroupTerm`, `Bucket`,
+                                  `Axis` and VK1's limits, which the SDK copies in `view-limits.ts`;
+                                  unit tests in `manifest/view/tests.rs`), a disabled
+                                  `views/<name>.vue` accepted by `check/local.rs` (`ZN-E185`)
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -521,7 +525,9 @@ znova/
                                   generate-counter.ts, the value function and
                                   the `generators` helper for `fn` recipes in generate-value.ts) and the template files zn-build writes into the
                                   manifest (template-files.ts; the contract limits it shares with
-                                  zn-template in template-limits.ts), and
+                                  zn-template in template-limits.ts), the manifest's views and the
+                                  limits it shares with zn-engine's `manifest/view.rs`
+                                  (view-limits.ts, decisions 4.2 part 11), and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules;

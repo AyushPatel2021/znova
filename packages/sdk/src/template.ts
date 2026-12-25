@@ -126,8 +126,9 @@ export function readTemplate(value: unknown): Template {
       if (def["acknowledge"] !== undefined) reachable(def["acknowledge"], `${key}/${i}.acknowledge`);
     });
   }
-  // Partials and patches are files the build reads itself (`template-files.ts`), never definitions.
-  for (const key of ["partials", "patches"]) if (root[key] !== undefined) bad(`${key} is written by the build, not by definitions`);
+  // Partials, patches and views are files the build reads itself (`template-files.ts`, `views/` per decisions 4.2
+  // part 11.3), never definitions: a view written by definition code would skip the build's parse.
+  for (const key of ["partials", "patches", "views"]) if (root[key] !== undefined) bad(`${key} is written by the build, not by definitions`);
   list(root["models"], "models").forEach((m, i) => {
     const caps = obj(m, `models/${i}`)["capabilities"];
     const timeline = caps === undefined ? undefined : obj(caps, `models/${i}.capabilities`)["timeline"];

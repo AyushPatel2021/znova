@@ -38,6 +38,7 @@ test("the template from the sandbox is checked before it is used", () => {
     // Template files are the build's to read: a sandbox reporting them, or a foreign report role, is refused.
     [template({ partials: [{ id: "crm:card", source: "<z-partial of=\"crm:lead\"></z-partial>" }] }), /partials is written by the build, not by definitions/],
     [template({ patches: [] }), /patches is written by the build, not by definitions/],
+    [template({ views: [{ id: "crm:lead_list", kind: "list", model: "crm:lead", group_by: ["stage"] }] }), /views is written by the build, not by definitions/],
     [template({ reports: [{ id: "crm:sheet", model: "crm:lead", roles: ["base:admin"] }] }), /reports\/0\.roles\/0 base:admin is outside crm/],
     [template({ mails: [{ id: "crm:hello", model: "crm:lead", roles: ["crm:user"], customize: ["base:admin"] }] }), /mails\/0\.customize\/0 base:admin is outside crm/],
     // A tampered `module.disabled`: unsorted, malformed, or not matching what was loaded.
