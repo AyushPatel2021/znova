@@ -800,8 +800,8 @@ impl Worker {
     /// tokens, the tenants' writes side by side in this task under one visit bound, so the stop is
     /// bounded however slow the database is. The tokens make it safe even if a job's own transaction
     /// is still ending. A write that fails or does not answer in time is logged (`ZN-J710`), and its
-    /// jobs run again once their leases end.
-    pub(crate) async fn release_cuts(&self, cut: Vec<(TenantId, Leased)>) {
+    /// jobs run again once their leases end. Answers how many jobs were not given back, and why.
+    pub(crate) async fn release_cuts(&self, cut: Vec<(TenantId, Leased)>) -> CutsLeft {
         let metrics = &self.inner.metrics;
         let mut by_tenant: HashMap<TenantId, Vec<Leased>> = HashMap::new();
         for (tenant, row) in cut {
@@ -809,18 +809,24 @@ impl Worker {
             by_tenant.entry(tenant).or_default().push(row);
         }
         let message = format!(
-            "{}: the job was stopped at shutdown and released",
+            "{}: the job was stopped at shutdown and given back",
             code::TIMED_OUT
         );
         let total: usize = by_tenant.values().map(Vec::len).sum();
         let settled = std::sync::atomic::AtomicUsize::new(0);
+        let given = std::sync::atomic::AtomicUsize::new(0);
         let writes: Vec<GiveBack<'_>> = by_tenant
             .iter()
             .map(|(&tenant, rows)| {
-                let (message, settled) = (&message, &settled);
+                let (message, settled, given) = (&message, &settled, &given);
                 Box::pin(async move {
-                    if let Err(e) = self.give_back(tenant, rows, Some(message)).await {
-                        tracing::warn!(code = code::RELEASE_AT_SHUTDOWN, tenant = tenant.0, jobs = rows.len(), error = %e, "jobs cut at shutdown run again when their leases end");
+                    match self.give_back(tenant, rows, Some(message)).await {
+                        Ok(_) => {
+                            given.fetch_add(rows.len(), Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            tracing::warn!(code = code::RELEASE_AT_SHUTDOWN, tenant = tenant.0, jobs = rows.len(), error = %e, "jobs cut at shutdown run again when their leases end");
+                        }
                     }
                     settled.fetch_add(rows.len(), Ordering::Relaxed);
                 }) as GiveBack<'_>
@@ -837,6 +843,11 @@ impl Worker {
                 bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
                 "giving back jobs cut at shutdown timed out; they run again when their leases end"
             );
+        }
+        let (settled, given) = (settled.into_inner(), given.into_inner());
+        CutsLeft {
+            failed: settled.saturating_sub(given),
+            late: total.saturating_sub(settled),
         }
     }
 
@@ -1549,6 +1560,16 @@ mod tests {
 }
 
 // ── leased jobs given back by their tokens | shutdown and lost commits (#663) ──
+
+/// The jobs cut at shutdown that [`Worker::release_cuts`] could not give back: they run again once
+/// their leases end.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CutsLeft {
+    /// Those whose tenant's write failed.
+    pub(crate) failed: usize,
+    /// Those whose tenant's write did not answer within the visit bound.
+    pub(crate) late: usize,
+}
 
 /// One tenant's give-back write, polled in the caller's task ([`side_by_side`]).
 type GiveBack<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;

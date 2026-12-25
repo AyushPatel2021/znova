@@ -12,6 +12,7 @@ use zn_sql::{Db, Ident, Opening};
 use zn_testkit::{Counts, TestDb, measure};
 
 use super::*;
+use crate::handler::{Handler, Running};
 use crate::{Config, framework_migrations};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -131,9 +132,10 @@ async fn jobs_cut_at_shutdown_are_given_back_in_one_write_per_tenant() -> Result
         .map(|r| (T1, r.clone()))
         .chain(two.jobs.iter().map(|r| (T2, r.clone())))
         .collect();
-    let ((), counts) = measure(worker.release_cuts(cut)).await;
+    let (left, counts) = measure(worker.release_cuts(cut)).await;
     // Two tenants, two writes, side by side: five jobs in one round trip's time.
     assert_eq!(sent(counts), (2 * WRITE.0, WRITE.1), "{counts}");
+    assert_eq!(left, CutsLeft::default());
     for (tenant, rows) in [(T1, &one.jobs), (T2, &two.jobs)] {
         for r in rows {
             let (state, attempts, error) = job(db, tenant, r.id).await?;
@@ -204,7 +206,117 @@ async fn a_lease_that_committed_or_took_nothing_sends_nothing_more() -> Result {
         (0, 0),
         "nothing leased, nothing to give back: {counts}"
     );
-    let ((), counts) = measure(worker.release_cuts(Vec::new())).await;
-    assert_eq!(sent(counts), (0, 0), "{counts}");
+    let (left, counts) = measure(worker.release_cuts(Vec::new())).await;
+    assert_eq!(
+        (left, sent(counts)),
+        (CutsLeft::default(), (0, 0)),
+        "{counts}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_leased_again_or_already_finished_is_never_given_back() -> Result {
+    let (t, worker) = queue(2).await?;
+    let (tx, leased) = lease(t.db(), T1, 2).await?;
+    tx.commit().await?;
+    // The first was leased again under another token since (its lease ran out); the second
+    // finished, its token still on the row: neither is the cut lease's to give back.
+    let (again, done) = (leased.jobs[0].id, leased.jobs[1].id);
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(&format!(
+            "UPDATE zn_job SET lease_token = 'another' WHERE tenant_id = 1 AND id = {again}; \
+             UPDATE zn_job SET state = 'done' WHERE tenant_id = 1 AND id = {done}"
+        ))
+        .await?;
+    let given = worker.give_back(T1, &leased.jobs, Some("cut")).await?;
+    assert_eq!(given, 0);
+    assert_eq!(
+        job(t.db(), T1, again).await?,
+        ("running".to_owned(), 1, None)
+    );
+    assert_eq!(job(t.db(), T1, done).await?, ("done".to_owned(), 1, None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_give_back_at_shutdown_that_runs_out_of_its_bound_counts_the_jobs_left() -> Result {
+    let (t, _) = queue(3).await?;
+    let (tx, one) = lease(t.db(), T1, 3).await?;
+    tx.commit().await?;
+    let (tx, two) = lease(t.db(), T2, 2).await?;
+    tx.commit().await?;
+    // Tenant 2's write waits on a row lock held past the bound; tenant 1's answers within it.
+    let config = Config {
+        visit: Duration::from_secs(1),
+        ..Config::default()
+    };
+    let worker = Worker::new(t.db().clone(), Handlers::new(), vec![], config)?;
+    let holder = Admin::connect(t.owner_url()).await?;
+    holder
+        .script(&format!(
+            "BEGIN; SELECT 1 FROM zn_job WHERE tenant_id = 2 AND id = {} FOR UPDATE",
+            two.jobs[0].id
+        ))
+        .await?;
+    let cut: Vec<(TenantId, Leased)> = one
+        .jobs
+        .iter()
+        .map(|r| (T1, r.clone()))
+        .chain(two.jobs.iter().map(|r| (T2, r.clone())))
+        .collect();
+    let left = worker.release_cuts(cut).await;
+    // Out of the bound, not failed: the bound (1 s) is below every lane's `lock_timeout` (2 s and
+    // up), so the lock wait never fails the write first.
+    assert_eq!(
+        left,
+        CutsLeft {
+            failed: 0,
+            late: two.jobs.len()
+        },
+        "tenant 2's jobs were not given back in time"
+    );
+    holder.script("ROLLBACK").await?;
+    for r in &one.jobs {
+        assert_eq!(
+            job(t.db(), T1, r.id).await?.0,
+            "ready",
+            "tenant 1 answered in time"
+        );
+    }
+    Ok(())
+}
+
+/// Plain jobs that do nothing.
+struct Nothing;
+
+impl Handler for Nothing {
+    fn run<'a>(&'a self, _job: &'a Job, _tx: &'a Tx) -> Running<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn a_visit_whose_lease_commit_fails_gives_its_lease_back() -> Result {
+    let (t, _) = queue(1).await?;
+    let handlers = Handlers::new().with("work", Nothing);
+    let worker = Worker::new(t.db().clone(), handlers, vec![], Config::default())?;
+    // A deferred check fails the commit of any transaction that leaves a job running.
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(
+            "CREATE FUNCTION zn_t_refuse() RETURNS trigger LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$; \
+             CREATE CONSTRAINT TRIGGER zn_t_refuse AFTER UPDATE ON zn_job \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.state = 'running') \
+             EXECUTE FUNCTION zn_t_refuse()",
+        )
+        .await?;
+    let (passed, counts) = measure(worker.pass(T1)).await;
+    assert!(passed.is_err(), "the commit's error is the visit's");
+    // The visit (9 statements in 4 round trips, budget.rs IDLE), then the give-back by token: the
+    // lease rolled back, so it matches nothing, but the visit sent it.
+    assert_eq!(sent(counts), (9 + WRITE.0, 4 + WRITE.1), "{counts}");
     Ok(())
 }

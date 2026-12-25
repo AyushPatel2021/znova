@@ -2,11 +2,12 @@
 //! kind in one tenant, a lease of another kind, the busy check and a tick's firings (#664: the busy
 //! check folded into the insert) each read fewer than 100 buffers,
 //! and a lease of the backlog kind reads in proportion to its limit ([`PER_LEASED`] per job), never
-//! the backlog. The hourly purge reads `zn_job__finished__ix` (`jobs-0003-purge`): with 220,000
+//! the backlog, as does a give-back of leased jobs by their tokens (#663: a primary key probe each). The hourly purge reads `zn_job__finished__ix` (`jobs-0003-purge`): with 220,000
 //! finished jobs still inside their retention it reads fewer than 100 buffers when nothing is due,
 //! and a page of due jobs reads in proportion to the page. With 200,000 running jobs whose lease ran
 //! out on their last attempt, one lease buries exactly its bound and reads in proportion to it
-//! ([`PER_BURIED`] per job), never the backlog, and its candidates read none of them. With 100,000
+//! ([`PER_BURIED`] per job), never the backlog, and its candidates read none of them; a give-back
+//! of leased jobs beside them probes the primary key per job. With 100,000
 //! due jobs of kinds no worker runs (#598), a lease of another kind reads in proportion to its limit,
 //! and one past the grace buries a page of each state and reads in proportion to it.
 mod common;
@@ -20,7 +21,7 @@ use zn_sql::across::{self, DEFAULT_ACROSS_ROLE};
 use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
-use zn_sql::queue::{BUSY_KINDS, FIRINGS, LEASE, PURGE};
+use zn_sql::queue::{BUSY_KINDS, FIRINGS, GIVE_BACK, LEASE, PURGE};
 use zn_testkit::TestDb;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -188,6 +189,22 @@ async fn a_backlog_of_one_kind_never_slows_the_others() -> Result {
                  buffers, at most {most}:\n{plan}"
             );
         }
+    }
+    // Leased jobs given back by their tokens (the shutdown's cut, a lost commit): their rows and
+    // new row versions, never the backlog (a large running set: below, beside the burial backlog).
+    c.batch_execute(
+        "UPDATE zn_job SET state = 'running', attempts = 1, lease_token = 'gone', \
+         lease_until = now() + interval '30 seconds' WHERE tenant_id = 1 AND id <= 40",
+    )
+    .await?;
+    for n in [10, 40] {
+        buffers(&c, &give_back(n)).await?;
+        let (given, plan) = buffers(&c, &give_back(n)).await?;
+        let most = MOST + PER_LEASED * u64::from(n);
+        assert!(
+            given < most,
+            "a give-back of {n} jobs read {given} buffers, at most {most}:\n{plan}"
+        );
     }
     Ok(())
 }
@@ -379,6 +396,18 @@ async fn a_lease_buries_at_most_its_bound_of_a_large_backlog() -> Result {
         r#"["test:effect"]"#,
     );
     assert_eq!(buried(&c, &one).await?, 1);
+    // A give-back by token beside 200,000 running jobs of its tenant probes the primary key per
+    // listed job (#663), never the tenant's running set.
+    for n in [10, 40] {
+        buffers(&c, &give_back(n)).await?;
+        let (given, plan) = buffers(&c, &give_back(n)).await?;
+        let most = MOST + PER_LEASED * u64::from(n);
+        assert!(
+            given < most,
+            "a give-back of {n} of 200,000 running jobs read {given} buffers, at most {most}:\n{plan}"
+        );
+        assert!(plan.contains("zn_job__id__pk"), "{plan}");
+    }
     Ok(())
 }
 
@@ -666,5 +695,19 @@ fn firings(kind: &str) -> String {
     );
     FIRINGS
         .replace("$2", &format!("'{jobs}'"))
+        .replace("$1", "1")
+}
+
+// ── leased jobs given back by their tokens | shutdown and lost commits (#663) ──
+
+/// [`GIVE_BACK`] of the running jobs 1 to `n` of tenant 1 by their token (`gone`, as both fixtures
+/// lease them), its parameters written in as literals.
+fn give_back(n: u32) -> String {
+    let jobs: Vec<String> = (1..=n)
+        .map(|id| format!(r#"{{"id": {id}, "token": "gone"}}"#))
+        .collect();
+    GIVE_BACK
+        .replace("$3", "NULL")
+        .replace("$2", &format!("'[{}]'", jobs.join(", ")))
         .replace("$1", "1")
 }
