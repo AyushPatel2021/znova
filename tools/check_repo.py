@@ -3421,7 +3421,7 @@ def check_upgrade_paths(files: list[str], cwd: Path) -> list[str]:
         if m:
             n = code.count("\n", 0, m.start()) + 1
             errors.append(f"{f}:{n}: builds framework migration steps outside the upgrade gate's paths; add the "
-                          "file to PATHS in tools/upgrade_gate.py (docs/decisions.md 5 \"RO2 gate\")")
+                          "file to FIXED_PATHS in tools/upgrade_gate.py (docs/decisions.md 5 \"RO2 gate\")")
     return errors
 
 
@@ -3445,6 +3445,7 @@ def self_test_upgrade_paths() -> None:
         found = check_upgrade_paths(sorted(files), root)
         assert [e.split(":")[0] for e in found] == ["crates/zn-a/src/list.rs", "crates/zn-a/src/new_home.rs",
                                                    "crates/zn-a/src/tests_util.rs"], found
+        assert all("add the file to FIXED_PATHS in tools/upgrade_gate.py" in e for e in found), found
 
 
 # Routine RO6, lessons that became gates.

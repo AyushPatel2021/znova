@@ -1700,7 +1700,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   alone (`cargo check -p <member> --lib`: features unify across the workspace build, so a crate that builds only
   beside others fails).
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` and every
-  shortened form from `--no-v` (git accepts them; `--no-verbose` passes), force pushes, `git
+  shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole option counts, and so does
+  an alias holding one), force pushes, `git
   stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
   by every worktree), `git checkout -- <file>`, `checkout -f` and `git restore` without `--staged` (they drop every
   uncommitted change in the file; a `checkout <file>` without `--` reads like a branch and passes),
@@ -1746,8 +1747,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
   date").
 - The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, zn-bin]`, running
-  only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`: `FIXED_PATHS` and the `src/`
-  of `zn-install`, `zn-schema`, `zn-sql` and every workspace crate they depend on, read from the manifests, so a
+  only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`: `FIXED_PATHS` and `src/` and
+  `Cargo.toml` of `zn-install`, `zn-schema`, `zn-sql` and every crate they depend on by path, read from the manifests, so a
   crate they start to use is covered without an edit, #676; a crate update or a new
   toolchain included: `Cargo.lock`, the root `Cargo.toml`, `rust-toolchain.toml`, `.cargo/config.toml`; job-level `if` only, so the
   skipped job still reports; a failed `changes` runs it; a failed or skipped `zn-bin` fails it in its first step,

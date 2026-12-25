@@ -56,6 +56,14 @@ RULES = [
 SEGMENTS = re.compile(r"&&|\|\||;|\||\n")
 # Quoted text (commit messages, echo arguments) is data, not flags.
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+# A quoted word that is a whole option is still the option (`git commit "--no-verify"`), unlike quoted text; an
+# option's value stays data.
+QUOTED_OPTION = re.compile(r"(?<![^\s;&|(])([\"'])(-{1,2}[\w-]+)(=(?:(?!\1).)*)?\1(?![^\s;&|)])")
+# An alias holding the flag skips the hooks each time it runs: `git config alias.x '...'` or `git -c alias.x=...`.
+ALIAS = re.compile(r"\bgit\b[^\n|;&\"']*?(?:\sconfig\b[^\n|;&\"']*?\s|\s-c\s*)"
+                   r"(?:\"alias\.[\w.-]+=((?:\\.|[^\"\\])*)\"|'alias\.[\w.-]+=([^']*)'"
+                   r"|alias\.[\w.-]+(?:=|\s+)(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|(\S+)))")
+NO_VERIFY = re.compile(r"--no-v(?:e(?:r(?:i(?:f(?:y)?)?)?)?)?\b")
 # A command handed to another shell as one quoted argument is checked as a command of its own.
 NESTED = re.compile(r"(?:\b(?:ba|z|da)?sh\s+-[a-z]*c|\beval)\s+(?:'([^']*)'|\"((?:\\.|[^\"\\])*)\")")
 # A quoted value of git's -c option is a setting, not data: `git -c "core.hooksPath=/dev/null" commit`.
@@ -88,13 +96,19 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
     reason = gh_text_verdict(command, cwd or os.getcwd())
     if reason:
         return reason
+    # A `git` inside quoted text is data (a message naming an alias).
+    quoted = [q.span() for q in QUOTED.finditer(command)]
+    for alias in ALIAS.finditer(command):
+        if not any(a < alias.start() < b for a, b in quoted) and any(value and NO_VERIFY.search(value) for value in alias.groups()):
+            return "an alias that skips the hooks; fix what the guard or checks report"
     if QUOTED_SETTING.search(command):
         return "never skip the hooks; fix what the guard or checks report"
     for inner in NESTED.finditer(command):
         reason = verdict(inner[1] if inner[1] is not None else inner[2])
         if reason:
             return reason
-    for segment in SEGMENTS.split(QUOTED.sub("''", command)):
+    for segment in SEGMENTS.split(QUOTED.sub("''", QUOTED_OPTION.sub(
+            lambda q: q[2] + ("=''" if q[3] else ""), command))):
         segment = segment.strip()
         texts = (segment, GIT_OPTIONS.sub("git", segment))
         # Git's own `-c` settings are not skipped with the read: only `-C dir` and the like.
@@ -110,7 +124,10 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
 def self_test() -> None:
     blocked = ["git add -A", "cd x && git add .", "git add --all", "git commit --no-verify -m x",
                "git commit -n -m x", "git push --force",
-               "git am --no-v x.patch", "git commit --no-ve -m x", "git commit --no-ver -m x",
+               "git am --no-v x.patch", 'git commit "--no-verify" -m x', 'git commit "--no-verif"',
+               "git commit '-n' -m x", 'git push "--force" origin x', "git config alias.cc 'commit --no-verify'",
+               'git config --global alias.cc "commit --no-veri"', "git -c alias.cc='commit --no-verify' cc",
+               'git -c "alias.cc=commit --no-v" cc', "git commit --no-ve -m x", "git commit --no-ver -m x",
                "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
                "git reset --hard HEAD~1", "git clean -fd", "gh pr merge 5", "gh pr merge 5 --squash --admin",
@@ -135,6 +152,8 @@ def self_test() -> None:
                "git stash drop", "git stash drop stash@{1}", "git checkout -f main", "git checkout --force x"]
     allowed = ["git add docs/status.md", "git add ./tools/guard.sh", "git commit -m 'no -n here'",
                "git commit --no-verbose -m x", "git commit -m 'about --no-veri'",
+               "git config alias.st 'status --no-verbose'", 'git commit "--message=a -n b"',
+               "git commit -m 'git config alias.cc --no-verify'",
                "git push", "git commit -m \"fix: -A and --force in text\"", "pnpm install", "cargo build", "git status --short", "echo npxs", "gh pr merge 5 --squash --delete-branch",
                "git -C /x/y log --oneline -3", "git -C . status --short", "git push -u origin feat/x",
                "git commit -m 'core.hooksPath in a message'", "git merge --no-edit origin/main",

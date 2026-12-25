@@ -49,13 +49,16 @@ FIXTURE = Path("spec/upgrade/fixture")
 # planner and the install compile in names, parsers and indexes from other crates (#676).
 TRIGGER_ROOTS = ("zn-install", "zn-schema", "zn-sql")
 
-# A change to any of these runs the gate, and so does one under `src/` of a crate `dependency_closure` finds.
+# A change to any of these runs the gate, and so does one to `src/` or `Cargo.toml` of a crate `dependency_closure`
+# finds (a change of features alone does not show in `Cargo.lock`).
 # `check_repo.py` fails a Rust file outside them that builds framework migration steps, so a new home for
 # migrations cannot slip past the trigger.
 FIXED_PATHS = (
     "crates/zn-install/**",
     "crates/zn-schema/**",
     "crates/zn-server/src/migrate.rs",
+    # `migrate.rs` takes the control, app and across roles from here.
+    "crates/zn-server/src/config.rs",
     "crates/zn-auth/src/schema.rs",
     "crates/zn-cli/src/database.rs",
     # A crate update or a new toolchain changes what zn is built from without touching any path above.
@@ -74,29 +77,35 @@ FIXED_PATHS = (
 
 
 def dependency_closure(roots: tuple[str, ...], root: Path) -> list[str]:
-    """`roots` and every workspace crate (a folder of `crates/`) they depend on, directly or not. Normal and build
-    dependencies, the per-target ones too; not dev-dependencies, which no upgrade runs. An unreadable manifest of a
-    root or of a crate found is an error, so the gate runs (CI) rather than being skipped."""
+    """The folders (relative to `root`) of `roots` (folders of `crates/`) and of every crate they depend on by path,
+    directly or not. Normal and build dependencies, the per-target ones too, and the paths a `workspace = true`
+    entry takes from the root manifest; not dev-dependencies, which no upgrade runs. A manifest that cannot be
+    read, or a path outside the repository, is an error, so the gate runs (CI) rather than being skipped."""
+    root = root.resolve()
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    shared = workspace.get("workspace", {}).get("dependencies", {})
     found: set[str] = set()
-    todo = list(roots)
+    todo = [f"crates/{name}" for name in roots]
     while todo:
-        name = todo.pop()
-        if name in found:
+        folder = todo.pop()
+        if folder in found:
             continue
-        found.add(name)
-        manifest = tomllib.loads((root / "crates" / name / "Cargo.toml").read_text(encoding="utf-8"))
-        tables = [manifest, *manifest.get("target", {}).values()]
-        for table in tables:
+        found.add(folder)
+        manifest = tomllib.loads((root / folder / "Cargo.toml").read_text(encoding="utf-8"))
+        for table in [manifest, *manifest.get("target", {}).values()]:
             for kind in ("dependencies", "build-dependencies"):
                 for key, spec in table.get(kind, {}).items():
-                    dep = spec.get("package", key) if isinstance(spec, dict) else key
-                    if (root / "crates" / dep / "Cargo.toml").is_file():
-                        todo.append(dep)
+                    base = root / folder
+                    if isinstance(spec, dict) and spec.get("workspace"):
+                        base, spec = root, shared.get(key)
+                    if isinstance(spec, dict) and "path" in spec:
+                        todo.append((base / spec["path"]).resolve().relative_to(root).as_posix())
     return sorted(found)
 
 
 def trigger_paths(root: Path = ROOT) -> tuple[str, ...]:
-    return FIXED_PATHS + tuple(f"crates/{name}/src/**" for name in dependency_closure(TRIGGER_ROOTS, root))
+    return FIXED_PATHS + tuple(path for folder in dependency_closure(TRIGGER_ROOTS, root)
+                               for path in (f"{folder}/src/**", f"{folder}/Cargo.toml"))
 
 
 PATHS = trigger_paths()
@@ -1691,23 +1700,35 @@ def release_rows(before: dict, after: dict) -> tuple[list[str], list[str]]:
 def closure_self_test() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        (root / "Cargo.toml").write_text('[workspace.dependencies]\ne = { path = "crates/e" }\nserde = "1"\n')
 
-        def crate(name: str, text: str) -> None:
-            (root / "crates" / name).mkdir(parents=True, exist_ok=True)
-            (root / "crates" / name / "Cargo.toml").write_text(f'[package]\nname = "{name}"\n{text}')
+        def crate(folder: str, text: str) -> None:
+            (root / folder).mkdir(parents=True, exist_ok=True)
+            (root / folder / "Cargo.toml").write_text(f'[package]\nname = "{Path(folder).name}"\n{text}')
 
-        crate("a", '[dependencies]\nb = { path = "../b" }\nserde = "1"\n[dev-dependencies]\nd = { path = "../d" }\n')
-        crate("b", '[build-dependencies]\nrenamed = { package = "c", path = "../c" }\n')
-        crate("c", "[target.'cfg(unix)'.dependencies]\ne.workspace = true\n")
-        crate("d", "")
-        crate("e", '[dependencies]\nb = { path = "../b" }\n')
-        assert dependency_closure(("a",), root) == ["a", "b", "c", "e"], dependency_closure(("a",), root)
-        try:
-            dependency_closure(("gone",), root)
-        except OSError:
-            pass
-        else:
-            raise AssertionError("a root without a manifest must be an error")
+        crate("crates/a", '[dependencies]\nb = { path = "../b" }\nserde.workspace = true\n'
+                          '[dev-dependencies]\nd = { path = "../d" }\n')
+        crate("crates/b", '[build-dependencies]\nrenamed = { package = "c", path = "../c" }\n'
+                          '[dependencies]\nout = { path = "../../vendor/out" }\n')
+        crate("crates/c", "[target.'cfg(unix)'.dependencies]\ne.workspace = true\n")
+        crate("crates/d", "")
+        crate("crates/e", '[dependencies]\nb = { path = "../b" }\n')
+        crate("vendor/out", "")
+        got = dependency_closure(("a",), root)
+        assert got == ["crates/a", "crates/b", "crates/c", "crates/e", "vendor/out"], got
+
+        def fails(name: str) -> None:
+            try:
+                dependency_closure((name,), root)
+            except (OSError, ValueError):
+                return
+            raise AssertionError(f"{name}: a manifest that cannot be followed must be an error")
+
+        fails("gone")
+        crate("crates/f", '[dependencies]\nlost = { path = "../lost" }\n')
+        fails("f")
+        crate("crates/g", '[dependencies]\nfar = { path = "../../.." }\n')
+        fails("g")
 
 
 def self_test() -> None:
@@ -1737,6 +1758,8 @@ def self_test() -> None:
     for compiled in ("zn-engine", "zn-logic", "zn-runtime", "zn-jobs"):
         assert triggered([f"crates/{compiled}/src/x.rs"]), f"{compiled} is compiled into the upgrade"
     assert triggered(["crates/zn-jobs/src/queue.rs"])
+    assert triggered(["crates/zn-engine/Cargo.toml"]), "features alone do not show in Cargo.lock"
+    assert triggered(["crates/zn-server/src/config.rs"]), "migrate.rs takes its roles from it"
     assert outside_inputs(["packages/sdk/src/model.ts", "docs/error-codes.md", "spec/vectors/x.json"]) == []
     assert outside_inputs(["docs/status.md"]) == ["docs/status.md"]
     assert expand([{"key": "u{n}", "repeat": 2, "values": {"name": "U {n}", "x": 1}}]) == [

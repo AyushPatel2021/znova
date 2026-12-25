@@ -119,14 +119,17 @@ check_index() {
   [ "$rc" -le 1 ] || report "the vocabulary check of the files could not run (git grep exit $rc)"
   [ -z "$hits" ] || report "banned legacy vocabulary in files:"$'\n'"$hits"
 
+  # Listed first and on its own: in a pipe, a `git ls-files` that fails under grep's "no match" reads as clean.
+  local paths
+  paths="$(git ls-files)" || { report "the paths could not be listed (git ls-files exit $?)"; paths=""; }
   rc=0
   # The path is the hit, so it is named by its place in the list: `git ls-files | sed -n <N>p` shows it.
-  hits="$(git ls-files | grep -P -i -n -- "$BANNED" | cut -d: -f1 | sed 's/^/entry /; s/$/ of git ls-files/')" || rc=$?
+  hits="$(grep -P -i -n -- "$BANNED" <<<"$paths" | cut -d: -f1 | sed 's/^/entry /; s/$/ of git ls-files/')" || rc=$?
   [ "$rc" -le 1 ] || report "the vocabulary check of the paths could not run (grep exit $rc)"
   [ -z "$hits" ] || report "banned legacy vocabulary in paths:"$'\n'"$hits"
 
   rc=0
-  hits="$(git ls-files | grep -E -- "$SFC_EXT")" || rc=$?
+  hits="$(grep -E -- "$SFC_EXT" <<<"$paths")" || rc=$?
   [ "$rc" -le 1 ] || report "the file type check could not run (grep exit $rc)"
   [ -z "$hits" ] || report ".tsx, .jsx and .svelte files are not allowed (views and components are .vue files):"$'\n'"$hits"
 
@@ -264,6 +267,14 @@ self_test() {
     grep -qF "$check could not run (git grep exit 2)" <<<"$out" \
       || { echo "self-test FAILED: $check passed with a git grep that could not run" >&2; exit 1; }
   done
+  # A `git ls-files` that fails is named, never read as "no refused path".
+  mkdir -p "$base/broken-ls"
+  printf '#!/bin/sh\n[ "$1" = ls-files ] && [ $# = 1 ] && exit 128\nexec "%s" "$@"\n' "$real_git" > "$base/broken-ls/git"
+  chmod +x "$base/broken-ls/git"
+  out="$(cd "$tmp" && PATH="$base/broken-ls:$PATH" "$guard" 2>&1 >/dev/null)" && {
+    echo "self-test FAILED: a git ls-files that could not run passed the index check" >&2; exit 1; }
+  grep -qF "the paths could not be listed (git ls-files exit 128)" <<<"$out" \
+    || { echo "self-test FAILED: the failed git ls-files is not named" >&2; exit 1; }
   printf 'fix: x\n' > "$base/msg"
   if PATH="$base/broken:$PATH" "$guard" --msg "$base/msg" >/dev/null 2>&1; then
     echo "self-test FAILED: a grep that could not run passed the message check" >&2; exit 1

@@ -34,9 +34,9 @@ use_pinned_node() {
   local want bin
   want="v$(cat "$root/.nvmrc")"
   if [ "$(node --version 2>/dev/null)" != "$want" ] && [ -s "${NVM_DIR:-$HOME/.nvm}/nvm.sh" ]; then
-    # shellcheck disable=SC1091
     # nvm reads unset variables.
     set +u
+    # shellcheck disable=SC1091
     . "${NVM_DIR:-$HOME/.nvm}/nvm.sh" >/dev/null || true
     if bin="$(nvm which "${want#v}" 2>/dev/null)" && [ -n "$bin" ]; then PATH="$(dirname "$bin"):$PATH"; fi
     set -u
