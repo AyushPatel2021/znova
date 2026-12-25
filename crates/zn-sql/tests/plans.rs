@@ -925,6 +925,7 @@ fn px_split_read(
         count: None,
         names: zn_sql::query::Names::default(),
         keyset: keyset.map(Box::new),
+        arms: Vec::new(),
     }
 }
 

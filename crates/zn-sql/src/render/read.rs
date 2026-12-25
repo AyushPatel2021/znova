@@ -174,31 +174,14 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
             page_filter(w, q, &root.filter, scoped, chain)?;
             filter = w.sql.split_off(mark);
         }
+        // Each arm's whole filter, its values shared with the other arms' and the chain's.
         Some(narrowed) => {
-            // Each arm's whole filter, its values shared with the other arms' and the chain's.
-            w.reuse_values(true);
-            for f in &narrowed {
-                if let Err(e) = page_filter(w, q, f, scoped, chain) {
-                    w.reuse_values(false);
-                    return Err(e);
-                }
-                arms.push(w.sql.split_off(mark));
-            }
-            w.reuse_values(false);
+            arms = shared(w, mark, &narrowed, |w, f| {
+                page_filter(w, q, f, scoped, chain)
+            })?;
         }
     }
-    let mut parts = Vec::new();
-    if let Some(branches) = chain {
-        w.reuse_values(true);
-        for b in branches {
-            if let Err(e) = and_filter(w, b) {
-                w.reuse_values(false);
-                return Err(e);
-            }
-            parts.push(w.sql.split_off(mark));
-        }
-        w.reuse_values(false);
-    }
+    let parts = shared(w, mark, chain.unwrap_or_default(), and_filter)?;
     for r in &q.refs {
         ref_join(w, r)?;
     }
@@ -418,6 +401,27 @@ fn cuts_first(q: &Read) -> bool {
 }
 
 // ── Keyset pages split by runs (docs/decisions.md section 3 "Keyset pages split by runs") ──
+
+/// Each of `items` written by `write` as its own text (split off at `mark`), every value equal to
+/// one bound before under it sharing that one's placeholder ([`Writer::reuse_values`]).
+fn shared<T>(
+    w: &mut Writer,
+    mark: usize,
+    items: &[T],
+    write: impl Fn(&mut Writer, &T) -> Result<(), RenderError>,
+) -> Result<Vec<String>, RenderError> {
+    w.reuse_values(true);
+    let mut texts = Vec::with_capacity(items.len());
+    for item in items {
+        if let Err(e) = write(w, item) {
+            w.reuse_values(false);
+            return Err(e);
+        }
+        texts.push(w.sql.split_off(mark));
+    }
+    w.reuse_values(false);
+    Ok(texts)
+}
 
 /// The page's `WHERE` text over `filter`: the tenant setting's marker when scoped, the tenant, the
 /// filter, and the keyset's branch or nested condition unless the page reads it as a `chain`.

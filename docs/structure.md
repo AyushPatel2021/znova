@@ -1223,10 +1223,11 @@ ZN_FILTER_NODES 200 (1..10000; then
 (1..ZN_FILTER_VALUES), ZN_FILTER_VALUES
 5000 (1..30000; both then 400 ZN-F215),
 ZN_KEYSET_SPLIT_BRANCHES 9 (1..61; the most
-branches a continued search page is read as,
-each one index range; 1 sends the nested
-form; decisions 3 "Keyset pages split by
-runs");
+branches a search page is read as, each one
+index range: the arms of an or times each
+arm's keyset split; 1 sends the nested form
+and no arms; decisions 3 "Keyset pages split
+by runs", 5 *One branch per rule*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3

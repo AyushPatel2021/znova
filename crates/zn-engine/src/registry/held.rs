@@ -424,31 +424,43 @@ mod tests {
     fn an_arm_no_index_hands_in_order_leaves_the_or_whole() {
         let reg = armed();
         // One role: no `OR`.
-        assert!(arms_of(&reg, "t:order", &["t:seller"], &[]).is_empty());
+        assert_eq!(
+            arms_of(&reg, "t:order", &["t:seller"], &[]),
+            Vec::<Cond>::new()
+        );
         // Two rules of one role: neither is sole, so no list index; with a sole rule beside them,
         // the `k` arms still have none.
-        assert!(arms_of(&reg, "t:order", &["t:auditor"], &[]).is_empty());
-        assert!(arms_of(&reg, "t:order", &["t:seller", "t:auditor"], &[]).is_empty());
+        assert_eq!(
+            arms_of(&reg, "t:order", &["t:auditor"], &[]),
+            Vec::<Cond>::new()
+        );
+        assert_eq!(
+            arms_of(&reg, "t:order", &["t:seller", "t:auditor"], &[]),
+            Vec::<Cond>::new()
+        );
         // A condition inside a rule's `or` is not listed: `x = 1` has no list index.
-        assert!(arms_of(&reg, "t:order", &["t:seller", "t:viewer"], &[]).is_empty());
+        assert_eq!(
+            arms_of(&reg, "t:order", &["t:seller", "t:viewer"], &[]),
+            Vec::<Cond>::new()
+        );
         // An order other than the default: no list index holds it.
-        assert!(
+        assert_eq!(
             arms_of(
                 &reg,
                 "t:order",
                 &["t:seller", "t:clerk"],
                 &[("number", false)]
-            )
-            .is_empty()
+            ),
+            Vec::<Cond>::new()
         );
-        assert!(
+        assert_eq!(
             arms_of(
                 &reg,
                 "t:order",
                 &["t:seller", "t:clerk"],
                 &[("when", false)]
-            )
-            .is_empty()
+            ),
+            Vec::<Cond>::new()
         );
         // `id` descending on the plain model: each `(column, id)` read backward over its range.
         assert_eq!(
@@ -484,7 +496,7 @@ mod tests {
                 Cond::And(vec![eq("b", 4), eq("k", 5)]),
             ]
         );
-        assert!(m.arms(&unordered, &order).is_empty());
+        assert_eq!(m.arms(&unordered, &order), Vec::<Cond>::new());
         // Not an equality, not on the root, or an empty order: no arm.
         let lt = Cond::Cmp {
             col: zn_sql::query::Col {
@@ -494,7 +506,10 @@ mod tests {
             op: CmpOp::Lt,
             value: zn_sql::query::Value::Int(1),
         };
-        assert!(m.arms(&Cond::Or(vec![lt, eq("b", 1)]), &order).is_empty());
+        assert_eq!(
+            m.arms(&Cond::Or(vec![lt, eq("b", 1)]), &order),
+            Vec::<Cond>::new()
+        );
         let related = Cond::Cmp {
             col: zn_sql::query::Col {
                 alias: Ident::new("t1").unwrap_or_else(|e| panic!("{e}")),
@@ -503,16 +518,19 @@ mod tests {
             op: CmpOp::Eq,
             value: zn_sql::query::Value::Int(1),
         };
-        assert!(
-            m.arms(&Cond::Or(vec![related, eq("b", 1)]), &order)
-                .is_empty()
+        assert_eq!(
+            m.arms(&Cond::Or(vec![related, eq("b", 1)]), &order),
+            Vec::<Cond>::new()
         );
-        assert!(
-            m.arms(&Cond::Or(vec![eq("a", 1), eq("b", 1)]), &[])
-                .is_empty()
+        assert_eq!(
+            m.arms(&Cond::Or(vec![eq("a", 1), eq("b", 1)]), &[]),
+            Vec::<Cond>::new()
         );
         // A filter with no `OR`, or an `OR` of one arm after folding: nothing.
-        assert!(m.arms(&eq("a", 1), &order).is_empty());
-        assert!(m.arms(&Cond::Or(vec![eq("a", 1)]), &order).is_empty());
+        assert_eq!(m.arms(&eq("a", 1), &order), Vec::<Cond>::new());
+        assert_eq!(
+            m.arms(&Cond::Or(vec![eq("a", 1)]), &order),
+            Vec::<Cond>::new()
+        );
     }
 }

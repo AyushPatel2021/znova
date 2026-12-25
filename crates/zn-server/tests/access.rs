@@ -610,12 +610,12 @@ fn two_sole_rules(sales: &mut Json) -> Result {
     for role in ["sales:clerk", "sales:keeper"] {
         access.push(json!({"model": "sales:order", "role": role, "read": true}));
     }
-    let rules = sales["rules"].as_array_mut().ok_or("no rules")?;
-    rules.push(
+    let added = sales["rules"].as_array_mut().ok_or("no rules")?;
+    added.push(
         json!({"name": "drafts_read", "model": "sales:order", "roles": ["sales:clerk"],
                       "filter": ["state", "=", "draft"], "ops": {"read": true}}),
     );
-    rules.push(
+    added.push(
         json!({"name": "rich_read", "model": "sales:order", "roles": ["sales:keeper"],
                       "filter": ["customer", "=", RICH], "ops": {"read": true}}),
     );
@@ -721,10 +721,9 @@ fn a_list_through_several_sole_rules_holds_each_order_once() -> Result {
         let named = |n: &str| json!(["number", "=", n]);
         assert_eq!(found(&s, both, "sales:order", named("D2")).await?.len(), 1);
         assert_eq!(found(&s, both, "sales:order", named("C1")).await?.len(), 1);
-        assert!(
-            found(&s, both, "sales:order", named("C2"))
-                .await?
-                .is_empty()
+        assert_eq!(
+            found(&s, both, "sales:order", named("C2")).await?,
+            Vec::<i64>::new()
         );
         Ok(())
     })?
