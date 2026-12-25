@@ -592,6 +592,7 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
         // Every answer written within what zn-sql counted for it.
         assert!(text.contains("zn_answer_undercounted_total 0"), "{text}");
         write_runs_scraped(&text);
+        audit_writes_scraped(&text);
         // Module logic: its series exactly when a module has logic.
         assert_eq!(
             text.contains("zn_logic_calls_total{outcome=\"ran\"}"),
@@ -1011,4 +1012,16 @@ fn a_known_job_run_moves_its_kinds_series_and_no_tenant_is_a_label() -> Result {
         }
         Ok(())
     })?
+}
+
+// ── The audit records written | #618 ──
+
+/// The audit records committed: every kind, always, so a kind never seen still has its series.
+fn audit_writes_scraped(text: &str) {
+    for kind in zn_sql::audit::KINDS {
+        assert!(
+            text.contains(&format!("zn_audit_writes_total{{kind=\"{kind}\"}} ")),
+            "{kind}: {text}"
+        );
+    }
 }

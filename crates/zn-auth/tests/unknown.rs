@@ -186,7 +186,7 @@ async fn a_refused_network_still_serves_its_live_sessions() -> Result {
     );
     // Revoked, the session stops skipping at once: its mark went with the user's forget, so on
     // the refused network it now waits like any token never seen live.
-    assert!(a.revoke_sessions(T1, 7).await?);
+    assert!(a.revoke_sessions(T1, 7, &common::by()).await?);
     let after = a.signed_from_at(T1, &session.token, ADDRESS, at).await;
     assert!(after.is_err_and(|e| e.code() == "ZN-A533"));
     assert_eq!(

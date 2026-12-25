@@ -36,6 +36,24 @@ pub const MODEL_CHARS_MAX: usize = 127;
 /// The longest module version a `module.install` record keeps, so its largest body fits
 /// [`BodyLimit::MIN`] whatever the setting.
 pub const MODULE_VERSION_MAX: usize = 128;
+/// The most role ids one list of a user write names: the record API's `MAX_IDS`, which zn-server
+/// holds at or below this at build time, so [`BodyLimit::DEFAULT`] grows with it (#631).
+pub const ROLE_IDS_MAX: u32 = 1_000;
+/// The largest `user.roles` body any valid write makes ([`Body::user_roles`]): an add and a remove of
+/// [`ROLE_IDS_MAX`] ids each, every id apart from the next and at the largest id, so each is its own
+/// run; the longest `via`, every character past the Basic Multilingual Plane; the longest model and
+/// user; the keys, the kind and the actor. The largest body of every other kind is smaller, and
+/// [`BodyLimit::DEFAULT`] is the next power of two above this (docs/decisions.md 7.7 "Limits").
+pub const ROLES_BODY_MAX: u32 = 2 * ROLE_IDS_MAX * WIDEST_RUN_BYTES
+    + VIA_CHARS_MAX * WIDEST_CHAR_BYTES
+    + SUBJECT_CHARS_MAX
+    + ENVELOPE_BYTES;
+/// A run `[first,last]` at the largest id (19 digits each) and the comma before it.
+const WIDEST_RUN_BYTES: u32 = 2 * 19 + 4;
+/// A character past the Basic Multilingual Plane, written as two `\u` escapes.
+const WIDEST_CHAR_BYTES: u32 = 12;
+/// The keys, quotes and punctuation of a body, its kind and its actor, generously.
+const ENVELOPE_BYTES: u32 = 512;
 
 /// The kinds of record (docs/decisions.md 7.7 "Body"): framework names, each with its test; a new
 /// kind is added here and to [`KINDS`].
@@ -86,6 +104,12 @@ pub const KINDS: [Kind; 17] = [
 ];
 
 impl Kind {
+    /// Its place in [`KINDS`] (declaration order, which a test holds to it).
+    #[must_use]
+    pub(crate) const fn place(self) -> usize {
+        self as usize
+    }
+
     /// The name the log stores.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -607,6 +631,27 @@ impl Body {
         };
         Self::new(kind, actor, via, Some(&subject), Map::new())
     }
+
+    // ── Sessions ended | #618 ──
+
+    /// Every session of user record `user` ended by `actor` through `via` (`session.revoke`, the
+    /// auth epoch bumped): about `<model>/<user>`, with whether the user's keys were revoked too
+    /// (`keys`). Never a token or a session id.
+    ///
+    /// # Errors
+    /// `ZN-A562`: as [`Body::user_roles`].
+    pub fn session_revoke(
+        actor: Option<i64>,
+        via: Via,
+        model: &str,
+        user: i64,
+        keys: bool,
+    ) -> Result<Self, AuditError> {
+        let subject = user_subject(model, user, &[])?;
+        let mut detail = Map::new();
+        detail.insert("keys".to_owned(), Json::from(keys));
+        Self::new(Kind::SessionRevoke, actor, via, Some(&subject), detail)
+    }
 }
 
 /// What a write gave a user's roles ([`Body::user_roles`]).
@@ -651,9 +696,10 @@ fn holds_nul(value: &Json) -> bool {
     }
 }
 
-/// The most bytes one body may have: `ZN_AUDIT_BODY_BYTES`, 16,384 by default, 1,024 to 1,048,576
-/// (rule 18). A body over it refuses its action, never truncated; every kind's inputs are bounded so
-/// its largest body fits the default.
+/// The most bytes one body may have: `ZN_AUDIT_BODY_BYTES`, 131,072 by default (the next power of two
+/// above [`ROLES_BODY_MAX`]), 1,024 to 1,048,576 (rule 18). A body over it refuses its action, never
+/// truncated; every kind's inputs are bounded so its largest body fits the default, so no valid write
+/// is refused for its record under the default (#631).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BodyLimit(u32);
 
@@ -661,7 +707,7 @@ impl BodyLimit {
     pub const VAR: &'static str = "ZN_AUDIT_BODY_BYTES";
     pub const MIN: u32 = 1_024;
     pub const MAX: u32 = super::BODY_CEILING;
-    pub const DEFAULT: Self = Self(16_384);
+    pub const DEFAULT: Self = Self(ROLES_BODY_MAX.next_power_of_two());
 
     /// # Errors
     /// `ZN-A560` outside [`BodyLimit::MIN`] to [`BodyLimit::MAX`].
@@ -701,6 +747,11 @@ impl BodyLimit {
     }
 }
 
+const _: () = assert!(
+    BodyLimit::DEFAULT.get() <= BodyLimit::MAX,
+    "the largest user.roles body no longer fits the table's ceiling"
+);
+
 impl Default for BodyLimit {
     fn default() -> Self {
         Self::DEFAULT
@@ -729,6 +780,7 @@ pub fn append(tenant: TenantId, body: &Body, limit: BodyLimit) -> Result<Fixed, 
         },
         rows: true,
         what: "audit append",
+        audit: Some(body.kind),
     })
 }
 

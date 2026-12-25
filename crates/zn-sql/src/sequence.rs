@@ -328,6 +328,7 @@ pub fn probe(
         statement: w.finish()?,
         rows: true,
         what: "sequence probe",
+        audit: None,
     })
 }
 
@@ -766,6 +767,7 @@ pub fn draw_item(d: &Draw<'_>) -> Result<Fixed, RenderError> {
         statement: draw(d)?,
         rows: true,
         what: "sequence draw",
+        audit: None,
     })
 }
 

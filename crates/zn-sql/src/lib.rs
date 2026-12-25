@@ -54,6 +54,9 @@ pub use db::{
 // Appended: reads under one byte budget (RT-5).
 pub use db::ReadBudget;
 
+// Appended: the audit records committed, by kind (docs/decisions.md 7.7 "Metrics").
+pub use db::AuditWriteStats;
+
 // Appended: time partitions (docs/decisions.md 7.7).
 pub mod partition;
 

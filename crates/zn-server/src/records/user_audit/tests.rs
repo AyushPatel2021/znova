@@ -62,7 +62,10 @@ fn a_record_the_log_refuses_is_refused_before_anything_is_sent() {
     let mut big = UserAudits::new(Some(3));
     let scattered: Vec<i64> = (0..1_000).map(|i| i64::MAX - 2 * i).collect();
     big.roles("base:user", 5, &Links::Set(scattered));
-    let e = big.appends(T, BodyLimit::default()).map(|_| ());
+    // The largest role list fits the default (#631); a setting below its body refuses it.
+    assert!(big.appends(T, BodyLimit::default()).is_ok());
+    let small = BodyLimit::new(16_384).expect("a limit in range");
+    let e = big.appends(T, small).map(|_| ());
     assert_eq!(e.map_err(|e| e.code()), Err("ZN-A563"));
     // A subject is a user id from 1 (a caller's user 0 is dropped, below).
     let mut nobody = UserAudits::new(Some(3));
