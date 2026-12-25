@@ -556,4 +556,5 @@ Hardening, eighth pass (2026-12-25): a delete's walk is one recursive statement 
 `ZN_CASCADE_INLINE` ids and past it page by page from a cursor of the transaction, noted page by page
 (`zn_logic::effects::Effects::deleting`), so no more than a page of ids is held and nothing is left out at any size;
 it was one statement per edge and level with every reached id in memory (decisions 2.2 "On the write path, as built";
-`zn-sql/tests/reach.rs`).
+`zn-sql/tests/reach.rs`; `zn-server/tests/delete_walk.rs`: a page of exactly the rows reached sends what the default
+sends, one row more adds the declare and two fetches, and every row reached is recomputed at every page size).

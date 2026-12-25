@@ -915,4 +915,140 @@ mod tests {
         dues.undo();
         assert_eq!(dues.computes.len(), 2);
     }
+
+    // ── What a delete reaches ──
+
+    /// A `ref` of the module `walk` to `target`, with its `on_delete`.
+    fn to(name: &str, target: &str, on_delete: &str) -> Json {
+        json!({"name": name, "label": name, "help": "A reference",
+               "type": {"kind": "ref", "target": format!("walk:{target}"), "on_delete": on_delete}})
+    }
+
+    /// The module `walk`: `head` rows own `line` rows; a `part` hangs from both and from a parent
+    /// part (a diamond and a reference to its own model); a `mark` loses its line when the line
+    /// goes; a `hold` refuses the delete of its head; a `tag` links to heads (`ref_many`); `other`
+    /// is unrelated.
+    fn walk_registry() -> Registry {
+        let model = |i: usize, name: &str, fields: Vec<Json>| {
+            let mut all = vec![json!({"name": "title", "label": "Title", "help": "A title",
+                                      "type": {"kind": "text"}, "pii": false})];
+            all.extend(fields);
+            for (k, f) in all.iter_mut().enumerate() {
+                f["stable_id"] = json!(k + 1);
+            }
+            json!({"id": format!("walk:{name}"), "stable_id": i, "label": name,
+                   "help": "A model of the walk", "fields": all})
+        };
+        let module = json!({"format": 1,
+        "module": {"name": "walk", "version": "0.1.0", "framework": "^0.1", "label": "Walk",
+                   "summary": "Shapes of a delete's walk"},
+        "models": [
+            model(1, "head", vec![]),
+            model(2, "line", vec![to("head", "head", "cascade")]),
+            model(3, "part", vec![to("head", "head", "cascade"), to("line", "line", "cascade"),
+                                  to("parent", "part", "cascade")]),
+            model(4, "mark", vec![to("line", "line", "set_null")]),
+            model(5, "hold", vec![to("head", "head", "restrict")]),
+            model(6, "tag", vec![json!({"name": "heads", "label": "Heads", "help": "Links",
+                                        "type": {"kind": "ref_many", "target": "walk:head"}})]),
+            model(7, "other", vec![]),
+        ]});
+        let manifest: zn_engine::manifest::Manifest =
+            serde_json::from_value(module).unwrap_or_else(|e| panic!("{e}"));
+        Registry::load(&[manifest], &zn_engine::physical::Catalog::default())
+            .unwrap_or_else(|e| panic!("{e:#?}"))
+    }
+
+    fn walk_model(reg: &Registry, name: &str) -> ModelRef {
+        reg.model(&format!("walk:{name}"))
+            .map_or_else(|| panic!("no {name}"), Model::handle)
+    }
+
+    /// Each edge as (from, model, field, to), the tags read through `meanings`.
+    fn described(reg: &Registry, edges: &[ReachEdge], meanings: &[Meaning]) -> BTreeSet<String> {
+        let id_of = |m: ModelRef| reg.get(m).map_or("?", |m| m.id.as_str());
+        let say = |tag: i64| match usize::try_from(tag).ok().and_then(|i| meanings.get(i)) {
+            Some(Meaning::Deleted(m)) => format!("deleted {}", id_of(*m)),
+            Some(Meaning::Emptied(m, f)) => format!("emptied {}.{f}", id_of(*m)),
+            None => panic!("tag {tag} means nothing"),
+        };
+        edges
+            .iter()
+            .map(|e| {
+                let m = reg
+                    .models()
+                    .iter()
+                    .find(|m| m.table == e.table)
+                    .unwrap_or_else(|| panic!("no model has table {}", e.table));
+                let f = m
+                    .fields()
+                    .iter()
+                    .find(|f| f.column() == Some(&e.column))
+                    .unwrap_or_else(|| panic!("no field has column {}", e.column));
+                assert_eq!(e.pick.as_str(), "id");
+                format!("{} -> {}.{} -> {}", say(e.from), m.id, f.name, say(e.tag))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_delete_walks_every_cascade_down_and_every_set_null_one_level() -> Result<(), LogicFault> {
+        let reg = walk_registry();
+        let (edges, meanings) = reach_edges(&reg, walk_model(&reg, "head"))?;
+        assert_eq!(
+            meanings.first(),
+            Some(&Meaning::Deleted(walk_model(&reg, "head")))
+        );
+        assert_eq!(
+            described(&reg, &edges, &meanings),
+            BTreeSet::from(
+                [
+                    "deleted walk:head -> walk:line.head -> deleted walk:line",
+                    "deleted walk:head -> walk:part.head -> deleted walk:part",
+                    "deleted walk:line -> walk:part.line -> deleted walk:part",
+                    "deleted walk:part -> walk:part.parent -> deleted walk:part",
+                    "deleted walk:line -> walk:mark.line -> emptied walk:mark.line",
+                ]
+                .map(String::from)
+            ),
+            "restrict, links and unrelated models are not walked"
+        );
+        // Each model reached has one tag, however many paths reach it.
+        let deleted = meanings
+            .iter()
+            .filter(|m| matches!(m, Meaning::Deleted(_)))
+            .count();
+        assert_eq!(deleted, 3);
+        assert_eq!(edges.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn a_delete_of_a_model_nothing_points_at_has_no_edges() -> Result<(), LogicFault> {
+        let reg = walk_registry();
+        for name in ["other", "mark", "hold"] {
+            let (edges, meanings) = reach_edges(&reg, walk_model(&reg, name))?;
+            assert!(edges.is_empty(), "{name}");
+            assert_eq!(meanings, vec![Meaning::Deleted(walk_model(&reg, name))]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_delete_lower_down_walks_only_what_hangs_below() -> Result<(), LogicFault> {
+        let reg = walk_registry();
+        let (edges, meanings) = reach_edges(&reg, walk_model(&reg, "line"))?;
+        assert_eq!(
+            described(&reg, &edges, &meanings),
+            BTreeSet::from(
+                [
+                    "deleted walk:line -> walk:part.line -> deleted walk:part",
+                    "deleted walk:line -> walk:mark.line -> emptied walk:mark.line",
+                    "deleted walk:part -> walk:part.parent -> deleted walk:part",
+                ]
+                .map(String::from)
+            )
+        );
+        Ok(())
+    }
 }

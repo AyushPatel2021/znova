@@ -734,7 +734,19 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   alone, like the executor's: no user edited that record. Deletes recompute what pointed at the
   deleted rows too: a path ending in a relation is watched for deletes of what it reaches, and
   before a delete the server notes every row the database will delete with it (`on_delete:
-  cascade`, recursively) and every reference it will empty (`set_null`). The update notes include
+  cascade`, recursively) and every reference it will empty (`set_null`). That walk is one recursive
+  statement over every edge (2026-12-25; `zn_sql::query::Reach`): each model the delete reaches and
+  each emptied reference is a tag, `UNION` keeps each (tag, row) once, so a row two paths reach
+  counts once and a cycle in the data ends, and every edge filters on the tenant. It is read capped
+  at `ZN_CASCADE_INLINE` + 1 rows (default 10,000, or `ZN_LOCK_CAP` when lower; 1 to `ZN_LOCK_CAP`);
+  a walk that reaches more runs again behind a transaction cursor (`DECLARE ... NO SCROLL CURSOR`,
+  `FETCH FORWARD`) and is noted page by page, so at most a page of ids is held, nothing is left out
+  at any size, and the walk is evaluated once (keyset pages would re-run the recursion per page).
+  Before, it sent one statement per edge at each level and held every id reached. `restrict`
+  references are left to the database, which refuses the delete; `ref_many` link rows are not
+  walked, since a deleted row's own note already makes due every owner reading through a link. A
+  delete reaching more than a page sends the declare and one fetch per page more (tested in
+  `zn-server` `tests/delete_walk.rs`). The update notes include
   `version`, `updated_at` and `updated_by`, and a create's own computes reading system columns run
   again after the insert. Recomputes run in rounds (everything due, each model's groups in
   dependency order), at most 256. A value the database itself refuses after a recompute (a check
