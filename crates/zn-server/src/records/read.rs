@@ -118,11 +118,20 @@ pub async fn fetch<'a>(
     let order = compiler
         .order(scope, &q.order)
         .map_err(|e| ApiError::compile(&e, "/order"))?;
+    let filter = Cond::And(vec![scope.rows.clone(), q.filter]);
+    // A search reads an `OR` of conditions each on an index in the page's order (several sole
+    // record rules) as one branch per condition, when they fit the page's branch budget
+    // (`ZN_KEYSET_SPLIT_BRANCHES`, shared with the keyset's split below; docs/decisions.md
+    // section 5 "Indexes for declared paths", *One branch per rule*). A read of ids holds at most
+    // its ids.
+    let (arms, split_budget) = branches(q.paging, state.reads().keyset_split_branches, || {
+        model.arms(&filter, &order)
+    });
     let root = Select {
         tenant: caller.tenant(),
         from: root(model)?,
         columns: sel.columns.clone(),
-        filter: Cond::And(vec![scope.rows.clone(), q.filter]),
+        filter,
         order,
         limit: Some(q.limit),
         offset: q.offset,
@@ -137,6 +146,7 @@ pub async fn fetch<'a>(
         q.related_limit,
     )?;
     plan.read.count = q.count.then_some(COUNT_CAP);
+    plan.read.arms = arms;
     // Before the keyset: a page's fit reads its columns and limits only, so a trusted copy of the
     // read (below) keeps the same fit.
     page::fit(&mut plan.read, state.db().answer_cells(), 0)?;
@@ -159,7 +169,7 @@ pub async fn fetch<'a>(
             after,
             reads.cursor_max_bytes,
             held,
-            reads.keyset_split_branches,
+            split_budget,
             trust.as_deref(),
         )?;
     }
@@ -432,6 +442,7 @@ pub async fn count(
                 count: Some(COUNT_CAP),
                 names: zn_sql::query::Names::default(),
                 keyset: None,
+                arms: Vec::new(),
             })
             .await?;
         found.count.map_or((0, false), |c| (c.n, c.capped))
@@ -487,6 +498,25 @@ fn query_limit(query: Option<&str>) -> Result<Option<u32>, ApiError> {
         found = Some(n);
     }
     Ok(found)
+}
+
+// ── One branch per rule (docs/decisions.md section 5 "Indexes for declared paths", *One branch per rule*) ──
+
+/// The arms a read sends (`zn_sql::query::Read::arms`, from `arms`, asked only for a search) and the
+/// keyset split budget each arm gets, within `budget` (`ZN_KEYSET_SPLIT_BRANCHES`, the most branches
+/// one page sends): a search whose arms fit reads them, each splitting a cursor within `budget`
+/// divided by the arms; more arms than `budget`, or a read of ids or of one record, reads the `or`
+/// whole with the whole budget, never a refusal. The split is divided whenever there are arms: a
+/// page continues after a cursor only without an offset (a search takes one or the other), and
+/// every search page is cut first, so the renderer reads such a page as its arms.
+fn branches(paging: Paging, budget: usize, arms: impl FnOnce() -> Vec<Cond>) -> (Vec<Cond>, usize) {
+    let arms = match paging {
+        Paging::Search => Some(arms()).filter(|a| a.len() <= budget),
+        Paging::Ids(_) | Paging::One => None,
+    }
+    .unwrap_or_default();
+    let split = budget / arms.len().max(1);
+    (arms, split)
 }
 
 #[cfg(test)]

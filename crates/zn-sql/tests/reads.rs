@@ -60,6 +60,7 @@ fn items_with_groups(tenant: i64, scope: &Cond) -> Read {
         count: None,
         names: zn_sql::query::Names::default(),
         keyset: None,
+        arms: Vec::new(),
     }
 }
 
@@ -97,6 +98,7 @@ fn groups_with_items(tenant: i64, cap: u32) -> Read {
         count: Some(10),
         names: zn_sql::query::Names::default(),
         keyset: None,
+        arms: Vec::new(),
     }
 }
 
@@ -444,6 +446,7 @@ fn items_by_amount(offset: Option<u32>) -> Read {
         count: None,
         names: zn_sql::query::Names::default(),
         keyset: None,
+        arms: Vec::new(),
     }
 }
 
