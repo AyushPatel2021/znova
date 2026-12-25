@@ -1,7 +1,7 @@
 //! Write transactions on a leased connection.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio_postgres::Client;
 use tokio_postgres::error::{Severity, SqlState};
@@ -9,6 +9,7 @@ use tokio_postgres::error::{Severity, SqlState};
 use super::lane::{Pooled, Share};
 use super::read::{Decoder, Fit, Sink};
 use super::{Leased, Opening, ReadRows, Row, execute, run, stream_raw};
+use crate::audit::Kind;
 use crate::error::{DbError, RenderError};
 use crate::meter;
 use crate::query::{
@@ -34,6 +35,8 @@ pub struct Tx {
     pub(super) failed: AtomicBool,
     /// Savepoints set so far ([`super::SAVEPOINTS`] at most).
     pub(super) savepoints: AtomicUsize,
+    /// The audit records its waves appended, counted when it commits (`Tx::settle_audits`).
+    pub(super) audits: Mutex<Vec<Kind>>,
     pub(super) _share: Share,
 }
 
@@ -88,6 +91,7 @@ async fn open(lane: Arc<Leased>, tenant: TenantId, begin: String) -> Result<Tx, 
         tenant,
         failed: AtomicBool::new(false),
         savepoints: AtomicUsize::new(0),
+        audits: Mutex::new(Vec::new()),
         _share: share,
     })
 }
@@ -370,12 +374,15 @@ impl Tx {
     /// with an `Idempotency-Key` repeats with it ([`crate::request_key`]); one without reads first.
     async fn end(&mut self, verb: Verb) -> Result<(), DbError> {
         let Some(client) = self.client.take() else {
+            self.settle_audits(false);
             return Ok(());
         };
         let Err(e) = batch(&client, verb.sql(), 1).await else {
+            self.settle_audits(verb == Verb::Commit);
             self.lane.give_back([client]);
             return Ok(());
         };
+        self.settle_audits(false);
         let sqlstate = e.code().map(|c| c.code().to_owned());
         let gone = gone(&e, &client);
         let e = DbError::from(e);

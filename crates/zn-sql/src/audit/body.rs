@@ -104,6 +104,12 @@ pub const KINDS: [Kind; 17] = [
 ];
 
 impl Kind {
+    /// Its place in [`KINDS`] (declaration order, which a test holds to it).
+    #[must_use]
+    pub(crate) const fn place(self) -> usize {
+        self as usize
+    }
+
     /// The name the log stores.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -625,6 +631,27 @@ impl Body {
         };
         Self::new(kind, actor, via, Some(&subject), Map::new())
     }
+
+    // ── Sessions ended | #618 ──
+
+    /// Every session of user record `user` ended by `actor` through `via` (`session.revoke`, the
+    /// auth epoch bumped): about `<model>/<user>`, with whether the user's keys were revoked too
+    /// (`keys`). Never a token or a session id.
+    ///
+    /// # Errors
+    /// `ZN-A562`: as [`Body::user_roles`].
+    pub fn session_revoke(
+        actor: Option<i64>,
+        via: Via,
+        model: &str,
+        user: i64,
+        keys: bool,
+    ) -> Result<Self, AuditError> {
+        let subject = user_subject(model, user, &[])?;
+        let mut detail = Map::new();
+        detail.insert("keys".to_owned(), Json::from(keys));
+        Self::new(Kind::SessionRevoke, actor, via, Some(&subject), detail)
+    }
 }
 
 /// What a write gave a user's roles ([`Body::user_roles`]).
@@ -753,6 +780,7 @@ pub fn append(tenant: TenantId, body: &Body, limit: BodyLimit) -> Result<Fixed, 
         },
         rows: true,
         what: "audit append",
+        audit: Some(body.kind),
     })
 }
 

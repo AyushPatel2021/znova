@@ -80,6 +80,9 @@ pub use savepoint::SAVEPOINTS;
 // Appended: the file a `file` column names (docs/decisions.md 7.8).
 pub use read::FileMeta;
 
+// Appended: the audit records committed, by kind (docs/decisions.md 7.7 "Metrics").
+pub use wave::AuditWriteStats;
+
 use crate::decode::Cell;
 use crate::error::DbError;
 use crate::meter;

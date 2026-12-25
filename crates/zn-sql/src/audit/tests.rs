@@ -1447,3 +1447,45 @@ fn the_largest_roles_delta_fits_the_default_limit() {
         "ZN-A563"
     );
 }
+
+// ── Sessions ended, and the records counted by kind | #618 ──
+
+#[test]
+fn a_session_revoke_names_the_user_and_whether_keys_went_too() {
+    let api = || ok(Via::named("api"));
+    let body = ok(Body::session_revoke(Some(3), api(), "base:user", 9, false));
+    assert_eq!(body.kind(), Kind::SessionRevoke);
+    assert_eq!(
+        text(&body.bytes()),
+        r#"{"actor":3,"detail":{"keys":false},"kind":"session.revoke","subject":"base:user/9","via":"api"}"#
+    );
+    let keys = ok(Body::session_revoke(None, api(), "base:user", 9, true));
+    assert_eq!(doc(&keys)["detail"]["keys"], true);
+    for bad in [
+        Body::session_revoke(Some(3), api(), "Base:user", 9, false),
+        Body::session_revoke(Some(3), api(), "base:user", 0, false),
+        Body::session_revoke(Some(0), api(), "base:user", 9, false),
+    ] {
+        assert_eq!(refused(bad), "ZN-A562");
+    }
+}
+
+#[test]
+fn each_append_carries_its_kind_and_each_kind_its_place_in_kinds() {
+    for (i, kind) in KINDS.iter().enumerate() {
+        assert_eq!(kind.place(), i, "{kind}");
+    }
+    let body = ok(Body::session_revoke(
+        Some(3),
+        ok(Via::named("api")),
+        "base:user",
+        9,
+        false,
+    ));
+    let fixed = match append(TenantId(1), &body, BodyLimit::DEFAULT) {
+        Ok(f) => f,
+        Err(e) => panic!("{e}"),
+    };
+    assert_eq!(fixed.audit, Some(Kind::SessionRevoke));
+    assert!(format!("{fixed:?}").contains("SessionRevoke"));
+}

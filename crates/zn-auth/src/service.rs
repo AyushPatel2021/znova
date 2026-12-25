@@ -314,15 +314,27 @@ impl<S: PrincipalSource> Auth<S> {
             .map(drop)
     }
 
-    /// Ends every session of `user` by bumping the auth epoch; `false` when the user has no
-    /// credential.
+    /// Ends every session of `user` by bumping the auth epoch, with its `session.revoke` audit
+    /// record by `by` in the same commit (decisions 7.7; its detail's `keys` is `false`, as this
+    /// ends sessions only); `false`, with nothing written, when the user has no credential.
+    /// `by.host` is not used.
     ///
     /// # Errors
-    /// `ZN-A512`, `ZN-A514`.
-    pub async fn revoke_sessions(&self, tenant: TenantId, user: i64) -> Result<bool, AuthError> {
+    /// `ZN-A512`, `ZN-A514`; `ZN-A562` a record body refused (a user below 1, a model that is no
+    /// framework name) and `ZN-A563` one over the body limit, both before anything is sent;
+    /// `ZN-A561`, `ZN-A564` the append refused (the transaction rolled back).
+    pub async fn revoke_sessions(
+        &self,
+        tenant: TenantId,
+        user: i64,
+        by: &SetBy<'_>,
+    ) -> Result<bool, AuthError> {
         let i = &*self.inner;
+        let record = Body::session_revoke(by.actor, by.via.clone(), by.model, user, false)
+            .and_then(|body| audit::append(tenant, &body, i.config.audit_body))
+            .map_err(AuthError::Audit)?;
         let now = time::micros(SystemTime::now());
-        let revoked = store::revoke_sessions(&i.db, &i.names, tenant, user, now).await;
+        let revoked = store::revoke_sessions(&i.db, &i.names, tenant, user, now, record).await;
         i.cache.forget_user(tenant, user, now);
         revoked
     }

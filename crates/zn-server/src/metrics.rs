@@ -61,6 +61,10 @@
 //! - [`FilesShares`]: the filestore (`zn_files::Files::stats` through `AppState::files`): its upload
 //!   slots and spool (`Fair::new`: `crates/zn-files/src/lib.rs` -> pools `files_uploads` and
 //!   `files_spool`), uploads by outcome, bytes received, store writes and their time.
+//! - [`AuditWrites`]: `Db::audit_writes` of every pool summed, the audit records committed by kind
+//!   (`zn_audit_writes_total{kind}`, every kind of `zn_sql::audit::KINDS` always present;
+//!   docs/decisions.md 7.7 "Metrics"). Counted in zn-sql's wave once a record's `COMMIT` succeeded,
+//!   so no writer can forget it and a rolled-back record never counts.
 //!
 //! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
 //! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
@@ -91,7 +95,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use zn_obs::{Collect, Family, Source};
 use zn_sql::db::AnswerStats;
-use zn_sql::{Db, LaneStat, LaneStats, WaveStats};
+use zn_sql::{AuditWriteStats, Db, LaneStat, LaneStats, WaveStats};
 
 use crate::config::ConfigError;
 use crate::health::ReadyStats;
@@ -1152,6 +1156,9 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     out.push(Box::new(KeyedWrites(state.clone())));
     out.push(Box::new(WriteRuns(state.clone())));
     out.push(Box::new(FilesShares(state.clone())));
+    let mut dbs = vec![state.db().clone()];
+    dbs.extend(worker.map(|w| w.db().clone()));
+    out.push(Box::new(AuditWrites { dbs }));
     out
 }
 
@@ -1512,6 +1519,31 @@ impl Source for FilesShares {
         out.counter(FILES_BYTES, &[], s.bytes as f64);
         out.counter(FILES_STORE_PUTS, &[], s.store_puts as f64);
         out.counter(FILES_STORE_SECONDS, &[], s.store_micros as f64 / 1e6);
+    }
+}
+
+// ── The audit records written | #618 ──
+
+const AUDIT_WRITES: Family = Family {
+    name: "zn_audit_writes_total",
+    help: "Audit records committed, by kind (counted once their transaction committed).",
+};
+
+/// The audit records the pools' transactions committed (`Db::audit_writes`), summed by kind.
+pub struct AuditWrites {
+    /// Every pool that writes: `requests`, and `jobs` when the worker runs here.
+    pub dbs: Vec<Db>,
+}
+
+impl Source for AuditWrites {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let stats: Vec<AuditWriteStats> = self.dbs.iter().map(|db| db.audit_writes()).collect();
+        for kind in zn_sql::audit::KINDS {
+            let n: u64 = stats.iter().map(|s| s.get(kind)).sum();
+            out.counter(AUDIT_WRITES, &[("kind", kind.as_str())], n as f64);
+        }
     }
 }
 

@@ -588,6 +588,13 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
             text.contains("zn_db_waves_total{pool=\"requests\",outcome=\"committed\"}"),
             "{text}"
         );
+        // The audit records committed: every kind, always (#618).
+        for kind in zn_sql::audit::KINDS {
+            assert!(
+                text.contains(&format!("zn_audit_writes_total{{kind=\"{kind}\"}} ")),
+                "{kind}: {text}"
+            );
+        }
         // Every answer written within what zn-sql counted for it.
         assert!(text.contains("zn_answer_undercounted_total 0"), "{text}");
         write_runs_scraped(&text);
