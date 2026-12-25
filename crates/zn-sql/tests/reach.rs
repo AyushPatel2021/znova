@@ -2,14 +2,15 @@
 //! recursive statement over every edge, through several levels, reaches each row once (a diamond
 //! counts once and a cycle in the data ends), reads an emptied reference one level deep and never
 //! another tenant's rows; capped it stops at its cap, and behind a cursor it is read page by page,
-//! one statement a page, each row once, whatever the page size.
+//! one statement a page, each row once, whatever the page size, then closed in one more; each walk
+//! of a transaction takes a new cursor, also after a savepoint's rollback closed the one before.
 mod common;
 
 use std::collections::BTreeSet;
 use std::error::Error;
 
 use common::id;
-use zn_sql::query::{Reach, ReachEdge, TenantId};
+use zn_sql::query::{Col, Cond, Reach, ReachEdge, RowLock, Select, TableRef, TenantId, Value};
 use zn_testkit::TestDb;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -113,12 +114,12 @@ async fn behind_a_cursor_the_walk_is_read_page_by_page_each_row_once() -> Result
     let t = TestDb::new("sql", &setup()).await?;
     for page in [1_u32, 3, 8, 9] {
         let tx = t.db().begin(TenantId(1)).await?;
-        tx.declare_reach(&reach(), 0).await?;
+        let walk = tx.declare_reach(&reach()).await?;
         let mut all = Vec::new();
         let mut fetches = 0;
         let (done, counts) = zn_sql::meter::measure(async {
             loop {
-                let rows = tx.fetch_reach(TenantId(1), 0, page).await?;
+                let rows = tx.fetch_reach(&walk, page).await?;
                 fetches += 1;
                 assert!(rows.len() <= page as usize);
                 let last = rows.len() < page as usize;
@@ -136,9 +137,20 @@ async fn behind_a_cursor_the_walk_is_read_page_by_page_each_row_once() -> Result
         let got: BTreeSet<(i64, i64)> = all.iter().copied().collect();
         assert_eq!(got.len(), all.len(), "page {page}: a row came twice");
         assert_eq!(got, expected(), "page {page}");
-        // A second walk of the same transaction takes the next cursor.
-        tx.declare_reach(&reach(), 1).await?;
-        assert_eq!(tx.fetch_reach(TenantId(1), 1, 100).await?.len(), 8);
+        // Closing it is one statement more.
+        let (closed, counts) = zn_sql::meter::measure(tx.close_reach(walk)).await;
+        closed?;
+        assert_eq!(counts.statements, 1, "{counts}");
+        // Each walk of the transaction takes the next cursor: two are open at once, each read on
+        // its own.
+        let second = tx.declare_reach(&reach()).await?;
+        let third = tx.declare_reach(&reach()).await?;
+        assert_ne!(second, third);
+        assert_eq!(tx.fetch_reach(&third, 100).await?.len(), 8);
+        assert_eq!(tx.fetch_reach(&second, 3).await?.len(), 3);
+        tx.close_reach(third).await?;
+        assert_eq!(tx.fetch_reach(&second, 100).await?.len(), 5);
+        tx.close_reach(second).await?;
         tx.rollback().await?;
     }
     Ok(())
@@ -156,6 +168,51 @@ async fn another_tenants_walk_reaches_only_its_rows() -> Result {
     assert_eq!(got, BTreeSet::from([(0, 1), (1, 13), (2, 103), (3, 1003)]));
     // A statement for another tenant than the transaction's is refused before it is sent.
     assert!(tx.reach(&reach(), 100).await.is_err());
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_walk_declared_after_a_savepoint_goes_with_its_rollback_and_the_next_one_is_new() -> Result
+{
+    let t = TestDb::new("sql", &setup()).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    let lock = Select {
+        tenant: TenantId(1),
+        from: TableRef {
+            table: id("walk_a"),
+            alias: id("r"),
+        },
+        columns: vec![Col {
+            alias: id("r"),
+            column: id("id"),
+        }],
+        filter: Cond::In {
+            col: Col {
+                alias: id("r"),
+                column: id("id"),
+            },
+            values: vec![Value::Int(1)],
+            negated: false,
+        },
+        order: vec![],
+        limit: None,
+        offset: None,
+    };
+    let point = id("zn_run");
+    let locked = tx
+        .savepoint_then_select_skip_locked(&point, &lock, RowLock::Update)
+        .await?;
+    assert_eq!(locked.map(|rows| rows.len()), Some(1));
+    let undone = tx.declare_reach(&reach()).await?;
+    tx.rollback_to_savepoint(&point).await?;
+    // The rollback closed it (fetching it now fails the transaction, so it is left alone); the
+    // walk after it takes a new cursor and reads everything.
+    let walk = tx.declare_reach(&reach()).await?;
+    assert_ne!(walk, undone);
+    let all: BTreeSet<(i64, i64)> = tx.fetch_reach(&walk, 100).await?.into_iter().collect();
+    assert_eq!(all, expected());
+    tx.close_reach(walk).await?;
     tx.rollback().await?;
     Ok(())
 }

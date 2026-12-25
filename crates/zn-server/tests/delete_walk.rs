@@ -94,19 +94,20 @@ fn a_delete_reaching_more_than_a_page_recomputes_every_row_it_reaches() -> Resul
             exact, default,
             "a walk that fits a page sends what the default sends"
         );
-        // One row more than a page: the walk again behind a cursor, read in pages of five (the
-        // declare and two fetches, three statements more), and the second page noted on its own.
+        // One row more than a page: the walk again behind a cursor, read in pages of five and
+        // closed (the declare, two fetches and the close: four statements more), the second page
+        // noted on its own.
         let over = delete_a_group(Some(ROWS - 1)).await?;
         assert_eq!(
             (over.statements, over.round_trips),
-            (default.statements + 3, default.round_trips + 3),
+            (default.statements + 4, default.round_trips + 4),
             "past a page the walk is read page by page: {over} against {default}"
         );
-        // Pages of two: the declare and four fetches (the last one empty).
+        // Pages of two: the declare, four fetches (the last one empty) and the close.
         let small = delete_a_group(Some(2)).await?;
         assert_eq!(
             (small.statements, small.round_trips),
-            (default.statements + 5, default.round_trips + 5),
+            (default.statements + 6, default.round_trips + 6),
             "smaller pages send more: {small} against {over}"
         );
         Ok(())

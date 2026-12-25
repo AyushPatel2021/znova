@@ -50,7 +50,7 @@ fn one_statement_over_every_edge_capped() -> Result<(), RenderError> {
 }
 
 #[test]
-fn the_cursor_runs_the_same_walk_and_its_pages_bind_nothing() -> Result<(), RenderError> {
+fn the_cursor_runs_the_same_walk_and_its_pages_and_close_bind_nothing() -> Result<(), RenderError> {
     let d = declare_reach(&q(), 4)?;
     assert_eq!(
         d.sql,
@@ -60,6 +60,9 @@ fn the_cursor_runs_the_same_walk_and_its_pages_bind_nothing() -> Result<(), Rend
     let f = fetch_reach(4, 500);
     assert_eq!(f.sql, "FETCH FORWARD 500 FROM \"zn$reach4\"");
     assert_eq!(f.params, Vec::<Option<Value>>::new());
+    let c = close_reach(4);
+    assert_eq!(c.sql, "CLOSE \"zn$reach4\"");
+    assert_eq!(c.params, Vec::<Option<Value>>::new());
     Ok(())
 }
 

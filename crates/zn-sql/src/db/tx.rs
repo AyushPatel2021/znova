@@ -1,6 +1,6 @@
 //! Write transactions on a leased connection.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio_postgres::Client;
@@ -38,6 +38,9 @@ pub struct Tx {
     /// The audit records its waves appended, counted when it commits (`Tx::settle_audits`).
     pub(super) audits: Mutex<Vec<Kind>>,
     pub(super) _share: Share,
+    /// Cursors numbered so far (`Tx::next_cursor`), so two walks of one transaction never share a
+    /// name.
+    pub(super) cursors: AtomicU32,
 }
 
 pub(super) async fn begin(
@@ -93,6 +96,7 @@ async fn open(lane: Arc<Leased>, tenant: TenantId, begin: String) -> Result<Tx, 
         savepoints: AtomicUsize::new(0),
         audits: Mutex::new(Vec::new()),
         _share: share,
+        cursors: AtomicU32::new(0),
     })
 }
 
@@ -479,6 +483,13 @@ impl Tx {
     /// guard without checks or a probe without ids (nothing sent).
     pub async fn guard(&self, q: &Guard) -> Result<(), DbError> {
         self.rows(q.tenant, render::guard(q)).await.map(drop)
+    }
+
+    // ── Cursors of a transaction (docs/decisions.md 2.2 "On the write path, as built") ──
+
+    /// The next cursor number of this transaction: each call a new one, whoever asks.
+    pub(crate) fn next_cursor(&self) -> u32 {
+        self.cursors.fetch_add(1, Ordering::Relaxed)
     }
 }
 

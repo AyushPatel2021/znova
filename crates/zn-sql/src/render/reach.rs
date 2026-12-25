@@ -19,8 +19,10 @@
 //! of each row's model, through the index of each foreign key (rule 18 indexes every one). `UNION`
 //! keeps one copy of each `(tag, id)`: a row reached by two paths comes once and a cycle in the data
 //! ends. The answer is read either capped ([`reach`], `LIMIT`) or page by page from a cursor of the
-//! transaction ([`declare_reach`], [`fetch_reach`]), which Postgres runs lazily as pages are fetched,
-//! so the walk is done once however many pages it takes and only a page is ever held here.
+//! transaction ([`declare_reach`], [`fetch_reach`], then [`close_reach`]), which Postgres runs lazily
+//! as pages are fetched, so the walk is done once however many pages it takes and only a page of its
+//! rows is ever held here. Closing it frees what the walk holds on the server (the `UNION`'s rows
+//! seen) before the transaction goes on.
 
 use super::writer::{TENANT, Writer};
 use crate::db::Row;
@@ -104,6 +106,25 @@ pub fn fetch_reach(n: u32, rows: u32) -> Statement {
     }
 }
 
+/// `CLOSE "zn$reach<n>"`: walk `n` done (no parameters).
+#[must_use]
+pub fn close_reach(n: u32) -> Statement {
+    Statement {
+        sql: format!("CLOSE {}", cursor(n)),
+        params: Vec::new(),
+    }
+}
+
+/// A walk behind a cursor of its transaction ([`Tx::declare_reach`]): read with
+/// [`Tx::fetch_reach`], then given back to [`Tx::close_reach`]. Its number comes from the
+/// transaction, so two walks of one transaction never share a cursor.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a declared walk is read, then closed"]
+pub struct ReachCursor {
+    tenant: TenantId,
+    n: u32,
+}
+
 /// `(tag, id)` of each row of a walk.
 fn tagged(rows: &[Row]) -> Result<Vec<(i64, i64)>, DbError> {
     rows.iter()
@@ -125,26 +146,45 @@ impl Tx {
         tagged(&self.rows(q.tenant, reach(q, limit)).await?)
     }
 
-    /// Runs [`declare_reach`]: walk `n` of this transaction, read with [`Tx::fetch_reach`].
+    /// Runs [`declare_reach`] under the transaction's next cursor number: the walk, read with
+    /// [`Tx::fetch_reach`] and closed with [`Tx::close_reach`].
     ///
     /// # Errors
-    /// As [`Tx::select`] (a cursor `n` already declared in this transaction is `42P03`).
-    pub async fn declare_reach(&self, q: &Reach, n: u32) -> Result<(), DbError> {
-        self.count(q.tenant, declare_reach(q, n)).await.map(drop)
+    /// As [`Tx::select`].
+    pub async fn declare_reach(&self, q: &Reach) -> Result<ReachCursor, DbError> {
+        let n = self.next_cursor();
+        self.count(q.tenant, declare_reach(q, n)).await?;
+        Ok(ReachCursor {
+            tenant: q.tenant,
+            n,
+        })
     }
 
-    /// Runs [`fetch_reach`]: the next at most `rows` `(tag, id)` rows of walk `n`; fewer once it is
+    /// Runs [`fetch_reach`]: the next at most `rows` `(tag, id)` rows of the walk; fewer once it is
     /// done.
     ///
     /// # Errors
     /// As [`Tx::select`]; `ZN-S322` a row that is not two integers.
     pub async fn fetch_reach(
         &self,
-        tenant: TenantId,
-        n: u32,
+        cursor: &ReachCursor,
         rows: u32,
     ) -> Result<Vec<(i64, i64)>, DbError> {
-        tagged(&self.rows(tenant, Ok(fetch_reach(n, rows))).await?)
+        tagged(
+            &self
+                .rows(cursor.tenant, Ok(fetch_reach(cursor.n, rows)))
+                .await?,
+        )
+    }
+
+    /// Runs [`close_reach`]: the walk done, what it holds on the server freed.
+    ///
+    /// # Errors
+    /// As [`Tx::select`].
+    pub async fn close_reach(&self, cursor: ReachCursor) -> Result<(), DbError> {
+        self.count(cursor.tenant, Ok(close_reach(cursor.n)))
+            .await
+            .map(drop)
     }
 }
 
