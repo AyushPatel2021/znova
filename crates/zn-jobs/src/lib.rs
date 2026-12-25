@@ -213,6 +213,25 @@ mod tests {
                     .any(|s| s.contains("\"zn_job__last_attempt__ix\"")),
             "{kinds:?}"
         );
+        let sweep = sweep_schedule().map_err(|e| e.to_string());
+        assert_eq!(
+            sweep.map(|s| (s.name, s.job.kind, s.job.run_as)),
+            Ok((
+                SWEEP_SCHEDULE.to_owned(),
+                SWEEP_KIND.to_owned(),
+                RunAs::Framework
+            ))
+        );
+    }
+
+    #[test]
+    fn the_dead_kind_index_is_built_concurrently() {
+        let role = zn_sql::Ident::new("zn_app")
+            .ok()
+            .and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role name");
+        };
         let dead: Vec<String> = framework_migrations(&role).map_or_else(
             |_| Vec::new(),
             |l| {
@@ -228,15 +247,6 @@ mod tests {
                 && s.contains("(\"tenant_id\", \"kind\", \"id\")")
                 && s.contains("WHERE \"state\" = E'dead'")),
             "{dead:?}"
-        );
-        let sweep = sweep_schedule().map_err(|e| e.to_string());
-        assert_eq!(
-            sweep.map(|s| (s.name, s.job.kind, s.job.run_as)),
-            Ok((
-                SWEEP_SCHEDULE.to_owned(),
-                SWEEP_KIND.to_owned(),
-                RunAs::Framework
-            ))
         );
     }
 }
