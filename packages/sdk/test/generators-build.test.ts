@@ -174,13 +174,27 @@ test("readGenerators takes back only what generator(...) writes, for the module'
 
 test("requireGeneratorFiles: every generators/ file of the real folder has its entry, and every entry its file (ZN-M036)", async () => {
   await withScratch(async (dir) => {
-    const root = writeModule(join(dir, "own"), { "generators/item.ts": "x", "generators/item.test.ts": "x", "generators/readme.md": "x" });
+    const root = writeModule(join(dir, "own"), { "generators/item.ts": "x", "generators/item.test.ts": "x" });
     const item = generator("own:item", { fields: { name: recipe.fake("company") } });
     requireGeneratorFiles(root, [item]);
     assert.throws(() => requireGeneratorFiles(root, []), coded(CODES.evaluation, /reported no generator for generators\/item\.ts/));
     const tag = generator("own:tag", { fields: { name: recipe.text(1, 2) } });
     assert.throws(() => requireGeneratorFiles(root, [item, tag]), coded(CODES.evaluation, /generators of no file: generators\/tag\.ts/));
     requireGeneratorFiles(join(dir, "none"), []);
+    // Anything but snake_case .ts files directly in generators/ is refused, so no recipe vanishes quietly (ZN-E509).
+    const strays: [string, Readonly<Record<string, string>>, RegExp][] = [
+      ["a note", { "generators/readme.md": "x" }, /generators\/readme\.md is not a snake_case \.ts file/],
+      ["a nested folder", { "generators/more/item.ts": "x" }, /generators\/more is a folder/],
+      ["a name in capitals", { "generators/Item.ts": "x" }, /generators\/Item\.ts is not a snake_case \.ts file/],
+      ["a compiled file", { "generators/item.js": "x" }, /generators\/item\.js is not a snake_case \.ts file/],
+    ];
+    for (const [name, files, message] of strays) {
+      const stray = writeModule(join(dir, name.replaceAll(" ", "_")), { "generators/item.ts": "x", ...files });
+      assert.throws(() => requireGeneratorFiles(stray, [item]), coded("ZN-E509", message), name);
+    }
+    const file = join(dir, "file");
+    writeModule(file, { generators: "x" });
+    assert.throws(() => requireGeneratorFiles(file, []), coded("ZN-E509", /generators is not a folder/));
   });
 });
 
@@ -192,6 +206,14 @@ test("the build refuses a misnamed file, two definitions in one file, another mo
       ["none in a file", { "generators/item.ts": "export const x = 1;\n" }, {}, "ZN-E509", /generators\/item\.ts exports 0 generator definitions/],
       ["another module's model", {}, { "generators/item.ts": ITEM_GENERATOR }, "ZN-E509", /generator own:item: own:item is a model of another module/],
       ["an extension of a model not extended", {}, { "generators/own_tag.ts": NOTE_EXTENSION.replace("own:item", "own:tag") }, "ZN-E509", /ext does not extend own:tag/],
+      [
+        "the module's own model file disabled",
+        { "module.ts": MODULE_TS("own").replace('"depends":[]', '"depends":[],"disabled":["models/tag.ts"]'), "generators/tag.ts": TAG_GENERATOR },
+        {},
+        "ZN-E509",
+        /generator own:tag: own defines no model own:tag \(a file module\.ts disables defines nothing\)[\s\S]*move generators\/tag\.ts out while its model file is disabled/,
+      ],
+      ["a nested folder in generators/", { "generators/item.ts": ITEM_GENERATOR, "generators/old/tag.ts": TAG_GENERATOR }, {}, "ZN-E509", /generators\/old is a folder/],
       [
         "an fn function not exported",
         { "generators/item.ts": `import { generator, recipe } from "@znova/sdk";\nexport const Items = generator("own:item", { fields: { name: recipe.fn("names") } });\nfunction names() { return []; }\nexport const unused = names;\n` },

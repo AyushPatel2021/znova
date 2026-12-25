@@ -33,8 +33,9 @@ Writes the volume generators of <module-dir>/generators/*.ts to <module-dir>/dis
 the manifest and the bundle: one entry per generator(...) or extendGenerator(...) definition, sorted by
 file, each file exporting exactly one, named after its model (generators/<entity>.ts for a model of the
 module, generators/<owner>_<entity>.ts for a model it extends) and exporting every function its fn
-recipes name. A malformed recipe is ZN-E505, a malformed definition or file, a generator of a model the
-module does not define or an extendGenerator of one it does not extend ZN-E509. Without generators the
+recipes name. A malformed recipe is ZN-E505; a malformed definition or file, anything in generators/ but
+snake_case .ts files (and their .test.ts files), a generator of a model the module does not define or an
+extendGenerator of one it does not extend ZN-E509. Without generators the
 file is not written (and an old one is removed).
 
   --rename OLD=NEW  keep the id (and the data) of a renamed model or field (one module folder only):

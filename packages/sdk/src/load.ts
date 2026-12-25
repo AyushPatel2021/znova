@@ -176,7 +176,7 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
   const modelFiles = existsSync(modelsDir) ? readdirSync(modelsDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).sort() : [];
   const mailNames = mailFolders(root);
   const reportNames = reportFolders(root);
-  const generatorFiles = tsFiles(join(root, "generators"));
+  const generatorFiles = generatorFolder(root);
   const named = [
     "module.ts",
     "security.ts",
@@ -438,9 +438,29 @@ async function importReport(url: string, module: string, name: string): Promise<
 
 // ── Volume generators (decisions 7.26 part 5) ──
 
-/** The `.ts` files of folder `at` but tests, sorted; none when it does not exist. */
-function tsFiles(at: string): string[] {
-  return existsSync(at) ? readdirSync(at).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).sort() : [];
+const GENERATOR_FILE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts$/;
+const GENERATOR_TEST = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.test\.ts$/;
+const GENERATOR_FOLDER_FIX = "keep one generators/<entity>.ts (or generators/<owner>_<entity>.ts) file per model directly in generators/, tests as <name>.test.ts";
+
+/**
+ * The definition files of `dir`'s `generators/` folder (its `.test.ts` files left out), sorted; none without the
+ * folder. Anything else there (a folder, a link, a file that is not a snake_case `.ts` file) is ZN-E509, so a
+ * recipe never vanishes quietly from `dist/generators.json`. Run on both sides: the sandbox on its copy, the
+ * parent on the real folder (`requireGeneratorFiles`).
+ */
+function generatorFolder(dir: string): string[] {
+  const at = join(dir, "generators");
+  if (!existsSync(at)) return [];
+  if (!lstatSync(at).isDirectory()) throw new DefinitionError("generators is not a folder", GENERATOR_FOLDER_FIX, CODES.generator);
+  const files: string[] = [];
+  for (const name of readdirSync(at).sort()) {
+    const stat = lstatSync(join(at, name));
+    if (!stat.isFile()) throw new DefinitionError(`generators/${name} is ${stat.isDirectory() ? "a folder" : "not a regular file"}`, GENERATOR_FOLDER_FIX, CODES.generator);
+    if (GENERATOR_TEST.test(name)) continue;
+    if (!GENERATOR_FILE.test(name)) throw new DefinitionError(`generators/${name} is not a snake_case .ts file`, GENERATOR_FOLDER_FIX, CODES.generator);
+    files.push(name);
+  }
+  return files;
 }
 
 /**
@@ -472,13 +492,14 @@ async function importGenerator(url: string, file: string): Promise<Generator> {
 }
 
 /**
- * Every `generators/*.ts` file of the real folder `dir` (tests left out) is the file of exactly one of the
+ * Every `generators/*.ts` file of the real folder `dir` (tests left out; anything else there is ZN-E509,
+ * `generatorFolder`) is the file of exactly one of the
  * `generators` read back from the sandbox's report, and each of those is a file there. Run by the parent, which
  * trusts neither the reported list nor its files: a definition that silently vanished would leave recipes out of
  * `dist/generators.json`. A mismatch is ZN-M036, as for model files.
  */
 export function requireGeneratorFiles(dir: string, generators: readonly Generator[]): void {
-  const files = tsFiles(join(dir, "generators")).map((f) => `generators/${f}`);
+  const files = generatorFolder(dir).map((f) => `generators/${f}`);
   const reported = generators.map((g) => generatorFile(g));
   const missing = files.filter((f) => !reported.includes(f));
   const extra = reported.filter((f) => !files.includes(f));

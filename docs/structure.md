@@ -490,10 +490,11 @@ znova/
                                   runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
                                   mail definitions (mail.ts, the `mail/` layout in mail-files.ts),
                                   reports (report.ts), volume generators (decisions 7.26: `generator` and
-                                  `extendGenerator` in generator.ts, with `readGenerators`, zn-build's check of what
-                                  the sandbox reports before it writes dist/generators.json, the recipe kinds and `recipe.*` in
-                                  generate-recipe.ts, the fake catalogue in generate-catalogue.ts, the
-                                  counter-based generator in generate-counter.ts, the value function and
+                                  `extendGenerator` in generator.ts, with `readGenerators`, zn-build's check
+                                  of what the sandbox reports before it writes dist/generators.json, the
+                                  recipe kinds and `recipe.*` in generate-recipe.ts, the fake catalogue in
+                                  generate-catalogue.ts, the counter-based generator in
+                                  generate-counter.ts, the value function and
                                   the `generators` helper for `fn` recipes in generate-value.ts) and the template files zn-build writes into the
                                   manifest (template-files.ts; the contract limits it shares with
                                   zn-template in template-limits.ts), and
@@ -976,8 +977,9 @@ neither among the folders nor built on the module path `ZN-M121`, both before an
 manifests and lockfiles of the modules it reads) and whose files are what that build wrote is reused and printed as `unchanged`
 (`packages/sdk/src/stamp.ts`, decisions 4 "Build cache and parallel sandboxes"); the record of the last
 build lives in `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else
-`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v2/` since the stamp covers `dist/generators.json`, and `compile/`, Node's compile
-cache of the SDK sources, a folder per checkout that the sandbox only reads, pruned after 30 idle days: decisions 4
+`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v2/` since the stamp covers
+`dist/generators.json`, and `compile/`, Node's compile cache of the SDK sources, a folder per checkout that
+the sandbox only reads, pruned after 30 idle days: decisions 4
 "The compile cache"), never in the
 repository, and CI sets it `off`, so CI always builds; a cache folder another user could write to is not
 used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`,

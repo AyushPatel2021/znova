@@ -21862,9 +21862,10 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   trashed })`; a module that extends a model gives recipes for its own added fields with `extendGenerator(...)` in
   `generators/<module>_<entity>.ts`. Named, so patchable: an extending module refines a field's recipe the way views
   are patched, and the last module in install order wins per field. `zn-build` compiles them into
-  `dist/generators.json` and (with DD5, see "As built" below) their functions into `dist/generators.js`, both outside
-  the manifest and the logic bundle (so a production registry and its bundle hash never carry them) and inside the contents list (7.16). The spec
-  examples get recipes too, so the review scenario runs before first-party modules have orders.
+  `dist/generators.json` and (with DD5, see "As built" below) their functions into `dist/generators.js`, both
+  outside the manifest and the logic bundle (so a production registry and its bundle hash never carry them) and
+  inside the contents list (7.16). The spec examples get recipes too, so the review scenario runs before first-party
+  modules have orders.
 - **Recipe kinds per field**, each typed by the field's kind in the SDK and checked by `zn check` (`ZN-E505`): `int`,
   `decimal` and `money` in a range with a distribution (`uniform`, `normal`, `zipf`), `date` and `instant` in a range
   relative to the run's start, `enum` with weights, `bool` with a share, `text` (words from the built-in word list,
@@ -21957,9 +21958,11 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   - *One definition per file, named after its model*: `generators/<entity>.ts` holds the `generator` of
     `<module>:<entity>`, `generators/<owner>_<entity>.ts` the `extendGenerator` of `<owner>:<entity>`, like model
     files; a `generator` of a model the module does not define (another module's, or one a disabled model file
-    defines) and an `extendGenerator` of a model it does not extend are `ZN-E509`. Reason: the file name says which
-    model a recipe is for, so an extending module's patch is found without reading every file, and a recipe can
-    never name fields the module has no say over. A generator of a model or extension whose file is disabled is
+    defines) and an `extendGenerator` of a model it does not extend are `ZN-E509`, and so is anything in
+    `generators/` but snake_case `.ts` files and their `.test.ts` files (a folder, a link, a `.js` or `.md` file), so
+    a recipe never drops out of the file quietly (`models/` still skips such files: #647). Reason: the file name
+    says which model a recipe is for, so an extending module's patch is found without reading every file, and a
+    recipe can never name fields the module has no say over. A generator of a model or extension whose file is disabled is
     refused like any enabled definition that refers to it (`ZN-M042`'s rule), and the message says to move the
     generator out while debugging; `disabled` stays `models/` and `logic/`, since naming `generators/` there changes
     the manifest's `disabled` contract (zn-engine's `DISABLED_FOLDERS`), a shared change left for when it is needed.
@@ -21975,7 +21978,10 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
     them by batch in the logic sandbox. Reason: what that file holds is the loader's contract, not the build's (a
     second bundle beside `dist/logic.js` in `zn-runtime`, what `generator`, `recipe` and the `generators` helper bind
     to there, the helper's counter and catalogue inlined as an SDK library); written before its reader, it would be
-    a guess that DD5 rewrites, and no module or example uses `fn` until then.
+    a guess that DD5 rewrites, and no module or example uses `fn` until then. The check runs inside the sandbox, so
+    it is advisory (logic exports are checked again by the parent, `ZN-M039`): DD5's build checks every `fn` name
+    against the exports of the `dist/generators.js` the parent builds itself (`ZN-E505`), so a checked file never
+    names a missing function.
   - *The contents list and the build cache.* `dist/contents` is SM1's (#408, not built yet) and lists every file of
     the folder, so `dist/generators.json` is covered with nothing to add. The build cache's stamp hashes the file
     as an output beside the manifest and the bundle (`STAMP_FORMAT` 2), so a reused module still has a true one.
