@@ -3,7 +3,7 @@
 //! or a wake starts, skip it until the next poll, sending no statement; a due schedule is still
 //! ticked at once, a visit that finds work clears the skip, and a tenant whose visit got no effect
 //! slot is never skipped (rv659: its next effect job is leased on the round the first one's end
-//! starts). Counted in the statements the loop sends, visits and skipped visits, never in time.
+//! starts), nor is one whose lease timed out (rv659b). Counted in the statements the loop sends, visits and skipped visits, never in time.
 
 mod common;
 
@@ -16,6 +16,7 @@ use common::{Act, Recorder, T1, database, nothing, quick, row};
 use tokio::sync::Notify;
 use zn_jobs::{Admit, Due, DuePage, DueTenant, Handlers, NewJob, RunAs, Worker, enqueue};
 use zn_sql::DbError;
+use zn_sql::admin::Admin;
 use zn_testkit::{Counts, measure};
 
 /// What one visit without a due schedule sends: its lease's transaction, the `BEGIN` with the
@@ -264,6 +265,44 @@ async fn a_tenant_short_of_an_effect_slot_is_never_skipped() -> common::Result {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         Err(format!("the second job was never leased: {:?}", states().await?).into())
+    };
+    Box::pin(serve_while(&worker, &listed, Box::pin(drive))).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_visit_whose_lease_timed_out_is_never_skipped() -> common::Result {
+    let t = database().await?;
+    let tx = t.db().begin(T1).await?;
+    let work = NewJob::new("work", nothing(), RunAs::Role("test:worker".into()));
+    let id = enqueue(&tx, &work).await?.ok_or("the key was taken")?;
+    tx.commit().await?;
+    // Every lease waits behind this lock until the visit's bound ends it: an empty lease that says
+    // nothing about the tenant's jobs.
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script("BEGIN; LOCK TABLE zn_job IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let mut config = quick();
+    config.poll = Duration::from_hours(1);
+    config.visit = Duration::from_millis(300);
+    let handlers = Handlers::new().with("work", Recorder::new(Act::Succeed));
+    let worker = Worker::new(t.db().clone(), handlers, vec![], config)?;
+    let listed = Listed::default();
+    let drive = async {
+        // Three rounds, each visit's lease timed out: none marks the tenant to skip.
+        rounds(&worker, &listed, 3).await?;
+        assert_eq!(sample(&worker, "zn_jobs_visits_skipped_total"), 0.0);
+        owner.script("ROLLBACK").await?;
+        // Once the lock is gone, the next round leases and runs the job.
+        for _ in 0..2000 {
+            if row(t.db(), T1, id).await?.0 == "done" {
+                return Ok(());
+            }
+            worker.wake();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Err("the job never ran once the lock was gone".into())
     };
     Box::pin(serve_while(&worker, &listed, Box::pin(drive))).await?;
     Ok(())
