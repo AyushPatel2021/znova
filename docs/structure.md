@@ -746,8 +746,8 @@ capability, which then lands in the framework first, for every module.
    compute reaching `lib/*.server.ts` (ZN-M051).
 5. Extend other modules only through `extend()`, `<patch>` on element ids, registries and declared
    hooks. Never by copying or patching their files.
-6. Every migration has a test; every model file with behaviour and every lib file has a test file beside
-   it. `check_repo.py` gates the lib files (and that every test file runs), not yet the model files.
+6. Every migration has a test; every model file with behaviour and every lib and logic file has a test file beside
+   it. `check_repo.py` gates them (and that every test file runs).
 7. Translations: user-facing text only through message keys; `en.json` is generated.
 8. Custom UI as `.vue` components in `web/`, styled with tokens only.
 9. `version` is semver; `framework` is a compatible range; a breaking change bumps major and ships a
@@ -1650,8 +1650,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   names a file that needs none, with its reason; a stale entry fails.
 - Test files (`check_test_files`, #630), reading the index: every tracked `*.test.ts` matches a glob of the
   `test` script in `package.json`, read from there (`zn test` reads `lib/`, `models/` and `logic/` of a module,
-  all within those globs), and every `modules/*/lib/*.ts` but a test or a `.d.ts` has `<name>.test.ts` beside
-  it; a file nested under `lib/` is refused. A script whose globs cannot be read, with an unquoted `**` or with a
+  all within those globs), and every `modules/*/lib/*.ts` and `modules/*/logic/*.ts` but a test or a `.d.ts`, and
+  every `modules/*/models/*.ts` that defines a function (a `get`, `test`, `run`, `batch` or `compute` member,
+  shorthand and quoted keys too, on a line that is not a comment; a field of such a name, `run: f.string(...)`, is
+  none), has `<name>.test.ts` beside it; a file
+  nested under `lib/` or `logic/` is refused. No file needs an allowlist: every one that exists has its test.
+  `spec/` is not gated, since `pnpm test` runs no test there. A script whose globs cannot be read, with an unquoted `**` or with a
   partly quoted word, fails.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
