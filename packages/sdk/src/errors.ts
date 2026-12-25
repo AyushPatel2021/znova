@@ -102,6 +102,8 @@ export const CODES = {
   recipe: "ZN-E505",
   /** A malformed `generator(...)` or `extendGenerator(...)` definition or `generators/` file, a generator for a model the module does not define, or an `extendGenerator` for one it does not extend. */
   generator: "ZN-E509",
+  /** The module folder, its `dist/` or an output path in them is not a real folder or regular file zn-build may write. */
+  outputUnsafe: "ZN-E525",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

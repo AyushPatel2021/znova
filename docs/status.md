@@ -170,8 +170,14 @@ counted in `zn_auth_password_set_refusals_total`). Tests: `zn-secret` `keyed` (a
 `zn-jobs/tests/effects.rs`, `zn-files` `steps` and `store/tests.rs`, `zn-server/tests/passwords.rs`, `secrets.rs`.
 
 Hardening, third pass, second pull request (2026-12-25, #641): a numbered field's index refused for repeated numbers
-logs each tenant to fix with its count; holding those tenants so the rest of the fleet goes on is decided and built next
+logs each tenant to fix with its count; holding those tenants so the rest of the fleet goes on is the next entry
 (decisions 7.17 part 4). Test: `zn-install/tests/numbered.rs`.
+
+Hardening, third pass, holds for repeated numbers (2026-12-25, #655): each tenant whose numbers repeat is held with
+`ZN-H819` (a tenant held for another reason keeps that hold), the release is finished without the index and the rest
+of the fleet upgrades; while the numbers still repeat a run of the same target counts them and records no release, and
+once none repeats it builds the index and moves and releases the held tenants (decisions 7.17 part 4 (2)). Tests:
+`zn-install/tests/numbered.rs`, `zn-sql/tests/control.rs`.
 
 Job lease and kinds no worker runs (2026-12-25, #598): the lease's expired branch is one range per kind and the burial
 reads only last attempts (`jobs-0004-lease-kinds`, two partial indexes), both walked only once a lease ran out, so a
@@ -188,6 +194,12 @@ again (module path `ZN-J707` / `ZN-J716`, the worker buries the rest with `ZN-J7
 framework upkeep only, decided by each kind's registration (`Handlers::with_tenant_work`, every module schedule so
 registered), for the lease and the tick; `Worker::pass` exists only in test builds (zn-jobs' `test-pass`, a test-only
 switch). Decisions 2.3 "Admission". Tests: `zn-jobs/tests/admission.rs`, `zn-server/tests/jobs.rs`.
+
+Hardening, sixth pass (2026-12-25): zn-build writes each output whole (a new temporary file beside it, flushed, then
+renamed into place), the lockfile and bundle before the manifest, removals last, and only into a real module folder and
+`dist/` over regular files (`ZN-E525`, looked at for every folder before any is evaluated; `packages/sdk/src/outputs.ts`);
+zn-types writes `.gen/models.d.ts` the same way. Leftover temporary files are ignored by git and left out of the copy
+and the build cache's hash (decisions 4, the build sandbox). Test: `packages/sdk/test/outputs.test.ts`.
 
 ## Routines
 
