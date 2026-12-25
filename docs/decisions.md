@@ -6633,8 +6633,12 @@ filestore; nothing else here needs them).
     restriction (a rule of no roles), which every read meets, or a rule that reads and is the only
     rule reading its model for one of the roles it names (roles counted by name over every installed
     module, implied roles not followed), and the condition outside any `or` of the rule's filter. A
-    role with two rules reads through their `or`, and an `or` reads each side in no order, so no
-    single index hands either in the default order. A column another index already covers (a
+    role with two rules reads through their `or`, so neither rule is carried and neither gets this
+    index. A principal holding two roles, each with its own sole rule, also reads through an `or`, of
+    two rules that each have their index: Postgres reads an `or` in no order (it walks the order's
+    index past every row neither rule holds; it never picked a bitmap `or` there, and one forced
+    read every row of both and sorted them), so such a list reads one ordered branch per rule (*One
+    branch per rule*, below). A column another index already covers (a
     reference, `index: true`) gets it too, since that one holds no order. Kept plain: a schedule's
     condition (its pages are read in `id` order, below), a range or `in` (no order survives it), a
     condition reached through a relation (the semijoin reads it in no order), a column unique on its
@@ -6668,6 +6672,59 @@ filestore; nothing else here needs them).
     nothing. The old release reads its old index until the contract.
     Cost: one more index where a carried rule is on a reference or `index: true` field, and a wider
     one elsewhere (*Measured cost* above).
+  - *One branch per rule* (2026-12-25, #652, from the measured review of 2026-12-25b): a search
+    whose filter holds an `or` each of whose conditions has, among its own conjuncts, `<column> =
+    <value>` on a column that leads an index the planner builds whose other columns hold the whole
+    page order (`zn_engine::registry::Model::arms`, read from the same planned keys as
+    `Model::held`), reads one ordered, limited branch per condition and keeps the first rows of
+    their union once each (`zn_sql::query::Read::arms`, `render/read.rs` `union_page`): a principal
+    with several sole rules, each on its list index (*Filter in the default order*), or a model
+    ordered by `id` alone with a `(column, id)` per condition. Still one statement:
+
+    ```text
+    SELECT DISTINCT ON (<order columns>) * FROM (
+      (SELECT <columns> FROM <root> AS t0 WHERE <filter, its or replaced by arm 0>
+        ORDER BY <order> LIMIT n)
+      UNION ALL (... <filter, its or replaced by arm 1> ... LIMIT n)) AS t0 ORDER BY <order> LIMIT n
+    ```
+
+    The renderer itself finds the `or` among the filter's conjuncts whose conditions are exactly the
+    arms and writes each branch as the filter with that `or` replaced by its arm; when the filter
+    holds no such `or` it reads the filter whole. So a branch only ever narrows the filter, whatever
+    the arms hold. Not the filter with the arm beside the `or`: at 60,000 rows Postgres read such a
+    branch as a bitmap `or` of both arms' index ranges, then filtered and sorted them. A row among
+    the union's first `n` is among its own arm's first `n`, so the page is exact; the order
+    ends in `id`, so `DISTINCT ON` its columns keeps a row both arms hold once without comparing any
+    other column, in the page's own sort. Deduplicating by excluding earlier arms (`AND NOT <arm
+    0>`) was rejected: a branch would walk past every row both arms hold, unbounded. A keyset page
+    gives every branch the keyset: its one branch in each arm's filter, or its split (section 3
+    "Keyset pages split by runs") as a chain inside each arm (parts `zn$a<k>b<i>`); arms and the
+    split share `ZN_KEYSET_SPLIT_BRANCHES` (more arms than it reads the `or` whole, and each arm
+    splits within the budget divided by the arms), since planning grows with the branches. Read as
+    the `or` whole: a read of ids, a group, the count, an offset, a page not cut first, a caller
+    order no arm's index holds, and an `or` with one arm no index hands in order (that branch would
+    walk the order's index past every row it does not match, where the `or` stops at the first rows
+    of any). The count stays the plain filter, one scan, so it counts each row once (Postgres reads
+    it as a bitmap `or` of the two indexes, since it needs no order).
+    *Measured* (2026-12-25, dev Postgres 18 in Docker on the VM, warm, 1M orders shaped like the
+    sales order with the order's index and both rules' list indexes; an old seller's 3,304 orders
+    and 3,439 drafts, both in the oldest year, 33 in both; page of 50, the range of nine runs, other
+    builds running):
+
+    | Read | `or` whole (before) | One branch per rule |
+    |---|---|---|
+    | first page | 974 to 1,416 ms, 668,981 rows removed by the filter | 0.28 to 0.80 ms, 25 + 26 index rows, a merge append |
+    | a page 2,000 rows deep (split by runs) | 7.9 to 18.9 ms, 2,380 rows removed | 0.68 to 0.84 ms |
+    | the same page, nested keyset (no split) | 1,139 to 1,470 ms, 768,215 rows removed | (not sent) |
+    | count, capped at 10,000 | 16 to 81 ms (a bitmap `or`, cold or under load at the top) | unchanged |
+
+    Statement counts unchanged (`roundtrips.rs`). Planning: the first page 0.32 to 0.44 ms against
+    0.37 to 0.43; the deep page 1.1 to 1.4 ms against 1.7 to 4.0 (each arm's chain plans on its own
+    index).
+    *Toolkit* (section 12): database index applies (each branch one range of an index the planner
+    already builds, no new index), round trips (one statement), bounded work (each branch reads at
+    most the page; the branches are bounded by the operator's `ZN_KEYSET_SPLIT_BRANCHES`);
+    caching, queues, partitioning and the rest do not apply (a read's plan, nothing stored).
   - *Names*: `<table>__<columns>__px`, the columns joined by `__`, a descending one followed by
     `0desc` (`zn_schema::DESC_MARK`), a trailing ascending `id` left out (`demo_item__state__px`,
     `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds
@@ -16841,8 +16898,10 @@ counts, the measured contention, the names of the functions and settings it adde
   `sequence.explicit` record in the commit wave (two statements more, no round trip more). (2) The series key's model and field are the stable keys
   as text, `<module>:<model stable id>` and `<declaring module>:<field stable id>`, so a rename keeps the series.
   (3) The draw's verdicts are `ZNV07` (`zn_guard`'s pattern widened to `ZNV01`-`ZNV07`, re-created by the
-  migration): rule 0 a record to number without its date, rule 1 a kept number of another period, both
-  `ZN-S353` and answered `409 ZN-H812`. (4) A kept number is parsed in Rust (`zn_sql::sequence::kept`: the literal
+  migration): rule 0 a record to number without its date, rule 1 a kept number of another period, rule 2 a
+  dated record whose series key the counter map misses (#657: it was skipped while its counter moved; unreachable
+  while a scope holds only `int8` and `text` values, now refused so the statement rolls back, still one statement at
+  the same budgets), all `ZN-S353` and answered `409 ZN-H812`. (4) A kept number is parsed in Rust (`zn_sql::sequence::kept`: the literal
   parts exactly, the fixed-width date parts from both ends, the counter in the middle canonical, no sign, no leading
   zero past its width); its agreement with its record's date is checked in SQL with the draw; no `LIKE` is used
   and every literal of a format is a bound parameter, never pasted (the SQ0 review). A value that does not match
@@ -23438,7 +23497,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Caching | the same data is read again and again | in-process registry and access plans; principal cache with a TTL bound (private #38), sharded per tenant with byte budgets per tenant and in all, invalidated per shard (audit2 C1, C3); prepared statements per reader connection, an O(1) segmented LRU of 256 keyed by a 64-bit hash under the cache's own random keys with the text compared on a hit, dropped on a stale-plan error or with its connection (audit2 B2, C5b); later HTTP ETag from record versions, a client cache refreshed by the change log; hot records and per-tenant state stay in process, kept hot by tenant-affine routing (no Valkey, stack table). Planned (D4, section 7.1 "The OpenAPI document"): the OpenAPI document's finished bytes per (registry content hash, role set, slice), bounded by `ZN_OPENAPI_CACHE_BYTES` with a share per tenant (`ZN_OPENAPI_CACHE_TENANT_BYTES`, entries charged to the tenant that built them), single flight, a new registry a new key. The host cache (section 7.1 "Host lookups") is invalidated through the control tables' change log, read every `ZN_TENANT_REFRESH_MS` (section 7.1 "Host changes"), with its TTL the bound while the log cannot be read. Planned (section 4.1 part 5): insights answers kept `ZN_INSIGHTS_CACHE_S` seconds in the client, dropped on the user's own write; no server cache for them until measured. Planned (7.24 part 12): compiled templates per (registry identity, template, override version), bounded by `ZN_TEMPLATE_CACHE_BYTES` with a share per tenant for override entries, single flight, a new registry or override version a new key. Every cache states its invalidation and staleness bound | partly: registry and plans built; principal cache in #38, sharded and bounded in bytes (2026-12-12); prepared cache bounded (C5b); logic runtimes kept by measured memory in one budget with a share per tenant (RT-1, decisions 2.1 "Runtime cache by memory") |
 | Load balancer | too much traffic for one server | sessions and jobs live in Postgres, so instances can run behind a load balancer; per-process state when scaled out: the sign-in limiter (N instances allow N times the rate) and the principal cache (bounded by its TTL). Planned (audit 3 H1): the client address from trusted proxies only (section 8). Decided (owner, 2026-12-05, Q4): **tenant-affine routing** instead of Valkey: the edge routes a host to an instance by consistent hashing with bounded load (an instance above 1.25 times the mean spills to the next), so per-process per-tenant limits are nearly global and per-tenant caches stay hot; correctness never depends on it (any instance serves any tenant, proven by a 3-instance test) | partly |
 | CDN | users far from the server | hashed, immutable client assets and public files behind a CDN; private files through short-lived signed links. Designed (2026-12-22, section 8 "Client delivery"): fingerprinted names cached forever, brotli and gzip written by the build, the entry page revalidated by `ETag` | planned (client, files) |
-| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, an equality condition on a model with a default order with that order after its column, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; extended statistics come with `order-index`. A declared equality filter and an order that no single index serves as filter columns then sort is a `zn check` warning (`ZN-E376`, section 5 *Filter then order*, planned); summary tables for insights only where measured slow (section 4.1 part 5) | partly: path and order indexes built |
+| Database index | slow queries on a big table | the planner indexes `index: true` fields and refs, tenant-led (zn-schema field.rs), and every declared filter, sort, rule and login path no other index covers with `(tenant_id, column, id)`, an equality condition on a model with a default order with that order after its column, and every default order with one index of all its terms in their directions (zn-schema path_index.rs, `zn_engine::paths`); a path it cannot index safely (unbounded text) or a substring match is a `zn check` warning (`ZN-E330`, `E331`; section 5 "Indexes for declared paths", rule 18). The keyset split by runs, for a nullable leading key and a deep tie group, is built (section 3 "Keyset pages split by runs"): a continued search page reads one range of the order's index per branch, at most `ZN_KEYSET_SPLIT_BRANCHES`; a search through an `or` of conditions each on its own ordered index (several sole rules) reads one ordered branch per condition (section 5 *One branch per rule*); extended statistics come with `order-index`. A declared equality filter and an order that no single index serves as filter columns then sort is a `zn check` warning (`ZN-E376`, section 5 *Filter then order*, planned); summary tables for insights only where measured slow (section 4.1 part 5) | partly: path and order indexes built |
 | Sharding | data too big for one database | `tenant_id` leads every key, so tenants can move to separate databases or a sharding layer (PgDog or Citus, stack table); control would route a tenant to its database (today it maps hosts to tenants only). Decided 2026-12-05 (owner, Q1, Q2): cells, each with its own 2^40 id range per sequence, and a global placement map from host and tenant to cell (sections 3, 7.1); a tenant move tool; `scale: "large"` models hash-partitioned by tenant into 16 parts inside a database (section 5) | planned (the `cells` and `partitions` briefs) |
 | Read replicas | too many database reads | reader connections can point at replicas; a request that just wrote reads from the primary. Recorded (audit 3 R1) so no code assumes one primary for reads: (a) read-your-writes across requests through a commit LSN token returned after a write, a replica read only once `pg_last_wal_replay_lsn()` has reached it, else the primary; (b) security reads (principal, admission, access rules) stay on the primary or are bounded by lag; (c) standby conflicts: `max_standby_streaming_delay` above the longest range read, and `40001` from a replica is retried, never a 500; (d) range readers go to replicas first, point readers only with the token | planned |
 | Consistent hashing | spreading keys across servers | placement of sandbox runtimes, workers and cache shards by tenant or (tenant, module). Job firings spread by `hash(tenant, schedule)` (section 2.3, planned). Decided (Q4): the edge's host-to-instance routing by rendezvous or ring hashing with bounded load (row "Load balancer"). Feature flag rollout: a stable bucket per (flag, tenant), so a growing share only adds tenants (section 7.10, planned) | planned |

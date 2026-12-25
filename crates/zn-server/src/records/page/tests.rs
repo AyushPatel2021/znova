@@ -43,6 +43,7 @@ fn read(columns: usize, limit: u32) -> Read {
         count: None,
         names: zn_sql::query::Names::default(),
         keyset: None,
+        arms: Vec::new(),
     }
 }
 

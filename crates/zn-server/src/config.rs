@@ -147,8 +147,9 @@ pub struct Config {
     /// `ZN_ORDER_TERMS` (32, 1 to 256): most terms of one request's `order`, and `ZN_GROUP_TERMS`
     /// (8, 1 to 256): most `group_by` fields and most `measures` of one group request, both refused
     /// above it (`400 ZN-H412`, docs/decisions.md section 3 "Sort terms"); `ZN_KEYSET_SPLIT_BRANCHES`
-    /// (9, 1 to 61): most branches one continued search page is read as, 1 the nested form
-    /// (docs/decisions.md section 3 "Keyset pages split by runs").
+    /// (9, 1 to 61): most branches one search page is read as, its arms times each arm's keyset
+    /// split, 1 the nested form and no arms (docs/decisions.md section 3 "Keyset pages split by
+    /// runs", section 5 "Indexes for declared paths", *One branch per rule*).
     pub reads: Reads,
     /// `ZN_ACROSS_ROLE`: the `NOLOGIN` role that owns the cross-tenant listing functions, `zn_across`
     /// by default; never the application or control role, and checked at start (`ZN-H497`).

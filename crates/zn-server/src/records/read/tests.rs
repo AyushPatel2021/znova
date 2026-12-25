@@ -87,3 +87,36 @@ fn counts_are_grouped_by_thousands() {
         assert_eq!(grouped(n), text);
     }
 }
+
+// ── One branch per rule (docs/decisions.md section 5 "Indexes for declared paths", *One branch per rule*) ──
+
+fn arms(n: usize) -> Vec<Cond> {
+    (0..n)
+        .map(|i| Cond::Cmp {
+            col: zn_sql::query::Col {
+                alias: zn_sql::Ident::new("t0").unwrap_or_else(|e| panic!("{e}")),
+                column: zn_sql::Ident::new("a").unwrap_or_else(|e| panic!("{e}")),
+            },
+            op: zn_sql::query::CmpOp::Eq,
+            value: Value::Int(i64::try_from(i).unwrap_or_default()),
+        })
+        .collect()
+}
+
+#[test]
+fn arms_fit_the_branch_budget_or_the_or_is_read_whole() {
+    // No arms: the whole budget for the keyset's split.
+    assert_eq!(branches(Paging::Search, 9, Vec::new), (Vec::new(), 9));
+    // At the budget: every arm, each splitting within the budget divided by the arms.
+    assert_eq!(branches(Paging::Search, 2, || arms(2)), (arms(2), 1));
+    assert_eq!(branches(Paging::Search, 9, || arms(2)), (arms(2), 4));
+    assert_eq!(branches(Paging::Search, 9, || arms(9)), (arms(9), 1));
+    // One past it: the `or` whole, with the whole budget; a budget of 1 never reads arms.
+    assert_eq!(branches(Paging::Search, 2, || arms(3)), (Vec::new(), 2));
+    assert_eq!(branches(Paging::Search, 9, || arms(10)), (Vec::new(), 9));
+    assert_eq!(branches(Paging::Search, 1, || arms(2)), (Vec::new(), 1));
+    // A read of ids or of one record never asks for arms.
+    let never = || -> Vec<Cond> { panic!("arms asked for a read that never reads them") };
+    assert_eq!(branches(Paging::Ids(3), 9, never), (Vec::new(), 9));
+    assert_eq!(branches(Paging::One, 9, never), (Vec::new(), 9));
+}

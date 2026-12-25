@@ -169,6 +169,10 @@ fn a_draw_locks_records_first_then_every_counter_in_key_order() {
     assert!(sql.contains("to_char(\"p\".\"quoted_on\", 'YYYY-MM')"));
     assert!(sql.contains("'ZNV07', 0, 0)"));
     assert!(sql.contains("'ZNV07', 0, 1)"));
+    // A dated record its series' counter misses is refused, never left unnumbered (#657).
+    assert!(sql.contains("'ZNV07', 0, 2)"));
+    assert!(sql.contains("WHERE \"num\" IS NULL AND \"d\" IS NOT NULL"));
+    assert!(!sql.contains("\"next\" IS NOT NULL"));
     assert!(sql.contains("UPDATE \"sales_order\" AS \"t\" SET \"number\" = COALESCE("));
     // Every statement is tenant-filtered and literals are parameters.
     assert_eq!(st.params[0], Some(Value::Int(4)));

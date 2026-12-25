@@ -18,7 +18,8 @@
 //! grew with ids times series (#615: 1,000 records over 1,000 series took over a second, the map
 //! 50 ms). A record whose declared
 //! date is null raises `ZNV07` (`ZN-S353`), and so does a kept value whose date parts disagree with
-//! its record's date. Nothing else is written: `version`, `updated_at` and `updated_by` stay as the
+//! its record's date, and a record whose series the counter map misses (never skipped while its
+//! counter moves, #657). Nothing else is written: `version`, `updated_at` and `updated_by` stay as the
 //! transaction's first write set them.
 //!
 //! Format literals are bound as parameters, never pasted into SQL text; a counter is padded only
@@ -50,12 +51,16 @@ pub const WIDTH_MAX: u8 = 18;
 /// The counter table's fill factor: a hot row's updates stay HOT (no indexed column changes).
 pub const FILL_FACTOR: u8 = 70;
 /// The SQLSTATE the draw raises through `zn_guard` for a record it cannot number in its series
-/// (`ZN-S353`): rule [`DATE_NULL`] or [`KEPT_PERIOD`].
+/// (`ZN-S353`): rule [`DATE_NULL`], [`KEPT_PERIOD`] or [`SERIES_MISSED`].
 pub const SERIES_STATE: &str = "ZNV07";
 /// `ZNV07` rule 0: a record to number whose declared series date is null at the draw.
 pub const DATE_NULL: u32 = 0;
 /// `ZNV07` rule 1: a kept number whose date parts name another period than its record's date.
 pub const KEPT_PERIOD: u32 = 1;
+/// `ZNV07` rule 2: a dated record to number whose series key the counter map misses, so it would
+/// stay unnumbered while its counter moved (#657). Unreachable while a scope holds only `int8` and
+/// `text` values ([`ScopeKind`]): equal keys print the same text.
+pub const SERIES_MISSED: u32 = 2;
 /// The name of the counter's range check, whose violation is `ZN-S351`.
 pub const NEXT_CHECK: &str = "zn_sequence_counter__next__ck";
 
@@ -654,15 +659,16 @@ pub fn draw(d: &Draw<'_>) -> Result<Statement, RenderError> {
         "\"cm\" AS (SELECT jsonb_object_agg(jsonb_build_array(\"c\".\"model\", \"c\".\"field\", \
          \"c\".\"scope\", \"c\".\"period\")::text, \"c\".\"next\") AS \"m\" FROM \"c\")",
     );
-    // Each drawing record's counter value.
+    // Each drawing record's counter value. A dated record whose key the map misses keeps a null
+    // `num`, which the verdict [`SERIES_MISSED`] refuses below: never skipped while its counter
+    // moved (#657).
     for ((i, _, _), (m, fk)) in all.iter().zip(&keys) {
         sep(&mut w);
         let _ = write!(
             w.sql,
-            "\"r{i}\" AS (SELECT \"y\".\"id\", \"y\".\"d\", \"y\".\"next\" - \"y\".\"cnt\" + \
-             \"y\".\"pos\" - 1 AS \"num\" FROM (SELECT \"k\".*, ((SELECT \"m\" FROM \"cm\") ->> \
-             jsonb_build_array({m}, {fk}, \"k\".\"scope\", \"k\".\"period\")::text)::int8 AS \"next\" \
-             FROM \"k{i}\" AS \"k\") AS \"y\" WHERE \"y\".\"next\" IS NOT NULL)"
+            "\"r{i}\" AS (SELECT \"k\".\"id\", \"k\".\"d\", ((SELECT \"m\" FROM \"cm\") ->> \
+             jsonb_build_array({m}, {fk}, \"k\".\"scope\", \"k\".\"period\")::text)::int8 - \
+             \"k\".\"cnt\" + \"k\".\"pos\" - 1 AS \"num\" FROM \"k{i}\" AS \"k\")"
         );
     }
     // (4) one update per table, setting each numbered column it draws.
@@ -745,10 +751,12 @@ pub fn draw(d: &Draw<'_>) -> Result<Statement, RenderError> {
         w.sql,
         " SELECT zn_guard(ARRAY(SELECT \"z\".\"id\" FROM ({}) AS \"z\" ORDER BY \"z\".\"id\" LIMIT \
          10), '{SERIES_STATE}', 0, {DATE_NULL}) + zn_guard(ARRAY(SELECT \"z\".\"id\" FROM ({}) AS \
-         \"z\" ORDER BY \"z\".\"id\" LIMIT 10), '{SERIES_STATE}', 0, {KEPT_PERIOD}) AS \"refused\", \
-         (0",
+         \"z\" ORDER BY \"z\".\"id\" LIMIT 10), '{SERIES_STATE}', 0, {KEPT_PERIOD}) + \
+         zn_guard(ARRAY(SELECT \"z\".\"id\" FROM ({}) AS \"z\" ORDER BY \"z\".\"id\" LIMIT 10), \
+         '{SERIES_STATE}', 0, {SERIES_MISSED}) AS \"refused\", (0",
         union("k", "\"d\" IS NULL"),
         union("q", "NOT \"ok\""),
+        union("r", "\"num\" IS NULL AND \"d\" IS NOT NULL"),
     );
     for u in updates {
         let _ = write!(w.sql, " + (SELECT count(*) FROM \"u{u}\")");
