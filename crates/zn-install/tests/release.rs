@@ -713,6 +713,76 @@ async fn a_run_for_some_tenants_waits_for_the_tenants_held_outside_it() -> Resul
     Ok(())
 }
 
+/// Holds `tenant` with `code` (unreleased), as a run would.
+async fn hold(db: &zn_sql::Db, tenant: TenantId, code: &str) -> Result {
+    insert(
+        db,
+        tenant,
+        "zn_tenant_hold",
+        &["code", "message"],
+        vec![vec![
+            Some(txt(code)),
+            Some(txt(&format!("{code}: held by the test"))),
+        ]],
+    )
+    .await?;
+    Ok(())
+}
+
+/// A contract that names none of the held tenants reads the holds outside the run in tenant order
+/// up to the first that holds it back (#698): a released hold (T1) and a hold for repeated numbers
+/// (T3, `ZN-H819`) do not, so with T4 held too it reads three; once T4's hold is released it reads
+/// all three, finds none, and the contract runs.
+#[tokio::test]
+async fn a_contract_reads_past_released_and_numbered_holds_outside_the_run() -> Result {
+    let (t, executor) = database().await?;
+    let (path, _) = held_with_a_release_pending(&executor, t.db()).await?;
+    let v2 = path.shop(Shop::V2)?;
+    let latest = Migrator::connect(t.owner_url(), 2000)
+        .await?
+        .latest_releases(1)
+        .await?;
+    let pending = latest.first().ok_or("no release")?.id;
+    executor.release_hold(T1, &release()?).await?;
+    let (t3, t4) = (TenantId(3), TenantId(4));
+    hold(t.db(), t3, "ZN-H819").await?;
+    hold(t.db(), t4, "ZN-M090").await?;
+    let contract = Options {
+        contract: true,
+        ..Options::default()
+    };
+
+    // T1 released and T3 numbered are read past; T4 holds the contract back.
+    let (waited, sent) = zn_testkit::measure(Box::pin(executor.run(&v2, &[T2], &contract))).await;
+    assert_eq!(waited?.contracted, None, "no contract past T4");
+    would_contract(3).check(
+        "a run for T2 asked to contract, T1 released, T3 numbered, T4 held",
+        sent,
+    )?;
+    assert_eq!(
+        phase(&t, pending).await?,
+        zn_sql::control::ReleasePhase::Expanded
+    );
+
+    // T4 released as the owner (no run moved it, so it has no audit head): nothing outside the run
+    // holds the contract back, so the run for T2 contracts V2's release.
+    zn_sql::admin::Admin::connect(t.owner_url())
+        .await?
+        .script("UPDATE \"zn_tenant_hold\" SET \"released_at\" = now() WHERE \"tenant_id\" = 4")
+        .await?;
+    let ran = executor.run(&v2, &[T2], &contract).await?;
+    assert_eq!(
+        ran.contracted,
+        Some(pending),
+        "the pending release contracted"
+    );
+    assert_ne!(
+        phase(&t, pending).await?,
+        zn_sql::control::ReleasePhase::Expanded
+    );
+    Ok(())
+}
+
 /// What a run for T2 to a new target sends with no release pending, asked to contract, T1 held
 /// outside it: the schema half (its expand steps), T2's walk and the read of the tenants held
 /// outside the run (one listing and one statement for T1), measured once.

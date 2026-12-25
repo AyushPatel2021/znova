@@ -7739,13 +7739,13 @@ filestore; nothing else here needs them).
         tenants listed across tenants", tenant ids only; no new definer) and reads each listed tenant outside
         the run as that tenant, to leave out released holds and holds for repeated numbers
         (`hold::ContractHolds`). The read is lazy: it happens in the schema half once the plan shows the run
-        would contract, at most once a run, and a run whose numbered indexes are unbuilt reuses the same reads
+        would contract, each hold at most once a run, and a run whose numbered indexes are unbuilt reuses the same reads
         it already made for 7.17 part 4. So a subset run with a tenant held outside it does not contract, and
         is refused with `ZN-M091` naming that tenant when it needs a new target, as a run for every tenant is.
         The listing is keyset paged (10,000 a page), so the held set is never capped.
         - *Round trips* (rule 17): a run that would not contract sends nothing more. One that would adds one
-          listing statement per 10,000 held tenants of the database and one statement per held tenant outside
-          the run: each hold is read by a select that sets the tenant itself (one round trip, no transaction
+          listing statement per 10,000 held tenants of the database and up to one statement per held tenant
+          outside the run; all of them only when `ZN-M091` must name them (*First hold only* below). Each hold is read by a select that sets the tenant itself (one round trip, no transaction
           to open and end; 4 statements in 3 round trips each before, also for the 7.17 reads). Measured
           exactly in `crates/zn-install/tests/release.rs` (a run for T2 with nothing to move: 7 statements in 7
           round trips whether or not T1 is held; asked to contract with T1 held, 9; with T1 and T3, 9 too, and
@@ -7766,7 +7766,9 @@ filestore; nothing else here needs them).
           released or for repeated numbers) reads what it read before.
         - *Tests*: `crates/zn-install/tests/release.rs` (T1 held outside a run for T2: the contract asked for
           waits, a new target is refused with `ZN-M091` naming T1 and T3, a released hold lets the contract run
-          and T1 stays held until a run for every tenant moves it) and `crates/zn-install/tests/install.rs` (a
+          and T1 stays held until a run for every tenant moves it; a contract reads past a released hold and a
+          `ZN-H819` hold to the first that holds it back, and runs once none does) and
+          `crates/zn-install/tests/install.rs` (a
           same-target plan that adds a path index: the run for T2, like the run for both, is refused naming
           T1 with nothing applied; released, the run for T2 contracts and builds the index). A full run is
           unchanged (its tenants' holds were always seen).

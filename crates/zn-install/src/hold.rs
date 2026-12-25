@@ -564,13 +564,7 @@ pub(crate) async fn hold_numbers(
 /// # Errors
 /// `ZN-M080` for a database error, `ZN-M079` for a row this crate did not write.
 pub(crate) async fn held_beyond(db: &Db, known: &[TenantId]) -> Result<Beyond, InstallError> {
-    let known: std::collections::HashSet<TenantId> = known.iter().copied().collect();
-    let others = db
-        .held_pages(None, zn_sql::across::MAX_HELD_LIMIT, |t| !known.contains(&t))
-        .await
-        .map_err(InstallError::db(
-            "listing the held tenants (zn_held_tenants, from sql-0004-held-tenants: run zn migrate)",
-        ))?;
+    let others = held_outside(db, known).await?;
     let n = names()?;
     let mut out = Beyond::default();
     for tenant in others {
@@ -630,9 +624,11 @@ async fn read_alone(db: &Db, n: &HoldNames, tenant: TenantId) -> Result<Option<R
 /// The tenants whose holds hold back a contract (docs/decisions.md 5 "A hold holds back the
 /// contract"): every tenant under an unreleased hold of a code other than repeated numbers, the
 /// run's own and every other one. The run's own are known when the run starts (its walk needs
-/// them); the others are read at most once, and only by a run that would contract
-/// ([`ContractHolds::every`]), so a run for a few tenants (a tenant created) never contracts past
-/// a tenant held outside it, and a run that would not contract reads nothing more.
+/// them); the others only by a run that would contract, each at most once: up to the first that
+/// holds the contract back ([`ContractHolds::any`]), or all of them when `ZN-M091` must name them
+/// ([`ContractHolds::every`]; [`ContractHolds::when`] asks one or the other). So a run for a few
+/// tenants (a tenant created) never contracts past a tenant held outside it, and a run that would
+/// not contract reads nothing more.
 pub(crate) struct ContractHolds<'a> {
     db: &'a Db,
     /// The run's tenants, whose holds are in `held` already.
@@ -756,13 +752,7 @@ impl<'a> ContractHolds<'a> {
 /// # Errors
 /// `ZN-M080` for a database error, `ZN-M079` for a row this crate did not write.
 async fn any_beyond(db: &Db, known: &[TenantId]) -> Result<bool, InstallError> {
-    let known: std::collections::HashSet<TenantId> = known.iter().copied().collect();
-    let others = db
-        .held_pages(None, zn_sql::across::MAX_HELD_LIMIT, |t| !known.contains(&t))
-        .await
-        .map_err(InstallError::db(
-            "listing the held tenants (zn_held_tenants, from sql-0004-held-tenants: run zn migrate)",
-        ))?;
+    let others = held_outside(db, known).await?;
     let n = names()?;
     for tenant in others {
         if let Some(r) = read_alone(db, &n, tenant).await?
@@ -773,6 +763,23 @@ async fn any_beyond(db: &Db, known: &[TenantId]) -> Result<bool, InstallError> {
         }
     }
     Ok(false)
+}
+
+/// Every held tenant of the database outside `known`, from the cross-tenant listing
+/// (`zn_held_tenants`), one statement per page of [`zn_sql::across::MAX_HELD_LIMIT`]: what
+/// [`held_beyond`] and [`any_beyond`] then read one by one.
+///
+/// # Errors
+/// `ZN-M080` for a database error.
+async fn held_outside(db: &Db, known: &[TenantId]) -> Result<Vec<TenantId>, InstallError> {
+    let known: std::collections::HashSet<TenantId> = known.iter().copied().collect();
+    db.held_pages(None, zn_sql::across::MAX_HELD_LIMIT, |t| {
+        !known.contains(&t)
+    })
+    .await
+    .map_err(InstallError::db(
+        "listing the held tenants (zn_held_tenants, from sql-0004-held-tenants: run zn migrate)",
+    ))
 }
 
 #[cfg(test)]
