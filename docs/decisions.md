@@ -1115,7 +1115,9 @@ only wake a worker sooner.
     (framework migration `jobs-0007-dead-kind`, or the next free id when it lands; risk R0, built concurrently, no
     rewrite; rule 18: an index for every declared filter). Without it a page would read the purge index
     `(tenant_id, state, finished_at)`, filter the kind after it and sort ties of `finished_at` (one burial gives up
-    to `ZN_JOBS_BURY_PAGE` rows the same instant). The cost: a death writes one index entry more.
+    to `ZN_JOBS_BURY_PAGE` rows the same instant). The cost: a death writes one index entry more. The keep
+    period is a filter after the index, so the first `--kind` page can walk every dead row of the kind past it that
+    the purge has not deleted yet (a sweep behind); the plan gate's case holds that backlog too (rva-ci).
   - *Statements and round trips* (rule 17). Two waves per page, one transaction: (1) `Db::open`: the `BEGIN`
     with the tenant, the write bounds below in its settings (`Opening`, no statement more), and the pick,
     `SELECT id, kind, run_as_user, run_as_role FROM zn_job WHERE tenant_id = $1 AND state = 'dead' AND kind = $2
@@ -1140,7 +1142,9 @@ only wake a worker sooner.
     target's own conditions on a row another transaction changed while the delete waited, so a row the requeue
     made ready right at the keep boundary could still be deleted. The build makes the outer `DELETE` repeat the
     state and time conditions, so a row that left `dead` is never deleted (no statement more; the plan gate keeps
-    its numbers). The requeue's pick and the purge then take disjoint sets except at that boundary.
+    its numbers). The requeue's pick and the purge then take disjoint sets except at that boundary. With the
+    repeated conditions a purge page can delete fewer than its `LIMIT` while due rows remain (a row its subquery
+    chose was requeued meanwhile): that sweep then stops early and the next one finishes; a row left is inert.
   - *Limits* (rule 18). `ZN_JOBS_REQUEUE_PAGE` (500 by default, 1 to 1,000) rows a page; the builder measures
     pages of 500 and 1,000 beside 100,000 dead jobs and records the numbers here. Every page carries
     `statement_timeout` `ZN_DB_STATEMENT_TIMEOUT_MS` and `lock_timeout` `ZN_DB_LOCK_TIMEOUT_MS` in its `BEGIN`,
@@ -1154,7 +1158,9 @@ only wake a worker sooner.
     under FORCE row-level security and the tenant filter of every statement, never the owner (rule 19 keeps the
     owner for the planner, the install executor and `zn maintain`). The host's tenant goes through
     `tenant_admission` as every channel: a held or suspended tenant is refused with the admission's code, and its
-    dead jobs wait for the release (inside the keep period). Another tenant's job, a missing id, a row that is
+    dead jobs wait for the release (inside the keep period). Admission is checked once per command, not per page
+    (lead's decision): a hold that lands mid-run does not stop the later pages, which is harmless, since the lease
+    leases no module kind of a held tenant and the requeued jobs wait like any queued job. Another tenant's job, a missing id, a row that is
     not dead and one past the keep period all answer `ZN-J840` from the same statement, with the same statement
     count, so no answer tells them apart. The right: holding the deployment's settings (the application role's
     credentials), as for `zn tenant release` and `zn secret set`. No rate limit in the command: it runs one page
