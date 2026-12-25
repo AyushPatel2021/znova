@@ -15,7 +15,7 @@ import { lstatSync, readdirSync, type Stats } from "node:fs";
 import { join } from "node:path";
 
 import { disabledNames } from "./disabled.ts";
-import { CODES, type Code, DefinitionError, isViewName, MODEL_ID } from "./errors.ts";
+import { CODES, type Code, DefinitionError, isViewName, MODEL_ID, SNAKE } from "./errors.ts";
 import type { GroupTermJson, ManifestJson, ViewJson } from "./manifest.ts";
 import { boundedText } from "./template-files.ts";
 import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS } from "./view-limits.ts";
@@ -30,10 +30,10 @@ const SIZE_FIX = `write a whole number from 1 to ${MAX_VIEW_PAGE}, without a sig
 const FRAMEWORK_ROOT = /^([a-z][a-z0-9]*)-view$/;
 /** `<module>-<name>-view`: a kind a module declares; module names hold no `-`, so the first `-` splits. */
 const MODULE_ROOT = /^([a-z][a-z0-9_]*)-([a-z][a-z0-9_]*)-view$/;
-/** A field name of the view's model: never a path. */
-const FIELD = /^[a-z][a-z0-9_]*$/;
-/** A group term as written: `field` or `field:bucket`. */
-const TERM = /^([a-z][a-z0-9_]*)(?::(day|week|month|quarter|year))?$/;
+/** A field name of the view's model: `snake_case` (4 "Names", the manifest schema's `snake`), never a path. */
+const FIELD = SNAKE;
+/** A group term as written: `field` or `field:bucket`, the field `snake_case`. */
+const TERM = /^([a-z][a-z0-9]*(?:_[a-z0-9]+)*)(?::(day|week|month|quarter|year))?$/;
 type Bucket = NonNullable<Exclude<GroupTermJson, string>["bucket"]>;
 /** A size: a decimal integer with no sign and no leading zero; its range is checked after. */
 const SIZE = /^[1-9][0-9]{0,4}$/;

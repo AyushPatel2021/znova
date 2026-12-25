@@ -96,6 +96,7 @@ test("a size is a plain decimal from 1 to MAX_VIEW_PAGE, start and end are field
   await refused(VIEW('<board-view model="crm:lead" page />'), "ZN-E517", /page "" is not a size/, 2);
   await refused(VIEW('<calendar-view model="crm:lead" start="opened.on" />'), "ZN-E517", /start "opened\.on" is not a field name/, 2);
   await refused(VIEW('<calendar-view model="crm:lead" start="opened_on" end="Closed" />'), "ZN-E517", /end "Closed" is not a field name/, 2);
+  await refused(VIEW('<calendar-view model="crm:lead" start="opened__on" />'), "ZN-E517", /start "opened__on" is not a field name/, 2);
 });
 
 // ── The default grouping ──
@@ -117,6 +118,8 @@ test("group-by takes terms separated by commas, with spaces only around the sepa
     ["customer.country", /term "customer\.country" is a path/],
     ["State", /term "State" is not a field name/],
     ["quoted_on:hour", /term "quoted_on:hour" is not a field name/],
+    ["state_", /term "state_" is not a field name/],
+    ["sales__person", /term "sales__person" is not a field name/],
     ["a | b | c", /holds more than one \|/],
     ["state |", /has no term after "\|"/],
     ["|", /has no term after "\|"/],
