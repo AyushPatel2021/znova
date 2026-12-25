@@ -200,6 +200,8 @@ declare module "node:module" {
   export function flushCompileCache(): void;
   /** The folder of this Node version and flags inside the compile cache folder, `undefined` when it is off. */
   export function getCompileCacheDir(): string | undefined;
+  /** A CommonJS `require` resolving from `path` (a file URL or path): `view-parse.ts` loads Vue's parser with it on the first view. */
+  export function createRequire(path: string | URL): (id: string) => unknown;
   export const constants: { readonly compileCacheStatus: { readonly FAILED: number; readonly ENABLED: number; readonly ALREADY_ENABLED: number; readonly DISABLED: number } };
 }
 

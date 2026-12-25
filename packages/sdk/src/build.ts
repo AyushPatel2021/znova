@@ -31,6 +31,7 @@ import { requireDisabledFiles, requireGeneratorFiles, requireModelFiles } from "
 import { GENERATORS_FILE, readGenerators } from "./generator.ts";
 import { requireMailFiles } from "./mail-files.ts";
 import { requireReportFiles, withTemplateFiles } from "./template-files.ts";
+import { withViews } from "./view-files.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
@@ -187,8 +188,8 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
       CODES.lockStale,
     );
   }
-  // The template files' texts come from the real folder, never from the sandbox.
-  const numbered = withTemplateFiles(dir, numberTemplate(template, lock, owners));
+  // The template files' texts and the views come from the real folder, never from the sandbox.
+  const numbered = withViews(dir, withTemplateFiles(dir, numberTemplate(template, lock, owners)));
   // Paths through a dependency's relations reach a disabled extension's field too: read their manifests.
   const dependencies = template.disabled.length === 0 ? [] : manifestsOf(dir, template.depends, modulePath, given);
   requireNoDisabledReferences(numbered, template.disabled, kept, dependencies);
