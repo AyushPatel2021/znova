@@ -92,13 +92,10 @@ pub fn error_response(e: &AuthError) -> Response {
     }
     let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = json_response(status, &Value::Object(body));
-    if let AuthError::TooManyAttempts { retry_after } | AuthError::TooManyLookups { retry_after } =
-        e
-    {
-        let secs = retry_after.as_secs().max(1);
+    if let Some(retry_after) = e.retry_after() {
         response
             .headers_mut()
-            .insert(RETRY_AFTER, HeaderValue::from(secs));
+            .insert(RETRY_AFTER, HeaderValue::from(retry_after.as_secs()));
     }
     // A database limit that bit (every connection busy, a statement or lock wait past its bound)
     // says when to retry like every other channel (`DbError::retry_after`, decisions 8).

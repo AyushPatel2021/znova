@@ -1,0 +1,42 @@
+[
+  {
+    "kind": "generator",
+    "json": {
+      "model": "invoicing:invoice",
+      "fields": {
+        "customer": {
+          "kind": "pick",
+          "dist": "zipf"
+        },
+        "state": {
+          "kind": "enum",
+          "weights": [
+            [
+              "draft",
+              2
+            ],
+            [
+              "posted",
+              8
+            ]
+          ]
+        },
+        "invoiced_on": {
+          "kind": "date",
+          "from": -365,
+          "to": 0
+        },
+        "currency": {
+          "kind": "pick",
+          "dist": "zipf"
+        },
+        "amount": {
+          "kind": "money",
+          "min": "10.00",
+          "max": "25000.00",
+          "dist": "zipf"
+        }
+      }
+    }
+  }
+]

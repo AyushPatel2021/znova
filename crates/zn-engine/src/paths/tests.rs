@@ -673,3 +673,249 @@ fn a_term_of_a_twin_order_needs_what_an_ascending_one_does() {
         Some((Cover::Unindexable("an email field"), true))
     );
 }
+
+// ── The list index of an equality condition ──
+
+/// `demo:doc` sorted by `order`, with a restriction (a rule of no roles) per filter of `rules` and
+/// one schedule filtering `schedule`.
+fn listing(order: &Json, rules: &[Json], schedule: &Json) -> Vec<Manifest> {
+    let rules: Vec<Json> = rules
+        .iter()
+        .enumerate()
+        .map(|(i, filter)| {
+            json!({"name": format!("r{i}"), "model": "demo:doc", "ops": {"read": true},
+                   "filter": filter})
+        })
+        .collect();
+    listing_rules(order, &rules, schedule)
+}
+
+/// `demo:doc` sorted by `order`, with the record rules `rules` and one schedule filtering `schedule`.
+fn listing_rules(order: &Json, rules: &[Json], schedule: &Json) -> Vec<Manifest> {
+    let string = |max: u32| json!({"kind": "string", "max": max});
+    let mut indexed_text = field("remark", 7, &json!({"kind": "text"}));
+    indexed_text["index"] = json!(true);
+    let mut secret = field("token", 8, &string(40));
+    secret["secret"] = json!(true);
+    secret["index"] = json!(true);
+    let fields = json!([
+        field("code", 1, &string(8)),
+        field("title", 2, &string(32)),
+        field("flag", 3, &json!({"kind": "bool"})),
+        field("parent", 4, &json!({"kind": "ref", "target": "demo:doc"})),
+        field("long_a", 5, &string(600)),
+        field("long_b", 6, &string(600)),
+        indexed_text,
+        secret,
+    ]);
+    let manifest = json!({
+        "format": 1,
+        "module": {"name": "demo", "version": "0.1.0", "framework": "^0.1", "label": "D",
+                   "summary": "S"},
+        "models": [{"id": "demo:doc", "stable_id": 1, "label": "Doc", "help": "H",
+                    "order": order, "fields": fields,
+                    "constraints": [{"kind": "unique", "name": "c", "fields": ["code"],
+                                     "message": "M"}]}],
+        "rules": rules,
+        "schedules": [{"name": "s", "label": "S", "help": "H", "cron": "0 * * * *",
+                       "function": "f", "run_as": "demo:u", "model": "demo:doc",
+                       "filter": schedule}]
+    });
+    vec![serde_json::from_value(manifest).unwrap_or_else(|e| panic!("{e}"))]
+}
+
+/// Every filter index planned: `"field, field desc"`, with whether it is a list index.
+fn filter_keys(manifests: &[Manifest]) -> Vec<(String, bool)> {
+    let names = |terms: Vec<(Leaf, bool)>| {
+        let fields = &manifests[0].models[0].fields;
+        terms
+            .into_iter()
+            .map(|(leaf, desc)| {
+                let name = match leaf {
+                    Leaf::System(s) => s.to_owned(),
+                    Leaf::Field(k) => fields
+                        .iter()
+                        .find(|f| f.stable_id == k.stable_id)
+                        .map_or_else(String::new, |f| f.name.clone()),
+                };
+                if desc { format!("{name} desc") } else { name }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    planned(manifests)
+        .into_iter()
+        .filter(|p| !matches!(p, Planned::Order(_)))
+        .map(|p| {
+            let listed = matches!(p, Planned::Listed(..));
+            (names(p.terms()), listed)
+        })
+        .collect()
+}
+
+#[test]
+fn an_equality_condition_gets_the_default_order_after_its_column() {
+    let order = json!([{"field": "title", "desc": true}]);
+    // A restriction's replaces `(flag, id)`; a schedule keeps its `(title, id)` and gets none.
+    let manifests = listing(
+        &order,
+        &[json!(["flag", "=", true]), json!(["parent", "=", 1])],
+        &json!(["title", "=", "x"]),
+    );
+    assert_eq!(
+        filter_keys(&manifests),
+        [
+            ("flag, title desc, id desc".to_owned(), true),
+            // A reference keeps its own foreign key index, and gets the list one too.
+            ("parent, title desc, id desc".to_owned(), true),
+            ("title, id".to_owned(), false),
+        ]
+    );
+}
+
+#[test]
+fn only_a_direct_equality_on_a_bounded_column_gets_a_list_index() {
+    let order = json!([{"field": "title"}]);
+    for filter in [
+        // Not an equality, a negation, a related path, the key, a column unique on its own, and
+        // columns the planner will not index.
+        json!(["flag", "in", [true]]),
+        json!(["title", "<", "x"]),
+        json!({"not": ["flag", "=", true]}),
+        json!(["parent.flag", "=", true]),
+        json!(["id", "=", 1]),
+        json!(["code", "=", "x"]),
+        json!(["remark", "=", "x"]),
+        json!(["token", "=", "x"]),
+    ] {
+        let manifests = listing(
+            &order,
+            std::slice::from_ref(&filter),
+            &json!(["created_at", "<", 1]),
+        );
+        assert!(
+            filter_keys(&manifests).iter().all(|(_, listed)| !listed),
+            "{filter}: {:?}",
+            filter_keys(&manifests)
+        );
+    }
+}
+
+#[test]
+fn no_list_index_without_a_default_order_it_can_hold() {
+    let rule = [json!(["flag", "=", true])];
+    let other = json!(["created_at", "<", 1]);
+    let plain = [
+        ("flag, id".to_owned(), false),
+        ("created_at, id".to_owned(), false),
+    ];
+    for order in [
+        // No order; the primary key's; a first term no index holds; a term wider than the planner
+        // would index, held only for the author's `index: true`.
+        json!([]),
+        json!([{"field": "id"}]),
+        json!([{"field": "body"}]),
+        json!([{"field": "remark"}]),
+    ] {
+        assert_eq!(
+            filter_keys(&listing(&order, &rule, &other)),
+            plain,
+            "{order}"
+        );
+    }
+    // Two strings of 600 characters are past what one index entry holds; one is not.
+    let wide = listing(
+        &json!([{"field": "long_a"}, {"field": "long_b"}]),
+        &rule,
+        &other,
+    );
+    assert_eq!(filter_keys(&wide), plain);
+    let fits = listing(&json!([{"field": "long_a"}]), &rule, &other);
+    assert_eq!(
+        filter_keys(&fits).first(),
+        Some(&("flag, long_a, id".to_owned(), true))
+    );
+}
+
+/// A rule on `flag = true` named `name`, for `roles`, reading or only updating.
+fn rule(name: &str, roles: &[&str], read: bool, filter: &Json) -> Json {
+    json!({"name": name, "model": "demo:doc", "roles": roles,
+           "ops": if read { json!({"read": true}) } else { json!({"update": true}) },
+           "filter": filter})
+}
+
+#[test]
+fn a_list_index_only_for_a_rule_every_read_of_a_role_carries() {
+    let order = json!([{"field": "title", "desc": true}]);
+    let schedule = json!(["created_at", "<", 1]);
+    let flag = json!(["flag", "=", true]);
+    let parent = json!(["parent", "=", 1]);
+    let keys = |rules: &[Json]| {
+        let mut keys = filter_keys(&listing_rules(&order, rules, &schedule));
+        keys.retain(|(k, _)| !k.starts_with("created_at"));
+        keys
+    };
+    let flag_listed = || ("flag, title desc, id desc".to_owned(), true);
+    let flag_plain = || ("flag, id".to_owned(), false);
+    let parent_listed = || ("parent, title desc, id desc".to_owned(), true);
+    // A role's only rule: the list index, in place of `(flag, id)`.
+    assert_eq!(
+        keys(&[rule("a", &["demo:u"], true, &flag)]),
+        [flag_listed()]
+    );
+    // Two rules of one role are read through their `or`: neither gets one, and a reference keeps
+    // only its foreign key index.
+    assert_eq!(
+        keys(&[
+            rule("a", &["demo:u"], true, &flag),
+            rule("b", &["demo:u"], true, &parent),
+        ]),
+        [flag_plain()]
+    );
+    // A rule that is the only one of one of its roles gets it, though another role has two.
+    assert_eq!(
+        keys(&[
+            rule("a", &["demo:u", "demo:m"], true, &flag),
+            rule("b", &["demo:m"], true, &parent),
+        ]),
+        [flag_listed()]
+    );
+    // A role named twice in one rule is still that rule's alone.
+    assert_eq!(
+        keys(&[rule("a", &["demo:u", "demo:u"], true, &flag)]),
+        [flag_listed()]
+    );
+    // A rule that does not read never filters a list, and does not count against one that does.
+    assert_eq!(
+        keys(&[rule("a", &["demo:u"], false, &flag)]),
+        [flag_plain()]
+    );
+    assert_eq!(
+        keys(&[
+            rule("a", &["demo:u"], false, &flag),
+            rule("b", &["demo:u"], true, &parent),
+        ]),
+        [flag_plain(), parent_listed()]
+    );
+    // A condition under an `or` of its rule is read through each side, in no order; one beside it
+    // under the rule's `and` is carried.
+    let either = json!({"or": [flag.clone(), ["code", "<", "x"]]});
+    assert_eq!(
+        keys(&[rule("a", &["demo:u"], true, &either)]),
+        [flag_plain()]
+    );
+    let both = json!({"and": [flag.clone(), ["code", "<", "x"]]});
+    assert_eq!(
+        keys(&[rule("a", &["demo:u"], true, &both)]),
+        [flag_listed()]
+    );
+    // A restriction applies to every read, beside any role's rules.
+    assert_eq!(
+        keys(&[
+            rule("a", &[], true, &flag),
+            rule("b", &["demo:u"], true, &parent),
+            rule("c", &["demo:u"], true, &json!(["title", "=", "x"])),
+        ]),
+        [flag_listed(), ("title, id".to_owned(), false)]
+    );
+}

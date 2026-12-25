@@ -1,0 +1,15 @@
+[
+  {
+    "kind": "extend_generator",
+    "json": {
+      "model": "invoicing:invoice",
+      "fields": {
+        "sale_order": {
+          "kind": "pick",
+          "dist": "uniform",
+          "null_bp": 2000
+        }
+      }
+    }
+  }
+]

@@ -187,7 +187,8 @@ pub struct Config {
     /// (one more is `ZN-L610`); `ZN_LOGIC_DEADLINE_MS` (10,000, 1 to 3,600,000), the longest a
     /// call takes from submission to answer, queue included (then `ZN-L609`);
     /// `ZN_LOGIC_LOAD_BACKOFF_MS` (30,000, 1 to 3,600,000), the cap of the window a module's
-    /// failed load is the answer for before a call tries it again (1 s, doubling per failure);
+    /// failed load, or a tenant's failed build of its runtime, is the answer for before a call
+    /// tries it again (1 s, doubling per failure);
     /// `ZN_LOGIC_INPUT_BYTES` (33,554,432, 65,536 to 67,108,864; `ZN-L613`), the largest batch a
     /// call may carry, which every load counts while it reads (then `ZN-L612`).
     /// The kept runtimes (docs/decisions.md 2.1 "Runtime cache by memory"): `ZN_LOGIC_MEMORY`
@@ -330,6 +331,11 @@ pub struct Config {
     /// `ZN_JOBS_PAYLOAD_BYTES` (65,536, 1,024 to 1,048,576): the largest payload of a job, as compact
     /// JSON; a larger one is not enqueued (`ZN-J712`).
     pub jobs_payload_bytes: usize,
+    /// `ZN_BLOCKING_THREADS` (512, 16 to 65,536; [`blocking_threads`]): the most threads of the
+    /// runtime's blocking pool (password hashing, file steps, sandbox builds, name lookups). With a
+    /// filestore, `ZN_FILES_STORE_STEPS` must be at most half of it, so file work stuck on a stalled
+    /// disk never takes the threads the rest needs (docs/decisions.md 7.8 "Limits").
+    pub blocking_threads: usize,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -462,6 +468,7 @@ impl fmt::Debug for Config {
             .field("jobs_bury_page", &self.jobs_bury_page)
             .field("jobs_sweep", &self.jobs_sweep)
             .field("jobs_payload_bytes", &self.jobs_payload_bytes)
+            .field("blocking_threads", &self.blocking_threads)
             .finish()
     }
 }
@@ -609,8 +616,10 @@ impl Config {
             jobs_bury_page: jobs_bury_page(&get)?,
             jobs_sweep: jobs_sweep(&get)?,
             jobs_payload_bytes: jobs_payload_bytes(&get)?,
+            blocking_threads: blocking_threads(&get)?,
         };
-        config.relax_fits().map(|()| config)
+        config.relax_fits()?;
+        config.blocking_fits().map(|()| config)
     }
 
     /// The request pool these settings describe (`DbConfig::requests` with the `ZN_DB_*` values).
@@ -941,6 +950,7 @@ fn auth_settings(
         .map_err(|_| err("ZN_AUTH_TOUCH_PERCENT", "too large"))?;
     let unknown = unknown_tokens(get, &d)?;
     let breached = breached_list(get, &d)?;
+    let (password_sets_per_actor, password_set_actors) = password_sets(get, &d)?;
     Ok(AuthConfig {
         principal_cache_bytes: bytes,
         principal_cache_tenant_bytes: tenant_bytes,
@@ -963,6 +973,8 @@ fn auth_settings(
         // A password change's audit record (docs/decisions.md 7.7), as every other writer's.
         audit_body: zn_sql::audit::BodyLimit::from_vars(get)
             .map_err(|e| err(zn_sql::audit::BodyLimit::VAR, e.to_string()))?,
+        password_sets_per_actor,
+        password_set_actors,
         ..d
     })
 }
@@ -1980,6 +1992,29 @@ impl Config {
             ),
         ))
     }
+
+    /// `ZN-H430` naming `ZN_BLOCKING_THREADS` when a filestore's file steps could take more than
+    /// half the blocking pool. Every blocking file step, an upload's spool writes and sniff included,
+    /// holds one of these permits while it has a thread, and steps stuck on a stalled disk keep
+    /// theirs, so the steps alone bound the threads file work can hold; an upload slot holds none
+    /// between its steps, so uploads do not count.
+    fn blocking_fits(&self) -> Result<(), ConfigError> {
+        if self.files.store.is_none() {
+            return Ok(());
+        }
+        let files = u64::from(self.files.store_steps);
+        let threads = u64::try_from(self.blocking_threads).unwrap_or(u64::MAX);
+        if files.saturating_mul(2) <= threads {
+            return Ok(());
+        }
+        Err(err(
+            "ZN_BLOCKING_THREADS",
+            format!(
+                "{threads} is below twice ZN_FILES_STORE_STEPS ({files}): file work must never hold \
+                 more than half the blocking pool"
+            ),
+        ))
+    }
 }
 
 /// `ZN_RELAX_WAIT_MS` (1,000 to 3,600,000, 30,000 when unset, else `ZN-H536`) and
@@ -2270,6 +2305,51 @@ fn jobs_payload_bytes(get: &impl Fn(&str) -> Option<String>) -> Result<usize, Co
         wide(zn_jobs::MAX_PAYLOAD_BYTES),
     )?;
     usize::try_from(n).map_err(|_| err("ZN_JOBS_PAYLOAD_BYTES", "too large"))
+}
+
+/// `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` (30, 1 to 60,000: password sets per signed-in user, refilled
+/// over a minute) and `ZN_AUTH_PASSWORD_SET_ACTORS` (10,000, 4 to 1,000,000: users with a bucket;
+/// docs/decisions.md 7.9 "Password sets per user").
+fn password_sets(
+    get: &impl Fn(&str) -> Option<String>,
+    d: &AuthConfig,
+) -> Result<(zn_auth::Rate, usize), ConfigError> {
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let per_minute = u32::try_from(number(
+        get,
+        "ZN_AUTH_PASSWORD_SETS_PER_MINUTE",
+        u64::from(d.password_sets_per_actor.burst),
+        1,
+        60_000,
+    )?)
+    .map_err(|_| err("ZN_AUTH_PASSWORD_SETS_PER_MINUTE", "too large"))?;
+    let actors = usize_of(
+        number(
+            get,
+            "ZN_AUTH_PASSWORD_SET_ACTORS",
+            wide(d.password_set_actors),
+            4,
+            1_000_000,
+        )?,
+        "ZN_AUTH_PASSWORD_SET_ACTORS",
+    )?;
+    let rate = zn_auth::Rate {
+        burst: per_minute,
+        per: Duration::from_mins(1),
+    };
+    Ok((rate, actors))
+}
+
+/// `ZN_BLOCKING_THREADS`: 16 to 65,536, 512 by default (the runtime's own default). Both binaries
+/// read it before they build their runtime.
+///
+/// # Errors
+/// `ZN-H430` naming the variable when it is out of range.
+pub fn blocking_threads(get: &impl Fn(&str) -> Option<String>) -> Result<usize, ConfigError> {
+    usize_of(
+        number(get, "ZN_BLOCKING_THREADS", 512, 16, 65_536)?,
+        "ZN_BLOCKING_THREADS",
+    )
 }
 
 #[cfg(test)]
@@ -4918,6 +4998,87 @@ mod tests {
                     .as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_PAYLOAD_BYTES")),
                 "{value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_blocking_pool_is_a_setting_and_file_work_holds_at_most_half_of_it() {
+        let threads = |pairs: &[(&str, &str)]| with(pairs).map(|c| c.blocking_threads);
+        assert_eq!(threads(&[]), Ok(512));
+        assert_eq!(threads(&[("ZN_BLOCKING_THREADS", "16")]), Ok(16));
+        assert_eq!(threads(&[("ZN_BLOCKING_THREADS", "65536")]), Ok(65_536));
+        for value in ["15", "65537", "x"] {
+            let refused = threads(&[("ZN_BLOCKING_THREADS", value)]).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_BLOCKING_THREADS")),
+                "{value}: {refused:?}"
+            );
+        }
+        // With a filestore, the steps at most half: the default 64 needs 128, whatever the uploads.
+        let store = [
+            ("ZN_FILES_STORE", "local"),
+            ("ZN_FILES_DIR", "/srv/files"),
+            ("ZN_FILES_SPOOL_DIR", "/srv/spool"),
+        ];
+        let with_store = |n: &str| {
+            let mut pairs = store.to_vec();
+            pairs.push(("ZN_BLOCKING_THREADS", n));
+            threads(&pairs).map_err(|e| e.to_string())
+        };
+        assert_eq!(with_store("128"), Ok(128), "at the limit");
+        let past = with_store("127");
+        assert!(
+            past.as_ref().is_err_and(|e| e
+                .starts_with("ZN-H430: ZN_BLOCKING_THREADS: 127 is below twice")
+                && e.contains("(64)")),
+            "{past:?}"
+        );
+        // Fewer steps fit a smaller pool; without a store any pool fits.
+        let mut fewer = store.to_vec();
+        fewer.extend([
+            ("ZN_FILES_STORE_STEPS", "8"),
+            ("ZN_FILES_UPLOADS", "4096"),
+            ("ZN_BLOCKING_THREADS", "16"),
+        ]);
+        assert_eq!(threads(&fewer), Ok(16));
+        assert_eq!(threads(&[("ZN_BLOCKING_THREADS", "16")]), Ok(16));
+        assert_eq!(blocking_threads(&|_: &str| None), Ok(512));
+    }
+
+    #[test]
+    fn the_password_sets_per_user_are_settings_checked_at_their_limits() {
+        let sets = |pairs: &[(&str, &str)]| {
+            with(pairs).map(|c| {
+                let a = &c.auth;
+                (a.password_sets_per_actor.burst, a.password_set_actors)
+            })
+        };
+        assert_eq!(sets(&[]), Ok((30, 10_000)));
+        assert_eq!(
+            with(&[]).map(|c| c.auth.password_sets_per_actor.per),
+            Ok(Duration::from_mins(1))
+        );
+        let per = "ZN_AUTH_PASSWORD_SETS_PER_MINUTE";
+        let actors = "ZN_AUTH_PASSWORD_SET_ACTORS";
+        assert_eq!(sets(&[(per, "1")]), Ok((1, 10_000)));
+        assert_eq!(sets(&[(per, "60000")]), Ok((60_000, 10_000)));
+        assert_eq!(sets(&[(actors, "4")]), Ok((30, 4)));
+        assert_eq!(sets(&[(actors, "1000000")]), Ok((30, 1_000_000)));
+        for (var, value) in [
+            (per, "0"),
+            (per, "60001"),
+            (actors, "3"),
+            (actors, "1000001"),
+        ] {
+            let refused = sets(&[(var, value)]).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {refused:?}"
             );
         }
     }

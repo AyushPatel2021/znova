@@ -442,3 +442,100 @@ async fn a_page_out_of_memory_is_halved_like_one_past_the_deadline_and_one_row_h
     );
     Ok(())
 }
+
+// ── A refused build waited out once | #559, docs/decisions.md section 5 "Recompute pages" ──
+
+/// `rows` per page, and compute calls answered in turn by `script`: `Some(ms)` a refused build of
+/// the module's runtime carrying the rest of its window, `None` the real call.
+fn refusing(rows: u64, script: &[Option<u64>]) -> Result<Options> {
+    Ok(Options {
+        page_clock: zn_install::PageClock::Refused(
+            script
+                .iter()
+                .map(|w| w.map(std::time::Duration::from_millis))
+                .collect(),
+        ),
+        ..paged(rows)?
+    })
+}
+
+#[tokio::test]
+async fn a_refused_build_is_waited_out_once_and_the_same_page_tried_again() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    common::run(&executor, &path.shop(Shop::V1)?).await?;
+    items(t.db(), T1, &["1.00", "2.00", "3.00", "4.00"]).await?;
+    let v2 = path.shop(Shop::V2)?;
+    // Each page's first call is refused with 20 ms left of its window: waited out, then built.
+    let script = [Some(20), None, Some(20)];
+    let started = std::time::Instant::now();
+    let outcome = executor.run(&v2, &[T1], &refusing(2, &script)?).await?;
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(40),
+        "both refusals were waited out"
+    );
+    assert!(outcome.held.is_empty(), "a refused build never holds");
+    let [one] = outcome.tenants.as_slice() else {
+        panic!("the tenant moved: {:?}", outcome.tenants);
+    };
+    assert_eq!(one.recomputed, 4, "every row");
+    let p = one.paging;
+    assert_eq!(
+        (p.pages, p.halvings, p.second_tries, p.lock_retries),
+        (2, 0, 0, 0),
+        "the same pages of two rows, never halved: a refusal is not the batch's fault"
+    );
+    assert_eq!(
+        totals(t.db(), T1).await?,
+        decs(&["2.00", "4.00", "6.00", "8.00"])
+    );
+    assert_eq!(shop_version(t.db(), T1).await?, "1.1.0");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_build_refused_again_fails_the_step_and_the_next_run_resumes_from_its_cursor() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    common::run(&executor, &path.shop(Shop::V1)?).await?;
+    let ids = items(t.db(), T1, &["1.00", "2.00", "3.00", "4.00"]).await?;
+    let v2 = path.shop(Shop::V2)?;
+    // The first page computes; the second is refused, waited out, and refused again.
+    let failed = executor
+        .run(&v2, &[T1], &refusing(2, &[None, Some(5), Some(5)])?)
+        .await;
+    let Err(e) = failed else {
+        panic!("a second refusal fails the step");
+    };
+    assert_eq!(e.code(), "ZN-M081");
+    assert!(
+        matches!(&e, zn_install::InstallError::Logic { error, .. } if error.code.code() == "ZN-L608"),
+        "{e}"
+    );
+    assert_eq!(
+        totals(t.db(), T1).await?,
+        vec![Some(dec("2.00")), Some(dec("4.00")), None, None],
+        "the page before the refusal stays"
+    );
+    let steps = rows(t.db(), T1, "zn_module_step", &["cursor"]).await?;
+    assert_eq!(steps, [vec![Some(int(ids[1]))]]);
+    assert_eq!(shop_version(t.db(), T1).await?, "1.0.0", "not recorded yet");
+    // The next run resumes after the first page, never redoing it.
+    let outcome = executor.run(&v2, &[T1], &paged(2)?).await?;
+    let [one] = outcome.tenants.as_slice() else {
+        panic!("the tenant moved: {:?}", outcome.tenants);
+    };
+    assert_eq!((one.recomputed, one.paging.pages), (2, 1));
+    assert_eq!(
+        totals(t.db(), T1).await?,
+        decs(&["2.00", "4.00", "6.00", "8.00"])
+    );
+    assert!(
+        rows(t.db(), T1, "zn_module_step", &["cursor"])
+            .await?
+            .is_empty(),
+        "progress cleared"
+    );
+    assert_eq!(shop_version(t.db(), T1).await?, "1.1.0");
+    Ok(())
+}

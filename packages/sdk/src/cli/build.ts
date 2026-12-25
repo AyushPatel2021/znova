@@ -11,7 +11,8 @@ import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_RE
 export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--rebuild] [--module-path DIR]...
 
 Compiles <module-dir>/module.ts, models/*.ts and security.ts to <module-dir>/dist/manifest.json and
-assigns stable ids in <module-dir>/schema.lock.json (commit it).
+assigns stable ids in <module-dir>/schema.lock.json (commit it). models/ holds only snake_case .ts files
+and their .test.ts, directly in the folder (anything else is ZN-M038).
 
 Several module folders build in one run: all are evaluated first, then written in dependency order
 (each after the folders of the modules its depends lists, otherwise in the order given), so a module
@@ -28,6 +29,15 @@ place, the named imports between logic files at the top of each file blanked, th
 order (ZN-M038 for other imports, ZN-M040 when the bundle does not load). Every function a compute,
 function default, logic constraint or action names must be exported (ZN-M039). The manifest records the
 bundle's SHA-256, its exports and the line each source file starts on.
+
+Writes the volume generators of <module-dir>/generators/*.ts to <module-dir>/dist/generators.json, outside
+the manifest and the bundle: one entry per generator(...) or extendGenerator(...) definition, sorted by
+file, each file exporting exactly one, named after its model (generators/<entity>.ts for a model of the
+module, generators/<owner>_<entity>.ts for a model it extends) and exporting every function its fn
+recipes name. A malformed recipe is ZN-E505; a malformed definition or file, anything in generators/ but
+snake_case .ts files (and their .test.ts files), a generator of a model the module does not define or an
+extendGenerator of one it does not extend ZN-E509. Without generators the
+file is not written (and an old one is removed).
 
   --rename OLD=NEW  keep the id (and the data) of a renamed model or field (one module folder only):
                       --rename crm:lead=crm:deal       a model, or a model this module extends
@@ -157,7 +167,12 @@ export async function main(argv: readonly string[], bounds: { readonly parser?: 
       for (const note of result.notes) process.stdout.write(`${note}\n`);
       for (const warning of result.warnings) process.stderr.write(`zn-build: ${warningText(warning)}\n`);
       const shown = (path: string): string => relative(process.cwd(), path);
-      const written = [result.manifestPath, ...(result.logicPath === undefined ? [] : [result.logicPath]), ...(result.lockChanged ? [result.lockPath] : [])];
+      const written = [
+        result.manifestPath,
+        ...(result.logicPath === undefined ? [] : [result.logicPath]),
+        ...(result.generatorsPath === undefined ? [] : [result.generatorsPath]),
+        ...(result.lockChanged ? [result.lockPath] : []),
+      ];
       process.stdout.write(`${result.reused ? "unchanged" : "wrote"} ${written.map(shown).join(", ")}\n`);
     };
     const warn = (warning: BuildWarning): void => {

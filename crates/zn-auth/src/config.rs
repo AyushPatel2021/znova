@@ -122,6 +122,14 @@ pub struct AuthConfig {
     /// record API the largest one fits [`BodyLimit::MIN`]; only a long operator name can pass a
     /// limit, which refuses the change (`ZN-A563`).
     pub audit_body: BodyLimit,
+    /// Password sets per signed-in user, whatever the target and the channel (rule 19: an
+    /// expensive operation is limited per actor, not only per tenant): beyond it a set answers
+    /// `ZN-A504` (429, `Retry-After`) before any check, read or hash. An operator's command (no
+    /// actor) is not counted. The server sets it from `ZN_AUTH_PASSWORD_SETS_PER_MINUTE`.
+    pub password_sets_per_actor: Rate,
+    /// Most users with a bucket of that allowance (at least `crate::limiter::MIN_CAPACITY`, 4): a
+    /// full map evicts the least recently used (`ZN_AUTH_PASSWORD_SET_ACTORS`).
+    pub password_set_actors: usize,
 }
 
 /// The default [`AuthConfig::principal_cache_bytes`] (256 MiB).
@@ -167,6 +175,9 @@ pub const BREACHED_SHARDS_MAX: usize = 1 << 20;
 
 /// The default [`AuthConfig::unknown_networks`].
 pub const UNKNOWN_NETWORKS: usize = 100_000;
+
+/// The default [`AuthConfig::password_set_actors`].
+pub const PASSWORD_SET_ACTORS: usize = 10_000;
 
 /// What one unknown or live token costs against [`AuthConfig::unknown_cache_bytes`] or
 /// [`AuthConfig::live_cache_bytes`].
@@ -226,6 +237,11 @@ impl Default for AuthConfig {
             breached_max_bytes: crate::breached::MAX_BYTES,
             breached_max_shards: crate::breached::MAX_SHARDS,
             audit_body: BodyLimit::default(),
+            password_sets_per_actor: Rate {
+                burst: 30,
+                per: Duration::from_mins(1),
+            },
+            password_set_actors: PASSWORD_SET_ACTORS,
         }
     }
 }
@@ -316,6 +332,15 @@ impl AuthConfig {
                 self.live_cache_tenant_capacity == 0
                     || self.live_cache_tenant_capacity > self.live_cache_capacity(),
                 "live_cache_tenant_capacity",
+            ),
+            (
+                self.password_sets_per_actor.burst == 0
+                    || self.password_sets_per_actor.per.is_zero(),
+                "password_sets_per_actor",
+            ),
+            (
+                self.password_set_actors < crate::limiter::MIN_CAPACITY,
+                "password_set_actors",
             ),
         ];
         match checks.iter().find(|(bad, _)| *bad) {
@@ -639,5 +664,44 @@ mod tests {
             edit(&mut c);
             assert_eq!(c.validate(), Err(AuthError::Config(what)), "{what}");
         }
+    }
+
+    #[test]
+    fn the_password_sets_per_actor_are_checked_at_their_limits() {
+        type Edit = fn(&mut AuthConfig);
+        let d = AuthConfig::default();
+        assert_eq!(
+            (
+                d.password_sets_per_actor.burst,
+                d.password_sets_per_actor.per
+            ),
+            (30, Duration::from_mins(1))
+        );
+        assert_eq!(d.password_set_actors, 10_000);
+        let cases: [(Edit, &str); 3] = [
+            (
+                |c| c.password_sets_per_actor.burst = 0,
+                "password_sets_per_actor",
+            ),
+            (
+                |c| c.password_sets_per_actor.per = Duration::ZERO,
+                "password_sets_per_actor",
+            ),
+            (|c| c.password_set_actors = 3, "password_set_actors"),
+        ];
+        for (edit, what) in cases {
+            let mut c = AuthConfig::default();
+            edit(&mut c);
+            assert_eq!(c.validate(), Err(AuthError::Config(what)), "{what}");
+        }
+        let edge = AuthConfig {
+            password_sets_per_actor: Rate {
+                burst: 1,
+                per: Duration::from_mins(1),
+            },
+            password_set_actors: 4,
+            ..AuthConfig::default()
+        };
+        assert_eq!(edge.validate(), Ok(()));
     }
 }

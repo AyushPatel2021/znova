@@ -48,7 +48,8 @@ fi
 # Built dists stay committed (routine RO6; the lesson repeated on 2026-12-20): the SDK glue, even a comment in it, is
 # copied into every bundle, and `--frozen` only freezes schema.lock.json, so a change under packages/sdk/src/,
 # modules/, spec/examples/ or spec/upgrade/ rebuilds every set of dists here and fails when one changed but is not
-# staged (the upgrade gate's fixture is three versions of one module, so it builds one version at a time). CI's
+# staged (the upgrade gate's fixture is one module in several versions, so it builds one version folder at a time, in
+# numeric order). CI's
 # `git status` check is the backstop. The build needs the .nvmrc Node.
 # The build reads the working tree and the check compares it with the index, so the gate assumes the sources are
 # staged as they are on disk (a partial `git add -p` of a source can pass or fail wrongly). Deletions count too.
@@ -56,7 +57,7 @@ if git diff --cached --name-only | grep -qE '^(packages/sdk/src/|modules/|spec/e
   use_pinned_node
   (cd "$root" && node packages/sdk/src/cli/zn-build.ts --frozen modules/*/ >/dev/null \
     && node packages/sdk/src/cli/zn-build.ts --frozen spec/examples/*/ >/dev/null \
-    && for v in 1 2 3; do node packages/sdk/src/cli/zn-build.ts --frozen spec/upgrade/fixture/$v/*/ >/dev/null || exit 1; done) \
+    && for v in $(ls spec/upgrade/fixture | sort -n); do node packages/sdk/src/cli/zn-build.ts --frozen spec/upgrade/fixture/$v/*/ >/dev/null || exit 1; done) \
     || { echo "pre-commit: the frozen build of modules/, spec/examples/ or spec/upgrade/ failed (node_modules installed?)" >&2; exit 1; }
   # Changed, deleted or new (untracked) dist files the index does not have: the second status column, or "??".
   stale="$(cd "$root" && git status --porcelain --untracked-files=all -- 'modules/*/dist/*' 'spec/examples/*/dist/*' \

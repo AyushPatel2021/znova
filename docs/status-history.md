@@ -454,3 +454,9 @@ Hardening of 2026-12-24, one pull request: sign-in answers a failure count it ca
 (`zn_auth::SignInStats`), a panic prints only its location and answers `500 ZN-H499`, sensitive fields take only the
 operators decisions 7.11 allows (`ZN-H687`), and secret files open through one checked open (`zn_secret::checked`). A joined task that panicked is worded by `zn_sql::task::stopped`.
 Tests: `zn-server/tests/panics.rs`, `zn-engine/tests/sensitive.rs`.
+
+## Stray files in `models/` (#647, 2026-12-25)
+
+zn-build refuses anything in `models/` but `snake_case.ts` files and their `.test.ts` (`ZN-M038`), on the sandbox's
+copy and on the real folder; such a file used to drop out of the build quietly and have its lockfile entry retired.
+Tests: `packages/sdk/test/model-folder.test.ts`.

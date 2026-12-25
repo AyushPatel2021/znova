@@ -99,6 +99,7 @@ features = [
 allow-build-scripts = [
   { name = "aws-lc-rs" },        # checks its feature set and passes the aws-lc-sys build's settings on
   { name = "aws-lc-sys" },       # compiles the bundled AWS-LC C sources (the rustls and zn-secret crypto)
+  { name = "cpufeatures" },      # runs `$RUSTC --print target-features` and writes a macro of the known names (argon2, sha2, chacha20)
   { name = "getrandom" },        # sets a cfg when the memory sanitizer is on
   { name = "httparse" },         # probes the compiler version for SIMD cfgs
   { name = "libc" },             # probes the compiler version and target for cfgs

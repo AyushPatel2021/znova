@@ -344,6 +344,11 @@ pub enum PageClock {
     /// The committed pages of each compute group's pass over a tenant hold their rows for these
     /// durations in turn, the last one for every page after it (none: zero).
     Holds(Vec<Duration>),
+    /// The wall clock, and the compute calls of each compute group's pass over a tenant answered in
+    /// turn: `Some(wait)` a refused build of the module's runtime carrying `wait` (`ZN-L608`, as the
+    /// engine pool answers inside a failed build's window), `None` the real call; every call past
+    /// the script is real.
+    Refused(Vec<Option<Duration>>),
 }
 
 #[cfg(test)]

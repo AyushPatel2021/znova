@@ -117,6 +117,9 @@ test("a disabled extension keeps its lockfile scope, and nothing enabled may use
     const check = /    \/\*\* The total may not exceed[^]*?message: "The total stays within the customer's credit limit",\n    \},\n/;
     assert.match(orderTs, check);
     writeFileSync(join(sales, "models/order.ts"), orderTs.replace(check, ""));
+    // Its generator refers to the switched-off extension too (ZN-E509, as an enabled definition would, ZN-M042).
+    await assert.rejects(() => build({ dir: sales }), /ZN-E509: extendGenerator contacts:contact: sales does not extend contacts:contact \(a file module\.ts disables extends nothing\)/);
+    rmSync(join(sales, "generators/contacts_contact.ts"), { force: true });
     const off = await build({ dir: sales, frozen: true });
     assert.equal(off.manifest.extensions, undefined);
     assert.equal(readFileSync(join(sales, "schema.lock.json"), "utf8"), lockBefore);

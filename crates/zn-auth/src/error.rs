@@ -107,6 +107,9 @@ pub enum AuthError {
     /// The audit record of a password change was refused or failed, so the change was not made
     /// (its own code: `ZN-A561` no audit head, `ZN-A562`, `ZN-A563`, `ZN-A564`, `ZN-A565`).
     Audit(AuditError),
+    /// `ZN-A504` too, the same refusal as too many sign-ins: the signed-in user set more passwords
+    /// than `password_sets_per_actor` allows; retry after the delay. Nothing was checked or hashed.
+    TooManySets { retry_after: Duration },
 }
 
 impl AuthError {
@@ -116,7 +119,7 @@ impl AuthError {
             Self::InvalidCredentials => "ZN-A501",
             Self::NotSignedIn => "ZN-A502",
             Self::CrossSite => "ZN-A503",
-            Self::TooManyAttempts { .. } => "ZN-A504",
+            Self::TooManyAttempts { .. } | Self::TooManySets { .. } => "ZN-A504",
             Self::Busy => "ZN-A505",
             Self::BadRequest { .. } => "ZN-A506",
             Self::NotJson => "ZN-A507",
@@ -149,7 +152,9 @@ impl AuthError {
         match self {
             Self::InvalidCredentials | Self::NotSignedIn => 401,
             Self::CrossSite => 403,
-            Self::TooManyAttempts { .. } | Self::TooManyLookups { .. } => 429,
+            Self::TooManyAttempts { .. }
+            | Self::TooManyLookups { .. }
+            | Self::TooManySets { .. } => 429,
             Self::Busy
             | Self::TenantBusy
             | Self::Database(_)
@@ -210,9 +215,9 @@ impl AuthError {
             Self::InvalidCredentials => Some("check the login and password"),
             Self::NotSignedIn => Some("sign in again"),
             Self::CrossSite => Some("send the request from the application's own origin"),
-            Self::TooManyAttempts { .. } | Self::TooManyLookups { .. } => {
-                Some("wait for the Retry-After delay")
-            }
+            Self::TooManyAttempts { .. }
+            | Self::TooManyLookups { .. }
+            | Self::TooManySets { .. } => Some("wait for the Retry-After delay"),
             Self::Busy
             | Self::TenantBusy
             | Self::Contention
@@ -261,7 +266,7 @@ impl AuthError {
             Self::CrossSite => "cross-site request refused".to_owned(),
             Self::TooManyAttempts { retry_after } => format!(
                 "too many sign-in attempts; retry in {} s",
-                retry_after.as_secs().max(1)
+                whole_seconds(*retry_after)
             ),
             Self::Busy | Self::TenantBusy => "too many sign-ins at once".to_owned(),
             Self::BadRequest { message, .. } => (*message).to_owned(),
@@ -290,7 +295,11 @@ impl AuthError {
             Self::Config(what) => format!("invalid configuration: {what}"),
             Self::TooManyLookups { retry_after } => format!(
                 "too many requests with a session that does not exist from this network; retry in {} s",
-                retry_after.as_secs().max(1)
+                whole_seconds(*retry_after)
+            ),
+            Self::TooManySets { retry_after } => format!(
+                "too many password changes by this user; retry in {} s",
+                whole_seconds(*retry_after)
             ),
             Self::BreachedPassword => "the password is in a list of breached passwords".to_owned(),
             Self::GuessablePassword(StrengthRule::ContextWord) => {
@@ -323,6 +332,20 @@ impl AuthError {
             }
         }
     }
+
+    /// The delay a rate-limit refusal carries (`Retry-After`): whole seconds rounded up, at least
+    /// one, so a client that waits it out is never refused again for retrying a fraction early.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::TooManyAttempts { retry_after }
+            | Self::TooManyLookups { retry_after }
+            | Self::TooManySets { retry_after } => {
+                Some(Duration::from_secs(whole_seconds(*retry_after)))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for AuthError {
@@ -345,6 +368,12 @@ impl From<DbError> for AuthError {
     fn from(e: DbError) -> Self {
         Self::Database(e)
     }
+}
+
+/// `wait` in whole seconds, rounded up and at least one: what a refusal tells the client to wait.
+fn whole_seconds(wait: Duration) -> u64 {
+    let up = u64::from(wait.subsec_nanos() > 0);
+    wait.as_secs().saturating_add(up).max(1)
 }
 
 #[cfg(test)]
@@ -480,6 +509,48 @@ mod tests {
             }
             .public_message()
             .contains("30 s")
+        );
+    }
+
+    #[test]
+    fn too_many_password_changes_is_the_sign_in_limit_code_with_its_own_text() {
+        let sets = AuthError::TooManySets {
+            retry_after: Duration::from_millis(1500),
+        };
+        let sign_in = AuthError::TooManyAttempts {
+            retry_after: Duration::from_millis(10),
+        };
+        assert_eq!(
+            (sets.code(), sets.status()),
+            (sign_in.code(), sign_in.status())
+        );
+        assert_eq!(sets.fix(), sign_in.fix());
+        assert_eq!(
+            sets.public_message(),
+            "too many password changes by this user; retry in 2 s"
+        );
+        assert_eq!(
+            sets.to_string(),
+            format!("ZN-A504: {}", sets.public_message())
+        );
+        assert!(sets.pointer().is_none());
+        // Whole seconds rounded up, at least one, for every rate-limit refusal; none for the rest.
+        assert_eq!(sets.retry_after(), Some(Duration::from_secs(2)));
+        assert_eq!(sign_in.retry_after(), Some(Duration::from_secs(1)));
+        let lookups = AuthError::TooManyLookups {
+            retry_after: Duration::from_secs(42),
+        };
+        assert_eq!(lookups.retry_after(), Some(Duration::from_secs(42)));
+        let zero = AuthError::TooManyLookups {
+            retry_after: Duration::ZERO,
+        };
+        assert_eq!(zero.retry_after(), Some(Duration::from_secs(1)));
+        assert_eq!(whole_seconds(Duration::from_nanos(42_000_000_001)), 43);
+        assert_eq!(whole_seconds(Duration::MAX), u64::MAX);
+        assert!(
+            all()
+                .iter()
+                .all(|e| e.retry_after().is_some() == (e.status() == 429))
         );
     }
 }
