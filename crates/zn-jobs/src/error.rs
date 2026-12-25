@@ -25,7 +25,7 @@ pub mod code {
     pub const SHARE: &str = "ZN-J708";
     /// A tenant's visit (tick, lease) did not finish within its bound: logged, the worker moves on.
     pub const VISIT_TIMED_OUT: &str = "ZN-J709";
-    /// A job cut at shutdown could not be released: it runs again once its lease ends.
+    /// Jobs cut at shutdown could not be given back in time: they run again once their leases end.
     pub const RELEASE_AT_SHUTDOWN: &str = "ZN-J710";
     /// The listing of tenants with due work failed or timed out: logged, retried next poll.
     pub const DUE_LISTING: &str = "ZN-J718";
