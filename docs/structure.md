@@ -540,7 +540,7 @@ modules/<name>/
                             (decisions 5)
   roles.ts                  defineRoles({ user: { label, help }, manager: { ..., implies: ["user"] } }):
                             the module's roles, ids <name>:<role>
-  models/
+  models/                   only snake_case .ts files and their .test.ts, directly here (ZN-M038, decisions 4)
     <entity>.ts             export const Order = model("<name>:<entity>", { label, help, display, order,
                             fields (one chain per field), capabilities, computes, defaults, checks,
                             suggest, actions, principal, access: { can, rules, follow } })

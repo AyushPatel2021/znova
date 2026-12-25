@@ -13,7 +13,7 @@ import { pathToFileURL } from "node:url";
 
 import { disabledNames } from "./disabled.ts";
 import type { ModuleParts } from "./emit.ts";
-import { CODES, DefinitionError } from "./errors.ts";
+import { type Code, CODES, DefinitionError } from "./errors.ts";
 import { importHooks } from "./hooks.ts";
 import { P } from "./primordials.ts";
 import type { Extension, Model } from "./model.ts";
@@ -171,8 +171,7 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
   const root = resolve(dir);
   // Every file loadModule imports, as URL strings, before any module code runs: later code only looks
   // them up, so a patched `URL` cannot point an import elsewhere.
-  const modelsDir = join(root, "models");
-  const modelFiles = existsSync(modelsDir) ? readdirSync(modelsDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).sort() : [];
+  const modelFiles = modelFolder(root);
   const mailNames = mailFolders(root);
   const reportNames = reportFolders(root);
   const named = [
@@ -323,7 +322,7 @@ export function requireDisabledFiles(dir: string, module: string, disabled: read
 
 /**
  * Every `models/*.ts` file of the real folder `dir` either produced its model or extension in the
- * template the sandbox reported, or is disabled. Run by the parent, which trusts neither the reported
+ * template the sandbox reported, or is disabled; anything else in `models/` is refused (`modelFolder`). Run by the parent, which trusts neither the reported
  * list nor the reported definitions: a file that silently vanished would have its lockfile entry
  * retired. A mismatch is ZN-M036.
  */
@@ -331,15 +330,12 @@ export function requireModelFiles(
   dir: string,
   template: { readonly name: string; readonly models: readonly { readonly id: string }[]; readonly extensions: readonly { readonly target: string }[]; readonly disabled: readonly string[] },
 ): void {
-  const modelsDir = join(dir, "models");
-  if (!existsSync(modelsDir)) return;
+  const files = modelFolder(dir);
   const produced = new Set([...template.models.map((m) => m.id.slice(template.name.length + 1)), ...template.extensions.map((e) => e.target.replace(":", "_"))]);
   const off = disabledNames(template.disabled, "models");
-  const missing = readdirSync(modelsDir)
-    .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+  const missing = files
     .map((f) => f.slice(0, -".ts".length))
-    .filter((name) => !produced.has(name) && !off.has(name))
-    .sort();
+    .filter((name) => !produced.has(name) && !off.has(name));
   if (missing.length > 0) {
     throw new DefinitionError(
       `the sandbox reported no definition for ${missing.map((n) => `models/${n}.ts`).join(", ")}, which module.ts does not disable`,
@@ -429,4 +425,39 @@ async function importReport(url: string, module: string, name: string): Promise<
     throw new DefinitionError(`${file} defines ${report.json.id}`, `name it ${module}:${name}, or move it to reports/${report.json.id.slice(report.json.id.indexOf(":") + 1)}/`, CODES.report);
   }
   return report;
+}
+
+// ── Definition folders (#647) ──
+
+/** A definition file or its test: `snake_case.ts`, `snake_case.test.ts`. */
+const DEFINITION_FILE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\.test)?\.ts$/;
+const MODELS_FIX = "keep one models/<entity>.ts (or models/<owner>_<entity>.ts for an extension) file per model directly in models/, tests as <name>.test.ts";
+
+/**
+ * The model files of `dir`'s `models/` folder (tests left out), sorted; none without the folder. Anything
+ * else there is ZN-M038 (`definitionFolder`). Run on both sides: the sandbox on its copy, the parent on the
+ * real folder (`requireModelFiles`).
+ */
+function modelFolder(dir: string): string[] {
+  return definitionFolder(dir, "models", MODELS_FIX, CODES.logicForm);
+}
+
+/**
+ * The definition files of the folder `dir/folder` (its `.test.ts` files left out), sorted; none without the
+ * folder. Anything else (`folder` not a folder, a nested folder, a link, a file that is not `snake_case.ts`)
+ * is refused with `code`, so a definition never drops out of a build quietly.
+ */
+function definitionFolder(dir: string, folder: string, fix: string, code: Code): string[] {
+  const at = join(dir, folder);
+  const found = lstatSync(at, { throwIfNoEntry: false });
+  if (found === undefined) return [];
+  if (!found.isDirectory()) throw new DefinitionError(`${folder} is not a folder`, fix, code);
+  const files: string[] = [];
+  for (const name of readdirSync(at).sort()) {
+    const stat = lstatSync(join(at, name));
+    if (!stat.isFile()) throw new DefinitionError(`${folder}/${name} is ${stat.isDirectory() ? "a folder" : "not a regular file"}`, fix, code);
+    if (!DEFINITION_FILE.test(name)) throw new DefinitionError(`${folder}/${name} is not a snake_case .ts file`, fix, code);
+    if (!name.endsWith(".test.ts")) files.push(name);
+  }
+  return files;
 }
