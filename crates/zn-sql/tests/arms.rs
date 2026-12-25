@@ -420,3 +420,39 @@ async fn arms_beside_lists_bind_each_once_and_read_the_plain_rows() -> Result {
     assert_eq!(db.read(&after).await?.rows[..], want[40..70]);
     Ok(())
 }
+
+/// At `MAX_ARM_NODES` arms times filter nodes the page reads its arms, one node past it the filter
+/// whole: the same rows either way, nothing refused (#666).
+#[tokio::test]
+async fn arms_at_their_node_bound_and_past_it_read_the_plain_rows() -> Result {
+    let t = fixture(840, 600).await?;
+    let db = t.db();
+    let arms = [seller(1), draft()];
+    // `lists` lists that hold every row, beside the `OR`: `lists + 4` nodes with two arms.
+    let read = |lists: usize| {
+        let mut q = page(&arms, None, 1000, None);
+        let mut conjuncts: Vec<Cond> = (0..lists)
+            .map(|i| Cond::In {
+                col: col("o", "number"),
+                values: vec![Value::Text(format!("X{i}"))],
+                negated: true,
+            })
+            .collect();
+        conjuncts.push(Cond::Or(arms.to_vec()));
+        q.root.filter = Cond::And(conjuncts);
+        q
+    };
+    let at = zn_sql::render::MAX_ARM_NODES / 2 - 4;
+    let want = db.read(&plain(read(at))).await?.rows;
+    assert!(want.len() > 100, "{}", want.len());
+    let armed = zn_sql::render::read(&read(at))?;
+    assert!(armed.sql.contains("UNION ALL"), "read as arms at the bound");
+    assert_eq!(db.read(&read(at)).await?.rows, want);
+    let past = read(at + 1);
+    assert_eq!(
+        zn_sql::render::read(&past)?,
+        zn_sql::render::read(&plain(past.clone()))?
+    );
+    assert_eq!(db.read(&past).await?.rows, want);
+    Ok(())
+}

@@ -122,10 +122,16 @@ pub async fn fetch<'a>(
     // A search reads an `OR` of conditions each on an index in the page's order (several sole
     // record rules) as one branch per condition, when they fit the page's branch budget
     // (`ZN_KEYSET_SPLIT_BRANCHES`, shared with the keyset's split below; docs/decisions.md
-    // section 5 "Indexes for declared paths", *One branch per rule*). A read of ids holds at most
-    // its ids.
+    // section 5 "Indexes for declared paths", *One branch per rule*), and few enough for the
+    // filter's size (`zn_sql::render::arms_fit`, the renderer's own bound, so the split is divided
+    // only when the page reads them). A read of ids holds at most its ids.
     let (arms, split_budget) = branches(q.paging, state.reads().keyset_split_branches, || {
-        model.arms(&filter, &order)
+        let arms = model.arms(&filter, &order);
+        if zn_sql::render::arms_fit(&filter, arms.len()) {
+            arms
+        } else {
+            Vec::new()
+        }
     });
     let root = Select {
         tenant: caller.tenant(),

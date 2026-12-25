@@ -6759,6 +6759,21 @@ filestore; nothing else here needs them).
     column sorts nothing within the arm: `Model::arms` matches an arm's index against the order
     without those terms, so a sole rule on an order term (`[state, -date]`, `state = open`) reads its
     list index, which leaves its own column out of the order it holds.
+    *Node bound* (#666): every branch writes and plans the whole filter, so rendering and planning
+    grow with arms times filter nodes. Past `zn_sql::render::MAX_ARM_NODES` (8,192) the page reads
+    the filter whole (`render::arms_fit`, checked by the renderer and by the server before it
+    divides the keyset split), which gives the same rows: arms only change the plan's shape, so
+    nothing is refused or cut (rule 18). Measured (2026-12-25, release build, the arms fixture of
+    72,000 rows on the dev Postgres 18, best of three, `seller` arms beside `in` lists), render and
+    planning against the plain read: 9 arms of 31 nodes 0.2 + 3.4 ms against 0.04 + 1.1; 9 of 211
+    nodes 1.9 + 19 ms against 0.15 + 2.7; 9 of 1,811 nodes 18 + 155 ms against 1.1 + 18; 9 of 10,011
+    nodes 111 + 964 ms against 6.4 + 107; 61 of 263 nodes 13 + 114 ms against 0.2 + 3.6; 61 of 1,063
+    nodes 60 + 557 ms against 0.6 + 13. So about 1 µs of rendering and 10 µs of planning per arm and
+    node: at the bound about 90 ms, a tenth of the plain page the arms replace on the shape they are
+    for (974 to 1,416 ms in #652), while the default arms over the default filter size (9 of about
+    200 nodes) stay well inside it. A larger bound would let the planning cost of a big filter pass
+    the time the arms save; a smaller one would drop the arms where a filter of a few hundred nodes
+    still gains from them.
   - *Names*: `<table>__<columns>__px`, the columns joined by `__`, a descending one followed by
     `0desc` (`zn_schema::DESC_MARK`), a trailing ascending `id` left out (`demo_item__state__px`,
     `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds
