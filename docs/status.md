@@ -194,6 +194,17 @@ again (module path `ZN-J707` / `ZN-J716`, the worker buries the rest with `ZN-J7
 framework upkeep only, decided by each kind's registration (`Handlers::with_tenant_work`, every module schedule so
 registered), for the lease and the tick; `Worker::pass` exists only in test builds (zn-jobs' `test-pass`, a test-only
 switch). Decisions 2.3 "Admission". Tests: `zn-jobs/tests/admission.rs`, `zn-server/tests/jobs.rs`.
+Prepared job lease (2026-12-25, #661): each writer connection prepares the job lease once and runs it on a generic plan
+(`zn-sql/src/db/generic.rs`; the plan mode set for the opening wave's transaction only, a stale statement resent once),
+so a lease skips its 2.1 to 2.3 ms of planning (decisions 2.3 "Leases", *Prepared lease*; `zn_db_wave_prepares_total`).
+Proved by `zn-sql/tests/lease_prepared.rs` (one prepare per connection, the stale resend) and `zn-jobs/tests/barren.rs`
+(a visit whose lease timed out is never skipped).
+
+Hardening, sixth pass (2026-12-25): zn-build writes each output whole (a new temporary file beside it, flushed, then
+renamed into place), the lockfile and bundle before the manifest, removals last, and only into a real module folder and
+`dist/` over regular files (`ZN-E525`, looked at for every folder before any is evaluated; `packages/sdk/src/outputs.ts`);
+zn-types writes `.gen/models.d.ts` the same way. Leftover temporary files are ignored by git and left out of the copy
+and the build cache's hash (decisions 4, the build sandbox). Test: `packages/sdk/test/outputs.test.ts`.
 
 ## Routines
 

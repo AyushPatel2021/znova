@@ -497,6 +497,11 @@ const WAVE_STATEMENTS: Family = Family {
     name: "zn_db_wave_statements_total",
     help: "Statements sent in waves, BEGIN and the end counted as one each.",
 };
+const WAVE_PREPARES: Family = Family {
+    name: "zn_db_wave_prepares_total",
+    help: "Statements writer connections prepared for an opening wave run on a generic plan (the job \
+           lease): one per connection, and one more after a stale one.",
+};
 
 /// A pool's waves (`Db::waves`): every wave counted once under one outcome.
 pub struct Waves {
@@ -517,6 +522,7 @@ impl Source for Waves {
             );
         }
         out.counter(WAVE_STATEMENTS, &[("pool", self.pool)], w.statements as f64);
+        out.counter(WAVE_PREPARES, &[("pool", self.pool)], w.prepared as f64);
     }
 }
 
@@ -1764,6 +1770,7 @@ mod tests {
             failed: 7,
             verdicts: 3,
             unknown: 1,
+            prepared: 2,
         };
         let outcomes = wave_outcomes(&w);
         assert_eq!(

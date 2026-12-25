@@ -83,6 +83,9 @@ pub use read::FileMeta;
 // Appended: the audit records committed, by kind (docs/decisions.md 7.7 "Metrics").
 pub use wave::AuditWriteStats;
 
+// Appended: the write statements a writer connection prepares (docs/decisions.md 2.3 *Prepared lease*).
+mod generic;
+
 use crate::decode::Cell;
 use crate::error::DbError;
 use crate::meter;

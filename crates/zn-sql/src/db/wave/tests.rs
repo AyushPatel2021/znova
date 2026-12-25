@@ -188,6 +188,7 @@ fn the_counters_tell_commits_verdicts_and_unknown_outcomes_apart() {
         )),
         Some(End::Commit),
     );
+    c.prepared.fetch_add(2, Ordering::Relaxed);
     assert_eq!(
         c.snapshot(),
         WaveStats {
@@ -197,6 +198,7 @@ fn the_counters_tell_commits_verdicts_and_unknown_outcomes_apart() {
             failed: 3,
             verdicts: 2,
             unknown: 1,
+            prepared: 2,
         }
     );
 }
@@ -267,4 +269,74 @@ async fn together_answers_in_order_and_sends_nothing_behind_a_request_the_client
     )
     .await;
     assert_eq!(fine, [Some(Ok(1)), Some(Ok(2))]);
+}
+
+// ── an opening wave of prepared generic statements | prepared lease (#661) ──
+
+fn lease_text() -> Statement {
+    Statement {
+        sql: crate::queue::LEASE.to_owned(),
+        params: vec![],
+    }
+}
+
+#[test]
+fn only_an_opening_wave_of_generic_statements_runs_prepared_on_a_generic_plan() {
+    let other = Statement {
+        sql: "SELECT 1".to_owned(),
+        params: vec![],
+    };
+    let plain = "BEGIN; SELECT set_config('zn.tenant', '1', true)";
+    let generic = Begin::opening(plain.to_owned(), &[lease_text()], None);
+    assert!(generic.generic);
+    assert_eq!(generic.sql, format!("{plain}{FORCE_GENERIC}"));
+    assert_eq!(generic.statements, 2, "the settings stay one statement");
+    for wave in [vec![], vec![lease_text(), other.clone()], vec![other]] {
+        let b = Begin::opening(plain.to_owned(), &wave, None);
+        assert!(!b.generic, "{wave:?}");
+        assert_eq!(b.sql, plain);
+    }
+    // A wave that also ends its transaction runs unnamed, the lease's text alone included.
+    for end in [End::Commit, End::Rollback] {
+        let b = Begin::opening(plain.to_owned(), &[lease_text()], Some(end));
+        assert!(!b.generic, "{end:?}");
+        assert_eq!(b.sql, plain);
+    }
+    // The resend after a stale statement rolls the aborted transaction back in the same message.
+    let again = generic.after_rollback();
+    assert_eq!(again.sql, format!("ROLLBACK; {plain}{FORCE_GENERIC}"));
+    assert_eq!((again.statements, again.generic), (3, true));
+}
+
+#[test]
+fn a_wave_is_resent_only_for_a_prepared_statement_refused_as_stale() {
+    let failed_at = |at: Option<usize>, sqlstate: &str| -> Result<Answers, Failed> {
+        Err(Failed {
+            error: WaveError {
+                at,
+                error: DbError::Query {
+                    sqlstate: Some(sqlstate.to_owned()),
+                    constraint: None,
+                    message: "x".to_owned(),
+                },
+                outcome: Outcome::RolledBack,
+            },
+            fresh: false,
+        })
+    };
+    let hits = [Some(Generic::Lease), None];
+    assert_eq!(
+        stale(&failed_at(Some(0), "26000"), &hits),
+        Some(Generic::Lease)
+    );
+    assert_eq!(
+        stale(&failed_at(Some(0), "0A000"), &hits),
+        Some(Generic::Lease)
+    );
+    // Another failure of the prepared statement, a stale code on an unnamed one, or none at all.
+    assert_eq!(stale(&failed_at(Some(0), "40001"), &hits), None);
+    assert_eq!(stale(&failed_at(Some(1), "26000"), &hits), None);
+    assert_eq!(stale(&failed_at(None, "26000"), &hits), None);
+    assert_eq!(stale(&failed_at(Some(5), "26000"), &hits), None);
+    assert_eq!(stale(&Ok(Answers::default()), &hits), None);
 }

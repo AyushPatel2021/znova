@@ -20,8 +20,11 @@
 //! item order. A dropped wave future marks its transaction failed, and a dropped [`Tx`] closes its
 //! connection (the server stops within its client check and rolls back).
 //!
-//! **Prepared texts:** write texts are not prepared per writer yet: they change with the row count
-//! until writes bind arrays (C4b), and a cache of one-off texts would only churn.
+//! **Prepared texts:** write texts are not prepared per writer: they change with the row count
+//! until writes bind arrays (C4b), and a cache of one-off texts would only churn. The exception is a
+//! closed set of crate constants (the job lease, [`super::generic`]): an opening wave of only those
+//! runs them prepared on the connection, on a generic plan, and resends itself once when a prepared
+//! one turns out stale.
 
 use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
@@ -32,6 +35,7 @@ use std::task::Poll;
 
 use tokio_postgres::Client;
 
+use super::generic::{self, FORCE_GENERIC, Generic};
 use super::tx::{self, Pending, Verb};
 use super::{Db, Leased, Opening, ReadRows, Row, Tx, decode_row, read, text_params};
 use crate::audit::{KINDS, Kind};
@@ -320,6 +324,10 @@ pub struct WaveStats {
     pub verdicts: u64,
     /// Failures whose outcome is unknown (`ZN-S329`).
     pub unknown: u64,
+    /// Statements writer connections prepared for a generic opening wave (the job lease,
+    /// docs/decisions.md 2.3 *Prepared lease*): one per connection and statement, and one more after
+    /// a stale one.
+    pub prepared: u64,
 }
 
 /// The audit records a pool's transactions committed, by [`Kind`] ([`Db::audit_writes`]).
@@ -349,6 +357,7 @@ pub(super) struct Counters {
     failed: AtomicU64,
     verdicts: AtomicU64,
     unknown: AtomicU64,
+    prepared: AtomicU64,
     /// Audit records committed, by [`Kind`] (its place in [`KINDS`]).
     audits: [AtomicU64; KINDS.len()],
 }
@@ -389,6 +398,7 @@ impl Counters {
             failed: get(&self.failed),
             verdicts: get(&self.verdicts),
             unknown: get(&self.unknown),
+            prepared: get(&self.prepared),
         }
     }
 
@@ -535,6 +545,9 @@ struct Judged {
     result: Result<Answers, Failed>,
     /// The connection cannot be used again.
     gone: bool,
+    /// The wave failed on a prepared generic statement the server refused as stale: its slot is to
+    /// be emptied and the opening wave sent again ([`super::generic`]).
+    stale: Option<Generic>,
 }
 
 impl Tx {
@@ -543,20 +556,22 @@ impl Tx {
     /// everything succeeded.
     async fn run(
         &self,
-        begin: Option<&str>,
+        begin: Option<&Begin>,
         items: &[Item],
         statements: &[Statement],
         end: Option<End>,
     ) -> Judged {
-        let Some(client) = self.client.as_deref() else {
+        let Some(pooled) = self.client.as_ref() else {
             return Judged {
                 result: Err(Failed {
                     error: WaveError::before(tx::aborted()),
                     fresh: false,
                 }),
                 gone: true,
+                stale: None,
             };
         };
+        let client: &Client = pooled;
         if client.is_closed() {
             // Known before anything is sent: nothing of the wave ran, whatever its end.
             self.failed.store(true, Ordering::Release);
@@ -568,14 +583,32 @@ impl Tx {
                     fresh: begin.is_some(),
                 }),
                 gone: true,
+                stale: None,
             };
         }
         let mut requests = Vec::with_capacity(statements.len() + 2);
-        if let Some(sql) = begin {
-            requests.push(simple(client, sql, 2));
+        if let Some(b) = begin {
+            requests.push(simple(client, &b.sql, b.statements));
         }
-        for (item, st) in items.iter().zip(statements) {
-            requests.push(statement(client, st, item.rows()));
+        let generic = begin.is_some_and(|b| b.generic);
+        // The prepared generic statements of this wave, by position (`None`: unnamed or a miss).
+        let mut hits: Vec<Option<Generic>> = vec![None; items.len()];
+        for ((item, st), hit) in items.iter().zip(statements).zip(&mut hits) {
+            match generic.then(|| Generic::of(&st.sql)).flatten() {
+                Some(g) => {
+                    let (request, prepared) = generic::request(
+                        client,
+                        pooled.slots(),
+                        g,
+                        st,
+                        item.rows(),
+                        &self.lane.waves.prepared,
+                    );
+                    *hit = prepared.then_some(g);
+                    requests.push(request);
+                }
+                None => requests.push(statement(client, st, item.rows())),
+            }
         }
         if let Some(end) = end {
             if end == End::Commit {
@@ -589,7 +622,8 @@ impl Tx {
         let wave = meter::hold();
         let replies = together(requests, unanswered).await;
         drop(wave);
-        let judged = judge(client, items, replies, begin.is_some(), end);
+        let mut judged = judge(client, items, replies, begin.is_some(), end);
+        judged.stale = stale(&judged.result, &hits);
         pending.settle(judged.result.is_ok());
         self.lane
             .waves
@@ -741,7 +775,11 @@ fn judge(
             },
             fresh: false,
         });
-        return Judged { result, gone };
+        return Judged {
+            result,
+            gone,
+            stale: None,
+        };
     };
     let Some(Some(Err(e))) = replies.into_iter().nth(failed) else {
         return Judged {
@@ -750,6 +788,7 @@ fn judge(
                 fresh: false,
             }),
             gone,
+            stale: None,
         };
     };
     let answered = e.as_db_error().is_some();
@@ -796,6 +835,7 @@ fn judge(
     Judged {
         result: Err(Failed { error, fresh }),
         gone,
+        stale: None,
     }
 }
 
@@ -895,7 +935,11 @@ impl Db {
     ) -> Result<(Tx, Judged), WaveError> {
         let lane = self.inner.write.clone();
         let statements = prepare(&wave.items, tenant, &lane, false)?;
-        let begin = opening.begin(tenant).map_err(WaveError::before)?;
+        let begin = Begin::opening(
+            opening.begin(tenant).map_err(WaveError::before)?,
+            &statements,
+            end,
+        );
         let share = lane.gate.acquire(tenant).await.map_err(WaveError::before)?;
         let pooled = lane.take_idle();
         let reused = pooled.is_some();
@@ -913,6 +957,19 @@ impl Db {
             _share: share,
         };
         let judged = tx.run(Some(&begin), &wave.items, &statements, end).await;
+        if let Some(g) = judged.stale.filter(|_| !judged.gone) {
+            // A prepared statement refused as stale aborted the transaction before anything of the
+            // wave could commit: its slot is emptied and the wave sent again once, as a miss, its
+            // `BEGIN` after the `ROLLBACK` in the same message (one round trip, this path only).
+            if let Some(client) = tx.client.as_ref() {
+                client.slots().forget(g);
+            }
+            tx.failed.store(false, Ordering::Release);
+            tx.settle_audits(false);
+            let again = begin.after_rollback();
+            let judged = tx.run(Some(&again), &wave.items, &statements, end).await;
+            return Ok((tx, judged));
+        }
         let again = reused && matches!(&judged.result, Err(f) if f.fresh);
         if !again {
             return Ok((tx, judged));
@@ -962,6 +1019,60 @@ impl std::fmt::Debug for Fixed {
             .field("params", &self.statement.params.len())
             .finish_non_exhaustive()
     }
+}
+
+// ── an opening wave of prepared generic statements | prepared lease (#661) ──
+
+/// A transaction's opening as its wave sends it: the `BEGIN` text with its settings, how many
+/// statements that text holds, and whether the wave's items run prepared ([`super::generic`]).
+struct Begin {
+    sql: String,
+    statements: u32,
+    generic: bool,
+}
+
+impl Begin {
+    /// The opening `sql` (`BEGIN` and one settings statement) of a wave rendered as `statements`
+    /// that ends as `end`: generic when it leaves the transaction open (`end` none: `Db::open`)
+    /// and every statement is a [`Generic`] one, and then with the transaction's plan mode in its
+    /// settings. A wave that also ends its transaction (`Db::write`) always runs unnamed: its
+    /// `COMMIT` is in the same message, so a stale statement could not be resent cleanly.
+    fn opening(mut sql: String, statements: &[Statement], end: Option<End>) -> Self {
+        let generic = end.is_none()
+            && !statements.is_empty()
+            && statements.iter().all(|st| Generic::of(&st.sql).is_some());
+        if generic {
+            sql.push_str(FORCE_GENERIC);
+        }
+        Self {
+            sql,
+            statements: 2,
+            generic,
+        }
+    }
+
+    /// The same opening after a `ROLLBACK` of the aborted transaction, in one message.
+    fn after_rollback(&self) -> Self {
+        Self {
+            sql: format!("ROLLBACK; {}", self.sql),
+            statements: self.statements + 1,
+            generic: self.generic,
+        }
+    }
+}
+
+/// The generic statement whose prepared form failed the wave as stale (`26000`, `0A000`), from the
+/// wave's result and its prepared statements by position (`hits`).
+fn stale(result: &Result<Answers, Failed>, hits: &[Option<Generic>]) -> Option<Generic> {
+    let Err(f) = result else {
+        return None;
+    };
+    let g = (*hits.get(f.error.at?)?)?;
+    f.error
+        .error
+        .sqlstate()
+        .is_some_and(generic::stale_state)
+        .then_some(g)
 }
 
 #[cfg(test)]
