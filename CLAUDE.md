@@ -235,7 +235,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   `docs/structure.md` section 8), and, in its own job (`members`, not a required check), checks each member's
   library alone.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` (and every
-  shortened form git accepts), force pushes, `git
+  shortened form git accepts), force, mirror and deleting pushes, another config file for git, `git
   stash` without `-m`, `git checkout -- <file>`, `checkout -f`, `git restore` without `--staged`, `npx`/`pnpm dlx`,
   cooldown bypass and destructive git commands, also through git options, `bash -c`, `eval` and `core.hooksPath`
   set to anything but `.githooks`; a `gh` issue, PR or comment with an inline body, or a body file that

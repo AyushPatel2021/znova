@@ -25,11 +25,17 @@ RULES = [
      "committed nested agent worktrees"),
     # git accepts a shortened long option: `git am --no-v` and `git commit --no-veri` skip the hooks (#676).
     (r"--no-v(?:e(?:r(?:i(?:f(?:y)?)?)?)?)?\b|\bgit\s+commit\b.*\s-[a-zA-Z]*n[a-zA-Z]*(\s|$)"
-     r"|(?i:\bcore\.hookspath\b(?![\s=]+\.githooks(\s|$)))|\bGIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)\b",
+     r"|(?i:\bcore\.hookspath\b(?![\s=]+\.githooks(\s|$)))|\bGIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS|GLOBAL|SYSTEM)\b"
+     # Another config file can set core.hooksPath too: a moved HOME, an include (#689).
+     r"|(?:^|\s)(?:XDG_CONFIG_)?HOME=\S*\s+(?:\S+=\S*\s+)*(?:(?:command|env|exec|nice|nohup|time)\b[^;&|]*?\s)?git\b"
+     r"|\bexport\s+(?:XDG_CONFIG_)?HOME="
+     r"|(?i:\binclude(?:if\.[^\s=]+)?\.path\b)",
      "never skip the hooks; fix what the guard or checks report"),
     (r"\bgit\s+push\b.*\s(-[a-zA-Z]*f[a-zA-Z]*|--force|--force-with-lease|--force-if-includes)(\s|$|=)"
-     r"|\bgit\s+push\b.*\s\+\S",
-     "no force pushes; add a new commit instead"),
+     r"|\bgit\s+push\b.*\s\+\S"
+     # A mirror push or a deleting one (`--delete`, `-d`, a `:ref` refspec) removes remote branches (#689).
+     r"|\bgit\s+push\b.*\s(--mirror|--delete|--prune|-[a-zA-Z]*d[a-zA-Z]*)(\s|$|=)|\bgit\s+push\b.*\s:\S",
+     "no force, mirror or deleting pushes; add a new commit instead"),
     (r"(^|\s)(npx|pnpm\s+dlx|bunx)\s",
      "no npx / pnpm dlx: add the tool as an exact-pinned devDependency and run it through a script"),
     (r"CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE\s*=\s*allow",
@@ -57,6 +63,8 @@ SEGMENTS = re.compile(r"&&|\|\||;|\||\n")
 # Quoted text (commit messages, echo arguments) and comments are data, not flags: `quote_spans` finds them.
 # A quoted word that is a whole option is still the option (`git commit "--no-verify"`), unlike quoted text; an
 # option's value stays data. `$'...'` and `$"..."` are quotes too.
+# A quoted refspec is still a refspec: `git push origin ':x'` deletes x, `'+x'` forces it (#689).
+QUOTED_REFSPEC = re.compile(r"(?<![^\s;&|(])\$?([\"'])([:+][^\s\"']*)\1(?![^\s;&|)])")
 QUOTED_OPTION = re.compile(r"(?<![^\s;&|(])\$?([\"'])(-{1,2}[\w-]+)(=(?:(?!\1).)*)?\1(?![^\s;&|)])")
 # An alias runs its command under another name, so its value is judged as that command: `git config alias.x '...'` or
 # `git -c alias.x=...`.
@@ -72,7 +80,8 @@ GIT_OPTIONS = re.compile(r"\bgit((?:\s+(?:-C|-c)\s*\S+|\s+--(?:git-dir|work-tree
 # A segment that only reads core.hooksPath (no value after the key) is fine in every read form: `--get`,
 # `--show-origin`, a scope, or the `git config get` subcommand.
 READ_SETTING = re.compile(r"git\s+config(?:\s+get)?(?:\s+--(?:show-origin|show-scope|includes|no-includes|local|global"
-                          r"|system|worktree|null|name-only|get|get-all|get-regexp))*\s+core\.hookspath", re.I)
+                          r"|system|worktree|null|name-only|get|get-all|get-regexp))*\s+"
+                          r"(?:core\.hookspath|include(?:if\.[^\s=]+)?\.path)", re.I)
 
 
 # A heredoc's body is data (a commit message given with -F -), like quoted text, unless a shell reads it.
@@ -117,6 +126,7 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
         reason = verdict(inner[1] if inner[1] is not None else inner[2])
         if reason:
             return reason
+    command = QUOTED_REFSPEC.sub(lambda q: q[2], command)
     return segment_reason(blank_quoted(QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command)))
 
 
@@ -164,6 +174,13 @@ def self_test() -> None:
                "git commit $'--no-verify' -m x", 'git commit $"--no-verify" -m x', "git commit $'-n' -m x",
                "git push $'--force'", "git add $'-A'", "(git push --force)", "(git add -A)",
                "diff <(git push --force) x", "tee >(git add -A)",
+               "git push --mirror", "git push origin :x", "git push origin --delete x", "git push -d origin x",
+               "GIT_CONFIG_GLOBAL=f git commit -m x", "GIT_CONFIG_SYSTEM=f git commit -m x", "HOME=/tmp git commit -m x",
+               "XDG_CONFIG_HOME=/tmp git commit -m x", "HOME=/tmp A=b git push", "export HOME=/tmp; git commit -m x",
+               "git config --global include.path f", "git -c include.path=f commit -m x",
+               "git config --global includeIf.gitdir:/x/.path f", "git push --prune origin", "git push --all --prune",
+               "git push origin ':x'", 'git push origin ":x"', "git push origin '+main'",
+               "HOME=x command git commit -m y", "XDG_CONFIG_HOME=/x env git commit -m y", "HOME=x nice -n 5 git commit",
                "echo it\\'s; git push --force; echo \\'", "echo $'\\''; git push --force; echo ''",
                "echo $'\\''; x=$(git push --force); echo ''", "echo it\\'s; x=$(git add -A); echo \\'",
                "echo \\\"; git add -A; echo \\\"", "echo ${x:- #}; git push --force", "(true)# it's\ngit push --force",
@@ -223,7 +240,10 @@ def self_test() -> None:
                "git checkout --detach", "git checkout -B x origin/main",
                "git commit -m 'it'\\''s fine, not --no-verify'", "git status # it's not git add -A",
                "echo $'a\\'b -n' && git status", "echo \\$'x' && git status",
-               "(cd x && git status) # it's git add -A", "a=(x y) && git status # it's -n"]
+               "(cd x && git status) # it's git add -A", "a=(x y) && git status # it's -n",
+               "git push --dry-run origin x", "git push origin HEAD:refs/heads/x", "echo $HOME", "cd $HOME && git status",
+               "git commit -m 'about include.path and HOME=/tmp git'", "git config --get include.path",
+               "git config --show-origin includeIf.gitdir:/x/.path", "git push origin 'feat/x'"]
     for cmd in blocked:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
