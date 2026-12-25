@@ -183,6 +183,12 @@ visit found nothing for one poll, never one short of effect slots (`zn_jobs_visi
 key migrations move to `jobs-0005-call-user` and `jobs-0006-run-as-key`. Tests: `zn-jobs/tests/unhandled.rs`,
 `barren.rs`, `zn-sql/tests/queue_plans.rs`.
 
+Hardening, fourth pass (2026-12-25): a job runs as a user only when its kind carries its caller and loads the user
+again (module path `ZN-J707` / `ZN-J716`, the worker buries the rest with `ZN-J707`); a held or suspended tenant leases
+framework upkeep only, decided by each kind's registration (`Handlers::with_tenant_work`, every module schedule so
+registered), for the lease and the tick; `Worker::pass` exists only in test builds (zn-jobs' `test-pass`, a test-only
+switch). Decisions 2.3 "Admission". Tests: `zn-jobs/tests/admission.rs`, `zn-server/tests/jobs.rs`.
+
 Hardening, sixth pass (2026-12-25): zn-build writes each output whole (a new temporary file beside it, flushed, then
 renamed into place), the lockfile and bundle before the manifest, and only into a real module folder and `dist/` over
 regular files (`ZN-E525`, looked at for every folder before any is evaluated; `packages/sdk/src/outputs.ts`). Test:

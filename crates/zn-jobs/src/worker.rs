@@ -8,8 +8,9 @@
 //! most [`Config::per_tenant`] of them, so a tenant at its share never holds up another and a leased
 //! job never waits for a connection behind its own tenant (the share is at most the pool's share
 //! per tenant). A visit holds its slots before its first statement, so the tick and the lease never
-//! wait for a connection either. The continuous loop is [`Worker::serve`] (`serve.rs`);
-//! [`Worker::pass`] is one visit that waits for its jobs, for tests and simple callers.
+//! wait for a connection either. The continuous loop is [`Worker::serve`] (`serve.rs`), which runs a
+//! tenant only as the host's admission lets it; `Worker::pass` is one visit that waits for its jobs,
+//! for tests only (the `test-pass` feature, never in a server build).
 //!
 //! A job never runs past its lease: its deadline is the lease length after an instant taken before
 //! the leasing transaction starts (the database's lease end counts from that start), less a
@@ -184,14 +185,20 @@ pub struct Pass {
 pub enum Admit {
     /// Every schedule and kind: an active tenant.
     All,
-    /// Framework schedules and kinds (`zn.*`) only: a suspended tenant keeps its sweep, and no
-    /// module work runs for it.
+    /// Framework upkeep only: a suspended tenant keeps its sweep, and no tenant work runs for it.
+    /// Upkeep is a `zn.*` kind registered plain and run as the framework, not marked tenant work
+    /// ([`Handlers::with_tenant_work`]); no effect, caller-carrying or module kind.
     FrameworkOnly,
 }
 
 impl Admit {
-    pub(crate) fn kind(self, kind: &str) -> bool {
-        self == Self::All || kind.starts_with(FRAMEWORK_KINDS)
+    /// Whether `kind` runs under this admission, by its registration in `handlers`: every kind for
+    /// [`Admit::All`], framework upkeep only for [`Admit::FrameworkOnly`] (a kind with no handler is
+    /// not upkeep).
+    pub(crate) fn kind(self, kind: &str, handlers: &Handlers) -> bool {
+        self == Self::All
+            || (kind.starts_with(FRAMEWORK_KINDS)
+                && handlers.entry(kind).is_some_and(Entry::upkeep))
     }
 }
 
@@ -399,20 +406,23 @@ impl Worker {
 
     /// One pass for `tenant`: tick, bury expired last attempts, lease, run, and wait for the jobs.
     /// A failed tick is logged and reported in [`Pass::tick_error`]; it never holds back the
-    /// tenant's due jobs.
+    /// tenant's due jobs. It names its own admission and skips the host's admission check, so it
+    /// exists only in test builds (the `test-pass` feature); a server runs [`Worker::serve`].
     ///
     /// # Errors
     /// `ZN-J701` when the queue cannot be read; jobs already leased are left to their leases.
+    #[cfg(any(test, feature = "test-pass"))]
     pub async fn pass(&self, tenant: TenantId) -> Result<Pass, JobsError> {
         self.pass_admitted(tenant, Admit::All).await
     }
 
     /// [`Worker::pass`] limited to what `admit` lets run: with [`Admit::FrameworkOnly`] only the
-    /// framework's schedules tick and only its kinds are leased. It leases at most the tenant's free
-    /// slots, and nothing once the worker is stopping.
+    /// schedules and kinds of framework upkeep ([`Admit::kind`]). It leases at most the tenant's free
+    /// slots, and nothing once the worker is stopping. Test builds only, as [`Worker::pass`].
     ///
     /// # Errors
     /// As [`Worker::pass`].
+    #[cfg(any(test, feature = "test-pass"))]
     pub async fn pass_admitted(&self, tenant: TenantId, admit: Admit) -> Result<Pass, JobsError> {
         let slots = self.take_slots(tenant, self.inner.per_tenant);
         let visit = self
@@ -483,6 +493,7 @@ impl Worker {
                 &self.inner.schedules,
                 config.spread,
                 admit,
+                &self.inner.handlers,
             );
             let ticked = match tokio::time::timeout(config.visit, ticked).await {
                 Ok(ticked) => ticked,
@@ -636,6 +647,7 @@ impl Worker {
         if let Some(Entry {
             runs: Runs::Effect(effect),
             caller,
+            ..
         }) = &entry
         {
             return crate::effect::run(self, tenant, row, deadline, effect.as_ref(), *caller).await;
@@ -841,6 +853,7 @@ impl Worker {
             &self.inner.schedules,
             self.inner.config.spread,
             admit,
+            &self.inner.handlers,
         );
         match tokio::time::timeout(self.inner.config.visit, ticked).await {
             Ok(Ok(_)) => {}
@@ -912,8 +925,8 @@ impl Worker {
     }
 
     /// What a visit leases under `admit`: the plain kinds and the effect kinds. A tenant admitted
-    /// for framework work only (held or suspended) gets the plain framework kinds that run as the
-    /// framework: no effect and no caller-carrying kind (rule 19).
+    /// for framework work only (held or suspended) gets framework upkeep only ([`Admit::kind`]): no
+    /// effect, caller-carrying, tenant-work or module kind (rule 19).
     pub(crate) fn leased_kinds(&self, admit: Admit) -> (Vec<String>, Vec<String>) {
         let handlers = &self.inner.handlers;
         let mut plain = Vec::new();
@@ -925,7 +938,7 @@ impl Worker {
             let all = admit == Admit::All;
             match entry.runs {
                 Runs::Effect(_) if all => effects.push(kind),
-                Runs::Plain(_) if admit.kind(&kind) && (all || !entry.caller) => plain.push(kind),
+                Runs::Plain(_) if admit.kind(&kind, handlers) => plain.push(kind),
                 Runs::Effect(_) | Runs::Plain(_) => {}
             }
         }
@@ -1111,11 +1124,13 @@ pub(crate) async fn caught<F: Future>(mut fut: Pin<&mut F>) -> Option<F::Output>
 }
 
 /// A job of a pass, run in the pass's own task.
+#[cfg(any(test, feature = "test-pass"))]
 type PassJob = Pin<Box<dyn Future<Output = (i64, Outcome)> + Send>>;
 
 /// Runs `jobs` concurrently in the calling task, so whatever measures the caller's statements (the
 /// round-trip budget tests) counts theirs too; the outcomes of those that finish. A job that panics
 /// is dropped (its transaction with it) and left to its lease, as a spawned one would be.
+#[cfg(any(test, feature = "test-pass"))]
 async fn inline(jobs: Vec<PassJob>) -> Vec<(i64, Outcome)> {
     let mut running: Vec<Option<PassJob>> = jobs.into_iter().map(Some).collect();
     let mut done = Vec::with_capacity(running.len());
