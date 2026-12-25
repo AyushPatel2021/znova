@@ -27,12 +27,17 @@ pub enum Failure {
     Retry(String),
     /// Can never succeed as it is (a bad payload, a principal who can no longer act): buried now.
     Never(String),
-    /// Not a failure: the job must wait (a spent shared budget, #703). Its transaction rolls back
-    /// and the job is `ready` again this long after the release's now (the database clock), the
-    /// attempt its lease took given back and its last error kept, so waiting never spends the
-    /// attempts. As [`Finish::Later`]: at least [`crate::MIN_LATER`] (a shorter wait is raised to
-    /// it) and at most [`crate::MAX_LATER`] (`ZN-J713` otherwise, and the job is buried); the
-    /// handler's own give-up time bounds how often it waits.
+    /// Not a failure: the job must wait (a spent shared budget, #703), from a plain handler or an
+    /// effect handler's claim. Its transaction rolls back and the job is `ready` again this long
+    /// after the release's now (the database clock), the attempt its lease took given back and its
+    /// last error kept, so waiting never spends the attempts. As [`Finish::Later`]: at least
+    /// [`crate::MIN_LATER`] (a shorter wait is raised to it) and at most [`crate::MAX_LATER`]
+    /// (`ZN-J713` otherwise, and the job is buried). The worker adds no jitter: jobs waiting on one
+    /// budget should each jitter their wait. Since a wait gives the attempt back, attempts never end
+    /// a job that keeps waiting: the handler holds its own deadline, from the payload or a domain
+    /// record, and past it returns [`Failure::Never`]. From an effect handler's record (after its
+    /// perform) a wait counts as [`Failure::Retry`]: the attempt is spent, so an effect is never
+    /// repeated without bound.
     Later(Duration),
 }
 

@@ -1666,9 +1666,17 @@ only wake a worker sooner.
   `ZN-J713` and the job is buried; the outcome is `Outcome::Later` in the job metrics. Round trips (rule 17):
   a waiting job costs what a failed one does, 8 statements in 4 round trips on top of the visit
   (`crates/zn-jobs/tests/budget.rs`). A variant of `Failure` rather than a new return type, so no existing
-  handler changes; an effect handler that returns it rolls its claim or record back like a plain job's (its
-  outcomes go with it and its units run again; `Finish::Later` keeps them). A wait never ends by itself:
-  the handler's own give-up time (a budget that never frees) bounds it, as for effects. **Slots:** a perform holds only an effect slot (`zn_fair`, `ZN_JOBS_EFFECTS` 64, 1 to
+  handler changes. Only a plain handler and an effect handler's claim may wait this way: a claim that waits
+  rolls back (no unit stays claimed, nothing is performed) and gives its attempt back (tested). From an
+  effect handler's record, after its perform, it counts as `Failure::Retry` (lead, review of #711): the
+  record rolls back, the attempt stays spent, and the job is buried at its last attempt (tested), because a
+  wait that gave the attempt back there would repeat the effect without bound and find its units still
+  held by the committed claim; a record that wants to wait returns `Finish::Later`, which keeps its
+  outcomes. Since a wait gives the attempt back, attempts never end a job that keeps waiting: the handler
+  holds its own deadline, from the payload or a domain record, and past it returns `Failure::Never`, so no
+  setting counts consecutive waits. The worker adds no jitter to the wait (it keeps the asked time, as
+  `Finish::Later` does): handlers whose jobs wait on one budget jitter their own waits. A release whose
+  lease is no longer the job's changes nothing (tested for a wait and a wait past a week). **Slots:** a perform holds only an effect slot (`zn_fair`, `ZN_JOBS_EFFECTS` 64, 1 to
   4,096, a share per tenant `ZN_JOBS_EFFECTS_PER_TENANT`, a quarter of them by default, so one
   tenant's campaign never takes every slot; `ZN-J715`; `Worker::effects` for rule 20); the claim
   and the record each hold one writer slot only for their transaction, so writer slots stay the

@@ -201,6 +201,10 @@ pub struct Plan {
     pub wait: Option<Duration>,
     /// The first this many record calls panic.
     pub panicking_records: usize,
+    /// The claim takes its units, then asks to wait this long (`Failure::Later`, #703).
+    pub claim_later: Option<Duration>,
+    /// Every record asks to wait (`Failure::Later`), which counts as a retry after a perform.
+    pub record_later: bool,
 }
 
 /// The fake effect handler.
@@ -360,6 +364,9 @@ impl EffectHandler for Units {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(job.caller::<i64>().copied());
             let claimed = self.claim_units(job, tx).await?;
+            if let Some(wait) = self.plan.claim_later {
+                return Err(Failure::Later(wait));
+            }
             self.phase.send_replace(Phase::Claiming);
             tokio::time::sleep(self.plan.claim_hold).await;
             Ok(claimed)
@@ -428,6 +435,9 @@ impl EffectHandler for Units {
                 && let Some(gate) = &self.plan.record_gate
             {
                 gate.notified().await;
+            }
+            if self.plan.record_later {
+                return Err(Failure::Later(Duration::ZERO));
             }
             if self.plan.failing_record == Some(job.attempt) {
                 return Err(Failure::Retry(format!(

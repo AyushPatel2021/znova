@@ -407,11 +407,11 @@ async fn run_phases<H: EffectHandler>(
 
 /// Why one record try failed.
 enum Tried {
-    /// Worth another try (the database, a writer slot, the bound, the handler's `Retry` or panic):
+    /// Worth another try (the database, a writer slot, the bound, the handler's `Retry`, `Later` or
+    /// panic):
     /// its code.
     Again(&'static str),
-    /// The handler says it can never record ([`Failure::Never`]), or that the job must wait
-    /// ([`Failure::Later`]): released without another try.
+    /// The handler says it can never record.
     Never(Failure),
 }
 
@@ -485,15 +485,16 @@ async fn record_once<H: EffectHandler>(
                     .map_err(|e| Tried::Again(e.code()))?;
                 Ok((outcome, slot))
             }
-            Some(Err(Failure::Retry(_))) => {
+            // A wait asked as a failure after the perform counts as a retry (#703, review): the
+            // units were performed, so a wait that gave the attempt back could repeat the effect
+            // without bound. `Finish::Later` keeps the outcomes and waits.
+            Some(Err(Failure::Retry(_) | Failure::Later(_))) => {
                 drop(tx.rollback().await);
                 Err(Tried::Again(code::FAILED))
             }
-            // A wait asked as a failure rolls the record back like a plain job's (#703): the
-            // outcomes go with it and the units run again; `Finish::Later` keeps them.
-            Some(Err(ended @ (Failure::Never(_) | Failure::Later(_)))) => {
+            Some(Err(never @ Failure::Never(_))) => {
                 drop(tx.rollback().await);
-                Err(Tried::Never(ended))
+                Err(Tried::Never(never))
             }
             None => {
                 // Caught like a perform's panic; closing the connection drops the transaction.
