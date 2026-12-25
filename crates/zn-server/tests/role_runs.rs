@@ -585,10 +585,11 @@ async fn quotations(s: &Server, prefix: &str, count: u32) -> Result {
 
 /// Rule 17: a schedule page of one record (claim, page read, the function's write, the job's end)
 /// sends this, and its companies cost no statement (decisions 2.3 "Role runs in every company"; 19
-/// statements and 14 round trips when every company id was read for the page).
+/// statements and 14 round trips when every company id was read for the page; 13 round trips before
+/// the visit's tick took two, #664).
 const SCHEDULE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
     statements: 18,
-    round_trips: 13,
+    round_trips: 11,
 };
 
 /// [`SCHEDULE_PAGE`] for a page of 100 records: its writes are one run, a savepoint sent with a
@@ -596,13 +597,13 @@ const SCHEDULE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
 /// runs"; 216 statements and 211 round trips before, two of each per record).
 const SCHEDULE_RUN: zn_testkit::Budget = zn_testkit::Budget {
     statements: 19,
-    round_trips: 13,
+    round_trips: 11,
 };
 
 /// [`SCHEDULE_PAGE`] for a page that deletes its one record (`purge_drafts`).
 const DELETE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
     statements: 18,
-    round_trips: 13,
+    round_trips: 11,
 };
 
 /// [`DELETE_PAGE`] for 100 records: a savepoint sent with one locking read, one walk of what the
@@ -610,7 +611,7 @@ const DELETE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
 /// record).
 const DELETE_RUN: zn_testkit::Budget = zn_testkit::Budget {
     statements: 19,
-    round_trips: 13,
+    round_trips: 11,
 };
 
 /// [`SCHEDULE_RUN`] with one record more than the pool's lock cap (`ZN_LOCK_CAP`): a run of the cap
@@ -618,7 +619,7 @@ const DELETE_RUN: zn_testkit::Budget = zn_testkit::Budget {
 /// round trips more).
 const OVER_THE_CAP: zn_testkit::Budget = zn_testkit::Budget {
     statements: 21,
-    round_trips: 15,
+    round_trips: 13,
 };
 
 /// What one pass of `worker` sends for a page of `count` new quotations `<prefix>1..` run by

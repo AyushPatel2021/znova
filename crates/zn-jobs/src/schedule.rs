@@ -136,9 +136,10 @@ fn next_firing(
     Some(at + offset(tenant, &schedule.name, spread))
 }
 
-/// [`tick`] with each firing spread by at most `spread_max` (see [`offset`]). The kinds of the due
-/// firings are checked for pending jobs in one statement (one probe per kind), the firings are
-/// enqueued in one, and the new states written in one: a tick sends the same statements for one
+/// [`tick`] with each firing spread by at most `spread_max` (see [`offset`]). Two round trips
+/// (#664): the tick lock and the states with the `BEGIN`, then with the `COMMIT` the firings in one
+/// statement (their kinds checked for pending jobs in the same statement, one probe per kind), the
+/// new states in one and the deferral of unknown schedules: a tick sends the same statements for one
 /// schedule as for fifty. A schedule `admit` does not let run by its kind's registration in
 /// `handlers` (a module or tenant-work schedule of a suspended or held tenant) never enqueues: its state moves
 /// to the next firing, so the tenant leaves the due listing, and is marked `missed`. When the tenant
