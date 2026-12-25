@@ -558,7 +558,8 @@ fn remaining(w: &mut Writer, i: usize, limit: &str, tag: &str) {
 /// The root columns a chain's parts select: `tenant_id` and `id`, then every column of the root's
 /// alias the statement names outside the page, in name order: the select list (sort keys read for
 /// a cursor included), the order applied again over the page, each join's column and scope, each
-/// nested read's join, scope, columns, order and joins. `tenant_id` is named by every join's tenant
+/// file join's column, each nested read's join, scope, columns, order and joins (a nested read's
+/// file joins name only its own alias). `tenant_id` is named by every join's tenant
 /// match. A column missed here would fail the statement (no such column), never change its rows.
 pub(super) fn read_columns(q: &Read) -> Vec<Ident> {
     let alias = &q.root.from.alias;
@@ -571,6 +572,9 @@ pub(super) fn read_columns(q: &Read) -> Vec<Ident> {
     }
     for r in &q.refs {
         ref_names(r, alias, &mut named);
+    }
+    for f in &q.files {
+        name(&f.column, alias, &mut named);
     }
     for n in &q.nested {
         name(&n.join.0, alias, &mut named);

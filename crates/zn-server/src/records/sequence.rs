@@ -170,21 +170,34 @@ pub(crate) fn series_moved(id: i64) -> ApiError {
     .fix("keep the scope fields, and the date inside the period its number shows")
 }
 
-/// The answer to a failed draw: `409 ZN-H812` for a record without a date or keeping a number of
-/// another period (`ZN-S353`), `409 ZN-S351` for a counter at its maximum, else the database's.
+/// The answer to a failed draw: `409 ZN-H812` for a record without a date, keeping a number of
+/// another period or whose series the counter map missed (`ZN-S353`, each rule its own message and
+/// fix), `409 ZN-S351` for a counter at its maximum, else the database's.
 pub(crate) fn draw_error(e: &DbError) -> ApiError {
     match e {
-        DbError::Series { ids, .. } => {
-            let mut answer = ApiError::new(
-                StatusCode::CONFLICT,
-                code::SEQUENCE_SERIES,
-                format!(
-                    "{} record(s) to number have no series date, or keep a number of another \
-                     period than their date",
-                    ids.len()
-                ),
-            )
-            .fix("give the record a date, inside the period its kept number shows");
+        DbError::Series { rule, ids } => {
+            let (message, fix) = if *rule == zn_sql::sequence::SERIES_MISSED {
+                (
+                    format!(
+                        "{} record(s) to number match no counter of their series; nothing was \
+                         written",
+                        ids.len()
+                    ),
+                    "a fault of the server, not of the record: try again, and report it if it \
+                     repeats",
+                )
+            } else {
+                (
+                    format!(
+                        "{} record(s) to number have no series date, or keep a number of another \
+                         period than their date",
+                        ids.len()
+                    ),
+                    "give the record a date, inside the period its kept number shows",
+                )
+            };
+            let mut answer =
+                ApiError::new(StatusCode::CONFLICT, code::SEQUENCE_SERIES, message).fix(fix);
             if let Some(id) = ids.first() {
                 answer.extra = Some(Box::new(("id", serde_json::json!(id))));
             }
