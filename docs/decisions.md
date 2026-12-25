@@ -6464,18 +6464,25 @@ by part 10. Nothing here is built.
 - The parse is Vue's own template parser, `@vue/compiler-dom` (4 "Views" decided Vue's compiler; this is its
   template parser alone, without the script and style compilers), added by the TypeScript pull request with its
   `DEPENDENCIES.md` row, pinned exactly to the version the client will use, under decisions 10's dated exception
-  while Vue 3.6 is a release candidate. It brings six packages with it (`@vue/compiler-core`, `@vue/shared`,
-  `@babel/parser`, `entities`, `estree-walker`, `source-map-js`, read on the registry for 3.6.0-rc.21); the row
-  names each with its licence (MIT, BSD-2-Clause or BSD-3-Clause, each checked against decisions 10's allowlist)
-  and counts all seven against the resolved dependency budget (decisions 10 "Register"). It is called as `parse(text, {parseMode: "sfc", comments: false,
+  while Vue 3.6 is a release candidate. It brings nine packages with it (`@vue/compiler-core`, `@vue/shared`,
+  `@babel/parser`, `entities`, `estree-walker`, `source-map-js`, and through `@babel/parser` `@babel/types` with
+  `@babel/helper-string-parser` and `@babel/helper-validator-identifier`); the register names each with its
+  licence (MIT, BSD-2-Clause or BSD-3-Clause, each checked against decisions 10's allowlist) and counts all ten
+  against the resolved dependency budget (decisions 10 "Register"). As built (#600, the TypeScript pull request,
+  2026-12-26): 3.6.0-rc.20, the newest release candidate outside the 7-day cooldown (rc.21 was published the
+  day before); the design read the closure as seven, but `@babel/parser` brings `@babel/types` and its two helpers,
+  so the resolved closure is ten, and a test keeps it equal to the register's rows. It is called as `parse(text, {parseMode: "sfc", comments: false,
   prefixIdentifiers: false})`, only from `packages/sdk/src/view-parse.ts`, which exports our own types and no Vue
   type (decisions 10's wrapper rule, for TypeScript); a `check_repo.py` gate refuses, in any other file, an import
   of `@vue/` and of `vue` or `vue/` (the `vue` package re-exports the compilers), with an allowlist entry and its
   reason, self-tested; the client and the Vite plugin add their own entries when they land. `prefixIdentifiers: false` keeps every expression
   as text, so no expression parser runs. A parser error is `ZN-E519` with its line. The build cache's tool hash
-  adds the `package.json` hash and real path of every package of the parser's resolved closure (the seven above),
+  adds the `package.json` hash and real path of every package of the parser's resolved closure (the ten above),
   as it does for TypeScript, so a new version of any of them (a lockfile bump of `entities`, which decodes the
-  template's entities, included) rebuilds every module. Reason for Vue's parser over a scanner of ours: the root and its attributes must be read exactly as
+  template's entities, included) rebuilds every module. As built, the closure is walked at run time from
+  `@vue/compiler-dom`'s `dependencies` (and installed `optionalDependencies`), each resolved from its package's
+  real folder as Node resolves it (`stamp.ts` `viewParserClosure`), so a package the parser gains later joins the
+  hash without a list to keep; a dependency that resolves nowhere is hashed as missing. Reason for Vue's parser over a scanner of ours: the root and its attributes must be read exactly as
   Vue will compile them; a second reader of the same text is a parse differential, where what is checked is not
   what runs.
 - A file's blocks: exactly one `<template>` with no attribute (no `lang`, no `src`), at most one `<script setup

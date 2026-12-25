@@ -11,7 +11,10 @@
 #   1. No legacy vocabulary in file contents, file paths or commit messages.
 #      The pattern lives encoded in config/banned-terms.b64 so the repo never contains the words.
 #   2. No .tsx, .jsx or .svelte files. Views and components are Vue single files (.vue,
-#      owner 2026-11-25); large scripts and styles move to sibling .ts/.css files.
+#      owner 2026-11-25); large scripts and styles move to sibling .ts/.css files. In .vue files no v-html,
+#      innerHTML binding, style="" or on* attribute, no binding of an on* key (`:onclick`, `v-bind:onClick`,
+#      `.onclick`), and in module views (modules/ and spec/) no v-bind with no argument or a dynamic one
+#      (decisions 4.2 part 11.1).
 #   3. No embedded repositories or submodules (an accidental `git add` of a nested checkout).
 #   4. No secret-shaped text in any file in the index or in a commit message (CLAUDE.md rule 11): a PEM private
 #      key block, a GitHub, AWS access key, Slack, Anthropic or OpenAI key or token, a URL with an inline
@@ -45,6 +48,29 @@ SECRETS+='|\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])|\bglpat-[0-9A-Za-z_-]{20,}|\
 # User info stops at the first `/`: RFC 3986 allows no raw `/` there (a password holding one is written %2F,
 # which the password class matches), so `scheme://host/a:b@c` is a path, not a password.
 SECRETS+="|\\b[a-z][a-z0-9+.-]*://[^\\s/:@\"'\`<>]*:(?!$SECRET_FAKE)[^\\s/@\"'\`<>]+@(?!$SECRET_HOST)"
+
+# Rule 2, the bindings of decisions 4.2 part 11.1 that could set an on key or innerHTML at run time: inside a tag on
+# one line anywhere in a .vue file (TAG_*), or at the start of a line between <template> and </template>, Vue's
+# one-attribute-per-line layout (LINE_*, `template_hits`), so script lines such as `  .once(handler)` or
+# `  .onerror = f` never count. The `on` forms apply to every .vue file; the spread and the dynamic argument to
+# modules/ and spec/ only, where module views live (core components forward props with v-bind="forwarded").
+TAG_ON='(?i)<[a-z][^>]*\s(:|v-bind:|\.)on[a-z]'
+LINE_ON='(?i)^\s*(:|v-bind:|\.)on[a-z][\w-]*\s*='
+TAG_SPREAD='(?i)<[a-z][^>]*\sv-bind\s*='
+LINE_SPREAD='(?i)^\s*v-bind\s*='
+TAG_DYNAMIC='(?i)<[a-z][^>]*\s(:|v-bind:)\['
+LINE_DYNAMIC='(?i)^\s*(:|v-bind:)\['
+VIEW_PATHS=('modules/*.vue' 'spec/*.vue')
+# The line numbers of a .vue file (on stdin) inside its top-level <template> block, the opening and closing lines
+# included; nested <template> elements are counted so the block ends at its own </template>.
+TEMPLATE_LINES='
+!inside && /^<template([ \t>]|$)/ { inside = 1; depth = 0 }
+inside {
+  print NR
+  line = $0; depth += gsub(/<template([ \t>\/]|$)/, "", line)
+  line = $0; depth -= gsub(/<\/template[ \t]*>/, "", line)
+  if (depth <= 0) inside = 0
+}'
 
 # Rule 5. The tag is split in the source so that this file does not match its own pattern.
 DBG_MARK='(//|#|/\*|<!--|--)[ \t]*DB''G\b'
@@ -113,6 +139,20 @@ check_text_file() { # $1 = file
   text_lines "$1" "an email address" "-P" "$EMAIL"
 }
 
+template_hits() { # $1 = hits (file:line per line); prints those inside their file's <template> block (from the index)
+  local hit file n last="" lines="" out=""
+  while IFS= read -r hit; do
+    [ -n "$hit" ] || continue
+    file="${hit%:*}"; n="${hit##*:}"
+    if [ "$file" != "$last" ]; then
+      lines="$(git show ":$file" | awk "$TEMPLATE_LINES")" || return 2
+      last="$file"
+    fi
+    if grep -qxF -- "$n" <<<"$lines"; then out+="$hit"$'\n'; fi
+  done <<<"$1"
+  printf '%s' "$out"
+}
+
 check_index() {
   local hits rc=0
   hits="$(git grep --cached -P -i -I -n -- "$BANNED" | cut -d: -f1,2)" || rc=$?
@@ -142,6 +182,26 @@ check_index() {
     -e '(?i)<[a-z][^>]*\s(style|on[a-z]+)\s*=\s*[^\s"'"'"'=>]' -- '*.vue' | cut -d: -f1,2)" || rc=$?
   [ "$rc" -le 1 ] || report "the .vue attribute check could not run (git grep exit $rc)"
   [ -z "$hits" ] || report ".vue files may not use v-html, innerHTML bindings, style=\"\" or on* attributes (CLAUDE.md rule 3):"$'\n'"$hits"
+
+  # Each grep on its own, so one that cannot run is named and never reads as clean.
+  local tagged lined inside
+  rc=0
+  tagged="$(git grep --cached -P -n -I -e "$TAG_ON" -- '*.vue' | cut -d: -f1,2)" || rc=$?
+  [ "$rc" -le 1 ] || report "the .vue binding check could not run (git grep exit $rc)"
+  rc=0
+  tagged+=$'\n'"$(git grep --cached -P -n -I -e "$TAG_SPREAD" -e "$TAG_DYNAMIC" -- "${VIEW_PATHS[@]}" | cut -d: -f1,2)" || rc=$?
+  [ "$rc" -le 1 ] || report "the .vue binding check could not run (git grep exit $rc)"
+  rc=0
+  lined="$(git grep --cached -P -n -I -e "$LINE_ON" -- '*.vue' | cut -d: -f1,2)" || rc=$?
+  [ "$rc" -le 1 ] || report "the .vue binding check could not run (git grep exit $rc)"
+  rc=0
+  lined+=$'\n'"$(git grep --cached -P -n -I -e "$LINE_SPREAD" -e "$LINE_DYNAMIC" -- "${VIEW_PATHS[@]}" | cut -d: -f1,2)" || rc=$?
+  [ "$rc" -le 1 ] || report "the .vue binding check could not run (git grep exit $rc)"
+  rc=0
+  inside="$(template_hits "$(sort -t: -k1,1 -k2,2n <<<"$lined")")" || rc=$?
+  [ "$rc" = 0 ] || report "the .vue binding check could not read a file's template (exit $rc)"
+  hits="$(printf '%s\n%s\n' "$tagged" "$inside" | grep -v '^$' | sort -u -t: -k1,1 -k2,2n)" || true
+  [ -z "$hits" ] || report ".vue files may not bind an on* key, and module views (modules/, spec/) may not use v-bind with no argument or with a dynamic argument (decisions 4.2 part 11.1):"$'\n'"$hits"
 
   hits="$(git ls-files -s | awk '$1 == "160000" {print $4}')"
   [ -z "$hits" ] || report "embedded repositories are not allowed (git rm --cached them):"$'\n'"$hits"
@@ -203,6 +263,23 @@ self_test() {
   printf '<template><b\nonclick="go()"\n/></template>\n' > "$tmp/J.vue"; git -C "$tmp" add .; expect 1 "an on* attribute at the start of a line"
   printf '<template><p\nstyle="color: red"\n/></template>\n' > "$tmp/K.vue"; git -C "$tmp" add .; expect 1 "a style attribute at the start of a line"
   printf '<template><b @click="go" :style="s"/></template>\n<script setup lang="ts">\nconst style = 1; const onSave = () => style;\n</script>\n<style scoped>b{}</style>\n' > "$tmp/D.vue"; git -C "$tmp" add .; expect 0 "Vue events, style bindings, script code and scoped styles"
+  # Decisions 4.2 part 11.1: a binding of an on key anywhere, in a tag or one attribute per line.
+  local form
+  for form in ':onclick="h"' 'v-bind:onClick="h"' '.onclick="h"' ':ONCLICK="h"'; do
+    printf '<template><b %s/></template>\n' "$form" > "$tmp/N.vue"; git -C "$tmp" add .; expect 1 "a binding of an on key in a tag: $form"
+    printf '<template>\n  <b\n    %s\n  />\n</template>\n' "$form" > "$tmp/N.vue"; git -C "$tmp" add .; expect 1 "a binding of an on key on its own line: $form"
+  done
+  printf '<template>\n  <b\n    .onclick = "h"\n  />\n</template>\n' > "$tmp/N.vue"; git -C "$tmp" add .; expect 1 "a binding of an on key with spaces around ="
+  printf '<template>\n  <b @click="go"\n    :label="x"\n    v-on:keydown="k"\n  />\n</template>\n<script setup lang="ts">\nconst p = load()\n  .once(handler)\n  .onerror = f\nconst q = a ? b\n  :[c]\n</script>\n' > "$tmp/O.vue"; git -C "$tmp" add .; expect 0 "script lines .once(handler), .onerror = f and :[c] are not attributes"
+  printf '<template>\n  <b\n    .one\n  />\n</template>\n' > "$tmp/O.vue"; git -C "$tmp" add .; expect 0 "a line-start form needs its ="
+  # The spread and the dynamic argument: in module views only.
+  for form in 'v-bind="obj"' 'v-bind = "obj"' ':[name]="v"' 'v-bind:[name]="v"'; do
+    mkdir -p "$tmp/modules/m/views"; printf '<template><b %s/></template>\n' "$form" > "$tmp/modules/m/views/a.vue"; git -C "$tmp" add .; expect 1 "a module view with $form in a tag"
+    mkdir -p "$tmp/spec/x/views"; printf '<template>\n  <b\n    %s\n  />\n</template>\n' "$form" > "$tmp/spec/x/views/a.vue"; git -C "$tmp" add .; expect 1 "a spec view with $form on its own line"
+    mkdir -p "$tmp/packages/client"; printf '<template>\n  <b %s\n    %s\n  />\n</template>\n' "$form" "$form" > "$tmp/packages/client/C.vue"; git -C "$tmp" add .; expect 0 "a core component may use $form"
+  done
+  mkdir -p "$tmp/modules/m/views"
+  printf '<template>\n  <b :label="x" />\n</template>\n<script setup lang="ts">\nconst v = ok\n  :[c]\nconst w = { v-bind = 1 }\n</script>\n' > "$tmp/modules/m/views/a.vue"; git -C "$tmp" add .; expect 0 "script lines in a module view are not attributes"
   touch "$tmp/Card.tsx";                            git -C "$tmp" add .; expect 1 "a .tsx file"
   seq 5000 > "$tmp/long.ts";                        git -C "$tmp" add .; expect 0 "no line limit (owner, 2026-11-22)"
   git -C "$tmp" update-index --add --cacheinfo 160000,"$(printf "%040d" 1)",nested
@@ -263,7 +340,7 @@ self_test() {
   chmod +x "$base/broken-git/git"
   out="$(cd "$tmp" && PATH="$base/broken-git:$PATH" "$guard" 2>&1 >/dev/null)" && {
     echo "self-test FAILED: a git grep that could not run passed the index check" >&2; exit 1; }
-  for check in "the vocabulary check of the files" "the .vue attribute check" "the secret check" "the debug mark check"; do
+  for check in "the vocabulary check of the files" "the .vue attribute check" "the .vue binding check" "the secret check" "the debug mark check"; do
     grep -qF "$check could not run (git grep exit 2)" <<<"$out" \
       || { echo "self-test FAILED: $check passed with a git grep that could not run" >&2; exit 1; }
   done

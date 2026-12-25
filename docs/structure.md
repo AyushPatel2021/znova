@@ -521,7 +521,11 @@ znova/
                                   generate-counter.ts, the value function and
                                   the `generators` helper for `fn` recipes in generate-value.ts) and the template files zn-build writes into the
                                   manifest (template-files.ts; the contract limits it shares with
-                                  zn-template in template-limits.ts), and
+                                  zn-template in template-limits.ts), the views zn-build reads into the
+                                  manifest (view-files.ts: the folder, the blocks, the root, the group-by
+                                  grammar, `withViews`; parsed by Vue's template parser in view-parse.ts,
+                                  the only importer of Vue, in the build's parent only; the contract
+                                  limits in view-limits.ts; decisions 4.2 part 11), and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules;
@@ -562,8 +566,8 @@ retire once none uses them.
 modules/<name>/
   module.ts                 defineModule({ name, version, framework, depends, capabilities, public,
                             disabled }); disabled: files switched off while debugging, e.g.
-                            ["models/order_line.ts"]: not loaded, tables and data kept, a dev build
-                            (decisions 5)
+                            ["models/order_line.ts", "views/order_board.vue"]: not loaded (a view not
+                            built into the manifest), tables and data kept, a dev build (decisions 5)
   roles.ts                  defineRoles({ user: { label, help }, manager: { ..., implies: ["user"] } }):
                             the module's roles, ids <name>:<role>
   models/                   only snake_case .ts files and their .test.ts, directly here (ZN-M038, decisions 4)
@@ -588,7 +592,11 @@ modules/<name>/
                             kind keys?> (kinds and keys: decisions 4.2 part 11), our components + free
                             HTML + Vue syntax; one <template>, small <script setup lang="ts">/<style
                             scoped> inline, large ones in <name>.ts / <name>.css beside it; nothing
-                            else in views/ (ZN-E519)
+                            else in views/ (ZN-E519); <name> snake_case of at most 63 bytes (70 for a
+                            generated view's name, <entity>_list/_form/_search); at most 512 views.
+                            zn-build reads each with Vue's template parser and writes its root
+                            declaration into the manifest's `views` (VK1; the tree with the views
+                            pipeline)
     <name>.vue              or a patch: <patch view="<module>:<view>"> with add/swap/remove/set/move/
                             wrap on element ids (decisions 4 "Views"; with the views pipeline, ZN-M053
                             until then)
@@ -1024,7 +1032,8 @@ built in the same run; a folder given twice, one module twice or a cycle is `ZN-
 neither among the folders nor built on the module path `ZN-M121`, both before anything is written, and
 `--rename` / `--retire` take one folder. Up to `ZN_BUILD_SANDBOXES` folders are evaluated at once
 (default: the processors Node may use, at most 4). A module whose inputs are all as at its last build
-(its folder but `dist/`, the SDK, the `spec/` schemas, Node, TypeScript, the definition limits, and the
+(its folder but `dist/`, the SDK, the `spec/` schemas, Node, TypeScript, the view parser's packages (every
+package of `@vue/compiler-dom`'s resolved closure, by manifest hash and real path), the definition limits, and the
 manifests and lockfiles of the modules it reads) and whose files are what that build wrote is reused and printed as `unchanged`
 (`packages/sdk/src/stamp.ts`, decisions 4 "Build cache and parallel sandboxes"); the record of the last
 build lives in `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else
@@ -1580,7 +1589,17 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `x...`, `*...`, `{...}`, `$VAR`, `%s`) or the host is reserved (`example`, `example.com`, `.net`, `.org`,
   `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
   the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted (after
-  whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. A check whose grep cannot run (exit above 1)
+  whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. The bindings of
+  decisions 4.2 part 11.1, which could set an `on` key or `innerHTML` at run time: a binding of an `on` key
+  followed by a letter (`:onclick`, `v-bind:onClick`, `.onclick`, any case) in every `.vue` file, and a `v-bind`
+  with no argument (`v-bind="obj"`) or with a dynamic one (`:[name]`) in `modules/` and `spec/` only (core components
+  forward props with `v-bind="forwarded"`). Each is caught inside a tag on one line (`<[a-z][^>]*\s(:|v-bind:|\.)on[a-z]`,
+  `<[a-z][^>]*\sv-bind\s*=`, `<[a-z][^>]*\s(:|v-bind:)\[`) or on its own line, Vue's one-attribute-per-line layout
+  (`^\s*(:|v-bind:|\.)on[a-z][\w-]*\s*=`, the `=` required; `^\s*v-bind\s*=`; `^\s*(:|v-bind:)\[`), the line forms
+  only between a file's top-level `<template>` and its `</template>` (read from the index with `git show`, nested
+  `<template>` elements counted), so script lines such as `  .once(handler)`, `  .onerror = f` or `  :[c]` never count;
+  self-tested in both layouts, with those script lines passing, in a core component passing, and as "the .vue binding
+  check" with a broken `git grep`. A check whose grep cannot run (exit above 1)
   fails the guard, never reads as clean (self-tested with a broken grep and with a `git` whose grep fails, each `git grep` check by name).
   A refused word is never printed, so it cannot reach a public log (#676): a content or `.vue` hit is file and line,
   a path holding the word is named by its place in `git ls-files`, and any hit line that holds the word is withheld.
@@ -1745,6 +1764,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   nested under `lib/` or `logic/` is refused. No file needs an allowlist: every one that exists has its test.
   `spec/` is not gated, since `pnpm test` runs no test there. A script whose globs cannot be read, with an unquoted `**` or with a
   partly quoted word, fails.
+- Vue imports (`check_vue_imports`, decisions 4.2 part 11.1), reading the index: no tracked `.ts`, `.mts`, `.cts`,
+  `.js`, `.mjs`, `.cjs` or `.vue` file names `vue`, `vue/...` or `@vue/...` in an import form (`from`, `import "..."`,
+  a dynamic `import()`, `require()`, or the call of a call's result such as `createRequire(url)("vue")`), comments
+  removed, unless it is in `VUE_IMPORT_ALLOWED` with its reason: today only `packages/sdk/src/view-parse.ts`, the
+  view parser's wrapper, which exports our own types (decisions 10's wrapper rule). A package name as data (the tool
+  hash's `packageFolder(root, "@vue/compiler-dom")`, a test fixture) is not an import. An entry whose file no longer
+  imports Vue, or without a reason, fails; the client and the Vite plugin add theirs when they land.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push

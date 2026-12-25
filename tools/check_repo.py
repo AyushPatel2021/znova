@@ -280,7 +280,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_backend_signals(files, cwd) + check_bench_baselines(files, cwd)
                 + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd)
                 + check_decimal_context(files, cwd) + check_review_section(files, cwd)
-                + check_code_settings(files, cwd))
+                + check_code_settings(files, cwd) + check_vue_imports(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -352,6 +352,8 @@ def self_test() -> None:
         "modules/base/module.ts": "export default {};\n",
         "packages/sdk/package.json": "{\"name\": \"@znova/sdk\"}\n",
         "packages/sdk/src/index.ts": "export {};\n",
+        # The Vue import gate: its one wrapper (VUE_IMPORT_ALLOWED), or the entry fails as stale.
+        "packages/sdk/src/view-parse.ts": "import type * as Vue from \"@vue/compiler-dom\";\n",
     }
     bad = {
         ".cargo/config.toml": "",
@@ -588,6 +590,7 @@ def self_test() -> None:
     decimal_context_self_test()
     review_section_self_test()
     code_settings_self_test()
+    vue_imports_self_test()
     print("check_repo self-test passed")
 
 
@@ -4491,6 +4494,75 @@ def code_settings_self_test() -> None:
     import inspect
 
     assert "check_code_settings(files, cwd)" in inspect.getsource(run), "run() must call check_code_settings"
+
+
+# Vue's compiler is read through one wrapper (decisions 4.2 part 11.1; decisions 10's wrapper rule, for TypeScript): no
+# tracked source file but those of VUE_IMPORT_ALLOWED imports, re-exports or requires `vue`, `vue/...` or `@vue/...`
+# (the `vue` package re-exports the compilers). Comments are removed first; the import forms are `from`, `import`,
+# a dynamic `import()`, `require()` and the call of a call's result (`createRequire(url)("vue")`). A package name as
+# data (the tool hash's `packageFolder(root, "@vue/compiler-dom")`, a test's fixture) is not an import.
+# Each allowlist entry needs its reason, and an entry whose file no longer imports Vue fails as stale. The client and
+# the Vite plugin add their entries when they land.
+VUE_IMPORT_ALLOWED = {
+    "packages/sdk/src/view-parse.ts": "the view parser's wrapper: zn-build reads views/ with Vue's template parser, and "
+                                      "the file exports our own types only",
+}
+VUE_SOURCE = (".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".vue")
+VUE_CALL = re.compile(r"\)\s*\(\s*([\"'`])(@vue/[^\"'`\n]*|vue(?:/[^\"'`\n]*)?)\1")
+VUE_IMPORT = "Vue is read only through its wrapper, packages/sdk/src/view-parse.ts (decisions 4.2 part 11.1)"
+
+
+def vue_import_errors(sources: dict[str, str], allowed: dict[str, str]) -> list[str]:
+    errors, importers = [], set()
+    for path, text in sorted(sources.items()):
+        code = without_c_comments(text)
+        # Keyed by the specifier's opening quote, so an import form and its literal are one hit.
+        hits = {m.start(1): m.group(2) for m in MODULE_SPECIFIER.finditer(code)
+                if m.group(2) == "vue" or m.group(2).startswith(("vue/", "@vue/"))}
+        hits.update({m.start(1): m.group(2) for m in VUE_CALL.finditer(code)})
+        if hits:
+            importers.add(path)
+        if path in allowed:
+            continue
+        for at, spec in sorted(hits.items()):
+            errors.append(f"{path}:{code.count(chr(10), 0, at) + 1}: names {spec!r}: {VUE_IMPORT}; a new reader of Vue "
+                          "goes in tools/check_repo.py VUE_IMPORT_ALLOWED with its reason")
+    for path, reason in sorted(allowed.items()):
+        if not reason.strip():
+            errors.append(f"VUE_IMPORT_ALLOWED: {path} has no reason")
+        if path not in importers:
+            errors.append(f"VUE_IMPORT_ALLOWED: {path} is stale (not a tracked source that imports Vue); drop the entry")
+    return errors
+
+
+def check_vue_imports(files: list[str], cwd: Path) -> list[str]:
+    sources = [f for f in files if f.endswith(VUE_SOURCE)]
+    return vue_import_errors({f: t for f, t in read_many(sources, cwd).items() if t is not None}, VUE_IMPORT_ALLOWED)
+
+
+def vue_imports_self_test() -> None:
+    allowed = {"w.ts": "the wrapper"}
+    sources = {
+        "w.ts": 'import type * as Vue from "@vue/compiler-dom";\nconst v = createRequire(u)("@vue/compiler-dom");\n',
+        "a.ts": 'import { parse } from "@vue/compiler-dom";\n',
+        "b.ts": 'export { ref } from "vue";\n',
+        "c.js": 'const x = require("vue/compiler-sfc");\n',
+        "d.ts": 'const y = await import(\n  "@vue/compiler-core");\n',
+        "e.ts": "const z = createRequire(import.meta.url)('@vue/shared');\n",
+        "f.vue": '<script setup lang="ts">\nimport { computed } from "vue";\n</script>\n',
+        "g.ts": '// import { parse } from "@vue/compiler-dom";\n/* require("vue") */\nconst ext = ".vue";\n'
+                'const lib = "vuex"; const p = "my-vue/x"; const q = "@vuepress/x";\n'
+                'const at = packageFolder(root, "@vue/compiler-dom"); pkg("dom", "vue", "1.0.0");\n',
+    }
+    found = vue_import_errors(sources, allowed)
+    assert [e.split(": names")[0] for e in found] == ["a.ts:1", "b.ts:1", "c.js:1", "d.ts:2", "e.ts:1", "f.vue:2"], found
+    assert vue_import_errors({"w.ts": "const a = 1;\n"}, allowed) == [
+        "VUE_IMPORT_ALLOWED: w.ts is stale (not a tracked source that imports Vue); drop the entry"]
+    assert "VUE_IMPORT_ALLOWED: w.ts has no reason" in vue_import_errors(sources, {"w.ts": " "})
+    assert vue_import_errors({}, {}) == []
+    import inspect
+
+    assert "check_vue_imports(files, cwd)" in inspect.getsource(run), "run() must call check_vue_imports"
 
 
 if __name__ == "__main__":
