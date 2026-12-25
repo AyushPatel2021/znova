@@ -4,13 +4,14 @@
 // open, so a pass is never a test that could not see a leak.
 
 import assert from "node:assert/strict";
-import { realpathSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { API } from "typescript/async";
 import { type FileSystemCallbacks, serverFS } from "typescript/fs";
 
+import { readSources } from "../src/shadow.ts";
 import { sourcesOnly } from "../src/shadow-host.ts";
 import { REPO, withScratch } from "./helpers.ts";
 
@@ -56,7 +57,12 @@ test("the parser's file systems: a file on the disk is missing to a module sourc
   await withScratch(async (dir) => {
     const { real, missing } = onDisk(dir);
     const files = sourcesOnly(probe(real, missing));
+    const repo = readFileSync(join(REPO, "package.json"), "utf8");
     assert.deepEqual(await reads(files.host, files.request, real, missing), NOTHING_READ);
+    // Nothing was written or removed either.
+    assert.deepEqual(readdirSync(dir), ["real.mjs"]);
+    assert.equal(readFileSync(real, "utf8"), "export const leaked = 1;\n");
+    assert.equal(readFileSync(join(REPO, "package.json"), "utf8"), repo);
   });
 });
 
@@ -117,5 +123,29 @@ test("every host callback answers only for the sources: missing for a file on th
     assert.equal(call("directoryExists", "/"), true);
     assert.deepEqual(call("getAccessibleEntries", "/"), { files: [], directories: ["zn-shadow"], symlinks: undefined });
     assert.deepEqual(call("getAccessibleEntries", ROOT), { files: ["g0f0.mjs", "g0f1.mjs"], directories: [], symlinks: undefined });
+  });
+});
+
+test("the shadow check answers a module that imports and references a real file exactly as one naming a file that does not exist", async () => {
+  await withScratch(async (dir) => {
+    const { real } = onDisk(dir);
+    // Same length as `real`, so every offset in the answer stays the same.
+    const gone = join(realpathSync(dir), "gone.mjs");
+    const head = (path: string): string => `/// <reference path="${path}" />\nimport "${path}";\nimport "${join(REPO, "package.json")}";\n`;
+    const module = (path: string): Map<string, string> =>
+      new Map([
+        ["models/a.ts", `${head(path)}const always = 1;\nvoid always;\n`],
+        ["models/b.ts", `${head(path)}export const __znPeek = 1;\n`],
+        ["models/c.ts", `${head(path)}export function WeakMap(): void {}\n`],
+        ["models/d.ts", `${head(path)}export const fine = 1;\n`],
+      ]);
+    const withReal = await readSources(module(real));
+    assert.deepEqual(withReal, await readSources(module(gone)));
+    // The answer is the check's own, not an empty one: ZN-M092, M135 and M136 each found, the clean file passed.
+    assert.match(withReal.found.get("models/a.ts")?.what ?? "", /binds or uses always/);
+    assert.match(withReal.found.get("models/b.ts")?.what ?? "", /names __znPeek/);
+    assert.match(withReal.found.get("models/c.ts")?.what ?? "", /binds WeakMap, a global of the logic runtime/);
+    assert.equal(withReal.found.get("models/d.ts"), undefined);
+    assert.deepEqual(readdirSync(dir), ["real.mjs"]);
   });
 });
