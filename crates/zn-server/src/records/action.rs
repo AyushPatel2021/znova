@@ -55,6 +55,7 @@ use crate::caller::Caller;
 use crate::error::{ApiError, code, json as respond};
 use crate::harden::json_body;
 use crate::state::AppState;
+use crate::writes::MeterRef;
 
 fn no_action(model: &str, name: &str) -> ApiError {
     ApiError::new(
@@ -190,6 +191,7 @@ pub async fn run(
     caller: Caller,
     Path((model_id, name)): Path<(String, String)>,
     headers: HeaderMap,
+    meter: MeterRef,
     bytes: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     let keyed = Keyed::read(
@@ -215,7 +217,7 @@ pub async fn run(
         }
     };
     let (model, action) = (a.model, a.action);
-    let mut w = Writer::new(&state, &tx, &caller);
+    let mut w = Writer::new(&state, &tx, &caller, &meter);
     if let Some(when) = &a.when {
         // Carried by the first write of each record too, inside this transaction.
         let name = action.name.clone();

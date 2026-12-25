@@ -140,3 +140,6 @@ pub use service::SignInStats;
 // Appended: password sets per signed-in user (rule 19; docs/decisions.md 7.9).
 mod actors;
 pub use actors::PasswordSetStats;
+
+// Appended: writes per principal (docs/decisions.md 8 "Writes per principal").
+pub mod allowance;

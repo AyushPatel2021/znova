@@ -34,7 +34,14 @@ zn-files = { path = "../zn-files" }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 
+[features]
+# The hand-moved clock of the write allowances (`writes::WriteClock::manual`, `Writes::with_clock`),
+# so their tests never bound elapsed wall time. Only this crate's own dev-dependency on itself enables
+# it (tools/check_repo.py: test-only switches), so no server or CLI carries it.
+test-clock = []
+
 [dev-dependencies]
+zn-server = { path = ".", features = ["test-clock"] }
 zn-schema = { path = "../zn-schema" }
 zn-testkit = { path = "../zn-testkit" }
 # The worker tests run one visit at a time (`Worker::pass`, test builds only).

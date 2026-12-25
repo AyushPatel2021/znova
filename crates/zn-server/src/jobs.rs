@@ -40,6 +40,7 @@ use crate::error::ApiError;
 use crate::principal::Principals;
 use crate::records::schedule;
 use crate::state::AppState;
+use crate::writes::{Bill, Exempt};
 
 /// The framework sweep and every installed module schedule.
 ///
@@ -261,9 +262,13 @@ impl ModuleSchedule {
             ));
         }
         let caller = Caller::role(registry, job.tenant, role, SystemTime::now());
-        let ran = schedule::run(&self.state, tx, &caller, s, after)
+        // A schedule's own role run is no person's: its page charges nobody's allowance
+        // (docs/decisions.md 8 "Writes per principal").
+        let bill = Bill::exempt(Exempt::RoleRun);
+        let ran = schedule::run(&self.state, tx, &caller, s, after, &bill.meter())
             .await
             .map_err(|e| failure(&e))?;
+        drop(bill);
         if let Some(last) = ran.next_after {
             let next = NewJob::new(
                 job.kind.clone(),

@@ -63,6 +63,10 @@
 //!   slots, spool and blocking file steps (`Fair::new`: `crates/zn-files/src/lib.rs` -> pools
 //!   `files_uploads`, `files_spool` and `files_steps`), uploads by outcome, bytes received, store
 //!   writes and their time.
+//! - [`WriteAllowance`]: the write allowances per principal (`crate::writes::Writes::stats`
+//!   through `AppState::writes`, with `zn_auth::allowance::Allowance::stats`): takes by channel,
+//!   lane and outcome, rows charged and unbilled, buckets and ledgers held by class, evictions by
+//!   class and debt (docs/decisions.md 8 "Writes per principal"); no tenant label.
 //! - [`AuditWrites`]: `Db::audit_writes` of every pool summed, the audit records committed by kind
 //!   (`zn_audit_writes_total{kind}`, every kind of `zn_sql::audit::KINDS` always present;
 //!   docs/decisions.md 7.7 "Metrics"). Counted in zn-sql's wave once a record's `COMMIT` succeeded,
@@ -1172,6 +1176,7 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     out.push(Box::new(KeyedWrites(state.clone())));
     out.push(Box::new(WriteRuns(state.clone())));
     out.push(Box::new(FilesShares(state.clone())));
+    out.push(Box::new(WriteAllowance(state.clone())));
     let mut dbs = vec![state.db().clone()];
     dbs.extend(worker.map(|w| w.db().clone()));
     out.push(Box::new(AuditWrites { dbs }));
@@ -1563,6 +1568,78 @@ impl Source for AuditWrites {
         for kind in zn_sql::audit::KINDS {
             let n: u64 = stats.iter().map(|s| s.get(kind)).sum();
             out.counter(AUDIT_WRITES, &[("kind", kind.as_str())], n as f64);
+        }
+    }
+}
+
+// ── Writes per principal | docs/decisions.md 8 "Writes per principal" ──
+
+const WRITE_TAKES: Family = Family {
+    name: "zn_write_allowance_total",
+    help: "Takes of the write allowances per principal by channel (api, local, job), lane \
+           (interactive, job) and outcome (taken; refused: 429 ZN-H443, or a job page put back to \
+           wait). Per tenant on the request log lines, never as a label.",
+};
+const WRITE_ROWS: Family = Family {
+    name: "zn_write_allowance_rows_total",
+    help: "Rows charged to the write allowances: rows the write statements answered, and the \
+           reserves of statements whose answer never came.",
+};
+const WRITE_UNBILLED: Family = Family {
+    name: "zn_write_allowance_unbilled_rows_total",
+    help: "Rows charged past a bucket's floor of minus one burst, billed to nobody.",
+};
+const WRITE_PRINCIPALS: Family = Family {
+    name: "zn_write_allowance_principals",
+    help: "Entries the write allowances hold now, by class (staff: users and keys; portal: portal \
+           accounts; ledger: the debt ledgers of evicted buckets), at most ZN_WRITE_PRINCIPALS.",
+};
+const WRITE_EVICTED: Family = Family {
+    name: "zn_write_allowance_evicted_total",
+    help: "Buckets evicted to make room, by class and whether they were in debt (their debt moved \
+           to their tenant's ledger).",
+};
+
+/// The write allowances per principal (`crate::writes::Writes::stats`).
+pub struct WriteAllowance(pub AppState);
+
+impl Source for WriteAllowance {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let s: crate::writes::WriteStats = self.0.writes().stats();
+        for (c, channel) in crate::writes::Channel::LABELS.iter().enumerate() {
+            for (l, lane) in crate::writes::LANES.iter().enumerate() {
+                for (o, outcome) in crate::writes::OUTCOMES.iter().enumerate() {
+                    out.counter(
+                        WRITE_TAKES,
+                        &[
+                            ("channel", *channel),
+                            ("lane", *lane),
+                            ("outcome", *outcome),
+                        ],
+                        s.takes[c][l][o] as f64,
+                    );
+                }
+            }
+        }
+        out.counter(WRITE_ROWS, &[], s.rows as f64);
+        out.counter(WRITE_UNBILLED, &[], s.unbilled_rows as f64);
+        let a: zn_auth::allowance::AllowanceStats = s.allowance;
+        for (class, n) in [
+            ("staff", a.staff),
+            ("portal", a.portal),
+            ("ledger", a.ledgers),
+        ] {
+            out.gauge(WRITE_PRINCIPALS, &[("class", class)], n as f64);
+        }
+        for (class, debt, n) in [
+            ("staff", "no", a.staff_evicted_clear),
+            ("staff", "yes", a.staff_evicted_debt),
+            ("portal", "no", a.portal_evicted_clear),
+            ("portal", "yes", a.portal_evicted_debt),
+        ] {
+            out.counter(WRITE_EVICTED, &[("class", class), ("debt", debt)], n as f64);
         }
     }
 }

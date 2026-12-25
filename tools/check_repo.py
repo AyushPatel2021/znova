@@ -46,10 +46,12 @@ EGRESS_DIR = "crates/zn-egress/"
 # Test-only switches of zn-sql: the owner-side `admin` module and the round-trip `meter`; of zn-install: the
 # scripted page clock `test-clock`, which can turn the recompute page budget off (decisions 5 "Page budget";
 # only zn-install's own dev-dependency on itself sets it); of zn-jobs: `test-pass`, the one-visit
-# `Worker::pass` that runs a tenant's jobs without the host's admission check (decisions 2.3). Only
+# `Worker::pass` that runs a tenant's jobs without the host's admission check (decisions 2.3); of zn-server:
+# `test-clock`, the hand-moved clock of the write allowances (decisions 8 "Writes per principal"). Only
 # zn-testkit turns them on in a normal dependency, and zn-testkit itself is only ever a dev-dependency, so no
 # build of a server, CLI or job runner carries any of them.
-TEST_ONLY_FEATURES = {"zn-sql": {"admin", "meter"}, "zn-install": {"test-clock"}, "zn-jobs": {"test-pass"}}
+TEST_ONLY_FEATURES = {"zn-sql": {"admin", "meter"}, "zn-install": {"test-clock"}, "zn-jobs": {"test-pass"},
+                      "zn-server": {"test-clock"}}
 TESTKIT = "zn-testkit"
 EGRESS_CODE = re.compile(r"\bTcpStream\s*::\s*connect\w*|\blookup_host\b|\bto_socket_addrs\b|\bTcpSocket\b"
                          r"|\bUdpSocket\b|\bhyper_util\s*::\s*client\b|\bhyper\s*::\s*client\b|\breqwest\b")
