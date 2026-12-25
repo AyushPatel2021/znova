@@ -68,7 +68,13 @@ fn breach(o: &Origin<'_>, op: usize, message: impl Into<String>) -> ApiError {
     })
 }
 
-/// Applies `set`; returns what it wrote and the records whose scope the handler checks before commit.
+/// Applies `set`; returns what it wrote, and puts in `scopes` the records whose scope the handler
+/// checks before commit.
+///
+/// A record an earlier op of the set created or updated and a later op deletes is checked just
+/// before that delete, as it stands then, and not again after the write ([`Checks::take`]): its
+/// create or update answers `ZN-H403` in op order when it left the caller's scope, and a record it
+/// left in scope is deleted as the delete op alone would (#702).
 ///
 /// Consecutive updates of one model and field set, or deletes of one model, each record once, are
 /// applied together as a run of at most the pool's lock cap (`ZN_LOCK_CAP`), cut again where one
@@ -86,7 +92,7 @@ pub async fn apply<'s>(
     w: &mut Writer<'s>,
     o: &Origin<'_>,
     set: &WriteSet,
-    checks: &mut Vec<(&'s Model, Scope, i64)>,
+    scopes: &mut Vec<(&'s Model, Scope, i64)>,
 ) -> Result<Applied, ApiError> {
     let labels = set.labels();
     let mut made: HashMap<String, i64> = HashMap::new();
@@ -94,6 +100,8 @@ pub async fn apply<'s>(
     let state = w.state;
     let cap = usize::try_from(w.tx.lock_cap()).unwrap_or(usize::MAX);
     let mut run: Option<Run<'s>> = None;
+    let mut pending = ScopeChecks::default();
+    let checks = &mut pending;
     for (i, op) in set.ops.iter().enumerate() {
         let ctx = Op {
             o,
@@ -137,7 +145,7 @@ pub async fn apply<'s>(
                 if let Some(label) = tmp {
                     made.insert(label, id);
                 }
-                checks.push((model, scope, id));
+                checks.check(model, scope, id);
                 applied.created.push((model.id.clone(), id));
             }
             Step::Write(item) => {
@@ -151,6 +159,7 @@ pub async fn apply<'s>(
     if let Some(r) = run.take() {
         r.flush(w, checks, &mut applied).await?;
     }
+    scopes.extend(pending.into_vec());
     Ok(applied)
 }
 
@@ -524,7 +533,7 @@ impl<'s> Run<'s> {
     async fn flush(
         self,
         w: &mut Writer<'s>,
-        checks: &mut Vec<(&'s Model, Scope, i64)>,
+        checks: &mut ScopeChecks<'s>,
         applied: &mut Applied,
     ) -> Result<(), ApiError> {
         let size = self.size(w)?;
@@ -559,13 +568,16 @@ impl<'s> Run<'s> {
     async fn write(
         self,
         w: &mut Writer<'s>,
-        checks: &mut Vec<(&'s Model, Scope, i64)>,
+        checks: &mut ScopeChecks<'s>,
         applied: &mut Applied,
     ) -> Result<(), ApiError> {
         let Some(first) = self.items.first() else {
             return Ok(());
         };
         let model = first.model;
+        if matches!(first.write, Write::Delete) {
+            check_before_delete(w, model, self.items.iter().map(|i| i.id), checks).await?;
+        }
         let ran = if self.items.len() < 2 {
             None
         } else {
@@ -591,7 +603,7 @@ impl<'s> Run<'s> {
             }
             if updated {
                 applied.updated.push((model.id.clone(), id));
-                checks.push((model, scope, id));
+                checks.check(model, scope, id);
             } else {
                 applied.deleted.push((model.id.clone(), id));
             }
@@ -742,9 +754,109 @@ async fn check_refs(w: &Writer<'_>, refs: &Named<'_>) -> Result<(), ApiError> {
     Ok(())
 }
 
+// ── A record written then deleted in one set | #702 ──
+
+/// The records whose scope the handler checks after a write set, in op order, indexed by record so
+/// a delete takes its own at once ([`Checks::take`]): linear in the set whatever the order of its
+/// ops. Each entry is a create's or update's record with the caller's scope of that op, keyed by
+/// its model and id (generic only so a unit test needs no registry).
+struct Checks<E, K = ModelRef> {
+    /// The entries in op order; `None` once taken.
+    items: Vec<Option<E>>,
+    /// Where each record's entries are in `items`.
+    at: HashMap<(K, i64), Vec<usize>>,
+}
+
+/// The scope checks of a write set: a model, the caller's scope of the op, the record's id.
+type ScopeChecks<'s> = Checks<(&'s Model, Scope, i64)>;
+
+impl<E, K> Default for Checks<E, K> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            at: HashMap::new(),
+        }
+    }
+}
+
+impl<E, K: std::hash::Hash + Eq + Copy> Checks<E, K> {
+    fn push(&mut self, key: K, id: i64, entry: E) {
+        self.at.entry((key, id)).or_default().push(self.items.len());
+        self.items.push(Some(entry));
+    }
+
+    /// Takes out the entries of the records `ids` of `key`, in op order.
+    fn take(&mut self, key: K, ids: impl IntoIterator<Item = i64>) -> Vec<E> {
+        let mut at: Vec<usize> = ids
+            .into_iter()
+            .filter_map(|id| self.at.remove(&(key, id)))
+            .flatten()
+            .collect();
+        at.sort_unstable();
+        at.into_iter()
+            .filter_map(|i| self.items.get_mut(i).and_then(Option::take))
+            .collect()
+    }
+
+    /// The entries not taken, in op order.
+    fn into_vec(self) -> Vec<E> {
+        self.items.into_iter().flatten().collect()
+    }
+}
+
+impl<'s> ScopeChecks<'s> {
+    fn check(&mut self, model: &'s Model, scope: Scope, id: i64) {
+        self.push(model.handle(), id, (model, scope, id));
+    }
+}
+
+/// Checks, before a delete of the records `ids` of `model`, the scope of those an earlier op of
+/// the set created or updated, as they stand now, and takes them out of `checks`: a record deleted
+/// by the set is gone at the check after the write, which would count it out of scope although it
+/// was not, while a create or update that really left the caller's scope still answers `ZN-H403`,
+/// before the delete as in op order. One statement per model and scope, only when such a record
+/// is deleted (rule 17).
+async fn check_before_delete<'s>(
+    w: &Writer<'s>,
+    model: &Model,
+    ids: impl IntoIterator<Item = i64>,
+    checks: &mut ScopeChecks<'s>,
+) -> Result<(), ApiError> {
+    let due = checks.take(model.handle(), ids);
+    if due.is_empty() {
+        return Ok(());
+    }
+    let due: Vec<(&Model, &Scope, i64)> = due.iter().map(|(m, s, id)| (*m, s, *id)).collect();
+    w.check_scopes(&due).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delete_takes_its_records_checks_in_op_order_and_leaves_the_rest() {
+        let mut checks: Checks<&str, u8> = Checks::default();
+        checks.push(1, 10, "create 10");
+        checks.push(1, 11, "update 11");
+        checks.push(2, 10, "update 10 of another model");
+        checks.push(1, 10, "update 10");
+        checks.push(1, 12, "update 12");
+        // Asked in any order, with a record never written and one asked twice.
+        assert_eq!(
+            checks.take(1, [12, 99, 10, 12]),
+            vec!["create 10", "update 10", "update 12"]
+        );
+        assert_eq!(checks.take(1, [10]), Vec::<&str>::new(), "taken once");
+        assert_eq!(checks.take(3, [11]), Vec::<&str>::new(), "another key");
+        checks.push(1, 10, "update 10 again");
+        assert_eq!(
+            checks.into_vec(),
+            vec!["update 11", "update 10 of another model", "update 10 again"]
+        );
+        let empty: Checks<&str, u8> = Checks::default();
+        assert_eq!(empty.into_vec(), Vec::<&str>::new());
+    }
 
     #[test]
     fn the_run_meter_counts_runs_by_outcome_and_static_ops_one_by_one() {

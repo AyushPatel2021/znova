@@ -2594,6 +2594,29 @@ only wake a worker sooner.
     that binds (`render/tests/writes.rs`). Unit tests: the tables a delete changes (`run_deletes`),
     subqueries (`reads_any`), logic paths (`walks_back_twice`), the skipping read's SQL. There is no
     change log on tenant tables yet, so none is compared.
+  - **A record written then deleted in one set** (2026-12-26, #702; `records/ops.rs` `Checks`,
+    `check_before_delete`). Every create and update of a write set is checked against the caller's scope
+    of its op after the write (`Writer::check_scopes`), but a record a later op deleted is gone by then
+    and was counted out of scope: an action updating a record and then deleting it answered `403 ZN-H403`
+    although each op alone succeeds, for any model. Now a delete (alone or in a run) first checks the
+    records among its own that earlier ops of the set created or updated, as they stand just before it,
+    in one statement per model and scope, and takes them off the checks after the write (indexed by
+    model and id, so linear in the set whatever its order). The answer is the first failing op's: a
+    create or update that left the caller's scope answers `ZN-H403` before the delete runs, and one that
+    left the record in scope but out of the delete scope makes the delete answer `ZN-H406`, exactly as
+    a missing record (rule 19). A stored compute the update made due is not yet recomputed at that
+    check (computes run at `Writer::settle`, after every op), and never will be for a deleted record,
+    so the check sees the record as the delete deletes it, as the delete's own scope read does. Not
+    chosen: dropping a deleted record's checks (the issue's first sketch), which lets an update move a
+    record out of the update scope into the delete scope and delete it, a delete neither op allows
+    alone. Cost (rule 17): no statement on any set that does not delete a record it wrote; one that does
+    sends its check before the delete instead of after the write (one statement per model and scope
+    either way, one more when the same group also holds records that stay). Tests: `actions.rs` (an
+    update or a create then a delete applies, also in a run of deletes beside a record not written and
+    an update that stays; an update out of the delete scope then its delete answers as a missing record;
+    an update leaving the caller's scope then a delete of it or of another record answers `ZN-H403`),
+    `audit_users.rs` (a user updated then deleted in one action, with its records), `write_runs.rs`
+    (the same with a run of deletes, run and op by op equal), and a unit test of `Checks`.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data
@@ -24170,7 +24193,9 @@ measurement asks for one).
   - *Routes.* Every route has a class in `writes::ROUTE_CLASSES` (a test checks it against `observe::ROUTES`, so a
     new route without one fails): `write` (record creates, updates, deletes and actions: a token and their rows),
     `per_call` (uploads: a token; their bytes have limits of their own), `own` (sign-in, logout and password sets,
-    each with its own allowance) and `read`. The layer sits inside the request slots on the record routes, so a
+    each with its own allowance) and `read`. A `HEAD` takes its `GET`'s class, the handler axum answers it with, as
+    `observe::route_id` counts it (2026-12-26, #715: it took the path's strictest class, so a `HEAD` on a record
+    spent a write token); another method a path does not declare takes the path's strictest class. The layer sits inside the request slots on the record routes, so a
     request refused `ZN-H441` spends nothing, and the files router has its own; a held or suspended tenant is
     refused by the admission layer before it. The bill is a local of the layer's own frame and settles in `Drop`,
     after the answer, a cancellation (the client gone, the request deadline) or a panic alike; handlers hold a

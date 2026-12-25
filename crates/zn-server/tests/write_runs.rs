@@ -1328,3 +1328,23 @@ fn runs_past_the_savepoints_of_a_transaction_go_op_by_op() -> Result {
         Ok(())
     })?
 }
+
+/// Records updated then deleted in the same set (#702): the deletes go as one run, after the
+/// updated records' scope is checked, and answer and write what op by op does.
+#[test]
+fn a_run_deleting_records_the_set_updated_writes_what_op_by_op_writes() -> Result {
+    zn_sql::block_on(async {
+        let pair = pair().await?;
+        let ops = json!([
+            update(5, &json!({ "terms": "Goes" })),
+            update(6, &json!({ "terms": "Goes" })),
+            update(7, &json!({ "terms": "Stays" })),
+            delete(5),
+            delete(6),
+            delete(8),
+        ]);
+        let (answer, _) = same(&pair, "updated then deleted", &ops).await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        Ok(())
+    })?
+}
