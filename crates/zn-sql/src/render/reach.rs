@@ -210,15 +210,6 @@ pub fn declare_reach(q: &Reach, n: u32) -> Result<Statement, RenderError> {
     declare(q, n, false)
 }
 
-/// The text of [`declare_reach`], the recursive form forced when `force_recursive`.
-fn declare(q: &Reach, n: u32, force_recursive: bool) -> Result<Statement, RenderError> {
-    let Statement { sql, params } = walk(q, force_recursive)?.finish()?;
-    Ok(Statement {
-        sql: format!("DECLARE {} NO SCROLL CURSOR FOR {sql}", cursor(n)),
-        params,
-    })
-}
-
 /// `FETCH FORWARD <rows> FROM "zn$reach<n>"`: the next page of walk `n` (no parameters).
 #[must_use]
 pub fn fetch_reach(n: u32, rows: u32) -> Statement {
@@ -346,7 +337,14 @@ impl Tx {
     ) -> Result<(ReachCursor, Vec<(i64, i64)>), DbError> {
         let n = self.next_cursor();
         let declare = declare(q, n, force_recursive)?;
-        let firsts = match self.take_parked() {
+        // Another tenant's walk is refused before anything is sent, and the parked walk stays
+        // parked for this transaction's next declare.
+        let parked = if q.tenant == self.tenant() {
+            self.take_parked()
+        } else {
+            None
+        };
+        let firsts = match parked {
             Some(parked) => vec![close_reach(parked), declare],
             None => vec![declare],
         };
@@ -361,6 +359,15 @@ impl Tx {
             tagged(&page)?,
         ))
     }
+}
+
+/// The text of [`declare_reach`], the recursive form forced when `force_recursive`.
+fn declare(q: &Reach, n: u32, force_recursive: bool) -> Result<Statement, RenderError> {
+    let Statement { sql, params } = walk(q, force_recursive)?.finish()?;
+    Ok(Statement {
+        sql: format!("DECLARE {} NO SCROLL CURSOR FOR {sql}", cursor(n)),
+        params,
+    })
 }
 
 #[cfg(test)]

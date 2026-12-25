@@ -782,11 +782,17 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   120 ms and 2.15 s. A cursor is planned for its first tenth of rows (`cursor_tuple_fraction` 0.1),
   which can trade hash joins for index probes: `EXPLAIN DECLARE` shows the same plan at 0.1 and at 1
   for both sizes (hash semi-joins over the tables, an index probe only for the roots' first level),
-  and the times at 1 are the same, so the walk sets nothing. Backend memory at 1,220,001 rows: 22 MB for the level form (its CTEs spill to
+  and the times at 1 are the same, so the walk sets nothing. A small walk over big tables is where a
+  cursor plan matters most, and it keeps the probes: 10 roots against children tables of 1,000,000 rows
+  each (two levels, 110 rows reached) plan as index probes per level at 0.1 and at 1, and the declare
+  with its first fetch takes about 1.3 ms of database time (240 buffers, 2026-12-26). Backend memory at 1,220,001 rows: 22 MB for the level form (its CTEs spill to
   disk), 97 MB for the recursive one (the `UNION`'s set of rows seen, about 80 bytes a row, freed by
   the close). The level form is a single evaluation at about the earlier walk's speed; the
   recursive form, used only for cycles, is about three times slower at this size and holds the set
-  of rows seen while it runs. The update notes include
+  of rows seen while it runs. Accepted trade-off: one self-referencing model anywhere in a walk's
+  edges makes the whole walk recursive, not only the part that cycles, so such a walk pays the
+  recursive form's time and memory; splitting a walk into its acyclic and cyclic parts is left until a
+  measured walk needs it. The update notes include
   `version`, `updated_at` and `updated_by`, and a create's own computes reading system columns run
   again after the insert. Recomputes run in rounds (everything due, each model's groups in
   dependency order), at most 256. A value the database itself refuses after a recompute (a check

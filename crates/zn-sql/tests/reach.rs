@@ -7,7 +7,8 @@
 //! walk's declare in the same round trip; each walk of a transaction takes a new cursor, also after
 //! a savepoint's rollback closed the one before, and a walk parked before that rollback is
 //! forgotten, not closed again. The recursive form forced on a tree or a diamond reaches the same
-//! rows as the level form.
+//! rows as the level form. A declare the database refuses fails the transaction, which still rolls
+//! back.
 mod common;
 
 use std::collections::BTreeSet;
@@ -430,6 +431,42 @@ async fn the_recursive_form_forced_on_a_tree_or_a_diamond_reaches_the_same_rows(
         }
         assert!(sets.iter().all(|s| *s == want), "{shape}: {sets:?}");
     }
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_declare_keeps_or_fails_the_transaction_as_it_should() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    let (first, _) = tx.declare_reach(&tree(), 100).await?;
+    tx.park_reach(first).await?;
+    // Another tenant's walk is refused before it is sent and leaves the parked walk parked: the
+    // next declare still closes it in its round trip.
+    let other = Reach {
+        tenant: TenantId(2),
+        ..tree()
+    };
+    assert!(tx.declare_reach(&other, 100).await.is_err());
+    let (next, counts) = zn_sql::meter::measure(tx.declare_reach(&tree(), 100)).await;
+    assert_eq!((counts.statements, counts.round_trips), (3, 1), "{counts}");
+    tx.park_reach(next?.0).await?;
+    // It renders (the names are well formed) but the column does not exist, so Postgres refuses
+    // the declare sent in the round trip of the parked walk's close.
+    let broken = Reach {
+        edges: vec![edge(Reach::ROOT, "walk_b", "no_such_column", 1)],
+        ..tree()
+    };
+    assert!(tx.declare_reach(&broken, 100).await.is_err());
+    // The transaction is failed: the next walk is refused, and the rollback still ends it.
+    assert!(tx.declare_reach(&tree(), 100).await.is_err());
+    tx.rollback().await?;
+    // The connection is clean again for the next transaction.
+    let tx = t.db().begin(TenantId(1)).await?;
+    let (walk, rows) = tx.declare_reach(&tree(), 100).await?;
+    let got: BTreeSet<(i64, i64)> = rows.into_iter().collect();
+    assert_eq!(got, tree_rows());
+    tx.close_reach(walk).await?;
     tx.rollback().await?;
     Ok(())
 }
