@@ -485,6 +485,18 @@ pub enum RouteClass {
     Read,
 }
 
+impl RouteClass {
+    /// Strictest first: what a method no route declares spends on a path every method reaches.
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Write => 0,
+            Self::PerCall => 1,
+            Self::Own => 2,
+            Self::Read => 3,
+        }
+    }
+}
+
 /// Every route's class, by `METHOD /path` as [`crate::observe::ROUTES`] names it; a test fails on a
 /// route missing here.
 pub const ROUTE_CLASSES: &[(&str, RouteClass)] = &[
@@ -528,10 +540,21 @@ pub const ROUTE_CLASSES: &[(&str, RouteClass)] = &[
 /// classified.
 #[must_use]
 pub fn class(method: &Method, path: &str) -> Option<RouteClass> {
-    ROUTE_CLASSES.iter().find_map(|(route, class)| {
-        let (m, p) = route.split_once(' ')?;
-        (m == method.as_str() && p == path).then_some(*class)
-    })
+    let declared = || {
+        ROUTE_CLASSES
+            .iter()
+            .filter_map(move |(route, class)| route.split_once(' ').map(|(m, p)| (m, p, *class)))
+            .filter(move |(_, p, _)| *p == path)
+    };
+    // A route that every method reaches (the audit reads answer another method past their gate)
+    // takes the strictest class declared for its path, so no method spends less than it should.
+    declared()
+        .find_map(|(m, _, class)| (m == method.as_str()).then_some(class))
+        .or_else(|| {
+            declared()
+                .map(|(_, _, class)| class)
+                .min_by_key(|c| c.rank())
+        })
 }
 
 /// Route middleware behind the auth layer and inside the request slots: a `write` or `per_call`

@@ -109,7 +109,13 @@ fn every_route_has_a_class_and_every_class_a_route() {
         let method = Method::from_bytes(m.as_bytes()).unwrap_or(Method::OPTIONS);
         assert_eq!(class(&method, p), Some(*want), "{route}");
     }
-    assert_eq!(class(&Method::PUT, RECORDS), None);
+    // A method the path does not declare takes the path's strictest class (`any` routes reach
+    // their handler with it; others answer 405 before the layer).
+    assert_eq!(class(&Method::PUT, RECORDS), Some(RouteClass::Write));
+    assert_eq!(
+        class(&Method::GET, "/api/v1/audit/search"),
+        Some(RouteClass::Read)
+    );
     assert_eq!(class(&Method::POST, "/api/v1/unclassified"), None);
 }
 
