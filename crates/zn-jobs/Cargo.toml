@@ -8,6 +8,13 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `Worker::pass` and `Worker::pass_admitted`: one visit that runs a tenant's jobs under the admission
+# its caller names, without the host's admission check. Only test builds carry it: this crate's own
+# dev-dependency on itself and the dev-dependencies of crates that test a worker (tools/check_repo.py:
+# test-only switches), so no server, CLI or job runner can run a tenant's jobs past admission.
+test-pass = []
+
 [dependencies]
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
@@ -19,6 +26,7 @@ zn-obs = { path = "../zn-obs" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+zn-jobs = { path = ".", features = ["test-pass"] }
 zn-sql = { path = "../zn-sql", features = ["admin"] }
 zn-testkit = { path = "../zn-testkit" }
 # The effect tests key their effect keys as the server does (HMAC-SHA256 under a derived key).

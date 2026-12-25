@@ -37,6 +37,8 @@ hyper-util = { workspace = true, features = ["tokio"] }
 [dev-dependencies]
 zn-schema = { path = "../zn-schema" }
 zn-testkit = { path = "../zn-testkit" }
+# The worker tests run one visit at a time (`Worker::pass`, test builds only).
+zn-jobs = { path = "../zn-jobs", features = ["test-pass"] }
 
 # Instruction and allocation benches (tools/bench.py runs them under valgrind): `<bench> <iterations>`.
 [[bench]]
