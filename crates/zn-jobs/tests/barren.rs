@@ -285,7 +285,10 @@ async fn a_visit_whose_lease_timed_out_is_never_skipped() -> common::Result {
         .script("BEGIN; LOCK TABLE zn_job IN ACCESS EXCLUSIVE MODE")
         .await?;
     let mut config = quick();
-    config.poll = Duration::from_hours(1);
+    // A short poll: a timed-out visit's lease may still be queued behind the lock on its dropped
+    // connection, take the job when the lock goes and hold it until that connection closes, so the
+    // visit right after can find nothing and skip the tenant for one poll, as designed.
+    config.poll = Duration::from_millis(500);
     config.visit = Duration::from_millis(300);
     let handlers = Handlers::new().with("work", Recorder::new(Act::Succeed));
     let worker = Worker::new(t.db().clone(), handlers, vec![], config)?;
@@ -295,7 +298,7 @@ async fn a_visit_whose_lease_timed_out_is_never_skipped() -> common::Result {
         rounds(&worker, &listed, 3).await?;
         assert_eq!(sample(&worker, "zn_jobs_visits_skipped_total"), 0.0);
         owner.script("ROLLBACK").await?;
-        // Once the lock is gone, the next round leases and runs the job.
+        // Once the lock is gone (and at most a poll later), a round leases and runs the job.
         for _ in 0..2000 {
             if row(t.db(), T1, id).await?.0 == "done" {
                 return Ok(());
@@ -303,7 +306,8 @@ async fn a_visit_whose_lease_timed_out_is_never_skipped() -> common::Result {
             worker.wake();
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        Err("the job never ran once the lock was gone".into())
+        let last = row(t.db(), T1, id).await?;
+        Err(format!("the job never ran once the lock was gone: {last:?}").into())
     };
     Box::pin(serve_while(&worker, &listed, Box::pin(drive))).await?;
     Ok(())
