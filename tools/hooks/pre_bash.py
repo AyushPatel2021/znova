@@ -90,14 +90,18 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
             reason = verdict(doc[4])
             if reason:
                 return reason
-    command = HEREDOC.sub("<<''", command)
+    # Command substitutions, judged before any quoted text is blanked. A quoted delimiter's heredoc body is data.
+    live = HEREDOC.sub(lambda d: "<<''" + d[3] if d[1] else d[0], command).replace("\\\n", " ")
+    # The rest of a heredoc's first line is command text: it stays.
+    command = HEREDOC.sub(lambda d: "<<''" + d[3], command)
     # A backslash before a newline continues the command on the next line.
     command = command.replace("\\\n", " ")
     reason = gh_text_verdict(command, cwd or os.getcwd())
     if reason:
         return reason
-    for inner in substitutions(command):
-        reason = verdict(inner, cwd)
+    tail = substitution_tail(live)
+    if tail is not None:
+        reason = tail_reason(tail, cwd)
         if reason:
             return reason
     # A `git` inside quoted text is data (a message naming an alias).
@@ -105,29 +109,38 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
     for alias in ALIAS.finditer(command):
         if any(a < alias.start() < b for a, b in quoted):
             continue
-        value = next((group for group in alias.groups() if group), "")
-        # `!` makes the value a shell command; anything else is git's own arguments.
-        reason = verdict(value[1:] if value.startswith("!") else f"git {value}", cwd)
+        reason = alias_reason(alias, cwd)
         if reason:
-            return f"an alias of a refused command: {reason}"
+            return reason
     if QUOTED_SETTING.search(command):
         return "never skip the hooks; fix what the guard or checks report"
     for inner in NESTED.finditer(command):
         reason = verdict(inner[1] if inner[1] is not None else inner[2])
         if reason:
             return reason
-    for segment in SEGMENTS.split(QUOTED.sub("''", QUOTED_OPTION.sub(
-            lambda q: q[2] + ("=''" if q[3] else ""), command))):
+    return segment_reason(QUOTED.sub("''", QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command)))
+
+
+def segment_reason(text: str) -> str | None:
+    """The first rule a segment of `text` breaks; `text` holds no quoted data any more."""
+    for segment in SEGMENTS.split(text):
         segment = segment.strip()
         texts = (segment, GIT_OPTIONS.sub("git", segment))
         # Git's own `-c` settings are not skipped with the read: only `-C dir` and the like.
         if READ_SETTING.fullmatch(texts[1]) and not re.search(r"\s-c", segment):
             continue
-        for text in texts:
+        for text_ in texts:
             for pattern, reason in RULES:
-                if re.search(pattern, text):
+                if re.search(pattern, text_):
                     return reason
     return None
+
+
+def alias_reason(alias: re.Match[str], cwd: str | None) -> str | None:
+    value = next((group for group in alias.groups() if group), "")
+    # `!` makes the value a shell command; anything else is git's own arguments.
+    reason = verdict(value[1:] if value.startswith("!") else f"git {value}", cwd)
+    return f"an alias of a refused command: {reason}" if reason else None
 
 
 def self_test() -> None:
@@ -144,7 +157,10 @@ def self_test() -> None:
                'echo "$(git -c alias.ci=\'commit -n\' ci)"', 'x="$(git commit --no-verify -m x)"',
                'x="$(git push --force)"', 'x="$(git add -A)"', 'x="$(git reset --hard)"', 'echo "`git push --force`"',
                'x="$(git config alias.cc \'commit --no-verify\')"', 'echo ok # don\'t\nx="$(git push --force)"',
-               'x="$(git commit -m \')\' -n)"',
+               'x="$(git commit -m \')\' -n)"', "cat <<EOF\n$(git push --force)\nEOF",
+               "cat <<EOF\nit's `git push --force`\nEOF", "cat > f <<EOF\n$(git commit -n -m x)\nEOF",
+               'x="$(echo \')\'; git push --force)"', 'x="$(echo \\"(\\"; git add -A)"',
+               'x="$(case a in a) git push --force;; esac)"', "cat <<EOF && git push --force\nx\nEOF",
                 "git commit --no-ve -m x", "git commit --no-ver -m x",
                "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
@@ -172,6 +188,9 @@ def self_test() -> None:
                "git commit --no-verbose -m x", "git commit -m 'about --no-veri'",
                "git config alias.st 'status --no-verbose'", 'git commit "--message=a -n b"',
                "git commit -m 'git config alias.cc --no-verify'",
+               "cat <<'EOF'\n$(git push --force)\nEOF", 'echo "\\$(git add -A)"', 'x="$(git config --get core.hooksPath)"',
+               'git commit -m "$(cat <<\'EOF\'\nci: never --no-verify, it\'s `git add -A` (and a) case\nEOF\n)"',
+               "cat <<EOF\nbuilt on $(date)\nEOF",
                "git commit -m 'about git config alias.cc --no-verify'", 'git commit -m "built on $(date)"',
 
                "git config alias.st 'status -s'", "git config alias.co checkout", "git -c alias.lg='log --oneline' lg",
@@ -469,14 +488,25 @@ def gh_text_self_test() -> None:
 
 
 # ── Command substitutions | #676 ──
-def substitutions(command: str) -> list[str]:
-    """The inside of every `$(...)` and backtick pair the shell would run, the ones in double quotes too (quoted text
-    is otherwise data); not the ones in single quotes, in a comment or behind a backslash. Not covered, as contrived:
-    a command fed to `xargs` from a here-string."""
-    found = []
+# Where a substitution ends is not worked out: quotes, `case` patterns and heredocs inside it made every attempt at
+# matching parentheses miss a command. From the first `$(` or backtick the shell would run, the whole rest of the
+# command is judged with no text blanked. This over-approximates on purpose: a double-quoted message holding `$(` or
+# a backtick, followed later by a refused phrase, is refused too (single-quote it or use a `<<'EOF'` heredoc). This
+# hook is not a shell parser and CI is the backstop. Not covered, as contrived: a command fed to `xargs` from a
+# here-string.
+def substitution_tail(command: str) -> str | None:
+    """`command` from its first live `$(` or backtick on: one outside single quotes and comments with no backslash
+    before it, or one in a heredoc body left in `command` (an unquoted delimiter's, where quotes are literal)."""
+    starts = []
+    for doc in HEREDOC.finditer(command):
+        live = re.search(r"(?<!\\)(?:\\\\)*(\$\(|`)", doc[4])
+        if live and not doc[1]:
+            starts.append(doc.start(4) + live.start(1))
+    # The bodies are blanked, length kept, so an apostrophe in one opens no quote.
+    scan = HEREDOC.sub(lambda d: d[0][:d.start(4) - d.start()] + " " * len(d[4]) + d[0][d.end(4) - d.start():], command)
     i, single, double = 0, False, False
-    while i < len(command):
-        char = command[i]
+    while i < len(scan):
+        char = scan[i]
         if single:
             single = char != "'"
         elif char == "\\":
@@ -485,42 +515,26 @@ def substitutions(command: str) -> list[str]:
             double = not double
         elif char == "'" and not double:
             single = True
-        elif char == "#" and not double and (i == 0 or command[i - 1] in " \t\n;&|("):
+        elif char == "#" and not double and (i == 0 or scan[i - 1] in " \t\n;&|("):
             # A comment runs to the line's end; an apostrophe in it opens no quote.
-            end = command.find("\n", i)
-            i = len(command) if end < 0 else end
-        elif command.startswith("$(", i):
-            end = closing_paren(command, i + 2)
-            found.append(command[i + 2:end])
-            i = end
-        elif char == "`":
-            end = command.find("`", i + 1)
-            end = len(command) if end < 0 else end
-            found.append(command[i + 1:end])
-            i = end
+            end = scan.find("\n", i)
+            i = len(scan) if end < 0 else end
+        elif char == "`" or scan.startswith("$(", i):
+            starts.append(i)
+            break
         i += 1
-    return found
+    return command[min(starts):] if starts else None
 
 
-def closing_paren(command: str, start: int) -> int:
-    """Where the `)` closing a substitution opened before `start` stands (or the end): quoted ones close nothing."""
-    depth, quote, i = 1, "", start
-    while i < len(command):
-        char = command[i]
-        if char == "\\" and quote != "'":
-            i += 1
-        elif quote:
-            quote = "" if char == quote else quote
-        elif char in "\"'":
-            quote = char
-        elif char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if not depth:
-                return i
-        i += 1
-    return len(command)
+def tail_reason(tail: str, cwd: str | None) -> str | None:
+    for alias in ALIAS.finditer(tail):
+        reason = alias_reason(alias, cwd)
+        if reason:
+            return reason
+    if QUOTED_SETTING.search(tail):
+        return "never skip the hooks; fix what the guard or checks report"
+    # Quotes and brackets become spaces, so a flag at a substitution's end or in quotes is still a flag.
+    return segment_reason(re.sub(r"""[$()`"'{}]""", " ", tail))
 
 
 if __name__ == "__main__":

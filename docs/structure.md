@@ -1701,7 +1701,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   beside others fails).
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` and every
   shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole option counts; an
-  alias's value is judged as the command it stands for, and so is every `$(...)` and backtick the shell would run), force pushes, `git
+  alias's value is judged as the command it stands for), force pushes, `git
   stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
   by every worktree), `git checkout -- <file>`, `checkout -f` and `git restore` without `--staged` (they drop every
   uncommitted change in the file; a `checkout <file>` without `--` reads like a branch and passes),
@@ -1709,7 +1709,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
   by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and
   `core.hooksPath` set to anything but `.githooks` (reading it is fine); a heredoc's body is data, like quoted
-  text, unless a shell or `eval` reads it. Text for the public repository (`gh_text_verdict`, 2026-12-22; it
+  text, unless a shell or `eval` reads it. From the first `$(` or backtick the shell would run (outside single
+  quotes, or in a heredoc with an unquoted delimiter) the whole rest of the command is judged with nothing blanked:
+  the hook over-approximates on purpose, so a double-quoted message holding one and later a refused phrase is refused
+  too (single-quote it or use a `<<'EOF'` heredoc). A full shell parser is not the goal; CI is the backstop. Text for the public repository (`gh_text_verdict`, 2026-12-22; it
   catches honest slips, not a hostile shell): `gh issue|pr create|comment|edit|review|close|merge` and `gh
   release create|edit` with an inline body (`--body`, `-b`, a close's `--comment`, `--notes`, `-n`) are refused; a
   body file (`--body-file`, `-F`, `--notes-file`, `gh api --input`, a `gh api` field `key=@file`) must be a
