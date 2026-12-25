@@ -4105,13 +4105,14 @@ def test_files_self_test() -> None:
 
 
 # Routine RO6: Python's `decimal` keeps 28 digits by default and rounds without a word, which once rounded every wide
-# quotient of a vector generator. A tracked Python file that imports it must install a context that traps both
-# Inexact and Rounded: `setcontext(X)`, `with localcontext(X)` or `with localcontext(ctx=X)` where X is such a
-# `Context(...)` (inline or assigned to a plain name), `with localcontext(traps=[...])`, or
-# `getcontext().traps[...] = True` for both. Nothing may drop them again: a `traps[...] = False`, a `clear_traps()`, or
-# any other `setcontext` or `localcontext` whose context does not trap both (a bare `localcontext()` too: what it copies
-# is not known here) is refused at its own line. An install inside a function counts only when something in the file calls that name. Reachability by name is an approximation, and
-# nothing here proves every computation runs under the context: a generator's `Fraction` check stays the backstop.
+# quotient of a vector generator. A tracked Python file that imports it must install a context that traps both Inexact
+# and Rounded: `setcontext(X)`, `with localcontext(X)` or `with localcontext(ctx=X)` where X is such a `Context(...)`
+# (inline or assigned to a plain name), `with localcontext(traps=[...])`, or `getcontext().traps[...] = True` for
+# both. Nothing may drop them again: a `traps[...] = False`, a `clear_traps()`, or any other `setcontext` or
+# `localcontext` whose context does not trap both (a bare `localcontext()` too: what it copies is not known here) is
+# refused at its own line. An install inside a function counts only when something in the file calls that name.
+# Reachability by name is an approximation, and nothing here proves every computation runs under the context: a
+# generator's `Fraction` check stays the backstop.
 DECIMAL_CONTEXT = ("imports `decimal` but installs no context that traps Inexact and Rounded, so it rounds to 28 "
                    "digits silently: setcontext(Context(prec=..., traps=[InvalidOperation, Inexact, Rounded])) "
                    "before computing, or list the file in tools/check_repo.py DECIMAL_CONTEXT_ALLOWED with the reason")
@@ -4119,8 +4120,8 @@ DECIMAL_CONTEXT_ALLOWED = {
     "tools/upgrade_gate.py": "only builds Decimals from text and compares them, both exact in any context",
 }
 DECIMAL_TRAPS = {"Inexact", "Rounded"}
-DECIMAL_UNTRAPPED = ("turns off or leaves out the Inexact or Rounded trap, so `decimal` can round without a word: use a "
-                     "context that traps both")
+DECIMAL_UNTRAPPED = ("turns off or leaves out the Inexact or Rounded trap, so `decimal` can round without a word: "
+                     "use a context that traps both")
 
 
 def last_name(node: ast.AST) -> str:
