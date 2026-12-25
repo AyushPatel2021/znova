@@ -4,7 +4,8 @@
 //! counter moves past kept numbers; a rolled-back draw leaves no gap; parallel writers of one series
 //! commit exactly `start` to `start + N - 1`; two writers crossing two series or two tables never
 //! deadlock; a null series date and a kept number of another period are refused in SQL; the counter
-//! is never deleted by the application role, and its updates stay HOT.
+//! is never deleted by the application role, and its updates stay HOT; a draw of 1,000 records,
+//! at 1,000 records or over 1,000 series, joins nothing that grows with their product.
 mod common;
 
 use std::error::Error;
@@ -988,5 +989,69 @@ async fn a_draw_of_a_thousand_records_joins_nothing_quadratic() -> Result {
         .map(|(id, n)| (*id, format!("C{n}")))
         .collect();
     assert_eq!(with_code, want);
+    Ok(())
+}
+
+// ── A draw over a thousand series | #615 ──
+
+/// The most loops of one scan of a statement part (`CTE Scan on`) in an executed plan: above one,
+/// a part is read again for every row of another.
+fn most_cte_loops(plan: &str) -> u64 {
+    plan.lines()
+        .filter(|l| l.contains("CTE Scan on"))
+        .filter_map(|l| l.split("loops=").nth(1))
+        .filter_map(|n| n.trim_end_matches(')').trim().parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+/// A draw of a thousand records, each in a series of its own (a company each, a monthly reset),
+/// matches each record to its counter once, with new counters and again with counters that exist:
+/// no join removes rows by the thousand and no statement part is read once per row of another
+/// (#615: the record-to-series-to-counter join removed about 30M rows and took 15.1 s, and the
+/// counter upsert read the draw's series once per counter it updated).
+#[tokio::test]
+async fn a_draw_over_a_thousand_series_matches_each_record_once() -> Result {
+    let test = migrated().await?;
+    let db = pool(&test, 2).await?;
+    let number = doc(Assign::Create);
+    for round in ["new counters", "counters that exist"] {
+        let tx = db.begin(TenantId(1)).await?;
+        let rows: Vec<(i64, Option<&str>, Option<&str>)> =
+            (0..1000).map(|c| (c, Some("2026-12-01"), None)).collect();
+        let ids = insert_docs(&tx, &rows, false).await?;
+        tx.commit().await?;
+        let draw = one("seq_doc", &number, ids, vec![]);
+        let plan = draw_plan(&test, &draw).await?;
+        assert!(
+            plan.contains("Update on seq_doc"),
+            "{round}: no update\n{plan}"
+        );
+        let removed = removed_by_a_join(&plan);
+        assert!(
+            removed < 1000,
+            "{round}: a join removed {removed} rows\n{plan}"
+        );
+        let loops = most_cte_loops(&plan);
+        assert!(loops <= 1, "{round}: a part read {loops} times\n{plan}");
+        let tx = db.begin(TenantId(1)).await?;
+        assert_eq!(tx.draw(&draw).await?, 1000, "{round}");
+        tx.commit().await?;
+    }
+    // Each company's two records, one per round, carry the first two numbers of its series.
+    let rows = docs(&db, 1).await?;
+    assert_eq!(rows.len(), 2000);
+    for company in 0..1000 {
+        let mine: Vec<Option<String>> = rows
+            .iter()
+            .filter(|r| r.2 == company)
+            .map(|r| r.1.clone())
+            .collect();
+        assert_eq!(
+            mine,
+            [Some("D-2612-001".to_owned()), Some("D-2612-002".to_owned())],
+            "company {company}"
+        );
+    }
     Ok(())
 }

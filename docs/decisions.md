@@ -16699,7 +16699,21 @@ counts, the measured contention, the names of the functions and settings it adde
   its `r{i}` itself, and one that draws several reads one materialized CTE that joins their rows by id (`s{u}`,
   `FULL JOIN ... USING (id)`, which the planner can only hash or merge, never loop); either way the update probes
   the table's key once per record. A grouped source (`GROUP BY id`) made the planner scan the table once per
-  record (499,500 rows removed at 1,000 ids); `zn-sql/tests/sequence.rs` holds the plan at 1,000 ids. Riding in the insert and the
+  record (499,500 rows removed at 1,000 ids); `zn-sql/tests/sequence.rs` holds the plan at 1,000 ids. Matching
+  each record to its counter is no join either (#615, 2026-12-25): `r{i}` joined `k{i}`, `g` and `c`, and the
+  counter upsert's `DO UPDATE` read `g` in a correlated subquery once per conflicting counter, so with a series per
+  record (a scope per customer in a bulk import) both looped ids times series. Each record's window now carries its
+  series' size (`count(*) OVER` the series, beside `row_number()`), and the upsert and the records look their
+  series up in a `jsonb` map built once from the series' key (`gm` from `g`: `[kept, n]`; `cm` from the upsert's
+  rows: `next`), read through an uncorrelated scalar subquery that runs once. The key is the text of
+  `[model, field, scope, period]`; equal keys print the same text, since a scope holds only `int8` and `text`
+  values. A conflicting counter's `drawn_at` is `COALESCE(EXCLUDED.drawn_at, drawn_at)`, the same value as before.
+  Still one statement (rule 17). Measured as `EXPLAIN ANALYZE` of 1,000 records over 1,000 series (a company
+  each, monthly reset) as `zn_app`, debug build, dev Postgres 18, beside 1,000,000 other rows, analysed: new
+  counters 1,090 ms before and 48 ms after, counters that exist 1,422 ms and 62 ms; the worst join removed 999,000
+  rows before, none after, and no statement part is read more than once (it was 1,000 times). The system review's
+  measure on its own database was 15.1 s and 16.7 s, and a 1,000-order confirm answered `503 ZN-H453`.
+  `a_draw_over_a_thousand_series_matches_each_record_once` holds the plan and the numbers. Riding in the insert and the
   parents' `FOR KEY SHARE` come with the wave-composed create, which can order the draw after every lock. Budgets:
   `crates/zn-server/tests/roundtrips.rs` counts the confirm (one statement more, no round trip more) and runs the
   order's create and update under the example's numbered `number`, at the plain field's counts (a create of an order
