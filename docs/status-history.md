@@ -526,3 +526,10 @@ model through which a cascade or an erasure would delete or rewrite users (`ZN-E
 administration"; `zn-server/tests/account_admin.rs`); the principal cache follows every model a write touched, the
 company model included, after every commit attempt, and a replay of a keyed write (decisions 7.1 "Principal cache";
 `zn-server/tests/principal_cache.rs`).
+
+## Jobs given back by token, and the tick in two round trips (#663, #664, 2026-12-25)
+
+A leased job a worker cut at shutdown, or one whose lease's `COMMIT` answer was lost, is given back by its lease token
+with its attempt not counted, in one statement per tenant (`zn-sql/src/queue/give_back.rs`); a schedule tick is two
+waves, the busy check folded into the firings' insert (`zn-sql/src/queue/tick.rs`, its plan in
+`zn-sql/tests/queue_plans.rs`). Decisions 2.3 "Leases", "No pile-up, suspended tenants, shutdown" and "Round trips".

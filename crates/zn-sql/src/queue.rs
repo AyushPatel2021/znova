@@ -7,7 +7,9 @@
 //! machines agree on when a lease ends. Times cross as whole epoch seconds, except a lease's length
 //! (fractional seconds, so a worker's own deadline never outlives it).
 
+mod give_back;
 mod tables;
+mod tick;
 
 use serde_json::Value as Json;
 
@@ -15,7 +17,12 @@ use crate::db::{Answer, Fixed, Row, Tx};
 use crate::error::DbError;
 use crate::query::{Statement, TenantId, Value};
 
+pub use give_back::{GIVE_BACK, give_back_item, given_back};
 pub use tables::{lease_indexes, lease_kind_indexes, purge_index, tables};
+pub use tick::{
+    FIRINGS, Firings, defer_due_item, defer_unknown_item, firings_item, firings_of, schedules_item,
+    schedules_of, set_schedules_item, tick_item, tick_of,
+};
 
 /// The queue: one row per job.
 pub const JOB_TABLE: &str = "zn_job";
@@ -510,16 +517,8 @@ pub async fn bury(tx: &Tx, id: i64, token: &str, error: &str) -> Result<bool, Db
 /// As [`enqueue`].
 pub async fn try_tick(tx: &Tx) -> Result<Option<i64>, DbError> {
     let tenant = tx.tenant();
-    let params = bound(vec![int(i64::from(TICK_LOCK)), int(tenant.0)]);
-    let rows = tx
-        .rows(tenant, Ok(statement(TICK.to_owned(), params)))
-        .await?;
-    let row = decode("tick", rows.first())?;
-    match row.first() {
-        Some(Some(Value::Bool(true))) => Ok(Some(decode("time", cell_int(row, 1))?)),
-        Some(Some(Value::Bool(false))) => Ok(None),
-        _ => Err(DbError::Decode("the tick lock returned no answer".into())),
-    }
+    let rows = tx.rows(tenant, Ok(tick::tick_statement(tenant))).await?;
+    tick::ticked(&rows)
 }
 
 /// Every schedule state of the tenant.
@@ -529,21 +528,9 @@ pub async fn try_tick(tx: &Tx) -> Result<Option<i64>, DbError> {
 pub async fn schedules(tx: &Tx) -> Result<Vec<ScheduleState>, DbError> {
     let tenant = tx.tenant();
     let rows = tx
-        .rows(
-            tenant,
-            Ok(statement(SCHEDULES.to_owned(), bound(vec![int(tenant.0)]))),
-        )
+        .rows(tenant, Ok(tick::schedules_statement(tenant)))
         .await?;
-    rows.iter()
-        .map(|r| {
-            Ok(ScheduleState {
-                name: decode("schedule name", cell_text(r, 0))?,
-                cron: decode("schedule cron", cell_text(r, 1))?,
-                next_at: decode("schedule time", cell_int(r, 2))?,
-                missed: matches!(r.get(3), Some(Some(Value::Bool(true)))),
-            })
-        })
-        .collect()
+    tick::states(&rows)
 }
 
 /// Writes, in one statement, each state of `states`: when its schedule fires next (`next_at`, epoch
@@ -553,27 +540,11 @@ pub async fn schedules(tx: &Tx) -> Result<Vec<ScheduleState>, DbError> {
 /// # Errors
 /// As [`enqueue`].
 pub async fn set_schedules(tx: &Tx, states: &[ScheduleState]) -> Result<(), DbError> {
-    if states.is_empty() {
-        return Ok(());
-    }
-    // An upsert may not touch a row twice: the last entry of a name wins, as row by row.
-    let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut list: Vec<Json> = Vec::with_capacity(states.len());
-    for st in states {
-        let row = serde_json::json!({
-            "name": st.name, "cron": st.cron, "next_at": st.next_at, "missed": st.missed,
-        });
-        if let Some(slot) = at.get(st.name.as_str()).and_then(|&i| list.get_mut(i)) {
-            *slot = row;
-        } else {
-            at.insert(&st.name, list.len());
-            list.push(row);
-        }
-    }
     let tenant = tx.tenant();
-    let params = bound(vec![int(tenant.0), Value::Json(Json::Array(list))]);
-    tx.count(tenant, Ok(statement(SET_SCHEDULES.to_owned(), params)))
-        .await?;
+    let Some(st) = tick::set_schedules_statement(tenant, states) else {
+        return Ok(());
+    };
+    tx.count(tenant, Ok(st)).await?;
     Ok(())
 }
 
@@ -684,22 +655,8 @@ pub async fn enqueue_all(tx: &Tx, jobs: &[Enqueue]) -> Result<Vec<i64>, DbError>
     if jobs.is_empty() {
         return Ok(Vec::new());
     }
-    let list: Vec<Json> = jobs
-        .iter()
-        .map(|job| {
-            serde_json::json!({
-                "kind": job.kind,
-                "payload": job.payload,
-                "run_as_user": job.run_as_user,
-                "run_as_role": job.run_as_role,
-                "max_attempts": job.max_attempts.max(1),
-                "delay": job.delay_secs,
-                "key": job.idempotency_key,
-            })
-        })
-        .collect();
     let tenant = tx.tenant();
-    let params = bound(vec![int(tenant.0), Value::Json(Json::Array(list))]);
+    let params = bound(vec![int(tenant.0), tick::jobs_json(jobs)]);
     let rows = tx
         .rows(tenant, Ok(statement(ENQUEUE_ALL.to_owned(), params)))
         .await?;

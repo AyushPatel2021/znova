@@ -1,5 +1,6 @@
 //! The queue's plan gate (audit 3 T6, CLAUDE.md rules 17 and 18): with 1,000,000 ready jobs of one
-//! kind in one tenant, a lease of another kind and the busy check each read fewer than 100 buffers,
+//! kind in one tenant, a lease of another kind, the busy check and a tick's firings (#664: the busy
+//! check folded into the insert) each read fewer than 100 buffers,
 //! and a lease of the backlog kind reads in proportion to its limit ([`PER_LEASED`] per job), never
 //! the backlog. The hourly purge reads `zn_job__finished__ix` (`jobs-0003-purge`): with 220,000
 //! finished jobs still inside their retention it reads fewer than 100 buffers when nothing is due,
@@ -19,7 +20,7 @@ use zn_sql::across::{self, DEFAULT_ACROSS_ROLE};
 use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
-use zn_sql::queue::{BUSY_KINDS, LEASE, PURGE};
+use zn_sql::queue::{BUSY_KINDS, FIRINGS, LEASE, PURGE};
 use zn_testkit::TestDb;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -164,6 +165,16 @@ async fn a_backlog_of_one_kind_never_slows_the_others() -> Result {
         busy < MOST,
         "the busy check of the backlog kind read {busy} buffers:\n{plan}"
     );
+    // A tick's firings: one of another kind is enqueued, one of the backlog kind is skipped as
+    // busy; neither reads the backlog.
+    for kind in ["other", "backlog"] {
+        buffers(&c, &firings(kind)).await?;
+        let (fired, plan) = buffers(&c, &firings(kind)).await?;
+        assert!(
+            fired < MOST,
+            "the firing of a {kind} job read {fired} buffers:\n{plan}"
+        );
+    }
     // The backlog's own kind, as plain or as effect jobs (the lease's two sets): the probe, then
     // per leased job its row and the new row version's index entries (201 buffers for ten jobs),
     // never the backlog.
@@ -644,4 +655,16 @@ async fn the_kind_walk_reaches_the_kinds_past_its_bound_once_the_first_are_burie
         .await?;
     assert_eq!(left.get::<_, i64>(0), 3);
     Ok(())
+}
+
+// ── a tick's firings, the busy check folded in | tick in two round trips (#664) ──
+
+/// [`FIRINGS`] for one job of `kind` of tenant 1, its parameters written in as literals.
+fn firings(kind: &str) -> String {
+    let jobs = format!(
+        r#"[{{"kind": "{kind}", "payload": {{}}, "run_as_user": null, "run_as_role": "sales:manager", "max_attempts": 1, "delay": 0, "key": "plan:{kind}"}}]"#
+    );
+    FIRINGS
+        .replace("$2", &format!("'{jobs}'"))
+        .replace("$1", "1")
 }
