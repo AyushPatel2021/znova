@@ -280,3 +280,34 @@ pub fn lease_kind_indexes() -> Result<Vec<DdlOp>, IdentError> {
         }),
     ])
 }
+
+// ── the dead jobs by kind | requeue of a dead job (#660) ──
+
+/// The ops of `jobs-0005-dead-kind` (#660), one partial index built concurrently:
+/// `zn_job__dead_kind__ix (tenant_id, kind, id) WHERE state = 'dead'`, which a requeue by kind reads
+/// in keyset pages by id ([`super::PICK_BY_KIND`]), so a page reads in proportion to the page, never
+/// the kind's other dead rows or another kind's. Without it a page read the purge's index and sorted
+/// the ties of one burial's `finished_at`. A death writes one index entry more.
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn dead_kind_index() -> Result<Vec<DdlOp>, IdentError> {
+    let t = JOB_TABLE;
+    let dead = SqlText::new(STATES[3])
+        .map(Literal::Text)
+        // Only a NUL makes a text unrenderable.
+        .ok_or(IdentError::InvalidChar('\0'))?;
+    Ok(vec![DdlOp::CreatePartialIndex(PartialIndex {
+        index: Index {
+            name: object(t, "dead_kind", "ix")?,
+            table: id(t)?,
+            columns: vec![id(TENANT_COLUMN)?, id("kind")?, id("id")?],
+            unique: false,
+            desc_nulls_last: Vec::new(),
+        },
+        filter: IndexFilter::Equals {
+            column: id("state")?,
+            value: dead,
+        },
+    })])
+}

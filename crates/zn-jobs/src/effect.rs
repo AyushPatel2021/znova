@@ -38,7 +38,7 @@ use zn_sql::{DbError, End, Item, Opening, Tx, Wave};
 
 use crate::error::code;
 use crate::handler::{EffectHandler, Failure, Finish};
-use crate::job::{Job, refused};
+use crate::job::Job;
 use crate::worker::{Outcome, Worker, caught};
 
 /// The longest [`Finish::Later`] wait: a week. A longer one is a handler bug (`ZN-J713`): the
@@ -209,7 +209,7 @@ pub(crate) async fn run(
         let why = format!("{}: the job names both a user and a role", code::NO_HANDLER);
         return release_held(worker, tenant, row, &never(why), slot).await;
     };
-    if let Some(why) = refused(&job.kind, &job.run_as, caller) {
+    if let Err(why) = worker.inner.handlers.fits(&job.kind, &job.run_as) {
         let why = format!("{}: {why}", code::PRINCIPAL);
         return release_held(worker, tenant, row, &never(why), slot).await;
     }

@@ -534,3 +534,10 @@ with its attempt not counted, in one statement per tenant (`zn-sql/src/queue/giv
 `zn-jobs/src/worker/give_back_tests.rs`); a schedule tick is two
 waves, the busy check folded into the firings' insert (`zn-sql/src/queue/tick.rs`, its plan in
 `zn-sql/tests/queue_plans.rs`). Decisions 2.3 "Leases", "No pile-up, suspended tenants, shutdown" and "Round trips".
+
+## Requeue of a dead job (#660, 2026-12-25)
+
+`zn jobs requeue` makes dead jobs `ready` again in place, by id or by kind, one keyset page per
+transaction with its `job.requeue` audit record, as decisions 2.3 "Requeue of a dead job" designs it:
+the page in `crates/zn-sql/src/queue/requeue.rs`, the run in `crates/zn-jobs/src/requeue.rs`, the
+dead-kind index `jobs-0005-dead-kind`, and the purge's repeated conditions.

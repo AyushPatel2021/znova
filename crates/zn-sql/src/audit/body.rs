@@ -80,10 +80,13 @@ pub enum Kind {
     SequenceExplicit,
     /// A user record made active again (`user.disable`'s other way, docs/decisions.md 7.7).
     UserEnable,
+    /// A page of dead jobs made ready again by an operator (docs/decisions.md 2.3 "Requeue of a dead
+    /// job", #660).
+    JobRequeue,
 }
 
 /// Every kind, the fixed label set of `zn_audit_writes_total{kind}` (rule 20).
-pub const KINDS: [Kind; 17] = [
+pub const KINDS: [Kind; 18] = [
     Kind::PasswordSet,
     Kind::PasswordReset,
     Kind::SessionRevoke,
@@ -101,6 +104,7 @@ pub const KINDS: [Kind; 17] = [
     Kind::AuditDrop,
     Kind::SequenceExplicit,
     Kind::UserEnable,
+    Kind::JobRequeue,
 ];
 
 impl Kind {
@@ -131,6 +135,7 @@ impl Kind {
             Self::AuditDrop => "audit.drop",
             Self::SequenceExplicit => "sequence.explicit",
             Self::UserEnable => "user.enable",
+            Self::JobRequeue => "job.requeue",
         }
     }
 }
@@ -651,6 +656,47 @@ impl Body {
         let mut detail = Map::new();
         detail.insert("keys".to_owned(), Json::from(keys));
         Self::new(Kind::SessionRevoke, actor, via, Some(&subject), detail)
+    }
+
+    // ── Dead jobs requeued | #660 ──
+
+    /// One page of dead jobs of `kind` made ready again through `via` (`job.requeue`, no actor from the
+    /// command): about the kind, with exactly the page's `ids` and how they were chosen (`scope`: by
+    /// id or by kind). Ids only: never a payload, a key or a job's last error.
+    ///
+    /// # Errors
+    /// `ZN-A562`: a kind over [`SUBJECT_CHARS_MAX`] characters or holding NUL.
+    pub fn job_requeue(
+        actor: Option<i64>,
+        via: Via,
+        kind: &str,
+        ids: &[i64],
+        scope: RequeuedBy,
+    ) -> Result<Self, AuditError> {
+        let mut detail = Map::new();
+        detail.insert("ids".to_owned(), Json::from(ids.to_vec()));
+        detail.insert("scope".to_owned(), Json::from(scope.as_str()));
+        Self::new(Kind::JobRequeue, actor, via, Some(kind), detail)
+    }
+}
+
+/// How a requeue chose its jobs ([`Body::job_requeue`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequeuedBy {
+    /// One job named by its id.
+    Id,
+    /// The jobs of one kind.
+    Kind,
+}
+
+impl RequeuedBy {
+    /// The name the record stores.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Kind => "kind",
+        }
     }
 }
 

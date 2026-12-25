@@ -1352,7 +1352,7 @@ fn a_user_disable_and_enable_name_only_the_user() {
     assert_eq!(on.kind(), Kind::UserEnable);
     assert_eq!(doc(&on)["kind"], "user.enable");
     assert_eq!(Kind::UserEnable.as_str(), "user.enable");
-    assert_eq!(KINDS.last(), Some(&Kind::UserEnable));
+    assert_eq!(KINDS[16], Kind::UserEnable);
 }
 
 #[test]
@@ -1488,4 +1488,45 @@ fn each_append_carries_its_kind_and_each_kind_its_place_in_kinds() {
     };
     assert_eq!(fixed.audit, Some(Kind::SessionRevoke));
     assert!(format!("{fixed:?}").contains("SessionRevoke"));
+}
+
+// ── Dead jobs requeued | #660 ──
+
+#[test]
+fn a_requeue_record_names_the_kind_and_its_ids_only_and_its_largest_page_fits() {
+    let body = ok(Body::job_requeue(
+        None,
+        ok(Via::cli("ops on host")),
+        "sales:sync",
+        &[4, 9],
+        RequeuedBy::Kind,
+    ));
+    assert_eq!(body.kind(), Kind::JobRequeue);
+    assert_eq!(
+        text(&body.bytes()),
+        r#"{"actor":null,"detail":{"ids":[4,9],"scope":"kind"},"kind":"job.requeue","subject":"sales:sync","via":"cli:ops on host"}"#
+    );
+    let one = ok(Body::job_requeue(
+        Some(2),
+        ok(Via::named("api")),
+        "zn.sweep",
+        &[7],
+        RequeuedBy::Id,
+    ));
+    assert_eq!(doc(&one)["detail"]["scope"], "id");
+    assert_eq!(Kind::JobRequeue.as_str(), "job.requeue");
+    assert_eq!(KINDS.last(), Some(&Kind::JobRequeue));
+    let long = "k".repeat(SUBJECT_CHARS_MAX as usize + 1);
+    assert!(Body::job_requeue(None, ok(Via::named("api")), &long, &[1], RequeuedBy::Id).is_err());
+    // The largest page (1,000 ids at the largest id), the longest via and kind: under the largest
+    // body of all, so the default limit holds it.
+    let via: String = std::iter::repeat_n('\u{1F600}', VIA_CHARS_MAX as usize - 4).collect();
+    let largest = ok(Body::job_requeue(
+        None,
+        ok(Via::cli(&via)),
+        &"k".repeat(SUBJECT_CHARS_MAX as usize),
+        &[i64::MAX; 1_000],
+        RequeuedBy::Kind,
+    ));
+    assert!(largest.bytes().len() < ROLES_BODY_MAX as usize);
 }

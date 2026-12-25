@@ -1211,6 +1211,12 @@ dead job is kept; a kept job's enqueue
 idempotency key stays taken), ZN_JOBS_SWEEP_PAGE 1000
 (100..10000; rows one sweep job deletes per
 part, a full page enqueues a follow-up);
+the requeue of dead jobs, decisions 2.3
+"Requeue of a dead job": ZN_JOBS_REQUEUE_PAGE
+500 (1..1000; dead jobs one `zn jobs requeue`
+page takes, one transaction and one audit
+record each; outside it, or its largest
+record over ZN_AUDIT_BODY_BYTES, ZN-J844);
 ZN_JOBS_PAYLOAD_BYTES 65536
 (1024..1048576; the largest job payload as
 compact JSON, ZN-J712; applied once per
