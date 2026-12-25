@@ -317,6 +317,10 @@ python3 tools/bench.py check|update|measure      instructions and heap blocks pe
                                                  valgrind vs tools/bench-baselines.json (CI perf job;
                                                  valgrind is not needed locally; ZN_BENCH_JOBS: cargo
                                                  build jobs for the bench binaries, default 2, CI 4)
+gh workflow run bench-measure.yml --ref <branch> measure a branch in CI, comparing nothing (never red on a
+                                                 count; for new or moved baselines); then gh run list
+                                                 --workflow bench-measure.yml and gh run download <id> -n
+                                                 bench-measured
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token|release, secret
                                                  keygen|set|list|delete, serve, maintain

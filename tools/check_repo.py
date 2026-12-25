@@ -280,7 +280,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_backend_signals(files, cwd) + check_bench_baselines(files, cwd)
                 + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd)
                 + check_decimal_context(files, cwd) + check_review_section(files, cwd)
-                + check_code_settings(files, cwd) + check_vue_imports(files, cwd))
+                + check_code_settings(files, cwd) + check_bench_measure(files, cwd) + check_vue_imports(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -590,8 +590,86 @@ def self_test() -> None:
     decimal_context_self_test()
     review_section_self_test()
     code_settings_self_test()
+    bench_measure_self_test()
     vue_imports_self_test()
     print("check_repo self-test passed")
+
+
+# ── Manual bench measurement | #688 #707 ──
+
+# A baseline measured by .github/workflows/bench-measure.yml is only good when that workflow builds and measures
+# as ci.yml's perf job does, so the parts that move a count are the same lines in both.
+BENCH_SETTINGS = re.compile(r"^\s*(runs-on|CARGO_INCREMENTAL|CARGO_PROFILE_\w+|CARGO_BUILD_\w+|CARGO_ENCODED_RUSTFLAGS"
+                            r"|RUSTFLAGS|RUSTC_WRAPPER|ZN_BUILD_CACHE|ZN_BENCH_JOBS):")
+
+
+def bench_parts(job: str, workflow: str) -> dict[str, list[str]]:
+    """The toolchain and valgrind steps, the cargo cache's paths and key, and the build settings of a job and
+    its workflow, comments left out."""
+    lines = [line.rstrip() for line in job.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    steps: list[list[str]] = [[]]
+    for line in lines:
+        if line.startswith("      - "):
+            steps.append([])
+        steps[-1].append(line)
+    parts = {}
+    for part, start in (("toolchain step", "      - name: toolchain"), ("valgrind step", "      - name: valgrind"),
+                        ("cargo cache step", "      - name: cargo cache (restore")):
+        found = next((s for s in steps if s and s[0].startswith(start)), [])
+        if part == "cargo cache step":
+            found = [line for line in found[1:] if not line.lstrip().startswith("restore-keys:")]
+        parts[part] = found
+    top = workflow.split("\njobs:", 1)[0]
+    parts["build settings"] = sorted(line.strip() for line in [*top.splitlines(), *lines]
+                                     if BENCH_SETTINGS.match(line))
+    return parts
+
+
+def check_bench_measure(files: list[str], cwd: Path) -> list[str]:
+    measure_path, ci_path = ".github/workflows/bench-measure.yml", ".github/workflows/ci.yml"
+    if measure_path not in files:
+        return []
+    ci, measure = read(ci_path, cwd) or "", read(measure_path, cwd) or ""
+
+    def job(text: str, name: str) -> str:
+        found = re.search(rf"^  {name}:\n((?:(?:    .*|  #.*)?\n)*)", text + "\n", re.M)
+        return found[1] if found else ""
+
+    ours, theirs = bench_parts(job(measure, "measure"), measure), bench_parts(job(ci, "perf"), ci)
+    return [f"{measure_path}: the {part} differs from the perf job's in {ci_path} (or is missing); "
+            "the two are kept the same, so the measured numbers are the ones the gate compares"
+            for part in ours if not ours[part] or ours[part] != theirs[part]]
+
+
+def bench_measure_self_test() -> None:
+    steps = ("    runs-on: ubuntu-24.04\n    steps:\n      - name: toolchain (pinned)\n        run: rustup\n"
+             "      - name: cargo cache (restore only)\n        with:\n          key: k\n          restore-keys: a\n"
+             "      # a comment\n      - name: valgrind (package)\n        run: apt\n"
+             "      - run: bench\n        env:\n          ZN_BENCH_JOBS: 4\n")
+    ci = 'env:\n  CARGO_INCREMENTAL: "0"\njobs:\n  perf:\n' + steps + "\n  # next\n  upgrade:\n    runs-on: x\n"
+    good = 'env:\n  CARGO_INCREMENTAL: "0"\njobs:\n  measure:\n' + steps.replace("restore-keys: a", "restore-keys: b")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / ".github/workflows").mkdir(parents=True)
+
+        def found(measure: str) -> list[str]:
+            (root / ".github/workflows/ci.yml").write_text(ci)
+            (root / ".github/workflows/bench-measure.yml").write_text(measure)
+            git("add", ".github", cwd=root)
+            return check_bench_measure(git("ls-files", cwd=root).splitlines(), root)
+
+        assert found(good) == [], found(good)
+        for old, new, part in (("run: rustup", "run: rustup nightly", "toolchain step"),
+                               ("run: apt", "run: apt other", "valgrind step"), ("key: k", "key: j", "cargo cache step"),
+                               ("ZN_BENCH_JOBS: 4", "ZN_BENCH_JOBS: 2", "build settings"),
+                               ('CARGO_INCREMENTAL: "0"', 'CARGO_INCREMENTAL: "1"', "build settings"),
+                               ("- name: valgrind", "- name: other", "valgrind step"),
+                               *(('CARGO_INCREMENTAL: "0"', f'CARGO_INCREMENTAL: "0"\n  {name}: x', "build settings")
+                                 for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+                                              "RUSTC_WRAPPER"))):
+            errors = found(good.replace(old, new))
+            assert len(errors) == 1 and part in errors[0], (old, errors)
 
 
 LIMIT = "a database pool without explicit limits"

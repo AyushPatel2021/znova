@@ -1055,3 +1055,69 @@ impl Handler for Held {
         })
     }
 }
+
+/// A record that asks to wait (`Failure::Later`) after its perform counts as a retry (#703, review):
+/// the record rolls back, its tries run out (`ZN-J714`), the attempt stays spent, and on the job's
+/// last attempt the lease's end buries it, so an effect is never repeated without bound.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_that_asks_to_wait_spends_its_attempt_and_is_buried_on_the_last() -> common::Result
+{
+    let t = setup().await?;
+    let units = Units::new(Plan {
+        record_later: true,
+        ..Plan::default()
+    });
+    let w = worker(&t, &units, quick())?;
+    let tx = t.db().begin(T1).await?;
+    let mut job = NewJob::new(KIND, nothing(), RunAs::Role("test:sender".into()));
+    job.max_attempts = 1;
+    let id = enqueue(&tx, &job).await?.ok_or("the key was taken")?;
+    tx.commit().await?;
+    add_units(t.owner_url(), T1, id, 1, 2).await?;
+    assert_eq!(w.pass(T1).await?.outcomes, [(id, Outcome::Abandoned)]);
+    assert_eq!(
+        units.record_calls.load(Ordering::SeqCst),
+        usize::try_from(zn_jobs::RECORD_TRIES)?
+    );
+    assert_eq!(row(t.db(), T1, id).await?, ("running".to_owned(), 1, None));
+    assert_eq!(done_units(t.db(), T1).await?, Vec::<i64>::new());
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let pass = w.pass(T1).await?;
+    assert_eq!((pass.expired, pass.outcomes.len()), (1, 0));
+    let (state, attempts, error) = row(t.db(), T1, id).await?;
+    assert_eq!((state.as_str(), attempts), ("dead", 1));
+    assert!(
+        error.as_deref().is_some_and(|e| e.starts_with("ZN-J704: ")),
+        "{error:?}"
+    );
+    assert_eq!(units.sent().len(), 2, "performed once, never repeated");
+    Ok(())
+}
+
+/// A claim that asks to wait (`Failure::Later`, #703): its transaction rolls back (no unit stays
+/// claimed), nothing is performed, and the job is `ready` again after the wait with its attempt
+/// given back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_that_asks_to_wait_claims_nothing_and_gives_its_attempt_back() -> common::Result {
+    let t = setup().await?;
+    let units = Units::new(Plan {
+        claim_later: Some(Duration::from_secs(60)),
+        ..Plan::default()
+    });
+    let w = worker(&t, &units, quick())?;
+    let id = job_with_units(&t, T1, 1, 2).await?;
+    assert_eq!(w.pass(T1).await?.outcomes, [(id, Outcome::Later)]);
+    assert_eq!(row(t.db(), T1, id).await?, ("ready".to_owned(), 0, None));
+    assert!(units.sent().is_empty(), "nothing performed");
+    assert_eq!(units.record_calls.load(Ordering::SeqCst), 0, "no record");
+    assert_eq!(
+        claimed_units(t.db(), T1, &format!("{id}-1")).await?,
+        Vec::<i64>::new(),
+        "the claim rolled back"
+    );
+    assert!(
+        w.pass(T1).await?.outcomes.is_empty(),
+        "not due for a minute"
+    );
+    Ok(())
+}

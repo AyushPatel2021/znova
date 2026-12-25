@@ -152,6 +152,8 @@ pub enum Act {
     Panic,
     /// Updates `job_run` row 1, waiting for as long as another transaction holds it.
     Locked,
+    /// Writes its run, then asks to wait this long (`Failure::Later`, #703).
+    Later(Duration),
 }
 
 /// A handler that records every run it starts and writes a `job_run` row in the job's transaction.
@@ -218,6 +220,10 @@ impl Handler for Recorder {
                 }
                 Act::Locked => {
                     touch_first_run(tx, job.tenant, job.id).await?;
+                }
+                Act::Later(wait) => {
+                    write_run(tx, job).await?;
+                    return Err(Failure::Later(wait));
                 }
             }
             Ok(())

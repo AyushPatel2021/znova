@@ -856,3 +856,129 @@ async fn a_lease_buries_at_most_its_bound_and_the_next_lease_continues() -> comm
     assert_eq!(buried, [2, 2, 1, 0]);
     Ok(())
 }
+
+/// A handler that asks to wait (`Failure::Later`, #703) rolls its work back and puts its job back
+/// `ready` the wait after the database's now with the attempt given back and no error, so a job of
+/// one attempt waits any number of times and still runs; a wait above a week (`MAX_LATER`) is a
+/// handler bug and buries the job with `ZN-J713`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_job_gives_its_attempt_back_and_a_wait_past_a_week_buries_it() -> common::Result {
+    let t = database().await?;
+    let mut once = job("waits");
+    once.max_attempts = 1;
+    let id = add(t.db(), T1, &once).await?;
+    let long = add(t.db(), T1, &job("forever")).await?;
+    let handlers = Handlers::new()
+        .with("waits", Recorder::new(Act::Later(Duration::from_secs(60))))
+        .with(
+            "forever",
+            Recorder::new(Act::Later(zn_jobs::MAX_LATER + Duration::from_secs(1))),
+        );
+    let worker = Worker::new(t.db().clone(), handlers, vec![], quick())?;
+    // An earlier failure's error: a wait keeps it.
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(&format!(
+            "UPDATE zn_job SET last_error = 'ZN-J703: earlier' WHERE id = {id}"
+        ))
+        .await?;
+    let earlier = Some("ZN-J703: earlier".to_owned());
+    assert_eq!(
+        worker.pass(T1).await?.outcomes,
+        [(id, Outcome::Later), (long, Outcome::Buried)]
+    );
+    assert_eq!(
+        row(t.db(), T1, id).await?,
+        ("ready".into(), 0, earlier.clone())
+    );
+    assert!(
+        runs(t.db(), T1).await?.is_empty(),
+        "a wait rolls its work back"
+    );
+    // Due a minute after the release (the database clock): not leased before.
+    owner
+        .script(&format!(
+            "DO $$ BEGIN IF (SELECT run_at FROM zn_job WHERE id = {id}) \
+             NOT BETWEEN now() + interval '30 seconds' AND now() + interval '60 seconds' \
+             THEN RAISE EXCEPTION 'not a minute later'; END IF; END $$"
+        ))
+        .await?;
+    assert!(worker.pass(T1).await?.outcomes.is_empty(), "not due yet");
+    // Five more waits on its only attempt: each gives the attempt back.
+    for _ in 0..5 {
+        owner
+            .script(&format!("UPDATE zn_job SET run_at = now() WHERE id = {id}"))
+            .await?;
+        assert_eq!(worker.pass(T1).await?.outcomes, [(id, Outcome::Later)]);
+        assert_eq!(
+            row(t.db(), T1, id).await?,
+            ("ready".into(), 0, earlier.clone())
+        );
+    }
+    let (state, attempts, error) = row(t.db(), T1, long).await?;
+    assert_eq!((state.as_str(), attempts), ("dead", 1));
+    assert_eq!(
+        error.as_deref(),
+        Some("ZN-J713: the handler asked to wait 604801 s, above the most of 604800 s")
+    );
+    Ok(())
+}
+
+/// A handler that asks to wait after its lease was taken from it (the token changed, as another
+/// worker's lease would): the release matches nothing and changes nothing, for a wait and for a wait
+/// past a week alike.
+struct Stolen {
+    owner_url: String,
+    wait: Duration,
+}
+
+impl zn_jobs::Handler for Stolen {
+    fn run<'a>(&'a self, job: &'a zn_jobs::Job, _tx: &'a zn_sql::Tx) -> zn_jobs::Running<'a> {
+        Box::pin(async move {
+            let owner = Admin::connect(&self.owner_url)
+                .await
+                .map_err(|e| zn_jobs::Failure::Never(e.to_string()))?;
+            owner
+                .script(&format!(
+                    "UPDATE zn_job SET lease_token = 'someone-else' WHERE id = {}",
+                    job.id
+                ))
+                .await
+                .map_err(|e| zn_jobs::Failure::Never(e.to_string()))?;
+            Err(zn_jobs::Failure::Later(self.wait))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_after_the_lease_was_lost_changes_nothing() -> common::Result {
+    let t = database().await?;
+    let waits = add(t.db(), T1, &job("waits")).await?;
+    let forever = add(t.db(), T1, &job("forever")).await?;
+    let stolen = |wait| Stolen {
+        owner_url: t.owner_url().to_owned(),
+        wait,
+    };
+    let handlers = Handlers::new()
+        .with("waits", stolen(Duration::from_secs(60)))
+        .with(
+            "forever",
+            stolen(zn_jobs::MAX_LATER + Duration::from_secs(1)),
+        );
+    let worker = Worker::new(t.db().clone(), handlers, vec![], quick())?;
+    assert_eq!(
+        worker.pass(T1).await?.outcomes,
+        [(waits, Outcome::LeaseLost), (forever, Outcome::LeaseLost)]
+    );
+    let owner = Admin::connect(t.owner_url()).await?;
+    for id in [waits, forever] {
+        assert_eq!(row(t.db(), T1, id).await?, ("running".into(), 1, None));
+        owner
+            .script(&format!(
+                "DO $$ BEGIN IF (SELECT lease_token FROM zn_job WHERE id = {id}) \
+                 IS DISTINCT FROM 'someone-else' THEN RAISE EXCEPTION 'released'; END IF; END $$"
+            ))
+            .await?;
+    }
+    Ok(())
+}
