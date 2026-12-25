@@ -12448,7 +12448,13 @@ the database would delete users when the target is deleted, past the gate, the u
 Checking that one field kind is enough, and no walk over the cascade graph is needed: a cascade removes rows of a
 table only through a cascading foreign key on that table, so every cascade path that ends in user rows ends in
 such a reference of the user model (a `children` field deletes nothing itself; its inverse is a `ref` with its
-own `on_delete`, and a link table's cascade removes link rows, never users). Likewise `login`, `active`, `roles`
+own `on_delete`, and a link table's cascade removes link rows, never users). An erasure deletes and anonymises
+outside the database's cascades, through every reference its person graph does not answer `retain` (7.11), so the
+same error refuses a reference of the principal model whose erasure fate is not `retain`: the inverse of a
+`children` field with no subject (the users would follow their parent), or one answered `delete` or `anonymise`
+(anonymising rewrites the login, which is personal). Answered `{"retain": "<reason>"}`, a user stays a child of
+another record, made through the record API as above; the fate comes from `Registry::erasure_fates`, the person
+graph's own rule, so the check and the erasure never disagree. Likewise `login`, `active`, `roles`
 and `companies` are never computed (`ZN-E183`): a recompute would change who signs in past the same three. A
 user created as another record's child meets the gate in the record API before the records the body names are
 checked, and in the writer again. Rule
@@ -12460,7 +12466,8 @@ child: refused for a caller narrowed by a rule, and an administrator's create fo
 deleted role leaves its holders' principals at once), `crates/zn-server/src/caller.rs` (the rule),
 `crates/zn-engine/tests/schedules.rs` (the warning per op, none for reading or another model or without a
 principal; the cascade error from the principal's module and from an extension, none for `restrict`,
-`set_null`, a cascade into another model or without a principal), `crates/zn-engine/tests/logic.rs` (a computed
+`set_null`, a cascade into another model or without a principal; the erasure error for an inverse without a
+subject, `delete` and `anonymise`, from an extension too, none for `retain`), `crates/zn-engine/tests/logic.rs` (a computed
 `login`, `active`, `roles` or `companies`).
 
 ### 7.10 Tenant lifecycle and feature flags: design (2026-12-21, lead under autopilot; built in its own pull requests)

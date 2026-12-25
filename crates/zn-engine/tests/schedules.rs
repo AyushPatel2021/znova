@@ -658,3 +658,87 @@ fn a_reference_on_the_user_model_never_deletes_users_by_cascade() {
                      "type": {"kind": "ref", "target": "contacts:contact", "on_delete": "cascade"}}));
     assert_eq!(findings(m), [], "no principal");
 }
+
+/// `with_people_roles()` where a company lists its users as children through `home`, a reference of
+/// `people:user` answered `subject` (none when `Json::Null`): the findings, every severity.
+fn with_user_children(subject: &Json) -> Vec<(&'static str, String, String, bool)> {
+    let mut m = with_people_roles();
+    let mut home = json!({"name": "home", "stable_id": 9, "label": "Home company",
+                          "help": "Company that lists the user",
+                          "type": {"kind": "ref", "target": "people:company", "on_delete": "set_null"}});
+    if !subject.is_null() {
+        home["subject"] = subject.clone();
+    }
+    m[0]["models"][2]["fields"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("user fields"))
+        .push(home);
+    m[0]["models"][0]["fields"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("company fields"))
+        .push(
+            json!({"name": "members", "stable_id": 9, "label": "Members", "help": "Its users",
+                     "type": {"kind": "children", "target": "people:user", "inverse": "home"}}),
+        );
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    check(&manifests)
+        .into_iter()
+        .filter(|f| f.code != code::NO_ACCESS)
+        .map(|f| (f.code, f.module.clone(), f.pointer.clone(), f.is_error()))
+        .collect()
+}
+
+/// An erasure reaching a company would delete the users it lists as children (they follow their
+/// parent) unless the inverse is answered `retain`; `delete` and `anonymise` change users too.
+#[test]
+fn an_erasure_never_deletes_or_rewrites_users_through_a_reference() {
+    let refused = |pointer: &str| {
+        vec![(
+            code::USER_CASCADE,
+            "people".to_owned(),
+            pointer.to_owned(),
+            true,
+        )]
+    };
+    assert_eq!(
+        with_user_children(&Json::Null),
+        refused("/models/2/fields/5"),
+        "children whose inverse has no subject"
+    );
+    assert_eq!(
+        with_user_children(&json!("delete")),
+        refused("/models/2/fields/5/subject"),
+        "answered delete"
+    );
+    assert_eq!(
+        with_user_children(&json!("anonymise")),
+        refused("/models/2/fields/5/subject"),
+        "answered anonymise"
+    );
+    assert_eq!(
+        with_user_children(&json!({"retain": "A user keeps their account"})),
+        [],
+        "answered retain"
+    );
+    // The inverse added by another module's extension is reported there.
+    let mut m = with_people_roles();
+    m[SALES + 1]["extensions"] = json!([{"target": "people:user", "fields": [
+        {"name": "desk", "stable_id": 1, "label": "Desk", "help": "Order the user came with",
+         "type": {"kind": "ref", "target": "sales:order", "on_delete": "set_null"}}]}]);
+    m[SALES + 1]["models"][1]["fields"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("order fields"))
+        .push(
+            json!({"name": "staff", "stable_id": 99, "label": "Staff", "help": "Its users",
+                     "type": {"kind": "children", "target": "people:user", "inverse": "desk"}}),
+        );
+    assert_eq!(
+        findings(m),
+        [(
+            code::USER_CASCADE,
+            "sales".to_owned(),
+            "/extensions/0/fields/0".to_owned()
+        )],
+        "an extension's inverse"
+    );
+}

@@ -521,8 +521,8 @@ Hardening, fifth pass (2026-12-25, #692): the query model's `Bump` raises a coun
 the same commit, the bump right after the draw and before every audit append (decisions 7.7 "Ending sessions";
 `zn-server/tests/user_disable.rs`); one account administrator rule for every account-wide gate, user creates, deletes
 and changes of roles, companies, the active marker or the login need it (`ZN-A630`, a user made as another record's
-child too), `zn check` warns at a record rule writing user records (`ZN-E520`) and refuses a cascading reference on
-the user model (`ZN-E521`) and a computed `login`, `active`, `roles` or `companies` (`ZN-E183`; decisions 7.9 "Account
+child too), `zn check` warns at a record rule writing user records (`ZN-E520`) and refuses a reference on the user
+model through which a cascade or an erasure would delete or rewrite users (`ZN-E521`) and a computed `login`, `active`, `roles` or `companies` (`ZN-E183`; decisions 7.9 "Account
 administration"; `zn-server/tests/account_admin.rs`); the principal cache follows every model a write touched, the
 company model included, after every commit attempt, and a replay of a keyed write (decisions 7.1 "Principal cache";
 `zn-server/tests/principal_cache.rs`).
