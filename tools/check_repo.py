@@ -4353,7 +4353,7 @@ def review_section_errors(text: str, name: str = "docs/status.md") -> list[str]:
     except ValueError:
         # A renamed or missing heading would turn the gate off without a word.
         return [f"{name}: no \"## System reviews\" heading, so the review log gate cannot find its section"]
-    errors, table_seen, paragraph_ok, previous_blank = [], False, True, True
+    errors, table_seen, previous_blank = [], False, True
     for n, line in enumerate(lines[start + 1:], start + 2):
         if line.startswith("## "):
             break
@@ -4361,12 +4361,11 @@ def review_section_errors(text: str, name: str = "docs/status.md") -> list[str]:
             previous_blank = True
             continue
         if line.startswith("|"):
-            table_seen, paragraph_ok, previous_blank = True, True, False
+            table_seen, previous_blank = True, False
             continue
         if previous_blank or (table_seen and lines[n - 2].startswith("|")):
             # A new paragraph: before the table it is the intro, after it only "Next review" may stand.
-            paragraph_ok = not table_seen or line.startswith("Next review:")
-            if not paragraph_ok:
+            if table_seen and not line.startswith("Next review:"):
                 errors.append(f"{name}:{n}: {REVIEW_SECTION}")
         previous_blank = False
     return errors
