@@ -61,6 +61,18 @@ pub mod code {
     /// Logged: a lease buried jobs of a kind no worker ran within the grace
     /// (`ZN_JOBS_UNHANDLED_GRACE_H`); each carries this code in its `last_error`.
     pub const UNHANDLED: &str = "ZN-J820";
+    /// A requeue by id found no dead job with that id inside the keep period for this tenant.
+    pub const REQUEUE_MISSING: &str = "ZN-J840";
+    /// A requeue names a kind no handler of this release runs: nothing is requeued.
+    pub const REQUEUE_NO_HANDLER: &str = "ZN-J841";
+    /// A dead job's principal does not fit its kind: it stays dead.
+    pub const REQUEUE_SHAPE: &str = "ZN-J842";
+    /// A requeue page met a lock wait or a deadlock on each try and rolled back whole.
+    pub const REQUEUE_LOCKED: &str = "ZN-J843";
+    /// The requeue page setting is out of range, or its largest record over the body limit.
+    pub const REQUEUE_PAGE: &str = "ZN-J844";
+    /// A requeue page's guarded update changed another number of rows than it locked.
+    pub const REQUEUE_COUNT: &str = "ZN-J845";
 }
 
 /// What can go wrong outside a job's own work.

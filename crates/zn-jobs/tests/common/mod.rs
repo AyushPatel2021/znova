@@ -299,3 +299,42 @@ impl Handler for Gauge {
 }
 
 pub mod effect;
+
+// ── a queue with the audit log | requeue of a dead job (#660) ──
+
+/// A database as [`database`] makes it, plus the tenant tables with tenants 1 and 2 and the audit
+/// log (its writer role made for this database and dropped after `test`, also when it fails), so an
+/// action that appends a record runs.
+pub async fn with_audit(test: impl AsyncFnOnce(&TestDb) -> Result) -> Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let audit = format!("{}_au", t.name());
+    owner
+        .script(&format!(
+            "CREATE ROLE \"{audit}\" NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE"
+        ))
+        .await?;
+    let ran = async {
+        let app = AppRole::new(Ident::new("zn_app")?)?;
+        for op in zn_sql::control::tenant_tables(None)? {
+            owner.script(&op.unit()).await?;
+        }
+        owner
+            .script("INSERT INTO zn_tenant (name) VALUES ('one'), ('two')")
+            .await?;
+        let role = AppRole::new(Ident::new(&audit)?)?;
+        let now = zn_sql::partition::Month::now();
+        for migration in zn_sql::audit::framework_migrations(&app, &role, now)? {
+            for op in &migration.ops {
+                owner.script(&op.unit()).await?;
+            }
+        }
+        test(&t).await
+    }
+    .await;
+    let dropped = owner
+        .script(&format!("DROP OWNED BY \"{audit}\"; DROP ROLE \"{audit}\""))
+        .await;
+    ran?;
+    Ok(dropped?)
+}

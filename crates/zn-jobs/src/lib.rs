@@ -32,6 +32,7 @@ mod error;
 mod handler;
 mod job;
 mod metrics;
+mod requeue;
 mod schedule;
 mod serve;
 mod sweep;
@@ -66,6 +67,12 @@ pub use worker::{
     Worker, code_of, digest, due_scan, effects_share,
 };
 pub use worker::{MAX_UNHANDLED_GRACE, UNHANDLED_GRACE};
+// Appended: the requeue of dead jobs (#660).
+pub use requeue::{
+    Left, MAX_REQUEUE_PAGE, MIN_REQUEUE_PAGE, REQUEUE_PAGE, REQUEUE_PAGE_VAR, REQUEUE_TRIES,
+    Requeue, RequeueError, RequeuePage, RequeueTotals, Requeued, requeue, requeue_body,
+    requeue_run,
+};
 
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";
@@ -95,6 +102,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
         FrameworkMigration {
             id: "jobs-0004-lease-kinds",
             ops: zn_sql::queue::lease_kind_indexes()?,
+        },
+        FrameworkMigration {
+            id: "jobs-0007-dead-kind",
+            ops: zn_sql::queue::dead_kind_index()?,
         },
     ])
 }
@@ -135,7 +146,8 @@ mod tests {
                 ("jobs-0001-queue", 4),
                 ("jobs-0002-lease", 2),
                 ("jobs-0003-purge", 1),
-                ("jobs-0004-lease-kinds", 2)
+                ("jobs-0004-lease-kinds", 2),
+                ("jobs-0007-dead-kind", 1)
             ])
         );
         let sql: Vec<String> = list.map_or_else(
@@ -209,6 +221,32 @@ mod tests {
                 SWEEP_KIND.to_owned(),
                 RunAs::Framework
             ))
+        );
+    }
+
+    #[test]
+    fn the_dead_kind_index_is_built_concurrently() {
+        let role = zn_sql::Ident::new("zn_app")
+            .ok()
+            .and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role name");
+        };
+        let dead: Vec<String> = framework_migrations(&role).map_or_else(
+            |_| Vec::new(),
+            |l| {
+                l[4].ops
+                    .iter()
+                    .flat_map(zn_sql::ddl::DdlOp::statements)
+                    .collect()
+            },
+        );
+        assert!(
+            dead.iter().any(|s| s.contains("CONCURRENTLY")
+                && s.contains("\"zn_job__dead_kind__ix\"")
+                && s.contains("(\"tenant_id\", \"kind\", \"id\")")
+                && s.contains("WHERE \"state\" = E'dead'")),
+            "{dead:?}"
         );
     }
 }

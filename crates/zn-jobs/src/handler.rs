@@ -14,7 +14,7 @@ use zn_sql::{Db, DbError, Tx};
 
 use crate::effect::{Effect, EffectKeyer, EffectKeys, OutcomeSink};
 use crate::error::JobsError;
-use crate::job::{FRAMEWORK_KINDS, Job};
+use crate::job::{FRAMEWORK_KINDS, Job, RunAs, refused};
 
 /// The future a handler returns.
 pub type Running<'a> = Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + 'a>>;
@@ -365,6 +365,22 @@ impl Entry {
     }
 }
 
+// ── whether a job's principal fits its kind | requeue of a dead job (#660) ──
+
+impl Handlers {
+    /// Whether a job of `kind` may run as `run_as` under these handlers, and why not (`ZN-J707`'s
+    /// reason, without the code): a caller-carrying kind runs as a user and nothing else, every other
+    /// kind as [`crate::mismatch`] says. The one check: the worker's burial and the requeue
+    /// (docs/decisions.md 2.3 "Requeue of a dead job") both call it.
+    ///
+    /// # Errors
+    /// The reason the principal does not fit the kind.
+    pub fn fits(&self, kind: &str, run_as: &RunAs) -> Result<(), String> {
+        let caller = self.entry(kind).is_some_and(|e| e.caller);
+        refused(kind, run_as, caller).map_or(Ok(()), Err)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +537,21 @@ mod tests {
         let again = h.with("zn.purge", Nothing);
         assert_eq!(again.tenant_work_kinds(), [] as [String; 0]);
         assert!(again.entry("zn.purge").is_some_and(Entry::upkeep));
+    }
+
+    #[test]
+    fn a_principal_fits_its_kind_as_the_worker_judges_it() {
+        let h = Handlers::new()
+            .with("sales:sync", Nothing)
+            .with_caller("zn.compose", Nothing);
+        let role = RunAs::Role("sales:manager".into());
+        assert_eq!(h.fits("sales:sync", &role), Ok(()));
+        assert!(h.fits("sales:sync", &RunAs::User(3)).is_err());
+        assert!(h.fits("sales:sync", &RunAs::Framework).is_err());
+        assert_eq!(h.fits("zn.compose", &RunAs::User(3)), Ok(()));
+        assert!(h.fits("zn.compose", &RunAs::Framework).is_err());
+        // A kind no handler runs is judged by its name alone, as the worker's burial judges it.
+        assert_eq!(h.fits("zn.other", &RunAs::Framework), Ok(()));
+        assert!(h.fits("zn.other", &RunAs::User(3)).is_err());
     }
 }
