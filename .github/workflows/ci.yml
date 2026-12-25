@@ -145,7 +145,6 @@ jobs:
       - run: python3 tools/upgrade_gate.py seed-check
 
   rust:
-    # The name is the required check's and stays; clippy runs in `members`, off this job's critical path (#563).
     name: fmt, clippy, test
     needs: [changes, repo]
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
@@ -227,12 +226,12 @@ jobs:
           else
             echo "${free} GB free: no removal needed"
           fi
-      # CI-2: the pinned channel with rustfmt only; rust-analyzer and rust-src stay in
+      # CI-2: the pinned channel with rustfmt and clippy only; rust-analyzer and rust-src stay in
       # rust-toolchain.toml for local use. RUSTUP_TOOLCHAIN overrides the file for every later step.
-      - name: toolchain (the pinned channel, rustfmt only)
+      - name: toolchain (the pinned channel, rustfmt and clippy only)
         run: |
           ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
-          rustup toolchain install "$ch" --profile minimal --component rustfmt
+          rustup toolchain install "$ch" --profile minimal --component rustfmt --component clippy
           echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
       - name: cargo cache (restore only here, saved on main below)
         id: cargo-cache
@@ -292,7 +291,9 @@ jobs:
       # #563: the binaries run in two groups at once, zn-server and zn-cli against the rest, each group one
       # binary at a time against its own Postgres, as `cargo test` runs them: from the package's folder, with
       # CARGO_MANIFEST_DIR. Run from the built binaries because `cargo test -p` would unify features over
-      # the chosen packages only and build them again. Doc tests are not binaries, so cargo runs them after.
+      # the chosen packages only and build them again. Clippy runs as a third group beside them, off the job's
+      # critical path (the binaries need no cargo lock, so it never waits), and stays in this required check.
+      # Doc tests are not binaries, so cargo runs them after.
       - name: run the tests
         timeout-minutes: 14
         run: |
@@ -320,10 +321,13 @@ jobs:
           server=$!
           (run_group 54318 "$RUNNER_TEMP/bins-rest.tsv" 2>&1 | sed -u 's/^/[rest] /') &
           rest=$!
+          (cargo clippy --frozen --all-targets -- -D warnings 2>&1 | sed -u 's/^/[clippy] /') &
+          clippy=$!
           failed=0
           wait "$server" || failed=1
           wait "$rest" || failed=1
-          [ "$failed" = 0 ] || { echo "a test binary failed: search this log for FAILED:"; exit 1; }
+          wait "$clippy" || { echo "FAILED: clippy"; failed=1; }
+          [ "$failed" = 0 ] || { echo "a test binary or clippy failed: search this log for FAILED:"; exit 1; }
           cargo test --frozen --doc
       # Only a push to main saves, so a pull request can never write the cache that main and later pull
       # requests restore. Saved before the disk report so a failing test run still leaves no half entry:
@@ -351,10 +355,8 @@ jobs:
         run: df -h /
 
   # Its own job beside `rust`, not one of its steps: it took about 56 s on that job's critical path (measured
-  # review of 2026-12-24). Clippy over every target runs here too, for the same reason (#563): this check must be
-  # green or skipped before a merge (CLAUDE.md), so watch it by name. It needs no Postgres, Node or pnpm, and it
-  # restores the rust job's cargo cache (the same paths and key) and never saves it: that entry holds the test
-  # build's dependencies, not clippy's, so clippy checks them anew. Not a required check yet.
+  # review of 2026-12-24). It needs no Postgres, Node or pnpm, and it restores the rust job's cargo cache
+  # (the same paths and key) and never saves it. Not a required check yet.
   # `rquickjs-sys` builds twice here: `cc`'s `parallel` feature is on across the workspace, not for zn-runtime alone.
   members:
     name: each member builds alone
@@ -362,8 +364,8 @@ jobs:
     # As `rust`: fails safe on a failed or cancelled `changes`.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
-    # 14 for the steps (room for a cold cache) and 6 for two checkouts.
-    timeout-minutes: 20
+    # 10 for the steps (room for a cold cache) and 6 for two checkouts.
+    timeout-minutes: 16
     permissions:
       contents: read
     steps:
@@ -381,10 +383,10 @@ jobs:
         timeout-minutes: 3
         with:
           persist-credentials: false
-      - name: toolchain (the pinned channel, clippy only)
+      - name: toolchain (the pinned channel, no extra components)
         run: |
           ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
-          rustup toolchain install "$ch" --profile minimal --component clippy
+          rustup toolchain install "$ch" --profile minimal
           echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
       # The older entry is allowed on `main` too: nothing is saved here, so no leftovers can pile up, and on a
       # push that changes Cargo.lock the exact entry does not exist yet while `rust` is still building it.
@@ -399,7 +401,6 @@ jobs:
           key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
       - run: cargo fetch --locked
-      - run: cargo clippy --frozen --all-targets -- -D warnings
       # Features unify across the workspace build, so a member whose library leans on a feature only another
       # member turns on builds in the workspace and fails on its own (#71 used tokio::join! with `macros` only in
       # dev-dependencies). Each member's library is checked alone.
