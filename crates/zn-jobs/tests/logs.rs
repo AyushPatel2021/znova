@@ -1,6 +1,7 @@
 //! What the worker logs (rule 19, audit2 F4 and F5), captured by a subscriber of this test binary:
-//! a module's error text never reaches the log (its code and a digest do), and a visit stuck behind a
-//! lock ends with `ZN-J709` while the loop goes on. One test, since the subscriber is process-wide.
+//! a module's error text never reaches the log (its code and a digest do), a visit stuck behind a
+//! lock ends with `ZN-J709` while the loop goes on, and a burial of jobs no worker ran names their
+//! kinds with `ZN-J820` (#598). One test, since the subscriber is process-wide.
 
 mod common;
 
@@ -215,6 +216,32 @@ async fn module_text_stays_out_of_the_log_and_a_stuck_visit_ends_with_its_code()
     assert_eq!(
         state, "done",
         "the loop went on and ran the job once the lock was gone"
+    );
+
+    // Jobs of two kinds no worker runs, past the grace: the burial's line names both kinds.
+    for kind in ["gone:b", "gone:a", "gone:a"] {
+        add(t.db(), kind).await?;
+    }
+    owner
+        .script(
+            "UPDATE zn_job SET run_at = now() - interval '2 hours' \
+             WHERE kind LIKE 'gone:%'",
+        )
+        .await?;
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", common::Recorder::new(common::Act::Succeed)),
+        vec![],
+        quick(),
+    )?;
+    assert_eq!(worker.pass(T1).await?.outcomes, [] as [(i64, Outcome); 0]);
+    let lines = logs.lines();
+    let buried: Vec<&String> = lines.iter().filter(|l| l.contains("ZN-J820")).collect();
+    assert_eq!(buried.len(), 1, "{lines:?}");
+    assert!(
+        buried[0].contains("jobs=3") && buried[0].contains("kinds=gone:a, gone:b"),
+        "{}",
+        buried[0]
     );
     Ok(())
 }

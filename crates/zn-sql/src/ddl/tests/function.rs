@@ -808,3 +808,39 @@ fn a_partial_index_may_keep_the_rows_of_several_values() {
     // No value keeps no row, never an `IN ()` Postgres refuses.
     assert!(one(&op(Vec::new())).ends_with(" WHERE false"));
 }
+
+#[test]
+fn a_partial_index_may_compare_two_columns_of_the_row() {
+    let index = Index {
+        name: id("zn_job__last_attempt__ix"),
+        table: id("zn_job"),
+        columns: vec![id("tenant_id"), id("lease_until")],
+        unique: false,
+        desc_nulls_last: Vec::new(),
+    };
+    let op = |compare| {
+        DdlOp::CreatePartialIndex(PartialIndex {
+            index: index.clone(),
+            filter: IndexFilter::EqualsAndCompare {
+                column: id("state"),
+                value: Literal::Text(text("running")),
+                left: id("attempts"),
+                compare,
+                right: id("max_attempts"),
+            },
+        })
+    };
+    let last = op(Compare::AtLeast);
+    assert_eq!(
+        one(&last),
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"zn_job__last_attempt__ix\" ON \"zn_job\" \
+         (\"tenant_id\", \"lease_until\") WHERE \"state\" = E'running' AND \"attempts\" >= \
+         \"max_attempts\""
+    );
+    assert!(!last.in_transaction());
+    assert_eq!(last.lock(), Lock::ShareUpdateExclusive);
+    assert!(
+        one(&op(Compare::Less))
+            .ends_with(" WHERE \"state\" = E'running' AND \"attempts\" < \"max_attempts\"")
+    );
+}

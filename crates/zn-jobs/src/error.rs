@@ -58,6 +58,9 @@ pub mod code {
     pub const KEY: &str = "ZN-J730";
     /// Another payload limit is already in force in this process.
     pub const PAYLOAD_SET: &str = "ZN-J731";
+    /// Logged: a lease buried jobs of a kind no worker ran within the grace
+    /// (`ZN_JOBS_UNHANDLED_GRACE_H`); each carries this code in its `last_error`.
+    pub const UNHANDLED: &str = "ZN-J820";
 }
 
 /// What can go wrong outside a job's own work.

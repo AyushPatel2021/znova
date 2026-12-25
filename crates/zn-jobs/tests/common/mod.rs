@@ -22,7 +22,7 @@ pub const T1: TenantId = TenantId(1);
 pub const T2: TenantId = TenantId(2);
 
 /// Every committed run of a job: the effect that must happen exactly once per success.
-const SETUP: &str = "CREATE TABLE job_run (id bigint GENERATED ALWAYS AS IDENTITY, \
+pub const SETUP: &str = "CREATE TABLE job_run (id bigint GENERATED ALWAYS AS IDENTITY, \
      tenant_id bigint NOT NULL, job bigint NOT NULL, PRIMARY KEY (tenant_id, id))";
 
 pub async fn database() -> Result<TestDb> {
@@ -62,6 +62,7 @@ pub fn quick() -> Config {
         metric_kinds: zn_jobs::DEFAULT_METRIC_KINDS,
         bury_page: zn_jobs::BURY_PAGE,
         sweep: zn_jobs::SweepConfig::default(),
+        unhandled_grace: zn_jobs::UNHANDLED_GRACE,
     }
 }
 

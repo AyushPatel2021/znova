@@ -33,6 +33,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Waker};
+use std::time::Instant;
 
 use tokio::task::{Id, JoinSet};
 use zn_sql::DbError;
@@ -41,7 +42,7 @@ use zn_sql::query::TenantId;
 use zn_sql::queue::Leased;
 
 use crate::error::code;
-use crate::worker::{Admit, Outcome, Worker};
+use crate::worker::{Admit, Outcome, Visit, Worker};
 
 /// Tenants asked for per due listing.
 pub const DUE_PAGE: u32 = 100;
@@ -256,6 +257,7 @@ impl Worker {
         };
         let mut served = Served::default();
         let mut down = false;
+        self.forget_barren();
         // Ready walk order: the tenants after the ready marker first, then from the start.
         let mut order = page.tenants.clone();
         let after = cursor.ready;
@@ -264,6 +266,13 @@ impl Worker {
             if fired(shutdown.as_mut()) {
                 down = true;
                 break;
+            }
+            // Its last visit found nothing to lease, bury or tick: it waits for the next poll, like a
+            // tenant served (#598). A due schedule is always ticked (decisions 7.1's invariant).
+            if d.schedules == 0 && self.is_barren(d.tenant) {
+                self.inner.metrics.skipped();
+                served.jobs.insert(d.tenant);
+                continue;
             }
             match self.visit_listed(d, running).await {
                 Visited::Served { ticked } => {
@@ -312,6 +321,7 @@ impl Worker {
         // rows it leased are always spawned.
         match self.visit(d.tenant, d.admit, slots, effects, tick).await {
             Ok(visit) => {
+                self.mark_barren(d, &visit);
                 for (row, slot) in visit.jobs {
                     let job = self
                         .clone()
@@ -414,6 +424,51 @@ async fn grace_for(running: &mut Running, effects: bool, grace: tokio::time::Ins
             Ok(Some(joined)) => running.ended(joined),
             Ok(None) | Err(_) => return,
         }
+    }
+}
+
+// ── listed tenants with nothing for this worker | lease kinds (#598) ──
+
+impl Worker {
+    /// Whether the loop skips `tenant` now: its last visit, less than a poll ago, found nothing.
+    fn is_barren(&self, tenant: TenantId) -> bool {
+        self.barren()
+            .get(&tenant)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    /// Drops the tenants whose skip has run out, so the map holds only the last poll's visits.
+    fn forget_barren(&self) {
+        let now = Instant::now();
+        self.barren().retain(|_, until| now < *until);
+    }
+
+    /// After a visit of `d`: skipped for one poll when it was listed with due jobs and leased,
+    /// buried and enqueued nothing (every due job is of a kind this worker does not run, or held by
+    /// another worker), which would otherwise visit it again on every round a job's end starts (the
+    /// review of 2026-12-25b measured 10 a second); else no longer skipped. Never skipped after a
+    /// visit short of effect slots ([`Visit::starved`]): its effect jobs may wait only for a slot,
+    /// and the round a freed slot starts must lease them. A job enqueued for it meanwhile waits at
+    /// most that poll, as after a lost wake-up.
+    fn mark_barren(&self, d: &DueTenant, visit: &Visit) {
+        let found = !visit.jobs.is_empty()
+            || !visit.effects.is_empty()
+            || visit.expired > 0
+            || visit.unhandled > 0
+            || !visit.ticked.enqueued.is_empty();
+        let mut barren = self.barren();
+        if d.ready > 0 && !found && !visit.starved {
+            barren.insert(d.tenant, Instant::now() + self.inner.config.poll);
+        } else {
+            barren.remove(&d.tenant);
+        }
+    }
+
+    fn barren(&self) -> std::sync::MutexGuard<'_, HashMap<TenantId, Instant>> {
+        self.inner
+            .barren
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

@@ -1184,7 +1184,13 @@ ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
 1..effects),
 ZN_JOBS_BURY_PAGE 1000 (1..10000; jobs
 whose lease ran out on their last attempt
-one lease buries, later leases the rest);
+one lease buries, later leases the rest;
+as many of each state for the next one),
+ZN_JOBS_UNHANDLED_GRACE_H 1 (1..720; hours
+a job of a kind no handler of the worker
+runs may stay due before a lease buries
+it, ZN-J820; above any time two releases
+with different kinds serve side by side);
 the framework sweep, decisions 2.3 "The
 session sweep": ZN_JOBS_KEEP_DONE_H 168
 (24..8760; hours a done job is kept),

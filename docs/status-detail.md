@@ -160,7 +160,7 @@ a finished item moves to `docs/status-history.md`.
     check_repo allowlist of crates and files that may use `zn_egress`, which must list zn-secret's `attach.rs`
     and zn-server's `metrics.rs`); (4) the `zn.call` and `zn.call_as` kinds
     (role-carrying framework kinds, `Handlers::with_role_effect`), the `zn_call` table, the `for_user` column
-    (framework migration `jobs-0004-call-user`, `Check::NullUnless`) with `Ctx::role_run_for`, the claim's role
+    (framework migration `jobs-0005-call-user`, `Check::NullUnless`) with `Ctx::role_run_for`, the claim's role
     check, the paged halving write-back (`Finish::Page(pages)`, the page's statement bound) and the
     `EffectHandler::buried` hook (only `queued` units end `failed`; `sending` ones go to `zn.call_settle`, then
     `unknown`; the effect bury in its own bounded transaction; `ZN-J724`, `ZN-J725`), with the budget
@@ -871,7 +871,7 @@ a finished item moves to `docs/status-history.md`.
        end-sessions`, with audit records.
     6. After 4 and 5: API keys (table, create, list, rotate, revoke, the key start of the principal read, the
        cache's key space, the per-key limiter, the credential-route refusal, the guard's key shape, the key
-       carried on enqueued jobs and reloaded at the claim, `jobs-0004-run-as-key`, announced as a shared
+       carried on enqueued jobs and reloaded at the claim, `jobs-0006-run-as-key`, announced as a shared
        contract).
 
 ## Next 30: Tenant lifecycle and feature flags

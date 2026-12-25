@@ -336,6 +336,10 @@ pub struct Config {
     /// filestore, `ZN_FILES_STORE_STEPS` must be at most half of it, so file work stuck on a stalled
     /// disk never takes the threads the rest needs (docs/decisions.md 7.8 "Limits").
     pub blocking_threads: usize,
+    /// `ZN_JOBS_UNHANDLED_GRACE_H` (1, 1 to 720 hours): how long a job of a kind the worker has no
+    /// handler for may stay due before a lease buries it (`ZN-J820`, docs/decisions.md 2.3
+    /// "Leases"); longer than two releases with different kinds ever serve side by side.
+    pub jobs_unhandled_grace: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -469,6 +473,7 @@ impl fmt::Debug for Config {
             .field("jobs_sweep", &self.jobs_sweep)
             .field("jobs_payload_bytes", &self.jobs_payload_bytes)
             .field("blocking_threads", &self.blocking_threads)
+            .field("jobs_unhandled_grace", &self.jobs_unhandled_grace)
             .finish()
     }
 }
@@ -572,11 +577,7 @@ impl Config {
             control_database_url: required("ZN_CONTROL_DATABASE_URL")?,
             app_role,
             control_role,
-            module_path: required("ZN_MODULE_PATH")?
-                .split(':')
-                .filter(|p| !p.trim().is_empty())
-                .map(PathBuf::from)
-                .collect(),
+            module_path: module_paths(&required("ZN_MODULE_PATH")?),
             // After the required connection settings, so a bare environment names those first.
             auth: auth_settings(&get, &reads)?,
             logic: logic_settings(&get)?,
@@ -617,6 +618,7 @@ impl Config {
             jobs_sweep: jobs_sweep(&get)?,
             jobs_payload_bytes: jobs_payload_bytes(&get)?,
             blocking_threads: blocking_threads(&get)?,
+            jobs_unhandled_grace: jobs_unhandled_grace(&get)?,
         };
         config.relax_fits()?;
         config.blocking_fits().map(|()| config)
@@ -2350,6 +2352,29 @@ pub fn blocking_threads(get: &impl Fn(&str) -> Option<String>) -> Result<usize, 
         number(get, "ZN_BLOCKING_THREADS", 512, 16, 65_536)?,
         "ZN_BLOCKING_THREADS",
     )
+}
+
+/// The folders of `ZN_MODULE_PATH`, `:`-separated, empty parts left out.
+fn module_paths(value: &str) -> Vec<PathBuf> {
+    value
+        .split(':')
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// `ZN_JOBS_UNHANDLED_GRACE_H`: 1 to [`zn_jobs::MAX_UNHANDLED_GRACE`] hours,
+/// [`zn_jobs::UNHANDLED_GRACE`] by default (#598).
+fn jobs_unhandled_grace(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    let hours = |d: Duration| d.as_secs() / 3600;
+    number(
+        get,
+        "ZN_JOBS_UNHANDLED_GRACE_H",
+        hours(zn_jobs::UNHANDLED_GRACE),
+        1,
+        hours(zn_jobs::MAX_UNHANDLED_GRACE),
+    )
+    .map(|h| Duration::from_secs(h * 3600))
 }
 
 #[cfg(test)]
@@ -5079,6 +5104,27 @@ mod tests {
                     .as_ref()
                     .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
                 "{var}={value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_unhandled_grace_is_a_setting_checked_at_its_limits() {
+        let grace =
+            |v: &str| with(&[("ZN_JOBS_UNHANDLED_GRACE_H", v)]).map(|c| c.jobs_unhandled_grace);
+        assert_eq!(
+            with(&[]).map(|c| c.jobs_unhandled_grace),
+            Ok(zn_jobs::UNHANDLED_GRACE)
+        );
+        assert_eq!(grace("1"), Ok(Duration::from_hours(1)));
+        assert_eq!(grace("720"), Ok(zn_jobs::MAX_UNHANDLED_GRACE));
+        for value in ["0", "721", "1.5"] {
+            let refused = grace(value).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_UNHANDLED_GRACE_H")),
+                "{value}: {refused:?}"
             );
         }
     }
