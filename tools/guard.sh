@@ -65,7 +65,19 @@ EMAIL='(?<![\w.+-])[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b'
 HISTORY_FROM=394d367cba55cb072ce76a5d09e24795eaea8623
 
 fail=0
-report() { printf 'guard: %s\n' "$1" >&2; fail=1; }
+# A refused word must not reach a public log: every line after the first that holds one (a hit, or a path holding
+# the word) is withheld, and so is one that cannot be checked.
+report() {
+  local line first=1
+  while IFS= read -r line; do
+    if [ "$first" = 1 ]; then
+      printf 'guard: %s\n' "$line" >&2; first=0; continue
+    fi
+    local rc=0; grep -P -i -q -- "$BANNED" <<<"$line" || rc=$?
+    if [ "$rc" = 1 ]; then printf '%s\n' "$line" >&2; else printf '(a hit withheld: its path holds a refused word)\n' >&2; fi
+  done <<<"$1"
+  fail=1
+}
 
 check_text() { # $1 = label, stdin = text
   local text; text="$(cat)"
@@ -103,12 +115,13 @@ check_text_file() { # $1 = file
 
 check_index() {
   local hits rc=0
-  hits="$(git grep --cached -P -i -I -n -- "$BANNED")" || rc=$?
+  hits="$(git grep --cached -P -i -I -n -- "$BANNED" | cut -d: -f1,2)" || rc=$?
   [ "$rc" -le 1 ] || report "the vocabulary check of the files could not run (git grep exit $rc)"
   [ -z "$hits" ] || report "banned legacy vocabulary in files:"$'\n'"$hits"
 
   rc=0
-  hits="$(git ls-files | grep -P -i -- "$BANNED")" || rc=$?
+  # The path is the hit, so it is named by its place in the list: `git ls-files | sed -n <N>p` shows it.
+  hits="$(git ls-files | grep -P -i -n -- "$BANNED" | cut -d: -f1 | sed 's/^/entry /; s/$/ of git ls-files/')" || rc=$?
   [ "$rc" -le 1 ] || report "the vocabulary check of the paths could not run (grep exit $rc)"
   [ -z "$hits" ] || report "banned legacy vocabulary in paths:"$'\n'"$hits"
 
@@ -123,7 +136,7 @@ check_index() {
   local rc=0
   hits="$(git grep --cached -P -n -I -e '\bv-html\b' -e '(?i)(:|v-bind:)inner-?html\b' \
     -e '(?i)(^|\s)(style|on[a-z]+)\s*=\s*["'"'"']' \
-    -e '(?i)<[a-z][^>]*\s(style|on[a-z]+)\s*=\s*[^\s"'"'"'=>]' -- '*.vue')" || rc=$?
+    -e '(?i)<[a-z][^>]*\s(style|on[a-z]+)\s*=\s*[^\s"'"'"'=>]' -- '*.vue' | cut -d: -f1,2)" || rc=$?
   [ "$rc" -le 1 ] || report "the .vue attribute check could not run (git grep exit $rc)"
   [ -z "$hits" ] || report ".vue files may not use v-html, innerHTML bindings, style=\"\" or on* attributes (CLAUDE.md rule 3):"$'\n'"$hits"
 
@@ -162,6 +175,17 @@ self_test() {
   ident_word="$(printf 'Y29udGFjdHNfcGFydG5lcg==' | base64 -d)"
   echo "x = $ident_word" > "$tmp/b.rs";            git -C "$tmp" add .; expect 1 "banned word inside an identifier"
   mkdir "$tmp/$bad_word"; touch "$tmp/$bad_word/x"; git -C "$tmp" add .; expect 1 "banned word in path"
+  # A refused word is never printed: a hit is file and line, a path is its place in the list.
+  local printed
+  echo "// $bad_word" > "$tmp/a.rs"; mkdir "$tmp/$bad_word"; echo "// $bad_word" > "$tmp/$bad_word/in.rs"
+  printf '<template><p v-html="%s"/></template>\n' "$bad_word" > "$tmp/A.vue"
+  git -C "$tmp" add .
+  printed="$(cd "$tmp" && "$guard" 2>&1)" && { echo "self-test FAILED: banned words passed" >&2; exit 1; }
+  if grep -qiF -- "$bad_word" <<<"$printed"; then echo "self-test FAILED: the guard printed a refused word" >&2; exit 1; fi
+  for want in "a.rs:1" "A.vue:1" "of git ls-files" "a hit withheld"; do
+    grep -qF -- "$want" <<<"$printed" || { echo "self-test FAILED: the report lacks: $want" >&2; exit 1; }
+  done
+  git -C "$tmp" rm -q -r --cached . >/dev/null 2>&1 || true; rm -rf "${tmp:?}"/*
   touch "$tmp/Card.vue";                            git -C "$tmp" add .; expect 0 "a .vue single file (owner, 2026-11-25)"
   printf '<template><p v-html="x"/></template>\n' > "$tmp/A.vue"; git -C "$tmp" add .; expect 1 "v-html in a .vue file"
   printf '<template><p style="color: red"/></template>\n' > "$tmp/B.vue"; git -C "$tmp" add .; expect 1 "a style attribute in a .vue file"

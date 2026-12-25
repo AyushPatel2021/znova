@@ -3792,11 +3792,11 @@ def password_literals_self_test() -> None:
 
 # A pipeline exits with its last command's status, so `cargo test | tee log` reads green when the tests fail.
 # Agents and scripts have been fooled four times. In a workflow's `run:` script and in a tracked shell script or
-# hook, a check command (cargo, pnpm, node, python, zn, a repository tool) is piped only after
-# `set -o pipefail` in the same script.
+# hook, a check command (cargo, pnpm, node, python, zn, a repository tool) or git, whose output a gate tests, is
+# piped only after `set -o pipefail` in the same script.
 CHECK_COMMAND = re.compile(r"""^\s*(?:\w+=\S*\s+)*(?:(?:env|time|nice|timeout\s+\S+|flock\s+\S+)\s+)*"""
                            r"""(?:(?:ba)?sh\s+(?:-\w+\s+)*)?"""
-                           r"""(?:(?:cargo|pnpm|node|python3?|zn)(?=\s|$)|["']?[\w$.{}/-]*tools/[\w./-]+)""")
+                           r"""(?:(?:cargo|git|pnpm|node|python3?|zn)(?=\s|$)|["']?[\w$.{}/-]*tools/[\w./-]+)""")
 PIPEFAIL = re.compile(r"(?:^|;|&&)\s*set\s[^;&|\n]*?([-+])\w*o\s+pipefail\b")
 
 
@@ -3868,13 +3868,14 @@ def unchecked_pipes_self_test() -> None:
               "      X=1 timeout 5 node a.mjs | grep y\n",
         "a.sh": 'python3 gen.py \\\n  | sort\nif ! "$root/tools/guard.sh" 2>&1 | grep -q x; then :; fi\n'
                 'out="$(cargo metadata | wc -l)"\n',
-        ".githooks/pre-push": "tools/push_crates.py |& head -1\nbash tools/guard.sh | tail\nsh -e tools/x | cat\n",
+        ".githooks/pre-push": "tools/push_crates.py |& head -1\nbash tools/guard.sh | tail\nsh -e tools/x | cat\n"
+                              "if git diff --cached --name-only | grep -q x; then :; fi\n",
     }
     good = {
         flow: "steps:\n  - run: df / | tail -1\n  - run: |\n      set -euo pipefail\n      cargo test | tee log\n"
               "  - run: cargo test || echo no\n",
         "a.sh": "# cargo test | head\nset -o pipefail\ncargo test | grep x\n",
-        ".githooks/pre-push": 'git log | tail -1\necho "cargo test | head"\necho "a; cargo test | head"\ncase x in a|b) cargo test ;; esac\n'
+        ".githooks/pre-push": 'echo git | tail -1\necho "cargo test | head"\necho "a; cargo test | head"\ncase x in a|b) cargo test ;; esac\n'
                               "cargo build >| log\n",
     }
     with tempfile.TemporaryDirectory() as tmp:
@@ -3890,7 +3891,7 @@ def unchecked_pipes_self_test() -> None:
             return check_unchecked_pipes(sorted(tree), root)
 
         at = [e.split(": ")[0] for e in found(bad)]
-        assert at == [".githooks/pre-push:1", ".githooks/pre-push:2", ".githooks/pre-push:3", f"{flow}:2", f"{flow}:5", f"{flow}:11", "a.sh:1", "a.sh:3", "a.sh:4"], at
+        assert at == [".githooks/pre-push:1", ".githooks/pre-push:2", ".githooks/pre-push:3", ".githooks/pre-push:4", f"{flow}:2", f"{flow}:5", f"{flow}:11", "a.sh:1", "a.sh:3", "a.sh:4"], at
         assert found(good) == [], found(good)
 
 

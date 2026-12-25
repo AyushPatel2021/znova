@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,15 +45,18 @@ FIXTURE = Path("spec/upgrade/fixture")
 
 # ── the trigger (decisions 5 "RO2 gate", "The trigger") ──
 
-# A change to any of these runs the gate. `check_repo.py` fails a Rust file outside them that builds
-# framework migration steps, so a new home for migrations cannot slip past the trigger.
-PATHS = (
-    "crates/zn-sql/src/**",
+# The crates whose code an upgrade runs: these and everything they depend on, read from the manifests, since the
+# planner and the install compile in names, parsers and indexes from other crates (#676).
+TRIGGER_ROOTS = ("zn-install", "zn-schema", "zn-sql")
+
+# A change to any of these runs the gate, and so does one under `src/` of a crate `dependency_closure` finds.
+# `check_repo.py` fails a Rust file outside them that builds framework migration steps, so a new home for
+# migrations cannot slip past the trigger.
+FIXED_PATHS = (
     "crates/zn-install/**",
     "crates/zn-schema/**",
     "crates/zn-server/src/migrate.rs",
     "crates/zn-auth/src/schema.rs",
-    "crates/zn-jobs/src/lib.rs",
     "crates/zn-cli/src/database.rs",
     # A crate update or a new toolchain changes what zn is built from without touching any path above.
     "Cargo.toml",
@@ -67,6 +71,35 @@ PATHS = (
     "tools/upgrade_gate.py",
     ".github/workflows/ci.yml",
 )
+
+
+def dependency_closure(roots: tuple[str, ...], root: Path) -> list[str]:
+    """`roots` and every workspace crate (a folder of `crates/`) they depend on, directly or not. Normal and build
+    dependencies, the per-target ones too; not dev-dependencies, which no upgrade runs. An unreadable manifest of a
+    root or of a crate found is an error, so the gate runs (CI) rather than being skipped."""
+    found: set[str] = set()
+    todo = list(roots)
+    while todo:
+        name = todo.pop()
+        if name in found:
+            continue
+        found.add(name)
+        manifest = tomllib.loads((root / "crates" / name / "Cargo.toml").read_text(encoding="utf-8"))
+        tables = [manifest, *manifest.get("target", {}).values()]
+        for table in tables:
+            for kind in ("dependencies", "build-dependencies"):
+                for key, spec in table.get(kind, {}).items():
+                    dep = spec.get("package", key) if isinstance(spec, dict) else key
+                    if (root / "crates" / dep / "Cargo.toml").is_file():
+                        todo.append(dep)
+    return sorted(found)
+
+
+def trigger_paths(root: Path = ROOT) -> tuple[str, ...]:
+    return FIXED_PATHS + tuple(f"crates/{name}/src/**" for name in dependency_closure(TRIGGER_ROOTS, root))
+
+
+PATHS = trigger_paths()
 
 
 def matches(path: str, pattern: str) -> bool:
@@ -1655,6 +1688,28 @@ def release_rows(before: dict, after: dict) -> tuple[list[str], list[str]]:
     return lines, []
 
 
+def closure_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        def crate(name: str, text: str) -> None:
+            (root / "crates" / name).mkdir(parents=True, exist_ok=True)
+            (root / "crates" / name / "Cargo.toml").write_text(f'[package]\nname = "{name}"\n{text}')
+
+        crate("a", '[dependencies]\nb = { path = "../b" }\nserde = "1"\n[dev-dependencies]\nd = { path = "../d" }\n')
+        crate("b", '[build-dependencies]\nrenamed = { package = "c", path = "../c" }\n')
+        crate("c", "[target.'cfg(unix)'.dependencies]\ne.workspace = true\n")
+        crate("d", "")
+        crate("e", '[dependencies]\nb = { path = "../b" }\n')
+        assert dependency_closure(("a",), root) == ["a", "b", "c", "e"], dependency_closure(("a",), root)
+        try:
+            dependency_closure(("gone",), root)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("a root without a manifest must be an error")
+
+
 def self_test() -> None:
     cut = "a" * 54 + "_0123abcd"
     built = path_index_lines({"old__x__px": "old"},
@@ -1665,6 +1720,7 @@ def self_test() -> None:
                      "  path index built: m_a__state__px on m_a, 2 row(s)",
                      "  path index built: m_b__n__px on m_b, 0 row(s)"], built
     assert path_index_lines({"a__px": "a"}, {"a__px": "a"}, {}) == ["  path index built: none"]
+    closure_self_test()
     assert triggered([]), "an empty list runs the gate"
     assert triggered(["crates/zn-sql/src/ddl.rs"])
     assert triggered(["crates/zn-install/tests/skip.rs"])
@@ -1678,6 +1734,9 @@ def self_test() -> None:
     assert not triggered(["crates/zn-server/src/records/write.rs"])
     assert not triggered(["modules/base/models/unit.ts"]), "a source change shows in dist/"
     assert not triggered(["crates/zn-sql/tests/x.rs"]), "zn-sql's own tests are not its source"
+    for compiled in ("zn-engine", "zn-logic", "zn-runtime", "zn-jobs"):
+        assert triggered([f"crates/{compiled}/src/x.rs"]), f"{compiled} is compiled into the upgrade"
+    assert triggered(["crates/zn-jobs/src/queue.rs"])
     assert outside_inputs(["packages/sdk/src/model.ts", "docs/error-codes.md", "spec/vectors/x.json"]) == []
     assert outside_inputs(["docs/status.md"]) == ["docs/status.md"]
     assert expand([{"key": "u{n}", "repeat": 2, "values": {"name": "U {n}", "x": 1}}]) == [

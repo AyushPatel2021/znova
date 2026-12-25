@@ -23,7 +23,8 @@ RULES = [
     (r"\bgit\s+add\b.*\s(-A|--all|\.|:/|\*)(\s|$)",
      "stage explicit paths (git add <path>...) and review `git status --short` first; -A/./--all once "
      "committed nested agent worktrees"),
-    (r"--no-verify\b|\bgit\s+commit\b.*\s-[a-zA-Z]*n[a-zA-Z]*(\s|$)"
+    # git accepts a shortened long option: `git am --no-v` and `git commit --no-veri` skip the hooks (#676).
+    (r"--no-v(?:e(?:r(?:i(?:f(?:y)?)?)?)?)?\b|\bgit\s+commit\b.*\s-[a-zA-Z]*n[a-zA-Z]*(\s|$)"
      r"|(?i:\bcore\.hookspath\b(?![\s=]+\.githooks(\s|$)))|\bGIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)\b",
      "never skip the hooks; fix what the guard or checks report"),
     (r"\bgit\s+push\b.*\s(-[a-zA-Z]*f[a-zA-Z]*|--force|--force-with-lease|--force-if-includes)(\s|$|=)"
@@ -108,7 +109,9 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
 
 def self_test() -> None:
     blocked = ["git add -A", "cd x && git add .", "git add --all", "git commit --no-verify -m x",
-               "git commit -n -m x", "git push --force", "git push -f origin main", "npx foo",
+               "git commit -n -m x", "git push --force",
+               "git am --no-v x.patch", "git commit --no-ve -m x", "git commit --no-ver -m x",
+               "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
                "git reset --hard HEAD~1", "git clean -fd", "gh pr merge 5", "gh pr merge 5 --squash --admin",
                "git -C . add -A", "git -C /x/y add .", "bash -c 'git add -A'", "sh -c \"git push --force\"",
@@ -131,6 +134,7 @@ def self_test() -> None:
                "bash -c 'git stash pop'", "git stash -u", "git stash --include-untracked", "git stash -k",
                "git stash drop", "git stash drop stash@{1}", "git checkout -f main", "git checkout --force x"]
     allowed = ["git add docs/status.md", "git add ./tools/guard.sh", "git commit -m 'no -n here'",
+               "git commit --no-verbose -m x", "git commit -m 'about --no-veri'",
                "git push", "git commit -m \"fix: -A and --force in text\"", "pnpm install", "cargo build", "git status --short", "echo npxs", "gh pr merge 5 --squash --delete-branch",
                "git -C /x/y log --oneline -3", "git -C . status --short", "git push -u origin feat/x",
                "git commit -m 'core.hooksPath in a message'", "git merge --no-edit origin/main",
