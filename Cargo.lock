@@ -2021,6 +2021,7 @@ dependencies = [
  "zn-engine",
  "zn-fair",
  "zn-obs",
+ "zn-secret",
  "zn-sql",
  "zn-testkit",
 ]

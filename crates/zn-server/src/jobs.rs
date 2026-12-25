@@ -64,7 +64,7 @@ pub fn schedules(registry: &Registry) -> Result<Vec<Schedule>, StartError> {
 
 /// The handler of every kind [`schedules`] enqueues (the sweep with `sweep`'s keep periods and page),
 /// with the principal reader caller-carrying
-/// kinds need ([`with_callers`]).
+/// kinds need ([`with_callers`]) and, under a ready master key, the keyed digest effect kinds need.
 #[must_use]
 pub fn handlers(state: &AppState, auth: AuthConfig, sweep: SweepConfig) -> Handlers {
     let sweep = Sweep {
@@ -81,7 +81,7 @@ pub fn handlers(state: &AppState, auth: AuthConfig, sweep: SweepConfig) -> Handl
             },
         );
     }
-    with_callers(state, handlers)
+    effect_keyed(with_callers(state, handlers), &state.keys())
 }
 
 /// The worker of `state` on `db`, its own pool of the application role (so jobs never take the
@@ -439,6 +439,30 @@ pub fn watch_depth(
             tokio::time::sleep(crate::holds::pause(every)).await;
         }
     })
+}
+
+// ── Effect keys from the master key (docs/decisions.md 2.3 "Effect jobs") ──
+
+/// `handlers` with the keyed digest of effect keys, HMAC-SHA256 under the key derived from the
+/// checked master key for [`zn_secret::Purpose::EffectKeys`], when `keys` is ready. Without a key
+/// file, or with a key that does not open its check value, none is set: a worker with an effect
+/// kind then refuses to start (`ZN-J713`), never keying effects under a key the next start would
+/// not repeat.
+#[must_use]
+fn effect_keyed(handlers: Handlers, keys: &zn_secret::Keys) -> Handlers {
+    let Ok(master) = keys.master() else {
+        return handlers;
+    };
+    match master.keyed(zn_secret::Purpose::EffectKeys) {
+        Ok(keyed) => handlers.with_effect_keys(move |message: &[u8]| keyed.digest(message)),
+        Err(e) => {
+            tracing::warn!(
+                code = e.code(),
+                "the effect key was not derived: effect kinds stay off"
+            );
+            handlers
+        }
+    }
 }
 
 #[cfg(test)]

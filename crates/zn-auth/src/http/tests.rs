@@ -68,13 +68,14 @@ fn error_bodies_are_flat_json() -> Result<(), zn_sql::DbError> {
         assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(body_json(r).await.get("fix").is_none());
 
+        // Whole seconds rounded up: a client waiting 1 s would be refused again.
         let r = error_response(&AuthError::TooManyAttempts {
             retry_after: Duration::from_millis(1500),
         });
         assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(
             r.headers().get(RETRY_AFTER).map(HeaderValue::as_bytes),
-            Some(&b"1"[..])
+            Some(&b"2"[..])
         );
 
         let r = error_response(&AuthError::NotSignedIn);

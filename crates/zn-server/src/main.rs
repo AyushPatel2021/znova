@@ -45,6 +45,7 @@ fn main() -> ExitCode {
 fn run(config: zn_server::config::Config) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .max_blocking_threads(config.blocking_threads)
         .build()
     {
         Ok(r) => r,

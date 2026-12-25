@@ -68,6 +68,7 @@ fn api(e: &FilesError) -> ApiError {
         FilesError::NotConfigured
         | FilesError::Busy { .. }
         | FilesError::SpoolFull
+        | FilesError::Steps { .. }
         | FilesError::Store(_) => StatusCode::SERVICE_UNAVAILABLE,
         FilesError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         FilesError::TypeNotAllowed { .. } | FilesError::Extension { .. } | FilesError::Encoded => {
@@ -82,7 +83,7 @@ fn api(e: &FilesError) -> ApiError {
             StatusCode::INTERNAL_SERVER_ERROR
         }
         FilesError::Db(db) => return ApiError::db(db),
-        FilesError::Spool(_) | FilesError::Raced => {
+        FilesError::Spool(_) | FilesError::Raced | FilesError::MixedTenants => {
             return ApiError::internal(&format!("upload: {e}"));
         }
     };

@@ -159,6 +159,14 @@ Next review: due by 2027-01-08, or after 15 more pull requests merged after this
 new builders start. Kind: measured (the kinds take turns; 2026-12-25 was read-only); it also
 re-checks the open items of the reviews before it.
 
+Hardening, third pass (2026-12-25, #638): effect keys are `zn-` and a keyed digest under a key
+derived from the master key (`zn_secret::keyed`, decisions 7.6 "Derived keys"; the server's worker sets it from a ready
+master key, `ZN-J713` without one). Every blocking file step holds a permit of `ZN_FILES_STORE_STEPS` and its tenant's share until its thread
+is done (`zn_files::Steps`, `503 ZN-F250`), and the blocking pool is `ZN_BLOCKING_THREADS`, file work at most half of it.
+A signed-in user sets at most `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` passwords (`zn_auth::actors`, `429 ZN-A504`, counted in
+`zn_auth_password_set_refusals_total`).
+Tests: `zn-secret` `keyed` (a known answer), `zn-jobs/tests/effects.rs`, `zn-files` `steps` and `store/tests.rs`, `zn-server/tests/passwords.rs`, `secrets.rs`.
+
 ## Routines
 
 Rules: CLAUDE.md, "Routines". The lead updates the last done and next due columns.

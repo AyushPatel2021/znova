@@ -13,6 +13,9 @@
 //!    passes with it in place.
 //! 4. The key state is a gauge on the operator listener: `zn_secret_key{state}` is 1 for `absent`
 //!    before the check, then `ready` or `wrong`, and 0 for the others.
+//! 5. The job worker's effect keys come from the checked master key (docs/decisions.md 2.3 "Effect
+//!    jobs"): a worker with an effect kind starts under a ready key and is refused (`ZN-J713`)
+//!    before the check, without a key file and under a wrong key.
 mod common;
 
 use std::collections::HashMap;
@@ -301,6 +304,90 @@ fn the_check_migration_upgrades_the_release_before_it_with_a_check_stored() -> R
             Vec::<&str>::new(),
             "a second run applies nothing"
         );
+        Ok(())
+    })?
+}
+
+// ── Effect keys from the master key (docs/decisions.md 2.3 "Effect jobs") ──
+
+/// An effect kind that performs nothing: only its registration matters here.
+struct Idle;
+
+impl zn_jobs::EffectHandler for Idle {
+    type Claim = ();
+    type Outcome = ();
+
+    fn claim<'a>(
+        &'a self,
+        _job: &'a zn_jobs::Job,
+        _tx: &'a zn_sql::Tx,
+    ) -> zn_jobs::Claiming<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn perform<'a>(
+        &'a self,
+        _job: &'a zn_jobs::Job,
+        _claim: &'a (),
+        _keys: zn_jobs::EffectKeys,
+        _soft_deadline: std::time::Instant,
+        _sink: &'a zn_jobs::OutcomeSink<()>,
+    ) -> zn_jobs::Performing<'a> {
+        Box::pin(async {})
+    }
+
+    fn record<'a>(
+        &'a self,
+        _job: &'a zn_jobs::Job,
+        _claim: &'a (),
+        _outcomes: &'a [()],
+        _tx: &'a zn_sql::Tx,
+    ) -> zn_jobs::Recording<'a> {
+        Box::pin(async { Ok(zn_jobs::Finish::Done) })
+    }
+}
+
+/// A worker of `s`'s handlers plus one effect kind: `Ok` once it would start, else the code.
+async fn effect_worker(s: &Server) -> Result<std::result::Result<(), String>> {
+    let handlers = zn_server::jobs::handlers(
+        &s.state,
+        zn_auth::AuthConfig::default(),
+        zn_jobs::SweepConfig::default(),
+    )
+    .with_effect("zn.test.idle", Idle);
+    let db = zn_sql::Db::connect(&zn_sql::DbConfig::jobs(s.db.app_url(), 3)).await?;
+    let config = zn_jobs::Config {
+        per_tenant: Some(1),
+        ..common::jobs::quick()
+    };
+    let started = zn_jobs::Worker::new(db, handlers, Vec::new(), config);
+    Ok(started.map(drop).map_err(|e| e.code().to_owned()))
+}
+
+#[test]
+fn effect_kinds_start_only_under_a_ready_master_key() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let lists = zn_server::migrate::lists(&config(&s)?)?;
+        zn_server::migrate::run(s.db.owner_url(), &lists).await?;
+        let control = Control::connect(&control_url(&s.db)?).await?;
+        let refused = Err(zn_jobs::code::EFFECT_MISUSE.to_owned());
+        // Before the start's check, which is also the state without a key file: refused.
+        assert_eq!(effect_worker(&s).await?, refused);
+        let dir = Scratch::new("effects")?;
+        let first = dir.0.join("first.key");
+        let second = dir.0.join("second.key");
+        zn_secret::keygen(&first)?;
+        zn_secret::keygen(&second)?;
+        let ready = start(&settings(Some(first)), &control).await?;
+        s.state.set_keys(ready);
+        assert_eq!(effect_worker(&s).await?, Ok(()));
+        // Another server given a key that does not open the stored check: refused.
+        let wrong = start(&settings(Some(second)), &control).await?;
+        assert_eq!(wrong.state(), "wrong");
+        let w = Server::new().await?;
+        w.state.set_keys(wrong);
+        assert_eq!(effect_worker(&w).await?, refused);
         Ok(())
     })?
 }

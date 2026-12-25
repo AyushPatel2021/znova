@@ -220,6 +220,7 @@ async fn a_worker_with_both_kinds_sends_one_lease_statement() -> common::Result 
     let t = database().await?;
     let units = common::effect::Units::new(common::effect::Plan::default());
     let handlers = Handlers::new()
+        .with_effect_keys(common::effect::keyer())
         .with("work", Recorder::new(Act::Succeed))
         .with_effect("test:send", units);
     let worker = Worker::new(t.db().clone(), handlers, vec![], quick())?;
@@ -237,7 +238,9 @@ async fn every_effect_kind_has_a_budget_and_keeps_it_at_one_unit_and_at_a_hundre
     let t = database().await?;
     common::effect::units_table(t.owner_url()).await?;
     let units = common::effect::Units::new(common::effect::Plan::default());
-    let handlers = Handlers::new().with_effect("test:send", units);
+    let handlers = Handlers::new()
+        .with_effect_keys(common::effect::keyer())
+        .with_effect("test:send", units);
     let worker = Worker::new(t.db().clone(), handlers.clone(), vec![], quick())?;
     // Warm the statement caches.
     worker.pass(T1).await?;

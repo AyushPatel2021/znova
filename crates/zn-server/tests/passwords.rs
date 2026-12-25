@@ -436,3 +436,104 @@ fn leaks_sha1(logged: &str, value: &str) -> bool {
     let upper = hex_sha1(value);
     logged.contains(&upper) || logged.contains(&upper.to_lowercase())
 }
+
+// ── password sets per signed-in user | docs/decisions.md 7.9 "Password sets per user" ──
+
+/// A password set of `target` as `cookie`: the status, the `Retry-After` header and the body.
+async fn set_target(
+    s: &Server,
+    cookie: &str,
+    target: i64,
+    value: &str,
+) -> Result<(StatusCode, Option<String>, Json)> {
+    let body = json!({ "password": value });
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{USER}/{target}/password"))
+        .header(header::HOST, ACME)
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, cookie)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))?;
+    let addr: SocketAddr = "192.0.2.10:50000".parse()?;
+    req.extensions_mut().insert(ConnectInfo(addr));
+    let (status, headers, answer) = s.send(req).await?;
+    let retry = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    Ok((status, retry, answer))
+}
+
+#[test]
+fn a_user_past_their_password_sets_is_refused_before_any_check_whoever_the_target() -> Result {
+    capture();
+    zn_sql::block_on(async {
+        let (s, auth) = shop_breached(zn_auth::BreachedFile::Off).await?;
+        let allowed = auth.config().password_sets_per_actor.burst;
+        assert_eq!(allowed, 30, "the default allowance");
+        // An operator's sets (no actor) are not counted.
+        let mia_value = phrase("mia-sets");
+        for _ in 0..2 {
+            auth.set_password(
+                s.acme,
+                3,
+                "mia@example.org",
+                &mia_value,
+                false,
+                &common::by()?,
+            )
+            .await?;
+        }
+        let mia = sign_in(&s, "mia@example.org", &mia_value).await?;
+        // Each set takes from the allowance before its checks: a too-short value is refused after
+        // it counted, without a hash, so the allowance is spent quickly.
+        for n in 0..allowed {
+            let (status, retry, body) = set_target(&s, &mia, 1, "x").await?;
+            assert_eq!(
+                (status, &body["code"], retry),
+                (StatusCode::UNPROCESSABLE_ENTITY, &json!("ZN-A509"), None),
+                "set {n}: {body}"
+            );
+        }
+        credential(&s, false).await?;
+        // At the limit: a clean value is refused the same way for another user and for her own
+        // record, with the code a sign-in past its limit answers, and nothing is set.
+        for target in [1, 3] {
+            let (status, retry, body) = set_target(&s, &mia, target, &phrase("clean")).await?;
+            assert_eq!(
+                (status, &body["code"]),
+                (StatusCode::TOO_MANY_REQUESTS, &json!("ZN-A504")),
+                "target {target}: {body}"
+            );
+            let secs: u64 = retry.as_deref().ok_or("no Retry-After")?.parse()?;
+            assert!((1..=2).contains(&secs), "{secs}");
+            assert!(
+                body["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("password changes")),
+                "{body}"
+            );
+        }
+        credential(&s, false).await?;
+        // Each refusal is logged with integers and its code only.
+        let logged = log_text();
+        assert!(
+            logged.contains("a password set was refused") && logged.contains("ZN-A504"),
+            "{logged}"
+        );
+        assert!(!logged.contains(&phrase("clean")));
+        // The operator still sets: the allowance is the signed-in user's alone.
+        auth.set_password(
+            s.acme,
+            1,
+            "alice@example.org",
+            &phrase("operator"),
+            false,
+            &common::by()?,
+        )
+        .await?;
+        credential(&s, true).await?;
+        Ok(())
+    })?
+}

@@ -1290,13 +1290,24 @@ only wake a worker sooner.
   the handler's, under its claim token: the handler's own claim expiry (mail's `claim_until`) lets
   a later claim take them again (review of #58; tested: a failed record on the last attempt
   leaves the units claimed and not done). Every unit has a stable effect key
-  (`EffectKeys::key(unit)`: tenant, job id and the unit's own identity, its row id or its index in
-  the job's full unit list fixed at enqueue, never its position in a claim, which after partial
-  progress would hand a later unit an earlier unit's key; review of #58), which the handler passes
-  to the receiver's own deduplication (an idempotency header, a fixed Message-ID), so a re-run
+  (`EffectKeys::key(unit)`, made of the tenant, the job id and the unit's own identity, its row id or
+  its index in the job's full unit list fixed at enqueue, never its position in a claim, which after
+  partial progress would hand a later unit an earlier unit's key; review of #58), which the handler
+  passes to the receiver's own deduplication (an idempotency header, a fixed Message-ID), so a re-run
   never acts twice where the receiver deduplicates (lead, 2026-12-12; tested: a re-run after
   `ZN-J714`, after a crash and after partial progress hands each unit its own key, and a re-sent
-  unit the same key).
+  unit the same key). A key leaves the process, so it shows nothing of what it is made of: `zn-` and
+  32 hex digits (128 bits) of the host's keyed digest of the three as fixed-width numbers
+  (`Handlers::with_effect_keys`; the server's is HMAC-SHA256 under the derived key
+  `zn-jobs/effect-key/v1`, 7.6 "Derived keys"), never a tenant id, a job id or a count a receiver
+  could read, and the worker refuses effect kinds without a key source (`ZN-J713`). The server's job
+  worker takes its keyer from the checked master key (`zn_server::jobs::handlers`): with no key file, or a
+  key that does not open its check value, it sets none, so a worker with an effect kind refuses to start
+  rather than key effects under a key the next start would not repeat (tested at the server: ready
+  starts, absent and wrong refuse). A restarted
+  server reads the same key file, so a re-run keeps its keys (tested across a worker restart). No key
+  of the earlier form was ever handed to a receiver: no effect kind is shipped and no running server
+  starts a worker yet, so nothing in flight needed carrying over (lead, 2026-12-25).
   `Finish::Done` completes the job; `Finish::Later(wait)` puts it back `ready` `wait` after the
   record transaction's now (the database clock, no skew) and gives back the attempt its lease took
   (`zn_sql::queue::later`: `attempts - 1`), so a rate limit, an open breaker or deferred units wait
@@ -1802,8 +1813,8 @@ only wake a worker sooner.
   - *Two keys.* The queue key (`(tenant_id, idempotency_key)` of `zn_job`, so one action never enqueues
     twice) and the receiver key, what the other side deduplicates on: always `SHA-256` of the tenant
     id, the call id and the action's `key`, or `EffectKeys::key(unit)` in its place when there is no
-    `key`, length-prefixed and hex-encoded (rev14c). Nothing raw is ever sent: neither the `key` nor
-    the fallback, whose text `zn-{tenant}-{job}-{unit}` would tell the receiver our tenant and job ids.
+    `key`, length-prefixed and hex-encoded (rev14c). Nothing raw is ever sent: never the `key`, and the
+    fallback is itself a keyed digest that shows no tenant or job id (2.3 "Effect jobs").
     Reason: record ids are not promised distinct across tenants (today one identity sequence per table hands
     out distinct ids, 7.1 "Record ids across tenants"), so `register:${inv.id}` alone could collide at one
     receiver. The key is the same on every re-run; a manual "try again" (an action the module offers)
@@ -9941,6 +9952,15 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   key is held in a type with a hand-written `Debug` (section 7.5), and a label names its purpose and version,
   so no two uses share a key. A master key rotation derives under the current and the accepted key, so links
   verify under either until the old key is dropped.
+  Built first for effect keys (2026-12-25, 2.3 "Effect jobs"), with two choices made then:
+  `MasterKey::keyed(Purpose)` gives a `Keyed`, an aws-lc-rs HMAC key whose `digest` is HMAC-SHA256 under it,
+  rather than 32 raw bytes, so a derived key's bytes never leave zn-secret either; and `Purpose` is a closed
+  list, each with one label that is never changed or reused (`zn-jobs/effect-key/v1` first; the files' links
+  add theirs). The master key's 32 random bytes are the pseudorandom key itself, so there is no extract
+  step; a known-answer test computed apart from the code pins the derivation and the label. Effect keys
+  follow the master key, so a job re-run after phase (c) of a rotation hands its remaining units new keys,
+  which a deduplicating receiver takes as new: the rotation build keeps the old key's effect keyer for jobs
+  that first ran under it, or holds phase (c) until none is unfinished (recorded for it).
 ### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
 
 Rule 19 asks every admin action to leave an audit record. Today only the hold release has one
@@ -11129,7 +11149,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   attached or uploaded to (two statuses by design: `404` for an upload, `422` for an attach, one code so both
   read as the same refusal); F247 SVG cannot be sanitised; F248 stored object unlike its metadata; F249 a files rate limit passed
   (bad links from one network, or a tenant's upload requests or bytes per minute; the message names the
-  setting).
+  setting). Added later: F250 no blocking file step free (2026-12-25, "File steps hold a permit to the end").
 - **Type from the content.** Our own sniffing table in `zn-files` (magic numbers and structure, a few hundred
   lines with a fixture per type; the `infer` crate was weighed and is not needed for an allowlist this short):
   PNG, JPEG, GIF, WebP, PDF, the zip family told apart by their entries (`[Content_Types].xml` for the office
@@ -11429,7 +11449,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     timeout, the minimum rate over a 30 s window and the size limits; holding a request slot for minutes would
     starve short requests. It still goes through tenant resolution, admission (held and suspended tenants) and
     the principal like every route.
-  - *Codes.* The refusals are `ZN-F230`-`ZN-F249`; a malformed query is the record API's `ZN-H402` (pointer
+  - *Codes.* The refusals are `ZN-F230`-`ZN-F250`; a malformed query is the record API's `ZN-H402` (pointer
     `?<key>`), an unreadable body `ZN-H400`. An unknown model or field, a field that is not a writable stored
     `file` field, and a model the caller cannot read and create or update are one answer, `404 ZN-F246`, before
     the body is read (rule 9).
@@ -11438,6 +11458,21 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     each store call within `ZN_FILES_STORE_TIMEOUT_MS` (`503 ZN-F244`). A local store call runs on the
     blocking pool, which cannot cancel it: past its timeout the upload answers and gives back its slot while
     the thread finishes the `fsync` or link on its own.
+  - *File steps hold a permit to the end* (2026-12-25, rule 18). Every blocking file step (each local store
+    call, each chunk read, each spool write and the sniff) first takes a permit of `ZN_FILES_STORE_STEPS` 64
+    (1 to 4096) and of its tenant's `ZN_FILES_STORE_STEPS_PER_TENANT` 16 (1 to `ZN_FILES_STORE_STEPS`)
+    (`zn_files::Steps`, on `zn-fair`), waiting at most half of `ZN_FILES_STORE_TIMEOUT_MS`, else `503 ZN-F250`
+    with `Retry-After` and nothing run. The permit moves into the blocking thread and comes back only when the
+    step ends, so steps that outlive their callers on a stalled disk pile up to the permits, never to the
+    blocking pool, and one tenant's stuck steps never take another's share. The pool itself is a setting,
+    `ZN_BLOCKING_THREADS` 512 (16 to 65536, the runtime's own default; both binaries read it before they build
+    their runtime), and with a filestore `ZN_FILES_STORE_STEPS` must be at most half of it (`ZN-H430` at
+    start): password hashing (its own `zn-fair` share), sandbox builds and name lookups keep the other half.
+    Uploads do not count apart: an upload holds a thread only inside one of these steps. Spool writes run as
+    these steps, awaited one at a time, never through a writer that goes on writing after its owner is
+    dropped, so every write is inside the bound. Metrics: the pool
+    `files_steps`. Design toolkit (section 12): bulkhead (the file work's half of the pool and a share per
+    tenant), timeouts (the permit wait under the store timeout), fair share; no cache, queue or retry added.
   - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
     its driver (step 5). A breaker for the store (open after repeated `ZN-F244`, so uploads fail fast while the
     store is down) comes with the S3 driver and its egress breaker (step 5). The spool directory of an
@@ -11948,6 +11983,17 @@ builder before it merges, like the `RoleSet` contract.
   - *Build memory* is about 42 bytes per entry of the largest shard (keys, mixed hashes and peel order 25;
     1.13 slots per key at 15 bytes each), so about 176 MB at the default `--shard-entries`; computed from the
     layout, not measured.
+- *Password sets per user* (2026-12-25, lead under autopilot). A set costs a breached-list lookup and an
+  Argon2id hash, so it is limited per actor as well as by the tenant's hashing share (rule 19: an expensive
+  operation is limited per actor), and no one user holds that share for the rest of the tenant. Each `(tenant, actor)` gets a token bucket (`zn_auth::actors`, the sign-in limiter's `Buckets`):
+  `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` (30, 1 to 60,000; burst and refill per minute) taken before anything of
+  the set is checked, read or hashed, whatever the target and the channel. Past it the set answers `429
+  ZN-A504` with `Retry-After`, the code a sign-in past its limit answers (the client handles one refusal, with
+  its own text), is logged like every refusal and is counted in `zn_auth_password_set_refusals_total` (rule 20).
+  A refusal takes no token. An operator's command (no actor)
+  is not counted. The map is bounded by `ZN_AUTH_PASSWORD_SET_ACTORS` (10,000, 4 to 1,000,000), least
+  recently used evicted. Per process, like the sign-in limiter: tenant-affine routing keeps a tenant's actors
+  on one instance in the common case. No statement more.
 
 **Limits, all named** (rule 18; planned settings, listed in section 7 of `docs/structure.md` by the PR that adds
 each): `ZN_AUTH_LIST_PAGE` (50), `ZN_AUTH_LIST_PAGE_MAX` (500, 1 to 10,000), `ZN_API_KEY_MAX_DAYS` (365, 1 to

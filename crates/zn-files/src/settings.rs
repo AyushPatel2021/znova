@@ -65,6 +65,12 @@ pub struct Settings {
     /// `ZN_FILES_UNUSED_GRACE_S` (86,400 s, 3,600 s to 30 days): how long an upload may be attached
     /// to a record; collection takes a file no record references only after this and an hour more.
     pub unused_grace: Duration,
+    /// `ZN_FILES_STORE_STEPS` (64, 1 to 4,096): blocking file steps at once in this process (store
+    /// calls, chunk reads, spool writes, sniffs), each holding its permit until its thread is done
+    /// (`crate::steps`); with `ZN_FILES_UPLOADS` at most half the server's `ZN_BLOCKING_THREADS`.
+    pub store_steps: u32,
+    /// `ZN_FILES_STORE_STEPS_PER_TENANT` (16, 1 to `ZN_FILES_STORE_STEPS`): one tenant's share.
+    pub store_steps_per_tenant: u32,
 }
 
 impl Default for Settings {
@@ -87,6 +93,8 @@ impl Default for Settings {
             image_pixels: 64_000_000,
             image_side: 32_768,
             unused_grace: Duration::from_hours(24),
+            store_steps: 64,
+            store_steps_per_tenant: 16,
         }
     }
 }
@@ -166,6 +174,7 @@ impl Settings {
             d.uploads_per_tenant.min(uploads),
             uploads,
         )?;
+        let (store_steps, store_steps_per_tenant) = steps(&get, &d)?;
         let spool_bytes = number(
             &get,
             "ZN_FILES_SPOOL_BYTES",
@@ -245,6 +254,8 @@ impl Settings {
                 3_600,
                 2_592_000,
             )?),
+            store_steps,
+            store_steps_per_tenant,
         };
         settings.consistent()?;
         Ok(settings)
@@ -318,6 +329,19 @@ fn store_kind(get: &impl Fn(&str) -> Option<String>) -> Result<Option<StoreKind>
     }
 }
 
+/// `ZN_FILES_STORE_STEPS` and `ZN_FILES_STORE_STEPS_PER_TENANT` (at most the first; its default
+/// lowered to it).
+fn steps(get: &impl Fn(&str) -> Option<String>, d: &Settings) -> Result<(u32, u32), FilesError> {
+    let total = count(get, "ZN_FILES_STORE_STEPS", d.store_steps, 4096)?;
+    let per_tenant = count(
+        get,
+        "ZN_FILES_STORE_STEPS_PER_TENANT",
+        d.store_steps_per_tenant.min(total),
+        total,
+    )?;
+    Ok((total, per_tenant))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -363,6 +387,7 @@ mod tests {
         assert_eq!(s.name_bytes, 255);
         assert_eq!((s.image_pixels, s.image_side), (64_000_000, 32_768));
         assert_eq!(s.unused_grace, Duration::from_hours(24));
+        assert_eq!((s.store_steps, s.store_steps_per_tenant), (64, 16));
         assert_eq!(s.spool_permits(), (4096, 1024));
         assert!(s.consistent().is_ok());
     }
@@ -400,7 +425,7 @@ mod tests {
             ("ZN_FILES_UPLOAD_MIN_RATE", "1024"),
             ("ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE", "1099511627776"),
         ];
-        let cases: [(&str, u64, u64); 14] = [
+        let cases: [(&str, u64, u64); 16] = [
             ("ZN_FILES_UPLOADS", 1, 4096),
             ("ZN_FILES_UPLOADS_PER_TENANT", 1, 32),
             ("ZN_FILES_SPOOL_BYTES", 64 << 20, 16 << 40),
@@ -415,6 +440,8 @@ mod tests {
             ("ZN_FILES_UPLOAD_MIN_RATE", 1024, 1 << 30),
             ("ZN_FILES_UPLOAD_TIMEOUT_MS", 10_000, 86_400_000),
             ("ZN_FILES_UNUSED_GRACE_S", 3_600, 2_592_000),
+            ("ZN_FILES_STORE_STEPS", 1, 4096),
+            ("ZN_FILES_STORE_STEPS_PER_TENANT", 1, 64),
         ];
         let small = ("ZN_FILES_MAX_BYTES", "1024");
         for (var, min, max) in cases {
@@ -459,6 +486,16 @@ mod tests {
             ])
             .starts_with("ZN_FILES_UPLOADS_PER_TENANT")
         );
+        assert!(
+            refused(&[
+                ("ZN_FILES_STORE_STEPS", "4"),
+                ("ZN_FILES_STORE_STEPS_PER_TENANT", "5")
+            ])
+            .starts_with("ZN_FILES_STORE_STEPS_PER_TENANT")
+        );
+        // A smaller whole lowers the default share with it.
+        let few = with(&[("ZN_FILES_STORE_STEPS", "4")]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((few.store_steps, few.store_steps_per_tenant), (4, 4));
         assert!(
             refused(&[
                 ("ZN_FILES_SPOOL_BYTES", "134217728"),

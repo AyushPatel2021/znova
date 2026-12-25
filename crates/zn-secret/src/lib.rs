@@ -9,6 +9,7 @@
 //! egress does at send time ([`attach`]).
 //!
 //! - [`keys`]: the key file, [`keys::keygen`], the [`keys::Wrapper`] trait and the data keys.
+//! - [`keyed`]: the derived keys, one per purpose, and their keyed digests.
 //! - [`store`]: set, list and delete a tenant's secrets, and the start's key check ([`store::Keys`]).
 //! - [`limits`]: the settings (`ZN_KEY_FILE`, `ZN_KEY_VERSION`, `ZN_SECRET_*`).
 //!
@@ -24,6 +25,7 @@
 pub mod binding;
 pub mod cipher;
 pub mod error;
+pub mod keyed;
 pub mod keys;
 pub mod limits;
 pub mod rules;
@@ -35,6 +37,7 @@ pub mod checked;
 
 pub use cipher::Plain;
 pub use error::SecretError;
+pub use keyed::{Keyed, Purpose};
 pub use keys::{DataKey, MasterKey, Wrapper, keygen};
 pub use limits::{Limits, Settings, Version};
 pub use rules::{Name, Origin, Origins, Uses};

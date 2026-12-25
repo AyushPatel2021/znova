@@ -12,6 +12,11 @@ struct Dirs {
     root: PathBuf,
 }
 
+fn steps(total: u32, per_tenant: u32, wait: Duration) -> Steps {
+    let fair = zn_fair::Fair::new(total, per_tenant).unwrap_or_else(|e| panic!("{e}"));
+    Steps::new(fair, wait)
+}
+
 impl Dirs {
     fn new(name: &str) -> Self {
         let root =
@@ -21,7 +26,11 @@ impl Dirs {
     }
 
     fn store(&self) -> Store {
-        let local = Local::open(&self.root.join("files"), &self.root.join("spool"))
+        self.store_under(steps(64, 16, WAIT))
+    }
+
+    fn store_under(&self, steps: Steps) -> Store {
+        let local = Local::open(&self.root.join("files"), &self.root.join("spool"), steps)
             .unwrap_or_else(|e| panic!("{e}"));
         Store::Local(local)
     }
@@ -312,7 +321,7 @@ fn the_store_and_the_spool_must_share_a_filesystem() {
         return;
     }
     let differ = device(&other).ok() != device(&dirs.root).ok();
-    let refused = Local::open(&dirs.root.join("files"), &other);
+    let refused = Local::open(&dirs.root.join("files"), &other, steps(1, 1, WAIT));
     if differ {
         assert!(
             matches!(&refused, Err(FilesError::Setting { var: "ZN_FILES_DIR", reason }) if reason.contains("another filesystem")),
@@ -322,7 +331,7 @@ fn the_store_and_the_spool_must_share_a_filesystem() {
     let _ = std::fs::remove_dir_all(&other);
     // A store directory that cannot be made.
     let file = dirs.spooled("plain", b"x");
-    let refused = Local::open(&file, &dirs.root.join("spool"));
+    let refused = Local::open(&file, &dirs.root.join("spool"), steps(1, 1, WAIT));
     assert!(
         matches!(
             refused,
@@ -370,7 +379,8 @@ fn an_existing_store_directory_open_to_others_is_made_private() {
 fn a_store_step_that_panics_answers_fixed_text() {
     let canary = format!("canary-store-{}-bearer", std::process::id());
     let payload = canary.clone();
-    let failed = rt().block_on(blocking(move || -> Result<(), FilesError> {
+    let under = steps(1, 1, WAIT);
+    let failed = rt().block_on(under.run(T1, move || -> Result<(), FilesError> {
         assert!(payload.is_empty(), "a store step broke holding {payload}");
         Ok(())
     }));
@@ -380,4 +390,104 @@ fn a_store_step_that_panics_answers_fixed_text() {
     let shown = format!("{e} {e:?}");
     assert!(shown.contains("the task panicked"), "{shown}");
     assert!(!shown.contains(&canary), "{shown}");
+}
+
+// ── every store call is a file step of its key's tenant ──
+
+#[test]
+fn a_store_call_without_a_free_step_is_refused_and_touches_nothing() {
+    let dirs = Dirs::new("steps");
+    let fair = zn_fair::Fair::new(2, 1).unwrap_or_else(|e| panic!("{e}"));
+    let store = dirs.store_under(Steps::new(fair.clone(), Duration::ZERO));
+    let src = dirs.spooled("a", b"bytes");
+    let sha = [0; 32];
+    let source = || Source {
+        path: &src,
+        len: 5,
+        sha256: &sha,
+    };
+    rt().block_on(async {
+        // T1 holds its one step (a stalled call): its next call is refused, T2's still runs.
+        let held = fair.try_acquire(&T1, 1).unwrap_or_else(|b| panic!("{b:?}"));
+        let refused = store.put(Key::new(T1, BlobId(1)), source(), WAIT).await;
+        assert!(
+            matches!(refused, Err(FilesError::Steps { tenant: true })),
+            "{refused:?}"
+        );
+        let looked = store.head(Key::new(T1, BlobId(1)), WAIT).await;
+        assert!(
+            matches!(looked, Err(FilesError::Steps { tenant: true })),
+            "{looked:?}"
+        );
+        assert!(
+            !dirs.root.join("files/t/1").exists(),
+            "a refused put made nothing"
+        );
+        let other = store.put(Key::new(T2, BlobId(1)), source(), WAIT).await;
+        assert!(other.is_ok(), "{other:?}");
+        // Both steps held: every tenant is refused, a chunk read too.
+        let mut stream = store
+            .get(Key::new(T2, BlobId(1)), None, WAIT)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let held2 = fair.try_acquire(&T2, 1).unwrap_or_else(|b| panic!("{b:?}"));
+        let chunk = stream.chunk().await;
+        assert!(
+            matches!(chunk, Err(FilesError::Steps { tenant: true })),
+            "{chunk:?}"
+        );
+        let listed = store.list(TenantId(3), BlobId(0), 10, WAIT).await;
+        assert!(
+            matches!(listed, Err(FilesError::Steps { tenant: false })),
+            "{listed:?}"
+        );
+        drop((held, held2));
+        assert_eq!(
+            stream.chunk().await.ok().flatten().as_deref(),
+            Some(&b"bytes"[..])
+        );
+        // Deleting nothing takes no step.
+        assert!(store.delete(&[], WAIT).await.is_ok());
+    });
+}
+
+#[test]
+fn a_delete_naming_two_tenants_is_refused_and_deletes_nothing() {
+    let dirs = Dirs::new("mixed");
+    let store = dirs.store();
+    rt().block_on(async {
+        let sha = [0; 32];
+        let src = dirs.spooled("x", b"x");
+        for key in [Key::new(T1, BlobId(1)), Key::new(T2, BlobId(1))] {
+            let source = Source {
+                path: &src,
+                len: 1,
+                sha256: &sha,
+            };
+            store
+                .put(key, source, WAIT)
+                .await
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        // Each step runs under one tenant's share: a batch of two tenants is a caller's bug.
+        let mixed = [Key::new(T1, BlobId(1)), Key::new(T2, BlobId(1))];
+        let refused = store.delete(&mixed, WAIT).await;
+        assert!(
+            matches!(refused, Err(FilesError::MixedTenants)),
+            "{refused:?}"
+        );
+        for key in mixed {
+            let held = store.head(key, WAIT).await.ok().flatten();
+            assert!(held.is_some(), "{key} is still held");
+        }
+        // One tenant's keys still delete.
+        store
+            .delete(&[Key::new(T2, BlobId(1))], WAIT)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            store.head(Key::new(T2, BlobId(1)), WAIT).await.ok(),
+            Some(None)
+        );
+    });
 }
