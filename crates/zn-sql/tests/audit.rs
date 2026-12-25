@@ -18,7 +18,9 @@
 //! 7. the migration copies every released hold into its tenant's chain, characters past ASCII
 //!    escaped, and makes every tenant's head; a second head run changes nothing;
 //! 8. an append rides its action's wave (one statement more, no round trip more) and a
-//!    verification of one page and of three pages sends a pinned count.
+//!    verification of one page and of three pages sends a pinned count;
+//! 9. a record counts in `Db::audit_writes` once its transaction committed, never rolled back,
+//!    dropped or failed (#618).
 //!
 //! Each test makes its own audit role, named after its database (roles are cluster-wide), and drops
 //! it at the end.
@@ -1703,6 +1705,105 @@ async fn a_page_with_its_count_counts_once_not_once_per_row() -> Result {
             .audit_page(ONE, &audit::Filter::default(), None, 10, Some(100))
             .await?;
         assert_eq!(page.count.map(|c| (c.n, c.capped)), Some((12, false)));
+        Ok(())
+    })
+    .await
+}
+
+// ── Records counted once committed | #618 ──
+
+/// `Db::audit_writes` (`zn_audit_writes_total{kind}`) counts a record once its transaction
+/// committed: in one wave with its `COMMIT`, or sent with `Tx::send` and committed by
+/// `Tx::commit` or `Tx::finish`. A record rolled back (`Tx::rollback`, `End::Rollback`, a dropped
+/// transaction), in a failed wave, or in a transaction a later wave failed never counts.
+#[tokio::test]
+async fn a_record_counts_once_its_transaction_commits() -> Result {
+    with_log("", async |log| {
+        let db = log.t.db();
+        let body = record("ops")?;
+        let one = |tenant: TenantId| -> Result<Wave<'static>> {
+            let mut wave = Wave::new();
+            wave.push(Item::Fixed(audit::append(
+                tenant,
+                &body,
+                BodyLimit::default(),
+            )?));
+            Ok(wave)
+        };
+        let count = || db.audit_writes().get(Kind::SessionRevoke);
+        let opening = zn_sql::Opening::default;
+        assert_eq!(count(), 0);
+
+        db.write(ONE, opening(), one(ONE)?, End::Commit).await?;
+        assert_eq!(count(), 1, "one wave with its COMMIT");
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        tx.send(one(ONE)?).await?;
+        assert_eq!(count(), 1, "nothing before the COMMIT");
+        tx.commit().await?;
+        assert_eq!(count(), 3, "sent, then Tx::commit");
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        tx.finish(one(ONE)?, End::Commit).await?;
+        assert_eq!(count(), 5, "sent, then Tx::finish with one more");
+
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        tx.rollback().await?;
+        db.write(ONE, opening(), one(ONE)?, End::Rollback).await?;
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        tx.finish(Wave::new(), End::Rollback).await?;
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        drop(tx);
+        assert_eq!(count(), 5, "rolled back or dropped");
+
+        // A later wave fails (a table that does not exist): the transaction is aborted and its
+        // kept record never counts, whichever way it ends.
+        let missing = || -> Result<Wave<'static>> {
+            let t = id("zn_no_such_table");
+            let mut wave = Wave::new();
+            wave.push(Item::Select(zn_sql::query::Select {
+                tenant: ONE,
+                from: zn_sql::query::TableRef {
+                    table: t.clone(),
+                    alias: t.clone(),
+                },
+                columns: vec![zn_sql::query::Col {
+                    alias: t,
+                    column: id("seq"),
+                }],
+                filter: zn_sql::query::Cond::True,
+                order: Vec::new(),
+                limit: Some(1),
+                offset: None,
+            }));
+            Ok(wave)
+        };
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        assert!(tx.send(missing()?).await.is_err());
+        assert!(tx.commit().await.is_err());
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        assert!(tx.finish(missing()?, End::Commit).await.is_err());
+        // A failed wave of its own: tenant 2 without its head refuses the append.
+        log.superuser()
+            .await?
+            .execute("DELETE FROM zn_audit_head WHERE tenant_id = 2", &[])
+            .await?;
+        assert!(
+            db.write(TWO, opening(), one(TWO)?, End::Commit)
+                .await
+                .is_err()
+        );
+        assert_eq!(count(), 5, "failed");
+        assert_eq!(
+            db.audit_writes().iter().map(|(_, n)| n).sum::<u64>(),
+            5,
+            "no other kind"
+        );
+        let n: i64 = log
+            .superuser()
+            .await?
+            .query_one("SELECT count(*) FROM zn_audit", &[])
+            .await?
+            .get(0);
+        assert_eq!(n, 5, "the counts are the committed rows");
         Ok(())
     })
     .await

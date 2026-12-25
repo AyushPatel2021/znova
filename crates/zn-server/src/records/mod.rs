@@ -76,6 +76,12 @@ use crate::state::AppState;
 pub const DEFAULT_LIMIT: u32 = 80;
 /// Most ids one request may list (`read`, a `ref_many` value).
 pub const MAX_IDS: usize = 1000;
+// A role list of a user write is at most `MAX_IDS` ids, and the audit body limit's default is sized
+// for that many (#631): raising this past it must raise `ROLE_IDS_MAX` too.
+const _: () = assert!(
+    MAX_IDS <= zn_sql::audit::ROLE_IDS_MAX as usize,
+    "raise zn_sql::audit::ROLE_IDS_MAX, which sizes ZN_AUDIT_BODY_BYTES' default"
+);
 /// Counts stop here unless the caller asks for an exact count (`docs/decisions.md` section 3).
 pub const COUNT_CAP: u32 = 10_000;
 /// `related_limit` of a read of many records (`search`, `read`) that sets none: related rows per

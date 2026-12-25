@@ -494,6 +494,7 @@ pub(super) fn page_statement(
         },
         rows: true,
         what: "audit verify page",
+        audit: None,
     }
 }
 

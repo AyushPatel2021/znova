@@ -383,33 +383,59 @@ async fn insert_credential(
     Ok(())
 }
 
-/// Bumps the auth epoch of `user`, ending every session; `false` when the user has no credential.
+/// Bumps the auth epoch of `user`, ending every session, and appends its `session.revoke` record
+/// (`record`) in the same commit: the credential read, then one round trip (the update, a guard
+/// that the credential holds the new epoch, the record and `COMMIT`; decisions 7.7). `false`, with
+/// nothing written, when the user has no credential or it went between the read and the write.
 pub(crate) async fn revoke_sessions(
     db: &Db,
     n: &Names,
     tenant: TenantId,
     user: i64,
     now: Micros,
+    record: Fixed,
 ) -> Result<bool, AuthError> {
     let Some(cred) = credential_by_user(db, n, tenant, user).await? else {
         return Ok(false);
     };
-    let changed = update_credential(
-        db,
-        n,
+    let epoch = next_epoch(cred.auth_epoch, now);
+    let update = Update {
         tenant,
-        cred.id,
-        vec![
-            (
-                n.auth_epoch.clone(),
-                Some(Value::Int(next_epoch(cred.auth_epoch, now))),
-            ),
-            (n.updated_at.clone(), Some(ts(now))),
-        ],
-        eq(&n.c, &n.user, Value::Int(user)),
-    )
-    .await?;
-    Ok(changed == 1)
+        from: credentials(n),
+        columns: vec![n.auth_epoch.clone(), n.updated_at.clone()],
+        computed: Vec::new(),
+        rows: vec![(cred.id, vec![Some(Value::Int(epoch)), Some(ts(now))])],
+        filter: eq(&n.c, &n.user, Value::Int(user)),
+        old: Vec::new(),
+    };
+    // A credential deleted since the read matches no row: the guard rolls the record back with it.
+    let landed = Guard {
+        tenant,
+        checks: vec![Check {
+            verdict: Verdict::Missing,
+            op: 0,
+            rows: Probe::Absent {
+                from: credentials(n),
+                ids: vec![cred.id],
+                ok: eq(&n.c, &n.auth_epoch, Value::Int(epoch)),
+            },
+        }],
+    };
+    let mut wave = Wave::new();
+    wave.push(Item::Update(update));
+    let guard = wave.push(Item::Guard(landed));
+    let at = wave.push(Item::Fixed(record));
+    match db
+        .write(tenant, Opening::default(), wave, End::Commit)
+        .await
+    {
+        Ok(answers) => {
+            audit::appended(answers.get(at)).map_err(AuthError::Audit)?;
+            Ok(true)
+        }
+        Err(e) if e.at == Some(guard) && matches!(e.error, DbError::Verdict { .. }) => Ok(false),
+        Err(e) => Err(write_error(e)),
+    }
 }
 
 // ── who sets a password | hardening ──

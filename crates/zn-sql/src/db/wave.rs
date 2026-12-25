@@ -27,12 +27,14 @@ use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::task::Poll;
 
 use tokio_postgres::Client;
 
 use super::tx::{self, Pending, Verb};
 use super::{Db, Leased, Opening, ReadRows, Row, Tx, decode_row, read, text_params};
+use crate::audit::{KINDS, Kind};
 use crate::error::DbError;
 use crate::meter;
 use crate::param::texts;
@@ -185,6 +187,14 @@ impl Item {
             Self::Fixed(q) => q.statement.clone(),
         })
     }
+
+    /// The kind of audit record it appends, if it is an audit append.
+    fn audit(&self) -> Option<Kind> {
+        match self {
+            Self::Fixed(q) => q.audit,
+            _ => None,
+        }
+    }
 }
 
 /// How a wave's transaction ends.
@@ -312,6 +322,25 @@ pub struct WaveStats {
     pub unknown: u64,
 }
 
+/// The audit records a pool's transactions committed, by [`Kind`] ([`Db::audit_writes`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuditWriteStats {
+    written: [u64; KINDS.len()],
+}
+
+impl AuditWriteStats {
+    /// The records of `kind` committed.
+    #[must_use]
+    pub fn get(&self, kind: Kind) -> u64 {
+        self.written.get(kind.place()).copied().unwrap_or(0)
+    }
+
+    /// Every kind with its count, in [`KINDS`] order (kinds with none included).
+    pub fn iter(&self) -> impl Iterator<Item = (Kind, u64)> + '_ {
+        KINDS.iter().map(|k| (*k, self.get(*k)))
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Counters {
     waves: AtomicU64,
@@ -320,6 +349,8 @@ pub(super) struct Counters {
     failed: AtomicU64,
     verdicts: AtomicU64,
     unknown: AtomicU64,
+    /// Audit records committed, by [`Kind`] (its place in [`KINDS`]).
+    audits: [AtomicU64; KINDS.len()],
 }
 
 impl Counters {
@@ -358,6 +389,22 @@ impl Counters {
             failed: get(&self.failed),
             verdicts: get(&self.verdicts),
             unknown: get(&self.unknown),
+        }
+    }
+
+    fn audited(&self, kinds: impl IntoIterator<Item = Kind>) {
+        for kind in kinds {
+            if let Some(n) = self.audits.get(kind.place()) {
+                n.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn audit_snapshot(&self) -> AuditWriteStats {
+        AuditWriteStats {
+            written: std::array::from_fn(|i| {
+                self.audits.get(i).map_or(0, |n| n.load(Ordering::Relaxed))
+            }),
         }
     }
 }
@@ -547,6 +594,7 @@ impl Tx {
         self.lane
             .waves
             .ended(judged.result.as_ref().map_err(|f| &f.error), end);
+        self.tally(items, &judged.result, end);
         if let Err(f) = &judged.result {
             // Counts a statement or lock timeout of the lane.
             let _ = self.lane.seen(Err::<(), _>(f.error.error.clone()));
@@ -617,6 +665,37 @@ impl Tx {
         let judged = self.run(None, &wave.items, &statements, Some(end)).await;
         self.release(judged.gone);
         judged.result.map_err(|f| f.error)
+    }
+
+    /// Keeps the audit records of a wave that answered until its transaction commits, then counts
+    /// them with the ones kept before ([`Db::audit_writes`]); a failed or rolled-back transaction
+    /// counts none. A wave whose `COMMIT` succeeded but whose answer could not be decoded
+    /// ([`Outcome::Committed`]) committed its records, so they count.
+    fn tally(&self, items: &[Item], result: &Result<Answers, Failed>, end: Option<End>) {
+        let committed = match result {
+            Ok(_) => end == Some(End::Commit),
+            Err(f) => f.error.outcome == Outcome::Committed,
+        };
+        let wave = items.iter().filter_map(Item::audit);
+        let mut kept = self.audits.lock().unwrap_or_else(PoisonError::into_inner);
+        if committed {
+            self.lane.waves.audited(kept.drain(..).chain(wave));
+        } else if result.is_err() || end.is_some() {
+            kept.clear();
+        } else {
+            kept.extend(wave);
+        }
+    }
+
+    /// Counts the audit records kept by this transaction's waves once its `COMMIT` succeeded
+    /// (`committed`), or forgets them ([`Tx::commit`], [`Tx::rollback`]).
+    pub(super) fn settle_audits(&self, committed: bool) {
+        let mut kept = self.audits.lock().unwrap_or_else(PoisonError::into_inner);
+        if committed {
+            self.lane.waves.audited(kept.drain(..));
+        } else {
+            kept.clear();
+        }
     }
 }
 
@@ -830,6 +909,7 @@ impl Db {
             tenant,
             failed: AtomicBool::new(false),
             savepoints: AtomicUsize::new(0),
+            audits: Mutex::new(Vec::new()),
             _share: share,
         };
         let judged = tx.run(Some(&begin), &wave.items, &statements, end).await;
@@ -842,8 +922,17 @@ impl Db {
         drop(tx.client.take());
         tx.client = Some(tx.lane.connection().await.map_err(WaveError::before)?);
         tx.failed.store(false, Ordering::Release);
+        tx.settle_audits(false);
         let judged = tx.run(Some(&begin), &wave.items, &statements, end).await;
         Ok((tx, judged))
+    }
+
+    /// The audit records this pool's transactions committed, by kind: `zn_audit_writes_total`
+    /// (docs/decisions.md 7.7 "Metrics"). Counted where every append goes through, the wave, once
+    /// its `COMMIT` succeeded, so no writer can forget it and a rolled-back record never counts.
+    #[must_use]
+    pub fn audit_writes(&self) -> AuditWriteStats {
+        self.inner.write.waves.audit_snapshot()
     }
 }
 
@@ -858,6 +947,9 @@ pub struct Fixed {
     pub(crate) rows: bool,
     /// Its kind, for logs.
     pub(crate) what: &'static str,
+    /// The kind of audit record it appends ([`crate::audit::append`]), counted once its
+    /// transaction commits ([`Db::audit_writes`]).
+    pub(crate) audit: Option<Kind>,
 }
 
 impl std::fmt::Debug for Fixed {
@@ -866,6 +958,7 @@ impl std::fmt::Debug for Fixed {
             .field("what", &self.what)
             .field("tenant", &self.tenant)
             .field("rows", &self.rows)
+            .field("audit", &self.audit)
             .field("params", &self.statement.params.len())
             .finish_non_exhaustive()
     }

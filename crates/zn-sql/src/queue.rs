@@ -723,6 +723,7 @@ pub fn lease_item(tenant: TenantId, ask: &Ask<'_>) -> Fixed {
         statement: lease_statement(tenant, ask),
         rows: true,
         what: "job lease",
+        audit: None,
     }
 }
 
@@ -808,6 +809,7 @@ pub fn release_item(tenant: TenantId, id: i64, token: &str, how: &Release<'_>) -
         statement: release_statement(tenant, id, token, how),
         rows: false,
         what: "job release",
+        audit: None,
     }
 }
 
@@ -839,6 +841,7 @@ pub fn complete_held(tenant: TenantId, id: i64, token: &str) -> Fixed {
         statement,
         rows: true,
         what: "job completion",
+        audit: None,
     }
 }
 
