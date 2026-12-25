@@ -652,6 +652,7 @@ async fn two_tenants_with_identical_ids_touch_only_their_own_rows() -> Result {
         count: Some(10),
         names: zn_sql::query::Names::default(),
         keyset: None,
+        arms: Vec::new(),
     });
     let recompute = Item::Recompute(Recompute {
         tenant: TenantId(1),
