@@ -266,28 +266,10 @@ impl<'a> Writer<'a> {
             return Ok(Vec::new());
         }
         self.entering(model, None)?;
-        let mut rows: Vec<NewRow> = Vec::with_capacity(drafts.len());
-        for draft in &drafts {
-            let mut row = NewRow {
-                values: draft.values.clone(),
-                links: draft
-                    .links
-                    .iter()
-                    .map(|(f, t)| (f.name.clone(), t.clone()))
-                    .collect(),
-            };
-            for f in model.fields() {
-                if let (Some(default), None, true) = (&f.default, &f.compute, f.column().is_some())
-                    && !row.values.contains_key(&f.name)
-                {
-                    let value = from_json(f, default, "").map_err(|e| {
-                        ApiError::internal(&format!("default of {}: {e:?}", f.name))
-                    })?;
-                    row.values.insert(f.name.clone(), value);
-                }
-            }
-            rows.push(row);
-        }
+        let mut rows = drafts
+            .iter()
+            .map(|d| drafted(model, d))
+            .collect::<Result<Vec<NewRow>, ApiError>>()?;
         let create = Create {
             tx: self.tx,
             registry: self.state.registry(),
@@ -410,16 +392,7 @@ impl<'a> Writer<'a> {
             links: link_sets,
             ..
         } = changes;
-        columns.extend([
-            ident("version")?,
-            ident("updated_at")?,
-            ident("updated_by")?,
-        ]);
-        values.extend([
-            Some(Value::Int(current + 1)),
-            Some(Value::Timestamp(clock::instant(SystemTime::now()))),
-            self.caller.user.map(Value::Int),
-        ]);
+        bumped(&mut columns, &mut values, current, self.caller.user)?;
         let same_version = Cond::Cmp {
             col: sys("version")?,
             op: CmpOp::Eq,
@@ -1964,6 +1937,51 @@ impl Writer<'_> {
 /// A row count as the meter counts it.
 fn wide(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+// ── Parts of create and update, kept apart so each stays readable ──
+
+/// The row of `draft` to create in `model`: its values, its links, and the literal default of
+/// every stored field without a compute that it does not give.
+fn drafted(model: &Model, draft: &Draft<'_>) -> Result<NewRow, ApiError> {
+    let mut row = NewRow {
+        values: draft.values.clone(),
+        links: draft
+            .links
+            .iter()
+            .map(|(f, t)| (f.name.clone(), t.clone()))
+            .collect(),
+    };
+    for f in model.fields() {
+        if let (Some(default), None, true) = (&f.default, &f.compute, f.column().is_some())
+            && !row.values.contains_key(&f.name)
+        {
+            let value = from_json(f, default, "")
+                .map_err(|e| ApiError::internal(&format!("default of {}: {e:?}", f.name)))?;
+            row.values.insert(f.name.clone(), value);
+        }
+    }
+    Ok(row)
+}
+
+/// What every update sets besides its changes: the version after `current`, the time, the user.
+fn bumped(
+    columns: &mut Vec<Ident>,
+    values: &mut Vec<Option<Value>>,
+    current: i64,
+    user: Option<i64>,
+) -> Result<(), ApiError> {
+    columns.extend([
+        ident("version")?,
+        ident("updated_at")?,
+        ident("updated_by")?,
+    ]);
+    values.extend([
+        Some(Value::Int(current + 1)),
+        Some(Value::Timestamp(clock::instant(SystemTime::now()))),
+        user.map(Value::Int),
+    ]);
+    Ok(())
 }
 
 #[cfg(test)]

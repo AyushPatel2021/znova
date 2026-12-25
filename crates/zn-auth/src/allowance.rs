@@ -410,23 +410,21 @@ impl State {
                         .map(|(_, t)| TenantId(*t))
                         .find(|t| self.tenants.get(t).and_then(Tenant::larger).is_some())
                 });
-            match victim.and_then(|v| Some((v, self.tenants.get(&v)?.larger()?))) {
-                Some((v, larger)) => {
-                    self.evict(v, larger, hasher, now);
-                }
-                None => {
-                    // Only ledgers are left (each refills within a period): the largest holder's
-                    // ledger goes, so admission still never refuses for room.
-                    let Some(&(_, v)) = self.holders.iter().next_back() else {
-                        return;
-                    };
-                    let v = TenantId(v);
-                    self.change(v, |t| {
-                        if t.portal.ledger.take().is_none() {
-                            t.staff.ledger = None;
-                        }
-                    });
-                }
+            if let Some((v, larger)) =
+                victim.and_then(|v| Some((v, self.tenants.get(&v)?.larger()?)))
+            {
+                self.evict(v, larger, hasher, now);
+            } else {
+                // Only ledgers are left (each refills within a period): the largest holder's
+                // ledger goes, so admission still never refuses for room.
+                let Some(&(_, v)) = self.holders.iter().next_back() else {
+                    return;
+                };
+                self.change(TenantId(v), |t| {
+                    if t.portal.ledger.take().is_none() {
+                        t.staff.ledger = None;
+                    }
+                });
             }
         }
     }

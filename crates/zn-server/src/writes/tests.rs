@@ -136,8 +136,7 @@ fn exempt_bills_stand_only_in_the_listed_files() {
     for path in files {
         let rel = path
             .strip_prefix(root)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
+            .map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned());
         if rel.ends_with("/tests.rs") || rel.contains("/tests/") {
             continue;
         }
@@ -285,9 +284,7 @@ async fn a_panicking_handler_still_settles_its_bill() {
     let handler = post(|meter: MeterRef| async move {
         let held = meter.reserve(250);
         meter.answer(held, 250);
-        if meter.rows() > 0 {
-            panic!("a handler bug after its writes");
-        }
+        assert!(meter.rows() == 0, "a handler bug after its writes");
         "never"
     });
     let app = app(&w, handler, true);

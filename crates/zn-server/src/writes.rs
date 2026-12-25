@@ -339,7 +339,7 @@ pub struct Meter {
 }
 
 /// Rows reserved for one statement, until its answer replaces them ([`Meter::answer`]).
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[must_use = "replace the reserve with the answer's rows, or leave it charged"]
 pub struct Reserved(u64);
 
@@ -389,12 +389,17 @@ impl<S: Send + Sync> FromRequestParts<S> for MeterRef {
 
     /// The meter [`layer`] put on a write route; none is a route the layer does not cover, a
     /// framework bug (`500`), never a write without its bill.
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
-        parts
-            .extensions
-            .get::<MeterRef>()
-            .cloned()
-            .ok_or_else(|| ApiError::internal("a write route without its bill"))
+    fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> impl Future<Output = Result<Self, ApiError>> + Send {
+        std::future::ready(
+            parts
+                .extensions
+                .get::<MeterRef>()
+                .cloned()
+                .ok_or_else(|| ApiError::internal("a write route without its bill")),
+        )
     }
 }
 

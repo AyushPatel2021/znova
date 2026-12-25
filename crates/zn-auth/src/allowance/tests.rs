@@ -430,3 +430,28 @@ fn a_poisoned_lock_still_counts() {
     assert!(a.settle(T, U, Lane::Interactive, 1, now).abs() < 1e-9);
     assert!(a.take(T, U, Lane::Interactive, 1, now).is_err());
 }
+
+#[test]
+fn with_only_ledgers_left_the_largest_holders_ledger_makes_room() {
+    let a = Allowance::new(AllowanceSettings {
+        principals: 4,
+        tenant_staff: 4,
+        tenant_portal: 4,
+        ..settings(60)
+    });
+    let now = Instant::now();
+    {
+        let mut s = a.lock();
+        for t in [T, V] {
+            s.change(t, |t| {
+                t.staff.ledger = Some(Box::new(Ledger::new(now)));
+                t.portal.ledger = Some(Box::new(Ledger::new(now)));
+            });
+        }
+        assert_eq!((s.entries, s.stats.ledgers), (4, 4));
+    }
+    // A third tenant's first principal: no bucket anywhere to evict, so a ledger goes.
+    assert_eq!(a.take(TenantId(3), U, Lane::Interactive, 1, now), Ok(()));
+    let s = a.stats();
+    assert_eq!((a.entries(), s.ledgers, s.staff), (4, 3, 1));
+}
