@@ -54,8 +54,7 @@ RULES = [
 ]
 
 SEGMENTS = re.compile(r"&&|\|\||;|\||\n")
-# Quoted text (commit messages, echo arguments) is data, not flags.
-QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+# Quoted text (commit messages, echo arguments) and comments are data, not flags: `quote_spans` finds them.
 # A quoted word that is a whole option is still the option (`git commit "--no-verify"`), unlike quoted text; an
 # option's value stays data. `$'...'` and `$"..."` are quotes too.
 QUOTED_OPTION = re.compile(r"(?<![^\s;&|(])\$?([\"'])(-{1,2}[\w-]+)(=(?:(?!\1).)*)?\1(?![^\s;&|)])")
@@ -105,7 +104,7 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
         if reason:
             return reason
     # A `git` inside quoted text is data (a message naming an alias).
-    quoted = [q.span() for q in QUOTED.finditer(command)]
+    quoted = [(start, end) for start, end, _ in quote_spans(command)]
     for alias in ALIAS.finditer(command):
         if any(a < alias.start() < b for a, b in quoted):
             continue
@@ -118,7 +117,7 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
         reason = verdict(inner[1] if inner[1] is not None else inner[2])
         if reason:
             return reason
-    return segment_reason(QUOTED.sub("''", QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command)))
+    return segment_reason(blank_quoted(QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command)))
 
 
 def segment_reason(text: str) -> str | None:
@@ -165,6 +164,13 @@ def self_test() -> None:
                "git commit $'--no-verify' -m x", 'git commit $"--no-verify" -m x', "git commit $'-n' -m x",
                "git push $'--force'", "git add $'-A'", "(git push --force)", "(git add -A)",
                "diff <(git push --force) x", "tee >(git add -A)",
+               "echo it\\'s; git push --force; echo \\'", "echo $'\\''; git push --force; echo ''",
+               "echo $'\\''; x=$(git push --force); echo ''", "echo it\\'s; x=$(git add -A); echo \\'",
+               "echo \\\"; git add -A; echo \\\"", "echo ${x:- #}; git push --force", "(true)# it's\ngit push --force",
+               "(true)#'\ngit add -A", "echo 'unclosed\ngit push --force", "(true)# it's\ngit push --force\necho 'x'",
+               "(true)#'\ngit add -A\necho 'x'", "case a in a)# it's\ngit push --force;; esac; echo 'y'",
+               "cat <(true)#; git push --force", "echo $((1))#; git push --force", "a=(x)#y; git push --force",
+               "a+=(x)#; git add -A", "cat <(echo ${x:-)})#; git push --force",
                 "git commit --no-ve -m x", "git commit --no-ver -m x",
                "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
@@ -214,7 +220,10 @@ def self_test() -> None:
                "git stash apply 1234abcd", "git checkout -b feat/x", "git checkout main", "git switch -c x",
                "git restore --staged a.rs", "git restore -S a.rs", "git commit -m 'git stash pop in text'",
                "git stash push -um 'tag'", "git stash push -u --message='tag'", "git stash -m 'tag'",
-               "git checkout --detach", "git checkout -B x origin/main"]
+               "git checkout --detach", "git checkout -B x origin/main",
+               "git commit -m 'it'\\''s fine, not --no-verify'", "git status # it's not git add -A",
+               "echo $'a\\'b -n' && git status", "echo \\$'x' && git status",
+               "(cd x && git status) # it's git add -A", "a=(x y) && git status # it's -n"]
     for cmd in blocked:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
@@ -508,25 +517,12 @@ def substitution_tail(command: str) -> str | None:
             starts.append(doc.start(4) + live.start(1))
     # The bodies are blanked, length kept, so an apostrophe in one opens no quote.
     scan = HEREDOC.sub(lambda d: d[0][:d.start(4) - d.start()] + " " * len(d[4]) + d[0][d.end(4) - d.start():], command)
-    i, single, double = 0, False, False
-    while i < len(scan):
-        char = scan[i]
-        if single:
-            single = char != "'"
-        elif char == "\\":
-            i += 1
-        elif char == '"':
-            double = not double
-        elif char == "'" and not double:
-            single = True
-        elif char == "#" and not double and (i == 0 or scan[i - 1] in " \t\n;&|("):
-            # A comment runs to the line's end; an apostrophe in it opens no quote.
-            end = scan.find("\n", i)
-            i = len(scan) if end < 0 else end
-        elif char == "`" or scan.startswith("$(", i):
-            starts.append(i)
+    # Single-quoted, `$'...'` and comment text runs nothing; a double-quoted string still runs its substitutions.
+    dead = [(start, end) for start, end, kind in quote_spans(scan) if kind != '"']
+    for live in re.finditer(r"(?<!\\)(?:\\\\)*(\$\(|`)", scan):
+        if not any(start <= live.start(1) < end for start, end in dead):
+            starts.append(live.start(1))
             break
-        i += 1
     return command[min(starts):] if starts else None
 
 
@@ -539,6 +535,66 @@ def tail_reason(tail: str, cwd: str | None) -> str | None:
         return "never skip the hooks; fix what the guard or checks report"
     # Quotes and brackets become spaces, so a flag at a substitution's end or in quotes is still a flag.
     return segment_reason(re.sub(r"""[$()`"'{}]""", " ", tail))
+
+
+def quote_spans(text: str) -> list[tuple[int, int, str]]:
+    """The spans of `text` that are data as the shell reads it, with their kind: `'...'`, `"..."` and `$'...'` (the
+    last two read backslash escapes, so `\\'` inside `$'...'` does not close it), and `#` comments to the line's end.
+    A backslash outside quotes escapes the next character, so `\\'` opens nothing. An unclosed quote is no data: the
+    shell refuses such a command anyway, and judging the rest as command text means no misread comment or quote can
+    hide a later line. A `#` inside `${...}` starts no comment; a `#` right after the `)` of a subshell, a group or a
+    `case` pattern starts one, but not after the `)` of a `$(...)`, `<(...)` or `>(...)`, where it continues the word."""
+    spans: list[tuple[int, int, str]] = []
+    i, escaped, braces = 0, -1, 0
+    parens: list[bool] = []  # True for a substitution's `(`, False for a subshell's or group's
+    comment_after = -1  # the index after a `)` that ends a subshell, group or case pattern
+    while i < len(text):
+        char = text[i]
+        if char == "\\":
+            escaped = i + 1
+            i += 2
+        elif text.startswith("${", i):
+            braces += 1
+            i += 2
+        elif char == "}" and braces:
+            braces -= 1
+            i += 1
+        elif char == "(" and not braces:
+            # After `$`, `<`, `>` or `=` (an array) the parenthesis belongs to a word.
+            parens.append(i > 0 and text[i - 1] in "$<>=" and escaped != i - 1)
+            i += 1
+        elif char == ")" and not braces:
+            if not (parens and parens.pop()):
+                comment_after = i + 1
+            i += 1
+        elif char in "'\"":
+            ansi = char == "'" and i > 0 and text[i - 1] == "$" and escaped != i - 1
+            reads_escapes = char == '"' or ansi
+            j = i + 1
+            while j < len(text) and text[j] != char:
+                j += 2 if reads_escapes and text[j] == "\\" else 1
+            if j >= len(text):
+                i += 1
+                continue
+            spans.append((i - 1 if ansi else i, j + 1, "$" if ansi else char))
+            i = j + 1
+        elif char == "#" and not braces and (i == 0 or text[i - 1] in " \t\n;&|(" or i == comment_after):
+            end = text.find("\n", i)
+            end = len(text) if end < 0 else end
+            spans.append((i, end, "#"))
+            i = end
+        else:
+            i += 1
+    return spans
+
+
+def blank_quoted(text: str) -> str:
+    """`text` with every quoted span and comment replaced by `''`."""
+    parts, at = [], 0
+    for start, end, _ in quote_spans(text):
+        parts += [text[at:start], "''"]
+        at = end
+    return "".join(parts) + text[at:]
 
 
 if __name__ == "__main__":
