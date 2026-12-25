@@ -21836,6 +21836,7 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
     refused like any enabled definition that refers to it (`ZN-M042`'s rule), and the message says to move the
     generator out while debugging; `disabled` stays `models/` and `logic/`, since naming `generators/` there changes
     the manifest's `disabled` contract (zn-engine's `DISABLED_FOLDERS`), a shared change left for when it is needed.
+    Generators are demo data only, so a module switches one off by deleting its file (lead, 2026-12-25).
   - *The parent checks again.* The sandbox reports the definitions beside the template, never inside it, so the
     manifest and its hash do not change; `zn-build` reads them back with `readGenerators` (`generator.ts`), every
     entry checked as `generator(...)` checks it and required in exactly the form that writes, and every file of the
