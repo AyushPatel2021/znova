@@ -225,6 +225,17 @@ impl Map {
     fn entries(&self) -> usize {
         self.buckets.len() + usize::from(self.ledger.is_some())
     }
+
+    /// Gives back the room of a map that shrank to a quarter of what it holds room for (a tenant
+    /// others evicted from), so memory follows the entries held, not the most a tenant ever held.
+    /// Amortized: a map shrinks to twice its entries, so it grows or shrinks again only after as
+    /// many changes as it holds.
+    fn shrink(&mut self) {
+        let len = self.buckets.len();
+        if self.buckets.capacity() > 64 && len < self.buckets.capacity() / 4 {
+            self.buckets.shrink_to(len * 2);
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -290,6 +301,8 @@ impl State {
             usize::from(t.staff.ledger.is_some()) + usize::from(t.portal.ledger.is_some()),
         );
         let out = change(t);
+        t.staff.shrink();
+        t.portal.shrink();
         let after = t.entries();
         let delta = |a: usize, b: usize, total: &mut u64| {
             let (a, b) = (u64::try_from(a).unwrap_or(0), u64::try_from(b).unwrap_or(0));

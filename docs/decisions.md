@@ -49,7 +49,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.24 Templates and PDF reports: one template language for mail bodies, report layouts and partials (allowed HTML elements, `z-` elements, a closed expression grammar checked by an allowlist over its syntax tree in `zn-template`), one evaluator with HTML, text and layout writers that escape by kind, reads as the caller in one statement with pages for large sets, the recipient's language and the brand capability, Typst kept as the engine inside `zn-pdf-worker` only (no network, no files, limits, parts), report runs as jobs, tenant overrides as patches, the compiled template cache.
   - 7.25 Usage metering: daily rows per tenant, meter and key in a monthly partitioned table, AI and mail counts in the wave that commits the work, API calls and active users summed in memory and flushed each minute with a per-process sequence (a stated crash-loss bound, never a double count, a failing tenant isolated), user counts per kind (internal, portal), storage measured by a daily job, the tenant admin's route, `zn usage export` of closed days for outside billing, quotas later.
   - 7.26 Demo data and volume generators: demo files in the shipped format loaded by the executor in pages of two round trips into tenants with a demo mark only (set at create, on a dev database, or on an explicit request with a reason), removal that keeps what real records point at, declared seeded recipes per model run by `zn generate` from scenario files on dev databases only, bulk inserts through `zn-sql`, clearly fake personal data, the build plan.
-- 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
+- 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, writes per principal, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
 - 11. Open items: what is still undecided and what settles each.
@@ -2920,7 +2920,9 @@ only wake a worker sooner.
     vacuumed like any other; the live row is never changed). The write runs as before; the finish, the last item before
     `End::Commit` (`Tx::finish`), stores the answer on the claimed row and calls `zn_guard` (`ZNV01`) when
     it matches no row, so a key never commits without its answer. A failed write rolls its claim back:
-    only committed outcomes replay, a retry after a `4xx` runs again.
+    only committed outcomes replay, a retry after a `4xx` runs again. The write allowance's token is taken before all
+    of it (section 8 "Writes per principal"): a write refused `429 ZN-H443` claims nothing, and its retry with
+    the same key claims or replays as usual.
   - *What is stored.* A pointer, never field values (rule 11): a create's `{model, id, made}` with
     `made` the names of the `children` fields it gave (bounded by the model, never by the data: a create
     of any size is never refused for its key, data is never capped), an update's `{model, id}`, nothing
@@ -12349,7 +12351,9 @@ builder before it merges, like the `RoleSet` contract.
   limiter (tenant-affine routing keeps it nearly global when scaled out, section 12 "Load balancer"). Lookups that
   find no key spend the network allowance (`ZN-A533`) exactly as unknown session tokens do; so does a wrong
   secret on a cached key. A key's requests also count in its tenant's lane shares (section 8), so keys cannot
-  starve another tenant.
+  starve another tenant. A key of the `api` channel also bills its writes to an allowance of its own at the same `per_minute`
+  (section 8 "Writes per principal"), not to its user's: a key is an integration granted its rate when it was
+  made. A key of the `mcp` channel is an AI path and bills its user (7.19).
 - *Revocation reaches every process within the TTL.* Revoking, rotating's grace end, the tenant's end mark and
   deactivating the user drop the entry in the process that made the change, at once; in any other process the
   entry is served at most `principal_cache_ttl` (10 s by default, at most 60 s) after its read, then read
@@ -23670,6 +23674,55 @@ measurement asks for one).
   that never sends one is not idle (it is not in the eviction list), it is closed only by the head
   timeout, so a client reconnecting about `ZN_MAX_CONNECTIONS / ZN_HEADER_READ_TIMEOUT_MS` times a
   second (410 with the defaults) keeps every slot taken.
+- **Writes per principal** (2026-12-25, b-hard7, autopilot; CLAUDE.md rules 9, 17 to 20). Tenant shares keep
+  tenants apart; within a tenant each principal has a write allowance, so no one user, key or script takes its
+  tenant's writers, and big writes pay by their rows. One call, `writes::take(tenant, actor, lane, cost)`
+  (zn-server `writes.rs`, over `zn_auth::allowance::Allowance`), bills every channel, and `Writer::new` takes its
+  meter, so nothing writes records unbilled (`Bill::exempt` only in a tested list of files: the operator's
+  in-process requests, a schedule's own role runs, framework work). The actor is the user; a key of the `api`
+  channel bills its own allowance at its `per_minute` (7.9); `mcp` keys and every AI path bill their user (rule
+  10); a portal account its own (7.23). Two lanes: requests and tool calls take one token each
+  (`ZN_WRITES_PER_MINUTE`, 1,200), and job pages bill their starter's job lane (`ZN_WRITE_JOB_PER_MINUTE`, 6,000),
+  reserving a page's whole known cost first (one token and `ZN_LOCK_CAP` rows, 101 by default, given back as far
+  as unspent) and waiting with `later` when it is empty, so background work never spends a person's interactive
+  tokens. Every row a statement answers, reserved before it is sent and replaced by its answer, costs
+  `1 / ZN_WRITE_ROWS_PER_TOKEN` (100) more, settled when the bill drops (a cut request is charged its reserves, a
+  statement that failed its reserve, rows answered and rolled back stay charged); debt goes down to one burst,
+  and rows past it are counted as unbilled. Rows a delete cascades and rows the logic's recomputes write are not
+  answered by the write path's statements and not charged yet. Past the allowance, `429 ZN-H443` with
+  `Retry-After` (whole seconds, at least 1), before the handler reads anything, the same answer whatever the
+  target; a request key is claimed after the token, so a refused request claims nothing (a retry after `ZN-H455`
+  may meet it and repeats with its key).
+  - *Routes.* Every route has a class in `writes::ROUTE_CLASSES` (a test checks it against `observe::ROUTES`, so a
+    new route without one fails): `write` (record creates, updates, deletes and actions: a token and their rows),
+    `per_call` (uploads: a token; their bytes have limits of their own), `own` (sign-in, logout and password sets,
+    each with its own allowance) and `read`. The layer sits inside the request slots on the record routes, so a
+    request refused `ZN-H441` spends nothing, and the files router has its own; a held or suspended tenant is
+    refused by the admission layer before it. The bill is a local of the layer's own frame and settles in `Drop`,
+    after the answer, a cancellation (the client gone, the request deadline) or a panic alike; handlers hold a
+    `MeterRef`, an `Arc` of atomics, extracted before the body.
+  - *Memory.* Buckets in memory per process: staff and portal maps per tenant (`ZN_WRITE_TENANT_STAFF`,
+    `ZN_WRITE_TENANT_PORTAL`, 10,000 each) under `ZN_WRITE_PRINCIPALS` (100,000, buckets and ledgers together). A
+    class at its cap evicts its own least recently used bucket; with the bound full a tenant above its fair share
+    (the bound over the tenants holding entries, within both caps) evicts its own, and one at or below it evicts
+    from the largest holder (an ordered `(count, tenant)` set, O(log tenants)). An evicted bucket's debt moves to
+    one of 16 slots of its tenant's and class's ledger (a keyed hash), which refills like a bucket and lowers a new
+    bucket's start, so churning new principals sheds no debt; so nothing is refused for room and no tenant can
+    refuse another's principals. Buckets refilled whole are dropped a few per call, and a map that shrank to a
+    quarter of its room gives the room back. Measured: 173 bytes an entry, about 17 MiB at the default bound
+    (`zn-auth/tests/allowance_memory.rs`). N instances allow N times the
+    rate; tenant-affine routing keeps it near global (section 12).
+  - *Settings.* The six `ZN_WRITE*` settings above with their ranges (docs/structure.md section 7); a
+    `ZN_WRITE_JOB_PER_MINUTE` below a job page's cost (`1 + ZN_LOCK_CAP / ZN_WRITE_ROWS_PER_TOKEN`) is refused at
+    start (`ZN-H430`), since such a page could never run.
+  - *As built.* The job lane's take is `writes::page`; no job writes records as a user yet (module schedules run as
+    their role), so the release with `later` is wired with the first user-run kind that writes records (import,
+    3.1; bulk proposals, 7.19), whose handler then answers the wait. MCP and chat call `take` in 7.19's pull
+    requests, portal accounts in 7.23's.
+  - *Measured*: `zn_write_allowance_total{channel,lane,outcome}`, `zn_write_allowance_rows_total`,
+    `zn_write_allowance_unbilled_rows_total`, `zn_write_allowance_principals{class}` (`staff`, `portal`, `ledger`)
+    and `zn_write_allowance_evicted_total{class,debt}`; no tenant label and no audit record. Every path adds no
+    statement (the round-trip budgets are unchanged).
 - **Per tenant without tenant labels** (lead, 2026-12-17, autopilot; system review SV-12(a)). Rule 20 asks for
   numbers per endpoint and per tenant; metric series carry the route and never a tenant id, so the series count
   does not grow with tenants. The per-tenant view comes from the request lines (each carries its tenant id and
@@ -24024,7 +24077,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime and search through consumer cursors (webhooks ride on the events of automations instead, section 7.15 part 1, changed 2026-12-23); core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy. Designed (2026-12-22, section 4.1 part 8): what an open screen subscribes to and does with a message, coalesced per screen, paused in a hidden tab | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Record requests in flight per tenant, `503 ZN-H441`, and connection slots per listener with head and idle timeouts (built, section 8 "Listener limits"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1); AI turns per process, tenant and user through `zn-fair`, turns per user per minute and pending proposals per user (section 7.19 parts 4 and 8); PDF worker slots per process and tenant through `zn-fair` and report runs per user and tenant (section 7.24 part 11) | partly |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); writes per principal: a token bucket per user, key and portal account with an interactive and a job lane, rows charged by their answers, debt to one burst, `429 ZN-H443` with `Retry-After` before the handler reads anything, bounded maps per tenant under one global bound with a debt ledger (built, section 8 "Writes per principal"); per-user and per-tenant limits on other expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Record requests in flight per tenant, `503 ZN-H441`, and connection slots per listener with head and idle timeouts (built, section 8 "Listener limits"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1); AI turns per process, tenant and user through `zn-fair`, turns per user per minute and pending proposals per user (section 7.19 parts 4 and 8); PDF worker slots per process and tenant through `zn-fair` and report runs per user and tenant (section 7.24 part 11) | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
 | Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI, object storage and module call definitions (D3, section 2.3 "External calls in a business flow", planned) get it by calling egress; webhooks also get a breaker per endpoint kept in its row, so every instance shares it, with one trial unit (section 7.15 part 6, planned) | built |
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |

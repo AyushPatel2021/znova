@@ -538,7 +538,8 @@ waves, the busy check folded into the firings' insert (`zn-sql/src/queue/tick.rs
 Hardening, seventh pass (2026-12-25): write allowances per principal. Every write route and upload takes a token of
 the signed-in user's interactive allowance before its handler reads anything (`429 ZN-H443` with `Retry-After`, the
 same answer whatever the target, before the request key's claim), and every `ZN_WRITE_ROWS_PER_TOKEN` rows a write
-answers cost one more, settled when the request's bill drops; job pages bill their starter's job lane. Buckets in
-memory per process, staff and portal maps per tenant under one global bound with a debt ledger, so nothing is refused
-for room and no tenant can refuse another's principals (decisions 8 "Writes per principal";
-`zn-auth/src/allowance.rs`, `zn-server/src/writes.rs`, `zn-server/tests/write_allowance.rs`).
+answers cost one more, settled when the request's bill drops; a job lane with its page cost waits for the first user-run record kind
+(schedule pages are exempt). Buckets in memory per process, staff and portal maps per tenant under one global bound with a debt ledger, so nothing is refused
+for room and no tenant can refuse another's principals, 173 bytes an entry measured (decisions 8 "Writes per principal";
+`zn-auth/src/allowance.rs`, `zn-server/src/writes.rs`, `zn-server/tests/write_allowance.rs`,
+`zn-auth/tests/allowance_memory.rs`).
