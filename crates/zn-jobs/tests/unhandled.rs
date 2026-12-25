@@ -104,7 +104,7 @@ async fn a_suspended_tenants_module_jobs_are_never_buried_as_unknown() -> common
     let waiting = add(t.db(), T2, &job("test:ok")).await?;
     age(&owner, waiting, "1 day", None).await?;
     let pass = worker.pass_admitted(T2, Admit::FrameworkOnly).await?;
-    assert!(pass.outcomes.is_empty());
+    assert_eq!(pass.outcomes, [] as [(i64, Outcome); 0]);
     assert_eq!(pass.unhandled, 0);
     assert_eq!(row(t.db(), T2, waiting).await?, ("ready".into(), 0, None));
     // Admitted again, it runs.
