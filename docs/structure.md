@@ -528,7 +528,9 @@ znova/
                                   zn-template in template-limits.ts), the views zn-build reads into the
                                   manifest (view-files.ts: the folder, the blocks, the root, the group-by
                                   grammar, `withViews`; parsed by Vue's template parser in view-parse.ts,
-                                  the only importer of Vue, in the build's parent only; the contract
+                                  the only importer of Vue, in the build's parent only, inside a worker
+                                  thread of its own with a deadline and a heap limit
+                                  (`ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`); the contract
                                   limits it shares with zn-engine's `manifest/view.rs` in
                                   view-limits.ts; decisions 4.2 part 11), and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
@@ -1111,7 +1113,13 @@ data/ and demo/ are not copied or counted),
 ZN_BUILD_SANDBOX_MS 60000 (1000..3600000),
 ZN_BUILD_SANDBOX_HEAP_MB 256 (64..4096),
 ZN_BUILD_RESULT_BYTES 16777216
-(1048576..268435456), ZN_BUILD_CACHE
+(1048576..268435456), ZN_BUILD_VIEW_MS 10000
+(Vue's parse of one view file, in a worker
+thread; past it the file is ZN-E519;
+100..3600000), ZN_BUILD_VIEW_HEAP_MB 256 (that
+worker's heap, 64..4096; both read by zn-build
+and the pnpm builds, not yet passed by
+`zn build`), ZN_BUILD_CACHE
 ($XDG_CACHE_HOME/znova/zn-build, else
 ~/.cache/znova/zn-build; off, or an
 absolute path; ZN-M122; CI: off; its
@@ -1598,16 +1606,22 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   unless the password is a placeholder (`p`, `pw`, `pass`, `secret`,
   `x...`, `*...`, `{...}`, `$VAR`, `%s`) or the host is reserved (`example`, `example.com`, `.net`, `.org`,
   `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
-  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted (after
-  whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. The bindings of
+  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes (`v-html`, an innerHTML
+  binding with `:`, `v-bind:`, `.` or `^`, and `style` or an `on` attribute, also behind the runtime's `^`) are caught
+  quoted (after whitespace or at the start of a line) or unquoted inside a tag that opens on the same line; a known
+  limit: a `style` or `on` attribute whose `=` or unquoted value is on a later line is not seen there (in a module
+  view the build still refuses it, ZN-E519). The bindings of
   decisions 4.2 part 11.1, which could set an `on` key or `innerHTML` at run time: a binding of an `on` key
-  followed by a letter (`:onclick`, `v-bind:onClick`, `.onclick`, any case) in every `.vue` file, and a `v-bind`
-  with no argument (`v-bind="obj"`) or with a dynamic one (`:[name]`) in `modules/` and `spec/` only (core components
-  forward props with `v-bind="forwarded"`). Each is caught inside a tag on one line (`<[a-z][^>]*\s(:|v-bind:|\.)on[a-z]`,
-  `<[a-z][^>]*\sv-bind\s*=`, `<[a-z][^>]*\s(:|v-bind:)\[`) or on its own line, Vue's one-attribute-per-line layout
-  (`^\s*(:|v-bind:|\.)on[a-z][\w-]*\s*=`, the `=` required; `^\s*v-bind\s*=`; `^\s*(:|v-bind:)\[`), the line forms
-  only between a file's top-level `<template>` and its `</template>` (read from the index with `git show`, nested
-  `<template>` elements counted), so script lines such as `  .once(handler)`, `  .onerror = f` or `  :[c]` never count;
+  followed by a letter (`:onclick`, `v-bind:onClick`, `.onclick`, `^onclick`, any case) in every `.vue` file, and a
+  `v-bind` with no argument (`v-bind="obj"`), a dynamic argument (`:[name]`), a `^` attribute or `v-pre` (under which
+  a binding's form is a plain attribute) in `modules/` and `spec/` only (core components forward props with
+  `v-bind="forwarded"`). Each is caught inside a tag on one line (`<[a-z][^>]*\s(:|v-bind:|\.|\^)on[a-z]`,
+  `<[a-z][^>]*\sv-bind\s*=`, `<[a-z][^>]*\s(:|v-bind:)\[`, `<[a-z][^>]*\s(\^[\w-]|v-pre\b)`) or on its own line, Vue's
+  one-attribute-per-line layout (`^\s*(:|v-bind:|\.|\^)on[a-z][\w-]*\s*(=|$)`, the `=` on that line or the next, or
+  none; `^\s*v-bind\s*(=|$)`; `^\s*(:|v-bind:)\[`; `^\s*(\^[\w-]|v-pre\b)`), the line forms only between a file's
+  top-level `<template>` (indented or not) and its `</template>` (read from the index with `git show`, nested
+  `<template>` elements counted), so script lines such as `  .once(handler)`, `  .onerror = f` or `  :[c]` never count
+  (a text line inside the template that starts like a line form is refused too);
   self-tested in both layouts, with those script lines passing, in a core component passing, and as "the .vue binding
   check" with a broken `git grep`. A check whose grep cannot run (exit above 1)
   fails the guard, never reads as clean (self-tested with a broken grep and with a `git` whose grep fails, each `git grep` check by name).
@@ -1776,10 +1790,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   partly quoted word, fails.
 - Vue imports (`check_vue_imports`, decisions 4.2 part 11.1), reading the index: no tracked `.ts`, `.mts`, `.cts`,
   `.js`, `.mjs`, `.cjs` or `.vue` file names `vue`, `vue/...` or `@vue/...` in an import form (`from`, `import "..."`,
-  a dynamic `import()`, `require()`, or the call of a call's result such as `createRequire(url)("vue")`), comments
+  a dynamic `import()`, `require()`, the call of a call's result such as `createRequire(url)("vue")`, or any call
+  whose one argument is the name, such as `load("vue")` after `const load = createRequire(url)`), comments
   removed, unless it is in `VUE_IMPORT_ALLOWED` with its reason: today only `packages/sdk/src/view-parse.ts`, the
   view parser's wrapper, which exports our own types (decisions 10's wrapper rule). A package name as data (the tool
-  hash's `packageFolder(root, "@vue/compiler-dom")`, a test fixture) is not an import. An entry whose file no longer
+  hash's `packageFolder(root, "@vue/compiler-dom")`, a test fixture) is not an import. A known limit: a name built at
+  run time (`"v" + "ue"`) is not seen, since the gate reads text; review catches it. An entry whose file no longer
   imports Vue, or without a reason, fails; the client and the Vite plugin add theirs when they land.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);

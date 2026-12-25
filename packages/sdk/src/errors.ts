@@ -72,7 +72,7 @@ export const CODES = {
   buildOrder: "ZN-M120",
   /** A module depends on one that is neither among the folders being built nor built on the module path. */
   dependencyMissing: "ZN-M121",
-  /** A zn-build setting (`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_*`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_*`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`) is out of its range. */
+  /** A zn-build setting (`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_*`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_*`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_VIEW_*`, `ZN_BUILD_CACHE`) is out of its range. */
   setting: "ZN-M122",
   /** A warning, never an error: the build cache could not be read or written, so modules are built instead of skipped. */
   cache: "ZN-M123",

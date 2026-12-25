@@ -4577,8 +4577,10 @@ def code_settings_self_test() -> None:
 # Vue's compiler is read through one wrapper (decisions 4.2 part 11.1; decisions 10's wrapper rule, for TypeScript): no
 # tracked source file but those of VUE_IMPORT_ALLOWED imports, re-exports or requires `vue`, `vue/...` or `@vue/...`
 # (the `vue` package re-exports the compilers). Comments are removed first; the import forms are `from`, `import`,
-# a dynamic `import()`, `require()` and the call of a call's result (`createRequire(url)("vue")`). A package name as
-# data (the tool hash's `packageFolder(root, "@vue/compiler-dom")`, a test's fixture) is not an import.
+# a dynamic `import()`, `require()`, the call of a call's result (`createRequire(url)("vue")`) and any call whose one
+# argument is the name (`const load = createRequire(url); load("vue")`). A package name as other data (the tool hash's
+# `packageFolder(root, "@vue/compiler-dom")`, a test's fixture) is not an import. A name built at run time
+# (`"v" + "ue"`) is not seen: the gate reads text, and review catches the rest.
 # Each allowlist entry needs its reason, and an entry whose file no longer imports Vue fails as stale. The client and
 # the Vite plugin add their entries when they land.
 VUE_IMPORT_ALLOWED = {
@@ -4586,7 +4588,8 @@ VUE_IMPORT_ALLOWED = {
                                       "the file exports our own types only",
 }
 VUE_SOURCE = (".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".vue")
-VUE_CALL = re.compile(r"\)\s*\(\s*([\"'`])(@vue/[^\"'`\n]*|vue(?:/[^\"'`\n]*)?)\1")
+VUE_CALL = re.compile(r"\)\s*\(\s*([\"'`])(@vue/[\w./-]*|vue(?:/[\w./-]*)?)\1"
+                      r"|[\w$\]]\s*\(\s*([\"'`])(@vue/[\w./-]*|vue(?:/[\w./-]*)?)\3\s*\)")
 VUE_IMPORT = "Vue is read only through its wrapper, packages/sdk/src/view-parse.ts (decisions 4.2 part 11.1)"
 
 
@@ -4597,7 +4600,7 @@ def vue_import_errors(sources: dict[str, str], allowed: dict[str, str]) -> list[
         # Keyed by the specifier's opening quote, so an import form and its literal are one hit.
         hits = {m.start(1): m.group(2) for m in MODULE_SPECIFIER.finditer(code)
                 if m.group(2) == "vue" or m.group(2).startswith(("vue/", "@vue/"))}
-        hits.update({m.start(1): m.group(2) for m in VUE_CALL.finditer(code)})
+        hits.update({m.start(1) if m.group(1) else m.start(3): m.group(2) or m.group(4) for m in VUE_CALL.finditer(code)})
         if hits:
             importers.add(path)
         if path in allowed:
@@ -4628,12 +4631,14 @@ def vue_imports_self_test() -> None:
         "d.ts": 'const y = await import(\n  "@vue/compiler-core");\n',
         "e.ts": "const z = createRequire(import.meta.url)('@vue/shared');\n",
         "f.vue": '<script setup lang="ts">\nimport { computed } from "vue";\n</script>\n',
+        "h.ts": 'const load = createRequire(u);\nconst k = load("vue");\nconst m = load( `@vue/compiler-sfc` );\n',
         "g.ts": '// import { parse } from "@vue/compiler-dom";\n/* require("vue") */\nconst ext = ".vue";\n'
                 'const lib = "vuex"; const p = "my-vue/x"; const q = "@vuepress/x";\n'
-                'const at = packageFolder(root, "@vue/compiler-dom"); pkg("dom", "vue", "1.0.0");\n',
+                'const at = packageFolder(root, "@vue/compiler-dom"); pkg("dom", "vue", "1.0.0");\n'
+                'ok(list.includes("@vue/compiler-core missing")); pkg("vue", "3.6.0");\n',
     }
     found = vue_import_errors(sources, allowed)
-    assert [e.split(": names")[0] for e in found] == ["a.ts:1", "b.ts:1", "c.js:1", "d.ts:2", "e.ts:1", "f.vue:2"], found
+    assert [e.split(": names")[0] for e in found] == ["a.ts:1", "b.ts:1", "c.js:1", "d.ts:2", "e.ts:1", "f.vue:2", "h.ts:2", "h.ts:3"], found
     assert vue_import_errors({"w.ts": "const a = 1;\n"}, allowed) == [
         "VUE_IMPORT_ALLOWED: w.ts is stale (not a tracked source that imports Vue); drop the entry"]
     assert "VUE_IMPORT_ALLOWED: w.ts has no reason" in vue_import_errors(sources, {"w.ts": " "})

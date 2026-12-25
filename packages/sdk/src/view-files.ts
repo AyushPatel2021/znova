@@ -13,13 +13,15 @@
 
 import { lstatSync, readdirSync, type Stats } from "node:fs";
 import { join } from "node:path";
+import process from "node:process";
 
 import { disabledNames } from "./disabled.ts";
 import { CODES, type Code, DefinitionError, isViewName, MODEL_ID, SNAKE } from "./errors.ts";
 import type { GroupTermJson, ManifestJson, ViewJson } from "./manifest.ts";
 import { boundedText } from "./template-files.ts";
 import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS } from "./view-limits.ts";
-import { parseView, type ViewElement, type ViewNode, ViewParseError } from "./view-parse.ts";
+import { type ViewElement, type ViewNode, parseView, type ViewParseCaps, ViewParseError } from "./view-parse.ts";
+import { type Env, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "./settings.ts";
 
 const FOLDER_FIX = "keep only <name>.vue files in views/, each with an optional <name>.ts and <name>.css beside it, named in snake_case";
 const BLOCKS_FIX = 'write one <template> holding the root, at most one <script setup lang="ts"> and at most one <style scoped>, and nothing else';
@@ -80,16 +82,24 @@ export function viewFolder(dir: string): string[] {
   return views;
 }
 
-/** The manifest entry of `views/<name>.vue` of module `module` in the folder `dir`: read, parsed and checked (codes in the header). */
-export function viewOf(dir: string, module: string, name: string): ViewJson {
+/**
+ * The manifest entry of `views/<name>.vue` of module `module` in the folder `dir`: read, parsed within
+ * `caps` (default {@link viewCaps}) and checked (codes in the header).
+ */
+export function viewOf(dir: string, module: string, name: string, caps: ViewParseCaps = viewCaps()): ViewJson {
   const file = `views/${name}.vue`;
   const text = boundedText(dir, file, MAX_VIEW_BYTES, CODES.view, "split it: move the large script and style into the view's .ts and .css files");
   let nodes: readonly ViewNode[];
   try {
-    nodes = parseView(text, { nodes: MAX_VIEW_NODES, depth: MAX_VIEW_DEPTH });
+    nodes = parseView(text, { nodes: MAX_VIEW_NODES, depth: MAX_VIEW_DEPTH }, caps);
   } catch (error) {
     if (!(error instanceof ViewParseError)) throw error;
-    const fix = error.why === "syntax" ? "write the file as a Vue single file component" : "split the view, or move repeated markup into a component";
+    const fix =
+      error.why === "syntax"
+        ? "write the file as a Vue single file component"
+        : error.why === "time"
+          ? `simplify the view, or raise ${VIEW_MS.name} or ${VIEW_HEAP_MB.name}`
+          : "split the view, or move repeated markup into a component";
     return refuse(`${file}:${error.line}: ${error.message}`, fix, CODES.view);
   }
   const root = rootOf(file, nodes);
@@ -143,13 +153,14 @@ export function groupBy(value: string, at: string): GroupTermJson[] {
  * `manifest` with `views`: one entry per `views/<name>.vue` of the real folder `dir` that `module.disabled`
  * leaves on, sorted by id, after `patches` and before `logic`, and no key at all when there is none, so a
  * module without views writes a byte-identical manifest. Whatever the sandbox put in its place is dropped.
+ * Each file is parsed within `caps` (default {@link viewCaps}).
  */
-export function withViews(dir: string, manifest: ManifestJson): ManifestJson {
+export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCaps = viewCaps()): ManifestJson {
   const module = manifest.module.name;
   const off = disabledNames(manifest.module.disabled ?? [], "views");
   const views = viewFolder(dir)
     .filter((name) => !off.has(name))
-    .map((name) => viewOf(dir, module, name))
+    .map((name) => viewOf(dir, module, name, caps))
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const { views: _views, logic, ...head } = manifest;
   return { ...head, ...(views.length > 0 ? { views } : {}), ...(logic === undefined ? {} : { logic }) };
@@ -191,11 +202,17 @@ function rootOf(file: string, nodes: readonly ViewNode[]): ViewElement {
   return root;
 }
 
-/** Refuses, with ZN-E519 and the line, what `tools/guard.sh` refuses in the repository's own `.vue` files, and the bindings that could set an `on` key or `innerHTML` at run time. */
+/**
+ * Refuses, with ZN-E519 and the line, what `tools/guard.sh` refuses in the repository's own `.vue` files, the
+ * bindings that could set an `on` key or `innerHTML` at run time, and a plain attribute named with a binding's
+ * prefix (`^`, `.`, `:`, `@`, `#`, `v-`), which the runtime may still read as a binding.
+ */
 function refuseForms(file: string, element: ViewElement): void {
   const no = (line: number, what: string, fix: string): never => refuse(`${file}:${line}: ${what}, which rule 3 refuses`, fix, CODES.view);
   const listener = "listen with @ or v-on, e.g. @click";
   for (const a of element.attributes) {
+    // A plain attribute with a binding's prefix (one Vue read as text, as under v-pre) is never written as text.
+    if (/^([\^.:@#]|v-)/i.test(a.name)) return no(a.line, `the plain attribute ${a.name}, named with a binding's prefix`, "write plain attributes without a prefix, and bindings and listeners outside v-pre");
     if (a.name.toLowerCase() === "style") return no(a.line, "a style attribute", "style through the view's <style scoped> or .css file, with tokens");
     if (/^on[a-z]/i.test(a.name)) return no(a.line, `an ${a.name} attribute`, listener);
   }
@@ -268,4 +285,9 @@ function declaration(file: string, module: string, name: string, root: ViewEleme
     ...(start === undefined ? {} : { start }),
     ...(end === undefined ? {} : { end }),
   };
+}
+
+/** The caps of the parse of each view file: `ZN_BUILD_VIEW_MS` and `ZN_BUILD_VIEW_HEAP_MB` of `env`, or their defaults; ZN-M122 out of range. */
+export function viewCaps(env: Env = process.env): ViewParseCaps {
+  return { ms: wholeSetting(VIEW_MS, undefined, env), heapMb: wholeSetting(VIEW_HEAP_MB, undefined, env) };
 }

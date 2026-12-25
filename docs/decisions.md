@@ -6519,12 +6519,20 @@ by part 10. Nothing here is built.
   against the resolved dependency budget (decisions 10 "Register"). As built (#600, the TypeScript pull request,
   2026-12-26): 3.6.0-rc.20, the newest release candidate outside the 7-day cooldown (rc.21 was published the
   day before); the design read the closure as seven, but `@babel/parser` brings `@babel/types` and its two helpers,
-  so the resolved closure is ten, and a test keeps it equal to the register's rows. It is called as `parse(text, {parseMode: "sfc", comments: false,
+  so the resolved closure is ten, and a test keeps it equal to the register's rows. The only API used is `parse` and
+  `NodeTypes`, both stable since 3.4; the exception covers the three `@vue/` packages at rc.20 and ends on 2027-03-31
+  or at the release of 3.6.0, whichever comes first (then 3.6.0, or the newest 3.5 if 3.6.0 is not out; decisions
+  10, "Vue 3.6"). It is called as `parse(text, {parseMode: "sfc", comments: false,
   prefixIdentifiers: false})`, only from `packages/sdk/src/view-parse.ts`, which exports our own types and no Vue
   type (decisions 10's wrapper rule, for TypeScript); a `check_repo.py` gate refuses, in any other file, an import
   of `@vue/` and of `vue` or `vue/` (the `vue` package re-exports the compilers), with an allowlist entry and its
   reason, self-tested; the client and the Vite plugin add their own entries when they land. `prefixIdentifiers: false` keeps every expression
-  as text, so no expression parser runs. A parser error is `ZN-E519` with its line. The build cache's tool hash
+  as text, so no expression parser runs. A parser error is `ZN-E519` with its line. As built (hardening of the view
+  parse bounds), the parse runs in a worker thread of `view-parse.ts` with a heap limit, `ZN_BUILD_VIEW_HEAP_MB`
+  (256 MiB, 64 to 4096), and a deadline per file, `ZN_BUILD_VIEW_MS` (10 s, 100 ms to 1 h); a parse not done in
+  time is stopped and the file is `ZN-E519`. Reason: the file's bytes bound its size, not the parser's time or
+  memory; rule 18 asks a timeout of every such boundary. The parent waits on a shared counter, so the build stays
+  synchronous; one worker serves the build, and a new one starts after a stop. The build cache's tool hash
   adds the `package.json` hash and real path of every package of the parser's resolved closure (the ten above),
   as it does for TypeScript, so a new version of any of them (a lockfile bump of `entities`, which decodes the
   template's entities, included) rebuilds every module. As built, the closure is walked at run time from
@@ -6557,7 +6565,11 @@ by part 10. Nothing here is built.
   the last two apply to `.vue` files under `modules/` and `spec/` only, where module views live, because core
   components may forward props with `v-bind="forwarded"`, the idiom of Reka UI, which decisions 10 allows inside
   core components. Reason: a module from outside never brings the client a form the repository refuses. The full
-  element and attribute policy over the tree stays the views pipeline's.
+  element and attribute policy over the tree stays the views pipeline's. As built (refused attribute forms): the build
+  also refuses a plain attribute whose name starts with `^`, `.`, `:`, `@`, `#` or `v-`, which Vue's runtime may
+  still read as a binding (the form Vue reads as text under `v-pre`, and the runtime's `^` prefix); the guard adds
+  `^` and `.` to its `on` and innerHTML patterns, refuses a `^` attribute and `v-pre` in `modules/` and `spec/`,
+  takes a line form whose `=` is on the next line, and reads a `<template>` block that is indented.
 
 **11.2 The root.**
 
@@ -24513,7 +24525,7 @@ Settled by this review:
 | File checks and sanitisers (2026-12-20) | Our own type sniffing, image header readers and zip central directory reader (small, fixture tested); `miniz_oxide` to inflate archive entries with a counter; `html5ever` to parse inbound HTML into a `rich` tree (a standard HTML parser; our own HTML parser never; `ammonia` dropped when `rich` replaced `rich_text`, 7.12); `roxmltree` (DTD refused by default) under our own SVG allowlist; image decoders (`png`, `zune-jpeg`, `image-webp`, `gif`) only in the isolated preview worker; the scanner (`clamd`) is an operator service, never linked. Each gets its register row when its pull request lands. Section 7.8 |
 | Import and export formats (2026-12-21) | Our own CSV reader and writer, text encodings (UTF-8, UTF-16, Windows-1252, ISO-8859-1), CRC-32, zip writer, XLSX reader and writer and a bounded XML pull reader with no DTD code, in `zn-formats` beside 7.8's zip reader; `miniz_oxide` to inflate and deflate. Three reasoned exceptions to the 300-line rule, like SigV4: the XML reader (about 350 lines, a parser of untrusted input; `quick-xml` with default features off is the fallback), the XLSX reader (about 600 lines over our zip and XML readers; the only crate is rejected below) and the XLSX writer with the streamed zip writer (about 450 lines together, a guess; its state must survive between job runs, which no crate's writer offers); `calamine` rejected (monthly breaking releases, its own `zip` and `quick-xml`, checks we could not prove behind its API); `csv` not needed for a reader of about 200 lines. Section 3.1 "Dependencies" |
 | Headless UI library | Reka UI, used only inside core components |
-| Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |
+| Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register. As built (2026-12-26, #600): `@vue/compiler-dom`, `@vue/compiler-core` and `@vue/shared` at 3.6.0-rc.20; the only API used is `parse` and `NodeTypes`, both stable since 3.4, so the exception ends on 2027-03-31 or at the release of 3.6.0, whichever comes first: then the pin moves to 3.6.0, or, if it is not out, to the newest 3.5 release, which has both (section 4.2 part 11.1) |
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
 | rustls in zn-sql (2026-11-26) | TLS to Postgres (7.3): `zn-sql` uses the egress TLS stack (rustls, tokio-rustls, rustls-platform-verifier; rcgen in its tests) directly as the driver's connector, so the database client stays in one crate; no new crate |
 | `tracing`, `tracing-subscriber` | Logs to stderr now; the OpenTelemetry export (section 8) plugs into the same subscriber later |

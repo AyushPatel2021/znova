@@ -7,8 +7,16 @@
 // The parser runs in the build's parent only, never in the sandbox, on a file the caller has bounded in
 // bytes (`MAX_VIEW_BYTES`). It is loaded on the first view, so a build without views never loads it.
 // `prefixIdentifiers: false` keeps every expression as text: no expression parser runs.
+//
+// The bytes alone do not bound the parse's time and memory, so it runs in a worker thread of this same
+// file with a heap limit (`ZN_BUILD_VIEW_HEAP_MB`) and a deadline per file (`ZN_BUILD_VIEW_MS`): the
+// parent waits for the answer on a shared counter, and a worker that has not answered in time is stopped
+// and the file refused (`why: "time"`). One worker serves every view of a build; a new one starts after a
+// stop or for another heap limit.
 
 import { createRequire } from "node:module";
+import { performance } from "node:perf_hooks";
+import { isMainThread, MessageChannel, MessagePort, receiveMessageOnPort, Worker, workerData } from "node:worker_threads";
 
 import type * as Vue from "@vue/compiler-dom";
 
@@ -64,12 +72,20 @@ export interface ViewBounds {
   readonly depth: number;
 }
 
-/** Why a file does not parse: Vue's parser refused it, or the tree is past a bound; `line` is where. */
+/** The worker's caps: its time per file (ms) and its heap (MiB). */
+export interface ViewParseCaps {
+  readonly ms: number;
+  readonly heapMb: number;
+}
+
+type Why = "syntax" | "nodes" | "depth" | "time";
+
+/** Why a file does not parse: Vue's parser refused it, the tree is past a bound, or the parse did not finish within its caps (`time`, line 1); `line` is where. */
 export class ViewParseError extends Error {
-  readonly why: "syntax" | "nodes" | "depth";
+  readonly why: Why;
   readonly line: number;
 
-  constructor(why: "syntax" | "nodes" | "depth", line: number, message: string) {
+  constructor(why: Why, line: number, message: string) {
     super(message);
     this.name = "ViewParseError";
     this.why = why;
@@ -77,22 +93,130 @@ export class ViewParseError extends Error {
   }
 }
 
-let loaded: typeof Vue | undefined;
-
-/** Vue's compiler, loaded once and only when a view is parsed (about 90 ms). */
+/** Vue's compiler, loaded once per worker and only when a view is parsed (about 90 ms). */
 function compiler(): typeof Vue {
-  loaded ??= createRequire(import.meta.url)("@vue/compiler-dom") as typeof Vue;
-  return loaded;
+  return createRequire(import.meta.url)("@vue/compiler-dom") as typeof Vue;
 }
 
 /**
  * The top-level nodes of the single file `text`: its blocks (`<template>`, `<script>`, `<style>`, or any
  * other element) and any text beside them. Throws {@link ViewParseError} for a parser error (the first
- * one) or a tree inside a `<template>` block past `bounds`; the walk stops at the bound, so it never goes
- * deeper than `bounds.depth + 1`.
+ * one), a tree inside a `<template>` block past `bounds` (the walk stops at the bound, so it never goes
+ * deeper than `bounds.depth + 1`), or a parse that does not finish within `caps`.
  */
-export function parseView(text: string, bounds: ViewBounds): readonly ViewNode[] {
+export function parseView(text: string, bounds: ViewBounds, caps: ViewParseCaps): readonly ViewNode[] {
+  const parser = parserFor(caps);
+  parser.port.postMessage({ text, bounds } satisfies Request);
+  if (!answered(parser, caps.ms)) {
+    stop(parser);
+    throw new ViewParseError("time", 1, `the parse did not finish within ${caps.ms} ms and ${caps.heapMb} MiB`);
+  }
+  const answer = receiveMessageOnPort(parser.port)?.message as Answer | undefined;
+  if (answer === undefined) {
+    stop(parser);
+    throw new ViewParseError("time", 1, "the parse ended without an answer");
+  }
+  if (answer.ok) return answer.nodes;
+  if (answer.why === undefined) throw new Error(`the view parser failed: ${answer.message}`);
+  throw new ViewParseError(answer.why, answer.line, answer.message);
+}
+
+// ── the worker | decisions 4.2 part 11.1 ──
+
+const ROLE = "zn-view-parse";
+
+interface Request {
+  readonly text: string;
+  readonly bounds: ViewBounds;
+}
+
+/** The worker's answer: the nodes, a refusal (`why`), or a failure of the worker itself (no `why`). */
+type Answer = { readonly ok: true; readonly nodes: readonly ViewNode[] } | { readonly ok: false; readonly why: Why | undefined; readonly line: number; readonly message: string };
+
+interface Parser {
+  readonly worker: Worker;
+  readonly port: MessagePort;
+  /** Raised by the worker once when it is ready and once after each answer. */
+  readonly signal: Int32Array;
+  readonly heapMb: number;
+  /** The counter's value the parent last saw. */
+  seen: number;
+}
+
+let running: Parser | undefined;
+
+/** The running worker for `caps.heapMb`, started (and waited for, within `caps.ms`) when there is none. */
+function parserFor(caps: ViewParseCaps): Parser {
+  if (running !== undefined && running.heapMb === caps.heapMb) return running;
+  if (running !== undefined) stop(running);
+  const signal = new Int32Array(new SharedArrayBuffer(4));
+  const { port1, port2 } = new MessageChannel();
+  const worker = new Worker(new URL(import.meta.url), {
+    workerData: { role: ROLE, signal, port: port2 },
+    transferList: [port2],
+    resourceLimits: { maxOldGenerationSizeMb: caps.heapMb },
+    execArgv: [],
+  });
+  // A worker past its heap ends with an error event; the parent learns it from the missing answer.
+  worker.on("error", () => undefined);
+  worker.unref();
+  const parser: Parser = { worker, port: port1, signal, heapMb: caps.heapMb, seen: 0 };
+  running = parser;
+  if (!answered(parser, caps.ms)) {
+    stop(parser);
+    throw new ViewParseError("time", 1, `the view parser did not start within ${caps.ms} ms and ${caps.heapMb} MiB`);
+  }
+  return parser;
+}
+
+/** Waits, at most `ms`, for the worker to raise its counter past what the parent last saw. */
+function answered(parser: Parser, ms: number): boolean {
+  const until = performance.now() + ms;
+  for (;;) {
+    const now = Atomics.load(parser.signal, 0);
+    if (now !== parser.seen) {
+      parser.seen = now;
+      return true;
+    }
+    const left = until - performance.now();
+    if (left <= 0) return false;
+    Atomics.wait(parser.signal, 0, parser.seen, left);
+  }
+}
+
+/** Stops `parser`'s worker (it may be inside the parse: termination interrupts it) and forgets it. */
+function stop(parser: Parser): void {
+  if (running === parser) running = undefined;
+  parser.port.close();
+  parser.worker.terminate().then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
+/** The worker's side: load the compiler, say ready, then answer each request in turn. */
+function serve(signal: Int32Array, port: MessagePort): void {
   const vue = compiler();
+  const raise = (): void => {
+    Atomics.add(signal, 0, 1);
+    Atomics.notify(signal, 0);
+  };
+  port.on("message", (value) => {
+    const { text, bounds } = value as Request;
+    let answer: Answer;
+    try {
+      answer = { ok: true, nodes: walk(vue, text, bounds) };
+    } catch (error) {
+      answer = error instanceof ViewParseError ? { ok: false, why: error.why, line: error.line, message: error.message } : { ok: false, why: undefined, line: 1, message: error instanceof Error ? error.message : String(error) };
+    }
+    port.postMessage(answer);
+    raise();
+  });
+  raise();
+}
+
+/** The parse and the walk of {@link parseView}, inside the worker. */
+function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewNode[] {
   let error: Vue.CompilerError | undefined;
   const root = vue.parse(text, {
     parseMode: "sfc",
@@ -139,3 +263,6 @@ export function parseView(text: string, bounds: ViewBounds): readonly ViewNode[]
   };
   return root.children.map((c) => node(c, 0));
 }
+
+const data = workerData as { readonly role?: unknown; readonly signal?: unknown; readonly port?: unknown } | null | undefined;
+if (!isMainThread && data?.role === ROLE && data.signal instanceof Int32Array && data.port instanceof MessagePort) serve(data.signal, data.port);

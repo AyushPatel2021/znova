@@ -6,7 +6,7 @@ import process from "node:process";
 import { buildMany, type BuildResult } from "../build.ts";
 import { type BuildWarning, DefinitionError } from "../errors.ts";
 import type { Decisions } from "../lock.ts";
-import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, type Env, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "../settings.ts";
+import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, type Env, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "../settings.ts";
 
 export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--rebuild] [--module-path DIR]...
 
@@ -80,6 +80,11 @@ counted or capped) may total ZN_BUILD_COPY_BYTES bytes (default 33554432, 1 to 1
 ZN-M037). One sandbox may run ZN_BUILD_SANDBOX_MS milliseconds (default 60000, 1000 to 3600000), hold
 ZN_BUILD_SANDBOX_HEAP_MB MiB of heap (default 256, 64 to 4096) and send ZN_BUILD_RESULT_BYTES bytes of
 result (default 16777216, 1048576 to 268435456); a value out of range is ZN-M122.
+
+Vue's parser reads each view file (views/*.vue) in a worker thread that may take ZN_BUILD_VIEW_MS
+milliseconds per file (default 10000, 100 to 3600000) and hold ZN_BUILD_VIEW_HEAP_MB MiB of heap
+(default 256, 64 to 4096); a parse not done in time is stopped and the file refused (ZN-E519). A value
+out of range is ZN-M122.
 
 Each definition may nest at most ZN_BUILD_DEFINITION_DEPTH objects and arrays deep (default 64, at
 most 1000) and hold at most ZN_BUILD_DEFINITION_NODES values (default 100000, a shared object counted
@@ -198,6 +203,8 @@ export async function main(argv: readonly string[], bounds: { readonly parser?: 
       sandboxMs: wholeSetting(SANDBOX_MS, undefined, env),
       sandboxHeapMb: wholeSetting(SANDBOX_HEAP_MB, undefined, env),
       resultBytes: wholeSetting(RESULT_BYTES, undefined, env),
+      viewMs: wholeSetting(VIEW_MS, undefined, env),
+      viewHeapMb: wholeSetting(VIEW_HEAP_MB, undefined, env),
       onBuilt: report,
       onWarning: warn,
     });

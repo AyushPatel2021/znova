@@ -290,3 +290,39 @@ declare module "node:perf_hooks" {
 declare module "node:v8" {
   export function getHeapStatistics(): { readonly total_allocated_bytes: number };
 }
+
+declare module "node:worker_threads" {
+  /** The parse of a view file runs in one (`view-parse.ts`), bounded in time and heap. */
+  export class MessagePort {
+    postMessage(value: unknown): void;
+    on(event: "message", listener: (value: unknown) => void): this;
+    close(): void;
+  }
+  export class MessageChannel {
+    readonly port1: MessagePort;
+    readonly port2: MessagePort;
+  }
+  export interface ResourceLimits {
+    readonly maxOldGenerationSizeMb?: number;
+    readonly maxYoungGenerationSizeMb?: number;
+    readonly codeRangeSizeMb?: number;
+    readonly stackSizeMb?: number;
+  }
+  export interface WorkerOptions {
+    readonly workerData?: unknown;
+    readonly transferList?: readonly MessagePort[];
+    readonly resourceLimits?: ResourceLimits;
+    readonly execArgv?: readonly string[];
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  }
+  export class Worker {
+    constructor(file: string | URL, options?: WorkerOptions);
+    on(event: "error", listener: (error: unknown) => void): this;
+    unref(): void;
+    terminate(): Promise<number>;
+  }
+  export const isMainThread: boolean;
+  export const workerData: unknown;
+  /** The next message queued on `port`, read without waiting; `undefined` when there is none. */
+  export function receiveMessageOnPort(port: MessagePort): { readonly message: unknown } | undefined;
+}

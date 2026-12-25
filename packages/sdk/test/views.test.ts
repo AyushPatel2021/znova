@@ -11,7 +11,8 @@ import { test } from "node:test";
 
 import type { ManifestJson, ViewJson } from "../src/manifest.ts";
 import { toolsHash, viewParserClosure } from "../src/stamp.ts";
-import { groupBy, viewFolder, viewOf, withViews } from "../src/view-files.ts";
+import { VIEW_HEAP_MB, VIEW_MS } from "../src/settings.ts";
+import { groupBy, viewCaps, viewFolder, viewOf, withViews } from "../src/view-files.ts";
 import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS } from "../src/view-limits.ts";
 import { build, MODULE_TS, readJson, SPEC, withScratch, writeModule } from "./helpers.ts";
 
@@ -200,8 +201,19 @@ test("the template refuses what the guard refuses, and bindings that could set a
     ['<b v-bind.prop="obj" />', /with no argument/],
     ['<b :[name]="v" />', /:\[name\], a binding with a dynamic argument/],
     ['<b v-bind:[name]="v" />', /a binding with a dynamic argument/],
+    // A plain attribute named with a binding's prefix: written so, or read as text under v-pre.
+    ['<b ^onclick="go()" />', /the plain attribute \^onclick, named with a binding's prefix/],
+    ['<b ^style="color: red" />', /the plain attribute \^style/],
+    ['<b v-pre .innerHTML="x" />', /the plain attribute \.innerHTML/],
+    ['<b v-pre :onclick="h" />', /the plain attribute :onclick/],
+    ['<b v-pre @click="h" />', /the plain attribute @click/],
+    ['<b v-pre #item />', /the plain attribute #item/],
+    ['<b v-pre v-html="x" />', /the plain attribute v-html/],
+    ['<b v-pre V-HTML="x" />', /the plain attribute V-HTML/],
   ];
   for (const [child, why] of forms) await refused(at(child), "ZN-E519", why, 3);
+  // v-pre alone, with plain attributes and text, is not refused.
+  assert.equal((await entry(at('<p v-pre class="raw" data-x="1">{{ raw }}</p>'))).kind, "list");
   // Deep in the tree, and on the root itself.
   await refused(VIEW('<list-view model="crm:lead"><group><group>\n<b v-html="x" /></group></group></list-view>'), "ZN-E519", /v-html/, 3);
   await refused(VIEW('<list-view model="crm:lead" style="x" />'), "ZN-E519", /a style attribute/, 2);
@@ -431,4 +443,45 @@ test("the installed parser's closure is the ten packages DEPENDENCIES.md lists",
   ]);
   const register = readFileSync(join(SPEC, "../DEPENDENCIES.md"), "utf8");
   for (const name of names) assert.match(register, new RegExp(`^\\| ${name.replaceAll("/", "\\/")} \\| npm `, "m"), `${name} has its register row`);
+});
+
+// ── The parse's own caps ──
+
+test("a view whose parse does not finish within ZN_BUILD_VIEW_MS is refused with ZN-E519, and the next view parses", async () => {
+  assert.deepEqual([VIEW_MS.fallback, VIEW_MS.min, VIEW_MS.max, VIEW_HEAP_MB.fallback, VIEW_HEAP_MB.min, VIEW_HEAP_MB.max], [10_000, 100, 3_600_000, 256, 64, 4096]);
+  const fine = VIEW('<list-view model="crm:lead"><b v-for="item in items" /></list-view>');
+  // A v-for value of about 200 KiB: within the file's bytes, far past the time this test gives the parse.
+  const slow = VIEW(`<list-view model="crm:lead"><b v-for="${" ".repeat(200 * 1024)}" /></list-view>`);
+  await withScratch(async (dir) => {
+    writeModule(dir, { "views/lead_list.vue": fine, "views/lead_board.vue": slow });
+    // The worker is started (and Vue loaded) with the default caps, so the short cap below times the parse alone.
+    assert.equal(viewOf(dir, "crm", "lead_list").kind, "list");
+    const short = { ms: 200, heapMb: VIEW_HEAP_MB.fallback };
+    assert.throws(
+      () => viewOf(dir, "crm", "lead_board", short),
+      (e: unknown) => {
+        assert.ok(e instanceof Error);
+        assert.match(e.message, /^ZN-E519: views\/lead_board\.vue:1: the parse did not finish within 200 ms and 256 MiB/);
+        assert.match(e.message, /raise ZN_BUILD_VIEW_MS or ZN_BUILD_VIEW_HEAP_MB/);
+        return true;
+      },
+    );
+    // The stopped worker is replaced: the next view parses, under the same caps and under another heap.
+    assert.equal(viewOf(dir, "crm", "lead_list").kind, "list");
+    assert.equal(viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.fallback, heapMb: 128 }).kind, "list");
+  });
+});
+
+test("the view parse settings come from the environment, and a value out of range is ZN-M122", async () => {
+  assert.deepEqual(viewCaps({}), { ms: 10_000, heapMb: 256 });
+  assert.deepEqual(viewCaps({ ZN_BUILD_VIEW_MS: "100", ZN_BUILD_VIEW_HEAP_MB: "4096" }), { ms: 100, heapMb: 4096 });
+  for (const [name, value] of [["ZN_BUILD_VIEW_MS", "99"], ["ZN_BUILD_VIEW_MS", "3600001"], ["ZN_BUILD_VIEW_HEAP_MB", "63"], ["ZN_BUILD_VIEW_HEAP_MB", "4097"]] as const) {
+    assert.throws(() => viewCaps({ [name]: value }), new RegExp(`ZN-M122: ${name} is "${value}"`), `${name}=${value}`);
+  }
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "m"), { "module.ts": MODULE_TS("crm") });
+    for (const [name, option] of [["ZN_BUILD_VIEW_MS", { viewMs: 99 }], ["ZN_BUILD_VIEW_HEAP_MB", { viewHeapMb: 63 }]] as const) {
+      await assert.rejects(() => build({ dir: root, ...option }), new RegExp(`ZN-M122: ${name} is`), name);
+    }
+  });
 });

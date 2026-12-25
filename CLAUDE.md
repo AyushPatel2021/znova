@@ -198,7 +198,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
 - `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` checks every commit message after `HISTORY_FROM`, the
   last commit before three words were banned, up to HEAD): rules 1, 3 (file
   types and `.vue` attributes and bindings: no binding of an `on*` key anywhere, no argument-less or dynamic
-  `v-bind` in module views; decisions 4.2 part 11.1), no embedded repositories, no leftover temporary debug mark in a comment, and rule 11 (secret-shaped
+  `v-bind`, `^` attribute or `v-pre` in module views; decisions 4.2 part 11.1), no embedded repositories, no leftover temporary debug mark in a comment, and rule 11 (secret-shaped
   strings in every indexed file and commit message, reported as file and line only, never the text), and no
   co-author trailer line in a commit message (`--msg`, `--history`; #564). A check whose
   grep cannot run fails the guard, never reads as clean. Banned list: `config/banned-terms.b64`, never decoded
