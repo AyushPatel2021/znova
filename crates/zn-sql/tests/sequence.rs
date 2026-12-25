@@ -5,7 +5,10 @@
 //! commit exactly `start` to `start + N - 1`; two writers crossing two series or two tables never
 //! deadlock; a null series date and a kept number of another period are refused in SQL; the counter
 //! is never deleted by the application role, and its updates stay HOT; a draw of 1,000 records,
-//! at 1,000 records or over 1,000 series, joins nothing that grows with their product.
+//! in one series or over 1,000 series, joins nothing that grows with their product; a kept number
+//! raises a counter that exists, a write that only keeps leaves its `drawn_at` and a drawing one
+//! moves it, under a scope text that needs escaping; a record whose series the counter map misses
+//! is refused, never left unnumbered while its counter moves.
 mod common;
 
 use std::error::Error;
@@ -25,7 +28,8 @@ use zn_testkit::TestDb;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-/// A numbered document: scoped by company, dated by `dated`, a `due` stored beside it.
+/// A numbered document: scoped by company, dated by `dated`, a `due` stored beside it; `amount`
+/// is a scope no manifest declares (a `numeric`), for the counter map's miss (#657).
 const SCHEMA: &str = r"
 CREATE TABLE seq_doc (
   tenant_id bigint NOT NULL,
@@ -35,6 +39,7 @@ CREATE TABLE seq_doc (
   state text,
   dated date,
   code text,
+  amount numeric,
   PRIMARY KEY (tenant_id, id)
 );
 CREATE UNIQUE INDEX seq_doc__number__uq ON seq_doc (tenant_id, company, number) NULLS NOT DISTINCT
@@ -1053,5 +1058,169 @@ async fn a_draw_over_a_thousand_series_matches_each_record_once() -> Result {
             "company {company}"
         );
     }
+    Ok(())
+}
+
+// ── The counter upsert's branches and the missed series | #657 ──
+
+/// `T-{n:3}`, never reset, scoped by the text `state`, dated by the tenant's today, numbering
+/// `code`.
+fn tagged() -> Numbered {
+    Numbered {
+        model: "demo:7".into(),
+        field: "demo:8".into(),
+        column: id("code"),
+        parts: vec![Part::Text("T-".into()), Part::Counter { width: 3 }],
+        reset: Reset::Never,
+        scope: vec![id("state")],
+        date: None,
+        assign: Assign::Create,
+        start: 1,
+    }
+}
+
+/// Inserts one document of `tenant` 1 as the owner, committed; its id.
+async fn insert_raw(
+    owner: &tokio_postgres::Client,
+    state: &str,
+    code: Option<&str>,
+) -> Result<i64> {
+    Ok(owner
+        .query_one(
+            "INSERT INTO seq_doc (tenant_id, state, code) VALUES (1, $1, $2) RETURNING id",
+            &[&state, &code],
+        )
+        .await?
+        .get(0))
+}
+
+/// The counter of `model` in tenant 1 under the one-text scope `state`: `next`, `drawn_at` as
+/// text, and whether `drawn_at` is after `since`.
+async fn tagged_counter(
+    owner: &tokio_postgres::Client,
+    state: &str,
+    since: Option<&str>,
+) -> Result<(i64, Option<String>, Option<bool>)> {
+    let row = owner
+        .query_one(
+            "SELECT next, drawn_at::text, drawn_at > $3::text::timestamptz FROM \
+             zn_sequence_counter WHERE tenant_id = 1 AND model = $1 AND scope = \
+             jsonb_build_array($2::text) AND period = ''",
+            &[&"demo:7", &state, &since],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1), row.get(2)))
+}
+
+/// A kept number above a counter that exists raises it (`GREATEST` picks the kept value), a write
+/// that only keeps leaves the counter's `drawn_at`, and a drawing write moves it, all under a
+/// scope text with a quote, double quotes and non-ASCII letters, so the map keys of an existing
+/// counter match through `jsonb` escaping.
+#[tokio::test]
+async fn a_kept_number_raises_a_counter_that_exists_and_only_a_draw_moves_its_drawn_at() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let owner = raw(t.owner_url()).await?;
+    let f = tagged();
+    let state = "O'Brien \"\u{fc}\" \u{3a9}";
+    // A first draw makes the counter: next 2, stamped.
+    let first = insert_raw(&owner, state, None).await?;
+    let tx = db.begin(TenantId(1)).await?;
+    assert_eq!(tx.draw(&one("seq_doc", &f, vec![first], vec![])).await?, 1);
+    tx.commit().await?;
+    let (next, stamped, _) = tagged_counter(&owner, state, None).await?;
+    assert_eq!(next, 2);
+    let Some(stamped) = stamped else {
+        return Err("a drawing write stamps drawn_at".into());
+    };
+    // A write that only keeps `T-040`: the counter rises above it and keeps its stamp.
+    let kept_id = insert_raw(&owner, state, Some("T-040")).await?;
+    let kept: Vec<Kept> = sequence::kept(kept_id, &f.parts, "T-040")
+        .into_iter()
+        .collect();
+    assert_eq!(kept.len(), 1);
+    let tx = db.begin(TenantId(1)).await?;
+    assert_eq!(tx.draw(&one("seq_doc", &f, vec![], kept)).await?, 0);
+    tx.commit().await?;
+    assert_eq!(
+        tagged_counter(&owner, state, Some(&stamped)).await?,
+        (41, Some(stamped.clone()), Some(false))
+    );
+    // A drawing write continues past the kept number and stamps the counter again.
+    let last = insert_raw(&owner, state, None).await?;
+    let tx = db.begin(TenantId(1)).await?;
+    assert_eq!(tx.draw(&one("seq_doc", &f, vec![last], vec![])).await?, 1);
+    tx.commit().await?;
+    let (next, _, moved) = tagged_counter(&owner, state, Some(&stamped)).await?;
+    assert_eq!((next, moved), (42, Some(true)));
+    let codes: Vec<(i64, Option<String>)> = owner
+        .query(
+            "SELECT id, code FROM seq_doc WHERE tenant_id = 1 ORDER BY id",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            (first, Some("T-001".to_owned())),
+            (kept_id, Some("T-040".to_owned())),
+            (last, Some("T-041".to_owned())),
+        ]
+    );
+    Ok(())
+}
+
+/// A dated record whose series key the counter map misses is refused (`ZNV07` rule 2, `ZN-S353`)
+/// and its counter rolls back, never left unnumbered while the counter moves. A scope holds only
+/// `int8` and `text` values, whose equal keys print the same text, so no manifest reaches it; a
+/// `numeric` scope does: `[1.0]` conflicts with the stored `[1.00]` (equal as `jsonb`), whose key
+/// text the upsert returns.
+#[tokio::test]
+async fn a_record_whose_series_the_counter_map_misses_is_refused() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let owner = raw(t.owner_url()).await?;
+    let mut f = tagged();
+    f.scope = vec![id("amount")];
+    owner
+        .batch_execute(&format!(
+            "INSERT INTO {} (tenant_id, model, field, scope, period, next) VALUES \
+             (1, 'demo:7', 'demo:8', '[1.00]', '', 7)",
+            sequence::TABLE
+        ))
+        .await?;
+    let doc: i64 = owner
+        .query_one(
+            "INSERT INTO seq_doc (tenant_id, amount) VALUES (1, 1.0) RETURNING id",
+            &[],
+        )
+        .await?
+        .get(0);
+    let tx = db.begin(TenantId(1)).await?;
+    let e = tx.draw(&one("seq_doc", &f, vec![doc], vec![])).await.err();
+    assert_eq!(
+        e,
+        Some(DbError::Series {
+            rule: sequence::SERIES_MISSED,
+            ids: vec![doc]
+        })
+    );
+    assert_eq!(e.as_ref().map(DbError::code), Some("ZN-S353"));
+    drop(tx);
+    // Nothing moved: the counter holds 7 and the record has no number.
+    let row = owner
+        .query_one(
+            "SELECT (SELECT next FROM zn_sequence_counter WHERE tenant_id = 1 AND model = \
+             'demo:7'), (SELECT code FROM seq_doc WHERE tenant_id = 1 AND id = $1)",
+            &[&doc],
+        )
+        .await?;
+    assert_eq!(
+        (row.get::<_, i64>(0), row.get::<_, Option<String>>(1)),
+        (7, None)
+    );
     Ok(())
 }
