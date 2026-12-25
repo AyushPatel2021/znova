@@ -734,26 +734,45 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   alone, like the executor's: no user edited that record. Deletes recompute what pointed at the
   deleted rows too: a path ending in a relation is watched for deletes of what it reaches, and
   before a delete the server notes every row the database will delete with it (`on_delete:
-  cascade`, recursively) and every reference it will empty (`set_null`). That walk is one recursive
-  statement over every edge (2026-12-25; `zn_sql::query::Reach`): each model the delete reaches and
-  each emptied reference is a tag, `UNION` keeps each (tag, row) once, so a row two paths reach
-  counts once and a cycle in the data ends, and every edge filters on the tenant. It is read capped
-  at `ZN_CASCADE_INLINE` + 1 rows (default 10,000, or `ZN_LOCK_CAP` when lower; 1 to `ZN_LOCK_CAP`);
-  a walk that reaches more runs again behind a transaction cursor (`DECLARE ... NO SCROLL CURSOR`,
-  `FETCH FORWARD`, then `CLOSE`) and is noted page by page, so at most a page of the walk's ids is
-  held at a time, nothing is left out at any size, and the walk is evaluated once (keyset pages
-  would re-run the recursion per page). The transaction numbers its cursors, so two walks never
-  share one. This replaces the per-edge, per-level walk. The edges come from the plan's incoming
-  references (`zn_logic::plan::Plan::incoming`, worked out once per installation). `restrict`
-  references are left to the database, which refuses the delete; `ref_many` link rows are not
-  walked, since a deleted row's own note already makes due every owner reading through a link (its
-  watch walks back over the link table while the link rows are still there; `tests/delete_walk.rs`
-  proves it with a stored sum over a link to rows a cascade two levels down deletes). A delete
-  reaching more than a page sends the declare, one fetch per page and the close more (tested in
-  `zn-server` `tests/delete_walk.rs`). Measured (2026-12-26, Postgres 18, `work_mem` 4 MB): a walk
-  reaching 1,100,001 rows over two levels reads its first page of 10,000 in 0.39 s and all of it in
-  4.4 s; the backend peaks at 88 MB, the `UNION`'s set of rows seen (about 80 bytes a row), which
-  the close frees before the recomputes. The update notes include
+  cascade`, recursively) and every reference it will empty (`set_null`). That walk is one statement
+  over every edge (2026-12-25, revised 2026-12-26; `zn_sql::query::Reach`): each model the delete
+  reaches and each emptied reference is a tag, and every edge filters on the tenant. Two forms,
+  picked from the edges. When no tag reaches itself (a tree, or a diamond where two paths meet),
+  one plain `WITH` holds a CTE per tag in level order, each a semi-join of its table on the tags it
+  is reached from: one join per edge, planned as a whole (an index probe for a few rows, a hash join
+  for many, spilling to disk past `work_mem`); only a tag reached over several edges dedups (the
+  `UNION` of them). When an edge leads back (a model referencing itself, or a loop of models), it is
+  `WITH RECURSIVE` with `UNION`, so a cycle in the data ends. Either runs behind a transaction cursor
+  (`DECLARE ... NO SCROLL CURSOR`) sent together with its first `FETCH FORWARD` of
+  `ZN_CASCADE_INLINE` rows (default 10,000, or `ZN_LOCK_CAP` when lower; 1 to `ZN_LOCK_CAP`): one
+  round trip and one evaluation for a small walk; a walk longer than a page is noted page by page
+  and then closed (`CLOSE`), so at most a page of the walk's ids is held at a time, nothing is left
+  out at any size, and nothing is evaluated twice (keyset pages would re-run the walk per page). A
+  walk that ends within its first page holds less than a page on the server and is left to the end
+  of the transaction. The transaction numbers its cursors, so two walks never share one. This
+  replaces the per-edge, per-level walk and the capped read run again behind a cursor of the first
+  version. The edges come from the plan's incoming references (`zn_logic::plan::Plan::incoming`,
+  worked out once per installation). `restrict` references are left to the database, which refuses
+  the delete; `ref_many` link rows are not walked, since a deleted row's own note already makes due
+  every owner reading through a link (its watch walks back over the link table while the link rows
+  are still there; `tests/delete_walk.rs` proves it with a stored sum over a link to rows a cascade
+  two levels down deletes). Statements: every delete sends one more than before, the declare riding
+  in the first fetch's round trip (the delete routes' budgets in `roundtrips.rs` rose by one
+  statement, none by a round trip); past a page, one fetch per page and the close. Measured
+  (2026-12-26, Postgres 18, `work_mem` 4 MB, a three-level cascade with a `set_null` edge, half of
+  each table reached), database time:
+
+  | Rows reached | Per-edge, per-level (before) | Recursive form | Level form |
+  |---|---|---|---|
+  | 122,001 | 51 to 68 ms, plus the ids sent back and forth | 300 to 360 ms | 59 to 82 ms |
+  | 1,220,001 | about 0.5 s, plus the ids sent back and forth | 3.3 s | 1.1 to 1.6 s |
+
+  The before column is its statements alone; with the ids' round trips the system review measured
+  120 ms and 2.15 s. Backend memory at 1,220,001 rows: 22 MB for the level form (its CTEs spill to
+  disk), 97 MB for the recursive one (the `UNION`'s set of rows seen, about 80 bytes a row, freed by
+  the close). The level form is a single evaluation at about the earlier walk's speed; the
+  recursive form, used only for cycles, is about three times slower at this size and holds the set
+  of rows seen while it runs. The update notes include
   `version`, `updated_at` and `updated_by`, and a create's own computes reading system columns run
   again after the insert. Recomputes run in rounds (everything due, each model's groups in
   dependency order), at most 256. A value the database itself refuses after a recompute (a check
@@ -766,8 +785,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   the rules, answer `ZN-H423` carrying `logic.contract`; broken constraints answer `422 ZN-H422`
   with every violation (`{model, constraint, record, field?, message}`, only `{model, constraint,
   message}` for a row the caller cannot read).
-  - *Toolkit* of the delete walk (rule 21, section 12). Applies: round trips (one statement whatever
-    the depth); database index (each edge probe uses the planner's `(tenant_id, fk)` index); paging (a
+  - *Toolkit* of the delete walk (rule 21, section 12). Applies: round trips (one evaluation whatever
+    the depth, declared with its first page in one round trip); database index (each edge probe uses the planner's `(tenant_id, fk)` index); paging (a
     cursor evaluated once, not keyset pages); limits (the page is an operator setting, the data never
     capped); timeouts (each statement runs under the writer lane's `statement_timeout`, the fetch loop
     under the request deadline); rate limit (the delete routes' write allowance); monitoring (no new
