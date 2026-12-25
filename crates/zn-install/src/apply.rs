@@ -139,6 +139,24 @@ pub struct Schema {
     /// The target is an older release of the installed modules (a rolling deploy restarting an older
     /// process): nothing was planned or applied, and the per-tenant steps are skipped.
     pub older: bool,
+    /// The release serving after this run built the installed numbered fields' unique indexes
+    /// (docs/decisions.md 7.17 part 4): until one does, a tenant held for repeated numbers stays held.
+    /// A release this run recorded builds them; a resumed one did as it recorded.
+    pub numbered: bool,
+    /// The repeats that kept this run from building the numbered fields' unique indexes, counted
+    /// before the build while tenants held for them are among the run's ([`Gate::numbers_held`]):
+    /// the run planned without the builds and recorded no release for them (docs/decisions.md 7.17
+    /// part 4).
+    pub repeats: Option<Repeats>,
+}
+
+/// The tenants whose rows repeat the numbers of a numbered field, each with how many, by tenant id
+/// (docs/decisions.md 7.17 part 4); never a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repeats {
+    /// The field, as its build step names it (`model.field`).
+    pub field: String,
+    pub tenants: Vec<(i64, u64)>,
 }
 
 /// The approval rules and the shape of the run.
@@ -156,6 +174,11 @@ pub struct Gate {
     /// Tenants held when the run started ([`crate::hold`]): no contract step runs while any is, since
     /// a held tenant has not finished the data steps of the release the contract would close.
     pub held: Vec<i64>,
+    /// Tenants held for repeated numbers (`ZN-H819`, released or not): the run's, and every other
+    /// one while the settled release did not build the numbered fields' indexes. While any is, a run
+    /// whose only change is those builds counts the repeats first and, while they last, plans
+    /// without the builds (docs/decisions.md 7.17 part 4).
+    pub numbers_held: Vec<i64>,
     /// How long the run waits after recording the columns it makes nullable, before the expand
     /// steps drop their `NOT NULL` (`ZN_RELAX_WAIT_MS`, [`crate::RELAX_WAIT`] by default).
     pub relax_wait: Duration,
@@ -293,8 +316,7 @@ pub(crate) async fn schema(
         .await
         .map_err(InstallError::db("reading the dev flag"))?;
     let (r, mark) = releases_marked(m).await?;
-    let newest = newest(&r);
-    let view = View::new(gate, mark);
+    let (newest, view) = (newest(&r), View::new(gate, mark));
     let state = r.state.clone();
     let mut out = Schema {
         state: state.clone(),
@@ -305,20 +327,16 @@ pub(crate) async fn schema(
         contracted: None,
         ran: 0,
         older: false,
+        numbered: r.numbered.settled,
+        repeats: None,
     };
     if serves_as_is(&r, &state, target, gate)? {
         out.older = true;
         return marked(m, out, newest, &view).await;
     }
-    let (plan, older_expanding) = plan_toward(&r, target, retired, app_role)?;
-    let sha = plan_sha256(&plan);
-    if let Some((release, recorded, _)) = &r.expanding
-        && *recorded != sha
-    {
-        // Same manifests, another plan (different retired ids, or another planner): resuming would
-        // bind it to objects the recorded plan half-built.
-        return Err(InstallError::Unfinished { release: *release });
-    }
+    let (plan, sha, older_expanding, repeats) =
+        planned(m, &r, (target, retired, app_role), gate).await?;
+    out.repeats = repeats;
     out.plan = plan.clone();
     out.plan_sha256.clone_from(&sha);
     // An unchanged target still changes with work of its own ([`changes_alone`]).
@@ -384,7 +402,7 @@ pub(crate) async fn schema(
     };
     relax(m, &plan, id, &view, gate).await?;
     out.ran += run(m, &plan, Phase::Expand, gate).await?;
-    out.release = Some(id);
+    (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
     if gate.contract && gate.held.is_empty() {
         set_phase(m, id, ReleasePhase::Expanded).await?;
         out.ran += run(m, &plan, Phase::Contract, gate).await?;
@@ -1011,8 +1029,9 @@ const UNIQUE_VIOLATION: &str = "23505";
 /// A numbered field's unique index whose build its rows refused (`23505`): the `INVALID` index
 /// the build left is dropped (a failure there is logged; the next run drops it before it builds
 /// again), the numbers held more than once are counted tenant by tenant (each tenant with repeats
-/// logged with its count), and the run stops with `ZN-H819`, which names the field and the count,
-/// never a value or a tenant (docs/decisions.md 7.17 part 4, #573).
+/// logged with its count), and the answer is `ZN-H819`, which names the field and the count, never a
+/// value or a tenant, and carries the tenants to hold (docs/decisions.md 7.17 part 4, #573): none
+/// when the drop or the count failed, since a release finished without the index needs it gone.
 async fn numbers_repeat(
     m: &Migrator,
     step: &Step,
@@ -1022,30 +1041,204 @@ async fn numbers_repeat(
     let drop = DdlOp::DropIndex {
         name: index.index.name.clone(),
     };
-    if let Err(error) = m.apply_op(&drop).await {
-        tracing::warn!(step = %step.note(), %error, "dropping the index a failed build left");
-    }
-    let count = match m.numbered_duplicates(index, statement).await {
+    let dropped = match m.apply_op(&drop).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(step = %step.note(), %error, "dropping the index a failed build left");
+            false
+        }
+    };
+    let (count, tenants) = match m.numbered_duplicates(index, statement).await {
         Ok(repeated) => {
-            // The operator's list of tenants to fix: a tenant id and a count, never a value.
-            for (tenant, count) in &repeated {
-                tracing::warn!(
-                    tenant,
-                    count,
-                    field = %step.subject,
-                    "a tenant's records hold numbers more than once; the field's unique index cannot be built"
-                );
-            }
-            Some(repeated.iter().map(|(_, n)| n).sum())
+            log_repeats(step, &repeated);
+            let count = Some(repeated.iter().map(|(_, n)| n).sum());
+            (count, if dropped { repeated } else { Vec::new() })
         }
         Err(error) => {
             tracing::warn!(step = %step.note(), %error, "counting the numbers held twice");
-            None
+            (None, Vec::new())
         }
     };
     InstallError::NumberedDuplicates {
         field: step.subject.clone(),
         count,
+        tenants,
+    }
+}
+
+/// What [`without_numbered`] recorded: the release, the plan hash it replaced and the one it
+/// recorded, and the approval carried over to the plan without the builds ([`carry`]; `None` when
+/// it does not carry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Remarked {
+    pub release: i64,
+    pub was: String,
+    pub now: String,
+    pub approved: Option<String>,
+}
+
+/// After the rows of some tenants refused a numbered field's unique index (the executor held them):
+/// records the expanding release as one that does not build the installed numbered fields'
+/// indexes, with the hash of its plan without them, so the next [`schema`] finishes it as a release
+/// an older framework left and a contract plans again to that hash; the next run builds them again
+/// (docs/decisions.md 7.17 part 4). Both plans are made, as recorded and without the builds, so
+/// `approved` carries over only as [`carry`] allows. Two statements: the releases read, then the
+/// mark, which is idempotent ([`Migrator::mark_release_older`]).
+///
+/// # Errors
+/// `ZN-M079` without an expanding release, or when it is not one this framework recorded with its
+/// numbered indexes nor one already marked with the same hash; the plan's errors; `ZN-M080`.
+pub(crate) async fn without_numbered(
+    m: &Migrator,
+    (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
+    approved: Option<&str>,
+) -> Result<Remarked, InstallError> {
+    let mut r = releases(m).await?;
+    let Some((id, recorded, _)) = r.expanding.clone() else {
+        return Err(InstallError::Record(
+            "no expanding release to finish without its numbered indexes".to_owned(),
+        ));
+    };
+    let (full, _) = plan_toward(&r, target, retired, app_role)?;
+    r.numbered.expanding = false;
+    let (reduced, _) = plan_toward(&r, target, retired, app_role)?;
+    let now = plan_sha256(&reduced);
+    let marked = m
+        .mark_release_older(id, &now)
+        .await
+        .map_err(InstallError::db(
+            "recording the release without its numbered indexes",
+        ))?;
+    if !marked {
+        return Err(InstallError::Record(format!(
+            "release {id} is not the expanding release that recorded the numbered fields' indexes, \
+             nor one recorded without them with the same plan; nothing was marked"
+        )));
+    }
+    let approved = carry(approved, &full, &reduced).filter(|_| plan_sha256(&full) == recorded);
+    Ok(Remarked {
+        release: id,
+        was: recorded,
+        now,
+        approved,
+    })
+}
+
+// ── while repeated numbers last | docs/decisions.md 7.17 part 4 ──
+
+/// The approval of `full` carried over to `reduced`, the same plan without the numbered fields'
+/// unique index builds: the hash of `reduced` when `approved` is the hash of `full` and `full`
+/// without those builds is `reduced` step for step, in order. `None` otherwise, so a plan that
+/// differs in any other way is refused as unapproved (`ZN-M071`) like any other.
+pub(crate) fn carry(approved: Option<&str>, full: &Plan, reduced: &Plan) -> Option<String> {
+    if approved? != plan_sha256(full) {
+        return None;
+    }
+    let kept = full
+        .steps
+        .iter()
+        .filter(|s| numbered_index(&s.op).is_none());
+    kept.eq(reduced.steps.iter()).then(|| plan_sha256(reduced))
+}
+
+/// The plan without the numbered fields' unique index builds, and the repeats that keep them
+/// waiting, when the target is the installed one, no release is resumed and those builds are the
+/// plan's only change, while tenants are held for repeated numbers ([`Gate::numbers_held`]) or held
+/// for another reason ([`Gate::held`]) under a settled release still expanded (docs/decisions.md
+/// 7.17 part 4). Each numbered index `plan`
+/// builds is counted in order until one repeats; then the run plans without the builds, so it
+/// records no release and tries no build its rows refuse, and the repeats name the tenants to hold.
+/// With a tenant held for another reason the run plans without the builds whatever the count says,
+/// so the hold never refuses the run (`ZN-M091`) and the walk moves that tenant first; the next run
+/// builds. Otherwise the plan runs as it is when nothing repeats any more or a count failed
+/// (logged; the build then finds out). A new target is never held back here: it records its
+/// release and tries the build once, as any run. The count is [`Migrator::numbered_duplicates`]:
+/// two round trips per page of 500 tenants and one to restore the session, per index counted.
+async fn while_repeating(
+    m: &Migrator,
+    r: &Releases,
+    (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
+    gate: &Gate,
+    plan: Plan,
+) -> Result<(Plan, Option<Repeats>), InstallError> {
+    // Only a settled release still expanded makes a hold refuse the run (`ZN-M091`, its contract
+    // runs first); once it is contracted a new release's contract waits for the held tenant anyway.
+    let held = !gate.held.is_empty()
+        && r.settled
+            .as_ref()
+            .is_some_and(|s| s.phase == ReleasePhase::Expanded);
+    let waits = (held || !gate.numbers_held.is_empty())
+        && r.expanding.is_none()
+        && r.settled.is_some()
+        && r.state.target == target
+        && builds_numbered_indexes(&plan);
+    if !waits {
+        return Ok((plan, None));
+    }
+    let reduced = plan_next(&r.state, target, retired, app_role, (false, true))?;
+    if changes_alone(&reduced) {
+        return Ok((plan, None));
+    }
+    for step in &plan.steps {
+        let Some(index) = numbered_index(&step.op) else {
+            continue;
+        };
+        match m.numbered_duplicates(index, gate.statement).await {
+            Ok(tenants) if tenants.is_empty() => {}
+            Ok(tenants) => {
+                log_repeats(step, &tenants);
+                tracing::warn!(
+                    step = %step.note(),
+                    tenants = tenants.len(),
+                    "numbers still repeat; the numbered fields' unique indexes wait, and no release is recorded"
+                );
+                let field = step.subject.clone();
+                return Ok((reduced, Some(Repeats { field, tenants })));
+            }
+            Err(error) => {
+                tracing::warn!(step = %step.note(), %error, "counting the numbers held twice before the build");
+                break;
+            }
+        }
+    }
+    // Held tenants never wait on a build that is the only change: the walk moves them first.
+    Ok(if held { (reduced, None) } else { (plan, None) })
+}
+
+/// The plan from the installed state toward `target` ([`plan_toward`]), without the numbered
+/// fields' unique index builds while their repeats last ([`while_repeating`]), with its hash and
+/// whether it finishes a release an older framework left.
+///
+/// # Errors
+/// `ZN-M086` when it would resume a release recorded with another plan; the plan's errors.
+async fn planned(
+    m: &Migrator,
+    r: &Releases,
+    (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
+    gate: &Gate,
+) -> Result<(Plan, String, bool, Option<Repeats>), InstallError> {
+    let (plan, older_expanding) = plan_toward(r, target, retired, app_role)?;
+    let (plan, repeats) = while_repeating(m, r, (target, retired, app_role), gate, plan).await?;
+    let sha = plan_sha256(&plan);
+    if let Some((release, recorded, _)) = &r.expanding
+        && *recorded != sha
+    {
+        // Same manifests, another plan (different retired ids, or another planner): resuming would
+        // bind it to objects the recorded plan half-built.
+        return Err(InstallError::Unfinished { release: *release });
+    }
+    Ok((plan, sha, older_expanding, repeats))
+}
+
+/// The operator's list of tenants to fix: one warning each, a tenant id and a count, never a value.
+fn log_repeats(step: &Step, repeated: &[(i64, u64)]) {
+    for (tenant, count) in repeated {
+        tracing::warn!(
+            tenant,
+            count,
+            field = %step.subject,
+            "a tenant's records hold numbers more than once; the field's unique index cannot be built"
+        );
     }
 }
 
@@ -1294,5 +1487,80 @@ mod tests {
         assert!(refuse_unheld(true).is_ok());
         let e = refuse_unheld(false).err();
         assert!(matches!(e, Some(InstallError::LockNotHeld)), "{e:?}");
+    }
+
+    // ── an approval carried over to the plan without the numbered builds ──
+
+    fn step(op: DdlOp, subject: &str) -> Step {
+        Step {
+            op,
+            stage: zn_schema::Stage::Index,
+            phase: Phase::Expand,
+            risk: Risk::R1,
+            subject: subject.to_owned(),
+            reason: "r".to_owned(),
+        }
+    }
+
+    fn ident(s: &str) -> zn_sql::Ident {
+        zn_sql::Ident::new(s).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A numbered field's unique index build.
+    fn build() -> Step {
+        let op = DdlOp::CreatePartialIndex(PartialIndex {
+            index: zn_sql::ddl::Index {
+                name: ident("item__number__uq"),
+                table: ident("item"),
+                columns: vec![ident("tenant_id"), ident("number")],
+                unique: true,
+                desc_nulls_last: vec![],
+            },
+            filter: IndexFilter::Numbered {
+                column: ident("number"),
+            },
+        });
+        step(op, "shop:item.number")
+    }
+
+    /// Any other step.
+    fn other(name: &str) -> Step {
+        step(DdlOp::DropIndex { name: ident(name) }, name)
+    }
+
+    fn plan_of(steps: Vec<Step>) -> Plan {
+        let mut plan = empty_plan();
+        plan.steps = steps;
+        plan
+    }
+
+    #[test]
+    fn an_approval_carries_only_to_the_same_plan_without_its_numbered_builds() {
+        let full = plan_of(vec![other("a"), build(), other("b")]);
+        let approved = plan_sha256(&full);
+        let reduced = plan_of(vec![other("a"), other("b")]);
+        assert_eq!(
+            carry(Some(&approved), &full, &reduced),
+            Some(plan_sha256(&reduced))
+        );
+        // Any other difference does not carry, so the plan is refused as unapproved (ZN-M071).
+        let differs = [
+            plan_of(vec![other("a")]),
+            plan_of(vec![other("a"), other("b"), other("c")]),
+            plan_of(vec![other("b"), other("a")]),
+            plan_of(vec![other("a"), other("x")]),
+            plan_of(vec![other("a"), build(), other("b")]),
+            plan_of(vec![]),
+        ];
+        for reduced in &differs {
+            assert_eq!(carry(Some(&approved), &full, reduced), None, "{reduced:?}");
+        }
+        let mut riskier = plan_of(vec![other("a"), other("b")]);
+        riskier.steps[1].risk = Risk::R3;
+        assert_eq!(carry(Some(&approved), &full, &riskier), None);
+        // Nor does an approval of another plan, or none.
+        let reduced = plan_of(vec![other("a"), other("b")]);
+        assert_eq!(carry(Some(&plan_sha256(&reduced)), &full, &reduced), None);
+        assert_eq!(carry(None, &full, &reduced), None);
     }
 }

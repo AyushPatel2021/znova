@@ -1293,3 +1293,97 @@ async fn every_tenant_pages_by_id() -> Result {
     assert_eq!(denied.as_ref().and_then(|e| e.sqlstate()), Some("42501"));
     Ok(())
 }
+
+// ── a release whose numbered builds were refused | docs/decisions.md 7.17 part 4 ──
+
+/// Every release row, newest first: id, phase, plan hash and whether it built the numbered indexes.
+async fn releases(m: &Migrator) -> Result<Vec<(i64, control::ReleasePhase, String, bool)>> {
+    Ok(m.latest_releases(5)
+        .await?
+        .into_iter()
+        .map(|r| (r.id, r.phase, r.plan_sha256, r.numbered_indexes))
+        .collect())
+}
+
+/// Whether exactly `n` updates of a release row were written since the counting trigger was made.
+async fn release_writes(admin: &Admin, n: u32) -> bool {
+    admin
+        .script(&format!(
+            "DO $zn$ BEGIN IF (SELECT count(*) FROM t_release_writes) <> {n} THEN \
+             RAISE EXCEPTION 'other writes'; END IF; END $zn$"
+        ))
+        .await
+        .is_ok()
+}
+
+#[tokio::test]
+async fn a_release_marked_without_its_numbered_indexes_is_marked_once_and_again_changes_nothing()
+-> Result {
+    let (t, m) = migrated().await?;
+    m.apply(&FrameworkMigration {
+        id: "test-0002-release",
+        ops: [
+            control::release_tables()?,
+            control::migrator::release_numbered_column()?,
+        ]
+        .concat(),
+    })
+    .await?;
+    let settled = m
+        .insert_release(control::ReleasePhase::Expanded, "a", serde_json::json!({}))
+        .await?;
+    let expanding = m
+        .insert_release(control::ReleasePhase::Expanding, "b", serde_json::json!({}))
+        .await?;
+    // Every update of a release row counted, so a mark that writes nothing is seen to.
+    let admin = Admin::connect(t.owner_url()).await?;
+    admin
+        .script(
+            "CREATE TABLE t_release_writes (id int8); \
+             CREATE FUNCTION t_release_write() RETURNS trigger LANGUAGE plpgsql AS $zn$ BEGIN \
+             INSERT INTO t_release_writes VALUES (NEW.id); RETURN NEW; END $zn$; \
+             CREATE TRIGGER t_release_write AFTER UPDATE ON zn_schema_release \
+             FOR EACH ROW EXECUTE FUNCTION t_release_write()",
+        )
+        .await?;
+    let before = releases(&m).await?;
+    // Neither a settled release nor one that is not there is marked, and nothing is written.
+    assert!(!m.mark_release_older(settled, "c").await?);
+    assert!(!m.mark_release_older(expanding + 1, "c").await?);
+    assert_eq!(releases(&m).await?, before);
+    assert!(release_writes(&admin, 0).await);
+    // The expanding release is marked: its numbered indexes not built, the new hash recorded.
+    assert!(m.mark_release_older(expanding, "c").await?);
+    let marked = releases(&m).await?;
+    assert_eq!(
+        marked,
+        [
+            (
+                expanding,
+                control::ReleasePhase::Expanding,
+                "c".to_owned(),
+                false
+            ),
+            (
+                settled,
+                control::ReleasePhase::Expanded,
+                "a".to_owned(),
+                true
+            ),
+        ]
+    );
+    assert!(release_writes(&admin, 1).await);
+    // Again with the same hash (a run that stopped right after the mark): marked, nothing written.
+    assert!(m.mark_release_older(expanding, "c").await?);
+    assert_eq!(releases(&m).await?, marked);
+    assert!(
+        release_writes(&admin, 1).await,
+        "the mark again writes nothing"
+    );
+    // Another hash over a marked release is refused, and nothing changes.
+    assert!(!m.mark_release_older(expanding, "d").await?);
+    assert_eq!(releases(&m).await?, marked);
+    assert!(release_writes(&admin, 1).await);
+    m.unlock().await?;
+    Ok(())
+}

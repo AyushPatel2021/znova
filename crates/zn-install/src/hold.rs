@@ -31,6 +31,11 @@ pub struct Hold {
     pub message: String,
 }
 
+/// The code of a hold for repeated numbers ([`InstallError::NumbersHeld`], docs/decisions.md 7.17
+/// part 4): it never holds back the contract, since the tenant's data moves like any other's, and a
+/// move keeps it until the release serving builds the numbered fields' unique indexes.
+pub(crate) const NUMBERS: &str = "ZN-H819";
+
 /// Whether `e`, failing one tenant's data steps, holds only that tenant: its shipped data or its
 /// recomputed values meet the tenant's own records, or one of its rows alone takes a compute past
 /// the logic deadline (a page of more rows is halved first, never held). Every other error stops
@@ -513,6 +518,100 @@ fn mark_released(n: &HoldNames, tenant: TenantId, id: i64, at: &str) -> Update {
     }
 }
 
+// ── holds for repeated numbers | docs/decisions.md 7.17 part 4 ──
+
+/// What [`hold_numbers`] did with a tenant whose numbers repeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NumbersHold {
+    /// Held for them now: no hold before, an earlier one for repeated numbers with another text,
+    /// or one an operator released.
+    Held(Hold),
+    /// Already held for them with the same text: nothing written.
+    Same(Hold),
+    /// Held for another reason and not released: that hold is kept, since it still holds back
+    /// the contract until the tenant's data steps finish (decisions 5 "A hold holds back the
+    /// contract"); the walk holds it for its numbers once they have.
+    Kept(Hold),
+}
+
+/// Holds `tenant` for its repeated numbers (`error`, [`InstallError::NumbersHeld`]), unless it is
+/// held for another reason and not released, which keeps that hold, or already held with the same
+/// text, which writes nothing. A read in one transaction of that tenant (`BEGIN`, the read,
+/// `ROLLBACK`), then [`hold`] when it is held now. Runs under the migration lock, which every
+/// writer of holds takes, so nothing changes the row between the two.
+///
+/// # Errors
+/// `ZN-M080` for a database error, `ZN-M079` for a row this crate did not write.
+pub(crate) async fn hold_numbers(
+    db: &Db,
+    tenant: TenantId,
+    error: &InstallError,
+) -> Result<NumbersHold, InstallError> {
+    let n = names()?;
+    let step = format!("reading the hold of tenant {}", tenant.0);
+    let tx = db.begin(tenant).await.map_err(InstallError::db(&step))?;
+    let row = read(&tx, &n, false).await;
+    tx.rollback().await.map_err(InstallError::db(&step))?;
+    let (code, message) = (error.code(), error.to_string());
+    match row? {
+        Some(r) if r.released_at.is_none() && r.code != NUMBERS => Ok(NumbersHold::Kept(Hold {
+            tenant,
+            code: r.code,
+            message: r.message,
+        })),
+        Some(r) if r.released_at.is_none() && r.code == code && r.message == message => {
+            Ok(NumbersHold::Same(Hold {
+                tenant,
+                code: r.code,
+                message: r.message,
+            }))
+        }
+        _ => Ok(NumbersHold::Held(hold(db, tenant, error).await?)),
+    }
+}
+
+/// The held tenants outside `known`, by id, in two sets: those held for repeated numbers
+/// (`ZN-H819`, released or not), and those under an unreleased hold of any other code. Every held
+/// tenant of the database is listed through the cross-tenant listing (tenant ids only, one
+/// statement per page of [`zn_sql::across::MAX_HELD_LIMIT`]) and the hold of each one outside
+/// `known` is read as that tenant (`BEGIN`, the read, `ROLLBACK`), so the cost follows the number
+/// of held tenants outside `known`, never the number of tenants.
+///
+/// # Errors
+/// `ZN-M080` for a database error, `ZN-M079` for a row this crate did not write.
+pub(crate) async fn held_beyond(db: &Db, known: &[TenantId]) -> Result<Beyond, InstallError> {
+    let known: std::collections::HashSet<TenantId> = known.iter().copied().collect();
+    let others = db
+        .held_pages(None, zn_sql::across::MAX_HELD_LIMIT, |t| !known.contains(&t))
+        .await
+        .map_err(InstallError::db(
+            "listing the held tenants (zn_held_tenants, from sql-0004-held-tenants: run zn migrate)",
+        ))?;
+    let n = names()?;
+    let mut out = Beyond::default();
+    for tenant in others {
+        let step = "reading the tenant's hold";
+        let tx = db.begin(tenant).await.map_err(InstallError::db(step))?;
+        let row = read(&tx, &n, false).await;
+        tx.rollback().await.map_err(InstallError::db(step))?;
+        match row? {
+            Some(r) if r.code == NUMBERS => out.numbers.push(tenant.0),
+            Some(r) if r.released_at.is_none() => out.held.push(tenant.0),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// The held tenants outside a run ([`held_beyond`]), by id.
+#[derive(Debug, Default)]
+pub(crate) struct Beyond {
+    /// Held for repeated numbers (`ZN-H819`), released or not.
+    pub numbers: Vec<i64>,
+    /// Under an unreleased hold of any other code.
+    pub held: Vec<i64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +703,14 @@ mod tests {
             "an operator too"
         );
         assert!(Release::new(&over, "r").is_err());
+    }
+    #[test]
+    fn a_hold_for_repeated_numbers_has_its_own_code() {
+        let held = InstallError::NumbersHeld {
+            field: "demo:item.number".to_owned(),
+            count: 2,
+        };
+        assert_eq!(held.code(), NUMBERS);
+        assert!(!holds(&held), "never from a tenant's data steps");
     }
 }

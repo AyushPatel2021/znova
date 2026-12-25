@@ -346,6 +346,48 @@ pub fn release_numbered_column() -> Result<Vec<DdlOp>, IdentError> {
     }])
 }
 
+// ── a release whose numbered builds were refused | docs/decisions.md 7.17 part 4 ──
+
+/// Marks an expanding release as an older framework's: its numbered indexes not built, its plan the
+/// one without those builds. Guarded, so only the expanding release that recorded them changes; a
+/// release already marked with the same hash is only read, so the mark taken again (a run that
+/// stopped right after it) writes nothing and still answers true. One statement: the update, and
+/// the read on the snapshot before it.
+const MARK_OLDER: &str = "WITH \"m\" AS (UPDATE \"zn_schema_release\" SET \"numbered_indexes\" = false, \
+     \"plan_sha256\" = $2::text WHERE \"id\" = $1::int8 AND \"phase\" = 'expanding' \
+     AND \"numbered_indexes\" RETURNING 1) \
+     SELECT EXISTS (SELECT 1 FROM \"m\") OR EXISTS (SELECT 1 FROM \"zn_schema_release\" \
+     WHERE \"id\" = $1::int8 AND \"phase\" = 'expanding' AND NOT \"numbered_indexes\" \
+     AND \"plan_sha256\" = $2::text)";
+
+impl Migrator {
+    /// Records the expanding release `id` as one that does not build its installed numbered fields'
+    /// indexes, with `plan_sha256`, the hash of its plan without them, so the run finishes it and a
+    /// contract plans again to that hash, as for a release an older framework left (the rows of
+    /// one tenant refused a build; docs/decisions.md 7.17 part 4). Returns whether the release is
+    /// so marked: true when this call marked it, and also when it already was with this same hash
+    /// (nothing is written then, so the mark is idempotent); false, with nothing changed, when `id`
+    /// is no expanding release or one already marked with another hash. One statement.
+    ///
+    /// # Errors
+    /// `ZN-S321`; `ZN-S322` when the answer is not one boolean.
+    pub async fn mark_release_older(&self, id: i64, plan_sha256: &str) -> Result<bool, DbError> {
+        let params = vec![Value::Int(id), Value::Text(plan_sha256.to_owned())];
+        let rows = run(&self.client, &stmt(MARK_OLDER, params)).await?;
+        match rows.as_slice() {
+            [row] => match row.as_slice() {
+                [Some(Value::Bool(marked))] => Ok(*marked),
+                _ => Err(DbError::Decode(
+                    "the release mark answered another shape".to_owned(),
+                )),
+            },
+            _ => Err(DbError::Decode(
+                "the release mark answered another shape".to_owned(),
+            )),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
