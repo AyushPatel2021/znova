@@ -93,7 +93,8 @@ impl Registry {
         // Each offer with its sort key: the kind's rank, the view's name, its module.
         let mut keyed: HashMap<(usize, Place), Vec<(usize, &View)>> = HashMap::new();
         for v in &self.views {
-            let Some(kind) = types.get(&v.declared.kind) else {
+            // A view of a kind that is not built is refused (`ZN-E517`) and never offered.
+            let Some(kind) = types.get(&v.declared.kind).filter(|k| k.is_built()) else {
                 continue;
             };
             let rank = types.rank(&kind.name).unwrap_or(usize::MAX);
@@ -248,3 +249,6 @@ impl Builder<'_> {
         None
     }
 }
+
+#[cfg(test)]
+mod tests;

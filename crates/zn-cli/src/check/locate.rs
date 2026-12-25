@@ -334,7 +334,9 @@ fn generated(dir: &Path, manifest: &Value, name: &str) -> Option<Place> {
 /// written (`group-by`, `lane-page`), else at the root's line. The id and the kind are no attribute
 /// (the file names one, the tag the other), so they point at the root.
 fn view(dir: &Path, id: &str, segments: &[String]) -> Option<Place> {
-    let file = format!("views/{}.vue", entity(id)?);
+    // Only a view's file name reaches the folder: a malformed id never names a path.
+    let name = entity(id).filter(|n| crate::scaffold::is_snake(n))?;
+    let file = format!("views/{name}.vue");
     let text = std::fs::read_to_string(dir.join(&file)).ok()?;
     let lines: Vec<&str> = text.lines().collect();
     let template = lines

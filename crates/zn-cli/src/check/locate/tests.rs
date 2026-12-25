@@ -246,7 +246,7 @@ fn view_pointers_find_the_root_attribute_as_written() {
     {
         panic!("{e}");
     }
-    let text = "{\"views\": [{\"id\": \"sales:order_board\"}, {\"id\": \"sales:order_list\"}, {\"id\": \"sales:order_gone\"}]}";
+    let text = "{\"views\": [{\"id\": \"sales:order_board\"}, {\"id\": \"sales:order_list\"}, {\"id\": \"sales:order_gone\"}, {\"id\": \"sales:../views/order_board\"}]}";
     let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let board_at = |line| Place {
         file: "views/order_board.vue".to_owned(),
@@ -271,6 +271,14 @@ fn view_pointers_find_the_root_attribute_as_written() {
     // A view whose file is not there: the manifest's line.
     assert_eq!(
         place(dir, &value, text, "/views/2/kind"),
+        Place {
+            file: "dist/manifest.json".to_owned(),
+            line: Some(1)
+        }
+    );
+    // A malformed id never names a path, even one that would reach a real view file.
+    assert_eq!(
+        place(dir, &value, text, "/views/3/kind"),
         Place {
             file: "dist/manifest.json".to_owned(),
             line: Some(1)

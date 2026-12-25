@@ -76,8 +76,9 @@ impl<'a> Check<'a, '_> {
         let module = view.origin.module.as_str();
         let generated = GENERATED.iter().find_map(|&(suffix, kind)| {
             let entity = name.strip_suffix(suffix)?;
+            // A model id names its owner (`ZN-E111`), so this is a model of the view's module.
             let model = self.reg.model(&format!("{module}:{entity}"))?;
-            (model.key.module == module).then_some((model, kind))
+            Some((model, kind))
         });
         match generated {
             Some((model, kind)) if model.handle() != view.model || view.declared.kind != kind => {
@@ -109,7 +110,7 @@ impl<'a> Check<'a, '_> {
     fn kind(&mut self) -> Option<&'a ViewKind> {
         let types = self.reg.view_types();
         let name = self.view.declared.kind.as_str();
-        let built = types.built().join(", ");
+        let built = || types.built().join(", ");
         let (message, fix) = match types.get(name) {
             Some(kind) if kind.is_built() => return Some(kind),
             Some(ViewKind {
@@ -117,17 +118,17 @@ impl<'a> Check<'a, '_> {
                 ..
             }) => (
                 format!("view kind {name:?} is reserved: {step} builds it"),
-                format!("use a built kind until then: {built}"),
+                format!("use a built kind until then: {}", built()),
             ),
             Some(_) | None if name.contains(':') => (
                 format!(
                     "view kind {name:?} is a module's kind; modules declare kinds from 4.1 build step 3"
                 ),
-                format!("use a framework kind: {built}"),
+                format!("use a framework kind: {}", built()),
             ),
             Some(_) | None => (
                 format!("no view kind {name:?}"),
-                format!("use one of: {built}"),
+                format!("use one of: {}", built()),
             ),
         };
         self.error(code::VIEW_KIND, self.at("kind"), message, fix);

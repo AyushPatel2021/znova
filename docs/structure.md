@@ -210,7 +210,7 @@ znova/
                                   `view_types.rs` (the view types registry: `ViewTypes`, `ViewKind`
                                   and the framework's kinds, 11.4), `registry/views.rs` (the views,
                                   `Registry::view`, `Registry::offered` with the generated views;
-                                  `ZN-E519`), `check/views.rs` (kinds and keys `ZN-E517`, the default
+                                  `ZN-E519`; `registry/views/tests.rs`), `check/views.rs` (kinds and keys `ZN-E517`, the default
                                   grouping `E518`, generated names `E519`), `compile/group.rs` (the
                                   group route's groupable rule, `group::term`, which zn-server's
                                   `records/group.rs` calls), `tests/views.rs` with
