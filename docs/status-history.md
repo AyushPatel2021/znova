@@ -593,4 +593,5 @@ registry) follow.
 The view types registry (`crates/zn-engine/src/view_types.rs`, decisions 4.2 part 11.4), the views and what each
 model offers in the registry (`crates/zn-engine/src/registry/views.rs`), the group route's groupable rule moved into
 `crates/zn-engine/src/compile/group.rs` and shared with zn-server's `records/group.rs`, and `zn check`'s refusals
-`ZN-E517` to `ZN-E519` (`crates/zn-engine/src/check/views.rs`, 11.5).
+`ZN-E517` to `ZN-E519` (`crates/zn-engine/src/check/views.rs`, 11.5), proved in `crates/zn-engine/tests/views.rs` over
+`crates/zn-engine/tests/fixtures/views.json`; `zn check` points a view's finding at its `views/<name>.vue`.

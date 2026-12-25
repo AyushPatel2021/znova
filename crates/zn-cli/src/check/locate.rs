@@ -5,7 +5,9 @@
 //! `module.ts`; `/models/<i>` is `models/<entity>.ts`; `/extensions/<i>` is
 //! `models/<owner>_<entity>.ts`; `/roles` is `roles.ts` (else `security.ts`); `/access/<i>` and
 //! `/rules/<i>` are the `access` section of their model's file (else `security.ts`); `/principal` is the
-//! principal model's file; `/logic/exports/<i>` is the section entry a generated name
+//! principal model's file; `/views/<i>` is `views/<name>.vue`, at the root attribute the pointer
+//! names as written (`group_by` is `group-by`, `lane_page` is `lane-page`), else the root's line;
+//! `/logic/exports/<i>` is the section entry a generated name
 //! (`<module>$<entity>$<section>$<name>`) stands for, or the file declaring that function. In that
 //! file the line is the one declaring the deepest named node on the pointer (a field, constraint,
 //! action, role or rule: `name:` or its quoted name), then the key the pointer ends in when it follows
@@ -81,6 +83,7 @@ fn source(dir: &Path, manifest: &Value, segments: &[String]) -> Option<Place> {
             format!("models/{}.ts", entity(model)?)
         }
         "logic" => return logic(dir, manifest, segments),
+        "views" => return view(dir, item("id")?.as_str()?, segments),
         _ => return None,
     };
     let text = std::fs::read_to_string(dir.join(&file)).ok()?;
@@ -322,5 +325,69 @@ fn generated(dir: &Path, manifest: &Value, name: &str) -> Option<Place> {
     Some(Place {
         file,
         line: u32::try_from(line + 1).ok(),
+    })
+}
+
+// ── Views (docs/decisions.md 4.2 part 11.5) ──
+
+/// `/views/<i>/...`: `views/<name>.vue`, at the line of the root attribute the pointer names, as
+/// written (`group-by`, `lane-page`), else at the root's line. The id and the kind are no attribute
+/// (the file names one, the tag the other), so they point at the root.
+fn view(dir: &Path, id: &str, segments: &[String]) -> Option<Place> {
+    let file = format!("views/{}.vue", entity(id)?);
+    let text = std::fs::read_to_string(dir.join(&file)).ok()?;
+    let lines: Vec<&str> = text.lines().collect();
+    let template = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with("<template"))?;
+    let root = (template..lines.len()).find(|&i| {
+        lines
+            .get(i)
+            .is_some_and(|l| opens_view(if i == template { after_template(l) } else { l }))
+    })?;
+    let key = segments
+        .get(2..)
+        .and_then(|rest| rest.iter().rev().find(|s| index(s).is_none()))
+        .filter(|k| !matches!(k.as_str(), "id" | "kind"));
+    let line = key
+        .and_then(|k| find_attribute(&lines, &k.replace('_', "-"), root, KEY_WINDOW))
+        .unwrap_or(root);
+    Some(Place {
+        file,
+        line: u32::try_from(line + 1).ok(),
+    })
+}
+
+/// What follows `<template>` on its line (a root written on the same line).
+fn after_template(line: &str) -> &str {
+    line.find('>').map_or("", |at| &line[at + 1..])
+}
+
+/// Whether `line` opens a view's root: a tag whose name ends in `-view` (`<board-view`,
+/// `<mail-timeline-view`).
+fn opens_view(line: &str) -> bool {
+    line.trim_start().strip_prefix('<').is_some_and(|rest| {
+        let tag: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        tag.ends_with("-view")
+    })
+}
+
+/// The first line of the `window` lines from `from` holding the attribute `name="`, after a space,
+/// a tab or the line's start.
+fn find_attribute(lines: &[&str], name: &str, from: usize, window: usize) -> Option<usize> {
+    let written = format!("{name}=\"");
+    let end = lines.len().min(from.saturating_add(window));
+    (from..end).find(|&i| {
+        lines.get(i).is_some_and(|l| {
+            l.match_indices(&written).any(|(at, _)| {
+                l[..at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| c == ' ' || c == '\t')
+            })
+        })
     })
 }
