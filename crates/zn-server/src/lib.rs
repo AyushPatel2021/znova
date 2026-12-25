@@ -1110,8 +1110,8 @@ pub fn process_limits(config: &Config) -> Result<(), StartError> {
         .map_err(|e| StartError::Jobs(e.to_string()))
 }
 
-/// The compile part of [`process_limits`], from the three compile settings alone, read through `get`, for a command
-/// that needs no other server setting (`zn test`).
+/// The compile part of [`process_limits`], from the three compile settings alone, read through
+/// `get`, for a command that needs no other server setting (`zn test`).
 ///
 /// # Errors
 /// `ZN-H430` for a setting out of its range, `ZN-H437` when other limits are already in force.
