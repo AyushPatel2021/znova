@@ -195,6 +195,12 @@ framework upkeep only, decided by each kind's registration (`Handlers::with_tena
 registered), for the lease and the tick; `Worker::pass` exists only in test builds (zn-jobs' `test-pass`, a test-only
 switch). Decisions 2.3 "Admission". Tests: `zn-jobs/tests/admission.rs`, `zn-server/tests/jobs.rs`.
 
+Hardening, sixth pass (2026-12-25): zn-build writes each output whole (a new temporary file beside it, flushed, then
+renamed into place), the lockfile and bundle before the manifest, removals last, and only into a real module folder and
+`dist/` over regular files (`ZN-E525`, looked at for every folder before any is evaluated; `packages/sdk/src/outputs.ts`);
+zn-types writes `.gen/models.d.ts` the same way. Leftover temporary files are ignored by git and left out of the copy
+and the build cache's hash (decisions 4, the build sandbox). Test: `packages/sdk/test/outputs.test.ts`.
+
 ## Routines
 
 Rules: CLAUDE.md, "Routines". The lead updates the last done and next due columns.
