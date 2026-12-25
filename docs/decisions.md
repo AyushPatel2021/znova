@@ -879,9 +879,14 @@ only wake a worker sooner.
   1.34 ms and 623 buffers before #598; 4.9 ms and 1,434 with this change's first version, whose
   running-kind walk (406 buffers: it feeds a data-modifying CTE, so it always ran to its end) and
   expired probes (one per kind) ran whenever the tenant had a running job; 1.9 ms and 626 with the gate
-  on an expired lease (the plan's own nodes 0.74 against 0.84 ms; the rest is the executor's start of
-  the larger statement). With one lease run out the walk and the probes run (5.2 ms, 1,474 buffers;
-  1.8 ms and 647 before #598), only while a lease is expired, which a live worker's leases never are.
+  on an expired lease (the plan's own nodes 0.74 against 0.84 ms; the rest is planning, corrected by
+  rv659b: 1.3 to 1.4 ms per lease before #598, 3.0 to 3.8 ms after, since the statement is planned on
+  every lease, *Prepared lease* below). With one lease run out the walk and the probes run (5.2 ms,
+  1,474 buffers; 1.8 ms and 647 before #598), as long as a lease stays expired. A live worker's
+  leases never do, but a suspended tenant's module jobs whose lease ran out are neither leased (their
+  kinds are not admitted) nor buried (the worker knows them), so the walk stays on for the whole
+  suspension, and a foreign kind's expired jobs keep it on until the grace buries them; such a tenant
+  is visited once per poll (the skip below), so the cost is bounded per poll, not per round.
   The gate is read in the statement, not passed from the due listing through `DueTenant`: the same one
   descent, current rather than as old as the listing, for every visit path (a pass, a wake), and no
   change to the reviewed cross-tenant function (7.1). The cost: a lease writes one index entry more (`zn_job__kind_lease__ix`; a row enters the
@@ -926,7 +931,75 @@ only wake a worker sooner.
   suspended tenant, the page, the upgrade over the previous release) and `tests/barren.rs` (twenty rounds
   after the first visit send no statement; a due schedule is still ticked; a visit that finds work
   clears the skip; a tenant short of an effect slot is never skipped, so its next effect job is leased
-  on the round its first one's end starts), `tests/logs.rs` (the line names the kinds). Before both (2026-12-06: as
+  on the round its first one's end starts), `tests/logs.rs` (the line names the kinds). *Prepared lease*
+  (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
+  unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
+  of execution. Each writer connection now prepares it once and runs it on one generic plan. Measured
+  on one database with Postgres 18 (`jit=off`, a lease of 3 plain and 2 effect jobs, burial page 100,
+  grace an hour; `EXPLAIN ANALYZE EXECUTE`, median of runs 2 to 6, planning and execution in ms, and
+  `pgbench -M simple` against `-M prepared`, one client, 200 transactions of `BEGIN`, the lease and
+  `ROLLBACK`, median of five, on a shared machine at load 3):
+  - busy, 2,000 live leases over 200 known kinds: planned per lease 2.2 + 1.1, generic 0.04 + 0.97 (615
+    buffers both); pgbench 3.9 to 5.2 ms unprepared, 1.2 to 2.1 prepared;
+  - the same with one lease expired: 2.2 + 4.5, generic 0.05 + 4.6 (1,870 buffers); 7.1 to 9.4 against
+    4.6 to 6.3;
+  - 100,000 ready jobs of a known kind: 2.2 + 1.4, generic 0.03 + 1.2; 4.2 to 6.3 against 1.4 to 2.2;
+  - 50,000 expired jobs of foreign kinds past the grace: 2.2 + 3.6, generic 0.05 + 3.5; 6.4 against
+    3.9 to 4.1;
+  - 40,000 last attempts: 2.2 + 3.3, generic 0.04 + 2.8; 50,000 ready foreign jobs past the grace:
+    2.1 + 3.4, generic 0.05 + 3.3.
+  The generic plan reads the same buffers as the custom ones in every case (the plan is index probes
+  per kind under `LIMIT`s, its shape does not hang on the values), so it is no worse for any tenant. The
+  first generic plan costs 3.7 to 7.3 ms once per connection, and once more after an invalidation (DDL
+  on `zn_job`, or its `ANALYZE`). It holds about 0.7 MB per backend (`CachedPlanSource`, `CachedPlanQuery`
+  and `CachedPlan` contexts), once per writer connection that leased. The design:
+  - Which statements: a closed set, the crate's own `Generic` (`db/generic.rs`, one variant now,
+    `Lease`), each recognised by its text: an item whose SQL is exactly one of the set's crate
+    constants (`queue::LEASE`, sent only by `queue::lease_item` and `queue::lease`), so no caller
+    outside `zn-sql` can name a statement into it and no `Fixed` literal changes. The cache is per writer
+    connection (`lane::Pooled`), one slot per variant, so its bound is the set itself: no eviction, no
+    text hashing, nothing a caller can grow; it lives and dies with its connection. Readers keep their
+    own LRU (8 "Round-trip budgets as built").
+  - Only in a transaction's opening wave that leaves it open (`Db::open`, the lease's path) and whose
+    every item is generic. There a stale statement can be retried, since nothing of the wave can have
+    committed; a generic item in a later wave (`Tx::send`, `Tx::finish`), beside another item, or in a
+    wave that also ends its transaction (`Db::write`, whose `COMMIT` rides the same message, so a
+    resend would roll back with no transaction open; no caller sends the lease that way; rv678) runs
+    unnamed, planned per call as today.
+  - A miss runs the statement unnamed and prepares it (`prepare_typed`, text parameters as every
+    statement) in the same pipeline, as the readers do: no round trip more. A hit binds the named
+    statement. Statement counts stay as they are (a lease visit 4, `tests/budget.rs`); the meter counts
+    the prepare apart (`Counts::prepares`). A prepared statement outlives a rolled-back transaction
+    (measured), so a failed lease never loses it.
+  - Stale: a hit refused with `26000` (the statement is gone: `DEALLOCATE`, a pooler that does not keep
+    it) or `0A000` (a migration changed a result type; a change that keeps the types replans silently)
+    aborts the transaction. The slot is emptied, the transaction rolled back and the opening wave sent
+    again once on the same connection, as a miss: one round trip more on that path only, the way a
+    session found gone at `BEGIN` is retried. A second failure is answered as it is. The resent wave's
+    first run counts as a failed wave in `WaveStats` (`zn_db_waves_total{outcome="failed"}`), so a
+    dashboard shows one failure per stale statement even though the lease answered; left so on purpose
+    (rv678): it is rare (a migration or a pooler), and the count says the statement was replanned.
+  - Generic: `set_config('plan_cache_mode', 'force_generic_plan', true)` joins the `BEGIN`'s settings
+    (one statement already, no statement more) when the opening wave is generic. It is
+    transaction-local, so the pooled connection's later transactions plan as before; a session-wide
+    setting would also force every unnamed statement with parameters on that connection onto a generic
+    plan (Postgres applies `plan_cache_mode` to the unnamed statement too; checked with `auto_explain`), which is exactly what range
+    reads must avoid. Forced rather than `auto`: `auto` plans the first five runs custom on every
+    connection, then picks by estimated cost; here it moved to the generic plan from the sixth run in
+    all six cases, but rv659b saw it stay custom at 100,000 ready jobs, and the measured plans give it
+    no reason to. The rest of that transaction plans generic too; the lease's transaction holds the
+    lease alone and commits.
+  - Deployment as for the readers: Postgres directly, or PgBouncer 1.21 or later with
+    `max_prepared_statements` above zero; any other pooler makes every hit a `26000`, retried, correct
+    but slower.
+  - Proof (rule 20): with one writer, 6 leases send 4 statements each and one prepare in all
+    (`Counts::prepares`; `tests/lease_prepared.rs`); on one connection 6 runs of a generic statement
+    leave `pg_prepared_statements` at `custom_plans = 0`, `generic_plans = 5` (planning skipped,
+    counted, never timed), and a `DEALLOCATE ALL` refuses the hit with a stale code (`db/generic.rs`);
+    a result type change between two leases is resent once and the lease answers; a mixed wave and a
+    later wave run unnamed. Writer prepares are counted per pool for the metrics (`WaveStats`,
+    `zn_db_wave_prepares_total` in `metrics.rs`). Also tested then (rv659b): a visit whose lease timed
+    out is never skipped (`Visit::timed_out` marks it starved; `tests/barren.rs`). Before both (2026-12-06: as
   `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)` a plan that ran the subquery
   again per row skipped the rows the statement had just updated and leased more than `n`, a CI flake in
   `deadline.rs`); each lease counts an attempt, sets `lease_until` from the database clock (no clock
@@ -22725,6 +22798,8 @@ measurement asks for one).
   readers connect to Postgres directly, or through PgBouncer 1.21 or later in transaction mode with
   `max_prepared_statements` above zero (it then keeps protocol-level prepared statements per client);
   any other pooler turns every hit into a `26000` and a re-prepare, which is correct but slower.
+  Writers prepare only a closed set of statements, in a transaction's opening wave, on a generic plan
+  (2.3 "Leases", *Prepared lease*, #661).
 - **Write budgets** (2026-12-15, SV-1 of the 2026-12-14 review, rule 17; `roundtrips.rs`,
   `a_write_sends_the_same_for_one_child_or_a_hundred`). No statement per record or per field on the write
   path of a create: its records of one model go in one insert (as before), their `ref_many` links in one
@@ -22964,7 +23039,9 @@ measurement asks for one).
     pages (the fan-out job of section 4), each page its own wave.
   - *Prepared texts wait for C4b.* Write texts still change with the row count (one `VALUES` row per
     record), so preparing them per writer would only churn the cache; C4b binds arrays and makes the text
-    stable, then point-shaped writes are prepared like the readers'.
+    stable, then point-shaped writes are prepared like the readers'. One exception already: the job lease,
+    a fixed text, is prepared once per writer connection on a generic plan (2.3 "Leases", *Prepared lease*,
+    #661).
   - *The request key's seam.* Positions are the seam for whatever must run first or last in a write: an
     `Idempotency-Key` claim is the item pushed first and its finish the last before `End::Commit`
     (design in the private research notes); the wave needs nothing more for it but `Item::Fixed`, a

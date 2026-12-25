@@ -27,6 +27,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use tokio_postgres::Client;
 
+use super::generic::Slots;
 use super::{Owned, lock};
 use crate::error::DbError;
 use crate::query::TenantId;
@@ -474,6 +475,7 @@ impl Reserved {
         Pooled {
             conn,
             census: self.census.clone(),
+            prepared: Slots::default(),
         }
     }
 }
@@ -490,6 +492,8 @@ impl Drop for Reserved {
 pub(crate) struct Pooled {
     conn: Owned,
     census: Arc<Census>,
+    /// The generic statements prepared on it (docs/decisions.md 2.3 *Prepared lease*).
+    prepared: Slots,
 }
 
 impl std::ops::Deref for Pooled {
@@ -598,6 +602,15 @@ impl Reopen {
                     bound.as_millis()
                 ))
             })
+    }
+}
+
+// ── the generic statements a connection prepared | prepared lease (#661) ──
+
+impl Pooled {
+    /// The generic statements prepared on this connection ([`super::generic`]).
+    pub(crate) fn slots(&self) -> &Slots {
+        &self.prepared
     }
 }
 
