@@ -169,7 +169,8 @@ def self_test() -> None:
                "echo \\\"; git add -A; echo \\\"", "echo ${x:- #}; git push --force", "(true)# it's\ngit push --force",
                "(true)#'\ngit add -A", "echo 'unclosed\ngit push --force", "(true)# it's\ngit push --force\necho 'x'",
                "(true)#'\ngit add -A\necho 'x'", "case a in a)# it's\ngit push --force;; esac; echo 'y'",
-               "cat <(true)#; git push --force", "echo $((1))#; git push --force",
+               "cat <(true)#; git push --force", "echo $((1))#; git push --force", "a=(x)#y; git push --force",
+               "a+=(x)#; git add -A", "cat <(echo ${x:-)})#; git push --force",
                 "git commit --no-ve -m x", "git commit --no-ver -m x",
                "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
@@ -221,7 +222,8 @@ def self_test() -> None:
                "git stash push -um 'tag'", "git stash push -u --message='tag'", "git stash -m 'tag'",
                "git checkout --detach", "git checkout -B x origin/main",
                "git commit -m 'it'\\''s fine, not --no-verify'", "git status # it's not git add -A",
-               "echo $'a\\'b -n' && git status", "echo \\$'x' && git status"]
+               "echo $'a\\'b -n' && git status", "echo \\$'x' && git status",
+               "(cd x && git status) # it's git add -A", "a=(x y) && git status # it's -n"]
     for cmd in blocked:
         assert verdict(cmd), f"should block: {cmd}"
     for cmd in allowed:
@@ -557,10 +559,11 @@ def quote_spans(text: str) -> list[tuple[int, int, str]]:
         elif char == "}" and braces:
             braces -= 1
             i += 1
-        elif char == "(":
-            parens.append(i > 0 and text[i - 1] in "$<>" and escaped != i - 1)
+        elif char == "(" and not braces:
+            # After `$`, `<`, `>` or `=` (an array) the parenthesis belongs to a word.
+            parens.append(i > 0 and text[i - 1] in "$<>=" and escaped != i - 1)
             i += 1
-        elif char == ")":
+        elif char == ")" and not braces:
             if not (parens and parens.pop()):
                 comment_after = i + 1
             i += 1
