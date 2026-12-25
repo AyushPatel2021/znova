@@ -518,6 +518,58 @@ fn mark_released(n: &HoldNames, tenant: TenantId, id: i64, at: &str) -> Update {
     }
 }
 
+// ── holds for repeated numbers | docs/decisions.md 7.17 part 4 ──
+
+/// What [`hold_numbers`] did with a tenant whose numbers repeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NumbersHold {
+    /// Held for them now: no hold before, an earlier one for repeated numbers with another text,
+    /// or one an operator released.
+    Held(Hold),
+    /// Already held for them with the same text: nothing written.
+    Same(Hold),
+    /// Held for another reason and not released: that hold is kept, since it still holds back
+    /// the contract until the tenant's data steps finish (decisions 5 "A hold holds back the
+    /// contract"); the walk holds it for its numbers once they have.
+    Kept(Hold),
+}
+
+/// Holds `tenant` for its repeated numbers (`error`, [`InstallError::NumbersHeld`]), unless it is
+/// held for another reason and not released, which keeps that hold, or already held with the same
+/// text, which writes nothing. A read in one transaction of that tenant (`BEGIN`, the read,
+/// `ROLLBACK`), then [`hold`] when it is held now. Runs under the migration lock, which every
+/// writer of holds takes, so nothing changes the row between the two.
+///
+/// # Errors
+/// `ZN-M080` for a database error, `ZN-M079` for a row this crate did not write.
+pub(crate) async fn hold_numbers(
+    db: &Db,
+    tenant: TenantId,
+    error: &InstallError,
+) -> Result<NumbersHold, InstallError> {
+    let n = names()?;
+    let step = format!("reading the hold of tenant {}", tenant.0);
+    let tx = db.begin(tenant).await.map_err(InstallError::db(&step))?;
+    let row = read(&tx, &n, false).await;
+    tx.rollback().await.map_err(InstallError::db(&step))?;
+    let (code, message) = (error.code(), error.to_string());
+    match row? {
+        Some(r) if r.released_at.is_none() && r.code != NUMBERS => Ok(NumbersHold::Kept(Hold {
+            tenant,
+            code: r.code,
+            message: r.message,
+        })),
+        Some(r) if r.released_at.is_none() && r.code == code && r.message == message => {
+            Ok(NumbersHold::Same(Hold {
+                tenant,
+                code: r.code,
+                message: r.message,
+            }))
+        }
+        _ => Ok(NumbersHold::Held(hold(db, tenant, error).await?)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

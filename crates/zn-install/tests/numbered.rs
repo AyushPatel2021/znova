@@ -245,17 +245,18 @@ async fn numbers_held_twice_hold_their_tenants_while_the_rest_upgrade() -> Resul
         expected,
         "the tenants whose numbers repeat, by id, each with its count"
     );
-    // The next run builds the index again; refused again, it holds them again, and the held
-    // tenants among the run's are visited but stay held, their target not recorded.
+    // The next run counts the same repeats before the build: it holds the same tenants again,
+    // records no release and tries no build, and the held tenants among the run's are visited but
+    // stay held, their target not recorded.
+    let releases = release_rows(&t).await?;
     let again = run(&executor, &modules).await?;
     assert_eq!(held_counts(&again.held), expected);
-    assert!(again.release.is_some());
-    assert!(!newest_numbered(&t).await?);
-    assert!(
-        again.tenants.is_empty(),
-        "no held tenant moved: {:?}",
-        again.tenants
+    assert_eq!(
+        (again.release, again.ran, again.plan.steps.len()),
+        (None, 0, 0)
     );
+    assert_eq!(release_rows(&t).await?, releases, "no release row added");
+    assert_eq!(again.tenants.len(), 0, "no held tenant moved");
     assert_eq!(held_counts(&again.holds), expected);
     // Once the numbers are their own, the next run builds the index, and the held tenants among
     // its own move and are released.
@@ -437,4 +438,263 @@ impl tracing::Subscriber for Capture {
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+// ── holds for repeated numbers: the other holds, the approval, a stop part way, the contract ──
+
+/// Every release row, oldest first: id, phase, plan hash and whether it built the numbered indexes.
+async fn release_rows(t: &zn_testkit::TestDb) -> Result<Vec<(i64, ReleasePhase, String, bool)>> {
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    let mut rows: Vec<_> = m
+        .latest_releases(100)
+        .await?
+        .into_iter()
+        .map(|r| (r.id, r.phase, r.plan_sha256, r.numbered_indexes))
+        .collect();
+    rows.reverse();
+    Ok(rows)
+}
+
+/// Each hold of `tenants` as (tenant, code, text), in their order.
+async fn holds_of(
+    t: &zn_testkit::TestDb,
+    tenants: &[TenantId],
+) -> Result<Vec<(i64, String, String)>> {
+    Ok(zn_install::held(t.db(), tenants)
+        .await?
+        .into_iter()
+        .map(|h| (h.tenant.0, h.code, h.message))
+        .collect())
+}
+
+/// A database where `shop:item.number` was installed before its index (release 1 recorded so and
+/// contracted), T1 repeating two numbers and T2 one.
+async fn repeating() -> Result<(zn_testkit::TestDb, zn_install::Executor, common::ModulePath)> {
+    let (t, executor) = database().await?;
+    tenants(&t, 2).await?;
+    let path = common::ModulePath::new()?;
+    let modules = shop_numbered(&path, Shop::V1)?;
+    run(&executor, &modules).await?;
+    installed_before(&t).await?;
+    Migrator::connect(t.owner_url(), 2000)
+        .await?
+        .set_release_phase(1, ReleasePhase::Contracted)
+        .await?;
+    numbered(&t, T1, &[Some("N0001"), Some("N0001"), Some("N0002")]).await?;
+    numbered(&t, T1, &[Some("N0002")]).await?;
+    numbered(&t, T2, &[Some("N0003"), Some("N0003")]).await?;
+    Ok((t, executor, path))
+}
+
+fn contract() -> zn_install::Options {
+    zn_install::Options {
+        contract: true,
+        ..zn_install::Options::default()
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_held_for_another_reason_keeps_that_hold_and_the_contract_waits_for_it() -> Result
+{
+    let (t, executor, path) = repeating().await?;
+    let modules = shop_numbered(&path, Shop::V1)?;
+    // T1 held for its shipped data (an ordinary hold, not released), and outside this run.
+    let ordinary = (1, "ZN-M090".to_owned(), "ZN-M090: refused".to_owned());
+    insert(
+        t.db(),
+        T1,
+        "zn_tenant_hold",
+        &["code", "message"],
+        vec![vec![Some(txt(&ordinary.1)), Some(txt(&ordinary.2))]],
+    )
+    .await?;
+    let first = executor
+        .run(&modules, &[T2], &zn_install::Options::default())
+        .await?;
+    // Both tenants repeat: T2 is held for it, T1 keeps the hold it had.
+    assert_eq!(held_counts(&first.held), [(2, 1)]);
+    assert_eq!(first.release, Some(2));
+    let held = holds_of(&t, &[T1, T2]).await?;
+    assert_eq!(held[0], ordinary, "the earlier hold is kept");
+    assert_eq!(held[1].1, "ZN-H819");
+    // With T1 among the run's, its hold still holds back the contract, asked for or not.
+    let second = executor.run(&modules, &[T1, T2], &contract()).await?;
+    assert_eq!((second.contracted, second.release), (None, None));
+    // Its data moved, so its earlier hold ends, and it is held for its numbers instead.
+    assert_eq!(held_counts(&second.held), [(1, 2), (2, 1)]);
+    assert!(second.tenants.is_empty(), "{:?}", second.tenants);
+    // Now only holds for repeated numbers are left, which never hold back the contract.
+    let third = executor.run(&modules, &[T1, T2], &contract()).await?;
+    assert_eq!((third.contracted, third.release), (Some(2), None));
+    assert_eq!(held_counts(&third.held), [(1, 2), (2, 1)]);
+    assert_eq!(
+        release_rows(&t).await?.len(),
+        2,
+        "no release added while they repeat"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_released_hold_is_held_again_for_repeated_numbers() -> Result {
+    let (t, executor, path) = repeating().await?;
+    let modules = shop_numbered(&path, Shop::V1)?;
+    insert(
+        t.db(),
+        T2,
+        "zn_tenant_hold",
+        &["code", "message"],
+        vec![vec![Some(txt("ZN-M090")), Some(txt("ZN-M090: refused"))]],
+    )
+    .await?;
+    executor
+        .release_hold(T2, &zn_install::Release::new("ops", "the fix moves it")?)
+        .await?;
+    let first = run(&executor, &modules).await?;
+    assert_eq!(held_counts(&first.held), [(1, 2), (2, 1)]);
+    assert_eq!(first.release, Some(2));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_approval_carries_over_to_the_plan_without_the_refused_builds_and_the_contract_runs()
+-> Result {
+    let (t, executor, path) = repeating().await?;
+    // V2 adds an indexed field to the items: a plan above R0 with or without the numbered build.
+    let v2 = shop_numbered(&path, Shop::V2)?;
+    let strict = zn_install::Options {
+        allowed: zn_schema::Risk::R0,
+        ..contract()
+    };
+    let refused = executor.run(&v2, &[T1, T2], &strict).await.err();
+    let Some(zn_install::InstallError::Risk { plan_sha256, .. }) = refused else {
+        panic!("not ZN-M071: {refused:?}");
+    };
+    let approved = zn_install::Options {
+        approved: Some(plan_sha256.clone()),
+        ..strict
+    };
+    let done = executor.run(&v2, &[T1, T2], &approved).await?;
+    assert!(
+        done.plan.risk() > zn_schema::Risk::R0,
+        "a plan above allowed"
+    );
+    assert_ne!(done.plan_sha256, plan_sha256, "the plan without the build");
+    assert!(
+        !done
+            .plan
+            .steps
+            .iter()
+            .any(|s| s.reason.starts_with("installed numbered field"))
+    );
+    assert_eq!(held_counts(&done.held), [(1, 2), (2, 1)]);
+    // Held for repeated numbers only, so the contract asked for runs.
+    assert_eq!((done.release, done.contracted), (Some(2), Some(2)));
+    assert!(!newest_numbered(&t).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_run_stopped_right_after_the_mark_ends_as_one_full_run() -> Result {
+    let (full_t, full_executor, full_path) = repeating().await?;
+    let modules = shop_numbered(&full_path, Shop::V1)?;
+    let full = run(&full_executor, &modules).await?;
+    assert_eq!(full.release, Some(2));
+
+    let (t, executor, path) = repeating().await?;
+    let modules = shop_numbered(&path, Shop::V1)?;
+    // The finish of a release recorded without its numbered indexes fails once: the run stops
+    // right after the holds and the mark.
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(
+            "CREATE FUNCTION t_stop() RETURNS trigger LANGUAGE plpgsql AS $zn$ BEGIN \
+             RAISE EXCEPTION 'stopped'; END $zn$; \
+             CREATE TRIGGER t_stop BEFORE UPDATE ON zn_schema_release FOR EACH ROW \
+             WHEN (OLD.phase = 'expanding' AND NEW.phase <> 'expanding' \
+             AND NOT NEW.numbered_indexes) EXECUTE FUNCTION t_stop()",
+        )
+        .await?;
+    let stopped = run(&executor, &modules).await.err();
+    assert_eq!(
+        stopped.as_ref().map(zn_install::InstallError::code),
+        Some("ZN-M080"),
+        "{stopped:?}"
+    );
+    let marked = release_rows(&t).await?;
+    let (id, phase, sha, built) = marked.last().cloned().ok_or("a release")?;
+    assert_eq!((id, phase, built), (2, ReleasePhase::Expanding, false));
+    // The mark again changes nothing and does not fail.
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    assert!(m.mark_release_older(id, &sha).await?);
+    assert_eq!(release_rows(&t).await?, marked);
+    owner
+        .script("DROP TRIGGER t_stop ON zn_schema_release; DROP FUNCTION t_stop()")
+        .await?;
+    // The next run resumes it and ends where one full run ended.
+    let resumed = run(&executor, &modules).await?;
+    assert_eq!(resumed.release, Some(2));
+    assert_eq!(release_rows(&t).await?, release_rows(&full_t).await?);
+    assert_eq!(
+        holds_of(&t, &[T1, T2]).await?,
+        holds_of(&full_t, &[T1, T2]).await?
+    );
+    let full_owner = Admin::connect(full_t.owner_url()).await?;
+    assert_eq!(index(&owner).await?, None);
+    assert_eq!(index(&full_owner).await?, None);
+    // And from there both go on alike.
+    let (a, b) = (
+        run(&executor, &modules).await?,
+        run(&full_executor, &modules).await?,
+    );
+    assert_eq!(
+        (a.release, a.ran, held_counts(&a.held)),
+        (b.release, b.ran, held_counts(&b.held))
+    );
+    assert_eq!(release_rows(&t).await?, release_rows(&full_t).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_count_that_fails_stops_the_run_with_the_field_and_no_tenant_held() -> Result {
+    let (t, executor, path) = repeating().await?;
+    let modules = shop_numbered(&path, Shop::V1)?;
+    // The tenant table held by another session: the count after the refused build, which pages
+    // through it, fails on its lock wait.
+    let owner = Admin::connect(t.owner_url()).await?;
+    let locker = Admin::connect(t.owner_url()).await?;
+    locker
+        .script("BEGIN; LOCK TABLE zn_tenant IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let stopped = run(&executor, &modules).await.err();
+    assert_eq!(
+        stopped,
+        Some(zn_install::InstallError::NumberedDuplicates {
+            field: "shop:item.number".to_owned(),
+            count: None,
+            tenants: vec![],
+        })
+    );
+    assert_eq!(
+        holds_of(&t, &[T1, T2]).await?,
+        [],
+        "no tenant known, none held"
+    );
+    let rows = release_rows(&t).await?;
+    assert_eq!(
+        rows.last().map(|r| (r.0, r.1, r.3)),
+        Some((2, ReleasePhase::Expanding, true)),
+        "the release stays expanding, as recorded"
+    );
+    assert_eq!(
+        index(&owner).await?,
+        None,
+        "the index the build left was dropped"
+    );
+    // Once the count works, the next run resumes it and holds the tenants.
+    locker.script("ROLLBACK").await?;
+    let resumed = run(&executor, &modules).await?;
+    assert_eq!(resumed.release, Some(2));
+    assert_eq!(held_counts(&resumed.held), [(1, 2), (2, 1)]);
+    Ok(())
 }
