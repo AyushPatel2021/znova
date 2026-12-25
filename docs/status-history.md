@@ -587,3 +587,10 @@ and VK1's limits, mirrored in `packages/sdk/src/manifest.ts` and `packages/sdk/s
 characters (base 0.5.0, an edge test at 134 and 135), and `ZN-E517` to `E519` are named for the later pull
 requests. The TypeScript half (the build reading `views/`) and the Rust half (`zn check`, the view types
 registry) follow.
+
+## Views against the registry: the Rust half (#600 PR 3, 2026-12-26)
+
+The view types registry (`crates/zn-engine/src/view_types.rs`, decisions 4.2 part 11.4), the views and what each
+model offers in the registry (`crates/zn-engine/src/registry/views.rs`), the group route's groupable rule moved into
+`crates/zn-engine/src/compile/group.rs` and shared with zn-server's `records/group.rs`, and `zn check`'s refusals
+`ZN-E517` to `ZN-E519` (`crates/zn-engine/src/check/views.rs`, 11.5).

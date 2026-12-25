@@ -630,10 +630,17 @@ pub fn sensitive_unusable(f: &Field, verb: &str, pointer: &str) -> Result<(), Co
     if !f.sensitive {
         return Ok(());
     }
-    Err(CompileError {
+    Err(sensitive_refused(f, verb, pointer))
+}
+
+/// The refusal of [`sensitive_unusable`], for a caller that already knows `f` is sensitive (the
+/// group route, through [`super::group::term`]).
+#[must_use]
+pub fn sensitive_refused(f: &Field, verb: &str, pointer: &str) -> CompileError {
+    CompileError {
         code: code::SENSITIVE,
         pointer: pointer.to_owned(),
         message: format!("{:?} is sensitive, so nothing may {verb} it", f.name),
         fix: Some(format!("{verb} another field")),
-    })
+    }
 }
