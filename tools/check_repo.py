@@ -275,7 +275,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_test_util(files, cwd) + check_lock_members(files, cwd) + check_code_rows(files, cwd)
                 + check_password_literals(files, cwd, base=base) + check_unchecked_pipes(files, cwd)
                 + check_backend_signals(files, cwd) + check_bench_baselines(files, cwd)
-                + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd))
+                + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd)
+                + check_decimal_context(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -578,6 +579,7 @@ def self_test() -> None:
     backend_signals_self_test()
     bench_baselines_self_test()
     test_files_self_test()
+    decimal_context_self_test()
     print("check_repo self-test passed")
 
 
@@ -4092,6 +4094,163 @@ def test_files_self_test() -> None:
         (root / "Cargo.toml").write_text("[workspace]\n")
         git("add", "-A", cwd=root)
         assert any("modules/m/lib/c.ts: a module's lib" in e for e in run(root, staged=False)), "self-test: run skips it"
+
+
+# Routine RO6: Python's `decimal` keeps 28 digits by default and rounds without a word, which once rounded every wide
+# quotient of a vector generator. A tracked Python file that imports it must install a context that traps both
+# Inexact and Rounded: `setcontext(X)`, `with localcontext(X)` or `with localcontext(ctx=X)` where X is such a
+# `Context(...)` (inline or assigned to a plain name), `with localcontext(traps=[...])`, or
+# `getcontext().traps[...] = True` for both; nothing may set one of those two traps to False. An install inside a
+# function counts only when something in the file calls that name. Reachability by name is an approximation, and
+# nothing here proves every computation runs under the context: a generator's `Fraction` check stays the backstop.
+DECIMAL_CONTEXT = ("imports `decimal` but installs no context that traps Inexact and Rounded, so it rounds to 28 "
+                   "digits silently: setcontext(Context(prec=..., traps=[InvalidOperation, Inexact, Rounded])) "
+                   "before computing, or list the file in tools/check_repo.py DECIMAL_CONTEXT_ALLOWED with the reason")
+DECIMAL_CONTEXT_ALLOWED = {
+    "tools/upgrade_gate.py": "only builds Decimals from text and compares them, both exact in any context",
+}
+DECIMAL_TRAPS = {"Inexact", "Rounded"}
+DECIMAL_UNTRAPPED = "turns the Inexact or Rounded trap off, so `decimal` can round without a word"
+
+
+def last_name(node: ast.AST) -> str:
+    return node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+
+
+def sets_decimal_traps(tree: ast.Module) -> bool:
+    def trapping_call(node: ast.AST, name: str) -> bool:
+        return isinstance(node, ast.Call) and last_name(node.func) == name and any(
+            k.arg == "traps" and isinstance(k.value, (ast.List, ast.Tuple, ast.Set))
+            and DECIMAL_TRAPS <= {last_name(e) for e in k.value.elts} for k in node.keywords)
+
+    nodes = list(ast.walk(tree))
+    named = {t.id for n in nodes if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None
+             and trapping_call(n.value, "Context")
+             for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)}
+    called = {last_name(n.func) for n in nodes if isinstance(n, ast.Call)}
+
+    def reached(node: ast.AST):
+        """Every node under `node` outside the functions nothing calls by name."""
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name not in called:
+                continue
+            yield child
+            yield from reached(child)
+
+    def trapping(args: list[ast.expr]) -> bool:
+        return bool(args) and (trapping_call(args[0], "Context")
+                               or (isinstance(args[0], ast.Name) and args[0].id in named))
+
+    flags = set()
+    for n in reached(tree):
+        if isinstance(n, ast.Call) and last_name(n.func) == "setcontext" and trapping(n.args):
+            return True
+        if isinstance(n, (ast.With, ast.AsyncWith)):
+            for item in n.items:
+                e = item.context_expr
+                if isinstance(e, ast.Call) and last_name(e.func) == "localcontext" and (
+                        trapping(e.args or [k.value for k in e.keywords if k.arg == "ctx"])
+                        or trapping_call(e, "localcontext")):
+                    return True
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and n.value.value is True:
+            for t in n.targets:
+                if (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Attribute) and t.value.attr == "traps"
+                        and isinstance(t.value.value, ast.Call) and last_name(t.value.value.func) == "getcontext"):
+                    flags.add(last_name(t.slice))
+    return DECIMAL_TRAPS <= flags
+
+
+def untraps_decimal(tree: ast.Module) -> list[int]:
+    """The lines that set `<context>.traps[Inexact or Rounded]` to a false constant."""
+    return [n.lineno for n in ast.walk(tree)
+            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and not n.value.value
+            and any(isinstance(t, ast.Subscript) and last_name(t.value) == "traps"
+                    and last_name(t.slice) in DECIMAL_TRAPS for t in n.targets)]
+
+
+def check_decimal_context(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    # The repository's own list is stale only in a tree that holds this file (not in the self-tests' fixtures).
+    if allowed is None:
+        allowed = DECIMAL_CONTEXT_ALLOWED if "tools/check_repo.py" in files else {}
+    errors, used = [], set()
+    for f in files:
+        if not f.endswith(".py"):
+            continue
+        source = read(f, cwd)
+        if source is None:
+            errors.append(f"{f}: cannot read it from the index, so the decimal context gate cannot check it")
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError as e:
+            errors.append(f"{f}:{e.lineno}: does not parse, so the decimal context gate cannot check it")
+            continue
+        lines = [n.lineno for n in ast.walk(tree)
+                 if (isinstance(n, ast.Import) and any(a.name == "decimal" for a in n.names))
+                 or (isinstance(n, ast.ImportFrom) and n.module == "decimal" and n.level == 0)]
+        if not lines:
+            continue
+        off = untraps_decimal(tree)
+        if sets_decimal_traps(tree) and not off:
+            continue
+        if f in allowed:
+            used.add(f)
+            continue
+        errors += [f"{f}:{n}: {DECIMAL_UNTRAPPED}" for n in off] or [f"{f}:{min(lines)}: {DECIMAL_CONTEXT}"]
+    for f in sorted(set(allowed) - used):
+        errors.append(f"{f}: a stale DECIMAL_CONTEXT_ALLOWED entry in tools/check_repo.py: the file is gone, imports "
+                      "no decimal or traps already; remove the entry")
+    return errors
+
+
+def decimal_context_self_test() -> None:
+    head = "from decimal import Context, Decimal, Inexact, Rounded, localcontext, setcontext\n"
+    good = {
+        "named.py": head + "EXACT = Context(prec=99, traps=[Inexact, Rounded])\ndef f():\n    setcontext(EXACT)\n"
+                    "f()\n",
+        "keyword.py": head + "EXACT = Context(traps=[Inexact, Rounded])\nwith localcontext(ctx=EXACT):\n    pass\n",
+        "inline.py": "import decimal\ndecimal.setcontext(decimal.Context(traps=[decimal.Inexact, decimal.Rounded]))\n",
+        "local.py": head + "with localcontext(traps=[Inexact, Rounded]):\n    pass\n",
+        "current.py": "from decimal import Inexact, Rounded, getcontext\ngetcontext().traps[Inexact] = True\n"
+                      "getcontext().traps[Rounded] = True\n",
+        "none.py": "from fractions import Fraction\nimport json\n",
+    }
+    bad = {
+        "bare.py": "from decimal import Decimal\nDecimal(1) / 3\n",
+        "nested.py": "def f():\n    import decimal as d\n    return d.Decimal(1)\n",
+        "unused.py": head + "EXACT = Context(prec=99, traps=[Inexact, Rounded])\n",
+        "partial.py": head + "setcontext(Context(prec=99, traps=[Inexact]))\n",
+        "other.py": head + "EXACT = Context(traps=[Inexact, Rounded])\nsetcontext(Context(prec=4000))\n",
+        "unentered.py": head + "localcontext(traps=[Inexact, Rounded])\n",
+        "half.py": "from decimal import Inexact, getcontext\ngetcontext().traps[Inexact] = True\n",
+        "broken.py": "def (\n",
+        "uncalled.py": head + "def f():\n    setcontext(Context(traps=[Inexact, Rounded]))\n",
+        "outer.py": head + "def f():\n    def g():\n        setcontext(Context(traps=[Inexact, Rounded]))\n    g()\n",
+        "attribute.py": head + "class A:\n    def f(self):\n        ctx = Context(traps=[Inexact, Rounded])\n"
+                        "        setcontext(self.ctx)\nA().f()\n",
+        "stored.py": head + "class A:\n    def f(self):\n        self.ctx = Context(traps=[Inexact, Rounded])\n"
+                     "        setcontext(ctx)\nA().f()\n",
+        "off.py": head + "EXACT = Context(traps=[Inexact, Rounded])\nsetcontext(EXACT)\nEXACT.traps[Inexact] = False\n",
+        "offcurrent.py": head + "from decimal import getcontext\nsetcontext(Context(traps=[Inexact, Rounded]))\n"
+                         "getcontext().traps[Rounded] = False\n",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        for name, body in (good | bad).items():
+            (root / name).write_text(body)
+        git("add", *good, *bad, cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_decimal_context(files, root, {})
+        assert sorted(e.partition(":")[0] for e in found) == sorted(bad), found
+        assert any(e.startswith("nested.py:2: ") for e in found), found
+        assert f"off.py:4: {DECIMAL_UNTRAPPED}" in found and f"offcurrent.py:4: {DECIMAL_UNTRAPPED}" in found, found
+        ghost = check_decimal_context([*files, "ghost.py"], root, {})
+        assert any(e.startswith("ghost.py: cannot read") for e in ghost), ghost
+        assert not [e for e in check_decimal_context(files, root, {"bare.py": "r"}) if e.startswith("bare.py")]
+        for entry in ("named.py", "none.py", "gone.py"):
+            stale = check_decimal_context(files, root, {entry: "r"})
+            assert any(e.startswith(f"{entry}: a stale DECIMAL_CONTEXT_ALLOWED") for e in stale), stale
 
 
 if __name__ == "__main__":

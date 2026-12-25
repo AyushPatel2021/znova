@@ -1,0 +1,110 @@
+[
+  {
+    "kind": "extend_generator",
+    "json": {
+      "model": "contacts:contact",
+      "fields": {
+        "credit_limit": {
+          "kind": "decimal",
+          "min": "500.00",
+          "max": "50000.00",
+          "dist": "zipf",
+          "null_bp": 5000
+        }
+      }
+    }
+  },
+  {
+    "kind": "generator",
+    "json": {
+      "model": "sales:order",
+      "fields": {
+        "customer": {
+          "kind": "pick",
+          "dist": "zipf"
+        },
+        "state": {
+          "kind": "enum",
+          "weights": [
+            [
+              "draft",
+              3
+            ],
+            [
+              "confirmed",
+              6
+            ],
+            [
+              "cancelled",
+              1
+            ]
+          ]
+        },
+        "ordered_at": {
+          "kind": "instant",
+          "from": -365,
+          "to": 0,
+          "null_bp": 3000
+        },
+        "currency": {
+          "kind": "pick",
+          "dist": "zipf"
+        },
+        "salesperson": {
+          "kind": "pick",
+          "dist": "zipf",
+          "null_bp": 1000
+        },
+        "terms": {
+          "kind": "text",
+          "min": 5,
+          "max": 30,
+          "null_bp": 4000
+        },
+        "quoted_on": {
+          "kind": "date",
+          "from": -400,
+          "to": 0
+        },
+        "company": {
+          "kind": "pick",
+          "dist": "uniform",
+          "null_bp": 2000
+        }
+      },
+      "children": {
+        "lines": {
+          "min": 1,
+          "max": 20,
+          "dist": "normal"
+        }
+      }
+    }
+  },
+  {
+    "kind": "generator",
+    "json": {
+      "model": "sales:order_line",
+      "fields": {
+        "description": {
+          "kind": "text",
+          "min": 2,
+          "max": 8
+        },
+        "quantity": {
+          "kind": "decimal",
+          "min": "1",
+          "max": "50",
+          "dist": "zipf"
+        },
+        "price": {
+          "kind": "decimal",
+          "min": "0.50",
+          "max": "2500.00",
+          "dist": "normal",
+          "null_bp": 500
+        }
+      }
+    }
+  }
+]

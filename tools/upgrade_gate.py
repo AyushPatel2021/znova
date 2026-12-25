@@ -54,6 +54,11 @@ PATHS = (
     "crates/zn-auth/src/schema.rs",
     "crates/zn-jobs/src/lib.rs",
     "crates/zn-cli/src/database.rs",
+    # A crate update or a new toolchain changes what zn is built from without touching any path above.
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/config.toml",
     "modules/*/dist/**",
     "modules/*/schema.lock.json",
     "modules/*/migrations/**",
@@ -1622,6 +1627,9 @@ def self_test() -> None:
     assert triggered(["modules/base/data/unit.json"])
     assert triggered(["spec/upgrade/fixture/2/upgrade_fixture/data/item.json"])
     assert not triggered(["docs/status.md", "README.md"])
+    for built_with in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml"):
+        assert triggered([built_with]), f"{built_with} alone runs the gate"
+    assert not triggered(["crates/zn-server/Cargo.toml"]), "a member's manifest shows in Cargo.lock"
     assert not triggered(["crates/zn-server/src/records/write.rs"])
     assert not triggered(["modules/base/models/unit.ts"]), "a source change shows in dist/"
     assert not triggered(["crates/zn-sql/tests/x.rs"]), "zn-sql's own tests are not its source"
