@@ -805,3 +805,125 @@ async fn a_requeue_page_reads_in_proportion_to_the_page_never_to_the_dead_jobs()
     assert!(plan.contains("zn_job__id__pk"), "{plan}");
     Ok(())
 }
+
+// ── the busy and firing probes read the running-kind index | running jobs by kind (#717) ──
+
+/// A database with the queue and every index of its framework migrations up to
+/// `jobs-0008-running-kind`, and `sql-0001-across`, holding, for tenant 1, 90,000 running jobs of ten
+/// kinds with live leases (`run:0` to `run:9`, attempts left), one running job of `last` on its last
+/// attempt (outside `zn_job__kind_lease__ix`) and 210,000 ready `backlog` jobs (the review of
+/// 2026-12-26's shape: a firing of a kind with no job read 1.01M rows in a sequential scan), vacuumed.
+async fn running_backlog() -> Result<(TestDb, Client)> {
+    let t = TestDb::new("sqlplan", "SELECT 1").await?;
+    let app = AppRole::new(id(
+        &std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned())
+    ))?;
+    let across_role = AppRole::new(id(DEFAULT_ACROSS_ROLE))?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0001-queue",
+        ops: zn_sql::queue::tables(&app)?,
+    })
+    .await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    loaded(
+        &owner,
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, run_at, \
+         lease_until, lease_token) \
+         SELECT 1, 'run:' || (g % 10), '{}', 5, 1, 'running', now() - interval '1 minute', \
+         now() + interval '1 hour', 'live' FROM generate_series(1, 90000) AS g; \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, run_at, \
+         lease_until, lease_token) VALUES (1, 'last', '{}', 3, 3, 'running', \
+         now() - interval '1 minute', now() + interval '1 hour', 'live'); \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+         SELECT 1, 'backlog', '{}', 3, now() - make_interval(secs => g % 3600) \
+         FROM generate_series(1, 210000) AS g",
+    )
+    .await?;
+    for (id, ops) in [
+        ("jobs-0002-lease", zn_sql::queue::lease_indexes()?),
+        ("jobs-0003-purge", zn_sql::queue::purge_index()?),
+        (
+            "jobs-0004-lease-kinds",
+            zn_sql::queue::lease_kind_indexes()?,
+        ),
+        ("jobs-0007-dead-kind", zn_sql::queue::dead_kind_index()?),
+        (
+            "jobs-0008-running-kind",
+            zn_sql::queue::running_kind_index()?,
+        ),
+    ] {
+        m.apply(&FrameworkMigration { id, ops }).await?;
+    }
+    for entry in across::framework_migrations(&app, &across_role)? {
+        m.apply(&entry).await?;
+    }
+    m.unlock().await?;
+    owner.script("VACUUM (ANALYZE) zn_job").await?;
+    let (client, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok((t, client))
+}
+
+/// The kinds [`BUSY_KINDS`] answers for `kinds` in tenant 1, sorted.
+async fn busy_of(c: &Client, kinds: &str) -> Result<Vec<String>> {
+    c.batch_execute("BEGIN").await?;
+    c.execute(
+        &format!("SELECT set_config('{TENANT_SETTING}', '1', true)"),
+        &[],
+    )
+    .await?;
+    let rows = c.query(&bound(BUSY_KINDS, 10, kinds, "[]"), &[]).await;
+    c.batch_execute("ROLLBACK").await?;
+    let mut busy: Vec<String> = rows?.iter().map(|r| r.get(0)).collect();
+    busy.sort();
+    Ok(busy)
+}
+
+#[tokio::test]
+async fn the_busy_and_firing_probes_never_walk_the_running_jobs() -> Result {
+    let (_t, c) = running_backlog().await?;
+    // The busy check of a kind with no job, of a running kind, of the one on its last attempt, and
+    // of the ready backlog: each a probe, the running branch on the running-kind index.
+    for kinds in [
+        r#"["none"]"#,
+        r#"["run:3"]"#,
+        r#"["last"]"#,
+        r#"["backlog"]"#,
+    ] {
+        let sql = bound(BUSY_KINDS, 10, kinds, "[]");
+        buffers(&c, &sql).await?;
+        let (busy, plan) = buffers(&c, &sql).await?;
+        assert!(
+            busy < MOST,
+            "the busy check of {kinds} read {busy} buffers:\n{plan}"
+        );
+        if kinds != r#"["backlog"]"# {
+            assert!(
+                plan.contains("zn_job__running_kind__ix"),
+                "{kinds}:\n{plan}"
+            );
+        }
+    }
+    // A tick's firings: one of a kind with no job is enqueued, one of a running kind and the one
+    // on its last attempt are skipped as busy; none walks the running jobs.
+    for kind in ["none", "run:3", "last"] {
+        buffers(&c, &firings(kind)).await?;
+        let (fired, plan) = buffers(&c, &firings(kind)).await?;
+        assert!(
+            fired < MOST,
+            "the firing of a {kind} job read {fired} buffers:\n{plan}"
+        );
+        assert!(plan.contains("zn_job__running_kind__ix"), "{kind}:\n{plan}");
+    }
+    // The answers are the ones the probes stand for.
+    assert_eq!(
+        busy_of(&c, r#"["none", "run:3", "last", "backlog"]"#).await?,
+        ["backlog", "last", "run:3"]
+    );
+    Ok(())
+}
