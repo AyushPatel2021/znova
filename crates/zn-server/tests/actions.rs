@@ -711,3 +711,183 @@ fn an_action_whose_records_are_over_the_logic_input_limit_answers_503_and_writes
         Ok(())
     })?
 }
+
+// ── A record written then deleted in one write set | #702 ──
+
+/// Runs the write set `ops` through the test action `run_ops` as `user`, on order `anchor`.
+async fn run_ops(s: &Server, user: &str, anchor: i64, ops: &Json) -> Result<(StatusCode, Json)> {
+    let body = json!({ "ids": [anchor], "args": { "ops": ops.to_string() } });
+    act(s, user, "run_ops", &body).await
+}
+
+/// Whether order `id` is there (Mia reads every order).
+async fn exists(s: &Server, id: i64) -> Result<bool> {
+    let (status, _) = s.get(ACME, MIA, "sales:order", id).await?;
+    Ok(status.is_success())
+}
+
+fn update_op(id: i64, values: &Json) -> Json {
+    json!({ "op": "update", "model": "sales:order", "id": id.to_string(), "values": values })
+}
+
+fn delete_op(id: i64) -> Json {
+    json!({ "op": "delete", "model": "sales:order", "id": id.to_string() })
+}
+
+/// An update or a create followed by a delete of the same record in one write set applies when
+/// each op alone would: the record is checked against the update's (or create's) scope just before
+/// its delete, not after it is gone. Also inside a run of deletes beside a record not written
+/// before, and beside an update whose record stays, which is still checked after the write.
+#[test]
+fn a_record_updated_or_created_then_deleted_in_one_set_is_deleted() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let anchor = alice_order(&s, "D0").await?;
+        let mut ids = Vec::new();
+        for number in ["D1", "D2", "D3", "D4"] {
+            ids.push(alice_order(&s, number).await?);
+        }
+        let [one, kept, two, three] = ids[..] else {
+            return Err("four orders".into());
+        };
+        let ops = json!([
+            update_op(one, &json!({ "terms": "Last words" })),
+            delete_op(one)
+        ]);
+        let (status, done) = run_ops(&s, MIA, anchor, &ops).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert_eq!(
+            done["deleted"],
+            json!([{ "model": "sales:order", "id": one }])
+        );
+        assert!(!exists(&s, one).await?);
+        let ops = json!([
+            { "op": "create", "model": "sales:order", "tmp": "n",
+              "values": { "number": "D5", "customer": "1", "currency": "1", "salesperson": "1" } },
+            { "op": "delete", "model": "sales:order", "id": { "tmp": "n" } },
+        ]);
+        let (status, done) = run_ops(&s, MIA, anchor, &ops).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        let made = done["created"][0]["id"].as_i64().ok_or("created id")?;
+        assert_eq!(
+            done["deleted"],
+            json!([{ "model": "sales:order", "id": made }])
+        );
+        assert!(!exists(&s, made).await?);
+        // Two updates, then a run of two deletes: one of a record updated before, one not.
+        let ops = json!([
+            update_op(kept, &json!({ "terms": "Stays" })),
+            update_op(two, &json!({ "terms": "Goes" })),
+            delete_op(two),
+            delete_op(three),
+        ]);
+        let (status, done) = run_ops(&s, MIA, anchor, &ops).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert!(!exists(&s, two).await? && !exists(&s, three).await?);
+        let after = held_by(&s, &[kept]).await?;
+        assert_eq!(
+            after.first().map(|(_, terms, _)| terms),
+            Some(&json!("Stays"))
+        );
+        Ok(())
+    })?
+}
+
+/// An update that keeps its record in the caller's update scope but takes it out of the delete
+/// scope (`confirmed_kept`: a confirmed order is never deleted) makes the delete after it answer
+/// exactly as a delete of a missing record does (rule 19), and nothing is written.
+#[test]
+fn a_delete_after_an_update_out_of_the_delete_scope_answers_not_found() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let anchor = alice_order(&s, "E0").await?;
+        let one = alice_order(&s, "E1").await?;
+        let before = held_by(&s, &[one]).await?;
+        let ops = json!([
+            update_op(one, &json!({ "state": "confirmed" })),
+            delete_op(one)
+        ]);
+        let answer = run_ops(&s, MIA, anchor, &ops).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::NOT_FOUND, "ZN-H406", None),
+            "{answer:?}"
+        );
+        let missing = 999_999;
+        let ops = json!([
+            update_op(one, &json!({ "state": "confirmed" })),
+            delete_op(missing)
+        ]);
+        let gone = run_ops(&s, MIA, anchor, &ops).await?;
+        assert_eq!(err(&gone), err(&answer), "{gone:?}");
+        assert_eq!(
+            answer.1["message"]
+                .as_str()
+                .map(|m| m.replace(&one.to_string(), "N")),
+            gone.1["message"]
+                .as_str()
+                .map(|m| m.replace(&missing.to_string(), "N")),
+        );
+        assert_eq!(held_by(&s, &[one]).await?, before, "rolled back");
+        let (_, read) = s.get(ACME, MIA, "sales:order", one).await?;
+        assert_eq!(read["record"]["state"], json!("draft"));
+        Ok(())
+    })?
+}
+
+/// The shop where `sales:user` (Alice) also deletes orders and runs `run_ops`: her update scope is
+/// `own_orders`, her delete scope every order not confirmed.
+async fn alice_deletes() -> Result<Server> {
+    common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+        let grant = sales["access"]
+            .as_array_mut()
+            .and_then(|a| {
+                a.iter_mut()
+                    .find(|g| g["model"] == "sales:order" && g["role"] == "sales:user")
+            })
+            .ok_or("no grant of sales:user on sales:order")?;
+        grant["delete"] = json!(true);
+        let run = sales["models"]
+            .as_array_mut()
+            .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+            .and_then(|m| m["actions"].as_array_mut())
+            .and_then(|a| a.iter_mut().find(|a| a["name"] == "run_ops"))
+            .ok_or("no action run_ops")?;
+        run["roles"] = json!(["sales:manager", "sales:user"]);
+        Ok(())
+    })
+    .await
+}
+
+/// The refusal stays for a write that really leaves the caller's scope: Alice hands an order to
+/// Bob (out of `own_orders`) and deletes it, or deletes another order, in the same set; both answer
+/// `ZN-H403` in op order and write nothing, although she may delete either order. Without the hand
+/// over, the same update and delete apply.
+#[test]
+fn a_write_leaving_the_callers_scope_is_refused_though_a_delete_follows() -> Result {
+    zn_sql::block_on(async {
+        let s = alice_deletes().await?;
+        let anchor = alice_order(&s, "F0").await?;
+        let one = alice_order(&s, "F1").await?;
+        let other = alice_order(&s, "F2").await?;
+        let before = held_by(&s, &[one, other]).await?;
+        let away = update_op(one, &json!({ "salesperson": "2" }));
+        for (what, ops) in [
+            ("the same record", json!([away, delete_op(one)])),
+            ("another record", json!([away, delete_op(other)])),
+        ] {
+            let answer = run_ops(&s, ALICE, anchor, &ops).await?;
+            assert_eq!(
+                err(&answer),
+                (StatusCode::FORBIDDEN, "ZN-H403", None),
+                "{what}: {answer:?}"
+            );
+            assert_eq!(held_by(&s, &[one, other]).await?, before, "{what}");
+        }
+        let ops = json!([update_op(one, &json!({ "terms": "Mine" })), delete_op(one)]);
+        let (status, done) = run_ops(&s, ALICE, anchor, &ops).await?;
+        assert_eq!(status, StatusCode::OK, "{done}");
+        assert!(!exists(&s, one).await? && exists(&s, other).await?);
+        Ok(())
+    })?
+}

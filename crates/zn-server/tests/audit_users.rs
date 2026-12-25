@@ -756,3 +756,69 @@ fn an_action_failing_after_a_login_companies_and_delete_write_appends_nothing() 
         Ok(())
     })?
 }
+
+// ── A user updated then deleted in one action | #702 ──
+
+/// One action that updates a user (its companies and time zone) and then deletes the same user
+/// applies, as each op alone does for Mia, and leaves the records of both writes; before, the scope
+/// check after the write counted the deleted user out of reach (`ZN-H403`).
+#[test]
+fn an_action_updating_then_deleting_the_same_user_applies() -> Result {
+    zn_sql::block_on(async {
+        let s = people_admin().await?;
+        let first = s
+            .create(
+                ACME,
+                ALICE,
+                "sales:order",
+                &order("S1", RICH, &[("Pen", "1", "2")]),
+            )
+            .await?;
+        let gone = s
+            .create(
+                ACME,
+                MIA,
+                USER,
+                &json!({ "name": "Rae", "login": "rae@example.org" }),
+            )
+            .await?;
+        let ops = json!([
+            { "op": "update", "model": USER, "id": gone.to_string(),
+              "values": { "companies": [1, 2], "tz": "Europe/Rome" } },
+            { "op": "delete", "model": USER, "id": gone.to_string() },
+        ]);
+        let body = json!({ "ids": [first], "args": { "ops": ops.to_string() } });
+        let (status, found) = s
+            .post(ACME, MIA, "sales:order", "actions/run_ops", &body)
+            .await?;
+        assert_eq!(status.as_u16(), 200, "{found}");
+        let (status, _) = s.get(ACME, MIA, USER, gone).await?;
+        assert_eq!(status.as_u16(), 404, "deleted");
+        user_records(
+            &s,
+            &[
+                record(
+                    "user.create",
+                    "api",
+                    gone,
+                    &json!({ "active": true, "roles": [] }),
+                ),
+                record(
+                    "user.companies",
+                    "action",
+                    gone,
+                    &json!({ "set": [[1, 2]] }),
+                ),
+                record(
+                    "user.delete",
+                    "action",
+                    gone,
+                    &json!({ "credential": false }),
+                ),
+            ],
+        )
+        .await?;
+        verified(&s).await?;
+        Ok(())
+    })?
+}

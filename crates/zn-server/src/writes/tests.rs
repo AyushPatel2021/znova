@@ -491,3 +491,67 @@ fn the_manual_clock_refills_only_when_moved() {
     wall.advance(Duration::from_secs(60));
     assert!(wall.now() <= Instant::now());
 }
+
+// ── A HEAD is its GET | #715 ──
+
+#[test]
+fn a_head_takes_the_class_of_its_get() {
+    let record = "/api/v1/models/{model}/records/{id}";
+    assert_eq!(class(&Method::HEAD, record), Some(RouteClass::Read));
+    assert_eq!(class(&Method::GET, record), Some(RouteClass::Read));
+    assert_eq!(class(&Method::PATCH, record), Some(RouteClass::Write));
+    // A path with no GET still takes its strictest class for a HEAD, as for any undeclared method.
+    assert_eq!(class(&Method::HEAD, RECORDS), Some(RouteClass::Write));
+    assert_eq!(
+        class(&Method::HEAD, "/api/v1/audit/search"),
+        Some(RouteClass::Read)
+    );
+    assert_eq!(class(&Method::HEAD, "/api/v1/unclassified"), None);
+}
+
+#[tokio::test]
+async fn a_head_on_a_record_path_takes_no_token_and_answers_at_a_spent_allowance() {
+    async fn bill(State(w): State<Writes>, req: Request, next: Next) -> Response {
+        billed(&w, req, next).await
+    }
+    async fn sign(mut req: Request, next: Next) -> Response {
+        req.extensions_mut().insert(Arc::new(Principal {
+            tenant: T,
+            user: 7,
+            roles: Vec::new(),
+            company: 1,
+            companies: vec![1],
+            tz: zn_auth::UTC.to_owned(),
+        }));
+        next.run(req).await
+    }
+    let w = writes(1);
+    let app = Router::new()
+        .route(
+            "/api/v1/models/{model}/records/{id}",
+            axum::routing::get(|| async { "read" }).patch(|| async { "written" }),
+        )
+        .route_layer(from_fn_with_state(w.clone(), bill))
+        .layer(axum::middleware::from_fn(sign));
+    let to = |method: Method| {
+        axum::http::Request::builder()
+            .method(method)
+            .uri("/api/v1/models/x/records/1")
+            .body(Body::empty())
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let (status, _, _) = send(&app, to(Method::HEAD)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(near(interactive(&w), 1.0), "a HEAD took a token");
+    let (status, _, body) = send(&app, to(Method::PATCH)).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "written"));
+    assert!(near(interactive(&w), 0.0));
+    // The allowance is spent: a write is refused, a HEAD and a GET still answer.
+    let (status, _, body) = send(&app, to(Method::PATCH)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    let (status, _, _) = send(&app, to(Method::HEAD)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = send(&app, to(Method::GET)).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "read"));
+    assert_eq!(w.stats().takes[0][0], [1, 1], "only the PATCHes took");
+}

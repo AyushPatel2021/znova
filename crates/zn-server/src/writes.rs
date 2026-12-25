@@ -557,10 +557,16 @@ pub const ROUTE_CLASSES: &[(&str, RouteClass)] = &[
     ("POST /api/v1/audit/count", RouteClass::Read),
 ];
 
-/// The class of `method path` (`path` as matched, `{param}` and all); `None` for a route not
+/// The class of `method path` (`path` as matched, `{param}` and all; a `HEAD` as its `GET`, the
+/// handler axum answers it with, as `crate::observe::route_id` does); `None` for a route not
 /// classified.
 #[must_use]
 pub fn class(method: &Method, path: &str) -> Option<RouteClass> {
+    let method = if method == Method::HEAD {
+        "GET"
+    } else {
+        method.as_str()
+    };
     let declared = || {
         ROUTE_CLASSES
             .iter()
@@ -570,7 +576,7 @@ pub fn class(method: &Method, path: &str) -> Option<RouteClass> {
     // A route that every method reaches (the audit reads answer another method past their gate)
     // takes the strictest class declared for its path, so no method spends less than it should.
     declared()
-        .find_map(|(m, _, class)| (m == method.as_str()).then_some(class))
+        .find_map(|(m, _, class)| (m == method).then_some(class))
         .or_else(|| {
             declared()
                 .map(|(_, _, class)| class)
