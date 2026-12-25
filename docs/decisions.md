@@ -6725,6 +6725,22 @@ filestore; nothing else here needs them).
     already builds, no new index), round trips (one statement), bounded work (each branch reads at
     most the page; the branches are bounded by the operator's `ZN_KEYSET_SPLIT_BRANCHES`);
     caching, queues, partitioning and the rest do not apply (a read's plan, nothing stored).
+    *Binds and fixed terms* (#666): every branch writes the whole filter, so each value of it is
+    bound once for all arms and chain parts, `in` lists and row memberships included
+    (`Writer::array`, beside `Writer::value`): an armed page binds exactly what the plain read binds.
+    Bound per arm, a filter of 10,000 lists (the largest `ZN_FILTER_NODES`) read as seven arms
+    passed the wire's 65,535 parameters (`ZN-S306`) where the plain read answered. The shared values
+    are found in a map keyed by the cast, whether an array, and the text sent (every parameter goes
+    out as text, cast in the statement), so equal keys are equal binds and two spellings of one
+    value only miss a share; the linear scan it replaces grew with arms times values squared.
+    Measured (2026-12-25, release build of the renderer alone on the VM, load about 1, median of
+    three): 200 nodes in 9 arms 2.5 ms linear against 1.4 ms with the map; 10,000 nodes in 9 arms
+    2.36 s against 97 ms; 10,000 nodes in 61 arms (the largest `ZN_KEYSET_SPLIT_BRANCHES`) 16.3 s
+    against 606 ms; the plain read of 10,000 nodes 5.4 ms (what remains grows with arms times
+    nodes, the statement's own text). An arm's equality fixes its column, so an order term on that
+    column sorts nothing within the arm: `Model::arms` matches an arm's index against the order
+    without those terms, so a sole rule on an order term (`[state, -date]`, `state = open`) reads its
+    list index, which leaves its own column out of the order it holds.
   - *Names*: `<table>__<columns>__px`, the columns joined by `__`, a descending one followed by
     `0desc` (`zn_schema::DESC_MARK`), a trailing ascending `id` left out (`demo_item__state__px`,
     `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds
