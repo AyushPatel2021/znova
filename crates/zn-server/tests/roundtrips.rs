@@ -166,8 +166,9 @@ fn every_record_endpoint_stays_within_its_budget() -> Result {
 
 /// Writes of a user record (docs/decisions.md 7.7 "As built (AUDIT-1, the user writers)"): the
 /// version read carries the old active marker, so a save of the value it holds costs what any
-/// one-field update costs, and turning it off adds its `user.disable` record to the commit wave:
-/// one statement more, no round trip more.
+/// one-field update costs, and turning it off adds its `user.disable` record, its `session.revoke`
+/// record and the bump ending the user's sessions to the commit wave (7.7 "Ending sessions"):
+/// three statements more, no round trip more.
 fn user_cases() -> Vec<Case> {
     let user = |what, budget, version: i64, values: Json| Case {
         what,
@@ -187,8 +188,8 @@ fn user_cases() -> Vec<Case> {
             json!({ "active": true }),
         ),
         user(
-            "disable a user: its record rides the commit wave",
-            budget(8, 6),
+            "disable a user: its records and the session bump ride the commit wave",
+            budget(10, 6),
             2,
             json!({ "active": false }),
         ),

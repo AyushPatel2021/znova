@@ -232,23 +232,38 @@ impl AppState {
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(holds);
     }
 
-    /// After a committed write that touched `models` in `tenant`: when one of them is the principal
-    /// or the role model, the sign-in machinery drops the tenant's cached principals, so a user
-    /// deactivated or given other roles or companies is read again at their next request
+    /// After a committed write that touched `models` in `tenant`: when one of them is the principal,
+    /// the role or the company model ([`AppState::touches_principals`]), the sign-in machinery drops
+    /// the tenant's cached principals, so a user deactivated or given other roles or companies, or
+    /// whose company or role was deleted with its links, is read again at their next request
     /// (docs/decisions.md 7.1 "Principal cache").
-    pub fn principals_changed<'a>(
-        &self,
-        tenant: TenantId,
-        mut models: impl Iterator<Item = &'a str>,
-    ) {
+    pub fn principals_changed<'a>(&self, tenant: TenantId, models: impl Iterator<Item = &'a str>) {
+        if self.touches_principals(models) {
+            self.forget_principals(tenant);
+        }
+    }
+
+    /// Whether a write that touched `models` may have changed a principal: one of them is the
+    /// principal model, the role model or the company model (the target of the principal's
+    /// companies, whose delete takes the user links along). A plain company rename counts too; it
+    /// costs a re-read only.
+    pub fn touches_principals<'a>(&self, mut models: impl Iterator<Item = &'a str>) -> bool {
         let registry = self.registry();
         let Some(p) = registry.principal() else {
-            return;
+            return false;
         };
-        let watched = [p.model, p.role_model].map(|m| registry.get(m).map(|m| m.id.as_str()));
-        if models.any(|m| watched.contains(&Some(m)))
-            && let Some(passwords) = self.passwords()
-        {
+        let company = registry
+            .get(p.model)
+            .and_then(|m| m.field(&p.companies))
+            .and_then(|f| f.target);
+        let watched = [Some(p.model), Some(p.role_model), company]
+            .map(|m| m.and_then(|m| registry.get(m)).map(|m| m.id.as_str()));
+        models.any(|m| watched.contains(&Some(m)))
+    }
+
+    /// Drops `tenant`'s cached principals in this process (no sign-in machinery: nothing).
+    pub fn forget_principals(&self, tenant: TenantId) {
+        if let Some(passwords) = self.passwords() {
             passwords.forget_principals(tenant);
         }
     }

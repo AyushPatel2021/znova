@@ -378,12 +378,13 @@ pub(crate) async fn replay<F: Future>(tx: Tx, read: F) -> F::Output {
 }
 
 /// Commits: plainly without a key; with one, the finish storing `status` and `answer` goes with
-/// the `COMMIT`. The draw of what the write numbers (docs/decisions.md 7.17) goes first in the same
-/// wave, after every lock the write took: one statement more and no round trip. When the write
-/// kept numbers its caller gave, its `sequence.explicit` audit record follows the draw in the same
-/// wave (7.17 part 5, 7.7: one statement more, no round trip; the audit head's lock is the last
-/// lock the transaction takes), then the records of what it did to user records (`audits`, 7.7
-/// "As built (AUDIT-1, the user writers)": one statement more each). They go in waves of at most
+/// the `COMMIT`. The closing statements go in the order [`closing`] gives: the draw of what the
+/// write numbers (docs/decisions.md 7.17), after every lock the write took; the bump that ends
+/// every session of the users the write turned off (7.7 "Ending sessions": one statement for all
+/// of them, the credential rows' locks); then the audit appends, the `sequence.explicit` record of
+/// numbers the caller gave (7.17 part 5) and the records of what the write did to user records
+/// (`audits`, 7.7 "As built (AUDIT-1, the user writers)"), so the audit head's lock is the last
+/// lock the transaction takes. One statement more each, no round trip. They go in waves of at most
 /// `MAX_WAVE_ITEMS` ([`waves`]): no round trip more up to that many, one per full wave past it.
 ///
 /// # Errors
@@ -399,35 +400,33 @@ pub(crate) async fn commit(
     numbering: &Numbering,
     audits: &UserAudits,
 ) -> Result<(), ApiError> {
-    let mut items = Vec::new();
-    let drawn = if numbering.is_empty() {
+    let draw = if numbering.is_empty() {
         None
     } else {
         let item = sequence::draw_item(&numbering.draw(tx.tenant()))
             .map_err(|e| ApiError::internal(&format!("the draw: {e}")))?;
-        items.push(item);
-        Some(0)
+        Some(item)
     };
-    let audited = match explicit(state, &tx, numbering, audits) {
-        Ok(Some(append)) => {
-            items.push(append);
-            Some(items.len() - 1)
-        }
-        Ok(None) => None,
+    let parts = audits.revoke(tx.tenant()).and_then(|bump| {
+        let explicit = explicit(state, &tx, numbering, audits)?;
+        let appends = audits
+            .appends(tx.tenant(), state.audit_body())
+            .map_err(|e| ApiError::internal(&e.to_string()))?;
+        Ok((bump, explicit, appends))
+    });
+    let (bump, explicit, appends) = match parts {
+        Ok(parts) => parts,
         Err(e) => {
             let _ = tx.rollback().await;
             return Err(e);
         }
     };
-    let first_user = items.len();
-    match audits.appends(tx.tenant(), state.audit_body()) {
-        Ok(appends) => items.extend(appends),
-        Err(e) => {
-            let _ = tx.rollback().await;
-            return Err(ApiError::internal(&e.to_string()));
-        }
-    }
-    let users = first_user..items.len();
+    let Closing {
+        mut items,
+        drawn,
+        audited,
+        users,
+    } = closing(draw, bump, explicit, appends);
     let audited_at = |at: Option<usize>| audit_item(at, audited, &users);
     let Some(claim) = claim else {
         if items.is_empty() {
@@ -658,6 +657,43 @@ fn explicit(
         .map_err(|e| ApiError::internal(&e.to_string()))
 }
 
+// ── The order of a write's closing statements | docs/decisions.md 7.7 "Ending sessions" ──
+
+/// A write's closing statements in order, with where the draw, the `sequence.explicit` record and
+/// the user records sit, so a failure is answered for its statement.
+struct Closing {
+    items: Vec<zn_sql::Fixed>,
+    drawn: Option<usize>,
+    audited: Option<usize>,
+    users: std::ops::Range<usize>,
+}
+
+/// The draw first, then the session bump (credential row locks), then every audit append (the
+/// explicit record, then the user records): the audit head's lock is taken last, after every
+/// other lock, as every other writer of the head and of credentials takes them.
+fn closing(
+    draw: Option<zn_sql::Fixed>,
+    bump: Option<zn_sql::Fixed>,
+    explicit: Option<zn_sql::Fixed>,
+    appends: Vec<zn_sql::Fixed>,
+) -> Closing {
+    let drawn = draw.as_ref().map(|_| 0);
+    let mut items: Vec<zn_sql::Fixed> = draw.into_iter().chain(bump).collect();
+    let audited = explicit.map(|e| {
+        items.push(e);
+        items.len() - 1
+    });
+    let first = items.len();
+    items.extend(appends);
+    let users = first..items.len();
+    Closing {
+        items,
+        drawn,
+        audited,
+        users,
+    }
+}
+
 /// The answer for a failed audit append (`sequence.explicit`, a user record): the audit refusal's
 /// code in the log (a missing head, a refused body, no partition), `500` either way; any other
 /// failure as the database's.
@@ -752,6 +788,32 @@ pub(crate) async fn sent(tx: &Tx, items: Vec<zn_sql::Fixed>) -> Result<(), WaveE
 /// audit record: the `sequence.explicit` record at `explicit` or one of the user records `users`.
 fn audit_item(at: Option<usize>, explicit: Option<usize>, users: &std::ops::Range<usize>) -> bool {
     at.is_some_and(|a| Some(a) == explicit || users.contains(&a))
+}
+
+// ── The principal cache across replays | docs/decisions.md 7.1 "Principal cache" ──
+
+/// The key of a stored answer saying its write touched a model principals are read from
+/// ([`AppState::touches_principals`]), so a replay tells the cache again; never answered.
+const PRINCIPALS: &str = "principals";
+
+/// Sets the principal flag in `stored` when `changed`.
+pub(crate) fn flag_principals(stored: &mut Json, changed: bool) {
+    if changed && let Some(map) = stored.as_object_mut() {
+        map.insert(PRINCIPALS.to_owned(), Json::Bool(true));
+    }
+}
+
+/// Whether `stored` carries the principal flag. An answer without it (stored by an earlier
+/// release, or by a write that changed no principal) leaves the caller to its fallback.
+pub(crate) fn principals_flagged(stored: &Json) -> bool {
+    stored.get(PRINCIPALS) == Some(&Json::Bool(true))
+}
+
+/// Takes the principal flag out of `answer`, which is then what the client gets.
+pub(crate) fn unflag_principals(answer: &mut Json) {
+    if let Some(map) = answer.as_object_mut() {
+        map.remove(PRINCIPALS);
+    }
 }
 
 #[cfg(test)]
@@ -1033,5 +1095,67 @@ mod tests {
         }
         // The `sequence.explicit` record counts as the audit's too.
         assert!(audit_item(Some(1), Some(1), &(2..3)));
+    }
+
+    #[test]
+    fn the_principal_flag_is_kept_only_when_set_and_taken_out_before_answering() {
+        let mut stored = serde_json::json!({ "model": "base:user", "id": 2 });
+        flag_principals(&mut stored, false);
+        assert!(!principals_flagged(&stored), "nothing changed");
+        flag_principals(&mut stored, true);
+        assert!(principals_flagged(&stored));
+        unflag_principals(&mut stored);
+        assert_eq!(stored, serde_json::json!({ "model": "base:user", "id": 2 }));
+        // An answer stored by an earlier release, or not an object, carries none.
+        assert!(!principals_flagged(&serde_json::json!({})));
+        assert!(!principals_flagged(&Json::Null));
+        assert!(!principals_flagged(
+            &serde_json::json!({ "principals": "yes" })
+        ));
+        let mut null = Json::Null;
+        flag_principals(&mut null, true);
+        assert_eq!(null, Json::Null);
+    }
+
+    #[test]
+    fn the_session_bump_goes_after_the_draw_and_before_every_audit_append() {
+        let t = TenantId(1);
+        let via = || zn_sql::audit::Via::named("api").unwrap_or_else(|e| panic!("{e}"));
+        let append = |body: zn_sql::audit::Body| {
+            zn_sql::audit::append(t, &body, zn_sql::audit::BodyLimit::default())
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        // Stand-ins told apart by their `Debug` (kind and record kind, never values).
+        let draw = zn_sql::secret::delete(t, "stand-in");
+        let bump = zn_auth::credential::revoke_item(t, &[7], std::time::SystemTime::now())
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("a bump for one user"));
+        let explicit = append(
+            zn_sql::audit::Body::user_create(None, via(), "base:user", 8, (true, &[]))
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let user = append(
+            zn_sql::audit::Body::user_active(None, via(), "base:user", 7, false)
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let shown = |f: &zn_sql::Fixed| format!("{f:?}");
+        let want: Vec<String> = [&draw, &bump, &explicit, &user].map(shown).to_vec();
+        let c = closing(
+            Some(draw.clone()),
+            Some(bump.clone()),
+            Some(explicit.clone()),
+            vec![user.clone()],
+        );
+        assert_eq!(c.items.iter().map(shown).collect::<Vec<_>>(), want);
+        assert_eq!((c.drawn, c.audited, c.users), (Some(0), Some(2), 3..4));
+        // Without a draw or an explicit record, the bump still leads the user records.
+        let c = closing(None, Some(bump.clone()), None, vec![user.clone()]);
+        assert_eq!(
+            c.items.iter().map(shown).collect::<Vec<_>>(),
+            [shown(&bump), shown(&user)]
+        );
+        assert_eq!((c.drawn, c.audited, c.users), (None, None, 1..2));
+        let c = closing(None, None, None, Vec::new());
+        assert_eq!((c.items.len(), c.users), (0, 0..0));
     }
 }

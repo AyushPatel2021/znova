@@ -203,6 +203,9 @@ pub(crate) struct Writer<'a> {
     /// The audit records of what this write does to user records, appended at its commit
     /// (docs/decisions.md 7.7).
     audits: UserAudits,
+    /// Every model this write inserted into, updated or deleted from, children included: what
+    /// the principal cache is told after the commit ([`Writer::touched`], docs/decisions.md 7.1).
+    touched: BTreeSet<String>,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -235,6 +238,7 @@ impl<'a> Writer<'a> {
             numbering: Numbering::default(),
             attaching: None,
             audits: UserAudits::new(caller.user).for_operator(caller.operator()),
+            touched: BTreeSet::new(),
         }
     }
 
@@ -246,7 +250,8 @@ impl<'a> Writer<'a> {
     /// Creates `drafts` of `model` together and returns their ids, in order.
     ///
     /// # Errors
-    /// Write errors mapped onto the values, logic failures.
+    /// `403 ZN-A630` a user record created by a caller who does not administer the account
+    /// ([`account_gate`]), write errors mapped onto the values, logic failures.
     pub async fn create(
         &mut self,
         model: &Model,
@@ -255,6 +260,7 @@ impl<'a> Writer<'a> {
         if drafts.is_empty() {
             return Ok(Vec::new());
         }
+        self.entering(model, None)?;
         let mut rows: Vec<NewRow> = Vec::with_capacity(drafts.len());
         for draft in &drafts {
             let mut row = NewRow {
@@ -358,6 +364,7 @@ impl<'a> Writer<'a> {
     /// bumps it, sets `updated_at` and `updated_by`.
     ///
     /// # Errors
+    /// `403 ZN-A630` a change only an account administrator makes ([`account_gate`]),
     /// `ZN-H406` not in scope, `ZN-H415` version, `ZN-A517` a principal's login taken, write errors.
     pub async fn update(
         &mut self,
@@ -367,6 +374,7 @@ impl<'a> Writer<'a> {
         version: Option<i64>,
         changes: Changes<'_>,
     ) -> Result<(), ApiError> {
+        self.entering(model, Some(&changes))?;
         let active = self.active_written(model, &changes);
         let Some((current, was_active)) = self.current(model, scope, id, active.as_ref()).await?
         else {
@@ -465,13 +473,15 @@ impl<'a> Writer<'a> {
     /// it changed, gets the guard's answer instead (an action's `ZN-H427`).
     ///
     /// # Errors
-    /// `ZN-H417` still referenced, the guard's answer, database errors.
+    /// `403 ZN-A630` a user record deleted by a caller who does not administer the account
+    /// ([`account_gate`]), `ZN-H417` still referenced, the guard's answer, database errors.
     pub async fn delete(
         &mut self,
         model: &Model,
         scope: &Scope,
         id: i64,
     ) -> Result<bool, ApiError> {
+        self.entering(model, None)?;
         let rows = self.guarded(model, scope, id);
         if !self.matches(model, rows.clone(), id).await? {
             return match self.refusal(model, scope, id).await? {
@@ -1193,6 +1203,7 @@ impl Writer<'_> {
         let Some((_, first)) = rows.first() else {
             return Ok(Ran::Static);
         };
+        self.touched.insert(model.id.clone());
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
         let versions = match self.lock_run(model, &filter, &ids, true).await? {
             Ok(versions) => versions,
@@ -1255,6 +1266,7 @@ impl Writer<'_> {
         if ids.len() < 2 || self.is_principal(model) {
             return Ok(Ran::Static);
         }
+        self.touched.insert(model.id.clone());
         let Some(written) = run_deletes(self.state.registry(), model) else {
             return Ok(Ran::Static);
         };
@@ -1622,7 +1634,8 @@ impl Writer<'_> {
     }
 
     /// Draws now, and appends the audit records of what the write did to user records (as coming
-    /// through `job`, 7.7), in one wave of their own: for a transaction its caller commits (a
+    /// through `job`, 7.7) after the bump ending the sessions of the users it turned off (7.7
+    /// "Ending sessions"), in one wave of their own: for a transaction its caller commits (a
     /// schedule page). Nothing is sent when there is neither.
     ///
     /// # Errors
@@ -1640,10 +1653,11 @@ impl Writer<'_> {
                 .map_err(|e| ApiError::internal(&format!("the draw: {e}")))?;
             Some(item)
         };
+        let bump = audits.revoke(tenant)?;
         let appends = audits
             .appends(tenant, self.state.audit_body())
             .map_err(|e| ApiError::internal(&e.to_string()))?;
-        let (items, drawn) = now_items(draw, appends);
+        let (items, drawn) = now_items(draw, bump, appends);
         super::key::sent(self.tx, items)
             .await
             .map_err(|e| now_failed(&e, drawn))
@@ -1774,15 +1788,84 @@ impl Writer<'_> {
 
 // ── The wave a schedule page sends before its job commits | docs/decisions.md 7.7 "When" ──
 
-/// The statements of [`Writer::draw_now`]: the draw first when there is one, then the audit records
-/// in their order, with the draw's place. None when there is neither, so nothing is sent; sent in
+// ── Account administration | docs/decisions.md 7.9 "Account administration" ──
+
+impl Writer<'_> {
+    /// Every model this write inserted into, updated or deleted from, taken out of the writer: the
+    /// commit's caller tells the principal cache ([`crate::state::AppState::principals_changed`]).
+    pub fn touched(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.touched)
+    }
+
+    /// The start of every create, update and delete of `model`: [`account_gate`] for this
+    /// writer's caller, then `model` noted as touched ([`Writer::touched`]).
+    fn entering(&mut self, model: &Model, changes: Option<&Changes<'_>>) -> Result<(), ApiError> {
+        account_gate(self.state, self.caller, model, changes)?;
+        self.touched.insert(model.id.clone());
+        Ok(())
+    }
+}
+
+/// `403 ZN-A630` unless `caller` administers the account
+/// ([`crate::caller::Caller::account_admin`]), when a write to `model` is one only an administrator
+/// makes: a create or a delete of a principal record (`changes` `None`), or an update naming its
+/// roles, companies, active marker or login. Decided before any statement and the same for every
+/// record id, so a missing record and an unreadable one answer alike; any other write, and every
+/// write to another model, passes. The record API calls it before it checks the records a body
+/// names (no statement sent); the writer calls it again for every create, update and delete, so
+/// an action's ops and nested records meet it too.
+///
+/// # Errors
+/// `403 ZN-A630`; the compiler's errors on the principal model's access.
+pub(crate) fn account_gate(
+    state: &AppState,
+    caller: &Caller,
+    model: &Model,
+    changes: Option<&Changes<'_>>,
+) -> Result<(), ApiError> {
+    let Some(p) = state.registry().principal() else {
+        return Ok(());
+    };
+    if p.model != model.handle() {
+        return Ok(());
+    }
+    if let Some(changes) = changes {
+        let names = changes.names();
+        let guarded = [&p.roles, &p.companies, &p.active, &p.login];
+        if !guarded.iter().any(|f| names.contains(f.as_str())) {
+            return Ok(());
+        }
+    }
+    if caller.account_admin(state)? {
+        return Ok(());
+    }
+    tracing::warn!(
+        tenant = caller.tenant().0,
+        actor = caller.user,
+        model = %model.id,
+        code = code::ACCOUNT_ADMIN,
+        "a write only an account administrator makes was refused"
+    );
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        code::ACCOUNT_ADMIN,
+        "only an account administrator creates or deletes users or changes their roles, \
+         companies, active marker or login",
+    )
+    .fix("ask an administrator whose update right on users is not narrowed by a record rule"))
+}
+
+/// The statements of [`Writer::draw_now`]: the draw first when there is one, then the session
+/// bump when the page turned users off, then the audit records in their order (the audit head's
+/// lock last), with the draw's place. None when there is nothing, so nothing is sent; sent in
 /// waves of at most `MAX_WAVE_ITEMS` ([`super::key::waves`]).
 fn now_items(
     draw: Option<zn_sql::Fixed>,
+    bump: Option<zn_sql::Fixed>,
     appends: Vec<zn_sql::Fixed>,
 ) -> (Vec<zn_sql::Fixed>, Option<usize>) {
     let drawn = draw.as_ref().map(|_| 0);
-    (draw.into_iter().chain(appends).collect(), drawn)
+    (draw.into_iter().chain(bump).chain(appends).collect(), drawn)
 }
 
 /// The answer of failed [`now_items`] whose draw sits at `drawn`: the draw's own answer for a
@@ -2103,17 +2186,29 @@ mod tests {
 
     #[test]
     fn a_schedule_page_sends_its_draw_first_then_its_audits_and_nothing_without_either() {
-        let (items, drawn) = now_items(None, Vec::new());
+        let (items, drawn) = now_items(None, None, Vec::new());
         assert_eq!((items.len(), drawn), (0, None), "nothing to send");
         // Audits only: their own wave, no draw.
-        let (items, drawn) = now_items(None, vec![append(2), append(3)]);
+        let (items, drawn) = now_items(None, None, vec![append(2), append(3)]);
         assert_eq!((items.len(), drawn), (2, None));
         // A draw and audits: one wave, the draw first. (The draw alone: one statement.)
-        let (items, drawn) = now_items(Some(append(4)), vec![append(2), append(3)]);
+        let (items, drawn) = now_items(Some(append(4)), None, vec![append(2), append(3)]);
         assert_eq!((items.len(), drawn), (3, Some(0)));
         assert_eq!(format!("{:?}", items[0]), format!("{:?}", append(4)));
-        let (items, drawn) = now_items(Some(append(4)), Vec::new());
+        let (items, drawn) = now_items(Some(append(4)), None, Vec::new());
         assert_eq!((items.len(), drawn), (1, Some(0)));
+        // A page that turned users off: the session bump after the draw, before the records.
+        let bump = zn_auth::credential::revoke_item(
+            zn_sql::query::TenantId(1),
+            &[2],
+            std::time::SystemTime::now(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("a bump"));
+        let (items, drawn) = now_items(Some(append(4)), Some(bump.clone()), vec![append(2)]);
+        let shown: Vec<String> = items.iter().map(|f| format!("{f:?}")).collect();
+        let want = [append(4), bump, append(2)].map(|f| format!("{f:?}"));
+        assert_eq!((shown.as_slice(), drawn), (want.as_slice(), Some(0)));
         // Sent in one wave below the limit, one more per full wave above it.
         let many = |n: usize| {
             (0..n)
@@ -2121,7 +2216,7 @@ mod tests {
                 .collect()
         };
         let lens = |n: usize| {
-            super::super::key::waves(now_items(Some(append(4)), many(n)).0)
+            super::super::key::waves(now_items(Some(append(4)), None, many(n)).0)
                 .iter()
                 .map(|(from, w)| (*from, w.len()))
                 .collect::<Vec<_>>()

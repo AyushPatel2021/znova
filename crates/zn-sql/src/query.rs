@@ -861,3 +861,29 @@ pub struct FileJoin {
     /// The alias of its blob row.
     pub blob: Ident,
 }
+
+// ── Counter bumps (docs/decisions.md 7.7 "Ending sessions") ──
+
+/// Raises an `int8` counter column of the rows of `from` whose `key` column is in `keys`, in SQL,
+/// under each row's lock: `UPDATE <table> AS <alias> SET <column> = GREATEST(<alias>.<column> + 1,
+/// $floor::int8), <set>... WHERE <alias>.tenant_id = $1 AND <alias>.<key> = ANY($keys::int8[])`.
+/// The new value is above every value a committed write left, read or not, so it is never one the
+/// column held before. No read comes first, so it joins a wave as one statement. A user's auth
+/// epoch moved when the user is disabled (every session of the user ends) is the use. Answers the
+/// rows changed. An `int8` overflow (`22003`) would fail the statement, and with it the wave; with a
+/// floor in microseconds since the epoch the column stays below 2^63 for about 290,000 years.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bump {
+    pub tenant: TenantId,
+    pub from: TableRef,
+    /// The counter column (`int8`).
+    pub column: Ident,
+    /// The least new value (the current time in microseconds for an epoch).
+    pub floor: i64,
+    /// More columns set to fixed values in the same statement (an `updated_at`).
+    pub set: Vec<(Ident, Value)>,
+    /// The column the rows are picked by, and its values (one array parameter whatever their
+    /// number).
+    pub key: Ident,
+    pub keys: Vec<i64>,
+}

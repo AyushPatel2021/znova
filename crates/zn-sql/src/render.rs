@@ -980,3 +980,7 @@ fn returning_old(w: &mut Writer, old: &[Ident]) -> Result<(), RenderError> {
     }
     Ok(())
 }
+
+// ── Counter bumps (docs/decisions.md 7.7 "Ending sessions") ──
+mod bump;
+pub use bump::bump;

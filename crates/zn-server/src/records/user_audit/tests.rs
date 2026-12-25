@@ -25,7 +25,8 @@ fn an_active_marker_written_unchanged_notes_nothing() {
     assert_eq!(count(&a), 0);
     a.active("base:user", 2, true, false);
     a.active("base:user", 2, false, true);
-    assert_eq!(count(&a), 2);
+    // The disable brings its session revoke (below).
+    assert_eq!(count(&a), 3);
 }
 
 #[test]
@@ -43,7 +44,8 @@ fn every_kind_is_one_append_in_the_order_noted() {
     );
     a.active("base:user", 5, true, false);
     assert_eq!(a.via, "job");
-    assert_eq!(count(&a), 4);
+    // The disable is two: its record and the session revoke after it.
+    assert_eq!(count(&a), 5);
     assert_eq!(
         a.records
             .iter()
@@ -106,5 +108,52 @@ fn a_write_for_an_operator_names_it_and_no_actor_whatever_its_path() {
     assert_eq!(
         a.appends(T, BodyLimit::default()).map(|v| v.len()).ok(),
         Some(1)
+    );
+}
+
+// ── Ending sessions | docs/decisions.md 7.7 "Ending sessions" ──
+
+#[test]
+fn a_disable_is_followed_by_its_session_revoke_and_names_the_user_once() {
+    let mut a = UserAudits::new(Some(3)).via("action");
+    assert_eq!(a.disabled(), Vec::<i64>::new());
+    a.active("base:user", 5, false, true);
+    a.created("base:user", 6, false, &[]);
+    assert!(
+        a.disabled().is_empty(),
+        "an enable or an inactive create ends nothing"
+    );
+    a.active("base:user", 7, true, false);
+    a.active("base:user", 4, true, false);
+    a.active("base:user", 7, false, true);
+    a.active("base:user", 7, true, false);
+    assert_eq!(a.disabled(), [7, 4]);
+    let appends = a
+        .appends(T, BodyLimit::default())
+        .unwrap_or_else(|e| panic!("{e}"));
+    // A statement's `Debug` names its record kind, never its values.
+    let kinds: Vec<&str> = appends
+        .iter()
+        .map(|f| {
+            let shown = format!("{f:?}");
+            ["UserEnable", "UserCreate", "UserDisable", "SessionRevoke"]
+                .into_iter()
+                .find(|k| shown.contains(&format!("Some({k})")))
+                .unwrap_or("?")
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "UserEnable",
+            "UserCreate",
+            "UserDisable",
+            "SessionRevoke",
+            "UserDisable",
+            "SessionRevoke",
+            "UserEnable",
+            "UserDisable",
+            "SessionRevoke",
+        ]
     );
 }
