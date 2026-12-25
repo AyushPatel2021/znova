@@ -1655,7 +1655,28 @@ only wake a worker sooner.
   at least a second (`MIN_LATER`: a shorter one, zero included, is raised to it, so a handler that
   waits without progress never spins on its effect slot; tested) and at most a week (`MAX_LATER`);
   a longer one is a handler bug, `ZN-J713`, and the outcomes are kept while the job is buried in
-  the same transaction; the handler's own give-up time bounds how often it waits. **Slots:** a perform holds only an effect slot (`zn_fair`, `ZN_JOBS_EFFECTS` 64, 1 to
+  the same transaction; the handler's own give-up time bounds how often it waits. **A plain handler
+  waits too** (#703, 2026-12-25): a job kind that writes records for a user (an import, bulk proposals) must
+  wait when a shared budget is spent, as an effect waits for its egress budget, so a plain handler returns
+  `Failure::Later(wait)`. Its transaction rolls back (nothing it wrote stays) and the job is released in a new
+  transaction as a retry is, one wave in one round trip (`zn_sql::queue::later`): `ready` `wait` after the
+  database's now, the attempt its lease took given back and `last_error` kept, so a job on its last attempt
+  waits any number of times and still runs (tested: one attempt, six waits, never buried). The same bounds as
+  `Finish::Later` (one function for both, `later_delay` in zn-jobs `effect.rs`): at least `MIN_LATER`, at most `MAX_LATER`, above it
+  `ZN-J713` and the job is buried; the outcome is `Outcome::Later` in the job metrics. Round trips (rule 17):
+  a waiting job costs what a failed one does, 8 statements in 4 round trips on top of the visit
+  (`crates/zn-jobs/tests/budget.rs`). A variant of `Failure` rather than a new return type, so no existing
+  handler changes. Only a plain handler and an effect handler's claim may wait this way: a claim that waits
+  rolls back (no unit stays claimed, nothing is performed) and gives its attempt back (tested). From an
+  effect handler's record, after its perform, it counts as `Failure::Retry` (lead, review of #711): the
+  record rolls back, the attempt stays spent, and the job is buried at its last attempt (tested), because a
+  wait that gave the attempt back there would repeat the effect without bound and find its units still
+  held by the committed claim; a record that wants to wait returns `Finish::Later`, which keeps its
+  outcomes. Since a wait gives the attempt back, attempts never end a job that keeps waiting: the handler
+  holds its own deadline, from the payload or a domain record, and past it returns `Failure::Never`, so no
+  setting counts consecutive waits. The worker adds no jitter to the wait (it keeps the asked time, as
+  `Finish::Later` does): handlers whose jobs wait on one budget jitter their own waits. A release whose
+  lease is no longer the job's changes nothing (tested for a wait and a wait past a week). **Slots:** a perform holds only an effect slot (`zn_fair`, `ZN_JOBS_EFFECTS` 64, 1 to
   4,096, a share per tenant `ZN_JOBS_EFFECTS_PER_TENANT`, a quarter of them by default, so one
   tenant's campaign never takes every slot; `ZN-J715`; `Worker::effects` for rule 20); the claim
   and the record each hold one writer slot only for their transaction, so writer slots stay the

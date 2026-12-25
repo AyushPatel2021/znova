@@ -487,6 +487,7 @@ mod tests {
                 "retry"
             }
             Failure::Never(_) => "never",
+            Failure::Later(_) => "later",
         };
         let retried = [
             (StatusCode::CONFLICT, c::VERSION),
