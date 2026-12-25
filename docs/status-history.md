@@ -542,3 +542,7 @@ transaction with its `job.requeue` audit record, as decisions 2.3 "Requeue of a 
 the page in `crates/zn-sql/src/queue/requeue.rs`, the run in `crates/zn-jobs/src/requeue.rs`, the
 dead-kind index `jobs-0005-dead-kind`, and the purge's repeated conditions. The pages are proved against
 Postgres in `crates/zn-jobs/tests/requeue.rs` (counts, refusals, records, the key race, the next runs).
+The page's own statements are proved in `crates/zn-sql/tests/requeue.rs` (a pick waits on a held row,
+the guarded update raises on another count, the purge keeps a row a requeue made ready while it waited)
+and its plan in `crates/zn-sql/tests/queue_plans.rs` (a page reads in proportion to the page beside
+200,000 dead jobs).

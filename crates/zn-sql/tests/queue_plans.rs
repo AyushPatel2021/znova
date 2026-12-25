@@ -21,7 +21,7 @@ use zn_sql::across::{self, DEFAULT_ACROSS_ROLE};
 use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
-use zn_sql::queue::{BUSY_KINDS, FIRINGS, GIVE_BACK, LEASE, PURGE};
+use zn_sql::queue::{BUSY_KINDS, FIRINGS, GIVE_BACK, LEASE, PICK_BY_ID, PICK_BY_KIND, PURGE};
 use zn_testkit::TestDb;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -710,4 +710,90 @@ fn give_back(n: u32) -> String {
         .replace("$3", "NULL")
         .replace("$2", &format!("'[{}]'", jobs.join(", ")))
         .replace("$1", "1")
+}
+
+// ── a requeue page reads the dead-kind index | requeue of a dead job (#660) ──
+
+/// What each dead job a requeue page picks may add: its index entry, its heap page and the lock it
+/// writes there.
+const PER_PICKED: u64 = 4;
+
+/// A database with the queue and its indexes up to `jobs-0005-dead-kind`, holding, for tenant 1,
+/// 100,000 dead `work` jobs and 100,000 dead jobs of fifty other kinds, interleaved by id and buried
+/// within the last day, vacuumed.
+async fn dead_jobs() -> Result<(TestDb, Client)> {
+    let t = TestDb::new("sqlplan", "SELECT 1").await?;
+    let app = AppRole::new(id(
+        &std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned())
+    ))?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0001-queue",
+        ops: zn_sql::queue::tables(&app)?,
+    })
+    .await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    loaded(
+        &owner,
+        "INSERT INTO zn_job (tenant_id, kind, payload, run_as_role, max_attempts, attempts, state, \
+         finished_at) SELECT 1, CASE WHEN g % 2 = 0 THEN 'work' ELSE 'other' || (g % 50) END, \
+         '{}', 'sales:manager', 3, 3, 'dead', now() - make_interval(secs => g % 80000) \
+         FROM generate_series(1, 200000) AS g",
+    )
+    .await?;
+    for (id, ops) in [
+        ("jobs-0002-lease", zn_sql::queue::lease_indexes()?),
+        ("jobs-0003-purge", zn_sql::queue::purge_index()?),
+        (
+            "jobs-0004-lease-kinds",
+            zn_sql::queue::lease_kind_indexes()?,
+        ),
+        ("jobs-0005-dead-kind", zn_sql::queue::dead_kind_index()?),
+    ] {
+        m.apply(&FrameworkMigration { id, ops }).await?;
+    }
+    m.unlock().await?;
+    owner.script("VACUUM (ANALYZE) zn_job").await?;
+    let (client, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok((t, client))
+}
+
+/// [`PICK_BY_KIND`] of tenant 1's `work` jobs after `after`, at most `page`, a month's keep period,
+/// its parameters written in as literals.
+fn pick_kind(after: i64, page: u32) -> String {
+    PICK_BY_KIND
+        .replace("$5", &page.to_string())
+        .replace("$4", "2592000")
+        .replace("$3", &after.to_string())
+        .replace("$2", "'work'")
+        .replace("$1", "1")
+}
+
+#[tokio::test]
+async fn a_requeue_page_reads_in_proportion_to_the_page_never_to_the_dead_jobs() -> Result {
+    let (_t, c) = dead_jobs().await?;
+    for (after, page) in [(0, 500), (0, 1000), (100_000, 500), (100_000, 1000)] {
+        buffers(&c, &pick_kind(after, page)).await?;
+        let (read, plan) = buffers(&c, &pick_kind(after, page)).await?;
+        let most = MOST + PER_PICKED * u64::from(page);
+        assert!(
+            read < most,
+            "a page of {page} after {after} read {read} buffers, at most {most}:\n{plan}"
+        );
+        assert!(plan.contains("zn_job__dead_kind__ix"), "{plan}");
+    }
+    let one = PICK_BY_ID
+        .replace("$3", "2592000")
+        .replace("$2", "100000")
+        .replace("$1", "1");
+    buffers(&c, &one).await?;
+    let (read, plan) = buffers(&c, &one).await?;
+    assert!(read < MOST, "a pick by id read {read} buffers:\n{plan}");
+    assert!(plan.contains("zn_job__id__pk"), "{plan}");
+    Ok(())
 }
