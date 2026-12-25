@@ -160,7 +160,7 @@ def self_test() -> None:
                'x="$(git commit -m \')\' -n)"', "cat <<EOF\n$(git push --force)\nEOF",
                "cat <<EOF\nit's `git push --force`\nEOF", "cat > f <<EOF\n$(git commit -n -m x)\nEOF",
                'x="$(echo \')\'; git push --force)"', 'x="$(echo \\"(\\"; git add -A)"',
-               'x="$(case a in a) git push --force;; esac)"', "cat <<EOF && git push --force\nx\nEOF",
+               'x="$(case a in a) git push --force;; esac)"', "cat <<EOF && git push --force\nx\nEOF", "cat > f <<EOF\n`git add -A`\nEOF",
                 "git commit --no-ve -m x", "git commit --no-ver -m x",
                "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
