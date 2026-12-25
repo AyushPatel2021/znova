@@ -17,7 +17,8 @@
 //!   `Auth::hash_stats` (the password-hashing slots: the `Hasher` of
 //!   `crates/zn-auth/src/password.rs`, whose `Fair::new` is pool `password_hash`) and
 //!   `Auth::lookup_stats` (the allowance of session lookups that find no session, per client
-//!   network) and `Auth::breached_stats` (the breached password list's checks, files and age).
+//!   network) and `Auth::breached_stats` (the breached password list's checks, files and age) and
+//!   `Auth::password_set_stats` (password sets refused past the actor's allowance).
 //!   Pushed by `listen`, which holds the `Auth`.
 //! - [`Logic`]: `zn_logic::Runtime::stats`, the logic pool's `zn_runtime::Pool::stats` (its queues
 //!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
@@ -59,8 +60,9 @@
 //!   refusals the `503 ZN-H441` answers).
 //!
 //! - [`FilesShares`]: the filestore (`zn_files::Files::stats` through `AppState::files`): its upload
-//!   slots and spool (`Fair::new`: `crates/zn-files/src/lib.rs` -> pools `files_uploads` and
-//!   `files_spool`), uploads by outcome, bytes received, store writes and their time.
+//!   slots, spool and blocking file steps (`Fair::new`: `crates/zn-files/src/lib.rs` -> pools
+//!   `files_uploads`, `files_spool` and `files_steps`), uploads by outcome, bytes received, store
+//!   writes and their time.
 //! - [`AuditWrites`]: `Db::audit_writes` of every pool summed, the audit records committed by kind
 //!   (`zn_audit_writes_total{kind}`, every kind of `zn_sql::audit::KINDS` always present;
 //!   docs/decisions.md 7.7 "Metrics"). Counted in zn-sql's wave once a record's `COMMIT` succeeded,
@@ -688,6 +690,12 @@ const LOOKUPS_EVENTS: Family = Family {
            from the full map).",
 };
 
+const PASSWORD_SET_REFUSALS: Family = Family {
+    name: "zn_auth_password_set_refusals_total",
+    help: "Password sets refused past the signed-in user's allowance (429 ZN-A504, \
+           ZN_AUTH_PASSWORD_SETS_PER_MINUTE).",
+};
+
 const BREACHED_CHECKS: Family = Family {
     name: "zn_auth_breached_total",
     help: "Breached password list checks (password sets and sign-ins), by outcome (clean; \
@@ -781,6 +789,8 @@ impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
         ] {
             out.counter(SIGN_IN_UNCOUNTED, &[("reason", reason)], n as f64);
         }
+        let sets: zn_auth::PasswordSetStats = self.0.password_set_stats();
+        out.counter(PASSWORD_SET_REFUSALS, &[], sets.refused as f64);
     }
 }
 
@@ -1498,10 +1508,10 @@ const FILES_STORE_SECONDS: Family = Family {
     help: "Time spent writing blobs to the store.",
 };
 
-/// The filestore (`zn_files::Files::stats` through `AppState::files`): the upload slots and the
-/// spool in 1 MiB permits (the `Fair::new` of `crates/zn-files/src/lib.rs` -> pools `files_uploads`
-/// and `files_spool`), the uploads by outcome, the bytes received and the store's writes. Nothing
-/// without `ZN_FILES_STORE`.
+/// The filestore (`zn_files::Files::stats` through `AppState::files`): the upload slots, the
+/// spool in 1 MiB permits and the blocking file steps (the `Fair::new` of
+/// `crates/zn-files/src/lib.rs` -> pools `files_uploads`, `files_spool` and `files_steps`), the
+/// uploads by outcome, the bytes received and the store's writes. Nothing without `ZN_FILES_STORE`.
 pub struct FilesShares(pub AppState);
 
 impl Source for FilesShares {
@@ -1514,6 +1524,7 @@ impl Source for FilesShares {
         let s: zn_files::FilesStats = files.stats();
         fair_samples(out, "files_uploads", &s.uploads);
         fair_samples(out, "files_spool", &s.spool);
+        fair_samples(out, "files_steps", &s.steps);
         out.counter(FILES_UPLOADS, &[("outcome", "hit")], s.hits as f64);
         out.counter(FILES_UPLOADS, &[("outcome", "miss")], s.misses as f64);
         out.counter(FILES_BYTES, &[], s.bytes as f64);

@@ -111,6 +111,8 @@ struct Inner<S: PrincipalSource> {
     /// Compare-and-swap rounds of a failure count; a test sets 0 to force `ZN-A515`.
     #[cfg(test)]
     cas_tries: std::sync::atomic::AtomicUsize,
+    /// Password sets per signed-in user ([`crate::actors`]).
+    actors: crate::actors::Actors,
 }
 
 /// Whose allowance a session lookup spends when it finds no session.
@@ -167,6 +169,8 @@ impl<S: PrincipalSource> Auth<S> {
             },
         });
         let lookups = Lookups::new(config.unknown_per_network, config.unknown_networks);
+        let actors =
+            crate::actors::Actors::new(config.password_sets_per_actor, config.password_set_actors);
         Ok(Self {
             inner: Arc::new(Inner {
                 db,
@@ -182,6 +186,7 @@ impl<S: PrincipalSource> Auth<S> {
                 uncounted: login::Uncounted::default(),
                 #[cfg(test)]
                 cas_tries: std::sync::atomic::AtomicUsize::new(store::CAS_TRIES),
+                actors,
             }),
         })
     }
@@ -803,8 +808,9 @@ impl<S: PrincipalSource> Auth<S> {
         self.set_as(tenant, user, login, password, by, how).await
     }
 
-    /// Every password set: the strength rules with the login and `by.host` as context words, the
-    /// audit records for either way the write can go (a refused one sends nothing), the credential
+    /// Every password set: a signed-in actor's allowance (`ZN-A504` past it, [`crate::actors`]), the
+    /// strength rules with the login and `by.host` as context words, the audit records for either
+    /// way the write can go (a refused one sends nothing), the credential
     /// read (an own set that may not land stops here), the breached list, the hash, then the write
     /// for `how.setter` with its record.
     async fn set_as(
@@ -819,6 +825,12 @@ impl<S: PrincipalSource> Auth<S> {
         let i = &*self.inner;
         if let Some(why) = mismatch(how.setter, by.actor, user) {
             return Err(AuthError::Audit(AuditError::Body(why.to_owned())));
+        }
+        // The actor's sets first, before any check, read or hash, whoever the target is.
+        if let Some(actor) = by.actor {
+            i.actors
+                .take(tenant, actor, std::time::Instant::now())
+                .map_err(|retry_after| AuthError::TooManySets { retry_after })?;
         }
         let login = normalize_login(login)?;
         let context = password::Context {
@@ -861,6 +873,12 @@ impl<S: PrincipalSource> Auth<S> {
             i.cache.forget_user(tenant, user, now);
         }
         set
+    }
+
+    /// Password sets refused past the actor's allowance since start (rule 20, [`crate::actors`]).
+    #[must_use]
+    pub fn password_set_stats(&self) -> crate::PasswordSetStats {
+        self.inner.actors.stats()
     }
 }
 

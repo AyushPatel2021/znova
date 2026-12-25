@@ -18,7 +18,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
-  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, and the read each kind needs.
+  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout.
   - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
@@ -1290,13 +1290,24 @@ only wake a worker sooner.
   the handler's, under its claim token: the handler's own claim expiry (mail's `claim_until`) lets
   a later claim take them again (review of #58; tested: a failed record on the last attempt
   leaves the units claimed and not done). Every unit has a stable effect key
-  (`EffectKeys::key(unit)`: tenant, job id and the unit's own identity, its row id or its index in
-  the job's full unit list fixed at enqueue, never its position in a claim, which after partial
-  progress would hand a later unit an earlier unit's key; review of #58), which the handler passes
-  to the receiver's own deduplication (an idempotency header, a fixed Message-ID), so a re-run
+  (`EffectKeys::key(unit)`, made of the tenant, the job id and the unit's own identity, its row id or
+  its index in the job's full unit list fixed at enqueue, never its position in a claim, which after
+  partial progress would hand a later unit an earlier unit's key; review of #58), which the handler
+  passes to the receiver's own deduplication (an idempotency header, a fixed Message-ID), so a re-run
   never acts twice where the receiver deduplicates (lead, 2026-12-12; tested: a re-run after
   `ZN-J714`, after a crash and after partial progress hands each unit its own key, and a re-sent
-  unit the same key).
+  unit the same key). A key leaves the process, so it shows nothing of what it is made of: `zn-` and
+  32 hex digits (128 bits) of the host's keyed digest of the three as fixed-width numbers
+  (`Handlers::with_effect_keys`; the server's is HMAC-SHA256 under the derived key
+  `zn-jobs/effect-key/v1`, 7.6 "Derived keys"), never a tenant id, a job id or a count a receiver
+  could read, and the worker refuses effect kinds without a key source (`ZN-J713`). The server's job
+  worker takes its keyer from the checked master key (`zn_server::jobs::handlers`): with no key file, or a
+  key that does not open its check value, it sets none, so a worker with an effect kind refuses to start
+  rather than key effects under a key the next start would not repeat (tested at the server: ready
+  starts, absent and wrong refuse). A restarted
+  server reads the same key file, so a re-run keeps its keys (tested across a worker restart). No key
+  of the earlier form was ever handed to a receiver: no effect kind is shipped and no running server
+  starts a worker yet, so nothing in flight needed carrying over (lead, 2026-12-25).
   `Finish::Done` completes the job; `Finish::Later(wait)` puts it back `ready` `wait` after the
   record transaction's now (the database clock, no skew) and gives back the attempt its lease took
   (`zn_sql::queue::later`: `attempts - 1`), so a rate limit, an open breaker or deferred units wait
@@ -1802,8 +1813,8 @@ only wake a worker sooner.
   - *Two keys.* The queue key (`(tenant_id, idempotency_key)` of `zn_job`, so one action never enqueues
     twice) and the receiver key, what the other side deduplicates on: always `SHA-256` of the tenant
     id, the call id and the action's `key`, or `EffectKeys::key(unit)` in its place when there is no
-    `key`, length-prefixed and hex-encoded (rev14c). Nothing raw is ever sent: neither the `key` nor
-    the fallback, whose text `zn-{tenant}-{job}-{unit}` would tell the receiver our tenant and job ids.
+    `key`, length-prefixed and hex-encoded (rev14c). Nothing raw is ever sent: never the `key`, and the
+    fallback is itself a keyed digest that shows no tenant or job id (2.3 "Effect jobs").
     Reason: record ids are not promised distinct across tenants (today one identity sequence per table hands
     out distinct ids, 7.1 "Record ids across tenants"), so `register:${inv.id}` alone could collide at one
     receiver. The key is the same on every re-run; a manual "try again" (an action the module offers)
@@ -4082,7 +4093,8 @@ measured unless marked as a guess.
   path names its version and patch), the definition limits, the parser), and every copy the build finds of
   the `dist/manifest.json` and `schema.lock.json` of each module it reads (its depends, the owners of the
   models it extends, the owners its lockfile's extensions name), in the order the build reads them.
-  Its `dist/manifest.json`, `dist/logic.js` (or its absence) and `schema.lock.json` must also hash as that
+  Its `dist/manifest.json`, `dist/logic.js` and `dist/generators.json` (or their absence; the stamp format 2 since
+  7.26's generators) and `schema.lock.json` must also hash as that
   build wrote them, and every module of the run it reads must be reused too: a module built in the run
   makes every module that reads it built as well (conservative: a dependency rebuilt to identical bytes
   still rebuilds its dependents; real changes almost always change the manifest its dependents read).
@@ -5439,8 +5451,8 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   never by rewriting one attribute that would drop another module's additions. A part view that is not listed is
   still offered in the screen's part menu; listing only decides what is open at first.
 - Each user's layout is saved on top: which parts are open, where they are docked and how large, and the main
-  view's columns (with their widths) and sort as the user changed them, and per device card rows or the table (4.2
-  part 8). It is stored per screen (keyed by the main view's name) in the
+  view's columns (with their widths) and sort as the user changed them, per device card rows or the table (4.2
+  part 8), each kind's own state and the view each app screen opens in (4.2 part 10). It is stored per screen (keyed by the main view's name) in the
   user's preference record, `base:user_preference.panes`, which already exists for this (docs/design.md
   "Workspace"). The client reaches it through a layout store contract that base provides, so the framework client
   names no module (rule 5). The preference record is read once per session (the home screen needs it for the dock
@@ -5879,7 +5891,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
   `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
   characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
   term; at most `SORT_TERMS_PER_SCREEN` 32, the default of `ZN_ORDER_TERMS`, so a stored sort is one a read accepts,
-  and no field twice; base 0.4.1, #632), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
+  and no field twice; base 0.4.1, #632; if an operator lowers `ZN_ORDER_TERMS` below 32, a stored sort longer than
+  the setting is refused by the read with `400 ZN-H412`, and the client treats that answer on a stored sort as stale
+  and reads with the view's own order, so a lowered setting never breaks a screen), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
   none twice) and `devices` (device key, at most `DEVICE_KEY_MAX` 64 letters, digits, `_` or `-`, to `{presentation:
   "cards" | "table", used: "YYYY-MM-DD"}`, at most `DEVICES_PER_SCREEN` 8). The code is the logic check `panes_layout`
   of `base:user_preference`: a write breaking any of it is answered `422 ZN-H422` with the constraint `panes_layout`
@@ -5896,8 +5910,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
   hold a place for ever; it drops entries used 90 days or more before `day`, keeps the eight most recently used with
   the current device always among them, then keeps only what `cleanLayouts` keeps, so what it returns always passes
   the check); the server never drops an entry, so a device's clock is never trusted with deleting data. An unknown key
-  is refused too: the screen parts' layout (4.1 part 2) joins the entry as a new key of the contract with the client
-  that writes it.
+  is refused too: the screen parts' layout (4.1 part 2), each kind's own state and the screen's pick entry (part 10)
+  join the contract as new keys with the client that writes them.
 - No read changes: widths and presentation cost no request (the layout is read once per session), and card rows
   read the fields of the table.
 
@@ -5914,9 +5928,131 @@ lists what the backend has and what is missing, each piece to get its own issue.
   (statement timeout, in-flight share through `zn-fair`) for every aggregate read, not only insights; the map's
   location kind, spatial index, cell grouping and self-hosted tiles and geocoding (after the first customer); board
   lanes (part 3 "Board lanes": the lane key page and the cells with their heads on part 6's two-axis page, after the
-  grouped records read and the pivot read) and the board view's declared grouping and order as indexed paths.
+  grouped records read and the pivot read) and the board view's declared grouping and order as indexed paths; each
+  kind's own state and the screen's pick in the layout (part 10: the view defaults first, the layout keys with the
+  client).
 - Nothing open: board lanes (part 3 "Board lanes", #609) and the calendar's colours (part 4, #610) were decided on
   2026-12-25. The colours are client work over reads already listed.
+
+**10. Each kind's own state in the layout** (lead under autopilot, 2026-12-25, #627).
+
+Switching kinds brings back each kind's own setup without a saved view: a calendar opens in the mode the user left,
+a chart in its type with its measures, a timeline at its zoom, a pivot with its measures, and a screen in the view the
+user last picked (4.3 part 6). All of it is kept in the user's layout (4.1 part 2, part 8 above) beside the columns
+and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are reserved for `zn check` in
+`docs/error-codes.md` (`ZN-E515` and `ZN-E516` named); the layout's write needs no new code.
+
+- **Where it lives.** The layout keeps one entry per main view, keyed by the view's name (part 8), and a view has
+  exactly one kind, so a kind's state is a key of its view's entry: two views of one kind keep two setups, and
+  switching from the list to the calendar reads the calendar view's entry. An entry holds at most one kind key
+  (`chart`, `calendar`, `timeline` or `pivot`), the one of its own view's kind; with part 8's four keys an entry has
+  at most five keys today (4.1 part 2's parts layout joins later as one more).
+- **What persists.**
+  - `chart`: `{type?, measures?}`, at least one of the two. `type` is the chart type the user picked, a name of the
+    identifier form (`[a-z][a-z0-9_]*`) of at most `CHART_TYPE_MAX` (32) characters. The client draws `bar`, `line`
+    and `pie` (part 5) to start with. A type is a name, not a closed list, so a type the client registers later
+    changes no contract; mode and zoom below are closed because each value is a different read.
+  - `calendar`: `{mode}`, one of `month`, `week`, `day` (part 4's windows).
+  - `timeline`: `{zoom}`, one of `day`, `week`, `month`, `quarter`, `year`: the span of time one screen width shows,
+    in the bucket words of 4.1 part 1; it sets the window of part 3's read.
+  - `pivot`: `{measures}`.
+  - A measure list (a chart's and a pivot's): 1 to `MEASURES_PER_SCREEN` (8, the default of `ZN_GROUP_TERMS`, so a
+    stored set is one the group route accepts, as part 8 does for the sort) terms in the order shown, each the group
+    route's measure term `{agg, field?}`: `agg` one of `count`, `sum`, `avg`, `min`, `max`; `field` a field name (a
+    field path without a dot, at most `FIELD_PATH_MAX` characters), required unless `agg` is `count`; no term twice
+    (the same `agg` and `field`). The term itself is stored, never a label or a position, so a stored measure keeps
+    its meaning when the view reorders or relabels what it declares. A stored measure never widens what a user can
+    aggregate: the group route checks read permission on its field for the caller at every read (rule 9), as for
+    the view's own measures. If an operator lowers `ZN_GROUP_TERMS` below 8, a stored set longer than the setting is
+    refused by the group route with `400 ZN-H412`: the client treats that answer on a stored set as stale, like an
+    undeclared measure, and reads with the view's default measures, so a lowered setting never breaks a screen.
+- **What does not persist.** The pivot's axes and every grouping: they are the search bar's grouping (part 2), kept
+  by saved views, never by the layout. Which headers a pivot or a grouped list has expanded: the session's, in
+  memory. The date a calendar or a timeline shows, by this **anchor rule**: a calendar or a timeline opens on the
+  window holding today in the user's time zone (7.20), in the stored mode or zoom; the window the user moves to is
+  kept in memory for the session, so switching kinds and back returns to it, and it is never written. Reason: a
+  stored date is stale the next day, a calendar opened weeks later on an old week surprises, and saving every move
+  would turn browsing into writes. Where a week starts follows the `week` bucket's rule (4.1 part 1), not decided
+  here.
+- **The view a screen opens in** (4.3 part 6). A screen of an app keeps the view the user last picked in a pick entry
+  of the same `panes` map. Its key is the app's id and the screen's name joined by `/`: `<module>:<app>/<screen>`,
+  the identifier form on each side, at most `PICK_KEY_MAX` (192) characters (a 64-byte module name and an app and a
+  screen name of at most 63 bytes each, 4.3 part 3, with their separators). Its value is `{view}`, a view name of part 8's form and bound. The `/` sets a pick key
+  apart from a view key, so the check tells the two kinds of entry apart by the key alone. The key holds the screen's
+  name, not its path segment, so a changed segment (4.3 part 3) keeps the pick. A pick names a view, not a kind,
+  because a screen may offer two views of one kind (part 1). One pick per screen for every device: the kind is what
+  the user chose to see, and part 8's presentation already fits a list to each device. The client writes a pick only
+  when the user picks a view; a screen without one opens in its first view (4.3 part 6).
+- **Defaults, when an entry has no key for its kind.** A view may declare its own on its root, like `group-by`
+  (part 2): `<calendar-view mode="week">`, `<timeline-view zoom="week">`, `<chart-view type="line">`. Without one a
+  calendar opens in `month`, a timeline at `month` and a chart as `bar`. The measures a chart or a pivot offers are
+  the ones its view declares (parts 5 and 6), each a group route measure term; the view marks the ones shown by
+  default (at most `MEASURES_PER_SCREEN`), its first measure when it marks none. The syntax lands with views in the
+  manifest (part 9); `zn check` refuses a malformed default (`ZN-E515`) or a malformed measure declaration
+  (`ZN-E516`).
+- **Bounds and the refusal** (rule 18). Each bound above is a named constant of the contract
+  (`modules/base/lib/layout.ts`) and is checked by the logic check `panes_layout`, as part 8 says. A write that
+  breaks one (a mode outside its three, a zoom outside its five, a type over 32 characters or outside the identifier
+  form, an empty measure list or a ninth measure, a repeated measure, a measure without a field where it needs one,
+  an unknown key at any level, two kind keys in one entry, a pick key over 192 characters or of another form, a pick
+  without a view name or with another key) is answered `422 ZN-H422` with the constraint `panes_layout` and a message
+  naming the first thing wrong, and the whole write rolls back; nothing is cut. No new error code: the layout's one
+  refusal already names what is wrong. The number of entries, view or pick, keeps part 8's rule: no bound of its
+  own, one write's `ZN_BODY_LIMIT_BYTES` bounds it.
+- **A stale value is ignored on read and dropped on the next write.** The check proves shapes, never meaning: it
+  cannot know which views, screens, measures or chart types exist. Meaning is the client's, from the screen index
+  (4.1 part 3, built per module set, never per user) and its own registries. On read the client ignores, never shows
+  as an error: the entry of a view the module set no longer has; a kind key that is not its view's kind (a module
+  changed a view's kind and kept its name); a chart type it does not draw (the view's default type then); a measure
+  the view no longer declares, the rest kept in order (none left means the view's default measures); a pick for a
+  screen that is gone, or naming a view the screen no longer offers (the screen's first view then). Every write of
+  the layout replaces the whole value (part 8), and the client writes it without those values, so a stale value lasts
+  until the user next changes any part of their layout and never longer. One case is accepted: right after a release,
+  a tab still running the older client can drop what only the newer one knows (a new view's entry, a new chart type);
+  the loss is one preference, picked again, never an error or a refusal. A value that breaks the contract (a key this
+  client's base does not know) is left out by `cleanLayouts` as part 8 says, and its entry is written fresh.
+- **Existing rows and the version.** Every new key is optional, so a value stored before (base 0.4.1 and earlier)
+  keeps the contract as it is and reads as the defaults above. The check only widens: new optional keys and one new
+  entry form, and the one-kind-key rule cannot fail on a value with no kind key, so no stored value turns invalid.
+  Nothing is migrated and no field or table changes (`schema.lock.json` stays as it is); the upgrade gate (RO2) has no
+  value change to record. Each build raises base's minor version (the contract widens), updates the `panes` help
+  text and ships in the module set with the client that writes the keys, so the client and the check always come from
+  one base (the client imports `layout.ts`, part 8).
+- **Round trips** (rule 17): none added. The layout comes with the preference record, read once per session (4.1
+  part 2), so opening a view or a screen reads nothing for its state. A pick, a mode, a zoom, a type or a measure
+  change marks the layout changed, and the client's save sends it in the preference record's one write, batched after
+  the user stops changing it, never one write per click; that write's statement count in `roundtrips.rs` stays the
+  same. The reads each state chooses are the ones already decided (part 4's `search` or grouped read per mode, part
+  3's window, part 5's group route and pie order, part 6's measures), so no state changes a read's count. The check
+  costs the one sandbox call per write it costs today, linear in the value, under the body limit and the logic call's
+  deadline (2.1).
+- **Tests**, when built: `layout.test.ts` at every bound (8 measures pass and 9 are refused; a type of 32 characters
+  passes and 33 is refused; a pick key of 192 characters passes and 193 is refused; each closed set's values pass and
+  one outside is refused; two kind keys refused; a pick with a second key refused; `count` without a field passes and
+  `sum` without one is refused; a repeated measure and an empty list refused), a stored value without any new key
+  passing unchanged, `cleanLayouts` keeping entries with the new keys, and `user_preference.test.ts` through the
+  check itself; on the client, `zn ui` tests: switching kinds and back restores each setup, a calendar opened on a
+  later day shows today's window, a stale measure and a stale pick are ignored and gone after the next
+  write, and a user with no layout opens the defaults.
+- **Build steps.** Part 8 adds a key to the contract only with the client that writes it, so no key exists that
+  nothing writes; what can land before the client is the authoring half.
+  1. Before the client, once views are in the manifest (part 9): the view root defaults (`mode`, `zoom`, `type`) and
+     the declared measures with their default marks in the SDK and `zn check`, with `ZN-E515` and `ZN-E516` and
+     their rows. Nothing writes the layout here.
+  2. With the client's kind switcher (4.3 build step 4): the pick entry in `layout.ts` with `PICK_KEY_MAX`, the
+     client's reading, writing and cleaning of it, its tests and a base minor bump.
+  3. With each kind's client view: that kind's key in `layout.ts` with its constants and tests, the client code that
+     reads, writes and cleans it, and a base minor bump (one bump for kinds that land together). Each of these pull
+     requests updates part 8's "As built" paragraph and the `panes` help text.
+- **Section 12 concepts** for this part. Apply: caching (the state rides the preference record read once per session;
+  no server cache; staleness is the session's, so a change made on another device shows at the next session);
+  monitoring (no new route; the preference write keeps its statement count in `roundtrips.rs`). Do not apply:
+  database index and read replicas (no new read: a few keys inside one row's value); SQL transactions, idempotency
+  key and saga (the existing write replaces the whole value, so a repeat is harmless); rate limiting (an ordinary
+  record write under the existing fair share); load balancer, sharding, consistent hashing, CDN and API gateway (no
+  new route or placement); message queue, pub/sub, stream processing and WebSockets (nothing asynchronous); circuit
+  breaker (no outbound call); search index, object storage, Bloom filter, NoSQL, CAP, replication and leader election
+  (no new store).
 
 **Section 12 concepts.** Apply: database index (the timeline's and calendar's date fields as declared paths, a board
 view's declared grouping and order as one, a spatial index led by `tenant_id` for the map; group keys and per-group
@@ -6018,8 +6154,10 @@ the kinds its code defines), 3 "Cells and id ranges" and rule 9, and re-decides 
   once in zn-engine's check and once in the SDK's address parser, kept equal by a zn-engine test that reads the SDK
   file (the precedent of `RECORD_MEMBERS`, 4 "Names"); zn-server's roots are a constant a test keeps inside it.
 - Defaults: an app's segment is its name (the part after `<module>:`) and a screen's segment its name, each with `_`
-  turned into `-`. App and screen names are `snake_case` words (`[a-z][a-z0-9]*(_[a-z0-9]+)*`), so a default always
-  fits the grammar, except past 32 bytes, which is a finding: declare a shorter `path`.
+  turned into `-`. App and screen names are `snake_case` words (`[a-z][a-z0-9]*(_[a-z0-9]+)*`) of at most 63 bytes,
+  the identifier rule's length (4 "Names"), so a layout key naming them stays bounded (4.2 part 10's `PICK_KEY_MAX`);
+  a longer name is `ZN-E510`. A default always fits the grammar, except past 32 bytes, which is a finding: declare a
+  shorter `path`.
 - Unique: an app's segment among every app of the module set (the first segment alone names the app), a screen's
   segment among the screens of its app, those other modules add included (part 4); former segments count with the
   current ones. A clash is an error of `zn check` over the modules it is given (`ZN-E511`, `ZN-E512`), and the
@@ -6082,10 +6220,10 @@ screens (name, segment, former segments, model, views with their kinds, form vie
 **6. The two open choices.**
 
 - **The kind a screen path opens.** The address names no kind. A screen path opens the view the user last chose on
-  that screen, kept in the user's layout (4.1 part 2) as one entry keyed by app and screen name and holding the
-  view's name; else the screen's first view (the first in `views`, else the list view). An entry naming a view gone
-  after an upgrade is ignored, as 4.1 part 2 already says for parts and columns, so the default applies; the entry
-  sits under the layout store's existing limits. Reason: the kind is kept out of the address like the filter, the
+  that screen, kept in the user's layout (4.1 part 2) as one pick entry keyed by app and screen name and holding the
+  view's name (4.2 part 10 gives its key, `<module>:<app>/<screen>`, and its bound, `PICK_KEY_MAX`); else the
+  screen's first view (the first in `views`, else the list view). An entry naming a view gone after an upgrade is
+  ignored and dropped on the next layout write (4.2 part 10), so the default applies. Reason: the kind is kept out of the address like the filter, the
   sort and the grouping, and those already come from the user's layout; one rule for everything that is not in the
   address is the simplest to predict, costs no read (the layout is read once per session) and opens a screen the
   way that user left it. A link shared with someone else opens in their own kind, as it opens with their own
@@ -6142,7 +6280,8 @@ screens (name, segment, former segments, model, views with their kinds, form vie
 **9. Codes** (`zn check`, reserved in `docs/error-codes.md`; each build pull request adds its rows).
 
 - `ZN-E510`: a malformed segment of an app or a screen: outside the grammar, over 32 bytes (a default from a long
-  name too), a reserved app segment, or more than 8 former segments.
+  name too), a reserved app segment, or more than 8 former segments; or an app or screen name outside `snake_case`
+  or over 63 bytes (part 3).
 - `ZN-E511`: two apps of the module set share a segment, current or former.
 - `ZN-E512`: two screens of one app share a name or a segment (current or former), the screens other modules add
   included.
@@ -6172,8 +6311,8 @@ screens (name, segment, former segments, model, views with their kinds, form vie
    defaults, `ZN-E510`-`ZN-E514`, the reserved list on both sides with its test, the same check in the registry
    load. Server and SDK, before the client.
 4. With the client: the screen index carries apps, segments, former segments and each model's home (part 5, part
-   6), built per module set (4.1 build step 4); the client's address parser, its resolution and the kind entry in
-   the layout, with `zn ui` tests: a pasted address, a former segment replaced, `/<app>` replaced, a bad id with no
+   6), built per module set (4.1 build step 4); the client's address parser, its resolution and the pick entry in
+   the layout (4.2 part 10, build step 2), with `zn ui` tests: a pasted address, a former segment replaced, `/<app>` replaced, a bad id with no
    request, a missing and an unreadable record alike, the kind taken from the layout and its fallback.
 5. `views` on a screen, once views are in the manifest (4.2 part 9): the kind order and the form view choice.
 
@@ -7471,7 +7610,9 @@ filestore; nothing else here needs them).
     changes a file in the gate's paths: every file of `crates/zn-sql/src` and `crates/zn-install`, the framework
     lists (`crates/zn-server/src/migrate.rs`, `crates/zn-auth/src/schema.rs`, `crates/zn-jobs/src/lib.rs`),
     `crates/zn-schema`, `modules/*/` manifests, `schema.lock.json`, `migrations/`, `data/` and `dist/`, the seed, the
-    fixture, the tool and the workflow. The same rule on both events: a docs-only push to `main` skips `rust` and
+    fixture, the tool and the workflow, and what `zn` is built with (`Cargo.lock`, the root `Cargo.toml`,
+    `rust-toolchain.toml`, `.cargo/config.toml`: a crate update changes the code that upgrades the data without
+    touching any other path, and ran no upgrade test until they joined). The same rule on both events: a docs-only push to `main` skips `rust` and
     `upgrade` alike (its binary is the commit before's, already proven), and a push that changes the paths runs
     `upgrade` after its `rust`. `upgrade` runs under a job-level `if` on it (never workflow `paths:`), so a skipped job
     still reports. The paths live in the tool (`tools/upgrade_gate.py paths`, which the `changes` step calls), and
@@ -9811,6 +9952,15 @@ section fixes how it is stored, opened and rotated (reviewed as rev65).
   key is held in a type with a hand-written `Debug` (section 7.5), and a label names its purpose and version,
   so no two uses share a key. A master key rotation derives under the current and the accepted key, so links
   verify under either until the old key is dropped.
+  Built first for effect keys (2026-12-25, 2.3 "Effect jobs"), with two choices made then:
+  `MasterKey::keyed(Purpose)` gives a `Keyed`, an aws-lc-rs HMAC key whose `digest` is HMAC-SHA256 under it,
+  rather than 32 raw bytes, so a derived key's bytes never leave zn-secret either; and `Purpose` is a closed
+  list, each with one label that is never changed or reused (`zn-jobs/effect-key/v1` first; the files' links
+  add theirs). The master key's 32 random bytes are the pseudorandom key itself, so there is no extract
+  step; a known-answer test computed apart from the code pins the derivation and the label. Effect keys
+  follow the master key, so a job re-run after phase (c) of a rotation hands its remaining units new keys,
+  which a deduplicating receiver takes as new: the rotation build keeps the old key's effect keyer for jobs
+  that first ran under it, or holds phase (c) until none is unfinished (recorded for it).
 ### 7.7 Audit log and time partitions: design (2026-12-18, lead under autopilot; built in its own pull requests)
 
 Rule 19 asks every admin action to leave an audit record. Today only the hold release has one
@@ -11046,7 +11196,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
   attached or uploaded to (two statuses by design: `404` for an upload, `422` for an attach, one code so both
   read as the same refusal); F247 SVG cannot be sanitised; F248 stored object unlike its metadata; F249 a files rate limit passed
   (bad links from one network, or a tenant's upload requests or bytes per minute; the message names the
-  setting).
+  setting). Added later: F250 no blocking file step free (2026-12-25, "File steps hold a permit to the end").
 - **Type from the content.** Our own sniffing table in `zn-files` (magic numbers and structure, a few hundred
   lines with a fixture per type; the `infer` crate was weighed and is not needed for an allowlist this short):
   PNG, JPEG, GIF, WebP, PDF, the zip family told apart by their entries (`[Content_Types].xml` for the office
@@ -11346,7 +11496,7 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     timeout, the minimum rate over a 30 s window and the size limits; holding a request slot for minutes would
     starve short requests. It still goes through tenant resolution, admission (held and suspended tenants) and
     the principal like every route.
-  - *Codes.* The refusals are `ZN-F230`-`ZN-F249`; a malformed query is the record API's `ZN-H402` (pointer
+  - *Codes.* The refusals are `ZN-F230`-`ZN-F250`; a malformed query is the record API's `ZN-H402` (pointer
     `?<key>`), an unreadable body `ZN-H400`. An unknown model or field, a field that is not a writable stored
     `file` field, and a model the caller cannot read and create or update are one answer, `404 ZN-F246`, before
     the body is read (rule 9).
@@ -11355,6 +11505,21 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     each store call within `ZN_FILES_STORE_TIMEOUT_MS` (`503 ZN-F244`). A local store call runs on the
     blocking pool, which cannot cancel it: past its timeout the upload answers and gives back its slot while
     the thread finishes the `fsync` or link on its own.
+  - *File steps hold a permit to the end* (2026-12-25, rule 18). Every blocking file step (each local store
+    call, each chunk read, each spool write and the sniff) first takes a permit of `ZN_FILES_STORE_STEPS` 64
+    (1 to 4096) and of its tenant's `ZN_FILES_STORE_STEPS_PER_TENANT` 16 (1 to `ZN_FILES_STORE_STEPS`)
+    (`zn_files::Steps`, on `zn-fair`), waiting at most half of `ZN_FILES_STORE_TIMEOUT_MS`, else `503 ZN-F250`
+    with `Retry-After` and nothing run. The permit moves into the blocking thread and comes back only when the
+    step ends, so steps that outlive their callers on a stalled disk pile up to the permits, never to the
+    blocking pool, and one tenant's stuck steps never take another's share. The pool itself is a setting,
+    `ZN_BLOCKING_THREADS` 512 (16 to 65536, the runtime's own default; both binaries read it before they build
+    their runtime), and with a filestore `ZN_FILES_STORE_STEPS` must be at most half of it (`ZN-H430` at
+    start): password hashing (its own `zn-fair` share), sandbox builds and name lookups keep the other half.
+    Uploads do not count apart: an upload holds a thread only inside one of these steps. Spool writes run as
+    these steps, awaited one at a time, never through a writer that goes on writing after its owner is
+    dropped, so every write is inside the bound. Metrics: the pool
+    `files_steps`. Design toolkit (section 12): bulkhead (the file work's half of the pool and a share per
+    tenant), timeouts (the permit wait under the store timeout), fair share; no cache, queue or retry added.
   - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
     its driver (step 5). A breaker for the store (open after repeated `ZN-F244`, so uploads fail fast while the
     store is down) comes with the S3 driver and its egress breaker (step 5). The spool directory of an
@@ -11865,6 +12030,17 @@ builder before it merges, like the `RoleSet` contract.
   - *Build memory* is about 42 bytes per entry of the largest shard (keys, mixed hashes and peel order 25;
     1.13 slots per key at 15 bytes each), so about 176 MB at the default `--shard-entries`; computed from the
     layout, not measured.
+- *Password sets per user* (2026-12-25, lead under autopilot). A set costs a breached-list lookup and an
+  Argon2id hash, so it is limited per actor as well as by the tenant's hashing share (rule 19: an expensive
+  operation is limited per actor), and no one user holds that share for the rest of the tenant. Each `(tenant, actor)` gets a token bucket (`zn_auth::actors`, the sign-in limiter's `Buckets`):
+  `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` (30, 1 to 60,000; burst and refill per minute) taken before anything of
+  the set is checked, read or hashed, whatever the target and the channel. Past it the set answers `429
+  ZN-A504` with `Retry-After`, the code a sign-in past its limit answers (the client handles one refusal, with
+  its own text), is logged like every refusal and is counted in `zn_auth_password_set_refusals_total` (rule 20).
+  A refusal takes no token. An operator's command (no actor)
+  is not counted. The map is bounded by `ZN_AUTH_PASSWORD_SET_ACTORS` (10,000, 4 to 1,000,000), least
+  recently used evicted. Per process, like the sign-in limiter: tenant-affine routing keeps a tenant's actors
+  on one instance in the common case. No statement more.
 
 **Limits, all named** (rule 18; planned settings, listed in section 7 of `docs/structure.md` by the PR that adds
 each): `ZN_AUTH_LIST_PAGE` (50), `ZN_AUTH_LIST_PAGE_MAX` (500, 1 to 10,000), `ZN_API_KEY_MAX_DAYS` (365, 1 to
@@ -21781,9 +21957,10 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   trashed })`; a module that extends a model gives recipes for its own added fields with `extendGenerator(...)` in
   `generators/<module>_<entity>.ts`. Named, so patchable: an extending module refines a field's recipe the way views
   are patched, and the last module in install order wins per field. `zn-build` compiles them into
-  `dist/generators.json` and their functions (below) into `dist/generators.js`, both outside the manifest and the logic
-  bundle (so a production registry and its bundle hash never carry them) and inside the contents list (7.16). The spec
-  examples get recipes too, so the review scenario runs before first-party modules have orders.
+  `dist/generators.json` and (with DD5, see "As built" below) their functions into `dist/generators.js`, both
+  outside the manifest and the logic bundle (so a production registry and its bundle hash never carry them) and
+  inside the contents list (7.16). The spec examples get recipes too, so the review scenario runs before first-party
+  modules have orders.
 - **Recipe kinds per field**, each typed by the field's kind in the SDK and checked by `zn check` (`ZN-E505`): `int`,
   `decimal` and `money` in a range with a distribution (`uniform`, `normal`, `zipf`), `date` and `instant` in a range
   relative to the run's start, `enum` with weights, `bool` with a share, `text` (words from the built-in word list,
@@ -21861,8 +22038,53 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
     `MAX_PATTERN_WIDTH` 20, `MAX_ENUM_WEIGHTS` 1,000 and `MAX_WEIGHT` 1,000,000, `MAX_RECIPE_DAYS` 36,525, decimal
     bounds of at most 18 digits. Children per parent are bounded only by a safe integer: data is never capped, and a
     parent's children span pages (DD5).
-  - *No code yet.* The SDK refuses a malformed `generator(...)` or recipe with a `DefinitionError` and its fix but no
-    code: `ZN-E505` and `ZN-E509` are assigned with `zn check` in the Rust half, which then tags these too.
+  - *Codes* (assigned by the zn-build half below): the SDK refuses a malformed recipe with `ZN-E505` and a malformed
+    `generator(...)` or `extendGenerator(...)` with `ZN-E509` (its `trashed` share and children counts included, as
+    options of the definition, not recipes); `zn check` raises the same two codes for what needs the registry and
+    `ZN-E506`-`ZN-E508`.
+- *As built (DD4, the zn-build half, 2026-12-25, builder under autopilot).* `zn-build` evaluates `generators/*.ts` in
+  the sandbox with the other definitions and writes `dist/generators.json`; the choices, each with its reason:
+  - *The file* is a JSON array, one `{ "kind", "json" }` entry per definition exactly as `generator(...)` and
+    `extendGenerator(...)` make it, sorted by file path, two-space JSON with a final line break like the manifest.
+    A module without generators writes no file, and a build removes one left from before, as for `dist/logic.js`.
+    Reason: the contract the Rust half was given (#525) names entries, not a wrapper, and the module's name and
+    version are the manifest's beside it; sorting by file keeps one order whatever order the sandbox found them in,
+    so `--frozen` is byte-stable.
+  - *One definition per file, named after its model*: `generators/<entity>.ts` holds the `generator` of
+    `<module>:<entity>`, `generators/<owner>_<entity>.ts` the `extendGenerator` of `<owner>:<entity>`, like model
+    files; a `generator` of a model the module does not define (another module's, or one a disabled model file
+    defines) and an `extendGenerator` of a model it does not extend are `ZN-E509`, and so is anything in
+    `generators/` but snake_case `.ts` files and their `.test.ts` files (a folder, a link, a `.js` or `.md` file), so
+    a recipe never drops out of the file quietly (`models/` still skips such files: #647). Reason: the file name
+    says which model a recipe is for, so an extending module's patch is found without reading every file, and a
+    recipe can never name fields the module has no say over. A generator of a model or extension whose file is disabled is
+    refused like any enabled definition that refers to it (`ZN-M042`'s rule), and the message says to move the
+    generator out while debugging; `disabled` stays `models/` and `logic/`, since naming `generators/` there changes
+    the manifest's `disabled` contract (zn-engine's `DISABLED_FOLDERS`), a shared change left for when it is needed.
+    Generators are demo data only, so a module switches one off by deleting its file (lead, 2026-12-25).
+  - *The parent checks again.* The sandbox reports the definitions beside the template, never inside it, so the
+    manifest and its hash do not change; `zn-build` reads them back with `readGenerators` (`generator.ts`), every
+    entry checked as `generator(...)` checks it and required in exactly the form that writes, and every file of the
+    real folder's `generators/` must be among them (`ZN-M036`, as for model files). Reason: module code shapes what
+    the sandbox reports, so the file is written only from data the parent checked.
+  - *`fn` recipes are checked, `dist/generators.js` waits for DD5.* The build refuses an `fn` recipe whose function
+    the same `generators/` file does not export as a function (`ZN-E505`, checked in the sandbox on the file's
+    exports, like logic exports). Compiling those functions into `dist/generators.js` lands with DD5, which calls
+    them by batch in the logic sandbox. Reason: what that file holds is the loader's contract, not the build's (a
+    second bundle beside `dist/logic.js` in `zn-runtime`, what `generator`, `recipe` and the `generators` helper bind
+    to there, the helper's counter and catalogue inlined as an SDK library); written before its reader, it would be
+    a guess that DD5 rewrites, and no module or example uses `fn` until then. The check runs inside the sandbox, so
+    it is advisory (logic exports are checked again by the parent, `ZN-M039`): DD5's build checks every `fn` name
+    against the exports of the `dist/generators.js` the parent builds itself (`ZN-E505`), so a checked file never
+    names a missing function.
+  - *The contents list and the build cache.* `dist/contents` is SM1's (#408, not built yet) and lists every file of
+    the folder, so `dist/generators.json` is covered with nothing to add. The build cache's stamp hashes the file
+    as an output beside the manifest and the bundle (`STAMP_FORMAT` 2), so a reused module still has a true one.
+  - *The spec examples* carry recipes for every model the review scenario fills (`base` companies and users,
+    `contacts` contacts and tags, `sales` orders, their lines and the credit limit it adds to contacts, `invoicing`
+    invoices and the sales order `sales_invoicing` adds to them): personal fields from the fake catalogue only,
+    websites under the reserved `.example` name, `zipf` picks so a few customers hold most orders, and no recipe for
+    a numbered, computed, secret or `file` field.
 
 **6. Running generators: `zn generate`.**
 

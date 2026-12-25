@@ -1617,7 +1617,9 @@ a finished item moves to `docs/status-history.md`.
     - Build: DD0 the mark and the demo checks; DD1 demo pages and `zn tenant demo load` (on #476, merged); DD2 `zn tenant demo remove`;
       DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check` (the SDK half first: `generator`, `extendGenerator`, `recipe` typed by the field's kind,
       the fake catalogue, the counter-based generator and `spec/vectors/generate.json` from `tools/generate_vectors.py`;
-      then `zn-build`'s `dist/generators.*`, `zn check`'s codes and the Rust value function on the same vectors); DD5 `zn
+      then `zn-build`'s `dist/generators.json`, the codes `ZN-E505` and `ZN-E509` in the SDK and recipes for the spec
+      examples; left for the Rust half: `zn check`'s `ZN-E505`-`ZN-E509` against the registry and the Rust value
+      function on the same vectors; `dist/generators.js` comes with DD5); DD5 `zn
       generate` with scenarios, resume and the golden digest. Issues: DD0 #521, DD1 #522, DD2 #523, DD3 #524, DD4
       #525, DD5 #526.
 

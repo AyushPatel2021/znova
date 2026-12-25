@@ -1,0 +1,39 @@
+[
+  {
+    "kind": "generator",
+    "json": {
+      "model": "base:company",
+      "fields": {
+        "name": {
+          "kind": "fake",
+          "fake": "company"
+        }
+      }
+    }
+  },
+  {
+    "kind": "generator",
+    "json": {
+      "model": "base:user",
+      "fields": {
+        "name": {
+          "kind": "fake",
+          "fake": "person.name"
+        },
+        "login": {
+          "kind": "fake",
+          "fake": "email"
+        },
+        "active": {
+          "kind": "bool",
+          "share_bp": 9500
+        },
+        "company": {
+          "kind": "pick",
+          "dist": "zipf",
+          "null_bp": 1000
+        }
+      }
+    }
+  }
+]

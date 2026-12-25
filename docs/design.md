@@ -92,8 +92,10 @@ Needed by the prototype, not decided yet (each gets its design in `decisions.md`
   groups, pivot headers), never per kind; a board column shows a fixed number of cards and pages on its own with the
   list's keyset pager; a pivot expands row and column headers and shows several measures at once; a map uses free,
   preferably self-hosted tiles and geocoding (outside calls only through `zn-egress`), not before the first customer;
-  a list's column widths are kept per view and card rows or the table is picked per device. Each kind's read, one
-  statement with every group paged: decisions 4.2.
+  a list's column widths are kept per view and card rows or the table is picked per device. Each kind keeps its own
+  setup in the user's layout (a chart's type and measures, a calendar's mode, a timeline's zoom, a pivot's measures;
+  the date shown always opens on today) and a screen opens in the view last picked on it (decisions 4.2 part 10,
+  2026-12-25). Each kind's read, one statement with every group paged: decisions 4.2.
 - **Live computes while editing:** a form's totals and the values a picked reference fills come from the unsaved
   draft. With lines paged (40 a page) the client cannot sum lines it has not read, so the server needs a dry run of
   the draft: one request, nothing written, answering the stored computes with totals over every line. The rolled-back

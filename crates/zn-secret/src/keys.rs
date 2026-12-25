@@ -23,6 +23,7 @@ use crate::binding;
 use crate::checked::{self, Opened, Refusal};
 use crate::cipher::{KEY_BYTES, Key, KeyBytes, Plain, wipe};
 use crate::error::SecretError;
+use crate::keyed::{Deriving, Keyed, Purpose};
 use crate::limits::Version;
 use crate::rules::{Name, Origins, Uses};
 
@@ -41,6 +42,8 @@ pub fn process_user() -> Result<u32, SecretError> {
 pub struct MasterKey {
     key: Key,
     version: Version,
+    /// Where the derived keys come from ([`crate::keyed`]).
+    derive: Deriving,
 }
 
 impl fmt::Debug for MasterKey {
@@ -126,6 +129,7 @@ impl MasterKey {
         Ok(Self {
             key: Key::new(&bytes)?,
             version,
+            derive: Deriving::of(&bytes),
         })
     }
 
@@ -139,6 +143,7 @@ impl MasterKey {
         Ok(Self {
             key: Key::new(&kept)?,
             version,
+            derive: Deriving::of(&kept),
         })
     }
 
@@ -147,9 +152,11 @@ impl MasterKey {
     /// # Errors
     /// `ZN-G847`.
     pub fn random(version: Version) -> Result<Self, SecretError> {
+        let bytes = KeyBytes::random()?;
         Ok(Self {
-            key: Key::new(&KeyBytes::random()?)?,
+            key: Key::new(&bytes)?,
             version,
+            derive: Deriving::of(&bytes),
         })
     }
 }
@@ -390,6 +397,19 @@ impl DataKey {
     ) -> Result<Plain, SecretError> {
         let aad = binding::seal(self.tenant, name, self.version, origins, uses);
         self.key.open(&aad, sealed, "sealed value")
+    }
+}
+
+// ── derived keys (docs/decisions.md 7.6 "Derived keys") ──
+
+impl MasterKey {
+    /// The key of `purpose`, derived from this master key: its digests change when the master key
+    /// does, and only then.
+    ///
+    /// # Errors
+    /// `ZN-G847`.
+    pub fn keyed(&self, purpose: Purpose) -> Result<Keyed, SecretError> {
+        self.derive.keyed(purpose)
     }
 }
 

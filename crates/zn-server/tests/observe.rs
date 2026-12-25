@@ -507,6 +507,7 @@ fn no_secret_header_path_query_or_value_is_written() -> Result {
             "zn_auth_live_held{unit=\"entries\"}",
             "zn_auth_lookup_total{outcome=\"refused\"}",
             "zn_auth_lookup_networks",
+            "zn_auth_password_set_refusals_total",
         ] {
             assert!(text.contains(series), "{series}: {text}");
         }

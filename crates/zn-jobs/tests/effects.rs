@@ -51,15 +51,26 @@ async fn job_with_units(t: &TestDb, tenant: TenantId, first: i64, n: i64) -> com
 }
 
 fn worker(t: &TestDb, units: &Units, config: Config) -> common::Result<Worker> {
-    let handlers = Handlers::new().with_effect(KIND, units.clone());
+    let handlers = Handlers::new()
+        .with_effect_keys(common::effect::keyer())
+        .with_effect(KIND, units.clone());
     Ok(Worker::new(t.db().clone(), handlers, vec![], config)?)
 }
 
-/// Every distinct unit had its own key, and a unit sent more than once kept its key.
+/// Every distinct unit had its own key, and a unit sent more than once kept its key. Each key is
+/// `zn-` and 32 hex digits of a keyed digest: no tenant id, job id or unit id a receiver could read.
 fn keys_are_stable(sent: &[Sent]) -> common::Result {
     let mut by_unit: HashMap<i64, &str> = HashMap::new();
     let mut by_key: HashMap<&str, i64> = HashMap::new();
     for s in sent {
+        let digest = s.key.strip_prefix("zn-").unwrap_or_default();
+        if digest.len() != 32
+            || !digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(format!("key {} is not zn- and a keyed digest", s.key).into());
+        }
         if *by_unit.entry(s.unit).or_insert(&s.key) != s.key {
             return Err(format!("unit {} changed its key: {sent:?}", s.unit).into());
         }
@@ -410,6 +421,7 @@ async fn a_claim_that_gets_no_writer_slot_puts_the_job_back_without_its_attempt(
     config.per_tenant = Some(1);
     config.visit = Duration::from_millis(300);
     let handlers = Handlers::new()
+        .with_effect_keys(common::effect::keyer())
         .with_effect(KIND, units.clone())
         .with("work", held.clone());
     let w = Worker::new(t.db().clone(), handlers, vec![], config)?;
@@ -523,7 +535,9 @@ async fn an_effect_phase_pays_the_tick_owed_to_its_tenant() -> common::Result {
     config.lease = Duration::from_secs(30);
     config.visit = Duration::from_secs(10);
     config.per_tenant = Some(1);
-    let handlers = Handlers::new().with_effect(KIND, units.clone());
+    let handlers = Handlers::new()
+        .with_effect_keys(common::effect::keyer())
+        .with_effect(KIND, units.clone());
     let w = Worker::new(t.db().clone(), handlers, schedules, config)?;
     let id = job_with_units(&t, T1, 1, 2).await?;
     let phase = Arc::new(AtomicU8::new(0));
@@ -754,6 +768,7 @@ async fn a_held_tenants_effect_and_caller_jobs_do_not_run() -> common::Result {
         .insert(4);
     let sweep = Recorder::new(common::Act::Succeed);
     let handlers = Handlers::new()
+        .with_effect_keys(common::effect::keyer())
         .with_effect("zn.test.fetch", units.clone())
         .with_caller_effect("zn.test.send", units.clone())
         .with_caller("zn.test.compose", Recorder::new(common::Act::Succeed))
@@ -822,6 +837,7 @@ async fn a_caller_who_can_no_longer_act_is_buried_with_its_code() -> common::Res
         .insert(4);
     let compose = Recorder::new(common::Act::Succeed);
     let handlers = Handlers::new()
+        .with_effect_keys(common::effect::keyer())
         .with_caller_effect("zn.test.send", units.clone())
         .with_caller("zn.test.compose", compose.clone())
         .with_callers(active.clone());
