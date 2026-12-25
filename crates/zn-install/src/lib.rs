@@ -215,7 +215,9 @@ pub struct Outcome {
     pub older: bool,
     pub tenants: Vec<TenantReport>,
     /// The tenants this run held: their shipped data failed, or one of their rows alone ran a
-    /// compute past the logic deadline, so they stay where they were.
+    /// compute past the logic deadline, so they stay where they were; or their numbers repeat
+    /// (`ZN-H819`), listed by each run that finds them still repeating (a tenant that keeps an
+    /// earlier hold for another reason is not listed). Each tenant once.
     pub held: Vec<Hold>,
     /// Every hold among the run's tenants when it ended, in their order: the ones it held and the
     /// ones still held from before, so a caller need not read them again (a tenant already up to

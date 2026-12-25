@@ -173,9 +173,10 @@ logs each tenant to fix with its count; holding those tenants so the rest of the
 (decisions 7.17 part 4). Test: `zn-install/tests/numbered.rs`.
 
 Hardening, third pass, holds for repeated numbers (2026-12-25, #655): each tenant whose numbers repeat is held with
-`ZN-H819`, the release is finished without the index and the rest of the fleet upgrades; the next run builds it again,
-and moves and releases the held tenants once it is built (decisions 7.17 part 4 (2)). Test:
-`zn-install/tests/numbered.rs`.
+`ZN-H819` (a tenant held for another reason keeps that hold), the release is finished without the index and the rest
+of the fleet upgrades; while the numbers still repeat a run of the same target counts them and records no release, and
+once none repeats it builds the index and moves and releases the held tenants (decisions 7.17 part 4 (2)). Tests:
+`zn-install/tests/numbered.rs`, `zn-sql/tests/control.rs`.
 
 ## Routines
 

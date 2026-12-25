@@ -16886,25 +16886,64 @@ counts, the measured contention, the names of the functions and settings it adde
   cannot move is (section 5 "Shipped data"), instead of one tenant's records stopping every tenant's upgrade. The
   index is one object over every tenant's rows, so a hold alone cannot let it build: the run forgets the held
   tenants' finished targets, records the expanding release as an older framework's (`numbered_indexes` false and
-  the hash of its plan without those builds, `Migrator::mark_release_older`, one guarded statement; an approval of
-  the old hash carries over to the new one), and resumes it once, which finishes it without the index, so a
-  contract plans again to what it recorded, as for a release an older framework left. Such a hold differs from the
-  others in two ways, both needed so the next run can build again: it never holds back the contract nor refuses a new target with `ZN-M091` (a later
-  release contracts the one before first, and waiting for these tenants would stop every later run before its
-  build), and a held tenant's data moves like any other's, while the move keeps its hold and records no target for
-  it until the serving release built the index (`Schema::numbered`), so every run visits it. Each later run builds
-  the index again; refused, it holds the tenants again; built, the run moves the held tenants and releases them.
-  When the drop of the index the build left or the count fails, no tenant is known and the run stops with
-  `ZN-H819` as before. Reasons: one tenant's old data must not stop the upgrade of every other, the other tenants'
-  numbers stay guarded by their draws as before this index existed, and the run never rewrites a number, so the
-  held tenant's numbers wait for an operator. Not chosen: an index that leaves the held tenants out (its predicate
-  would change with every hold, so each hold would rebuild it), stopping the run (one tenant blocks the fleet),
-  and leaving the held tenants out of the move with an ordinary hold (decided first, then found to block every
-  later run on the contract). Cost: only on this failure path, one transaction per held tenant and two statements
-  for the release; an idle run sends nothing more. Test: `zn-install/tests/numbered.rs` (the three tenants held
-  with their counts and no value, the release finished without the index, held again by the next run with the held
-  tenants visited but not moved, then built, moved and released once the numbers are fixed, and an idle run after
-  it).
+  the hash of its plan without those builds, `Migrator::mark_release_older`, one guarded statement), and resumes it
+  once, which finishes it without the index, so a contract plans again to what it recorded, as for a release an
+  older framework left. Such a hold differs from the others in two ways, both needed so the next run can build
+  again: it never holds back the contract nor refuses a new target with `ZN-M091` (a later release contracts the
+  one before first, and waiting for these tenants would stop every later run before its build), and a held
+  tenant's data moves like any other's, while the move keeps its hold and records no target for it until the
+  serving release built the index (`Schema::numbered`), so every run visits it. Built, the run moves the held
+  tenants and releases them. When the drop of the index the build left or the count fails, no tenant is known and
+  the run stops with `ZN-H819` as before; the release stays `expanding` and the next run resumes it. Rules of the
+  hold, each tested:
+  - A tenant already held for another reason and not released (`ZN-M090`, `ZN-M130`, any code but `ZN-H819`)
+    keeps that hold, so it still holds back the contract (section 5 "A hold holds back the contract"), also when it
+    is not among the run's tenants; its target is forgotten all the same. Once a run moves its data, its numbers
+    still repeating, the walk holds it for them instead. A released hold, or one for repeated numbers with another
+    count, is replaced; one with the same text is left as it is (nothing written).
+  - The approval (`Options::approved`) of the plan with the builds carries over to the plan without them only when
+    the second is the first minus its numbered index builds step for step, in order: both plans are made and
+    compared (`apply::carry`), never assumed. Any other difference keeps the approval on the old hash, so a plan
+    above the allowed risk is refused with `ZN-M071`.
+  - The mark is idempotent: taken again with the same hash (a run stopped right after it) it writes nothing and
+    answers true; over another hash or another release it changes nothing and the run stops with `ZN-M079`. A run
+    stopped after the holds and the mark resumes the marked release without the builds and ends as one full run.
+  - Records (rule 19): each hold is its `zn_tenant_hold` row and a warning naming the tenant and its count; the
+    re-mark is the release row itself (`numbered_indexes`, `plan_sha256`) and a warning naming the release, the
+    hash it replaced and the new one, and whether the approval carried (hashes are not secrets; never a number).
+  - No growth while numbers repeat (rule 18): with tenants held for repeated numbers among the run's, a run whose
+    target is the installed one and whose only change is the numbered fields' index builds counts the repeats
+    first (`apply::while_repeating`, the same `Migrator::numbered_duplicates`); while any tenant still repeats it
+    plans without the builds, so it records no release, contracts nothing it would not contract anyway and tries
+    no build, and holds the tenants it found (`Schema::repeats`). Once none repeats, the build runs. A new target
+    is never held back by the count: it records its release and tries the build once, as before.
+
+  Reasons: one tenant's old data must not stop the upgrade of every other, the other tenants' numbers stay guarded
+  by their draws as before this index existed, and the run never rewrites a number, so the held tenant's numbers
+  wait for an operator. Not chosen: an index that leaves the held tenants out (its predicate would change with
+  every hold, so each hold would rebuild it), stopping the run (one tenant blocks the fleet), leaving the held
+  tenants out of the move with an ordinary hold (decided first, then found to block every later run on the
+  contract: `ZN-M091`), and trying the build on every run while numbers repeat (each start added a release row,
+  contracted the one before and ran a full-table build bound to fail). Cost, all off the normal path (statements
+  counted, not timed): the failure path adds to the refused build, the drop and the count (as before) one read
+  transaction per tenant found (`BEGIN`, the read, `ROLLBACK`) and one write transaction for each held now, one
+  statement to forget their targets, two for the release (the read and the mark), then the resumed schema run
+  (the releases read and the finish). A run while numbers repeat costs the count instead of the build (two round
+  trips per page of 500 tenants and one to restore the session, per numbered index counted, each statement under
+  `ZN_PARTITION_STATEMENT_MS`) and the same read transaction per tenant found, with a write only when a count
+  changed; no release row, no contract, no build. A run without tenants held for repeated numbers sends nothing
+  more. Tests: `zn-install/tests/numbered.rs` (the three tenants held with their counts and no value, the release
+  finished without the index; the next run counts, holds them again with no release row added and no build, the
+  held tenants visited but not moved, then built, moved and released once the numbers are fixed, and an idle run
+  after it; an ordinary hold kept, so the contract asked for waits for it, then the tenant held for its numbers
+  once its data moved, and the contract runs; a released hold replaced; an approval carried to a plan above the
+  allowed risk with the contract run on the same pass; a run stopped right after the mark, the mark taken again,
+  and the next run ending equal to one full run on another database (releases, holds, index); a count that fails
+  stops the run with `ZN-H819`, no tenant held and the release left `expanding`, and the next run resumes it),
+  `zn-install` `apply.rs` (the approval carries only to the same plan minus its numbered builds: a missing, extra,
+  moved, changed or riskier step, the build kept, another approval or none do not), `zn-sql/tests/control.rs` (the
+  mark: once, again with the same hash writing nothing, refused over another hash or release with nothing
+  changed).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
