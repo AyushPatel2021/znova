@@ -30,6 +30,8 @@ export interface ManifestJson {
   readonly partials?: readonly TemplateFileJson[];
   /** From `patches/<name>.html`, sorted by id, written by the build. */
   readonly patches?: readonly TemplateFileJson[];
+  /** From `views/<name>.vue`, sorted by id, written by the build: each view's root declaration. */
+  readonly views?: readonly ViewJson[];
   /** Written by the build from `logic/*.ts`, never by definitions. */
   readonly logic?: LogicJson;
 }
@@ -408,3 +410,22 @@ export interface SequenceJson {
   /** The first number of every new series. */
   readonly start: number;
 }
+
+/** A view's root declaration (decisions 4.2 part 11.3): `crates/zn-engine/src/manifest/view.rs` `View`. */
+export interface ViewJson {
+  readonly id: string;
+  readonly kind: string;
+  readonly model: string;
+  readonly label?: string;
+  readonly group_by?: readonly GroupTermJson[];
+  readonly page?: number;
+  readonly columns?: number;
+  readonly lanes?: number;
+  readonly lane_page?: number;
+  readonly rows?: number;
+  readonly start?: string;
+  readonly end?: string;
+}
+
+/** A term of a view's default grouping: a field name, or the object form with a bucket or an axis. */
+export type GroupTermJson = string | { readonly field: string; readonly bucket?: "day" | "week" | "month" | "quarter" | "year"; readonly axis?: "columns" };

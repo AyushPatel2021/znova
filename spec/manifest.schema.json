@@ -21,6 +21,7 @@
     "reports": { "description": "From reports/<name>/<name>.ts and its layout, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/report" } },
     "partials": { "description": "From partials/<name>.html, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/template_file" } },
     "patches": { "description": "From patches/<name>.html, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/template_file" } },
+    "views": { "description": "From views/<name>.vue, sorted by id: each view's root declaration.", "type": "array", "items": { "$ref": "#/$defs/view" } },
     "logic": { "$ref": "#/$defs/logic" }
   },
   "$defs": {
@@ -579,6 +580,43 @@
         "id": { "$ref": "#/$defs/qualified" },
         "source": { "type": "string" }
       }
+    },
+    "view": {
+      "description": "A view's root declaration (decisions 4.2 part 11.3).",
+      "type": "object",
+      "required": ["id", "kind", "model"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/qualified" },
+        "kind": { "type": "string" },
+        "model": { "$ref": "#/$defs/qualified" },
+        "label": { "type": "string" },
+        "group_by": { "type": "array", "items": { "$ref": "#/$defs/group_term" } },
+        "page": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "columns": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "lanes": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "lane_page": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "rows": { "type": "integer", "minimum": 1, "maximum": 10000 },
+        "start": { "type": "string" },
+        "end": { "type": "string" }
+      }
+    },
+    "group_term": {
+      "description": "A group term: a field name, or an object with a bucket or an axis.",
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "required": ["field"],
+          "additionalProperties": false,
+          "minProperties": 2,
+          "properties": {
+            "field": { "type": "string" },
+            "bucket": { "enum": ["day", "week", "month", "quarter", "year"] },
+            "axis": { "const": "columns" }
+          }
+        }
+      ]
     },
     "mailbox": {
       "description": "An inbound handler: aliases bound to it turn messages into records of model, its functions run once per message as role.",
