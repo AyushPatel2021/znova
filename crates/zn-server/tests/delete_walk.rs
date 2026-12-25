@@ -7,6 +7,7 @@
 mod common;
 
 use axum::http::StatusCode;
+use common::shop::{MIA, shop_patched};
 use common::{ACME, Result, Server, USER};
 use serde_json::{Value as Json, json};
 use zn_testkit::{Counts, measure};
@@ -149,6 +150,156 @@ fn a_cascade_past_a_page_deletes_every_row_below() -> Result {
         }
         let (status, _) = s.get(ACME, USER, "demo:note", other).await?;
         assert_eq!(status, StatusCode::OK, "another item's note stays");
+        Ok(())
+    })?
+}
+
+// ── Rows deleted by a cascade make owners due through a relation and a link ──
+
+/// The shop with shelves holding lots (`sales:shelf`, `sales:lot`, `cascade`), each order line in at
+/// most one lot (`lot`, `cascade`: two levels below a shelf), and orders picking lines through the
+/// `ref_many` link `picks`, whose amounts the stored `picked` sums. Deleting a shelf deletes its
+/// lots and their lines by cascade: an order keeps its `total` (the sum over its `lines`) and its
+/// `picked` right only if the walk notes the lines it reaches.
+fn shelves(sales: &mut Json) -> Result {
+    let text = |name: &str, id: u32| {
+        json!({"name": name, "stable_id": id, "label": name, "help": "A name",
+               "type": {"kind": "string", "max": 40}, "required": true, "pii": false})
+    };
+    let to = |name: &str, target: &str, id: u32, required: bool| {
+        json!({"name": name, "stable_id": id, "label": name, "help": "Where it is",
+               "type": {"kind": "ref", "target": target, "on_delete": "cascade"},
+               "required": required})
+    };
+    let models = sales["models"].as_array_mut().ok_or("no models")?;
+    for m in models.iter_mut() {
+        if m["id"] == "sales:order_line" {
+            m["fields"]
+                .as_array_mut()
+                .ok_or("no fields")?
+                .push(to("lot", "sales:lot", 6, false));
+        }
+        if m["id"] == "sales:order" {
+            m["fields"].as_array_mut().ok_or("no fields")?.extend([
+                json!({"name": "picks", "stable_id": 13, "label": "Picks", "help": "Lines picked",
+                       "type": {"kind": "ref_many", "target": "sales:order_line"}}),
+                json!({"name": "picked", "stable_id": 14, "label": "Picked", "help": "Sum picked",
+                       "type": {"kind": "decimal", "precision": 16, "scale": 2}, "readonly": true,
+                       "compute": {"function": "picked", "depends": ["picks.amount"], "store": true,
+                                   "formula": {"op": "round", "scale": 2, "args": [
+                                       {"op": "sum", "path": "picks", "of": {"field": "amount"}}]}}}),
+            ]);
+        }
+    }
+    models.extend([
+        json!({"id": "sales:shelf", "stable_id": 50, "label": "Shelf", "help": "Holds lots",
+               "fields": [text("name", 1)]}),
+        json!({"id": "sales:lot", "stable_id": 51, "label": "Lot", "help": "Lines kept together",
+               "fields": [text("name", 1), to("shelf", "sales:shelf", 2, true)]}),
+    ]);
+    let all = json!({"role": "sales:manager", "read": true, "create": true, "update": true,
+                     "delete": true});
+    for model in ["sales:shelf", "sales:lot"] {
+        let mut entry = all.clone();
+        entry["model"] = json!(model);
+        sales["access"]
+            .as_array_mut()
+            .ok_or("no access")?
+            .push(entry);
+    }
+    let exports = sales["logic"]["exports"]
+        .as_array_mut()
+        .ok_or("no exports")?;
+    exports.push(json!("picked"));
+    exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    Ok(())
+}
+
+/// Shelves 1 and 2 with lots 1 and 2 on shelf 1 and lot 3 on shelf 2; order 1 with lines 1 to 4
+/// (amounts 5, 10, 4 and 1; lines 1 to 3 in lots 1 to 3, line 4 in none), total 20; order 2 with no
+/// line, picking lines 1, 2 and 3, picked 19. Both orders are Alice's; Mia (a manager) changes them.
+async fn stocked(page: Option<u32>) -> Result<Server> {
+    let s = shop_patched(zn_sql::db::LOCK_CAP, &shelves).await?;
+    if let Some(rows) = page {
+        s.state.set_cascade_inline(rows);
+    }
+    let a = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO sales_shelf (tenant_id, name) VALUES ({a}, 'Gone'), ({a}, 'Kept');
+         INSERT INTO sales_lot (tenant_id, name, shelf) VALUES ({a}, 'L1', 1), ({a}, 'L2', 1),
+           ({a}, 'L3', 2);
+         INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state, total,
+           picked) VALUES ({a}, 'P1', 1, 1, 1, 'draft', 20, 0), ({a}, 'P2', 1, 1, 1, 'draft', 0, 19);
+         INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount, lot)
+           VALUES ({a}, 1, 'A', 1, 5, 5, 1), ({a}, 1, 'B', 1, 10, 10, 2), ({a}, 1, 'C', 1, 4, 4, 3),
+           ({a}, 1, 'D', 1, 1, 1, NULL);
+         INSERT INTO sales_order__picks (tenant_id, source, target) VALUES ({a}, 2, 1), ({a}, 2, 2),
+           ({a}, 2, 3);"
+    ))
+    .await?;
+    Ok(s)
+}
+
+/// Order `id`'s `total` and `picked`, as Mia reads them, without trailing zeros (`"20.00"` and
+/// `"20"` are one value).
+async fn sums(s: &Server, id: i64) -> Result<(String, String)> {
+    let (status, body) = s.get(ACME, MIA, "sales:order", id).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let plain = |v: &Json| -> Result<String> {
+        let text = v.as_str().ok_or_else(|| format!("not a decimal: {v}"))?;
+        Ok(if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            text.to_owned()
+        })
+    };
+    Ok((
+        plain(&body["record"]["total"])?,
+        plain(&body["record"]["picked"])?,
+    ))
+}
+
+#[test]
+fn rows_a_cascade_deletes_make_owners_due_through_children_and_links() -> Result {
+    zn_sql::block_on(async {
+        for page in [None, Some(2)] {
+            let s = stocked(page).await?;
+            assert_eq!(sums(&s, 1).await?.0, "20", "page {page:?}");
+            assert_eq!(sums(&s, 2).await?.1, "19", "page {page:?}");
+            // The shelf, its two lots and their two lines: five rows, more than a page of two.
+            let (status, body) = s.delete(ACME, MIA, "sales:shelf", 1).await?;
+            assert_eq!(status, StatusCode::NO_CONTENT, "page {page:?}: {body}");
+            assert_eq!(
+                sums(&s, 1).await?.0,
+                "5",
+                "page {page:?}: order 1 lost lines 1 and 2 (a relation)"
+            );
+            assert_eq!(
+                sums(&s, 2).await?.1,
+                "4",
+                "page {page:?}: order 2's picks of lines 1 and 2 went (a link)"
+            );
+        }
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_write_set_deleting_several_roots_past_a_page_recomputes_every_owner() -> Result {
+    zn_sql::block_on(async {
+        let s = stocked(Some(2)).await?;
+        let ops = json!([
+            {"op": "delete", "model": "sales:shelf", "id": "1"},
+            {"op": "delete", "model": "sales:shelf", "id": "2"},
+        ]);
+        let body = json!({ "ids": [1], "args": { "ops": ops.to_string() } });
+        let (status, answer) = s
+            .post(ACME, MIA, "sales:order", "actions/run_ops", &body)
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        // Every lot and lined lot went: order 1 keeps line 4 alone, order 2 picks nothing.
+        assert_eq!(sums(&s, 1).await?.0, "1");
+        assert_eq!(sums(&s, 2).await?.1, "0");
         Ok(())
     })?
 }
