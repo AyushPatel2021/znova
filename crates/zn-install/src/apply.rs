@@ -1144,7 +1144,8 @@ pub(crate) fn carry(approved: Option<&str>, full: &Plan, reduced: &Plan) -> Opti
 /// The plan without the numbered fields' unique index builds, and the repeats that keep them
 /// waiting, when the target is the installed one, no release is resumed and those builds are the
 /// plan's only change, while tenants are held for repeated numbers ([`Gate::numbers_held`]) or held
-/// for another reason ([`Gate::held`]) (docs/decisions.md 7.17 part 4). Each numbered index `plan`
+/// for another reason ([`Gate::held`]) under a settled release still expanded (docs/decisions.md
+/// 7.17 part 4). Each numbered index `plan`
 /// builds is counted in order until one repeats; then the run plans without the builds, so it
 /// records no release and tries no build its rows refuse, and the repeats name the tenants to hold.
 /// With a tenant held for another reason the run plans without the builds whatever the count says,
@@ -1160,7 +1161,12 @@ async fn while_repeating(
     gate: &Gate,
     plan: Plan,
 ) -> Result<(Plan, Option<Repeats>), InstallError> {
-    let held = !gate.held.is_empty();
+    // Only a settled release still expanded makes a hold refuse the run (`ZN-M091`, its contract
+    // runs first); once it is contracted a new release's contract waits for the held tenant anyway.
+    let held = !gate.held.is_empty()
+        && r.settled
+            .as_ref()
+            .is_some_and(|s| s.phase == ReleasePhase::Expanded);
     let waits = (held || !gate.numbers_held.is_empty())
         && r.expanding.is_none()
         && r.settled.is_some()

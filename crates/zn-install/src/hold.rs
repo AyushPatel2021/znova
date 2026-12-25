@@ -570,18 +570,16 @@ pub(crate) async fn hold_numbers(
     }
 }
 
-/// The tenants held for repeated numbers (`ZN-H819`, released or not) outside `known`, by id:
-/// every held tenant of the database is listed through the cross-tenant listing (tenant ids only,
-/// one statement per page of [`zn_sql::across::MAX_HELD_LIMIT`]) and the hold of each one outside
+/// The held tenants outside `known`, by id, in two sets: those held for repeated numbers
+/// (`ZN-H819`, released or not), and those under an unreleased hold of any other code. Every held
+/// tenant of the database is listed through the cross-tenant listing (tenant ids only, one
+/// statement per page of [`zn_sql::across::MAX_HELD_LIMIT`]) and the hold of each one outside
 /// `known` is read as that tenant (`BEGIN`, the read, `ROLLBACK`), so the cost follows the number
 /// of held tenants outside `known`, never the number of tenants.
 ///
 /// # Errors
 /// `ZN-M080` for a database error, `ZN-M079` for a row this crate did not write.
-pub(crate) async fn numbers_held_beyond(
-    db: &Db,
-    known: &[TenantId],
-) -> Result<Vec<i64>, InstallError> {
+pub(crate) async fn held_beyond(db: &Db, known: &[TenantId]) -> Result<Beyond, InstallError> {
     let known: std::collections::HashSet<TenantId> = known.iter().copied().collect();
     let others = db
         .held_pages(None, zn_sql::across::MAX_HELD_LIMIT, |t| !known.contains(&t))
@@ -590,17 +588,28 @@ pub(crate) async fn numbers_held_beyond(
             "listing the held tenants (zn_held_tenants, from sql-0004-held-tenants: run zn migrate)",
         ))?;
     let n = names()?;
-    let mut out = Vec::new();
+    let mut out = Beyond::default();
     for tenant in others {
         let step = "reading the tenant's hold";
         let tx = db.begin(tenant).await.map_err(InstallError::db(step))?;
         let row = read(&tx, &n, false).await;
         tx.rollback().await.map_err(InstallError::db(step))?;
-        if row?.is_some_and(|r| r.code == NUMBERS) {
-            out.push(tenant.0);
+        match row? {
+            Some(r) if r.code == NUMBERS => out.numbers.push(tenant.0),
+            Some(r) if r.released_at.is_none() => out.held.push(tenant.0),
+            _ => {}
         }
     }
     Ok(out)
+}
+
+/// The held tenants outside a run ([`held_beyond`]), by id.
+#[derive(Debug, Default)]
+pub(crate) struct Beyond {
+    /// Held for repeated numbers (`ZN-H819`), released or not.
+    pub numbers: Vec<i64>,
+    /// Under an unreleased hold of any other code.
+    pub held: Vec<i64>,
 }
 
 #[cfg(test)]

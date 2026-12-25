@@ -17029,11 +17029,19 @@ counts, the measured contention, the names of the functions and settings it adde
     hold, or one for repeated numbers with another count, is replaced; one with the same text is left as it is
     (nothing written).
   - Such a hold never refuses a run whose only change is the numbered builds: with a tenant held for another
-    reason among the run's, a run of the installed target whose plan differs from it only by those builds plans
+    reason while the settled release is still expanded, a run of the installed target whose plan differs from it only by those builds plans
     without them (so it records no release and `ZN-M091` does not apply), counts the repeats to know which tenants
     to hold, and the walk moves the held tenant first; the next run builds. Without it a tenant alone, held for
     its shipped data and repeating, refused every later run with `ZN-M091` before its data could move (the case
     also arises when a held tenant's data step fails again, or its numbers are fixed while it is still held).
+    Once the settled release is contracted the builds are not held back for such a tenant: recording a new
+    release raises no `ZN-M091` then, and that release's contract waits for the held tenant anyway, so a tenant
+    whose hold is never lifted does not keep the others held for numbers they fixed.
+  - While the settled release did not build the numbered indexes, a run also counts the tenants outside its own
+    that are under an unreleased hold of another code as held (from the same reads as the repeats below), so a
+    run for a few tenants (a tenant created) never contracts past a held tenant nor records a release per run.
+    Such a run whose target is new is refused with `ZN-M091` for those tenants, as section 5 requires of any
+    run whose contract would pass a held tenant.
   - The targets of every tenant found repeating are forgotten first, before any hold is written, so a run that
     stops between two holds (an error on one tenant, a crash) never leaves a held tenant recorded as up to date,
     which would keep it held after its numbers are fixed.
@@ -17073,8 +17081,10 @@ counts, the measured contention, the names of the functions and settings it adde
   `ZN_PARTITION_STATEMENT_MS`), one statement to forget the targets of the tenants found and the same read
   transaction per tenant found, with a write only when a count changed; no release row, no contract, no build.
   While the settled release did not build the numbered indexes, a run also lists the held tenants of the database
-  (one statement per page of held tenants, ids only) and reads the hold of each one outside its own tenants
-  (`BEGIN`, the read, `ROLLBACK`); once the indexes are built, nothing. A run without tenants held for repeated
+  (one round trip per page of `zn_sql::across::MAX_HELD_LIMIT` held tenants, ids only) and reads the hold of each
+  one outside its own tenants (three round trips each: `BEGIN`, the read, `ROLLBACK`), which gives both the
+  tenants held for repeated numbers and those under another unreleased hold; once the indexes are built,
+  nothing. A run without tenants held for repeated
   numbers and with the indexes built sends nothing more. Tests: `zn-install/tests/numbered.rs` (the three tenants held with their counts and no value, the release
   finished without the index; the next run counts, holds them again with no release row added and no build, the
   held tenants visited but not moved, then built, moved and released once the numbers are fixed, and an idle run
@@ -17083,7 +17093,10 @@ counts, the measured contention, the names of the functions and settings it adde
   refused by `ZN-M091`, held for its numbers once its data moved, contracted, then built and released once fixed;
   the same tenant with its numbers fixed while still held, moved first and built by the next run; a run stopped
   between two holds (the second refused), its held tenant moved and released once the numbers are fixed; a run
-  for a created tenant alone while others repeat, which adds no release row and builds nothing; a released hold
+  for a created tenant alone while others repeat, which adds no release row and builds nothing; runs for created
+  tenants while a repeating tenant outside them keeps an ordinary hold, which contract nothing and add no release
+  row, before and after its numbers are fixed; a tenant held after the contract, whose hold never lifts, while
+  another fixes its numbers, which is built and released; a released hold
   replaced; an approval carried to a plan above the
   allowed risk with the contract run on the same pass; a run stopped right after the mark, the mark taken again,
   and the next run ending equal to one full run on another database (releases, holds, index); a count that fails

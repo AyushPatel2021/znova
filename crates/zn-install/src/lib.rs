@@ -342,6 +342,7 @@ impl Executor {
         // operator released still holds its tenant but no longer the contract, nor does one for
         // repeated numbers (that tenant's data moves like any other's).
         let found = hold::holds_among(&self.db, &stale).await?;
+        let (numbers_held, held_beyond) = self.numbers_held(&found, &stale, unbuilt).await?;
         let gate = apply::Gate {
             allowed: options.allowed,
             approved: options.approved.clone(),
@@ -352,8 +353,9 @@ impl Executor {
                 .iter()
                 .filter(|(h, released)| !released && h.code != hold::NUMBERS)
                 .map(|(h, _)| h.tenant.0)
+                .chain(held_beyond)
                 .collect(),
-            numbers_held: self.numbers_held(&found, &stale, unbuilt).await?,
+            numbers_held,
             relax_wait: options.relax_wait,
             #[cfg(feature = "test-clock")]
             relax_sleep: options.relax_sleep.clone(),
@@ -711,9 +713,9 @@ impl Executor {
         Ok((schema, numbers))
     }
 
-    /// Holds each of `tenants` for its repeated numbers of `field` ([`hold::hold_numbers`]) and
-    /// forgets the finished target of each it held now or that keeps an earlier hold, so every later
-    /// run visits it (one statement, none when there is none). One read transaction per tenant, and
+    /// Holds each of `tenants` for its repeated numbers of `field` ([`hold::hold_numbers`]) after
+    /// forgetting the finished target of every one of them first, so every later run visits it
+    /// (one statement per page of `SYNC_PAGE` tenants, none for no tenant). One read transaction per tenant, and
     /// a write transaction for each held now.
     async fn hold_numbers(
         &self,
@@ -751,24 +753,29 @@ impl Executor {
 
     /// The tenants held for repeated numbers (`ZN-H819`, released or not), by id: those among
     /// `found` (the holds of the run's tenants), and, when the settled release did not build the
-    /// numbered fields' indexes (`unbuilt`), every other held tenant of the database too
-    /// ([`hold::numbers_held_beyond`]), so a run for a few tenants (a tenant created) waits for
-    /// the repeats like a run for all of them. Nothing is read when the indexes are built.
+    /// numbered fields' indexes (`unbuilt`), every other held tenant of the database too; with
+    /// them, from the same reads, the other tenants outside the run under an unreleased hold of
+    /// another code ([`hold::held_beyond`]). So a run for a few tenants (a tenant created) waits
+    /// for the repeats and for the held tenants like a run for all of them: it never contracts past
+    /// a held tenant, nor records a release per run. Nothing is read when the indexes are built.
     async fn numbers_held(
         &self,
         found: &[(Hold, bool)],
         stale: &[TenantId],
         unbuilt: bool,
-    ) -> Result<Vec<i64>, InstallError> {
-        let mut out: Vec<i64> = found
+    ) -> Result<(Vec<i64>, Vec<i64>), InstallError> {
+        let mut numbers: Vec<i64> = found
             .iter()
             .filter(|(h, _)| h.code == hold::NUMBERS)
             .map(|(h, _)| h.tenant.0)
             .collect();
+        let mut held = Vec::new();
         if unbuilt {
-            out.extend(hold::numbers_held_beyond(&self.db, stale).await?);
+            let beyond = hold::held_beyond(&self.db, stale).await?;
+            numbers.extend(beyond.numbers);
+            held = beyond.held;
         }
-        Ok(out)
+        Ok((numbers, held))
     }
 }
 

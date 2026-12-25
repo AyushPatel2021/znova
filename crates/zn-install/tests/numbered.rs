@@ -883,6 +883,95 @@ async fn run_captured(
         tracing::Dispatch::new(capture.clone()),
     );
     let _logging = tracing::dispatcher::set_default(&dispatch);
-    tracing::callsite::rebuild_interest_cache();
     run(executor, modules).await
+}
+
+// ── held tenants outside a run while the index is unbuilt, and after the contract | #655 ──
+
+/// Creates the next tenant; its id.
+async fn new_tenant(t: &zn_testkit::TestDb, id: i64) -> Result<TenantId> {
+    Admin::connect(t.owner_url())
+        .await?
+        .script(&format!("INSERT INTO zn_tenant (name) VALUES ('t{id}')"))
+        .await?;
+    Ok(TenantId(id))
+}
+
+#[tokio::test]
+async fn a_run_for_a_new_tenant_waits_for_a_held_tenant_outside_it_while_the_index_is_unbuilt()
+-> Result {
+    let (t, executor, path) = repeating_in(false).await?;
+    let modules = shop_numbered(&path, Shop::V1)?;
+    ordinary_hold(&t).await?;
+    // T1 repeats and keeps its ordinary hold outside the run: release 2 ends without the index.
+    let first = executor
+        .run(&modules, &[T2], &zn_install::Options::default())
+        .await?;
+    assert_eq!(first.release, Some(2));
+    let releases = release_rows(&t).await?;
+    assert_eq!(releases.last().map(|r| r.1), Some(ReleasePhase::Expanded));
+    // Each tenant created after it waits for T1 like a run for all of them: no contract past it,
+    // no release row per create. Still so once T1's numbers are fixed: its hold holds back the
+    // contract until its data moves.
+    for id in 3..=5 {
+        if id == 5 {
+            fix_numbers(&t).await?;
+        }
+        let created = new_tenant(&t, id).await?;
+        let done = executor
+            .run(&modules, &[created], &zn_install::Options::default())
+            .await?;
+        assert_eq!(
+            (done.release, done.contracted, done.ran),
+            (None, None, 0),
+            "tenant {id}"
+        );
+        assert_eq!(
+            done.tenants.iter().map(|r| r.tenant).collect::<Vec<_>>(),
+            [created]
+        );
+        assert_eq!(release_rows(&t).await?, releases, "tenant {id}");
+        assert_eq!(holds_of(&t, &[T1]).await?[0].1, "ZN-M090", "tenant {id}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tenant_held_after_the_contract_never_keeps_fixed_numbers_waiting_for_the_build() -> Result
+{
+    let (t, executor, path) = repeating().await?;
+    let modules = shop_numbered(&path, Shop::V1)?;
+    fix_numbers(&t).await?;
+    // Only T2 repeats: held for it, and its hold lets the contract run.
+    let first = run(&executor, &modules).await?;
+    assert_eq!(
+        (first.release, held_counts(&first.held)),
+        (Some(2), vec![(2, 1)])
+    );
+    let second = executor.run(&modules, &[T1, T2], &contract()).await?;
+    assert_eq!(second.contracted, Some(2));
+    // T1 held for its shipped data after that, the cause never fixed; T2's numbers fixed.
+    ordinary_hold(&t).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(
+            "DO $zn$ BEGIN PERFORM set_config('zn.tenant_id', '2', true); \
+             UPDATE shop_item SET number = 'M' || id WHERE tenant_id = 2 AND number IS NOT NULL; \
+             END $zn$",
+        )
+        .await?;
+    // Release 2 is contracted, so T1's hold refuses nothing: the build runs and T2 is released.
+    let built = run(&executor, &modules).await?;
+    assert_eq!(built.release, Some(3));
+    assert_eq!(index(&owner).await?, Some(true));
+    assert_eq!(
+        built.tenants.iter().map(|r| r.tenant).collect::<Vec<_>>(),
+        [T2]
+    );
+    let held = holds_of(&t, &[T1, T2]).await?;
+    assert_eq!(
+        held.iter().map(|h| (h.0, h.1.as_str())).collect::<Vec<_>>(),
+        [(1, "ZN-M090")]
+    );
+    Ok(())
 }
