@@ -1,6 +1,6 @@
 //! [`Reach`] to SQL: every row a delete reaches, each once, in one recursive statement over every
-//! edge (CLAUDE.md rules 17 and 18: one statement per page, not one per edge and level, and no
-//! reached id held beyond a page):
+//! edge (CLAUDE.md rules 17 and 18: one statement per page, not one per edge and level, and a page
+//! of the walk's rows held at a time):
 //!
 //! ```text
 //! WITH RECURSIVE "zn$reach" ("tag", "id") AS (

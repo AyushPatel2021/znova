@@ -740,13 +740,20 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   counts once and a cycle in the data ends, and every edge filters on the tenant. It is read capped
   at `ZN_CASCADE_INLINE` + 1 rows (default 10,000, or `ZN_LOCK_CAP` when lower; 1 to `ZN_LOCK_CAP`);
   a walk that reaches more runs again behind a transaction cursor (`DECLARE ... NO SCROLL CURSOR`,
-  `FETCH FORWARD`) and is noted page by page, so at most a page of ids is held, nothing is left out
-  at any size, and the walk is evaluated once (keyset pages would re-run the recursion per page).
-  Before, it sent one statement per edge at each level and held every id reached. `restrict`
+  `FETCH FORWARD`, then `CLOSE`) and is noted page by page, so at most a page of the walk's ids is
+  held at a time, nothing is left out at any size, and the walk is evaluated once (keyset pages
+  would re-run the recursion per page). The transaction numbers its cursors, so two walks never
+  share one. This replaces the per-edge, per-level walk. The edges come from the plan's incoming
+  references (`zn_logic::plan::Plan::incoming`, worked out once per installation). `restrict`
   references are left to the database, which refuses the delete; `ref_many` link rows are not
-  walked, since a deleted row's own note already makes due every owner reading through a link. A
-  delete reaching more than a page sends the declare and one fetch per page more (tested in
-  `zn-server` `tests/delete_walk.rs`). The update notes include
+  walked, since a deleted row's own note already makes due every owner reading through a link (its
+  watch walks back over the link table while the link rows are still there; `tests/delete_walk.rs`
+  proves it with a stored sum over a link to rows a cascade two levels down deletes). A delete
+  reaching more than a page sends the declare, one fetch per page and the close more (tested in
+  `zn-server` `tests/delete_walk.rs`). Measured (2026-12-26, Postgres 18, `work_mem` 4 MB): a walk
+  reaching 1,100,001 rows over two levels reads its first page of 10,000 in 0.39 s and all of it in
+  4.4 s; the backend peaks at 88 MB, the `UNION`'s set of rows seen (about 80 bytes a row), which
+  the close frees before the recomputes. The update notes include
   `version`, `updated_at` and `updated_by`, and a create's own computes reading system columns run
   again after the insert. Recomputes run in rounds (everything due, each model's groups in
   dependency order), at most 256. A value the database itself refuses after a recompute (a check
@@ -759,6 +766,13 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   the rules, answer `ZN-H423` carrying `logic.contract`; broken constraints answer `422 ZN-H422`
   with every violation (`{model, constraint, record, field?, message}`, only `{model, constraint,
   message}` for a row the caller cannot read).
+  - *Toolkit* of the delete walk (rule 21, section 12). Applies: round trips (one statement whatever
+    the depth); database index (each edge probe uses the planner's `(tenant_id, fk)` index); paging (a
+    cursor evaluated once, not keyset pages); limits (the page is an operator setting, the data never
+    capped); timeouts (each statement runs under the writer lane's `statement_timeout`, the fetch loop
+    under the request deadline); rate limit (the delete routes' write allowance); monitoring (no new
+    metric; the meter counts the walk's statements). Does not apply: caching, queues, replication,
+    sharding (a few statements inside the request's transaction).
 - **Whose access loads a batch:** computes, function defaults and logic constraints read their batch as
   a trusted, tenant-scoped framework read (no caller scope, no record rules), so a stored value or a
   verdict never depends on who wrote the row. Only actions load through the caller's scope.
