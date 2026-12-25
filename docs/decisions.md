@@ -960,9 +960,11 @@ only wake a worker sooner.
     connection (`lane::Pooled`), one slot per variant, so its bound is the set itself: no eviction, no
     text hashing, nothing a caller can grow; it lives and dies with its connection. Readers keep their
     own LRU (8 "Round-trip budgets as built").
-  - Only in a transaction's opening wave whose every item is generic (`Db::open`, and the `BEGIN ...
-    COMMIT` of one wave). There a stale statement can be retried, since nothing of the wave can have
-    committed; a generic item in a later wave (`Tx::send`, `Tx::finish`) or beside another item runs
+  - Only in a transaction's opening wave that leaves it open (`Db::open`, the lease's path) and whose
+    every item is generic. There a stale statement can be retried, since nothing of the wave can have
+    committed; a generic item in a later wave (`Tx::send`, `Tx::finish`), beside another item, or in a
+    wave that also ends its transaction (`Db::write`, whose `COMMIT` rides the same message, so a
+    resend would roll back with no transaction open; no caller sends the lease that way; rv678) runs
     unnamed, planned per call as today.
   - A miss runs the statement unnamed and prepares it (`prepare_typed`, text parameters as every
     statement) in the same pipeline, as the readers do: no round trip more. A hit binds the named
@@ -973,7 +975,10 @@ only wake a worker sooner.
     it) or `0A000` (a migration changed a result type; a change that keeps the types replans silently)
     aborts the transaction. The slot is emptied, the transaction rolled back and the opening wave sent
     again once on the same connection, as a miss: one round trip more on that path only, the way a
-    session found gone at `BEGIN` is retried. A second failure is answered as it is.
+    session found gone at `BEGIN` is retried. A second failure is answered as it is. The resent wave's
+    first run counts as a failed wave in `WaveStats` (`zn_db_waves_total{outcome="failed"}`), so a
+    dashboard shows one failure per stale statement even though the lease answered; left so on purpose
+    (rv678): it is rare (a migration or a pooler), and the count says the statement was replanned.
   - Generic: `set_config('plan_cache_mode', 'force_generic_plan', true)` joins the `BEGIN`'s settings
     (one statement already, no statement more) when the opening wave is generic. It is
     transaction-local, so the pooled connection's later transactions plan as before; a session-wide
@@ -22897,7 +22902,9 @@ measurement asks for one).
     pages (the fan-out job of section 4), each page its own wave.
   - *Prepared texts wait for C4b.* Write texts still change with the row count (one `VALUES` row per
     record), so preparing them per writer would only churn the cache; C4b binds arrays and makes the text
-    stable, then point-shaped writes are prepared like the readers'.
+    stable, then point-shaped writes are prepared like the readers'. One exception already: the job lease,
+    a fixed text, is prepared once per writer connection on a generic plan (2.3 "Leases", *Prepared lease*,
+    #661).
   - *The request key's seam.* Positions are the seam for whatever must run first or last in a write: an
     `Idempotency-Key` claim is the item pushed first and its finish the last before `End::Commit`
     (design in the private research notes); the wave needs nothing more for it but `Item::Fixed`, a

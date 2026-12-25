@@ -1,7 +1,7 @@
 //! The prepared job lease against Postgres 18, as `zn_app` (docs/decisions.md 2.3 "Leases",
 //! *Prepared lease*, #661; rules 17 and 20): with one writer, every visit's lease after the first
 //! binds the statement the first one prepared, so N visits send their statements as before and one
-//! prepare in all; a mixed wave and a later wave run it unnamed; a result type changed under the
+//! prepare in all; a mixed wave, a later wave and a wave that also commits run it unnamed; a result type changed under the
 //! prepared statement (`0A000`) makes the opening wave resend itself once, and the lease answers.
 //! Counted with the meter and the pool's wave counters, never timed.
 mod common;
@@ -15,7 +15,7 @@ use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
 use zn_sql::query::TenantId;
 use zn_sql::queue::{self, Ask, Release};
-use zn_sql::{Db, DbConfig, Item, Opening, Wave};
+use zn_sql::{Db, DbConfig, End, Item, Opening, Wave};
 use zn_testkit::{Counts, TestDb, measure};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -99,6 +99,19 @@ async fn visits(db: &Db, n: usize) -> Result<Counts> {
 #[tokio::test]
 async fn a_lease_is_prepared_once_per_connection() -> Result {
     let (_t, db) = queue().await?;
+    let kinds = kinds();
+    // A wave that also commits (`Db::write`), the lease alone in it, runs it unnamed: its `COMMIT`
+    // rides the same message, so a stale statement could not be resent there. First, on the fresh
+    // connection, where a prepared run would prepare.
+    let (written, sent) = measure(async {
+        let mut wave = Wave::new();
+        let at = wave.push(Item::Fixed(queue::lease_item(T1, &ask(&kinds))));
+        let answers = db.write(T1, Opening::default(), wave, End::Commit).await?;
+        Ok::<_, Box<dyn Error>>(queue::leases_of(answers.get(at))?.jobs.len())
+    })
+    .await;
+    assert_eq!((written?, sent.prepares), (1, 0), "{sent}");
+    assert_eq!(db.waves().prepared, 0);
     let sent = visits(&db, 6).await?;
     // Statements and round trips as an unprepared lease sends them; the first visit prepares in the
     // same pipeline, the five after it bind the prepared statement.
@@ -109,7 +122,6 @@ async fn a_lease_is_prepared_once_per_connection() -> Result {
     );
     assert_eq!(db.waves().prepared, 1);
     // A later wave of an open transaction runs the lease unnamed (no prepare, no plan mode).
-    let kinds = kinds();
     let (later, sent) = measure(async {
         let tx = db.begin(T1).await?;
         let mut wave = Wave::new();

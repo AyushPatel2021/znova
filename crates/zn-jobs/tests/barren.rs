@@ -3,7 +3,8 @@
 //! or a wake starts, skip it until the next poll, sending no statement; a due schedule is still
 //! ticked at once, a visit that finds work clears the skip, and a tenant whose visit got no effect
 //! slot is never skipped (rv659: its next effect job is leased on the round the first one's end
-//! starts), nor is one whose lease timed out (rv659b). Counted in the statements the loop sends, visits and skipped visits, never in time.
+//! starts), nor is one whose lease timed out (rv659b). Counted in the statements the loop sends,
+//! visits and skipped visits, never in time.
 
 mod common;
 

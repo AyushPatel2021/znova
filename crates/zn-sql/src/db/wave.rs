@@ -594,7 +594,7 @@ impl Tx {
         // The prepared generic statements of this wave, by position (`None`: unnamed or a miss).
         let mut hits: Vec<Option<Generic>> = vec![None; items.len()];
         for ((item, st), hit) in items.iter().zip(statements).zip(&mut hits) {
-            match Generic::of(&st.sql).filter(|_| generic) {
+            match generic.then(|| Generic::of(&st.sql)).flatten() {
                 Some(g) => {
                     let (request, prepared) = generic::request(
                         client,
@@ -938,6 +938,7 @@ impl Db {
         let begin = Begin::opening(
             opening.begin(tenant).map_err(WaveError::before)?,
             &statements,
+            end,
         );
         let share = lane.gate.acquire(tenant).await.map_err(WaveError::before)?;
         let pooled = lane.take_idle();
@@ -956,7 +957,7 @@ impl Db {
             _share: share,
         };
         let judged = tx.run(Some(&begin), &wave.items, &statements, end).await;
-        if let Some(g) = judged.stale {
+        if let Some(g) = judged.stale.filter(|_| !judged.gone) {
             // A prepared statement refused as stale aborted the transaction before anything of the
             // wave could commit: its slot is emptied and the wave sent again once, as a miss, its
             // `BEGIN` after the `ROLLBACK` in the same message (one round trip, this path only).
@@ -1031,12 +1032,15 @@ struct Begin {
 }
 
 impl Begin {
-    /// The opening `sql` (`BEGIN` and one settings statement) of a wave rendered as `statements`:
-    /// generic when every one of them is a [`Generic`] statement, and then with the transaction's
-    /// plan mode in its settings.
-    fn opening(mut sql: String, statements: &[Statement]) -> Self {
-        let generic =
-            !statements.is_empty() && statements.iter().all(|st| Generic::of(&st.sql).is_some());
+    /// The opening `sql` (`BEGIN` and one settings statement) of a wave rendered as `statements`
+    /// that ends as `end`: generic when it leaves the transaction open (`end` none: `Db::open`)
+    /// and every statement is a [`Generic`] one, and then with the transaction's plan mode in its
+    /// settings. A wave that also ends its transaction (`Db::write`) always runs unnamed: its
+    /// `COMMIT` is in the same message, so a stale statement could not be resent cleanly.
+    fn opening(mut sql: String, statements: &[Statement], end: Option<End>) -> Self {
+        let generic = end.is_none()
+            && !statements.is_empty()
+            && statements.iter().all(|st| Generic::of(&st.sql).is_some());
         if generic {
             sql.push_str(FORCE_GENERIC);
         }

@@ -287,13 +287,19 @@ fn only_an_opening_wave_of_generic_statements_runs_prepared_on_a_generic_plan() 
         params: vec![],
     };
     let plain = "BEGIN; SELECT set_config('zn.tenant', '1', true)";
-    let generic = Begin::opening(plain.to_owned(), &[lease_text()]);
+    let generic = Begin::opening(plain.to_owned(), &[lease_text()], None);
     assert!(generic.generic);
     assert_eq!(generic.sql, format!("{plain}{FORCE_GENERIC}"));
     assert_eq!(generic.statements, 2, "the settings stay one statement");
     for wave in [vec![], vec![lease_text(), other.clone()], vec![other]] {
-        let b = Begin::opening(plain.to_owned(), &wave);
+        let b = Begin::opening(plain.to_owned(), &wave, None);
         assert!(!b.generic, "{wave:?}");
+        assert_eq!(b.sql, plain);
+    }
+    // A wave that also ends its transaction runs unnamed, the lease's text alone included.
+    for end in [End::Commit, End::Rollback] {
+        let b = Begin::opening(plain.to_owned(), &[lease_text()], Some(end));
+        assert!(!b.generic, "{end:?}");
         assert_eq!(b.sql, plain);
     }
     // The resend after a stale statement rolls the aborted transaction back in the same message.
