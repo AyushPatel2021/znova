@@ -23,7 +23,8 @@ RULES = [
     (r"\bgit\s+add\b.*\s(-A|--all|\.|:/|\*)(\s|$)",
      "stage explicit paths (git add <path>...) and review `git status --short` first; -A/./--all once "
      "committed nested agent worktrees"),
-    (r"--no-verify\b|\bgit\s+commit\b.*\s-[a-zA-Z]*n[a-zA-Z]*(\s|$)"
+    # git accepts a shortened long option: `git am --no-v` and `git commit --no-veri` skip the hooks (#676).
+    (r"--no-v(?:e(?:r(?:i(?:f(?:y)?)?)?)?)?\b|\bgit\s+commit\b.*\s-[a-zA-Z]*n[a-zA-Z]*(\s|$)"
      r"|(?i:\bcore\.hookspath\b(?![\s=]+\.githooks(\s|$)))|\bGIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)\b",
      "never skip the hooks; fix what the guard or checks report"),
     (r"\bgit\s+push\b.*\s(-[a-zA-Z]*f[a-zA-Z]*|--force|--force-with-lease|--force-if-includes)(\s|$|=)"
@@ -55,6 +56,14 @@ RULES = [
 SEGMENTS = re.compile(r"&&|\|\||;|\||\n")
 # Quoted text (commit messages, echo arguments) is data, not flags.
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+# A quoted word that is a whole option is still the option (`git commit "--no-verify"`), unlike quoted text; an
+# option's value stays data. `$'...'` and `$"..."` are quotes too.
+QUOTED_OPTION = re.compile(r"(?<![^\s;&|(])\$?([\"'])(-{1,2}[\w-]+)(=(?:(?!\1).)*)?\1(?![^\s;&|)])")
+# An alias runs its command under another name, so its value is judged as that command: `git config alias.x '...'` or
+# `git -c alias.x=...`.
+ALIAS = re.compile(r"\bgit\b[^\n|;&\"']*?(?:\sconfig\b[^\n|;&\"']*?\s|\s-c\s*)"
+                   r"(?:\"alias\.[\w.-]+=((?:\\.|[^\"\\])*)\"|'alias\.[\w.-]+=([^']*)'"
+                   r"|alias\.[\w.-]+(?:=|\s+)(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|(\S+)))")
 # A command handed to another shell as one quoted argument is checked as a command of its own.
 NESTED = re.compile(r"(?:\b(?:ba|z|da)?sh\s+-[a-z]*c|\beval)\s+(?:'([^']*)'|\"((?:\\.|[^\"\\])*)\")")
 # A quoted value of git's -c option is a setting, not data: `git -c "core.hooksPath=/dev/null" commit`.
@@ -81,34 +90,83 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
             reason = verdict(doc[4])
             if reason:
                 return reason
-    command = HEREDOC.sub("<<''", command)
+    # Command substitutions, judged before any quoted text is blanked. A quoted delimiter's heredoc body is data.
+    live = HEREDOC.sub(lambda d: "<<''" + d[3] if d[1] else d[0], command).replace("\\\n", " ")
+    # The rest of a heredoc's first line is command text: it stays.
+    command = HEREDOC.sub(lambda d: "<<''" + d[3], command)
     # A backslash before a newline continues the command on the next line.
     command = command.replace("\\\n", " ")
     reason = gh_text_verdict(command, cwd or os.getcwd())
     if reason:
         return reason
+    tail = substitution_tail(live)
+    if tail is not None:
+        reason = tail_reason(tail, cwd)
+        if reason:
+            return reason
+    # A `git` inside quoted text is data (a message naming an alias).
+    quoted = [q.span() for q in QUOTED.finditer(command)]
+    for alias in ALIAS.finditer(command):
+        if any(a < alias.start() < b for a, b in quoted):
+            continue
+        reason = alias_reason(alias, cwd)
+        if reason:
+            return reason
     if QUOTED_SETTING.search(command):
         return "never skip the hooks; fix what the guard or checks report"
     for inner in NESTED.finditer(command):
         reason = verdict(inner[1] if inner[1] is not None else inner[2])
         if reason:
             return reason
-    for segment in SEGMENTS.split(QUOTED.sub("''", command)):
+    return segment_reason(QUOTED.sub("''", QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command)))
+
+
+def segment_reason(text: str) -> str | None:
+    """The first rule a segment of `text` breaks; `text` holds no quoted data any more."""
+    # A bracket of a subshell or a process substitution ends a word: `(git push --force)`.
+    for segment in SEGMENTS.split(re.sub(r"[()]", " ", text)):
         segment = segment.strip()
         texts = (segment, GIT_OPTIONS.sub("git", segment))
         # Git's own `-c` settings are not skipped with the read: only `-C dir` and the like.
         if READ_SETTING.fullmatch(texts[1]) and not re.search(r"\s-c", segment):
             continue
-        for text in texts:
+        for text_ in texts:
             for pattern, reason in RULES:
-                if re.search(pattern, text):
+                if re.search(pattern, text_):
                     return reason
     return None
 
 
+def alias_reason(alias: re.Match[str], cwd: str | None) -> str | None:
+    value = next((group for group in alias.groups() if group), "")
+    # `!` makes the value a shell command; anything else is git's own arguments.
+    reason = verdict(value[1:] if value.startswith("!") else f"git {value}", cwd)
+    return f"an alias of a refused command: {reason}" if reason else None
+
+
 def self_test() -> None:
     blocked = ["git add -A", "cd x && git add .", "git add --all", "git commit --no-verify -m x",
-               "git commit -n -m x", "git push --force", "git push -f origin main", "npx foo",
+               "git commit -n -m x", "git push --force",
+               "git am --no-v x.patch", 'git commit "--no-verify" -m x', 'git commit "--no-verif"',
+               "git commit '-n' -m x", 'git push "--force" origin x', "git config alias.cc 'commit --no-verify'",
+               'git config --global alias.cc "commit --no-veri"', "git -c alias.cc='commit --no-verify' cc",
+               'git -c "alias.cc=commit --no-v" cc', "git config alias.ci 'commit -n'", "git -c alias.ci='commit -n' ci",
+               "git config alias.a 'add -A'", "git config alias.x '!git push --force'",
+               'bash -c "git commit --no-verify"', "sh -c 'git commit -n'", 'eval "git commit --no-v"',
+               "echo $(git commit -n -m x)", 'echo "$(git commit -n -m x)"', 'echo "a `git add -A` b"',
+               'x="$(echo $(git push --force))"', 'echo "$(git commit --no-veri)"',
+               'echo "$(git -c alias.ci=\'commit -n\' ci)"', 'x="$(git commit --no-verify -m x)"',
+               'x="$(git push --force)"', 'x="$(git add -A)"', 'x="$(git reset --hard)"', 'echo "`git push --force`"',
+               'x="$(git config alias.cc \'commit --no-verify\')"', 'echo ok # don\'t\nx="$(git push --force)"',
+               'x="$(git commit -m \')\' -n)"', "cat <<EOF\n$(git push --force)\nEOF",
+               "cat <<EOF\nit's `git push --force`\nEOF", "cat > f <<EOF\n$(git commit -n -m x)\nEOF",
+               'x="$(echo \')\'; git push --force)"', 'x="$(echo \\"(\\"; git add -A)"',
+               'x="$(case a in a) git push --force;; esac)"', "cat <<EOF && git push --force\nx\nEOF", "cat > f <<EOF\n`git add -A`\nEOF",
+               "git commit $'--no-verify' -m x", 'git commit $"--no-verify" -m x', "git commit $'-n' -m x",
+               "git push $'--force'", "git add $'-A'", "(git push --force)", "(git add -A)",
+               "diff <(git push --force) x", "tee >(git add -A)",
+                "git commit --no-ve -m x", "git commit --no-ver -m x",
+               "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
                "git reset --hard HEAD~1", "git clean -fd", "gh pr merge 5", "gh pr merge 5 --squash --admin",
                "git -C . add -A", "git -C /x/y add .", "bash -c 'git add -A'", "sh -c \"git push --force\"",
@@ -131,6 +189,17 @@ def self_test() -> None:
                "bash -c 'git stash pop'", "git stash -u", "git stash --include-untracked", "git stash -k",
                "git stash drop", "git stash drop stash@{1}", "git checkout -f main", "git checkout --force x"]
     allowed = ["git add docs/status.md", "git add ./tools/guard.sh", "git commit -m 'no -n here'",
+               "git commit --no-verbose -m x", "git commit -m 'about --no-veri'",
+               "git config alias.st 'status --no-verbose'", 'git commit "--message=a -n b"',
+               "git commit -m 'git config alias.cc --no-verify'",
+               "cat <<'EOF'\n$(git push --force)\nEOF", 'echo "\\$(git add -A)"', 'x="$(git config --get core.hooksPath)"',
+               'git commit -m "$(cat <<\'EOF\'\nci: never --no-verify, it\'s `git add -A` (and a) case\nEOF\n)"',
+               "cat <<EOF\nbuilt on $(date)\nEOF",
+               "git commit -m 'about git config alias.cc --no-verify'", 'git commit -m "built on $(date)"',
+
+               "git config alias.st 'status -s'", "git config alias.co checkout", "git -c alias.lg='log --oneline' lg",
+               "echo '$(git add -A)'", 'git commit -m "mentions \\`git add -A\\` only"',
+               'git commit -m "$(cat <<\'EOF\'\nci: about git add -A\nEOF\n)"',
                "git push", "git commit -m \"fix: -A and --force in text\"", "pnpm install", "cargo build", "git status --short", "echo npxs", "gh pr merge 5 --squash --delete-branch",
                "git -C /x/y log --oneline -3", "git -C . status --short", "git push -u origin feat/x",
                "git commit -m 'core.hooksPath in a message'", "git merge --no-edit origin/main",
@@ -420,6 +489,56 @@ def gh_text_self_test() -> None:
         for cmd in allowed:
             assert verdict(cmd) is None, f"should allow: {cmd} ({verdict(cmd)})"
 
+
+
+# ── Command substitutions | #676 ──
+# Where a substitution ends is not worked out: quotes, `case` patterns and heredocs inside it made every attempt at
+# matching parentheses miss a command. From the first `$(` or backtick the shell would run, the whole rest of the
+# command is judged with no text blanked. This over-approximates on purpose: a double-quoted message holding `$(` or
+# a backtick, followed later by a refused phrase, is refused too (single-quote it or use a `<<'EOF'` heredoc). This
+# hook is not a shell parser and CI is the backstop. Not covered, as contrived: a command fed to `xargs` from a
+# here-string.
+def substitution_tail(command: str) -> str | None:
+    """`command` from its first live `$(` or backtick on: one outside single quotes and comments with no backslash
+    before it, or one in a heredoc body left in `command` (an unquoted delimiter's, where quotes are literal)."""
+    starts = []
+    for doc in HEREDOC.finditer(command):
+        live = re.search(r"(?<!\\)(?:\\\\)*(\$\(|`)", doc[4])
+        if live and not doc[1]:
+            starts.append(doc.start(4) + live.start(1))
+    # The bodies are blanked, length kept, so an apostrophe in one opens no quote.
+    scan = HEREDOC.sub(lambda d: d[0][:d.start(4) - d.start()] + " " * len(d[4]) + d[0][d.end(4) - d.start():], command)
+    i, single, double = 0, False, False
+    while i < len(scan):
+        char = scan[i]
+        if single:
+            single = char != "'"
+        elif char == "\\":
+            i += 1
+        elif char == '"':
+            double = not double
+        elif char == "'" and not double:
+            single = True
+        elif char == "#" and not double and (i == 0 or scan[i - 1] in " \t\n;&|("):
+            # A comment runs to the line's end; an apostrophe in it opens no quote.
+            end = scan.find("\n", i)
+            i = len(scan) if end < 0 else end
+        elif char == "`" or scan.startswith("$(", i):
+            starts.append(i)
+            break
+        i += 1
+    return command[min(starts):] if starts else None
+
+
+def tail_reason(tail: str, cwd: str | None) -> str | None:
+    for alias in ALIAS.finditer(tail):
+        reason = alias_reason(alias, cwd)
+        if reason:
+            return reason
+    if QUOTED_SETTING.search(tail):
+        return "never skip the hooks; fix what the guard or checks report"
+    # Quotes and brackets become spaces, so a flag at a substitution's end or in quotes is still a flag.
+    return segment_reason(re.sub(r"""[$()`"'{}]""", " ", tail))
 
 
 if __name__ == "__main__":

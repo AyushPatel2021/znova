@@ -209,7 +209,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   Postgres clients only in zn-sql, outbound sockets only in `zn-egress`, `unsafe` only in `zn-runtime`'s
   `quickjs/raw.rs`, pools from `DbConfig::requests|jobs|install`, every `Semaphore::new` through `zn-fair` or
   `SEMAPHORE_ALLOWED`, secrets in `Debug` (write `Debug` by hand like zn-auth's `Token`), private paths, password-like
-  literals and account file paths, check commands piped without `pipefail`, session-ending calls in a condition,
+  literals and account file paths, check commands and `git` piped without `pipefail`, session-ending calls in a condition,
   null bench baselines, guide settings, tool self-tests, status rows and numbers, and raised codes (a code row of
   `docs/error-codes.md` must be raised in code or say reserved), and no tokio `test-util` in any manifest,
   `Cargo.lock` naming the dependencies of each member's manifest, one row per error code and no upper wall-clock
@@ -234,7 +234,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   warnings as errors and tests against Postgres 18 (two groups of test binaries and clippy at once,
   `docs/structure.md` section 8), and, in its own job (`members`, not a required check), checks each member's
   library alone.
-- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
+- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` (and every
+  shortened form git accepts), force pushes, `git
   stash` without `-m`, `git checkout -- <file>`, `checkout -f`, `git restore` without `--staged`, `npx`/`pnpm dlx`,
   cooldown bypass and destructive git commands, also through git options, `bash -c`, `eval` and `core.hooksPath`
   set to anything but `.githooks`; a `gh` issue, PR or comment with an inline body, or a body file that
@@ -248,12 +249,13 @@ detail" (read the matching bullet before changing a gate or when one fails).
   `metrics.rs` does not read; `crates/zn-server/tests/observe.rs` proves nothing secret reaches the request lines,
   series or errors; a declared route missing from `observe::ROUTES` fails a test.
 - The upgrade test (RO2, CI job `upgrade`; `tools/upgrade_gate.py`, `spec/upgrade/`): when a change touches the
-  gate's paths, the release before (the first parent of the commit) is migrated and seeded, upgraded by this one and
-  checked: nothing lost, values kept, both releases serve, a second run changes nothing, same schema as a fresh
-  install, and a framework table this release adds holds seeded rows or is in `UNSEEDED` (check 6), whose entry fails
-  as stale once the seed fills its table. A value or row a migration changes on purpose goes in `VALUE_CHANGES` or `ROW_DROPS` with its migration
-  and reason. `check_repo.py` fails a Rust file outside the paths that builds framework migration steps. Not a
-  required check yet: the merge flow watches it by name.
+  gate's paths (fixed ones, and the sources and manifests of `zn-install`, `zn-schema`, `zn-sql` and their
+  dependencies), the release before (the first parent of the commit) is migrated and seeded, upgraded by this one
+  and checked: nothing lost, values kept, both releases serve, a second run changes nothing, same schema as a fresh
+  install, and a framework table this release adds holds seeded rows or is in `UNSEEDED` (check 6), whose entry
+  fails as stale once the seed fills its table. A value or row a migration changes on purpose goes in
+  `VALUE_CHANGES` or `ROW_DROPS` with its migration and reason. `check_repo.py` fails a Rust file outside the paths
+  that builds framework migration steps. Not a required check yet: the merge flow watches it by name.
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src` is in
   `zn_install::sync::SOURCES` or in `sync/tests.rs` `OUTSIDE` with a reason; a change in another crate that changes
   what the data half writes raises `SYNC_VERSION` (decisions 5).

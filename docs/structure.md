@@ -1501,6 +1501,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted (after
   whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. A check whose grep cannot run (exit above 1)
   fails the guard, never reads as clean (self-tested with a broken grep and with a `git` whose grep fails, each `git grep` check by name).
+  A refused word is never printed, so it cannot reach a public log (#676): a content or `.vue` hit is file and line,
+  a path holding the word is named by its place in `git ls-files`, and any hit line that holds the word is withheld.
   `--text FILE` checks one text meant for the public repository's issues, pull requests and comments before it is
   posted: rule 1 (the banned list, decoded at run time only), rule 11's secret shapes, a private path (`notes`
   followed by a slash and a name, except after the word "release" in prose or inside a longer path such as a JSON
@@ -1633,8 +1635,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   a count per file with its reason, a count above or below what the file holds fails, and with `--base` a new key
   or a higher count fails, #617), unchecked pipes
   (`check_unchecked_pipes`: in a workflow `run:` script, a tracked `.sh` file or a hook, a pipe from `cargo`,
-  `pnpm`, `node`, `python`, `zn` or a repository tool needs `set -o pipefail` earlier in that script, else a failed
-  check reads as success; a step's `shell: bash` is not read, so write the `set` line) and session signals
+  `git`, `pnpm`, `node`, `python`, `zn` or a repository tool needs `set -o pipefail` earlier in that script, else a
+  failed check reads as success; a step's `shell: bash` is not read, so write the `set` line) and session signals
   (`check_backend_signals`: `pg_terminate_backend` or `pg_cancel_backend` directly after `WHERE`, `AND` or `OR`,
   since SQL may run it before the filters beside it). Also bench baselines (`check_bench_baselines`: every
   entry of `tools/bench-baselines.json` has a number for `ir` and `blocks`, so a null left for CI to fill fails
@@ -1703,7 +1705,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   warnings as errors and tests against Postgres 18, and, in its own job (`members`), checks each member's library
   alone (`cargo check -p <member> --lib`: features unify across the workspace build, so a crate that builds only
   beside others fails).
-- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
+- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` and every
+  shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole option counts; an
+  alias's value is judged as the command it stands for), force pushes, `git
   stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
   by every worktree), `git checkout -- <file>`, `checkout -f` and `git restore` without `--staged` (they drop every
   uncommitted change in the file; a `checkout <file>` without `--` reads like a branch and passes),
@@ -1711,7 +1715,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
   by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and
   `core.hooksPath` set to anything but `.githooks` (reading it is fine); a heredoc's body is data, like quoted
-  text, unless a shell or `eval` reads it. Text for the public repository (`gh_text_verdict`, 2026-12-22; it
+  text, unless a shell or `eval` reads it. From the first `$(` or backtick the shell would run (outside single
+  quotes, or in a heredoc with an unquoted delimiter) the whole rest of the command is judged with nothing blanked:
+  the hook over-approximates on purpose, so a double-quoted message holding one and later a refused phrase is refused
+  too (single-quote it or use a `<<'EOF'` heredoc). A full shell parser is not the goal; CI is the backstop. Text for the public repository (`gh_text_verdict`, 2026-12-22; it
   catches honest slips, not a hostile shell): `gh issue|pr create|comment|edit|review|close|merge` and `gh
   release create|edit` with an inline body (`--body`, `-b`, a close's `--comment`, `--notes`, `-n`) are refused; a
   body file (`--body-file`, `-F`, `--notes-file`, `gh api --input`, a `gh api` field `key=@file`) must be a
@@ -1749,7 +1756,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
   date").
 - The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, zn-bin]`, running
-  only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`, a crate update or a new
+  only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`: `FIXED_PATHS` and `src/` and
+  `Cargo.toml` of `zn-install`, `zn-schema`, `zn-sql` and every crate they depend on by path, read from the manifests, so a
+  crate they start to use is covered without an edit, #676; a crate update or a new
   toolchain included: `Cargo.lock`, the root `Cargo.toml`, `rust-toolchain.toml`, `.cargo/config.toml`; job-level `if` only, so the
   skipped job still reports; a failed `changes` runs it; a failed or skipped `zn-bin` fails it in its first step,
   never skips it). The `zn-bin` job ("zn binary for the upgrade test",
@@ -1797,7 +1806,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `pnpm-lock.yaml` is staged;
   `check_repo.py` `check_ts_whitespace` refuses CRLF, a trailing blank, a tab indent and a missing final newline
   in `.ts`, `.vue` and `.css` files outside `dist/`.
-- `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, `pnpm lint`
+- `.githooks/pre-commit` (under `set -euo pipefail`, with git's output captured before it is tested, so a failing
+  git fails the commit instead of skipping a gate, #676): guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, `pnpm lint`
   when a TypeScript file is staged, and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
   `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`), as CI runs them: `--staged` never runs a self-test, and an
