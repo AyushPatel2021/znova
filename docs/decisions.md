@@ -7599,7 +7599,9 @@ filestore; nothing else here needs them).
     changes a file in the gate's paths: every file of `crates/zn-sql/src` and `crates/zn-install`, the framework
     lists (`crates/zn-server/src/migrate.rs`, `crates/zn-auth/src/schema.rs`, `crates/zn-jobs/src/lib.rs`),
     `crates/zn-schema`, `modules/*/` manifests, `schema.lock.json`, `migrations/`, `data/` and `dist/`, the seed, the
-    fixture, the tool and the workflow. The same rule on both events: a docs-only push to `main` skips `rust` and
+    fixture, the tool and the workflow, and what `zn` is built with (`Cargo.lock`, the root `Cargo.toml`,
+    `rust-toolchain.toml`, `.cargo/config.toml`: a crate update changes the code that upgrades the data without
+    touching any other path, and ran no upgrade test until they joined). The same rule on both events: a docs-only push to `main` skips `rust` and
     `upgrade` alike (its binary is the commit before's, already proven), and a push that changes the paths runs
     `upgrade` after its `rust`. `upgrade` runs under a job-level `if` on it (never workflow `paths:`), so a skipped job
     still reports. The paths live in the tool (`tools/upgrade_gate.py paths`, which the `changes` step calls), and
