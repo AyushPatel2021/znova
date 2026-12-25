@@ -29,7 +29,7 @@
 use std::future::{Future, poll_fn};
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::task::Poll;
 
@@ -956,6 +956,7 @@ impl Db {
             savepoints: AtomicUsize::new(0),
             audits: Mutex::new(Vec::new()),
             _share: share,
+            cursors: AtomicU32::new(0),
         };
         let judged = tx.run(Some(&begin), &wave.items, &statements, end).await;
         if let Some(g) = judged.stale.filter(|_| !judged.gone) {

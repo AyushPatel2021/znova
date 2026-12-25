@@ -887,3 +887,35 @@ pub struct Bump {
     pub key: Ident,
     pub keys: Vec<i64>,
 }
+
+// ── What a delete reaches (docs/decisions.md 2.2 "On the write path, as built") ──
+
+/// The rows a delete of `roots` reaches over `edges`, each once, read by one recursive statement:
+/// `WITH RECURSIVE` from the roots (tag [`Reach::ROOT`]), each step following every edge out of the
+/// rows found so far, `UNION` (not `UNION ALL`), so a row reached twice (a diamond) comes once and a
+/// cycle in the data ends. Answers `(tag, id)` rows: the roots under [`Reach::ROOT`] and every row
+/// an edge reached under that edge's `tag`. An edge whose `tag` is some edge's `from` is followed on
+/// (a cascade); one whose `tag` no edge leaves from is read one level deep (an emptied reference).
+/// Every table is read with its tenant filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reach {
+    pub tenant: TenantId,
+    pub roots: Vec<i64>,
+    pub edges: Vec<ReachEdge>,
+}
+
+impl Reach {
+    /// The tag of the roots.
+    pub const ROOT: i64 = 0;
+}
+
+/// One edge of a [`Reach`]: the rows of `table` whose `column` holds the id of a row found under
+/// tag `from`, answered as their `pick` column under tag `tag`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReachEdge {
+    pub from: i64,
+    pub table: Ident,
+    pub column: Ident,
+    pub pick: Ident,
+    pub tag: i64,
+}
