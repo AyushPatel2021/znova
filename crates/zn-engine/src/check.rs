@@ -255,6 +255,9 @@ pub mod code {
     /// A record rule granting create, update or delete on the principal model: the roles it names
     /// are no account administrators (a warning; docs/decisions.md 7.9 "Account administration").
     pub const ACCOUNT_RULE: &str = "ZN-E520";
+    /// A `ref` on the principal model with `on_delete: cascade`: deleting its target would delete
+    /// users (docs/decisions.md 7.9 "Account administration").
+    pub const USER_CASCADE: &str = "ZN-E521";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

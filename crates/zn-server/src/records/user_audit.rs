@@ -178,30 +178,18 @@ impl UserAudits {
         out
     }
 
-    /// A write's closing statements about user records, in order: the bump ending the sessions of
-    /// the users it turned off ([`Self::disabled`], `zn_auth::credential::revoke_item`: one
-    /// statement for all of them), then the records ([`Self::appends`]). Both the commit wave
-    /// ([`super::key::commit`]) and a schedule page's own wave send them, so no path ends a user
-    /// without ending their sessions.
+    /// The bump ending every session of the users this write turned off ([`Self::disabled`],
+    /// `zn_auth::credential::revoke_item`: one statement for all of them), `None` for none. It
+    /// takes the credential rows' locks, so every closing wave sends it before any audit append
+    /// (the commit wave [`super::key::commit`] and a schedule page's [`super::apply::Writer::draw_now`]
+    /// alike): the audit head's lock stays the last the transaction takes, the order the password
+    /// writers keep too (credential first), and no path ends a user without ending their sessions.
     ///
     /// # Errors
-    /// `500` a record refused before anything is sent (its `ZN-A56x` in the log), the bump's
-    /// refusals (`ZN-A518`).
-    pub(crate) fn closing(
-        &self,
-        tenant: TenantId,
-        limit: BodyLimit,
-    ) -> Result<Vec<Fixed>, crate::error::ApiError> {
-        let revoke = zn_auth::credential::revoke_item(
-            tenant,
-            &self.disabled(),
-            std::time::SystemTime::now(),
-        )
-        .map_err(|e| super::apply::auth_error(&e))?;
-        let appends = self
-            .appends(tenant, limit)
-            .map_err(|e| crate::error::ApiError::internal(&e.to_string()))?;
-        Ok(revoke.into_iter().chain(appends).collect())
+    /// The bump's refusals (`ZN-A518`).
+    pub(crate) fn revoke(&self, tenant: TenantId) -> Result<Option<Fixed>, crate::error::ApiError> {
+        zn_auth::credential::revoke_item(tenant, &self.disabled(), std::time::SystemTime::now())
+            .map_err(|e| super::apply::auth_error(&e))
     }
 }
 

@@ -202,6 +202,8 @@ const CASES: &[Case] = &[
     (code::ACTION_PARAM, "sales", "/models/1/actions/0/params/0/type/on_delete", |m| params(m, &[json!({"name": "customer", "label": "Customer", "help": "Who", "required": true, "type": {"kind": "ref", "target": "contacts:contact", "on_delete": "set_null"}})])),
     (code::LOGIC_ENTRY, "sales", "/logic/files/1/path", |m| push(m, SALES, "/logic/files", json!({"path": "@znova/sdk/Decimal", "line": 9}))),
     (code::ENUM_VALUES, "sales", "/models/1/actions/0/params/0/type/values", |m| params(m, &[json!({"name": "why", "label": "Why", "help": "Why", "type": {"kind": "enum", "values": []}, "pii": false})])),
+    (code::PRINCIPAL_FIELD, "people", "/principal/login", |m| stored_compute(m, 0)),
+    (code::PRINCIPAL_FIELD, "people", "/principal/active", |m| stored_compute(m, 1)),
 ];
 
 /// A valid argument: a text the caller gives.
@@ -396,4 +398,52 @@ fn an_argument_may_take_a_record_member_name() {
         .filter(|f| f.code != code::NO_ACCESS)
         .collect();
     assert!(found.is_empty(), "{found:#?}");
+}
+
+/// Make field `index` of `people:user` a stored compute over the user's time zone: a recompute would
+/// change who signs in past the account check, the user's audit and the sign-in cache, so `login`,
+/// `active`, `roles` and `companies` are never computed (docs/decisions.md 7.9).
+fn stored_compute(m: &mut [Json], index: usize) {
+    if let Some(field) = at(m, PEOPLE, &format!("/models/2/fields/{index}")).as_object_mut() {
+        field.remove("default");
+    }
+    set(
+        m,
+        PEOPLE,
+        &format!("/models/2/fields/{index}/compute"),
+        json!({"function": "fromZone", "depends": ["zone"], "store": true}),
+    );
+    set(
+        m,
+        PEOPLE,
+        "/logic",
+        json!({"file": "dist/logic.js", "sha256": "a".repeat(64), "exports": ["fromZone"],
+               "files": [{"path": "logic/user.ts", "line": 1}]}),
+    );
+}
+
+/// A compute on `roles` or `companies` is refused as a compute on a `ref_many` (`ZN-E178`), and the
+/// principal refuses it too, so the gate holds even if computes on links ever arrive.
+#[test]
+fn a_computed_link_of_the_principal_is_refused_twice() {
+    let roles: fn(&mut Vec<Json>) = |m| stored_compute(m, 2);
+    let companies: fn(&mut Vec<Json>) = |m| stored_compute(m, 4);
+    for (index, entry, mutate) in [(2, "roles", roles), (4, "companies", companies)] {
+        assert_eq!(
+            findings_of(mutate),
+            [
+                (
+                    code::LOGIC_TARGET,
+                    "people".to_owned(),
+                    format!("/models/2/fields/{index}/compute")
+                ),
+                (
+                    code::PRINCIPAL_FIELD,
+                    "people".to_owned(),
+                    format!("/principal/{entry}")
+                ),
+            ],
+            "{entry}"
+        );
+    }
 }

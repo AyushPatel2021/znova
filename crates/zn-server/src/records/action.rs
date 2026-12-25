@@ -232,7 +232,7 @@ pub async fn run(
         Ok(mut answer) => {
             let changed = state.touches_principals(touched.iter().map(String::as_str));
             key::flag_principals(&mut answer, changed);
-            key::commit(
+            let committed = key::commit(
                 &state,
                 tx,
                 claim.as_ref(),
@@ -240,10 +240,13 @@ pub async fn run(
                 &numbering,
                 &audits,
             )
-            .await?;
+            .await;
+            // Forgotten whatever the commit answered: an unknown outcome (`503 ZN-H455`) may have
+            // committed, and a needless forget costs one re-read.
             if changed {
                 state.forget_principals(caller.tenant());
             }
+            committed?;
             key::unflag_principals(&mut answer);
             Ok(respond(StatusCode::OK, &answer))
         }

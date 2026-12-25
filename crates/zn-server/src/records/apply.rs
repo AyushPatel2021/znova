@@ -1653,8 +1653,11 @@ impl Writer<'_> {
                 .map_err(|e| ApiError::internal(&format!("the draw: {e}")))?;
             Some(item)
         };
-        let appends = audits.closing(tenant, self.state.audit_body())?;
-        let (items, drawn) = now_items(draw, appends);
+        let bump = audits.revoke(tenant)?;
+        let appends = audits
+            .appends(tenant, self.state.audit_body())
+            .map_err(|e| ApiError::internal(&e.to_string()))?;
+        let (items, drawn) = now_items(draw, bump, appends);
         super::key::sent(self.tx, items)
             .await
             .map_err(|e| now_failed(&e, drawn))
@@ -1852,15 +1855,17 @@ pub(crate) fn account_gate(
     .fix("ask an administrator whose update right on users is not narrowed by a record rule"))
 }
 
-/// The statements of [`Writer::draw_now`]: the draw first when there is one, then the audit records
-/// in their order, with the draw's place. None when there is neither, so nothing is sent; sent in
+/// The statements of [`Writer::draw_now`]: the draw first when there is one, then the session
+/// bump when the page turned users off, then the audit records in their order (the audit head's
+/// lock last), with the draw's place. None when there is nothing, so nothing is sent; sent in
 /// waves of at most `MAX_WAVE_ITEMS` ([`super::key::waves`]).
 fn now_items(
     draw: Option<zn_sql::Fixed>,
+    bump: Option<zn_sql::Fixed>,
     appends: Vec<zn_sql::Fixed>,
 ) -> (Vec<zn_sql::Fixed>, Option<usize>) {
     let drawn = draw.as_ref().map(|_| 0);
-    (draw.into_iter().chain(appends).collect(), drawn)
+    (draw.into_iter().chain(bump).chain(appends).collect(), drawn)
 }
 
 /// The answer of failed [`now_items`] whose draw sits at `drawn`: the draw's own answer for a
@@ -2181,17 +2186,29 @@ mod tests {
 
     #[test]
     fn a_schedule_page_sends_its_draw_first_then_its_audits_and_nothing_without_either() {
-        let (items, drawn) = now_items(None, Vec::new());
+        let (items, drawn) = now_items(None, None, Vec::new());
         assert_eq!((items.len(), drawn), (0, None), "nothing to send");
         // Audits only: their own wave, no draw.
-        let (items, drawn) = now_items(None, vec![append(2), append(3)]);
+        let (items, drawn) = now_items(None, None, vec![append(2), append(3)]);
         assert_eq!((items.len(), drawn), (2, None));
         // A draw and audits: one wave, the draw first. (The draw alone: one statement.)
-        let (items, drawn) = now_items(Some(append(4)), vec![append(2), append(3)]);
+        let (items, drawn) = now_items(Some(append(4)), None, vec![append(2), append(3)]);
         assert_eq!((items.len(), drawn), (3, Some(0)));
         assert_eq!(format!("{:?}", items[0]), format!("{:?}", append(4)));
-        let (items, drawn) = now_items(Some(append(4)), Vec::new());
+        let (items, drawn) = now_items(Some(append(4)), None, Vec::new());
         assert_eq!((items.len(), drawn), (1, Some(0)));
+        // A page that turned users off: the session bump after the draw, before the records.
+        let bump = zn_auth::credential::revoke_item(
+            zn_sql::query::TenantId(1),
+            &[2],
+            std::time::SystemTime::now(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("a bump"));
+        let (items, drawn) = now_items(Some(append(4)), Some(bump.clone()), vec![append(2)]);
+        let shown: Vec<String> = items.iter().map(|f| format!("{f:?}")).collect();
+        let want = [append(4), bump, append(2)].map(|f| format!("{f:?}"));
+        assert_eq!((shown.as_slice(), drawn), (want.as_slice(), Some(0)));
         // Sent in one wave below the limit, one more per full wave above it.
         let many = |n: usize| {
             (0..n)
@@ -2199,7 +2216,7 @@ mod tests {
                 .collect()
         };
         let lens = |n: usize| {
-            super::super::key::waves(now_items(Some(append(4)), many(n)).0)
+            super::super::key::waves(now_items(Some(append(4)), None, many(n)).0)
                 .iter()
                 .map(|(from, w)| (*from, w.len()))
                 .collect::<Vec<_>>()

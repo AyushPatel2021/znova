@@ -870,7 +870,8 @@ pub struct FileJoin {
 /// The new value is above every value a committed write left, read or not, so it is never one the
 /// column held before. No read comes first, so it joins a wave as one statement. A user's auth
 /// epoch moved when the user is disabled (every session of the user ends) is the use. Answers the
-/// rows changed.
+/// rows changed. An `int8` overflow (`22003`) would fail the statement, and with it the wave; with a
+/// floor in microseconds since the epoch the column stays below 2^63 for about 290,000 years.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bump {
     pub tenant: TenantId,

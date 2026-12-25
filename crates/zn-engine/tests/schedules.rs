@@ -582,3 +582,79 @@ fn a_rule_writing_user_records_warns_that_its_roles_administer_no_account() {
                                 "ops": {"update": true}}]);
     assert_eq!(findings(m), [], "no principal");
 }
+
+// ── A reference on the user model that deletes users (ZN-E521, docs/decisions.md 7.9) ──
+
+/// `with_people_roles()` with one more reference on `people:user` to `people:company`, deleting as
+/// `on_delete` says: declared by the people module itself, or added by sales through an extension.
+fn with_user_ref(on_delete: &str, extension: bool) -> Vec<(&'static str, String, String, bool)> {
+    let mut m = with_people_roles();
+    let field = json!({"name": "home", "stable_id": 9, "label": "Home company",
+                       "help": "Company the user belongs to",
+                       "type": {"kind": "ref", "target": "people:company", "on_delete": on_delete}});
+    if extension {
+        m[SALES + 1]["extensions"] = json!([{"target": "people:user", "fields": [field]}]);
+    } else {
+        m[0]["models"][2]["fields"]
+            .as_array_mut()
+            .unwrap_or_else(|| panic!("user fields"))
+            .push(field);
+    }
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    check(&manifests)
+        .into_iter()
+        .filter(|f| f.code != code::NO_ACCESS)
+        .map(|f| (f.code, f.module.clone(), f.pointer.clone(), f.is_error()))
+        .collect()
+}
+
+#[test]
+fn a_reference_on_the_user_model_never_deletes_users_by_cascade() {
+    assert_eq!(
+        with_user_ref("cascade", false),
+        [(
+            code::USER_CASCADE,
+            "people".to_owned(),
+            "/models/2/fields/5/type/on_delete".to_owned(),
+            true
+        )],
+        "declared by the principal's module"
+    );
+    assert_eq!(
+        with_user_ref("cascade", true),
+        [(
+            code::USER_CASCADE,
+            "sales".to_owned(),
+            "/extensions/0/fields/0/type/on_delete".to_owned(),
+            true
+        )],
+        "added by another module's extension"
+    );
+    for on_delete in ["restrict", "set_null"] {
+        for extension in [false, true] {
+            assert_eq!(
+                with_user_ref(on_delete, extension),
+                [],
+                "{on_delete}, extension {extension}"
+            );
+        }
+    }
+    // A cascade on another model's reference to the user model deletes that model's rows, not users.
+    let mut m = with_people_roles();
+    m[0]["models"][0]["fields"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("company fields"))
+        .push(
+            json!({"name": "owner", "stable_id": 9, "label": "Owner", "help": "Owning user",
+                     "type": {"kind": "ref", "target": "people:user", "on_delete": "cascade"}}),
+        );
+    assert_eq!(findings(m), [], "a cascade into another model");
+    // Without a principal a cascade is an ordinary reference.
+    let mut m = with(&[nightly()]);
+    m[CONTACTS]["models"][1]["fields"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("contact fields"))
+        .push(json!({"name": "parent", "stable_id": 99, "label": "Parent", "help": "Parent contact",
+                     "type": {"kind": "ref", "target": "contacts:contact", "on_delete": "cascade"}}));
+    assert_eq!(findings(m), [], "no principal");
+}

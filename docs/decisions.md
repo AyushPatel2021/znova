@@ -8687,8 +8687,12 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `set_password` and `revoke_sessions` drop the user, and a committed record-API create, update or delete or
   action write that touched the principal, role or company model drops the tenant (`AppState::principals_changed`;
   hardening, fifth pass: the writer collects every model it inserted into, updated or deleted from, children
-  and both sides of a link write included, so a company or role deleted with its user links, or a user written
-  as another record's child, is caught too; a replay of a keyed write drops the tenant again when the first
+  included, so a company or role deleted with its user links, or a user written as another record's child, is
+  caught too. A link write is recorded under the written model only, which is enough by construction: a link
+  table is named after the model that owns the field and no other field shares one, so the principal's role and
+  company links are written only through the principal model, and a delete of a role or company is a write to
+  the watched role or company model itself. A forget follows every commit attempt of such a write, an unknown
+  outcome (`503 ZN-H455`) included, since that one may have committed; a replay of a keyed write drops the tenant again when the first
   attempt did, from a `principals` flag kept in the stored answer and never answered, and an answer stored
   without the flag falls back to the root model and the action's written models; test:
   `crates/zn-server/tests/principal_cache.rs`); a
@@ -11034,9 +11038,11 @@ that framework migrations and the partition run use; the zn-schema planner does 
     writes through the same writer.
   - *Ending sessions* (hardening, fifth pass, 2026-12-25). Turning a user off ends their sessions for good,
     in the same commit, so turning the user on again later starts from a new sign-in. The write's closing
-    statements (`UserAudits::closing`, the
-    commit wave and a schedule page's wave alike) lead with one bump for every user the write turned off
-    (`UserAudits::disabled`, each once): `zn_auth::credential::revoke_item` raises each credential's
+    statements (the commit wave and a schedule page's wave alike) hold one bump for every user the write turned
+    off (`UserAudits::revoke`, each user once from `UserAudits::disabled`), right after the draw and before
+    every audit append (a `sequence.explicit` record of explicit numbers, then the user records): the audit
+    head lock is taken last, after the credential rows, the order `write_password` and `revoke_sessions` lock
+    them in, so a disable and a password change never wait on each other in a cycle (`40P01`). `zn_auth::credential::revoke_item` raises each credential's
     `auth_epoch` in SQL to `GREATEST(auth_epoch + 1, now)` under the row's lock (zn-sql's `Bump`, decisions
     8 "Waves"), so the value is never one a session already holds, whatever the clock, and no read comes
     first; a user without a credential matches no row. Each `user.disable` record is followed by that
@@ -11051,7 +11057,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
     to the floor, in its tenant only), `crates/zn-auth/tests/sessions.rs` (the statement in a caller's wave
     ends every session, again after a fresh sign-in, with a clock behind the epoch),
     `crates/zn-server/src/records/user_audit/tests.rs` (the order of the records, each user once),
-    `crates/zn-server/tests/user_disable.rs` (an old session stays dead when the user is on again while a
+    the unit tests of `records/key.rs` and `records/apply.rs` (the bump after the draw and before every
+    append, in the commit wave and a schedule page's wave), `crates/zn-server/tests/user_disable.rs` (an old session stays dead when the user is on again while a
     new sign-in works; an action ending two users; a user without a credential; a refused write keeps every
     epoch; the token in no answer or record).
   - Design toolkit (rule 21): consistency (each record commits with its write, in the same transaction);
@@ -12434,12 +12441,27 @@ to the principal model, because a link table is named after the model that owns 
 shares one (no inverse `ref_many` writes the principal's links); `crates/zn-engine/tests/modules.rs`
 `only_the_principal_model_writes_the_principals_link_tables` fails the day a shipped module breaks it, and the
 gate is extended to that write first. `zn check` warns (`ZN-E520`) at every record rule granting
-create, update or delete on the principal model, since every role it names stops being an administrator. Rule
+create, update or delete on the principal model, since every role it names stops being an administrator. A user
+record is deleted only by a delete of it: `zn check` refuses (`ZN-E521`, an error, so the registry does not load)
+a `ref` on the principal model with `on_delete: cascade`, declared by its module or added by an extension, since
+the database would delete users when the target is deleted, past the gate, the user's audit and the sign-in cache.
+Checking that one field kind is enough, and no walk over the cascade graph is needed: a cascade removes rows of a
+table only through a cascading foreign key on that table, so every cascade path that ends in user rows ends in
+such a reference of the user model (a `children` field deletes nothing itself; its inverse is a `ref` with its
+own `on_delete`, and a link table's cascade removes link rows, never users). Likewise `login`, `active`, `roles`
+and `companies` are never computed (`ZN-E183`): a recompute would change who signs in past the same three. A
+user created as another record's child meets the gate in the record API before the records the body names are
+checked, and in the writer again. Rule
 17: no statement more on any path; the gate is a scope compile in memory. Tests:
 `crates/zn-server/tests/account_admin.rs` (each guarded field on three ids, byte-identical and at the
 statements of any signed-in request; another field saves; an administrator makes them all; create and delete;
-an action, its earlier op rolled back), `crates/zn-server/src/caller.rs` (the rule), `crates/zn-engine/tests/
-schedules.rs` (the warning per op, none for reading or another model or without a principal).
+an action, its earlier op rolled back), `crates/zn-server/tests/principal_cache.rs` (a user created as an order's
+child: refused for a caller narrowed by a rule, and an administrator's create forgets the tenant's principals; a
+deleted role leaves its holders' principals at once), `crates/zn-server/src/caller.rs` (the rule),
+`crates/zn-engine/tests/schedules.rs` (the warning per op, none for reading or another model or without a
+principal; the cascade error from the principal's module and from an extension, none for `restrict`,
+`set_null`, a cascade into another model or without a principal), `crates/zn-engine/tests/logic.rs` (a computed
+`login`, `active`, `roles` or `companies`).
 
 ### 7.10 Tenant lifecycle and feature flags: design (2026-12-21, lead under autopilot; built in its own pull requests)
 
