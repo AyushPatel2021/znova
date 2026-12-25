@@ -460,3 +460,10 @@ Tests: `zn-server/tests/panics.rs`, `zn-engine/tests/sensitive.rs`.
 zn-build refuses anything in `models/` but `snake_case.ts` files and their `.test.ts` (`ZN-M038`), on the sandbox's
 copy and on the real folder; such a file used to drop out of the build quietly and have its lockfile entry retired.
 Tests: `packages/sdk/test/model-folder.test.ts`.
+
+## SDK and module follow-ups (#677, 2026-12-25)
+
+A stored layout keeps up to 256 sort terms, the largest `ZN_ORDER_TERMS` (base 0.4.2); the live limit stays the
+read's `ZN-H412`. The SDK refuses a secret field of another kind, indexed or defaulted, at definition
+(`packages/sdk/test/secret.test.ts`), and `check_repo.py` wants a test beside every module logic file and every
+model file with functions.

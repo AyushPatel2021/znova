@@ -3983,11 +3983,16 @@ def bench_baselines_self_test() -> None:
 # A test file that no runner reads passes by never running (#630). `pnpm test` runs the globs written in
 # package.json's "test" script, read from there so the two cannot drift; `zn test` reads the direct files of a
 # module's lib/, models/ and logic/ (packages/sdk/src/tests.ts), all within those globs, so they are the one list.
-# Structure 6.6: a module's lib file has its test beside it (model files with behaviour are not gated here).
+# Structure 6.6: a module's lib file, logic file and model file with functions have their test beside them.
 TEST_FILE_SUFFIX = ".test.ts"
-MODULE_LIB = re.compile(r"modules/[^/]+/lib/[^/]+\.ts$")
-# lib/ is flat: no runner reads a test in a folder under it, so a nested lib file is refused.
-NESTED_LIB = re.compile(r"modules/[^/]+/lib/[^/]+/.+\.ts$")
+MODULE_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+\.ts$")
+MODULE_MODEL = re.compile(r"modules/[^/]+/models/[^/]+\.ts$")
+# lib/ and logic/ are flat: no runner reads a test in a folder under them, so a nested file is refused.
+NESTED_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+/.+\.ts$")
+# A `get`, `test`, `run` or `compute` member (method or property) on a line that is not a comment: the functions
+# of `computes`, `defaults`, `checks` and `actions`. A field of one of those names (`run: f.string(...)`) is none.
+MODEL_FUNCTION = re.compile(r"^(?![ \t]*(?://|/?\*)).*?(?:^|[{,])[ \t]*(?:async[ \t]+)?(?:get|test|run|compute)"
+                            r"[ \t]*(?:\(|:(?![ \t]*f\.))", re.M)
 
 
 def test_globs(package_json: str) -> list[re.Pattern]:
@@ -4037,12 +4042,14 @@ def check_test_files(files: list[str], cwd: Path) -> list[str]:
     for f in files:
         if f.endswith((TEST_FILE_SUFFIX, ".d.ts")):
             continue
-        if NESTED_LIB.match(f):
-            errors.append(f"{f}: a module's lib/ holds its files directly; move this one up")
-        elif MODULE_LIB.match(f):
-            beside = f.removesuffix(".ts") + TEST_FILE_SUFFIX
+        beside = f.removesuffix(".ts") + TEST_FILE_SUFFIX
+        if nested := NESTED_LIB.match(f):
+            errors.append(f"{f}: a module's {nested[1]}/ holds its files directly; move this one up")
+        elif flat := MODULE_LIB.match(f):
             if beside not in tracked:
-                errors.append(f"{f}: a module's lib file needs its test beside it, {beside}")
+                errors.append(f"{f}: a module's {flat[1]} file needs its test beside it, {beside}")
+        elif MODULE_MODEL.match(f) and beside not in tracked and MODEL_FUNCTION.search(read(f, cwd) or ""):
+            errors.append(f"{f}: a model file with functions needs its test beside it, {beside}")
     return errors
 
 
@@ -4084,9 +4091,27 @@ def test_files_self_test() -> None:
         for path in ("modules/m/lib/c.ts", "modules/m/lib/c.server.ts"):
             errors = found({path: ""})
             assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib file needs"), errors
-        path = "modules/m/lib/deep/d.ts"
+        for folder in ("lib", "logic"):
+            path = f"modules/m/{folder}/deep/d.ts"
+            errors = found({path: ""})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's {folder}/ holds"), errors
+        # With the globs of logic and model tests, so only the beside-test gate speaks.
+        globs = ' "modules/*/logic/*.test.ts" "modules/*/models/*.test.ts"'
+        wide = {"package.json": json.dumps({"scripts": {"test": script + globs}})}
+        path = "modules/m/logic/e.ts"
         errors = found({path: ""})
-        assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib/ holds"), errors
+        assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's logic file needs"), errors
+        assert found({**wide, path: "", "modules/m/logic/e.test.ts": ""}) == []
+        # A model file needs a test only when it defines functions.
+        path = "modules/m/models/line.ts"
+        for text in ("  get: (o) => o.a,\n", "      test(order) {\n", "  run: confirm,\n",
+                     "  total: { uses: (o) => [o.a], compute: sum },\n", "    async run(order, ctx) {\n"):
+            errors = found({path: text})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: a model file with functions"), (text, errors)
+            assert found({**wide, path: text, "modules/m/models/line.test.ts": ""}) == [], text
+        for text in ('  run: f.string("Run"),\n', "  // test: none\n", "   * get: the value\n",
+                     "  ok: HEX.test(value),\n", '  label: "Run the test",\n'):
+            assert found({path: text}) == [], text
         # A quoted `**` reaches Node; an unquoted one is sh's to expand, as `*`.
         deep = {"package.json": json.dumps({"scripts": {"test": script + ' "spec/**/*.test.ts"'}}), "spec/a/b.test.ts": ""}
         assert found(deep) == [], "self-test: a quoted ** is not read"

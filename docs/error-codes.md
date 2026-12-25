@@ -157,7 +157,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-E136` | A logic function name (compute, function default, logic constraint, action) is not a JavaScript identifier | Name an exported logic function |
 | `ZN-E137` | A logic field path (compute or logic constraint `depends`, action `reads`) does not resolve or reaches a file field, a logic constraint has no `depends`, or an action on no records declares `reads` | Use a field path of the model; read files through the files service |
 | `ZN-E138` | File `max_bytes` is 0 or a `mime` entry is malformed | Fix the size or write `type/subtype` |
-| `ZN-E139` | Secret field misused (kind, index, default or function default, display, order, search, embed, a logic field path) | Keep secrets out of those places; logic never receives a secret |
+| `ZN-E139` | Secret field misused (kind, index, default or function default, display, order, search, embed, a logic field path); the SDK refuses the kind, index and default shapes at definition (as `ZN-M047`), so `zn-build` writes no dist | Keep secrets out of those places; logic never receives a secret |
 | `ZN-E140` | Search capability names a field that is not stored text | Use a listed text field |
 | `ZN-E141` | Embed capability path is not a text field path | Use a text field or a path to one |
 | `ZN-E142` | Constraint name invalid or repeated on the model | Use a distinct `snake_case` name |
