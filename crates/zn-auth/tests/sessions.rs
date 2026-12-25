@@ -173,12 +173,15 @@ async fn a_password_change_or_revocation_ends_every_session() -> Result {
     let second = a
         .login(T1, "ada.new@example.org", new_password, ADDRESS)
         .await?;
-    assert!(a.revoke_sessions(T1, 7).await?);
+    assert!(a.revoke_sessions(T1, 7, &common::by()).await?);
     assert_eq!(
         a.authenticate(T1, &second.token).await,
         Err(AuthError::NotSignedIn)
     );
-    assert!(!a.revoke_sessions(T1, 8).await?, "no credential");
+    assert!(
+        !a.revoke_sessions(T1, 8, &common::by()).await?,
+        "no credential"
+    );
     Ok(())
 }
 
@@ -358,7 +361,7 @@ async fn tenants_never_see_each_other() -> Result {
     );
     let r = a.login(T2, LOGIN, PASSWORD, ADDRESS).await;
     assert_eq!(r.err(), Some(AuthError::InvalidCredentials));
-    assert!(!a.revoke_sessions(T2, 8).await?);
+    assert!(!a.revoke_sessions(T2, 8, &common::by()).await?);
     Ok(())
 }
 
@@ -378,7 +381,7 @@ async fn the_epoch_check_never_crosses_tenants() -> Result {
     let s1 = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     let s2 = a.login(T2, LOGIN, PASSWORD, ADDRESS).await?;
     // Revoking in T1 ends T1's session; T2's credential (user 7, epoch 42) must not keep it alive.
-    assert!(a.revoke_sessions(T1, 7).await?);
+    assert!(a.revoke_sessions(T1, 7, &common::by()).await?);
     assert_eq!(
         a.authenticate(T1, &s1.token).await,
         Err(AuthError::NotSignedIn)
@@ -432,7 +435,7 @@ async fn a_cached_session_ends_with_its_credential_and_survives_unknown_tokens()
         .login(T1, LOGIN, "another-fixture-passphrase", ADDRESS)
         .await?;
     a.authenticate(T1, &second.token).await?;
-    assert!(a.revoke_sessions(T1, 7).await?);
+    assert!(a.revoke_sessions(T1, 7, &common::by()).await?);
     assert_eq!(
         a.authenticate(T1, &second.token).await,
         Err(AuthError::NotSignedIn)
@@ -755,7 +758,7 @@ async fn a_due_touch_refuses_a_session_revoked_elsewhere() -> Result {
     let due = t0 + Duration::from_mins(48);
     a.authenticate_at(T1, &s.token, due - Duration::from_secs(10))
         .await?;
-    assert!(elsewhere.revoke_sessions(T1, 7).await?);
+    assert!(elsewhere.revoke_sessions(T1, 7, &common::by()).await?);
     let (refused, sent) =
         zn_testkit::measure(a.authenticate_at(T1, &s.token, due + Duration::from_secs(10))).await;
     assert_eq!(refused, Err(AuthError::NotSignedIn));

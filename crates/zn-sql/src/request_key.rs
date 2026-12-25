@@ -201,6 +201,7 @@ pub fn claim(key: &KeyRef<'_>, new: &NewClaim) -> Fixed {
         },
         rows: true,
         what: "request key claim",
+        audit: None,
     }
 }
 
@@ -276,6 +277,7 @@ pub fn finish(key: &KeyRef<'_>, claim: &[u8; CLAIM_BYTES], status: u16, answer: 
         },
         rows: true,
         what: "request key finish",
+        audit: None,
     }
 }
 

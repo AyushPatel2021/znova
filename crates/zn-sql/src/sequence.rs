@@ -6,12 +6,17 @@
 //!
 //! The draw ([`draw`]): (1) picks the records to number `FOR NO KEY UPDATE`, in (table, id) order,
 //! with their number still null (and, for a `when` assignment, the enum at one of its values); (2)
-//! builds each record's series key through [`scope_key`] and [`period_key`] and its position in its
-//! series (`row_number()` by id, so in insert order); groups the counts per series together with the
-//! counters kept values raise; (3) moves every counter row in one `INSERT ... SELECT ... ORDER BY
-//! model, field, scope, period ... ON CONFLICT DO UPDATE`, so every counter locks in the full key
-//! order after every record lock (no counter-versus-counter cycle); (4) sets each record's number
-//! from its series' first value plus its position, rendered by [`number`]; a record whose declared
+//! builds each record's series key through [`scope_key`] and [`period_key`], its position in its
+//! series (`row_number()` by id, so in insert order) and its series' size (`count(*)` over the
+//! same window); groups the counts per series together with the counters kept values raise; (3)
+//! moves every counter row in one `INSERT ... SELECT ... ORDER BY model, field, scope, period ...
+//! ON CONFLICT DO UPDATE`, so every counter locks in the full key order after every record lock (no
+//! counter-versus-counter cycle); (4) sets each record's number from its counter's new `next` less
+//! its series' size plus its position, rendered by [`number`]. A conflicting counter and each record
+//! find their series' values in a map built once from the series' key (`gm`, `cm`), never by a join
+//! of one statement part with another: the planner estimates each part at one row and loops, which
+//! grew with ids times series (#615: 1,000 records over 1,000 series took over a second, the map
+//! 50 ms). A record whose declared
 //! date is null raises `ZNV07` (`ZN-S353`), and so does a kept value whose date parts disagree with
 //! its record's date. Nothing else is written: `version`, `updated_at` and `updated_by` stay as the
 //! transaction's first write set them.
@@ -323,6 +328,7 @@ pub fn probe(
         statement: w.finish()?,
         rows: true,
         what: "sequence probe",
+        audit: None,
     })
 }
 
@@ -547,10 +553,11 @@ pub fn draw(d: &Draw<'_>) -> Result<Statement, RenderError> {
         sep(&mut w);
         let _ = write!(
             w.sql,
-            "\"k{i}\" AS (SELECT \"x\".*, row_number() OVER (PARTITION BY \"x\".\"scope\", \
-             \"x\".\"period\" ORDER BY \"x\".\"id\") AS \"pos\" FROM (SELECT \"p\".\"id\", {} AS \
-             \"scope\", COALESCE({}, '') AS \"period\", {date} AS \"d\" FROM \"p{i}\" AS \"p\") AS \
-             \"x\")",
+            "\"k{i}\" AS (SELECT \"x\".*, row_number() OVER \"w\" AS \"pos\", count(*) OVER \
+             (PARTITION BY \"x\".\"scope\", \"x\".\"period\") AS \"cnt\" FROM (SELECT \"p\".\"id\", \
+             {} AS \"scope\", COALESCE({}, '') AS \"period\", {date} AS \"d\" FROM \"p{i}\" AS \"p\") \
+             AS \"x\" WINDOW \"w\" AS (PARTITION BY \"x\".\"scope\", \"x\".\"period\" ORDER BY \
+             \"x\".\"id\"))",
             scope_of(f, "p"),
             period_key(f.reset, &date),
         );
@@ -614,6 +621,16 @@ pub fn draw(d: &Draw<'_>) -> Result<Statement, RenderError> {
     w.push(
         ") AS \"a\" GROUP BY \"a\".\"model\", \"a\".\"field\", \"a\".\"scope\", \"a\".\"period\")",
     );
+    // The same counts as one map from each series' key to `[kept, n]`, built once, so the counter
+    // upsert looks each conflicting row up in it instead of scanning `g` once per row (#615). A
+    // key is the text of `[model, field, scope, period]`: equal keys print the same text, as a
+    // scope holds only `int8` and `text` values ([`ScopeKind`]).
+    sep(&mut w);
+    w.push(
+        "\"gm\" AS (SELECT jsonb_object_agg(jsonb_build_array(\"g\".\"model\", \"g\".\"field\", \
+         \"g\".\"scope\", \"g\".\"period\")::text, jsonb_build_array(\"g\".\"kept\", \"g\".\"n\")) \
+         AS \"m\" FROM \"g\")",
+    );
     // (3) every counter row, in the full key order.
     sep(&mut w);
     let _ = write!(
@@ -623,24 +640,29 @@ pub fn draw(d: &Draw<'_>) -> Result<Statement, RenderError> {
          \"g\".\"scope\", \"g\".\"period\", GREATEST(\"g\".\"start\", \"g\".\"kept\" + 1) + \
          \"g\".\"n\", CASE WHEN \"g\".\"n\" > 0 THEN now() END FROM \"g\" ORDER BY \"g\".\"model\", \
          \"g\".\"field\", \"g\".\"scope\", \"g\".\"period\" ON CONFLICT (\"tenant_id\", \"model\", \
-         \"field\", \"scope\", \"period\") DO UPDATE SET (\"next\", \"drawn_at\") = (SELECT \
-         GREATEST(\"c\".\"next\", \"h\".\"kept\" + 1) + \"h\".\"n\", CASE WHEN \"h\".\"n\" > 0 THEN \
-         now() ELSE \"c\".\"drawn_at\" END FROM \"g\" AS \"h\" WHERE \"h\".\"model\" = \
-         EXCLUDED.\"model\" AND \"h\".\"field\" = EXCLUDED.\"field\" AND \"h\".\"scope\" = \
-         EXCLUDED.\"scope\" AND \"h\".\"period\" = EXCLUDED.\"period\") RETURNING \"c\".\"model\", \
-         \"c\".\"field\", \"c\".\"scope\", \"c\".\"period\", \"c\".\"next\")"
+         \"field\", \"scope\", \"period\") DO UPDATE SET \"next\" = GREATEST(\"c\".\"next\", \
+         ((SELECT \"m\" FROM \"gm\") -> {key} ->> 0)::int8 + 1) + ((SELECT \"m\" FROM \"gm\") -> \
+         {key} ->> 1)::int8, \"drawn_at\" = COALESCE(EXCLUDED.\"drawn_at\", \"c\".\"drawn_at\") \
+         RETURNING \"c\".\"model\", \
+         \"c\".\"field\", \"c\".\"scope\", \"c\".\"period\", \"c\".\"next\")",
+        key = "jsonb_build_array(EXCLUDED.\"model\", EXCLUDED.\"field\", EXCLUDED.\"scope\", \
+               EXCLUDED.\"period\")::text",
+    );
+    // Every counter's `next` after the upsert, as one map from its key, built once (#615).
+    sep(&mut w);
+    w.push(
+        "\"cm\" AS (SELECT jsonb_object_agg(jsonb_build_array(\"c\".\"model\", \"c\".\"field\", \
+         \"c\".\"scope\", \"c\".\"period\")::text, \"c\".\"next\") AS \"m\" FROM \"c\")",
     );
     // Each drawing record's counter value.
     for ((i, _, _), (m, fk)) in all.iter().zip(&keys) {
         sep(&mut w);
         let _ = write!(
             w.sql,
-            "\"r{i}\" AS (SELECT \"k\".\"id\", \"k\".\"d\", \"c\".\"next\" - \"g\".\"n\" + \
-             \"k\".\"pos\" - 1 AS \"num\" FROM \"k{i}\" AS \"k\" JOIN \"g\" ON \"g\".\"model\" = {m} \
-             AND \"g\".\"field\" = {fk} AND \"g\".\"scope\" = \"k\".\"scope\" AND \"g\".\"period\" \
-             = \"k\".\"period\" JOIN \"c\" ON \"c\".\"model\" = \"g\".\"model\" AND \"c\".\"field\" \
-             = \"g\".\"field\" AND \"c\".\"scope\" = \"g\".\"scope\" AND \"c\".\"period\" = \
-             \"g\".\"period\")"
+            "\"r{i}\" AS (SELECT \"y\".\"id\", \"y\".\"d\", \"y\".\"next\" - \"y\".\"cnt\" + \
+             \"y\".\"pos\" - 1 AS \"num\" FROM (SELECT \"k\".*, ((SELECT \"m\" FROM \"cm\") ->> \
+             jsonb_build_array({m}, {fk}, \"k\".\"scope\", \"k\".\"period\")::text)::int8 AS \"next\" \
+             FROM \"k{i}\" AS \"k\") AS \"y\" WHERE \"y\".\"next\" IS NOT NULL)"
         );
     }
     // (4) one update per table, setting each numbered column it draws.
@@ -745,6 +767,7 @@ pub fn draw_item(d: &Draw<'_>) -> Result<Fixed, RenderError> {
         statement: draw(d)?,
         rows: true,
         what: "sequence draw",
+        audit: None,
     })
 }
 

@@ -10316,11 +10316,20 @@ that framework migrations and the partition run use; the zn-schema planner does 
 - *Moves and export.* Tenant export carries its chain and the importer verifies it; a tenant move makes the
   target's partitions from the source's oldest month first and keeps the chain as it is (tenant ids survive a
   move, and they are in the hash).
-- *Limits* (rule 18): `ZN_AUDIT_BODY_BYTES` (16,384, 1,024 to 1,048,576): a body over it refuses the action
+- *Limits* (rule 18): `ZN_AUDIT_BODY_BYTES` (131,072, 1,024 to 1,048,576): a body over it refuses the action
   with a code and rolls back, never truncated; every kind's inputs are bounded, and a test proves the largest
-  body of each kind fits under the default. The number of records is never capped.
-- *Metrics* (rule 20): `zn_audit_writes_total{kind}` (a fixed label set); verification breaks and anchors
-  written, from `zn audit verify` and `zn maintain`; never a tenant label.
+  body of each kind fits under the default. The number of records is never capped. The default is derived,
+  not picked (2026-12-25, #631): the next power of two above `ROLES_BODY_MAX`, the largest `user.roles` body
+  a valid write makes (an add and a remove of `ROLE_IDS_MAX` ids each, every id its own run at the largest
+  id, the longest `via` with every character past the Basic Multilingual Plane, the longest model and
+  user: 109,344 bytes, the body itself 108,780), so no valid user write is refused for its record (rule 18, data
+  never capped). `ROLE_IDS_MAX` is the record API's `MAX_IDS` (1,000), which zn-server holds at or below
+  it at build time, so raising one raises the default with it. Chosen over splitting a delta across
+  records: one write keeps one record per change, and 128 KiB is one body held at a time, far under the
+  table's 1 MiB ceiling. Before, such a delta answered `500 ZN-A563` under the default of 16,384.
+- *Metrics* (rule 20): `zn_audit_writes_total{kind}` (a fixed label set, every kind always present, the
+  pools summed; counted in zn-sql's wave once the record's `COMMIT` succeeded, see "As built (#618)" below);
+  verification breaks and anchors written, from `zn audit verify` and `zn maintain`; never a tenant label.
 - *Codes.* `ZN-A560`-`ZN-A579` (audit writes, a missing head, the body limit, a forward clock jump,
   verification breaks).
 - *As built (AUDIT-1 part 1)* (2026-12-23, branch `feat/audit-log`; part 2 brings zn-auth's admin writers,
@@ -10503,7 +10512,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
     256-character subject without a prefix; the kind says what it names), the canonical origins and uses
     in the detail, never the value. The record joins the sealed row's wave: 6 statements in 2 round trips
     (7.6 said 5 in 2). The largest record under the default secret limits (16 origins, 64 uses, a
-    128-byte name) is about 13 KB, under the default 16,384; an operator who raises `ZN_SECRET_ORIGINS`
+    128-byte name) is about 13 KB, under the default 131,072; an operator who raises `ZN_SECRET_ORIGINS`
     or `ZN_SECRET_USES` far enough must raise `ZN_AUDIT_BODY_BYTES` too, and a set over it is refused
     with `ZN-A563`, never cut.
   - *`zn secret delete`* (`secret.delete`, `Body::secret_delete`): the delete, the record and `COMMIT`
@@ -10746,9 +10755,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     the reason for the count raised is this record. No other pinned count moves (no case wrote a user record).
   - *Limits* (rule 18). A body over `ZN_AUDIT_BODY_BYTES` refuses the write (`500`, `ZN-A563` in the log,
     nothing commits), never cut. A role list is at most `MAX_IDS` (1,000) ids per list: a thousand
-    consecutive ids stay two numbers, a thousand scattered ids below a million fit the default 16,384 bytes,
-    and the largest delta (a thousand scattered ids at the largest id, added and removed) needs the setting
-    raised, under its ceiling of 1 MiB (tested).
+    consecutive ids stay two numbers, and the largest delta (a thousand scattered ids at the largest id,
+    added and removed, through the longest `via`) fits the default, which is sized for it (*Limits* above,
+    #631; tested at that delta with the default).
   - *Tests*: `crates/zn-sql/src/audit/tests.rs` (each body's exact bytes, refusals, the sizes above),
     `crates/zn-server/src/records/user_audit/tests.rs` (an unchanged marker notes nothing, every kind one
     append in order, refusals before anything is sent), `crates/zn-server/tests/audit_users.rs` (a create with
@@ -10762,7 +10771,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
     the draw first, the split past 64, each failure answered for its statement: the draw's `409`, a refused
     record's `500`, the database's otherwise); a schedule writing users needs no fixture of its own, as it
     writes through the same writer.
-  - *Not here*: `session.revoke` still waits for a caller of `revoke_sessions`.
+  - *Not here*: `session.revoke` still waits for a caller of `revoke_sessions` (written by
+    `revoke_sessions` itself since #618, below).
   - Design toolkit (rule 21): consistency (each record commits with its write, in the same transaction);
     round trips (one statement more per record, none more per write up to 64 closing statements, one per
     full wave past them); locking (the audit head's row lock,
@@ -10792,6 +10802,43 @@ writers during a verify cause none; a rewritten tail fails `--anchor`; the hash 
 session time zone and date style; a body canary per kind never appears; an unreadable audit answers like a
 missing record; the backfill keeps every release and makes its old partitions; each action's statement budget
 restated and exact; a page of 1 and of 100 records read with the same count.
+
+- *As built (#631, #618)* (2026-12-25, branch `fix/audit-631-618`).
+  - *The body limit's default* (#631): see *Limits* above. `ROLE_IDS_MAX` and `ROLES_BODY_MAX` are zn-sql
+    `audit` constants; zn-server's record API asserts `MAX_IDS <= ROLE_IDS_MAX` at build time, so a larger
+    list cannot ship without the default growing with it. Tests: `the_largest_roles_delta_fits_the_default_limit`
+    (`crates/zn-sql/src/audit/tests.rs`, the exact worst case at 108,780 bytes appends under the default and is
+    refused under the old 16,384) and the record API's own refusal test in
+    `crates/zn-server/src/records/user_audit/tests.rs`.
+  - *Counted where every record goes through* (#618). Every append is an `Item::Fixed` of a wave, built only by
+    `audit::append`, which marks it with its kind. The wave keeps the kinds of a wave that answered on its
+    transaction and adds them to the pool's counters only when that transaction's `COMMIT` succeeded: a wave
+    with `End::Commit`, `Tx::finish`, or `Tx::commit` after waves sent with `Db::open` and `Tx::send` (a
+    `COMMIT` answered but an answer that could not be decoded, `Outcome::Committed`, counts too). A failed
+    wave, a rollback, a dropped transaction or a lost `COMMIT` (`ZN-S329`, outcome unknown) counts none.
+    Chosen over an increment at each call site: the writers are in four crates (zn-auth, zn-secret,
+    zn-install, zn-server), and a new one cannot forget a counter it never has to call. `Db::audit_writes`
+    reads them (`AuditWriteStats`); zn-server's `metrics::AuditWrites` sums the request and job pools. No
+    statement, round trip or lock is added: a few atomics after the answer. A savepoint wraps only a write
+    run's locking read (section 2.3), never an append, so a rollback to a savepoint undoes no counted record.
+  - *`session.revoke`* (#618). `revoke_sessions` has no route or command calling it yet (7.9's administrator
+    route will), so its record is built into it now, and the first caller cannot forget it: `Auth::
+    revoke_sessions(tenant, user, by: &SetBy)` builds `Body::session_revoke` (about `<model>/<user>`, detail
+    `{"keys": false}`: it ends sessions only; the route that also revokes keys passes `true`) and appends it in
+    the epoch bump's own wave. Rule 17: the credential read, then one round trip holding `BEGIN`, the update,
+    a guard that the credential holds the new epoch (`Verdict::Missing`: a credential deleted since the read
+    rolls the record back with the update and answers `false`), the append and `COMMIT`: 7 statements in 2
+    round trips, where it was 5 statements in 4 (the read, `BEGIN`, the update, `COMMIT`, each waiting) with
+    no record. A user without a credential stops at the read (1 statement, 1 round trip) with no record; a
+    body refused before sending sends nothing (`ZN-A562`, `ZN-A563`); a record the log refuses (`ZN-A561`)
+    rolls the bump back, so every session stays live. Tests: `crates/zn-auth/tests/audit.rs`
+    `ending_sessions_commits_with_its_record` (the budgets, the records, the counts by kind, the refusals),
+    the body's bytes in `crates/zn-sql/src/audit/tests.rs`, the series in `crates/zn-server/tests/observe.rs`.
+  - Design toolkit (rule 21): consistency (a record counts only once committed; the revoke and its record
+    commit together); round trips (above: none added by the counter, two fewer for a revoke); limits (the
+    default sized from the write limits, a build-time assert ties them); locking (the audit head's lock stays
+    the revoke's last); cache (the user's principal is forgotten after the revoke, as before); idempotency,
+    queue, shard, replication: none.
 
 ### 7.8 Files: design (2026-12-20, lead under autopilot; built in its own pull requests)
 
@@ -12673,8 +12720,8 @@ server's start alike), so one block keeps each condition one code and the featur
   length the body grows by for one more id of the largest value an id can take (`i64::MAX`), both measured
   before the first transaction with the audit's own canonical encoder, so the page stays right whether 7.7's
   body writes an id as a number or as a string. Written as a bare number, `per_id` is 20 bytes (19 digits and a
-  comma), and with a fixed part of a few hundred bytes that is about 800 entries at the default 16,384 bytes
-  (1,000 such ids are about 20 KB, over the limit) and about 40 at the minimum 1,024; a
+  comma), and with a fixed part of a few hundred bytes that is about 6,500 entries at the default 131,072
+  bytes (16,384 before #631) and about 40 at the minimum 1,024; a
   body that cannot hold even one id refuses the command before anything is written, with 7.7's code. Chosen over
   a count and a hash of the ids because the record must say which tenants changed, and no other table keeps a
   removed entry.
@@ -16705,7 +16752,21 @@ counts, the measured contention, the names of the functions and settings it adde
   its `r{i}` itself, and one that draws several reads one materialized CTE that joins their rows by id (`s{u}`,
   `FULL JOIN ... USING (id)`, which the planner can only hash or merge, never loop); either way the update probes
   the table's key once per record. A grouped source (`GROUP BY id`) made the planner scan the table once per
-  record (499,500 rows removed at 1,000 ids); `zn-sql/tests/sequence.rs` holds the plan at 1,000 ids. Riding in the insert and the
+  record (499,500 rows removed at 1,000 ids); `zn-sql/tests/sequence.rs` holds the plan at 1,000 ids. Matching
+  each record to its counter is no join either (#615, 2026-12-25): `r{i}` joined `k{i}`, `g` and `c`, and the
+  counter upsert's `DO UPDATE` read `g` in a correlated subquery once per conflicting counter, so with a series per
+  record (a scope per customer in a bulk import) both looped ids times series. Each record's window now carries its
+  series' size (`count(*) OVER` the series, beside `row_number()`), and the upsert and the records look their
+  series up in a `jsonb` map built once from the series' key (`gm` from `g`: `[kept, n]`; `cm` from the upsert's
+  rows: `next`), read through an uncorrelated scalar subquery that runs once. The key is the text of
+  `[model, field, scope, period]`; equal keys print the same text, since a scope holds only `int8` and `text`
+  values. A conflicting counter's `drawn_at` is `COALESCE(EXCLUDED.drawn_at, drawn_at)`, the same value as before.
+  Still one statement (rule 17). Measured as `EXPLAIN ANALYZE` of 1,000 records over 1,000 series (a company
+  each, monthly reset) as `zn_app`, debug build, dev Postgres 18, beside 1,000,000 other rows, analysed: new
+  counters 1,090 ms before and 48 ms after, counters that exist 1,422 ms and 62 ms; the worst join removed 999,000
+  rows before, none after, and no statement part is read more than once (it was 1,000 times). The system review's
+  measure on its own database was 15.1 s and 16.7 s, and a 1,000-order confirm answered `503 ZN-H453`.
+  `a_draw_over_a_thousand_series_matches_each_record_once` holds the plan and the numbers. Riding in the insert and the
   parents' `FOR KEY SHARE` come with the wave-composed create, which can order the draw after every lock. Budgets:
   `crates/zn-server/tests/roundtrips.rs` counts the confirm (one statement more, no round trip more) and runs the
   order's create and update under the example's numbered `number`, at the plain field's counts (a create of an order

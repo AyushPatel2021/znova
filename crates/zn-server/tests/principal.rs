@@ -617,7 +617,7 @@ fn the_joined_read_refuses_ended_expired_and_foreign_sessions() -> Result {
             .await?
             .map_err(|e| e.to_string())?;
         assert_eq!(me(&mia).await?.0, StatusCode::OK);
-        assert!(auth.revoke_sessions(s.acme, 3).await?);
+        assert!(auth.revoke_sessions(s.acme, 3, &common::by()?).await?);
         let (status, body) = me(&mia).await?;
         assert_eq!((status, body["code"].clone()), refused, "revoked: {body}");
         let mia = sign_in(&s, "mia@example.org", "mia")
