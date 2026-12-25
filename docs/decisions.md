@@ -6818,6 +6818,39 @@ filestore; nothing else here needs them).
     already builds, no new index), round trips (one statement), bounded work (each branch reads at
     most the page; the branches are bounded by the operator's `ZN_KEYSET_SPLIT_BRANCHES`);
     caching, queues, partitioning and the rest do not apply (a read's plan, nothing stored).
+    *Binds and fixed terms* (#666): every branch writes the whole filter, so each value of it is
+    bound once for all arms and chain parts, `in` lists and row memberships included
+    (`Writer::array`, beside `Writer::value`): an armed page binds exactly what the plain read binds.
+    Bound per arm, a filter of 10,000 lists (the largest `ZN_FILTER_NODES`) read as seven arms
+    passed the wire's 65,535 parameters (`ZN-S306`) where the plain read answered. The shared values
+    are found in a map keyed by the cast, whether an array, and the text sent (every parameter goes
+    out as text, cast in the statement), so equal keys are equal binds and two spellings of one
+    value only miss a share; the linear scan it replaces grew with arms times values squared.
+    Measured (2026-12-25, release build of the renderer alone on the VM, load about 1, median of
+    three): 200 nodes in 9 arms 2.5 ms linear against 1.4 ms with the map; 10,000 nodes in 9 arms
+    2.36 s against 97 ms; 10,000 nodes in 61 arms (the largest `ZN_KEYSET_SPLIT_BRANCHES`) 16.3 s
+    against 606 ms; the plain read of 10,000 nodes 5.4 ms (what remains grows with arms times
+    nodes, the statement's own text). An arm's equality fixes its column, so an order term on that
+    column sorts nothing within the arm: `Model::arms` matches an arm's index against the order
+    without those terms, so a sole rule on an order term (`[state, -date]`, `state = open`) reads its
+    list index, which leaves its own column out of the order it holds.
+    *Node bound* (#666): every branch writes and plans the whole filter, so rendering and planning
+    grow with arms times filter nodes. Past `zn_sql::render::MAX_ARM_NODES` (8,192) the page reads
+    the filter whole (`render::arms_fit`, checked by the renderer and by the server before it
+    divides the keyset split), which gives the same rows: arms only change the plan's shape, so
+    nothing is refused or cut (rule 18). It is a constant, not a `ZN_` setting: a threshold between
+    two plan shapes that answer the same rows, never a protection limit that refuses or cuts, so
+    rule 18's operator settings do not apply. Measured (2026-12-25, release build, the arms fixture of
+    72,000 rows on the dev Postgres 18, best of three, `seller` arms beside `in` lists), render and
+    planning against the plain read: 9 arms of 31 nodes 0.2 + 3.4 ms against 0.04 + 1.1; 9 of 211
+    nodes 1.9 + 19 ms against 0.15 + 2.7; 9 of 1,811 nodes 18 + 155 ms against 1.1 + 18; 9 of 10,011
+    nodes 111 + 964 ms against 6.4 + 107; 61 of 263 nodes 13 + 114 ms against 0.2 + 3.6; 61 of 1,063
+    nodes 60 + 557 ms against 0.6 + 13. So about 1 µs of rendering and 10 µs of planning per arm and
+    node: at the bound about 90 ms, a tenth of the plain page the arms replace on the shape they are
+    for (974 to 1,416 ms in #652), while the default arms over the default filter size (9 of about
+    200 nodes) stay well inside it. A larger bound would let the planning cost of a big filter pass
+    the time the arms save; a smaller one would drop the arms where a filter of a few hundred nodes
+    still gains from them.
   - *Names*: `<table>__<columns>__px`, the columns joined by `__`, a descending one followed by
     `0desc` (`zn_schema::DESC_MARK`), a trailing ascending `id` left out (`demo_item__state__px`,
     `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds

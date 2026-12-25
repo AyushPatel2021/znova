@@ -1209,9 +1209,17 @@ async fn a_record_whose_series_the_counter_map_misses_is_refused() -> Result {
         })
     );
     assert_eq!(e.as_ref().map(DbError::code), Some("ZN-S353"));
-    drop(tx);
-    // Nothing moved: the counter holds 7 and the record has no number.
-    let row = owner
+    // The transaction cannot commit past the refusal (it rolls back, `25P02`); read on a connection
+    // opened after it, nothing moved: the counter holds 7 and the record has no number. With the
+    // record skipped instead (before #657), the draw answered and this commit kept the counter at 8.
+    let ended = tx.commit().await.err();
+    assert!(
+        matches!(&ended, Some(DbError::Query { sqlstate: Some(s), .. }) if s == "25P02"),
+        "{ended:?}"
+    );
+    drop(owner);
+    let fresh = raw(t.owner_url()).await?;
+    let row = fresh
         .query_one(
             "SELECT (SELECT next FROM zn_sequence_counter WHERE tenant_id = 1 AND model = \
              'demo:7'), (SELECT code FROM seq_doc WHERE tenant_id = 1 AND id = $1)",
