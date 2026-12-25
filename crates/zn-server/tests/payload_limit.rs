@@ -1,6 +1,5 @@
 //! `ZN_JOBS_PAYLOAD_BYTES` is applied at a server's start (docs/decisions.md 2.3 "Size bounds", #472).
-//! The limit is one value per process and every start sets it, so this test has a binary of its own:
-//! beside other servers, one started with the default would put it back.
+//! The limit is set once per process, so this test has a binary of its own.
 
 mod common;
 
