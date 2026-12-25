@@ -127,8 +127,11 @@ fn tree_rows() -> BTreeSet<(i64, i64)> {
     BTreeSet::from([(0, 1), (1, 10), (1, 11), (2, 1000), (2, 1001)])
 }
 
+/// A shape's name, its walk and the `(tag, id)` rows it reaches.
+type Shape = (&'static str, Reach, BTreeSet<(i64, i64)>);
+
 /// Every shape with what it reaches.
-fn shapes() -> [(&'static str, Reach, BTreeSet<(i64, i64)>); 3] {
+fn shapes() -> [Shape; 3] {
     [
         ("cycle", reach(), expected()),
         ("diamond", diamond(), diamond_rows()),
