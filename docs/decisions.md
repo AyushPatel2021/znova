@@ -18,7 +18,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
-  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout.
+  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout, and the VK1 build contract (views' root declarations in the manifest, the view types registry, what a model offers, `ZN-E517`-`ZN-E519`).
   - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
@@ -49,7 +49,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.24 Templates and PDF reports: one template language for mail bodies, report layouts and partials (allowed HTML elements, `z-` elements, a closed expression grammar checked by an allowlist over its syntax tree in `zn-template`), one evaluator with HTML, text and layout writers that escape by kind, reads as the caller in one statement with pages for large sets, the recipient's language and the brand capability, Typst kept as the engine inside `zn-pdf-worker` only (no network, no files, limits, parts), report runs as jobs, tenant overrides as patches, the compiled template cache.
   - 7.25 Usage metering: daily rows per tenant, meter and key in a monthly partitioned table, AI and mail counts in the wave that commits the work, API calls and active users summed in memory and flushed each minute with a per-process sequence (a stated crash-loss bound, never a double count, a failing tenant isolated), user counts per kind (internal, portal), storage measured by a daily job, the tenant admin's route, `zn usage export` of closed days for outside billing, quotas later.
   - 7.26 Demo data and volume generators: demo files in the shipped format loaded by the executor in pages of two round trips into tenants with a demo mark only (set at create, on a dev database, or on an explicit request with a reason), removal that keeps what real records point at, declared seeded recipes per model run by `zn generate` from scenario files on dev databases only, bulk inserts through `zn-sql`, clearly fake personal data, the build plan.
-- 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, scale, trusted proxies.
+- 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, writes per principal, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
 - 11. Open items: what is still undecided and what settles each.
@@ -2946,7 +2946,9 @@ only wake a worker sooner.
     vacuumed like any other; the live row is never changed). The write runs as before; the finish, the last item before
     `End::Commit` (`Tx::finish`), stores the answer on the claimed row and calls `zn_guard` (`ZNV01`) when
     it matches no row, so a key never commits without its answer. A failed write rolls its claim back:
-    only committed outcomes replay, a retry after a `4xx` runs again.
+    only committed outcomes replay, a retry after a `4xx` runs again. The write allowance's token is taken before all
+    of it (section 8 "Writes per principal"): a write refused `429 ZN-H443` claims nothing, and its retry with
+    the same key claims or replays as usual.
   - *What is stored.* A pointer, never field values (rule 11): a create's `{model, id, made}` with
     `made` the names of the `children` fields it gave (bounded by the model, never by the data: a create
     of any size is never refused for its key, data is never capped), an update's `{model, id}`, nothing
@@ -5811,7 +5813,8 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   reads only the fields the main view shows.
 - **Part kinds from modules.** The view types registry (4 "Registries") accepts part kinds a module declares, with
   their component and their read. The mail module declares two through its discussion capability: `timeline`
-  (messages, tracked changes and notes, read by the capability's timeline read) and `activities`. The framework
+  (messages, tracked changes and notes, read by the capability's timeline read) and `activities` (ids
+  `mail:timeline` and `mail:activities`, so they never clash with 4.2's `timeline` main view: 4.2 part 11.4). The framework
   ships insights, preview and assistant and names no module's kind (rule 5); a screen offers a module's part kind
   only on the models that kind applies to (for the discussion kinds, the models that declare the capability).
 - A screen offers every part view of its model that its modules can see (4 "Visibility"). When a kind has several
@@ -6261,7 +6264,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
   length bound, with a code, never a silent cut, so a client that does not prune cannot grow
   it. Past that, the move to one row per screen of 4.1 part 2 applies.
 - As built (#607): the contract is `modules/base/lib/layout.ts`, a plain lib file the client imports too. `panes` maps
-  a screen key (the main view's name, `<module>:<name>`, at most 128 characters) to an entry of at most four keys:
+  a screen key (the main view's name, `<module>:<name>`, at most 128 characters; 134 once part 11's contract pull
+  request raises it, so a generated view's id fits) to an entry of at most four keys:
   `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
   characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
   term; at most `SORT_TERMS_PER_SCREEN` 256, the largest `ZN_ORDER_TERMS` can be set to, and no field twice; base
@@ -6297,7 +6301,7 @@ lists what the backend has and what is missing, each piece to get its own issue.
   grouping with `ZN-H421`), related lists, writes with the version check; the layout store contract's widths
   and per-device presentation with `DEVICES_PER_SCREEN` and the preference write's refusal (part 8, #607).
 - Missing, each its own issue: views in the manifest at all (the `views/` folder joins the build when views exist,
-  with the view types registry and its kinds); date buckets on the group route's terms; the grouped records read
+  with the view types registry and its kinds; VK1, its build contract in part 11); date buckets on the group route's terms; the grouped records read
   (part 3); the timeline and calendar window condition with its declared-path index; the month calendar's day groups
   (part 3's read, nothing more); the pie's order by a measure and `others` fold on the group route; the pivot's
   grouping sets with totals and its two-axis page; the axis on a group term; the aggregate limits of 4.1 part 5
@@ -6316,7 +6320,8 @@ Switching kinds brings back each kind's own setup without a saved view: a calend
 a chart in its type with its measures, a timeline at its zoom, a pivot with its measures, and a screen in the view the
 user last picked (4.3 part 6). All of it is kept in the user's layout (4.1 part 2, part 8 above) beside the columns
 and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are reserved for `zn check` in
-`docs/error-codes.md` (`ZN-E515` and `ZN-E516` named); the layout's write needs no new code.
+`docs/error-codes.md` (`ZN-E515` and `ZN-E516` named here, `ZN-E517`-`ZN-E519` by part 11); the layout's write needs
+no new code.
 
 - **Where it lives.** The layout keeps one entry per main view, keyed by the view's name (part 8), and a view has
   exactly one kind, so a kind's state is a key of its view's entry: two views of one kind keep two setups, and
@@ -6429,6 +6434,391 @@ and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are 
   new route or placement); message queue, pub/sub, stream processing and WebSockets (nothing asynchronous); circuit
   breaker (no outbound call); search index, object storage, Bloom filter, NoSQL, CAP, replication and leader election
   (no new store).
+
+**11. VK1 build contract: views in the manifest and the view types registry** (lead under autopilot, 2026-12-25,
+#600).
+
+What issue #600 builds, fixed so a TypeScript builder and a Rust builder work from it without design questions. It
+builds on 4 "Views are Vue single files" (zn-build parses each `.vue` file with Vue's compiler; the root names the
+kind), 4 "Registries" (typed and versioned), 4 "Visibility", part 1 (the kinds; a model offers exactly the kinds its
+code defines), part 2 (the grouping and its terms), part 3 (a board's and a timeline's sizes), 4.1 part 1 (part kinds
+from modules), 4.3 part 4 (bounds on declarations), 7.24 part 3 (template files read by the build, the precedent) and
+section 5 (release N works against schema N-1), and re-decides none of them. It names `ZN-E517`-`ZN-E519`, reserved
+by part 10. Nothing here is built.
+
+- **What VK1 holds, and what it leaves.** VK1 puts each view's root declaration in the manifest: its id, kind,
+  model, label, default grouping and kind keys (11.2). It does not write the template tree (the root's children) yet:
+  that comes with the views pipeline and its readers (the tree checks of 4 "Views": fields, widgets, actions and
+  patch targets; patches; the client compile and the open item "Compiled client per module set"), as one more
+  optional key, `template`, under 11.3's rule for new keys. Also not in VK1: a view's default order and filter
+  (#642), part 10's `mode`, `zoom`, `type` and measures (#627 build step 1, `ZN-E515`, `ZN-E516`), the
+  declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
+  5) and the part kinds (4.1 steps 2 and 3). Reason: one manifest change now for every root key already decided,
+  and the tree once something reads it, so its shape is designed against its readers. The views pipeline has no
+  issue yet; the lead files it.
+
+**11.1 The files and the parse.**
+
+- `views/` holds `<name>.vue` files, one view each, `<name>` `snake_case` of at most 63 bytes (4 "Names"), and
+  beside a view its `<name>.ts` and `<name>.css` (rule 3's large script and style; how they join their file is the
+  views pipeline's). Nothing else: a nested folder, another file, a sibling without its `.vue`, a link, or `views`
+  not being a folder is `ZN-E519`, checked on the real folder (the precedent of `ZN-M038` for `models/`). A name
+  equal to a generated view's name (11.4) may run to 70 bytes, a 63-byte entity and `_search`, so the owner can
+  always write that view. At most `MAX_VIEWS` (512) views in one module. Reason: every view of the module set is
+  held in the registry's memory and walked by `offered` and the screen index at each load, so the count stays
+  bounded and linear; 512 is four views for each of 128 models, above any module planned, and a module that needs
+  more splits in two, as 4.3 part 4 asks of apps.
+- The build's parent process reads them from the real module folder, never from the sandbox's copy, as it reads
+  template files (7.24 part 3): each a regular file of valid UTF-8 with no byte order mark, at most `MAX_VIEW_BYTES`
+  (256 KiB, the value of `MAX_TEMPLATE_BYTES`). Definition code never sees them. They are in the copy and in the
+  build cache's tree hash like every file, so a changed view rebuilds its module, and `ZN_BUILD_COPY_BYTES` bounds
+  the folder as today.
+- The parse is Vue's own template parser, `@vue/compiler-dom` (4 "Views" decided Vue's compiler; this is its
+  template parser alone, without the script and style compilers), added by the TypeScript pull request with its
+  `DEPENDENCIES.md` row, pinned exactly to the version the client will use, under decisions 10's dated exception
+  while Vue 3.6 is a release candidate. It brings six packages with it (`@vue/compiler-core`, `@vue/shared`,
+  `@babel/parser`, `entities`, `estree-walker`, `source-map-js`, read on the registry for 3.6.0-rc.21); the row
+  names each with its licence (MIT, BSD-2-Clause or BSD-3-Clause, each checked against decisions 10's allowlist)
+  and counts all seven against the resolved dependency budget (decisions 10 "Register"). It is called as `parse(text, {parseMode: "sfc", comments: false,
+  prefixIdentifiers: false})`, only from `packages/sdk/src/view-parse.ts`, which exports our own types and no Vue
+  type (decisions 10's wrapper rule, for TypeScript); a `check_repo.py` gate refuses, in any other file, an import
+  of `@vue/` and of `vue` or `vue/` (the `vue` package re-exports the compilers), with an allowlist entry and its
+  reason, self-tested; the client and the Vite plugin add their own entries when they land. `prefixIdentifiers: false` keeps every expression
+  as text, so no expression parser runs. A parser error is `ZN-E519` with its line. The build cache's tool hash
+  adds the `package.json` hash and real path of every package of the parser's resolved closure (the seven above),
+  as it does for TypeScript, so a new version of any of them (a lockfile bump of `entities`, which decodes the
+  template's entities, included) rebuilds every module. Reason for Vue's parser over a scanner of ours: the root and its attributes must be read exactly as
+  Vue will compile them; a second reader of the same text is a parse differential, where what is checked is not
+  what runs.
+- A file's blocks: exactly one `<template>` with no attribute (no `lang`, no `src`), at most one `<script setup
+  lang="ts">` (those two attributes exactly), at most one `<style scoped>` (that attribute exactly), and no other
+  block (no plain `<script>`, no custom block); else `ZN-E519`. The template block holds exactly one element, the
+  root, besides whitespace.
+- Inside the template, at VK1, the build walks the tree only for its bounds and rule 3: at most `MAX_VIEW_NODES`
+  (10,000) nodes and a depth of `MAX_VIEW_DEPTH` (32), the template language's values (7.24, `MAX_TEMPLATE_NODES`
+  and `MAX_TEMPLATE_DEPTH`). It refuses (`ZN-E519`, with the line) what `tools/guard.sh` refuses in the repository's
+  own `.vue` files: `v-html`, a static `style` attribute, a static attribute whose name is `on` followed by a letter
+  (any case), and a binding of `innerHTML` (`:innerHTML`, `v-bind:inner-html`, `.innerHTML`, any case, with or
+  without `-`). It also refuses three forms the guard does not catch today: a binding whose static argument is
+  `on` followed by a letter, in any case (`:onclick`, `v-bind:onClick`, `.onclick`), since Vue's DOM runtime sets a
+  native `on` key given a string as an attribute, an inline handler (listeners use `@` or `v-on`); a `v-bind` with
+  no argument (`v-bind="obj"`); and a `v-bind` with a dynamic argument (`:[name]`), since either of the last two
+  can set `innerHTML` or an `on` key at run time. The guard gains the three as text patterns with self-tests,
+  anchored to an attribute inside a tag (`<[a-z][^>]*\s(:|v-bind:|\.)on[a-z]`, `<[a-z][^>]*\sv-bind\s*=` and
+  `<[a-z][^>]*\s(:|v-bind:)\[`, any case where it applies) or to an attribute on its own line, Vue's usual layout
+  (`^\s*(:|v-bind:|\.)on[a-z][\w-]*\s*=`, `^\s*v-bind\s*=` and `^\s*(:|v-bind:)\[`; the first needs the `=`, and all three apply only
+  between `<template>` and `</template>`, so script lines such as `  .once(...)` or `  .onerror = ...` are never
+  read as attributes), with a self-test of each in the one-attribute-per-line layout and one with `  .once(handler)`
+  and `  .onerror = f` script lines that must pass, so script code such as `a ? b :[c]` never matches (a script line that would start
+  `:[` is written with a space after the colon);
+  the last two apply to `.vue` files under `modules/` and `spec/` only, where module views live, because core
+  components may forward props with `v-bind="forwarded"`, the idiom of Reka UI, which decisions 10 allows inside
+  core components. Reason: a module from outside never brings the client a form the repository refuses. The full
+  element and attribute policy over the tree stays the views pipeline's.
+
+**11.2 The root.**
+
+- Its tag names the kind. `<kind-view>` is a framework kind, `kind` matching `[a-z][a-z0-9]*` (`<board-view>` is
+  `board`); `<module-name-view>` is a kind a module declares, module and name each matching `[a-z][a-z0-9_]*`
+  (`<mail-timeline-view>` is `mail:timeline`). Module names hold no `-`, so the first `-` splits a module kind and
+  the two forms never overlap. The tag is lowercase as written. The build writes the kind and holds no list of
+  kinds: whether a kind exists is `zn check`'s (`ZN-E517`). A root `<patch>` is a view patch (4 "Views"), not
+  built at VK1: `ZN-M053`, whose row widens to say so. Any other root is `ZN-E519`.
+- The root's attributes are static (`name="value"`); a binding (`:x`, `v-bind`), a directive or an event on the
+  root is `ZN-E519`, because the root is a declaration the build reads, not markup. Each at most once:
+  - `model`, required: a model id, `<module>:<entity>`.
+  - `name`, optional: when written it equals the file's name (`ZN-E519` otherwise). The view's id is
+    `<module>:<file name>`: at most 127 bytes (a 63-byte module name and a 63-byte view name), 134 for a generated
+    view's id and a written view of that name (11.4). The layout's `SCREEN_KEY_MAX` (part 8) is 128 today, so the
+    contract pull request raises it to 134 (11.7). Reason: one name per view, found from its file, as
+    `models/<entity>.ts` is.
+  - `label`, optional: what the kind switcher shows when a model offers several views of one kind (part 1); not
+    blank (`ZN-E119`). Without it the client shows the view's name. Its catalogue key is `view.<id>.label`
+    (`view.sales:order_board.label`), beside 7.20 part 9's keys for menu and view strings.
+  - `group-by`, optional: the default grouping (part 2), grammar below.
+  - The kind keys: `page`, `columns`, `lanes`, `lane-page` and `rows`, each a decimal integer from 1 to
+    `MAX_VIEW_PAGE` (10,000, defined as `zn_sql::render::MAX_LIMIT`, the renderer's bound that zn-server's
+    `PAGE_MAX` is also defined as) with no sign and no leading zero; `start` and `end`, each a field name. The registry
+    says which kind takes which (11.4); a malformed value is `ZN-E517`.
+  - Any other attribute is `ZN-E519`.
+- The `group-by` grammar: `terms`, optionally followed by `|` and more `terms`. `terms` is a list of `term`
+  separated by `,`. Spaces are allowed around `,` and `|` and at the start and end of the value, never inside a
+  term (`start : month` is refused). A `term` is `field` or `field:bucket`: `field` a field
+  name of the view's model (`[a-z][a-z0-9_]*`, never a path, since the group route groups by the model's own
+  fields) and `bucket` one of `day`, `week`, `month`, `quarter`, `year` (4.1 part 1). The terms after `|` are a
+  pivot's column terms (`"axis": "columns"`); the terms before it are its rows (no `axis`, rows when absent, part
+  2) and may be none (`group-by="| region"`); at most one `|`, and at least one term after it. At most
+  `MAX_GROUP_DEFAULT_TERMS` (8) terms in all, the default of `ZN_GROUP_TERMS` (the precedent of part 10's
+  `MEASURES_PER_SCREEN`); no term twice (the same field and bucket, whatever its axis; a field with two buckets is
+  two terms); an empty attribute is refused (leave it out). Each malformed form is `ZN-E518`. Reason for `|`: a
+  pivot's two axes are one grouping (part 2), and writing the axes apart keeps each axis's nesting order, which is
+  all the order of the list means for a pivot.
+- **Buckets and the axis wait for the group route.** Today the group route takes plain field names only; date
+  buckets on its terms are VK2 (#601) and the axis is VK6 (#605), both missing in part 9. Until each lands, a
+  default with a bucket, or with a `|`, is refused as not yet, `ZN-E518` at build and in `zn check`, the message
+  naming the issue that lifts it; VK2 and VK6 each lift their refusal in their own pull request, with its tests.
+  The grammar and the manifest's object form are fixed now, so lifting a refusal changes no manifest type; it still
+  changes what the registry load accepts, so it follows 11.3's rule for new keys and values (the lifting pull
+  request alone, its first use by modules on the module path later). Reason: a default the read refuses would fail
+  the first read of every screen of that view.
+
+**11.3 The manifest.**
+
+- `views` is a list sorted by id, placed after `patches` and before `logic` (which the build appends last), and
+  absent when empty, so a module without views writes a byte-identical manifest. One entry per view:
+
+  ```json
+  {"id": "sales:order_board", "kind": "board", "model": "sales:order", "label": "Pipeline",
+   "group_by": ["state", "salesperson"], "page": 10, "lanes": 5}
+  ```
+
+  `id`, `kind` and `model` are required; `label`, `group_by`, `page`, `columns`, `lanes`, `lane_page`, `rows`,
+  `start` and `end` are optional and written only when the author wrote them (the manifest holds what differs from
+  the default). `group_by` is the query model's `group_by` (part 2) as the read takes it, a field name for a plain
+  term and an object `{field, bucket?, axis?}` otherwise (`axis` only ever `columns`), so the client sends a view's
+  default as it stands (once VK2 and VK6 lift their refusals, 11.2). An object with neither `bucket` nor `axis`
+  (`{"field": "state"}`) is refused, so each term has one form and a manifest round trips byte for byte. Unknown
+  keys are refused, as everywhere in the manifest.
+- Rust: `crates/zn-engine/src/manifest/view.rs` holds `View`, `GroupTerm` (a name, or the object with the `Bucket`
+  and `Axis` enums) and the constants `MAX_VIEWS`, `MAX_VIEW_BYTES`, `MAX_VIEW_NODES`, `MAX_VIEW_DEPTH`,
+  `MAX_GROUP_DEFAULT_TERMS` and `MAX_VIEW_PAGE`; `Manifest.views` follows `patches`. A zn-server test keeps
+  `MAX_GROUP_DEFAULT_TERMS` equal to its `GROUP_TERMS`, the default of `ZN_GROUP_TERMS`. `kind` is a `String`, never an
+  enum, so an unknown kind reaches `zn check` as `ZN-E517` instead of failing to parse. TypeScript:
+  `packages/sdk/src/manifest.ts` mirrors it (`ViewJson`, `GroupTermJson`), and `packages/sdk/src/view-limits.ts`
+  copies the constants, compared with the Rust file by an SDK test (the `template-limits.ts` precedent).
+  `spec/manifest.schema.json` describes `views`, and `contract.rs` keeps the schema's view keys equal to the Rust
+  type's.
+- The format: `MANIFEST_FORMAT` stays 1. `views` is a new optional key, as `mails`, `reports` and `partials` were:
+  a manifest without it reads unchanged (the serde default), so nothing is upcast. A framework that does not know
+  `views` refuses a manifest holding it (unknown keys are refused): loudly, never ignoring a view.
+- **A new manifest key ships in installed modules only in a release after the release that reads it.** Release
+  N-1 runs against schema N during a rolling deploy (section 5), and its start reads the installed state's
+  manifests (`zn_install::fit`; `State` refuses unknown keys), so a module of release N that writes a key release
+  N-1 does not know would keep N-1's servers from serving. Once releases are cut, the reader and the writer go in
+  different releases, the writer's the later one. Until then the order of pull requests and the upgrade gate stand
+  in for it: the pull request that teaches the reader a key comes first and alone, and the modules on the module
+  path (`modules/`, the gate's fixture) use the key from a later pull request, which puts it in the fixture's `/2`
+  with that folder's version raised (5 "RO2 gate": every change to the fixture raises the version of each folder it
+  touches). `/2` is the folder the gate's check 3 meets: the old server serves the head's `/2` after the new
+  release's migrate, and only the new release serves `/3`. So a writer whose release before has no reader fails
+  check 3, and the rule needs no gate of its own. It holds for `views` now, and later for `template`, part 10's
+  keys and a screen's `views`. `spec/examples`, which the gate does not install, follow the same order, since
+  their writer comes after the reader.
+- **The same holds for a value an older release's check refuses.** `check/views.rs` runs in the registry load at
+  the server's start (11.5, `ZN-H432`), so release N-1 stops serving once release N's modules hold a value N-1
+  refuses, even under a key it knows: a bucket or a `|` in a default before VK2 or VK6, a view of a kind going from
+  reserved to built (`map`, VK9; `insights`, `preview` and `assistant` with 4.1). So VK2, VK6, VK9 and 4.1's steps
+  each lift their refusal in one pull request, alone, and modules on the module path use the value (the fixture's
+  `/2` first) only from a later pull request, and once releases are cut, a later release.
+- A disabled view: `module.disabled` takes `views/<name>.vue` (the place 5 "Disabled files" kept for it), its name
+  of the same grammar and length as a view's file name (up to 70 bytes for a generated view's name, 11.1). The
+  build does not parse it and writes no entry for it; `ZN-M041` and `ZN-E185` accept the form, and `ZN-E185`
+  refuses a manifest that still holds the disabled view's id. Nothing refers to a view at VK1; a screen's `views`
+  (4.3 step 5) brings `ZN-M042` and `ZN-E184` for references to a disabled view.
+- A module that gains views changes its manifest, so it raises its version (section 5, and the upgrade fixture's
+  rule). No table, column or index changes: `zn plan` of a module that only gains views has no step.
+
+**11.4 The view types registry.**
+
+- `crates/zn-engine/src/view_types.rs`: `ViewTypes`, a list of `ViewKind` entries built at registry load, the
+  framework's kinds and then the kinds modules declare (from 4.1 step 3, which designs the declaration's manifest
+  key). An entry holds `name` (`board`; a module's kind `<module>:<name>`), `version` (from 1), `place` (`records`:
+  the kinds a screen shows its records in and the kind switcher offers; `record`: the form; `search`; `part`: 4.1's
+  parts), `state` (`built`, or `reserved` with the step that builds it), `takes` (the kind keys it accepts),
+  `needs` (the keys it requires), `defaults` (a size's value when the view sets none), `axis` (whether a group term
+  may carry an axis) and `shown` (how many group terms the kind shows: none, all, the first two, the first one, or
+  the first one as colours; part 2). Names and entries are owned values, not a closed Rust enum, so a module's kind
+  is an entry like the framework's and no path that accepts a view matches over a fixed list of kinds. A module
+  declares only kinds named after itself (`ZN-E517` otherwise), so none takes a framework name or another module's.
+  So 4.1 part 1's discussion kinds are `mail:timeline` and `mail:activities` (roots `<mail-timeline-view>` and
+  `<mail-activities-view>`), and the mail timeline part never clashes with part 1's `timeline` kind of main view.
+- `version` is the kind's contract version, raised when its keys or their meaning change. The client's component
+  for a kind will state the version it implements, and the compiled client refuses a mismatch when it is built (the
+  views pipeline). At VK1 a golden test in `crates/zn-engine/tests/views.rs` holds each framework kind's name,
+  version, place, keys and defaults, so a kind cannot change without that test and its version moving in the same
+  diff, where the reviewer sees it.
+- The framework's kinds at VK1, in this order, which is also the kind switcher's order for `records` (4.3 part 4):
+
+  | Kind | Place | State | Takes (needs) | Defaults | Terms shown |
+  |---|---|---|---|---|---|
+  | `list` | records | built | `group_by` | | all |
+  | `board` | records | built | `group_by`, `page`, `columns`, `lanes`, `lane_page` | `page` 20, `columns` 20, `lanes` 10, `lane_page` 5 | the first two |
+  | `calendar` | records | built | `group_by`, `start` (needed), `end` | | the first, as colours |
+  | `timeline` | records | built | `group_by`, `start` (needed), `end`, `page`, `rows` | `page` 20, `rows` 20 | the first |
+  | `chart` | records | built | `group_by` | | all |
+  | `pivot` | records | built | `group_by`, with `axis` (from VK6) | | all |
+  | `map` | records | reserved: VK9 (part 7) | | | |
+  | `form` | record | built | | | none |
+  | `search` | search | built | | | none |
+  | `insights` | part | reserved: 4.1 build step 2 | | | |
+  | `preview` | part | reserved: 4.1 build step 3 | | | |
+  | `assistant` | part | reserved: 4.1 build step 3 | | | |
+
+  Built means a view of the kind is accepted into the manifest and the registry; each kind's read and client
+  are their own issues (VK2 to VK10). `label` is every kind's. A timeline's `rows` is its groups per group page, as
+  a board's `columns` (part 3: "a timeline view the same per row"); the word is chosen here. A size above the live
+  `ZN_PAGE_MAX` or `ZN_RELATED_PAGE_MAX` is fitted by the read with its continuation (part 3), never refused, so
+  `MAX_VIEW_PAGE` is the largest either setting can be (10,000) and `zn check` reads no operator setting.
+- The registry stores the views (`Registry::views`, `Registry::view(id)`, each with its origin, as reports are)
+  and, per model, **what the model offers** (`Registry::offered(model)`), built once at load in time linear in the
+  views: its `records` views in the kind order above and by name within a kind (4.3 part 4; a module's kinds after
+  the framework's, by id), and its `record` and `search` views by name; two views of one name from two modules
+  follow their module's name. Each list holds every view of the module set for that model, which is what a screen
+  without `views` offers (4.3 part 4). A model offers exactly the kinds its views define (part 1), and generated
+  views fill only what a model would otherwise lack: a model with no `record` view gets a generated form, with no
+  `search` view a generated search view, and with no `records` view at all a generated list. A model with only a
+  board offers the board and no other kind to switch to. This refines 4 "Views" and part 1 ("Nothing is generated
+  beyond the list, form and search views a model without views gets"), which spoke only of a model with no view at
+  all: a generated view is decided per place, not for the whole model. Reason: every model needs a form to open a
+  record and a search bar to filter, whatever kinds it shows its records in, while a list is generated only when
+  nothing shows the records, so the kind switcher still offers exactly the kinds the code defines. A generated view's id is `<owner
+  module>:<entity>_list`, `_form` or `_search` (the model's own module and entity), so a layout entry keyed by it
+  (part 8) stays when the owner later writes that view itself. So a view named like that for a model of its own
+  module must be a view of that model and of that kind (`ZN-E519`); otherwise a generated view and a written one
+  could share an id.
+
+**11.5 `zn check`.** `crates/zn-engine/src/check/views.rs`, appended at the end of `check::run`, so the registry
+load at install and at the server's start refuses the same (`ZN-H432` at start).
+
+- `ZN-E517`: the view's kind is not in the registry, is reserved (the message names the step that builds it), or
+  is a module's kind before 4.1 build step 3; the view sets a key its kind does not take or lacks one it needs; or a
+  kind key's value is malformed: a size outside 1 to 10,000, a `start` or `end` that is not a stored `date` or
+  `datetime` field of the model visible to the view's module or that is secret or sensitive, an `end` of another
+  field kind than `start`, or `end` the same field as `start`. Pointer: `/views/<i>/kind` or the key. A view with
+  an unknown or reserved kind gets no other finding. Once part 10's keys land (`mode`, `zoom`, `type`), a key of
+  theirs on any root is `ZN-E515` as its row says, on the wrong kind included; `ZN-E517` never reports them.
+- `ZN-E518`: the default grouping has more than 8 terms, a term twice, a term on a field that cannot be grouped,
+  a bucket or an axis before VK2 or VK6 lifts it (11.2), and after that a bucket on a field that is neither `date`
+  nor `datetime` or an `axis` on a kind that takes none. Groupable is the
+  group route's own rule, one predicate in zn-engine (`compile::group::term`, moved out of zn-server's
+  `records/group.rs`, which then calls it): a field of the model with a column (not `children`, not `ref_many`, not
+  a computed field without storage), not `json` or `file`, not secret and not sensitive; for `zn check` it must also
+  be visible to the view's module (4 "Visibility": its owner's fields, and the extensions of that module or of its
+  direct dependencies). Reason for one predicate: with buckets and the axis held back until the route takes them,
+  a default the check accepts is one the route accepts, now and after either changes. Reading every target of a `ref` term is the caller's right, checked by the read
+  (`ZN-H421`). Pointer: `/views/<i>/group_by/<j>`.
+- `ZN-E519`: the view itself: its file or its folder (11.1, raised by the build), its root (11.2), a model that
+  does not exist or is not visible to its module (4 "Visibility"; the model of a disabled file does not exist), a
+  generated view's name used for another model or kind (11.4), the tree's bounds and rule 3's forms (raised by the
+  build at VK1, and by `zn check` too once the tree is in the manifest).
+- The build raises these codes for what it sees (the file and the syntax), `zn check` for what needs the
+  installation (kinds, fields, visibility). The manifest is untrusted, so `zn check` checks again every bound that
+  reaches it: the shape by serde, and the counts, ranges and repeats by code.
+- `zn-cli`'s `locate.rs` maps `/views/<i>/...` to `views/<name>.vue` and the line of the root attribute the pointer
+  names (written form: `group_by` is `group-by`, `lane_page` is `lane-page`), else the root's line.
+- Defaults the read later refuses: if the operator sets `ZN_GROUP_TERMS` (1 to 256) below a view's default, the
+  read answers that default with `400 ZN-H412`, and a default on a `ref` whose every target the user cannot read is
+  answered `403 ZN-H421`. In both the client reads the screen with no grouping and marks the default as not
+  applied, as part 10 treats a stale stored set, so neither breaks a screen.
+
+**11.6 Traces.**
+
+1. A list and a form. `spec/examples/sales/views/order_list.vue` is `<template><list-view model="sales:order">`
+   with a few `<field name="...">` children, and `order_form.vue` has the root `<form-view model="sales:order"
+   name="order_form">`. The build lists `views/` (two `.vue` files, no siblings), reads each (UTF-8, under
+   256 KiB) and parses it: one template block holding one root; `list-view` is the kind `list`; `model` is well
+   formed; `order_list` has no `name`, so its id is `sales:order_list`, and `order_form`'s `name` equals its file's.
+   The walk counts a few nodes at depth 2 and finds no refused form. The manifest gains, before `logic`, `"views":
+   [{"id": "sales:order_form", "kind": "form", "model": "sales:order"}, {"id": "sales:order_list", "kind": "list",
+   "model": "sales:order"}]`. `zn check`: both kinds are built and neither view sets a key; `sales:order` is the
+   module's own; `order_list` and `order_form` are generated names of `sales:order`, and the kinds match. So
+   `offered("sales:order")` holds the records `[sales:order_list]`, the form `[sales:order_form]` and the generated
+   search `sales:order_search`; `sales:order_line`, with no view, offers the generated `sales:order_line_list`,
+   `_form` and `_search`.
+2. A board with a default grouping. `order_board.vue` has the root `<board-view model="sales:order"
+   label="Pipeline" group-by="state, salesperson" page="10" lanes="5">` and three `<field>` children. The build
+   reads the kind `board`, parses `group-by` into two plain terms and the sizes into 10 and 5, and writes `{"id":
+   "sales:order_board", "kind": "board", "model": "sales:order", "label": "Pipeline", "group_by": ["state",
+   "salesperson"], "page": 10, "lanes": 5}`. `zn check`: `board` takes `group_by`, `page` and `lanes`; two terms,
+   none twice, no axis; `state` is a stored `enum` and `salesperson` a stored `ref` to `base:user`, neither secret
+   nor sensitive, both of the module's own model: both groupable. The registry gives the sizes left unset, `columns`
+   20 and `lane_page` 5. `offered("sales:order")` now holds the records `[sales:order_list, sales:order_board]`, list
+   first. Once the board's client is built it opens with part 3's lanes read over `group_by: ["state",
+   "salesperson"]`: 5 lanes a lane page and 5 cards a cell; a user who removes the second term gets 10 cards a
+   column.
+3. Refusals. `<bord-view model="sales:order">`: the build writes the kind `bord` (the tag has the framework form),
+   and `zn check` answers `ZN-E517` at `/views/<i>/kind`, no view kind `bord`, with the built kinds in the fix and
+   the root's line of its file. `group-by="lines"`: `ZN-E518` at `/views/<i>/group_by/0`, since `lines` is a
+   `children` field with no column. `group-by="state | salesperson"` on a board: `ZN-E518`, an axis on a kind that
+   takes none (before VK6 the `|` is refused as not yet, whatever the kind). `group-by="customer.country"`: the build's `ZN-E518`, since a term names a field of the view's
+   model, never a path. `group-by="quoted_on:month"`: the build's `ZN-E518`, not yet, lifted by VK2 (#601).
+   `page="0"` or `page="05"`: the build's `ZN-E517`.
+
+**11.7 Pull requests.** The contract first and alone, then the TypeScript half, then the Rust half. The Rust half
+may be built beside the TypeScript half once the contract is merged, but merges after it, because the TypeScript
+half writes the `ZN-E517`-`ZN-E519` rows and the Rust half's `contract.rs` run checks the examples' views.
+
+1. **Contract** (a Rust builder): `manifest/view.rs` and `Manifest.views`; `spec/manifest.schema.json`;
+   `packages/sdk/src/manifest.ts` and `view-limits.ts` with its comparing test; `ZN-E185` accepting
+   `views/<name>.vue`; `docs/structure.md`; the reserved paragraph of `docs/error-codes.md` naming `ZN-E517`-`ZN-E519`
+   as 11.5 does (left to this pull request because that file is compiled in, so a change to it compiles and lints
+   most crates on push); the base contract change of 11.2: `SCREEN_KEY_MAX` 128 to 134 in
+   `modules/base/lib/layout.ts`, base's minor version raised, the `panes` help text and part 8's "as built"
+   paragraph, `layout.test.ts` at the edge (134 passes, 135 is refused; the check only widens, so no stored value
+   turns invalid); the zn-engine entry of `docs/structure.md` for `manifest/view.rs` and the code map rerun. Tests: a manifest with every view key round trips byte for byte; a
+   manifest without `views` reads and writes unchanged; an unknown key in a view, an unknown bucket and an `axis` of
+   `rows` written out fail to parse; a group term as a name and as an object; the schema parity in `contract.rs`;
+   `ZN-E185` with a disabled view, listed, and still in `views`; an object term with neither `bucket` nor `axis`
+   refused. It touches zn-engine, so the upgrade gate runs and must show no change.
+2. **TypeScript half** (a TypeScript builder): `view-parse.ts` (the only importer of Vue), `view-files.ts` (the
+   folder, the blocks, the root, the grammar, and `withViews`, called in `build.ts` `finish` after
+   `withTemplateFiles`), the codes in `errors.ts`, `ZN-M041` in `disabled.ts` and `load.ts`, the tool hash in
+   `stamp.ts`, `package.json`, `pnpm-lock.yaml`, `DEPENDENCIES.md`, the `check_repo.py` import gate and the guard's
+   three patterns with their self-tests, with CLAUDE.md's gate list and `docs/structure.md` section 8 "Gates in
+   detail" for both; `spec/examples/sales/views/` (`order_list`, `order_form`, `order_board` as
+   traced, and `order_calendar` with `start="quoted_on"`) with the rebuilt dist and a raised version; the upgrade
+   fixture's `views/entry_board.vue` (`group-by="kind"`) in the head's `/2`, raised from 0.2.2 to 0.2.3, the folder
+   check 3's old server serves, so the gate proves the release before (which reads `views` since the contract)
+   serves with views installed, and kept in `/3`, raised from 0.3.2 to 0.3.3, each with its rebuilt dist; the rows
+   of `ZN-E517`-`ZN-E519`, naming both raisers, the SDK and `zn check`, and the widened rows of `ZN-M041` and
+   `ZN-M053`; `docs/structure.md` section 3 and the SDK's entry, and the code map rerun. Tests, in `packages/sdk/test/views.test.ts`: each
+   refusal with its code and line; each bound on both sides of its edge (a 256 KiB file passes and one byte more is
+   refused; 10,000 nodes and a depth of 32 pass and one more is refused; 512 views pass and 513 are refused; 8 terms
+   pass and 9 are refused; sizes 1 and 10,000 pass, and 0, 10,001, `+5` and `05` are refused); the grammar's
+   accepted and refused forms (spaces at the ends and around `,` and `|` accepted, inside a term refused; a bucket
+   and a `|` refused as not yet); each refused rule 3 form (an `on` binding in three spellings among them) beside an accepted `@click`, `v-on:click`
+   and `:label`; the blocks; the
+   folder; a disabled view left out; the output sorted by id and a module without views byte-identical; the tool
+   hash moving with the version of any package of the parser's closure; `--frozen` over the examples. The Rust tests that read the examples
+   (`cargo test -p zn-engine --test contract`, `cargo test -p zn-install --test examples`) run locally when a
+   compile slot is free, else in CI before the merge.
+3. **Rust half** (a Rust builder): `view_types.rs`, the views and `offered` in the registry, `compile::group::term`
+   with zn-server's `records/group.rs` calling it, `check/views.rs`, the codes in `check.rs`, and `locate.rs`; the
+   zn-engine and zn-server entries of `docs/structure.md` for `view_types.rs`, `check/views.rs`, `compile/group.rs`
+   and `tests/views.rs`, and the code map rerun. No `docs/error-codes.md` edit: the TypeScript half's rows already
+   name `zn check`. Tests, in `crates/zn-engine/tests/views.rs` with JSON fixtures
+   beside the others: one test per refusal with its exact code and pointer and nothing else found; each groupable
+   rule from both sides (a field with a column passes; `children`, `ref_many`, a computed field without storage,
+   `json`, `file`, a secret and a sensitive field are refused; a bucket and an axis are refused as not yet; an
+   extension's field from a module outside `depends` is refused); 8 terms and 9; the zn-server test that keeps
+   `MAX_GROUP_DEFAULT_TERMS` equal to `GROUP_TERMS`; the
+   reserved kinds and a module's kind; the order of `offered` (by name within a kind) and the generated views (a
+   model with only a board, with only a form, with none); the generated name rule; the golden table of kinds; a `locate.rs` test; zn-server's
+   group tests and `roundtrips.rs` unchanged (run them); `contract.rs` over the examples with their views.
+
+**11.8 Round trips, limits and security.**
+
+- Rule 17: no statement is added. Views are manifest data, loaded with the modules into the in-process registry at
+  install and at start; no route reads or writes them at VK1 (each kind's read is its own issue, with its budget).
+  The release's state document holds the manifests in the one write it makes today, larger by a few hundred bytes
+  per view. `roundtrips.rs` is unchanged.
+- Rule 18: every bound here is a fixed structural limit of a declaration an author writes, with its reason (4.3
+  part 4's precedent), never a cap on data, and each gets a test on both sides of its edge. The parse runs in the
+  build's parent on input bounded by `MAX_VIEW_BYTES`, the folder by `ZN_BUILD_COPY_BYTES`; the registry's work is
+  linear in the views.
+- Rule 19: no new endpoint, job, command, tool or AI path. A view grants nothing: every read it leads to goes
+  through the one access path as the caller, and the read checks its default grouping again (field read rights,
+  `ZN-H421`). A view cannot name a secret or sensitive field in its grouping or its window.
+
+**Section 12 concepts** for this part. Apply: caching (what each model offers is computed once per registry load,
+the in-process metadata cache, and is as fresh as every other manifest fact; the build cache's tree hash covers
+`views/` and its tool hash the parser); monitoring (`zn check` findings with stable codes and file lines; no route,
+so no metric). Do not apply: database index (VK1 declares `start` and a board's grouping, but no read uses them
+yet; their indexes come with VK4 and VK10, before the reads that need them); SQL transactions, idempotency key and
+saga (nothing is written); rate limiting (no route); read replicas, load balancer, sharding, consistent hashing,
+CDN and API gateway (no route and no placement); message queue, pub/sub, stream processing and WebSockets (nothing
+asynchronous); circuit breaker (no outbound call); search index, object storage, Bloom filter, NoSQL, CAP,
+replication and leader election (no new store).
 
 **Section 12 concepts.** Apply: database index (the timeline's and calendar's date fields as declared paths, a board
 view's declared grouping and order as one, a spatial index led by `tenant_id` for the map; group keys and per-group
@@ -7751,24 +8141,36 @@ filestore; nothing else here needs them).
         tenants listed across tenants", tenant ids only; no new definer) and reads each listed tenant outside
         the run as that tenant, to leave out released holds and holds for repeated numbers
         (`hold::ContractHolds`). The read is lazy: it happens in the schema half once the plan shows the run
-        would contract, at most once a run, and a run whose numbered indexes are unbuilt reuses the same reads
+        would contract, each hold at most once a run, and a run whose numbered indexes are unbuilt reuses the same reads
         it already made for 7.17 part 4. So a subset run with a tenant held outside it does not contract, and
         is refused with `ZN-M091` naming that tenant when it needs a new target, as a run for every tenant is.
         The listing is keyset paged (10,000 a page), so the held set is never capped.
         - *Round trips* (rule 17): a run that would not contract sends nothing more. One that would adds one
-          listing statement per 10,000 held tenants of the database and one statement per held tenant outside
-          the run: each hold is read by a select that sets the tenant itself (one round trip, no transaction
+          listing statement per 10,000 held tenants of the database and up to one statement per held tenant
+          outside the run; all of them only when `ZN-M091` must name them (*First hold only* below). Each hold is read by a select that sets the tenant itself (one round trip, no transaction
           to open and end; 4 statements in 3 round trips each before, also for the 7.17 reads). Measured
           exactly in `crates/zn-install/tests/release.rs` (a run for T2 with nothing to move: 7 statements in 7
-          round trips whether or not T1 is held; asked to contract with T1 held, 9; with T1 and T3, 10; a
+          round trips whether or not T1 is held; asked to contract with T1 held, 9; with T1 and T3, 9 too, and
+          10 once T1's hold is released (see *First hold only* below); a
           run for T2 to a new target with no release pending, asked to contract, T1 held: 55 statements in 47
           round trips, its own release left `Expanded`). With the numbered index unbuilt the run asked to
           contract reuses the 7.17 reads: it sends what the same run not asked to contract sends (30 in 16
           for an idle run of T3, T1 held outside it), one statement more per further held tenant outside
           (`crates/zn-install/tests/numbered.rs`).
+        - *First hold only* (#698, 2026-12-25): a contract that names none of the held tenants (asked for with
+          the plan unchanged, or a run's own release with `Options::contract`) only needs to know whether one
+          is held, so it reads the holds outside the run one by one until the first unreleased hold of another
+          code than repeated numbers (`hold::ContractHolds::any`); only the contract of a pending release ahead
+          of a new target reads them all, since `ZN-M091` names them. A read that finds none has read them all,
+          so the run reads nothing twice. Measured with 2,000 tenants held outside a run for T2 asked to
+          contract: 2,009 statements in 2,009 round trips and 1.17 to 1.42 s before, 9 in 9 and 56 to 60 ms
+          after (the dev Postgres 18, a debug build). The worst case (every hold before the blocking one
+          released or for repeated numbers) reads what it read before.
         - *Tests*: `crates/zn-install/tests/release.rs` (T1 held outside a run for T2: the contract asked for
           waits, a new target is refused with `ZN-M091` naming T1 and T3, a released hold lets the contract run
-          and T1 stays held until a run for every tenant moves it) and `crates/zn-install/tests/install.rs` (a
+          and T1 stays held until a run for every tenant moves it; a contract reads past a released hold and a
+          `ZN-H819` hold to the first that holds it back, and runs once none does) and
+          `crates/zn-install/tests/install.rs` (a
           same-target plan that adds a path index: the run for T2, like the run for both, is refused naming
           T1 with nothing applied; released, the run for T2 contracts and builds the index). A full run is
           unchanged (its tenants' holds were always seen).
@@ -7913,7 +8315,12 @@ filestore; nothing else here needs them).
     zn-sql's one pager (`Db::held_pages`, which the server's held view uses too; review rev96), stops at
     the page that reaches past the highest tenant asked about, keeps those among its tenants, and reads only their rows, each in its tenant's transaction (row-level
     security scopes it; the code and message never leave the tenant). `zn_install::held`, which the CLI and
-    the tests call, reads the same way. Nothing changes what a tenant keeps, so `SYNC_VERSION` stays
+    the tests call, reads the same way. Since #698 (2026-12-25) each held tenant's row is read by one select
+    that sets the tenant itself (as the reads of 7.17 part 4 and the contract's holds already were), not a
+    transaction of its own: 1 statement in 1 round trip a held tenant instead of 4 in 3. Measured over 2,001
+    held tenants: 8,005 statements in 6,004 round trips and 1.90 s before, 2,002 in 2,002 and 1.18 s after.
+    One pipelined round trip for all of them would need a cross-tenant read in zn-sql that this change does
+    not add; the per-tenant select keeps the code and message under each tenant's row-level security. Nothing changes what a tenant keeps, so `SYNC_VERSION` stays
     (`hold.rs` is in `sync::SOURCES`, so its text moves every tenant once anyway).
   - **Dependency:** a run needs `sql-0004-held-tenants`, which the server's lists apply before any run (`zn
     migrate`, a start that migrates, `zn tenant create`); before it the run fails with `ZN-M080` (`42883`),
@@ -7921,8 +8328,8 @@ filestore; nothing else here needs them).
     Tests that build their own lists apply the queue, the cross-tenant listings and the held listing
     (`zn-install` `tests/common` `listings`).
   - **Budget:** no statement for no tenant; one statement in one round trip for 1 or 100 stale tenants with
-    none held (one more per 10,000 held tenants in the database); 4 statements in 3 round trips more per
-    held tenant among them (`crates/zn-install/tests/release.rs`). A run moving n tenants sends its
+    none held (one more per 10,000 held tenants in the database); 1 statement in 1 round trip more per
+    held tenant among them (4 in 3 before #698; `crates/zn-install/tests/release.rs`). A run moving n tenants sends its
     constant part, one listing, one forget, one record and 18 statements in 14 round trips per tenant
     (was 22 in 17; `crates/zn-install/tests/skip.rs`). At 100,000 stale tenants with none held: one statement
     instead of about 400,000 statements in 300,000 round trips.
@@ -12375,7 +12782,9 @@ builder before it merges, like the `RoleSet` contract.
   limiter (tenant-affine routing keeps it nearly global when scaled out, section 12 "Load balancer"). Lookups that
   find no key spend the network allowance (`ZN-A533`) exactly as unknown session tokens do; so does a wrong
   secret on a cached key. A key's requests also count in its tenant's lane shares (section 8), so keys cannot
-  starve another tenant.
+  starve another tenant. A key of the `api` channel also bills its writes to an allowance of its own at the same `per_minute`
+  (section 8 "Writes per principal"), not to its user's: a key is an integration granted its rate when it was
+  made. A key of the `mcp` channel is an AI path and bills its user (7.19).
 - *Revocation reaches every process within the TTL.* Revoking, rotating's grace end, the tenant's end mark and
   deactivating the user drop the entry in the process that made the change, at once; in any other process the
   entry is served at most `principal_cache_ttl` (10 s by default, at most 60 s) after its read, then read
@@ -23696,6 +24105,62 @@ measurement asks for one).
   that never sends one is not idle (it is not in the eviction list), it is closed only by the head
   timeout, so a client reconnecting about `ZN_MAX_CONNECTIONS / ZN_HEADER_READ_TIMEOUT_MS` times a
   second (410 with the defaults) keeps every slot taken.
+- **Writes per principal** (2026-12-25, b-hard7, autopilot; CLAUDE.md rules 9, 17 to 20). Tenant shares keep
+  tenants apart; within a tenant each principal has a write allowance, so no one user, key or script takes its
+  tenant's writers, and big writes pay by their rows. One call, `writes::take(tenant, actor, lane, cost)`
+  (zn-server `writes.rs`, over `zn_auth::allowance::Allowance`), bills every channel, and `Writer::new` takes its
+  meter, which only a bill makes (no `Default`, no public constructor), so nothing writes records unbilled
+  (`Bill::exempt` only in a tested list of files: a tool's in-process requests for an operator and the tenant
+  bootstrap's, a schedule's own role runs, framework work; an in-process request with a user's session,
+  `Local::with_auth`, is billed under the channel `local`). The actor is the user; a key of the `api`
+  channel bills its own allowance at its `per_minute` (7.9); `mcp` keys and every AI path bill their user (rule
+  10); a portal account its own (7.23). Two lanes: requests and tool calls take one token each
+  (`ZN_WRITES_PER_MINUTE`, 1,200), and job pages bill their starter's job lane (`ZN_WRITE_JOB_PER_MINUTE`, 6,000),
+  reserving a page's whole known cost first (one token and `ZN_LOCK_CAP` rows, 101 by default, given back as far
+  as unspent) and waiting when it is empty (once a plain handler can put its job back for later, #703), so background work never spends a person's interactive
+  tokens. Every row a statement answers, reserved before it is sent and replaced by its answer, costs
+  `1 / ZN_WRITE_ROWS_PER_TOKEN` (100) more, settled when the bill drops (a cut request is charged its reserves, a
+  statement that failed its reserve, rows answered and rolled back stay charged); debt goes down to one burst,
+  and rows past it are counted as unbilled. Rows a delete cascades and rows the logic's recomputes write are not
+  answered by the write path's statements and not charged yet. Past the allowance, `429 ZN-H443` with
+  `Retry-After` (whole seconds, at least 1), before the handler reads anything, the same answer whatever the
+  target; a request key is claimed after the token, so a refused request claims nothing (a retry after `ZN-H455`
+  may meet it and repeats with its key).
+  - *Routes.* Every route has a class in `writes::ROUTE_CLASSES` (a test checks it against `observe::ROUTES`, so a
+    new route without one fails): `write` (record creates, updates, deletes and actions: a token and their rows),
+    `per_call` (uploads: a token; their bytes have limits of their own), `own` (sign-in, logout and password sets,
+    each with its own allowance) and `read`. The layer sits inside the request slots on the record routes, so a
+    request refused `ZN-H441` spends nothing, and the files router has its own; a held or suspended tenant is
+    refused by the admission layer before it. The bill is a local of the layer's own frame and settles in `Drop`,
+    after the answer, a cancellation (the client gone, the request deadline) or a panic alike; handlers hold a
+    `MeterRef`, an `Arc` of atomics, extracted before the body.
+  - *Memory.* Buckets in memory per process: staff and portal maps per tenant (`ZN_WRITE_TENANT_STAFF`,
+    `ZN_WRITE_TENANT_PORTAL`, 10,000 each) under `ZN_WRITE_PRINCIPALS` (100,000, buckets and ledgers together). A
+    class at its cap evicts its own least recently used bucket; with the bound full a tenant above its fair share
+    (the bound over the tenants holding entries, within both caps) evicts its own, from the class it asks for
+    first and from the other only when that holds no bucket (a portal flood never evicts its tenant's staff while
+    portal buckets are left), and one at or below it evicts from the largest holder above the share (an ordered
+    `(count, tenant)` set, walked only while above the share), else its own, else another holder's bucket, and
+    only when no bucket is left another tenant's ledger, never the asking tenant's own. An evicted bucket's debt moves to
+    one of 16 slots of its tenant's and class's ledger (a keyed hash), which refills like a bucket and lowers a new
+    bucket's start, so churning new principals sheds no debt; so nothing is refused for room and no tenant can
+    refuse another's principals. Buckets refilled whole are dropped a few per call, and a map that shrank to a
+    quarter of its room gives the room back. Measured: 173 bytes an entry, about 17 MiB at the default bound
+    (`zn-auth/tests/allowance_memory.rs`). N instances allow N times the
+    rate; tenant-affine routing keeps it near global (section 12).
+  - *Settings.* The six `ZN_WRITE*` settings above with their ranges (docs/structure.md section 7); a
+    `ZN_WRITE_JOB_PER_MINUTE` below a job page's cost (`1 + ZN_LOCK_CAP / ZN_WRITE_ROWS_PER_TOKEN`) is refused at
+    start (`ZN-H430`), since such a page could never run.
+  - *As built.* The job lane's take is `writes::page`; no job writes records as a user yet (module schedules run as
+    their role), so the release is wired with the first user-run kind that writes records (import, 3.1; bulk
+    proposals, 7.19), whose handler then answers the wait through the later outcome of #703. MCP and chat call `take` in 7.19's pull
+    requests, portal accounts in 7.23's.
+  - *Measured*: `zn_write_allowance_total{channel,lane,outcome}`, `zn_write_allowance_rows_total`,
+    `zn_write_allowance_unbilled_rows_total`, `zn_write_allowance_principals{class}` (`staff`, `portal`, `ledger`)
+    and `zn_write_allowance_evicted_total{class,debt}`; no tenant label and no audit record. Every path adds no
+    statement (the round-trip budgets are unchanged). Every take and settle passes one lock of the process: a
+    bench with a measured baseline follows (#707). Tests run on a hand-moved clock (`WriteClock::manual`, the
+    feature `test-clock`, set only by zn-server's dev-dependency on itself), so no test bounds wall time.
 - **Per tenant without tenant labels** (lead, 2026-12-17, autopilot; system review SV-12(a)). Rule 20 asks for
   numbers per endpoint and per tenant; metric series carry the route and never a tenant id, so the series count
   does not grow with tenants. The per-tenant view comes from the request lines (each carries its tenant id and
@@ -24050,7 +24515,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime and search through consumer cursors (webhooks ride on the events of automations instead, section 7.15 part 1, changed 2026-12-23); core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy. Designed (2026-12-22, section 4.1 part 8): what an open screen subscribes to and does with a message, coalesced per screen, paused in a hidden tab | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); per-user and per-tenant limits on expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Record requests in flight per tenant, `503 ZN-H441`, and connection slots per listener with head and idle timeouts (built, section 8 "Listener limits"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1); AI turns per process, tenant and user through `zn-fair`, turns per user per minute and pending proposals per user (section 7.19 parts 4 and 8); PDF worker slots per process and tenant through `zn-fair` and report runs per user and tenant (section 7.24 part 11) | partly |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); writes per principal: a token bucket per user, key and portal account with an interactive and a job lane, rows charged by their answers, debt to one burst, `429 ZN-H443` with `Retry-After` before the handler reads anything, bounded maps per tenant under one global bound with a debt ledger (built, section 8 "Writes per principal"); per-user and per-tenant limits on other expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Record requests in flight per tenant, `503 ZN-H441`, and connection slots per listener with head and idle timeouts (built, section 8 "Listener limits"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1); AI turns per process, tenant and user through `zn-fair`, turns per user per minute and pending proposals per user (section 7.19 parts 4 and 8); PDF worker slots per process and tenant through `zn-fair` and report runs per user and tenant (section 7.24 part 11) | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
 | Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI, object storage and module call definitions (D3, section 2.3 "External calls in a business flow", planned) get it by calling egress; webhooks also get a breaker per endpoint kept in its row, so every instance shares it, with one trial unit (section 7.15 part 6, planned) | built |
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |

@@ -341,6 +341,14 @@ pub struct Config {
     /// handler for may stay due before a lease buries it (`ZN-J820`, docs/decisions.md 2.3
     /// "Leases"); longer than two releases with different kinds ever serve side by side.
     pub jobs_unhandled_grace: Duration,
+    /// Writes per principal (docs/decisions.md 8 "Writes per principal"; [`writes`]):
+    /// `ZN_WRITES_PER_MINUTE` (1,200, 1 to 1,000,000: a user's interactive writes a minute),
+    /// `ZN_WRITE_JOB_PER_MINUTE` (6,000, 101 to 1,000,000 and at least a page's cost: tokens a
+    /// minute of the job pages a principal started), `ZN_WRITE_ROWS_PER_TOKEN` (100, 1 to
+    /// 1,000,000), `ZN_WRITE_PRINCIPALS` (100,000, 4 to 1,000,000: buckets and ledgers held in all),
+    /// `ZN_WRITE_TENANT_STAFF` and `ZN_WRITE_TENANT_PORTAL` (10,000 each, 4 to
+    /// `ZN_WRITE_PRINCIPALS`: buckets of one tenant's users and keys, and of its portal accounts).
+    pub writes: crate::writes::WriteSettings,
     /// `ZN_CASCADE_INLINE` (10,000, or `ZN_LOCK_CAP` when lower; 1 to `ZN_LOCK_CAP`): the rows a
     /// delete's walk reads and notes per page (`zn_logic::effects::Effects::deleting`); a walk
     /// reaching more reads further pages, never fewer rows (docs/decisions.md 2.2).
@@ -479,6 +487,7 @@ impl fmt::Debug for Config {
             .field("jobs_payload_bytes", &self.jobs_payload_bytes)
             .field("blocking_threads", &self.blocking_threads)
             .field("jobs_unhandled_grace", &self.jobs_unhandled_grace)
+            .field("writes", &self.writes)
             .field("cascade_inline", &self.cascade_inline)
             .finish()
     }
@@ -625,6 +634,7 @@ impl Config {
             jobs_payload_bytes: jobs_payload_bytes(&get)?,
             blocking_threads: blocking_threads(&get)?,
             jobs_unhandled_grace: jobs_unhandled_grace(&get)?,
+            writes: writes(&get, lock_cap(&get)?)?,
             cascade_inline: cascade_inline(&get, lock_cap(&get)?)?,
         };
         config.relax_fits()?;
@@ -2384,6 +2394,84 @@ fn jobs_unhandled_grace(get: &impl Fn(&str) -> Option<String>) -> Result<Duratio
     .map(|h| Duration::from_secs(h * 3600))
 }
 
+// ── Writes per principal | docs/decisions.md 8 "Writes per principal" ──
+
+/// The `ZN_WRITE*` settings, a job page's cost (`ZN_LOCK_CAP` rows) within the job lane's burst.
+fn writes(
+    get: &impl Fn(&str) -> Option<String>,
+    lock_cap: u32,
+) -> Result<crate::writes::WriteSettings, ConfigError> {
+    let d = crate::writes::WriteSettings::default();
+    let small = |var: &'static str, n: u64| u32::try_from(n).map_err(|_| err(var, "too large"));
+    let count = |var: &'static str, n: u64| usize::try_from(n).map_err(|_| err(var, "too large"));
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let per_minute = number(
+        get,
+        "ZN_WRITES_PER_MINUTE",
+        u64::from(d.allowance.per_minute),
+        1,
+        1_000_000,
+    )?;
+    let job_per_minute = number(
+        get,
+        "ZN_WRITE_JOB_PER_MINUTE",
+        u64::from(d.allowance.job_per_minute),
+        101,
+        1_000_000,
+    )?;
+    let rows_per_unit = number(
+        get,
+        "ZN_WRITE_ROWS_PER_TOKEN",
+        u64::from(d.rows_per_unit),
+        1,
+        1_000_000,
+    )?;
+    let principals = number(
+        get,
+        "ZN_WRITE_PRINCIPALS",
+        wide(d.allowance.principals),
+        4,
+        1_000_000,
+    )?;
+    let staff = number(
+        get,
+        "ZN_WRITE_TENANT_STAFF",
+        wide(d.allowance.tenant_staff).min(principals),
+        4,
+        principals,
+    )?;
+    let portal = number(
+        get,
+        "ZN_WRITE_TENANT_PORTAL",
+        wide(d.allowance.tenant_portal).min(principals),
+        4,
+        principals,
+    )?;
+    let settings = crate::writes::WriteSettings {
+        allowance: zn_auth::allowance::AllowanceSettings {
+            per_minute: small("ZN_WRITES_PER_MINUTE", per_minute)?,
+            job_per_minute: small("ZN_WRITE_JOB_PER_MINUTE", job_per_minute)?,
+            principals: count("ZN_WRITE_PRINCIPALS", principals)?,
+            tenant_staff: count("ZN_WRITE_TENANT_STAFF", staff)?,
+            tenant_portal: count("ZN_WRITE_TENANT_PORTAL", portal)?,
+        },
+        rows_per_unit: small("ZN_WRITE_ROWS_PER_TOKEN", rows_per_unit)?,
+        lock_cap,
+    };
+    // A page that could never be admitted would wait for ever.
+    if settings.page_cost() > settings.allowance.job_per_minute {
+        return Err(err(
+            "ZN_WRITE_JOB_PER_MINUTE",
+            format!(
+                "below a job page's cost of {} tokens (one, and ZN_LOCK_CAP rows at \
+                 ZN_WRITE_ROWS_PER_TOKEN)",
+                settings.page_cost()
+            ),
+        ));
+    }
+    Ok(settings)
+}
+
 /// `ZN_CASCADE_INLINE`: 1 to `lock_cap` (`ZN_LOCK_CAP`) rows a delete's walk reads per page,
 /// [`zn_logic::effects::REACH_PAGE`] by default, or `lock_cap` when that is lower.
 fn cascade_inline(
@@ -2813,9 +2901,17 @@ mod tests {
         assert_eq!(caps(&[]), Ok((10_000, 10_000, 10_000)));
         assert_eq!(MAX_LOCK_CAP_SETTING, u64::from(zn_sql::db::MAX_LOCK_CAP));
         assert_eq!(caps(&[("ZN_LOCK_CAP", "1")]), Ok((1, 1, 1)));
+        // A job page of a million rows needs a job lane that holds its cost (`ZN_WRITE*`).
         assert_eq!(
-            caps(&[("ZN_LOCK_CAP", "1000000")]),
+            caps(&[
+                ("ZN_LOCK_CAP", "1000000"),
+                ("ZN_WRITE_JOB_PER_MINUTE", "1000000")
+            ]),
             Ok((1_000_000, 1_000_000, 1_000_000))
+        );
+        assert!(
+            caps(&[("ZN_LOCK_CAP", "1000000")])
+                .is_err_and(|e| e.contains("ZN_WRITE_JOB_PER_MINUTE"))
         );
         for refused in ["0", "1000001", "many"] {
             let got = caps(&[("ZN_LOCK_CAP", refused)]);
@@ -5146,6 +5242,82 @@ mod tests {
                 "{value}: {refused:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_write_allowances_are_settings_checked_at_their_limits() {
+        let writes = |pairs: &[(&str, &str)]| with(pairs).map(|c| c.writes);
+        assert_eq!(writes(&[]), Ok(crate::writes::WriteSettings::default()));
+        let edge = writes(&[
+            ("ZN_WRITES_PER_MINUTE", "1"),
+            ("ZN_WRITE_JOB_PER_MINUTE", "101"),
+            ("ZN_WRITE_ROWS_PER_TOKEN", "100"),
+            ("ZN_WRITE_PRINCIPALS", "4"),
+            ("ZN_WRITE_TENANT_STAFF", "4"),
+            ("ZN_WRITE_TENANT_PORTAL", "4"),
+        ]);
+        assert_eq!(
+            edge.map(|w| (w.allowance, w.rows_per_unit, w.page_cost())),
+            Ok((
+                zn_auth::allowance::AllowanceSettings {
+                    per_minute: 1,
+                    job_per_minute: 101,
+                    principals: 4,
+                    tenant_staff: 4,
+                    tenant_portal: 4,
+                },
+                100,
+                101
+            ))
+        );
+        let top = writes(&[
+            ("ZN_WRITES_PER_MINUTE", "1000000"),
+            ("ZN_WRITE_JOB_PER_MINUTE", "1000000"),
+            ("ZN_WRITE_ROWS_PER_TOKEN", "1000000"),
+            ("ZN_WRITE_PRINCIPALS", "1000000"),
+            ("ZN_WRITE_TENANT_STAFF", "1000000"),
+            ("ZN_WRITE_TENANT_PORTAL", "1000000"),
+        ]);
+        assert!(top.is_ok(), "{top:?}");
+        // A smaller bound lowers the caps' defaults to it.
+        assert_eq!(
+            writes(&[("ZN_WRITE_PRINCIPALS", "50")]).map(|w| w.allowance.tenant_staff),
+            Ok(50)
+        );
+        for (var, value) in [
+            ("ZN_WRITES_PER_MINUTE", "0"),
+            ("ZN_WRITES_PER_MINUTE", "1000001"),
+            ("ZN_WRITE_JOB_PER_MINUTE", "100"),
+            ("ZN_WRITE_JOB_PER_MINUTE", "1000001"),
+            ("ZN_WRITE_ROWS_PER_TOKEN", "0"),
+            ("ZN_WRITE_ROWS_PER_TOKEN", "1000001"),
+            ("ZN_WRITE_PRINCIPALS", "3"),
+            ("ZN_WRITE_PRINCIPALS", "1000001"),
+            ("ZN_WRITE_TENANT_STAFF", "3"),
+            ("ZN_WRITE_TENANT_STAFF", "100001"),
+            ("ZN_WRITE_TENANT_PORTAL", "3"),
+            ("ZN_WRITE_TENANT_PORTAL", "100001"),
+        ] {
+            let refused = writes(&[(var, value)]).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {refused:?}"
+            );
+        }
+        // A job page's cost above the job lane's burst could never run: refused.
+        let refused = writes(&[
+            ("ZN_WRITE_ROWS_PER_TOKEN", "1"),
+            ("ZN_WRITE_JOB_PER_MINUTE", "10000"),
+        ])
+        .map_err(|e| e.to_string());
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.starts_with("ZN-H430: ZN_WRITE_JOB_PER_MINUTE")),
+            "{refused:?}"
+        );
     }
 
     #[test]

@@ -92,6 +92,12 @@ znova/
                                   as a fixed principal or behind the auth layer, no axum types in
                                   its surface; `logging`: the binaries' stderr logs (`zn-server`,
                                   `zn`), the only `tracing-subscriber` setup;
+                                  `writes`: writes per principal (decisions 8 "Writes per
+                                  principal"): a class for every route, the layer that takes a
+                                  token before a write's handler (`429 ZN-H443`), the bill and its
+                                  row meter settled on drop, the job lane's page, the
+                                  `ZN_WRITE*` settings and the `test-clock` feature's hand-moved
+                                  clock; `writes/tests.rs`, `tests/write_allowance.rs`;
                                   the job worker (`jobs`: the framework sweep and module schedules, a
                                   page at a time as their role through `records::schedule`, `ZN_JOBS`);
                                   no data caps on reads (decisions 3): pages cut to the answer
@@ -451,7 +457,10 @@ znova/
                                   principal cache (`cache.rs`: a shard per tenant, byte budgets, the
                                   shared `Signed` principal and grants, one refresh in flight per
                                   token; unit tests in `cache/tests.rs`), the hash pool's per-tenant share on
-                                  `zn-fair` (`password.rs`; `tests/fairness.rs`); later passkeys,
+                                  `zn-fair` (`password.rs`; `tests/fairness.rs`), the write
+                                  allowances (`allowance.rs`: token buckets per principal and
+                                  lane, staff and portal maps per tenant under one bound with a
+                                  debt ledger; `allowance/tests.rs`, `tests/allowance_memory.rs`); later passkeys,
                                   OAuth 2.1 server, API keys
     zn-secret/                  ● stored secrets (decisions 7.6): `checked` (the one checked open of a
                                   file holding a secret: regular file or a link to one, a nonblocking
@@ -575,12 +584,14 @@ modules/<name>/
   .gen/                     never committed; only in the folder that holds modules: models.d.ts, the
                             typed registry `zn-types` writes from the built manifests (`pnpm typecheck`)
   views/
-    <name>.vue              a view: root <form-view|list-view|board-view|search-view|...
-                            model name> (kinds: decisions 4.2), our
-                            components + free HTML + Vue syntax; small <script setup>/<style scoped>
-                            inline, large ones in <name>.ts / <name>.css beside it
-    <name>_patch.vue        <patch view="<module>:<view>"> before/after/inside/replace/set/move/wrap/
-                            hide on element ids (decisions 4 "Views")
+    <name>.vue              a view: root <kind-view model="<module>:<entity>" name? label? group-by?
+                            kind keys?> (kinds and keys: decisions 4.2 part 11), our components + free
+                            HTML + Vue syntax; one <template>, small <script setup lang="ts">/<style
+                            scoped> inline, large ones in <name>.ts / <name>.css beside it; nothing
+                            else in views/ (ZN-E519)
+    <name>.vue              or a patch: <patch view="<module>:<view>"> with add/swap/remove/set/move/
+                            wrap on element ids (decisions 4 "Views"; with the views pipeline, ZN-M053
+                            until then)
   menus.ts                  navigation entries; also feed the command registry
   sequences.ts  schedules.ts  hooks.ts                    only when used; a schedule names an
                                                           exported function of a model or lib file
@@ -1510,7 +1521,19 @@ timeouts above on both listeners),
 ZN_SHUTDOWN_GRACE_MS 15000 (0..600000; the API
 listener's; the stop timeout of the
 orchestrator must be above it); at the cap the
-connection idle longest is closed)
+connection idle longest is closed);
+writes per principal, decisions 8 "Writes per
+principal": ZN_WRITES_PER_MINUTE 1200
+(1..1000000; a user's interactive writes a
+minute, then 429 ZN-H443), ZN_WRITE_JOB_PER_MINUTE
+6000 (101..1000000, at least a job page's cost
+of 1 + ZN_LOCK_CAP / ZN_WRITE_ROWS_PER_TOKEN),
+ZN_WRITE_ROWS_PER_TOKEN 100 (1..1000000),
+ZN_WRITE_PRINCIPALS 100000 (4..1000000; buckets
+and ledgers held in all), ZN_WRITE_TENANT_STAFF
+10000 and ZN_WRITE_TENANT_PORTAL 10000
+(4..ZN_WRITE_PRINCIPALS; one tenant's user and
+key buckets, its portal account buckets)
 ```
 
 Planned, not yet read by any code (decisions 3.1; each build pull request moves its settings into the block above
@@ -1590,8 +1613,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
   12 (`TcpStream::connect`, `lookup_host`, `to_socket_addrs`, `TcpSocket`, `UdpSocket`, `hyper::client`,
   `hyper_util::client` and `reqwest` only in `crates/zn-egress`, scanned the same way), and test-only
-  switches (zn-sql's `admin` and `meter` features, zn-install's `test-clock` and zn-jobs' `test-pass` (the
-  one-visit `Worker::pass`, decisions 2.3 "Admission") only in dev-dependencies
+  switches (zn-sql's `admin` and `meter` features, zn-install's `test-clock`, zn-jobs' `test-pass` (the
+  one-visit `Worker::pass`, decisions 2.3 "Admission") and zn-server's `test-clock` (the write allowances'
+  hand-moved clock) only in dev-dependencies
   or through zn-testkit, never
   in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency), and connection
   limits (outside tests, `src/` of every crate but zn-testkit: no path to `DbConfig::new`,

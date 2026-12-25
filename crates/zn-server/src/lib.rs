@@ -69,6 +69,9 @@ pub mod relaxed;
 // Appended: the upload route (docs/decisions.md 7.8).
 pub mod files;
 
+// Appended: writes per principal (docs/decisions.md 8 "Writes per principal").
+pub mod writes;
+
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -125,12 +128,16 @@ pub fn app_with(
         records::routes()
             .route_layer(from_fn(route_span))
             .route_layer(from_fn(observe::principal))
+            // Inside the request slots: a request refused a slot spends no write token.
+            .route_layer(from_fn_with_state(state.clone(), writes::layer))
             .route_layer(from_fn_with_state(state.clone(), inflight::layer))
-            // Uploads hold their own slots (`ZN_FILES_UPLOADS`), not a request slot.
+            // Uploads hold their own slots (`ZN_FILES_UPLOADS`), not a request slot, and a write
+            // layer of their own.
             .merge(
                 files::routes()
                     .route_layer(from_fn(route_span))
-                    .route_layer(from_fn(observe::principal)),
+                    .route_layer(from_fn(observe::principal))
+                    .route_layer(from_fn_with_state(state.clone(), writes::layer)),
             )
             .with_state(state.clone()),
     )
@@ -693,6 +700,7 @@ async fn run(
     state.set_reads(config.reads);
     state.set_idempotency(config.idempotency);
     state.set_audit_body(config.audit.body);
+    state.set_writes(writes::Writes::new(config.writes));
     state.set_cascade_inline(config.cascade_inline);
     state.set_in_flight(
         inflight::InFlight::new(config.listeners.in_flight()).map_err(|e| {

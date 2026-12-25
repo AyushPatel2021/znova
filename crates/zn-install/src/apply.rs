@@ -353,7 +353,8 @@ pub(crate) async fn schema(
     // Every held tenant holds back a contract, the ones outside a run for some tenants too (#672):
     // read only when this run would contract (the pending release's, or its own when asked).
     let contracts = (pending.is_some() && (changed || gate.contract)) || (changed && gate.contract);
-    let held = holds.when(contracts).await?;
+    // `ZN-M091` names them only when a new release would contract the pending one first (#698).
+    let (held, blocked) = holds.when(contracts, pending.is_some() && changed).await?;
     if let Some(release) = pending
         && changed
         && !held.is_empty()
@@ -366,7 +367,7 @@ pub(crate) async fn schema(
     }
     if let Some(release) = pending
         && (changed || gate.contract)
-        && held.is_empty()
+        && !blocked
     {
         let numbered = (r.numbered.before, r.numbered.settled);
         let previous = plan_recorded((&r.before, &state), numbered, app_role)?;
@@ -406,7 +407,7 @@ pub(crate) async fn schema(
     relax(m, &plan, id, &view, gate).await?;
     out.ran += run(m, &plan, Phase::Expand, gate).await?;
     (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
-    if gate.contract && held.is_empty() {
+    if gate.contract && !blocked {
         set_phase(m, id, ReleasePhase::Expanded).await?;
         out.ran += run(m, &plan, Phase::Contract, gate).await?;
         forget_relaxed(m, id).await?;
