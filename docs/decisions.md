@@ -18,7 +18,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
-  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout.
+  - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout, and the VK1 build contract (views' root declarations in the manifest, the view types registry, what a model offers, `ZN-E517`-`ZN-E519`).
   - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
@@ -5785,7 +5785,8 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   reads only the fields the main view shows.
 - **Part kinds from modules.** The view types registry (4 "Registries") accepts part kinds a module declares, with
   their component and their read. The mail module declares two through its discussion capability: `timeline`
-  (messages, tracked changes and notes, read by the capability's timeline read) and `activities`. The framework
+  (messages, tracked changes and notes, read by the capability's timeline read) and `activities` (ids
+  `mail:timeline` and `mail:activities`, so they never clash with 4.2's `timeline` main view: 4.2 part 11.4). The framework
   ships insights, preview and assistant and names no module's kind (rule 5); a screen offers a module's part kind
   only on the models that kind applies to (for the discussion kinds, the models that declare the capability).
 - A screen offers every part view of its model that its modules can see (4 "Visibility"). When a kind has several
@@ -6271,7 +6272,7 @@ lists what the backend has and what is missing, each piece to get its own issue.
   grouping with `ZN-H421`), related lists, writes with the version check; the layout store contract's widths
   and per-device presentation with `DEVICES_PER_SCREEN` and the preference write's refusal (part 8, #607).
 - Missing, each its own issue: views in the manifest at all (the `views/` folder joins the build when views exist,
-  with the view types registry and its kinds); date buckets on the group route's terms; the grouped records read
+  with the view types registry and its kinds; VK1, its build contract in part 11); date buckets on the group route's terms; the grouped records read
   (part 3); the timeline and calendar window condition with its declared-path index; the month calendar's day groups
   (part 3's read, nothing more); the pie's order by a measure and `others` fold on the group route; the pivot's
   grouping sets with totals and its two-axis page; the axis on a group term; the aggregate limits of 4.1 part 5
@@ -6290,7 +6291,8 @@ Switching kinds brings back each kind's own setup without a saved view: a calend
 a chart in its type with its measures, a timeline at its zoom, a pivot with its measures, and a screen in the view the
 user last picked (4.3 part 6). All of it is kept in the user's layout (4.1 part 2, part 8 above) beside the columns
 and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are reserved for `zn check` in
-`docs/error-codes.md` (`ZN-E515` and `ZN-E516` named); the layout's write needs no new code.
+`docs/error-codes.md` (`ZN-E515` and `ZN-E516` named here, `ZN-E517`-`ZN-E519` by part 11); the layout's write needs
+no new code.
 
 - **Where it lives.** The layout keeps one entry per main view, keyed by the view's name (part 8), and a view has
   exactly one kind, so a kind's state is a key of its view's entry: two views of one kind keep two setups, and
@@ -6403,6 +6405,326 @@ and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are 
   new route or placement); message queue, pub/sub, stream processing and WebSockets (nothing asynchronous); circuit
   breaker (no outbound call); search index, object storage, Bloom filter, NoSQL, CAP, replication and leader election
   (no new store).
+
+**11. VK1 build contract: views in the manifest and the view types registry** (lead under autopilot, 2026-12-25,
+#600).
+
+What issue #600 builds, fixed so a TypeScript builder and a Rust builder work from it without design questions. It
+builds on 4 "Views are Vue single files" (zn-build parses each `.vue` file with Vue's compiler; the root names the
+kind), 4 "Registries" (typed and versioned), 4 "Visibility", part 1 (the kinds; a model offers exactly the kinds its
+code defines), part 2 (the grouping and its terms), part 3 (a board's and a timeline's sizes), 4.1 part 1 (part kinds
+from modules), 4.3 part 4 (bounds on declarations), 7.24 part 3 (template files read by the build, the precedent) and
+section 5 (release N works against schema N-1), and re-decides none of them. It names `ZN-E517`-`ZN-E519`, reserved
+by part 10. Nothing here is built.
+
+- **What VK1 holds, and what it leaves.** VK1 puts each view's root declaration in the manifest: its id, kind,
+  model, label, default grouping and kind keys (11.2). It does not write the template tree (the root's children) yet:
+  that comes with the views pipeline and its readers (the tree checks of 4 "Views": fields, widgets, actions and
+  patch targets; patches; the client compile and the open item "Compiled client per module set"), as one more
+  optional key, `template`, under 11.3's rule for new keys. Also not in VK1: a view's default order and filter
+  (#642), part 10's `mode`, `zoom`, `type` and measures (#627 build step 1, `ZN-E515`, `ZN-E516`), the
+  declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
+  5) and the part kinds (4.1 steps 2 and 3). Reason: one manifest change now for every root key already decided,
+  and the tree once something reads it, so its shape is designed against its readers. The views pipeline has no
+  issue yet; the lead files it.
+
+**11.1 The files and the parse.**
+
+- `views/` holds `<name>.vue` files, one view each, `<name>` `snake_case` of at most 63 bytes (4 "Names"), and
+  beside a view its `<name>.ts` and `<name>.css` (rule 3's large script and style; how they join their file is the
+  views pipeline's). Nothing else: a nested folder, another file, a sibling without its `.vue`, a link, or `views`
+  not being a folder is `ZN-E519`, checked on the real folder (the precedent of `ZN-M038` for `models/`). At most
+  `MAX_VIEWS` (512) views in one module.
+- The build's parent process reads them from the real module folder, never from the sandbox's copy, as it reads
+  template files (7.24 part 3): each a regular file of valid UTF-8 with no byte order mark, at most `MAX_VIEW_BYTES`
+  (256 KiB, the value of `MAX_TEMPLATE_BYTES`). Definition code never sees them. They are in the copy and in the
+  build cache's tree hash like every file, so a changed view rebuilds its module, and `ZN_BUILD_COPY_BYTES` bounds
+  the folder as today.
+- The parse is Vue's own template parser, `@vue/compiler-dom` (4 "Views" decided Vue's compiler; this is its
+  template parser alone, without the script and style compilers), added by the TypeScript pull request with its
+  `DEPENDENCIES.md` row, pinned exactly to the version the client will use, under decisions 10's dated exception
+  while Vue 3.6 is a release candidate. It is called as `parse(text, {parseMode: "sfc", comments: false,
+  prefixIdentifiers: false})`, only from `packages/sdk/src/view-parse.ts`, which exports our own types and no Vue
+  type (decisions 10's wrapper rule, for TypeScript); a `check_repo.py` gate refuses an import of `@vue/` in any
+  other file (an allowlist entry with its reason, self-tested). `prefixIdentifiers: false` keeps every expression
+  as text, so no expression parser runs. A parser error is `ZN-E519` with its line. The build cache's tool hash
+  adds the parser's `package.json` hash and real path, as it does for TypeScript, so a new parser version rebuilds
+  every module. Reason for Vue's parser over a scanner of ours: the root and its attributes must be read exactly as
+  Vue will compile them; a second reader of the same text is a parse differential, where what is checked is not
+  what runs.
+- A file's blocks: exactly one `<template>` with no attribute (no `lang`, no `src`), at most one `<script setup
+  lang="ts">` (those two attributes exactly), at most one `<style scoped>` (that attribute exactly), and no other
+  block (no plain `<script>`, no custom block); else `ZN-E519`. The template block holds exactly one element, the
+  root, besides whitespace.
+- Inside the template, at VK1, the build walks the tree only for its bounds and rule 3: at most `MAX_VIEW_NODES`
+  (10,000) nodes and a depth of `MAX_VIEW_DEPTH` (32), the template language's values (7.24, `MAX_TEMPLATE_NODES`
+  and `MAX_TEMPLATE_DEPTH`). It refuses (`ZN-E519`, with the line) what `tools/guard.sh` refuses in the repository's
+  own `.vue` files: `v-html`, a static `style` attribute, a static attribute whose name is `on` followed by a letter
+  (any case), and a binding of `innerHTML` (`:innerHTML`, `v-bind:inner-html`, `.innerHTML`, any case, with or
+  without `-`). It also refuses two forms a grep cannot judge and a tree can: a `v-bind` with no argument
+  (`v-bind="obj"`) and a `v-bind` with a dynamic argument (`:[name]`), since either can set `innerHTML` or an
+  `on` property at run time; the guard gains the two as text patterns (`v-bind=` and `:[`, `v-bind:[`) with
+  self-tests, so the repository's own files meet the same rule. Reason: a module from outside never brings the
+  client a form the repository refuses. The full element and attribute policy over the tree stays the views
+  pipeline's.
+
+**11.2 The root.**
+
+- Its tag names the kind. `<kind-view>` is a framework kind, `kind` matching `[a-z][a-z0-9]*` (`<board-view>` is
+  `board`); `<module-name-view>` is a kind a module declares, module and name each matching `[a-z][a-z0-9_]*`
+  (`<mail-timeline-view>` is `mail:timeline`). Module names hold no `-`, so the first `-` splits a module kind and
+  the two forms never overlap. The tag is lowercase as written. The build writes the kind and holds no list of
+  kinds: whether a kind exists is `zn check`'s (`ZN-E517`). A root `<patch>` is a view patch (4 "Views"), not
+  built at VK1: `ZN-M053`, whose row widens to say so. Any other root is `ZN-E519`.
+- The root's attributes are static (`name="value"`); a binding (`:x`, `v-bind`), a directive or an event on the
+  root is `ZN-E519`, because the root is a declaration the build reads, not markup. Each at most once:
+  - `model`, required: a model id, `<module>:<entity>`.
+  - `name`, optional: when written it equals the file's name (`ZN-E519` otherwise). The view's id is
+    `<module>:<file name>`, at most 128 characters (the layout's `SCREEN_KEY_MAX`, part 8). Reason: one name per
+    view, found from its file, as `models/<entity>.ts` is.
+  - `label`, optional: what the kind switcher shows when a model offers several views of one kind (part 1); not
+    blank (`ZN-E119`). Without it the client shows the view's name.
+  - `group-by`, optional: the default grouping (part 2), grammar below.
+  - The kind keys: `page`, `columns`, `lanes`, `lane-page` and `rows`, each a decimal integer from 1 to
+    `MAX_VIEW_PAGE` (10,000) with no sign and no leading zero; `start` and `end`, each a field name. The registry
+    says which kind takes which (11.4); a malformed value is `ZN-E517`.
+  - Any other attribute is `ZN-E519`.
+- The `group-by` grammar: `terms`, optionally followed by `|` and more `terms`. `terms` is a list of `term`
+  separated by `,`, with spaces allowed around `,` and `|`. A `term` is `field` or `field:bucket`: `field` a field
+  name of the view's model (`[a-z][a-z0-9_]*`, never a path, since the group route groups by the model's own
+  fields) and `bucket` one of `day`, `week`, `month`, `quarter`, `year` (4.1 part 1). The terms after `|` are a
+  pivot's column terms (`"axis": "columns"`); the terms before it are its rows (no `axis`, rows when absent, part
+  2) and may be none (`group-by="| region"`); at most one `|`, and at least one term after it. At most
+  `MAX_GROUP_DEFAULT_TERMS` (8) terms in all, the default of `ZN_GROUP_TERMS` (the precedent of part 10's
+  `MEASURES_PER_SCREEN`); no term twice (the same field and bucket, whatever its axis; a field with two buckets is
+  two terms); an empty attribute is refused (leave it out). Each malformed form is `ZN-E518`. Reason for `|`: a
+  pivot's two axes are one grouping (part 2), and writing the axes apart keeps each axis's nesting order, which is
+  all the order of the list means for a pivot.
+
+**11.3 The manifest.**
+
+- `views` is a list sorted by id, placed after `patches` and before `logic` (which the build appends last), and
+  absent when empty, so a module without views writes a byte-identical manifest. One entry per view:
+
+  ```json
+  {"id": "sales:order_board", "kind": "board", "model": "sales:order", "label": "Pipeline",
+   "group_by": ["state", {"field": "quoted_on", "bucket": "month"}], "page": 10, "lanes": 5}
+  ```
+
+  `id`, `kind` and `model` are required; `label`, `group_by`, `page`, `columns`, `lanes`, `lane_page`, `rows`,
+  `start` and `end` are optional and written only when the author wrote them (the manifest holds what differs from
+  the default). `group_by` is the query model's `group_by` (part 2) as the read takes it, a field name for a plain
+  term and an object `{field, bucket?, axis?}` otherwise (`axis` only ever `columns`), so the client sends a view's
+  default as it stands. Unknown keys are refused, as everywhere in the manifest.
+- Rust: `crates/zn-engine/src/manifest/view.rs` holds `View`, `GroupTerm` (a name, or the object with the `Bucket`
+  and `Axis` enums) and the constants `MAX_VIEWS`, `MAX_VIEW_BYTES`, `MAX_VIEW_NODES`, `MAX_VIEW_DEPTH`,
+  `MAX_GROUP_DEFAULT_TERMS` and `MAX_VIEW_PAGE`; `Manifest.views` follows `patches`. `kind` is a `String`, never an
+  enum, so an unknown kind reaches `zn check` as `ZN-E517` instead of failing to parse. TypeScript:
+  `packages/sdk/src/manifest.ts` mirrors it (`ViewJson`, `GroupTermJson`), and `packages/sdk/src/view-limits.ts`
+  copies the constants, compared with the Rust file by an SDK test (the `template-limits.ts` precedent).
+  `spec/manifest.schema.json` describes `views`, and `contract.rs` keeps the schema's view keys equal to the Rust
+  type's.
+- The format: `MANIFEST_FORMAT` stays 1. `views` is a new optional key, as `mails`, `reports` and `partials` were:
+  a manifest without it reads unchanged (the serde default), so nothing is upcast. A framework that does not know
+  `views` refuses a manifest holding it (unknown keys are refused): loudly, never ignoring a view.
+- **A new manifest key is written by installed modules only from the release after the one that reads it.**
+  Release N-1 runs against schema N during a rolling deploy (section 5), and its start reads the installed state's
+  manifests (`zn_install::fit`; `State` refuses unknown keys), so a module of release N that writes a key release
+  N-1 does not know would keep N-1's servers from serving. So the pull request that teaches the reader a key comes
+  first and alone, and the modules on the module path (`modules/`, the upgrade gate's fixture) use the key from a
+  later pull request. The upgrade gate's check that both releases serve fails otherwise, so the rule needs no gate
+  of its own. It holds for `views` now, and later for `template`, part 10's keys and a screen's `views`.
+  `spec/examples`, which the gate does not install, follow the same order, since their writer comes after the
+  reader.
+- A disabled view: `module.disabled` takes `views/<name>.vue` (the place 5 "Disabled files" kept for it). The
+  build does not parse it and writes no entry for it; `ZN-M041` and `ZN-E185` accept the form, and `ZN-E185`
+  refuses a manifest that still holds the disabled view's id. Nothing refers to a view at VK1; a screen's `views`
+  (4.3 step 5) brings `ZN-M042` and `ZN-E184` for references to a disabled view.
+- A module that gains views changes its manifest, so it raises its version (section 5, and the upgrade fixture's
+  rule). No table, column or index changes: `zn plan` of a module that only gains views has no step.
+
+**11.4 The view types registry.**
+
+- `crates/zn-engine/src/view_types.rs`: `ViewTypes`, a list of `ViewKind` entries built at registry load, the
+  framework's kinds and then the kinds modules declare (from 4.1 step 3, which designs the declaration's manifest
+  key). An entry holds `name` (`board`; a module's kind `<module>:<name>`), `version` (from 1), `place` (`records`:
+  the kinds a screen shows its records in and the kind switcher offers; `record`: the form; `search`; `part`: 4.1's
+  parts), `state` (`built`, or `reserved` with the step that builds it), `takes` (the kind keys it accepts),
+  `needs` (the keys it requires), `defaults` (a size's value when the view sets none), `axis` (whether a group term
+  may carry an axis) and `shown` (how many group terms the kind shows: none, all, the first two, the first one, or
+  the first one as colours; part 2). Names and entries are owned values, not a closed Rust enum, so a module's kind
+  is an entry like the framework's and no path that accepts a view matches over a fixed list of kinds. A module
+  declares only kinds named after itself (`ZN-E517` otherwise), so none takes a framework name or another module's.
+  So 4.1 part 1's discussion kinds are `mail:timeline` and `mail:activities` (roots `<mail-timeline-view>` and
+  `<mail-activities-view>`), and the mail timeline part never clashes with part 1's `timeline` kind of main view.
+- `version` is the kind's contract version, raised when its keys or their meaning change. The client's component
+  for a kind will state the version it implements, and the compiled client refuses a mismatch when it is built (the
+  views pipeline). At VK1 a golden test in `crates/zn-engine/tests/views.rs` holds each framework kind's name,
+  version, place, keys and defaults, so a kind cannot change without that test and its version moving in the same
+  diff, where the reviewer sees it.
+- The framework's kinds at VK1, in this order, which is also the kind switcher's order for `records` (4.3 part 4):
+
+  | Kind | Place | State | Takes (needs) | Defaults | Terms shown |
+  |---|---|---|---|---|---|
+  | `list` | records | built | `group_by` | | all |
+  | `board` | records | built | `group_by`, `page`, `columns`, `lanes`, `lane_page` | `page` 20, `columns` 20, `lanes` 10, `lane_page` 5 | the first two |
+  | `calendar` | records | built | `group_by`, `start` (needed), `end` | | the first, as colours |
+  | `timeline` | records | built | `group_by`, `start` (needed), `end`, `page`, `rows` | `page` 20, `rows` 20 | the first |
+  | `chart` | records | built | `group_by` | | all |
+  | `pivot` | records | built | `group_by`, with `axis` | | all |
+  | `map` | records | reserved: VK9 (part 7) | | | |
+  | `form` | record | built | | | none |
+  | `search` | search | built | | | none |
+  | `insights` | part | reserved: 4.1 build step 2 | | | |
+  | `preview` | part | reserved: 4.1 build step 3 | | | |
+  | `assistant` | part | reserved: 4.1 build step 3 | | | |
+
+  Built means a view of the kind is accepted into the manifest and the registry; each kind's read and client
+  are their own issues (VK2 to VK10). `label` is every kind's. A timeline's `rows` is its groups per group page, as
+  a board's `columns` (part 3: "a timeline view the same per row"); the word is chosen here. A size above the live
+  `ZN_PAGE_MAX` or `ZN_RELATED_PAGE_MAX` is fitted by the read with its continuation (part 3), never refused, so
+  `MAX_VIEW_PAGE` is the largest either setting can be (10,000) and `zn check` reads no operator setting.
+- The registry stores the views (`Registry::views`, `Registry::view(id)`, each with its origin, as reports are)
+  and, per model, **what the model offers** (`Registry::offered(model)`), built once at load in time linear in the
+  views: its `records` views in the kind order above and then by id (a module's kinds after the framework's, by
+  id), and its `record` and `search` views by id; each list holds every view of the module set for that model (a
+  screen narrows it to its module's visibility, 4.3 part 4). A model offers exactly the kinds its views define (part
+  1), and generated views fill only what a model would otherwise lack: a model with no `record` view gets a
+  generated form, with no `search` view a generated search view, and with no `records` view at all a generated list.
+  A model with only a board offers the board and no other kind to switch to. A generated view's id is `<owner
+  module>:<entity>_list`, `_form` or `_search` (the model's own module and entity), so a layout entry keyed by it
+  (part 8) stays when the owner later writes that view itself. So a view named like that for a model of its own
+  module must be a view of that model and of that kind (`ZN-E519`); otherwise a generated view and a written one
+  could share an id.
+
+**11.5 `zn check`.** `crates/zn-engine/src/check/views.rs`, appended at the end of `check::run`, so the registry
+load at install and at the server's start refuses the same (`ZN-H432` at start).
+
+- `ZN-E517`: the view's kind is not in the registry, is reserved (the message names the step that builds it), or
+  is a module's kind before 4.1 build step 3; the view sets a key its kind does not take or lacks one it needs; or a
+  kind key's value is malformed: a size outside 1 to 10,000, a `start` or `end` that is not a stored `date` or
+  `datetime` field of the model visible to the view's module or that is secret or sensitive, an `end` of another
+  field kind than `start`, or `end` the same field as `start`. Pointer: `/views/<i>/kind` or the key. A view with
+  an unknown or reserved kind gets no other finding.
+- `ZN-E518`: the default grouping has more than 8 terms, a term twice, a term on a field that cannot be grouped, a
+  bucket on a field that is neither `date` nor `datetime`, or an `axis` on a kind that takes none. Groupable is the
+  group route's own rule, one predicate in zn-engine (`compile::group::term`, moved out of zn-server's
+  `records/group.rs`, which then calls it): a field of the model with a column (not `children`, not `ref_many`, not
+  a computed field without storage), not `json` or `file`, not secret and not sensitive; for `zn check` it must also
+  be visible to the view's module (4 "Visibility": its owner's fields, and the extensions of that module or of its
+  direct dependencies). Reason for one predicate: a default the check accepts is one the route accepts, now and
+  after either changes. Reading every target of a `ref` term is the caller's right, checked by the read
+  (`ZN-H421`). Pointer: `/views/<i>/group_by/<j>`.
+- `ZN-E519`: the view itself: its file or its folder (11.1, raised by the build), its root (11.2), a model that
+  does not exist or is not visible to its module (4 "Visibility"; the model of a disabled file does not exist), a
+  generated view's name used for another model or kind (11.4), the tree's bounds and rule 3's forms (raised by the
+  build at VK1, and by `zn check` too once the tree is in the manifest).
+- The build raises these codes for what it sees (the file and the syntax), `zn check` for what needs the
+  installation (kinds, fields, visibility). The manifest is untrusted, so `zn check` checks again every bound that
+  reaches it: the shape by serde, and the counts, ranges and repeats by code.
+- `zn-cli`'s `locate.rs` maps `/views/<i>/...` to `views/<name>.vue` and the line of the root attribute the pointer
+  names (written form: `group_by` is `group-by`, `lane_page` is `lane-page`), else the root's line.
+- Defaults the read later refuses: if the operator sets `ZN_GROUP_TERMS` (1 to 256) below a view's default, the
+  read answers that default with `400 ZN-H412`, and a default on a `ref` whose every target the user cannot read is
+  answered `403 ZN-H421`. In both the client reads the screen with no grouping and marks the default as not
+  applied, as part 10 treats a stale stored set, so neither breaks a screen.
+
+**11.6 Traces.**
+
+1. A list and a form. `spec/examples/sales/views/order_list.vue` is `<template><list-view model="sales:order">`
+   with a few `<field name="...">` children, and `order_form.vue` has the root `<form-view model="sales:order"
+   name="order_form">`. The build lists `views/` (two `.vue` files, no siblings), reads each (UTF-8, under
+   256 KiB) and parses it: one template block holding one root; `list-view` is the kind `list`; `model` is well
+   formed; `order_list` has no `name`, so its id is `sales:order_list`, and `order_form`'s `name` equals its file's.
+   The walk counts a few nodes at depth 2 and finds no refused form. The manifest gains, before `logic`, `"views":
+   [{"id": "sales:order_form", "kind": "form", "model": "sales:order"}, {"id": "sales:order_list", "kind": "list",
+   "model": "sales:order"}]`. `zn check`: both kinds are built and neither view sets a key; `sales:order` is the
+   module's own; `order_list` and `order_form` are generated names of `sales:order`, and the kinds match. So
+   `offered("sales:order")` holds the records `[sales:order_list]`, the form `[sales:order_form]` and the generated
+   search `sales:order_search`; `sales:order_line`, with no view, offers the generated `sales:order_line_list`,
+   `_form` and `_search`.
+2. A board with a default grouping. `order_board.vue` has the root `<board-view model="sales:order"
+   label="Pipeline" group-by="state, salesperson" page="10" lanes="5">` and three `<field>` children. The build
+   reads the kind `board`, parses `group-by` into two plain terms and the sizes into 10 and 5, and writes `{"id":
+   "sales:order_board", "kind": "board", "model": "sales:order", "label": "Pipeline", "group_by": ["state",
+   "salesperson"], "page": 10, "lanes": 5}`. `zn check`: `board` takes `group_by`, `page` and `lanes`; two terms,
+   none twice, no axis; `state` is a stored `enum` and `salesperson` a stored `ref` to `base:user`, neither secret
+   nor sensitive, both of the module's own model: both groupable. The registry gives the sizes left unset, `columns`
+   20 and `lane_page` 5. `offered("sales:order")` now holds the records `[sales:order_list, sales:order_board]`, list
+   first. Once the board's client is built it opens with part 3's lanes read over `group_by: ["state",
+   "salesperson"]`: 5 lanes a lane page and 5 cards a cell; a user who removes the second term gets 10 cards a
+   column.
+3. Refusals. `<bord-view model="sales:order">`: the build writes the kind `bord` (the tag has the framework form),
+   and `zn check` answers `ZN-E517` at `/views/<i>/kind`, no view kind `bord`, with the built kinds in the fix and
+   the root's line of its file. `group-by="lines"`: `ZN-E518` at `/views/<i>/group_by/0`, since `lines` is a
+   `children` field with no column. `group-by="state | salesperson"` on a board: `ZN-E518`, an axis on a kind that
+   takes none. `group-by="customer.country"`: the build's `ZN-E518`, since a term names a field of the view's
+   model, never a path. `page="0"` or `page="05"`: the build's `ZN-E517`.
+
+**11.7 Pull requests.** The contract first and alone, then the TypeScript half and the Rust half, which touch
+disjoint files and may run side by side once the contract is merged.
+
+1. **Contract** (a Rust builder): `manifest/view.rs` and `Manifest.views`; `spec/manifest.schema.json`;
+   `packages/sdk/src/manifest.ts` and `view-limits.ts` with its comparing test; `ZN-E185` accepting
+   `views/<name>.vue`; `docs/structure.md`; the reserved paragraph of `docs/error-codes.md` naming `ZN-E517`-`ZN-E519`
+   as 11.5 does (left to this pull request because that file is compiled in, so a change to it compiles and lints
+   most crates on push). Tests: a manifest with every view key round trips byte for byte; a
+   manifest without `views` reads and writes unchanged; an unknown key in a view, an unknown bucket and an `axis` of
+   `rows` written out fail to parse; a group term as a name and as an object; the schema parity in `contract.rs`;
+   `ZN-E185` with a disabled view, listed, and still in `views`. It touches zn-engine, so the upgrade gate runs and
+   must show no change.
+2. **TypeScript half** (a TypeScript builder): `view-parse.ts` (the only importer of Vue), `view-files.ts` (the
+   folder, the blocks, the root, the grammar, and `withViews`, called in `build.ts` `finish` after
+   `withTemplateFiles`), the codes in `errors.ts`, `ZN-M041` in `disabled.ts` and `load.ts`, the tool hash in
+   `stamp.ts`, `package.json`, `pnpm-lock.yaml`, `DEPENDENCIES.md`, the `check_repo.py` import gate and the guard's
+   two patterns with their self-tests; `spec/examples/sales/views/` (`order_list`, `order_form`, `order_board` as
+   traced, and `order_calendar` with `start="quoted_on"`) with the rebuilt dist and a raised version; the upgrade
+   fixture's `/3` with `views/entry_board.vue` (`group-by="kind"`), its rebuilt dist and its version raised (0.3.2
+   to 0.3.3), so the gate proves the release before, which reads `views` since the contract, still serves with
+   views installed; the rows of `ZN-E517`-`ZN-E519` (raised by the SDK) and the widened rows of `ZN-M041` and
+   `ZN-M053`; `docs/structure.md` section 3 and the SDK's entry. Tests, in `packages/sdk/test/views.test.ts`: each
+   refusal with its code and line; each bound on both sides of its edge (a 256 KiB file passes and one byte more is
+   refused; 10,000 nodes and a depth of 32 pass and one more is refused; 512 views pass and 513 are refused; 8 terms
+   pass and 9 are refused; sizes 1 and 10,000 pass, and 0, 10,001, `+5` and `05` are refused); the grammar's
+   accepted and refused forms; each refused rule 3 form beside an accepted `@click` and `:label`; the blocks; the
+   folder; a disabled view left out; the output sorted by id and a module without views byte-identical; the tool
+   hash moving with the parser's version; `--frozen` over the examples. The Rust tests that read the examples
+   (`cargo test -p zn-engine --test contract`, `cargo test -p zn-install --test examples`) run locally when a
+   compile slot is free, else in CI before the merge.
+3. **Rust half** (a Rust builder): `view_types.rs`, the views and `offered` in the registry, `compile::group::term`
+   with zn-server's `records/group.rs` calling it, `check/views.rs`, the codes in `check.rs`, and `locate.rs`; the
+   rows of `ZN-E517`-`ZN-E519` name `zn check` too. Tests, in `crates/zn-engine/tests/views.rs` with JSON fixtures
+   beside the others: one test per refusal with its exact code and pointer and nothing else found; each groupable
+   rule from both sides (a field with a column passes; `children`, `ref_many`, a computed field without storage,
+   `json`, `file`, a secret and a sensitive field are refused; a bucket on `date` and on `datetime` passes and on
+   `string` is refused; an extension's field from a module outside `depends` is refused); 8 terms and 9; the
+   reserved kinds and a module's kind; the order of `offered` and the generated views (a model with only a board,
+   with only a form, with none); the generated name rule; the golden table of kinds; a `locate.rs` test; zn-server's
+   group tests and `roundtrips.rs` unchanged (run them); `contract.rs` over the examples with their views.
+
+**11.8 Round trips, limits and security.**
+
+- Rule 17: no statement is added. Views are manifest data, loaded with the modules into the in-process registry at
+  install and at start; no route reads or writes them at VK1 (each kind's read is its own issue, with its budget).
+  The release's state document holds the manifests in the one write it makes today, larger by a few hundred bytes
+  per view. `roundtrips.rs` is unchanged.
+- Rule 18: every bound here is a fixed structural limit of a declaration an author writes, with its reason (4.3
+  part 4's precedent), never a cap on data, and each gets a test on both sides of its edge. The parse runs in the
+  build's parent on input bounded by `MAX_VIEW_BYTES`, the folder by `ZN_BUILD_COPY_BYTES`; the registry's work is
+  linear in the views.
+- Rule 19: no new endpoint, job, command, tool or AI path. A view grants nothing: every read it leads to goes
+  through the one access path as the caller, and the read checks its default grouping again (field read rights,
+  `ZN-H421`). A view cannot name a secret or sensitive field in its grouping or its window.
+
+**Section 12 concepts** for this part. Apply: caching (what each model offers is computed once per registry load,
+the in-process metadata cache, and is as fresh as every other manifest fact; the build cache's tree hash covers
+`views/` and its tool hash the parser); monitoring (`zn check` findings with stable codes and file lines; no route,
+so no metric). Do not apply: database index (VK1 declares `start` and a board's grouping, but no read uses them
+yet; their indexes come with VK4 and VK10, before the reads that need them); SQL transactions, idempotency key and
+saga (nothing is written); rate limiting (no route); read replicas, load balancer, sharding, consistent hashing,
+CDN and API gateway (no route and no placement); message queue, pub/sub, stream processing and WebSockets (nothing
+asynchronous); circuit breaker (no outbound call); search index, object storage, Bloom filter, NoSQL, CAP,
+replication and leader election (no new store).
 
 **Section 12 concepts.** Apply: database index (the timeline's and calendar's date fields as declared paths, a board
 view's declared grouping and order as one, a spatial index led by `tenant_id` for the map; group keys and per-group

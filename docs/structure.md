@@ -575,12 +575,14 @@ modules/<name>/
   .gen/                     never committed; only in the folder that holds modules: models.d.ts, the
                             typed registry `zn-types` writes from the built manifests (`pnpm typecheck`)
   views/
-    <name>.vue              a view: root <form-view|list-view|board-view|search-view|...
-                            model name> (kinds: decisions 4.2), our
-                            components + free HTML + Vue syntax; small <script setup>/<style scoped>
-                            inline, large ones in <name>.ts / <name>.css beside it
-    <name>_patch.vue        <patch view="<module>:<view>"> before/after/inside/replace/set/move/wrap/
-                            hide on element ids (decisions 4 "Views")
+    <name>.vue              a view: root <kind-view model="<module>:<entity>" name? label? group-by?
+                            kind keys?> (kinds and keys: decisions 4.2 part 11), our components + free
+                            HTML + Vue syntax; one <template>, small <script setup lang="ts">/<style
+                            scoped> inline, large ones in <name>.ts / <name>.css beside it; nothing
+                            else in views/ (ZN-E519)
+    <name>.vue              or a patch: <patch view="<module>:<view>"> with add/swap/remove/set/move/
+                            wrap on element ids (decisions 4 "Views"; with the views pipeline, ZN-M053
+                            until then)
   menus.ts                  navigation entries; also feed the command registry
   sequences.ts  schedules.ts  hooks.ts                    only when used; a schedule names an
                                                           exported function of a model or lib file
