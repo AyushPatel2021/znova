@@ -372,9 +372,9 @@ impl Worker {
             }
         }
         self.stop_effects(&mut running).await;
-        for (tenant, row) in running.jobs.values() {
-            self.release_cut(*tenant, row).await;
-        }
+        // Every job still listed, given back in one write per tenant under one bound (#663).
+        self.release_cuts(running.jobs.into_values().collect())
+            .await;
     }
 
     /// Effect jobs still running after the grace are told to stop: each records what finished (a

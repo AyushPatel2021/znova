@@ -530,6 +530,7 @@ company model included, after every commit attempt, and a replay of a keyed writ
 ## Jobs given back by token, and the tick in two round trips (#663, #664, 2026-12-25)
 
 A leased job a worker cut at shutdown, or one whose lease's `COMMIT` answer was lost, is given back by its lease token
-with its attempt not counted, in one statement per tenant (`zn-sql/src/queue/give_back.rs`); a schedule tick is two
+with its attempt not counted, in one statement per tenant (`zn-sql/src/queue/give_back.rs`; proved by
+`zn-jobs/src/worker/give_back_tests.rs`); a schedule tick is two
 waves, the busy check folded into the firings' insert (`zn-sql/src/queue/tick.rs`, its plan in
 `zn-sql/tests/queue_plans.rs`). Decisions 2.3 "Leases", "No pile-up, suspended tenants, shutdown" and "Round trips".
