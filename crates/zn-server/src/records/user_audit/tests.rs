@@ -157,3 +157,93 @@ fn a_disable_is_followed_by_its_session_revoke_and_names_the_user_once() {
         ]
     );
 }
+
+// ── Logins, deletes and companies | #669 ──
+
+/// The kind of each append, read from its statement's `Debug` (which names its record kind, never
+/// its values).
+fn kinds(a: &UserAudits) -> Vec<&'static str> {
+    let names = [
+        "UserLogin",
+        "UserDelete",
+        "UserCompanies",
+        "UserRoles",
+        "UserDisable",
+        "SessionRevoke",
+    ];
+    a.appends(T, BodyLimit::default())
+        .unwrap_or_else(|e| panic!("{e}"))
+        .iter()
+        .map(|f| {
+            let shown = format!("{f:?}");
+            names
+                .into_iter()
+                .find(|k| shown.contains(&format!("Some({k})")))
+                .unwrap_or("?")
+        })
+        .collect()
+}
+
+#[test]
+fn a_login_written_unchanged_notes_nothing_and_a_rename_alone_notes_it() {
+    let mut a = UserAudits::new(Some(3));
+    a.login("base:user", 2, false, false);
+    assert_eq!(count(&a), 0);
+    // The record's value changed (the credential may have had the name already, or none).
+    a.login("base:user", 2, true, false);
+    // Only the credential's name changed (the record differed from it by case alone).
+    a.login("base:user", 2, false, true);
+    a.login("base:user", 2, true, true);
+    assert_eq!(kinds(&a), ["UserLogin"; 3]);
+    assert_eq!(
+        a.records
+            .iter()
+            .map(|(_, _, n)| n.clone())
+            .collect::<Vec<_>>(),
+        [Noted::Login(false), Noted::Login(true), Noted::Login(true)]
+    );
+}
+
+#[test]
+fn each_delete_is_one_record_per_user_and_ends_no_session_of_its_own() {
+    let mut a = UserAudits::new(Some(3)).via("action");
+    a.deleted("base:user", 5, true);
+    a.deleted("base:user", 6, false);
+    assert_eq!(kinds(&a), ["UserDelete", "UserDelete"]);
+    // The credential went with the record, its sessions with it: no bump, no session revoke.
+    assert!(a.disabled().is_empty());
+    assert_eq!(a.revoke(T).map(|b| b.is_none()).ok(), Some(true));
+}
+
+#[test]
+fn a_companies_change_is_its_own_kind_in_the_order_noted() {
+    let mut a = UserAudits::new(Some(3));
+    a.roles("base:user", 5, &Links::Set(vec![1]));
+    a.companies("base:user", 5, &Links::Set(vec![2, 3]));
+    a.companies(
+        "base:user",
+        5,
+        &Links::Delta {
+            add: vec![4],
+            remove: vec![],
+        },
+    );
+    a.login("base:user", 5, true, true);
+    a.active("base:user", 5, true, false);
+    assert_eq!(
+        kinds(&a),
+        [
+            "UserRoles",
+            "UserCompanies",
+            "UserCompanies",
+            "UserLogin",
+            "UserDisable",
+            "SessionRevoke"
+        ]
+    );
+    // A company id below 1 is no record, refused before anything is sent.
+    let mut bad = UserAudits::new(Some(3));
+    bad.companies("base:user", 5, &Links::Set(vec![0]));
+    let e = bad.appends(T, BodyLimit::default()).map(|_| ());
+    assert_eq!(e.map_err(|e| e.code()), Err("ZN-A562"));
+}
