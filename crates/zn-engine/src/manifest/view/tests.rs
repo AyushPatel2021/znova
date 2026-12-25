@@ -66,7 +66,7 @@ fn a_manifest_with_every_view_key_round_trips_byte_for_byte() {
 fn a_manifest_without_views_reads_and_writes_unchanged() {
     let text = format!(r#"{{"format":1,"module":{MODULE}}}"#);
     let manifest: Manifest = serde_json::from_str(&text).expect("valid manifest");
-    assert!(manifest.views.is_empty());
+    assert_eq!(manifest.views, Vec::<View>::new());
     assert_eq!(serde_json::to_string(&manifest).expect("serializes"), text);
 }
 

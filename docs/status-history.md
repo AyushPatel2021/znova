@@ -566,5 +566,6 @@ The manifest's `views` (decisions 4.2 part 11.3): `crates/zn-engine/src/manifest
 and VK1's limits, mirrored in `packages/sdk/src/manifest.ts` and `packages/sdk/src/view-limits.ts` and described in
 `spec/manifest.schema.json` (parity in `crates/zn-engine/tests/contract.rs`). `ZN-E185` accepts a disabled
 `views/<name>.vue` and refuses a manifest that still holds that view. The layout's screen keys run to 134
-characters. The TypeScript half (the build reading `views/`) and the Rust half (`zn check`, the view types
+characters (base 0.5.0, an edge test at 134 and 135), and `ZN-E517` to `E519` are named for the later pull
+requests. The TypeScript half (the build reading `views/`) and the Rust half (`zn check`, the view types
 registry) follow.

@@ -6252,8 +6252,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
   length bound, with a code, never a silent cut, so a client that does not prune cannot grow
   it. Past that, the move to one row per screen of 4.1 part 2 applies.
 - As built (#607): the contract is `modules/base/lib/layout.ts`, a plain lib file the client imports too. `panes` maps
-  a screen key (the main view's name, `<module>:<name>`, at most 128 characters; 134 once part 11's contract pull
-  request raises it, so a generated view's id fits) to an entry of at most four keys:
+  a screen key (the main view's name, `<module>:<name>`, at most 134 characters since part 11's contract pull
+  request, base 0.5.0, #600, so a generated view's id fits; 128 before, and the check only widened) to an entry of
+  at most four keys:
   `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
   characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
   term; at most `SORT_TERMS_PER_SCREEN` 256, the largest `ZN_ORDER_TERMS` can be set to, and no field twice; base

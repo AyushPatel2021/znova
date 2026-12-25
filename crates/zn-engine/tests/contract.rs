@@ -437,8 +437,7 @@ fn the_schema_lists_the_rust_view_keys() {
     let keys = |v: &Value| -> Vec<String> {
         let mut k: Vec<String> = v
             .as_object()
-            .map(|o| o.keys().cloned().collect())
-            .unwrap_or_default();
+            .map_or_else(Vec::new, |o| o.keys().cloned().collect());
         k.sort();
         k
     };
