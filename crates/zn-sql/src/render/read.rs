@@ -402,46 +402,6 @@ fn cuts_first(q: &Read) -> bool {
 
 // ── Keyset pages split by runs (docs/decisions.md section 3 "Keyset pages split by runs") ──
 
-/// Each of `items` written by `write` as its own text (split off at `mark`), every value equal to
-/// one bound before under it sharing that one's placeholder ([`Writer::reuse_values`]).
-fn shared<T>(
-    w: &mut Writer,
-    mark: usize,
-    items: &[T],
-    write: impl Fn(&mut Writer, &T) -> Result<(), RenderError>,
-) -> Result<Vec<String>, RenderError> {
-    w.reuse_values(true);
-    let mut texts = Vec::with_capacity(items.len());
-    for item in items {
-        if let Err(e) = write(w, item) {
-            w.reuse_values(false);
-            return Err(e);
-        }
-        texts.push(w.sql.split_off(mark));
-    }
-    w.reuse_values(false);
-    Ok(texts)
-}
-
-/// The page's `WHERE` text over `filter`: the tenant setting's marker when scoped, the tenant, the
-/// filter, and the keyset's branch or nested condition unless the page reads it as a `chain`.
-fn page_filter(
-    w: &mut Writer,
-    q: &Read,
-    filter: &Cond,
-    scoped: bool,
-    chain: Option<&[Cond]>,
-) -> Result<(), RenderError> {
-    if scoped {
-        w.push("\"zn$t\".\"t\" IS NOT NULL AND ");
-    }
-    w.tenant_filter(&q.root.from.alias);
-    match (&q.keyset, chain) {
-        (Some(k), None) => and_filter(w, &beside(filter, page_keyset(q, k))),
-        _ => and_filter(w, filter),
-    }
-}
-
 /// `filter AND keyset`, folded as one condition, so a page or count with one keyset condition reads
 /// as it did when the keyset sat in the filter.
 fn beside(filter: &Cond, keyset: &Cond) -> Cond {
@@ -759,6 +719,46 @@ fn file_columns(w: &mut Writer, files: &[FileJoin], n: &mut usize) {
 }
 
 // ── One branch per rule (docs/decisions.md section 5 "Indexes for declared paths", *One branch per rule*) ──
+
+/// Each of `items` written by `write` as its own text (split off at `mark`), every value equal to
+/// one bound before under it sharing that one's placeholder ([`Writer::reuse_values`]).
+fn shared<T>(
+    w: &mut Writer,
+    mark: usize,
+    items: &[T],
+    write: impl Fn(&mut Writer, &T) -> Result<(), RenderError>,
+) -> Result<Vec<String>, RenderError> {
+    w.reuse_values(true);
+    let mut texts = Vec::with_capacity(items.len());
+    for item in items {
+        if let Err(e) = write(w, item) {
+            w.reuse_values(false);
+            return Err(e);
+        }
+        texts.push(w.sql.split_off(mark));
+    }
+    w.reuse_values(false);
+    Ok(texts)
+}
+
+/// The page's `WHERE` text over `filter`: the tenant setting's marker when scoped, the tenant, the
+/// filter, and the keyset's branch or nested condition unless the page reads it as a `chain`.
+fn page_filter(
+    w: &mut Writer,
+    q: &Read,
+    filter: &Cond,
+    scoped: bool,
+    chain: Option<&[Cond]>,
+) -> Result<(), RenderError> {
+    if scoped {
+        w.push("\"zn$t\".\"t\" IS NOT NULL AND ");
+    }
+    w.tenant_filter(&q.root.from.alias);
+    match (&q.keyset, chain) {
+        (Some(k), None) => and_filter(w, &beside(filter, page_keyset(q, k))),
+        _ => and_filter(w, filter),
+    }
+}
 
 /// Whether the page reads its arms ([`Read::arms`]): two or more, on a page cut first without an
 /// offset whose order ends in the root's `id`, so two rows with the same sort keys are one row.
