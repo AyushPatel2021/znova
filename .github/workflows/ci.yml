@@ -469,8 +469,10 @@ jobs:
             pnpm-${{ runner.os }}-
       # The tests also write Node's own JUnit report (`TEST_FLAGS`, read by the root `test` script), so the
       # next step can print each test file's time, slowest first.
+      # A missing lockfile fails this required check instead of skipping every step below green (#689).
+      - name: lockfile present
+        run: test -f pnpm-lock.yaml
       - name: typescript workspace
-        if: hashFiles('pnpm-lock.yaml') != ''
         env:
           TEST_FLAGS: --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=${{ runner.temp }}/typescript-tests.xml
         run: |
@@ -480,21 +482,19 @@ jobs:
           pnpm test
       # Each test file's time, slowest first (tools/test_timings.py), also after a failed run.
       - name: test timings per file
-        if: ${{ !cancelled() && hashFiles('pnpm-lock.yaml') != '' }}
+        if: ${{ !cancelled() }}
         env:
           REPORT: ${{ runner.temp }}/typescript-tests.xml
         run: python3 tools/test_timings.py "$REPORT"
       # Every module in modules/ builds without changing its lockfile, and the committed dist/ is what
       # the build writes (zn check runs on it in the rust job: crates/zn-engine/tests/modules.rs).
       - name: modules build frozen
-        if: hashFiles('pnpm-lock.yaml') != ''
         run: |
           pnpm build:modules --frozen
           git status --porcelain -- modules
           test -z "$(git status --porcelain -- modules)"
       # The upgrade gate's fixture (three versions of one module, one build each) is committed as built too.
       - name: upgrade gate fixture build frozen
-        if: hashFiles('pnpm-lock.yaml') != ''
         run: |
           pnpm build:upgrade --frozen
           git status --porcelain -- spec/upgrade

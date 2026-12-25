@@ -467,3 +467,51 @@ A stored layout keeps up to 256 sort terms, the largest `ZN_ORDER_TERMS` (base 0
 read's `ZN-H412`. The SDK refuses a secret field of another kind, indexed or defaulted, at definition
 (`packages/sdk/test/secret.test.ts`), and `check_repo.py` wants a test beside every module logic file and every
 model file with functions.
+
+## System reviews: finished-work notes (moved 2026-12-25, review 2026-12-25g)
+
+Hardening, third pass (2026-12-25, #638): effect keys are `zn-` and a keyed digest under a key derived from the master
+key (`zn_secret::keyed`, decisions 7.6 "Derived keys"; the server's worker sets it from a ready master key, `ZN-J713`
+without one). Every blocking file step holds a permit of `ZN_FILES_STORE_STEPS` and its tenant's share until its thread
+is done (`zn_files::Steps`, `503 ZN-F250`), and the blocking pool is `ZN_BLOCKING_THREADS`, file work at most half of
+it. A signed-in user sets at most `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` passwords (`zn_auth::actors`, `429 ZN-A504`,
+counted in `zn_auth_password_set_refusals_total`). Tests: `zn-secret` `keyed` (a known answer),
+`zn-jobs/tests/effects.rs`, `zn-files` `steps` and `store/tests.rs`, `zn-server/tests/passwords.rs`, `secrets.rs`.
+
+Hardening, third pass, second pull request (2026-12-25, #641): a numbered field's index refused for repeated numbers
+logs each tenant to fix with its count; holding those tenants so the rest of the fleet goes on is the next entry
+(decisions 7.17 part 4). Test: `zn-install/tests/numbered.rs`.
+
+Hardening, third pass, holds for repeated numbers (2026-12-25, #655): each tenant whose numbers repeat is held with
+`ZN-H819` (a tenant held for another reason keeps that hold), the release is finished without the index and the rest
+of the fleet upgrades; while the numbers still repeat a run of the same target counts them and records no release, and
+once none repeats it builds the index and moves and releases the held tenants (decisions 7.17 part 4 (2)). Tests:
+`zn-install/tests/numbered.rs`, `zn-sql/tests/control.rs`.
+
+Job lease and kinds no worker runs (2026-12-25, #598): the lease's expired branch is one range per kind and the burial
+reads only last attempts (`jobs-0004-lease-kinds`, two partial indexes), both walked only once a lease ran out, so a
+backlog of expired jobs of foreign kinds no longer slows a lease (244 ms to 2.2 ms beside 50,000) and a busy tenant's
+lease stays as before (626 buffers over 200 kinds); a job of a kind no handler runs is buried after
+`ZN_JOBS_UNHANDLED_GRACE_H` (`ZN-J820`, `zn_jobs_unhandled_total`), and until then the loop skips a tenant whose last
+visit found nothing for one poll, never one short of effect slots (`zn_jobs_visits_skipped_total`; decisions 2.3
+"Leases"). Requeueing a dead job: #660. The planned call and run-as
+key migrations move to `jobs-0005-call-user` and `jobs-0006-run-as-key`. Tests: `zn-jobs/tests/unhandled.rs`,
+`barren.rs`, `zn-sql/tests/queue_plans.rs`.
+
+Hardening, fourth pass (2026-12-25): a job runs as a user only when its kind carries its caller and loads the user
+again (module path `ZN-J707` / `ZN-J716`, the worker buries the rest with `ZN-J707`); a held or suspended tenant leases
+framework upkeep only, decided by each kind's registration (`Handlers::with_tenant_work`, every module schedule so
+registered), for the lease and the tick; `Worker::pass` exists only in test builds (zn-jobs' `test-pass`, a test-only
+switch). Decisions 2.3 "Admission". Tests: `zn-jobs/tests/admission.rs`, `zn-server/tests/jobs.rs`.
+
+Prepared job lease (2026-12-25, #661): each writer connection prepares the job lease once and runs it on a generic plan
+(`zn-sql/src/db/generic.rs`; the plan mode set for the opening wave's transaction only, a stale statement resent once),
+so a lease skips its 2.1 to 2.3 ms of planning (decisions 2.3 "Leases", *Prepared lease*; `zn_db_wave_prepares_total`).
+Proved by `zn-sql/tests/lease_prepared.rs` (one prepare per connection, the stale resend) and `zn-jobs/tests/barren.rs`
+(a visit whose lease timed out is never skipped).
+
+Hardening, sixth pass (2026-12-25): zn-build writes each output whole (a new temporary file beside it, flushed, then
+renamed into place), the lockfile and bundle before the manifest, removals last, and only into a real module folder and
+`dist/` over regular files (`ZN-E525`, looked at for every folder before any is evaluated; `packages/sdk/src/outputs.ts`);
+zn-types writes `.gen/models.d.ts` the same way. Leftover temporary files are ignored by git and left out of the copy
+and the build cache's hash (decisions 4, the build sandbox). Test: `packages/sdk/test/outputs.test.ts`.

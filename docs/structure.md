@@ -1589,7 +1589,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   merged; CI checks out the full history), and status numbers (`check_status_numbers`: a numbered item of
   `docs/status-detail.md` or `docs/status-history.md` (not `docs/status.md`, whose numbered list is the autopilot
   rules since the work queue moved to GitHub Issues), its first line and the indented lines under it, that says merged, done or landed as a whole
-  word fails unless it names a `#N` or says no PR), and raised codes (`check_unraised_codes`: a code row of
+  word fails unless it names a `#N` or says no PR), the review log (`check_review_section`: under `docs/status.md`'s
+  "System reviews" only the intro, the table and the "Next review" paragraph stand; notes of finished work go to
+  `docs/status-history.md`), and raised codes (`check_unraised_codes`: a code row of
   `docs/error-codes.md` fails when its code appears in no file outside markdown under `crates/`, `packages/`,
   `modules/`, `spec/` or `tools/`, read from the index, `tools/check_repo.py` aside, counting only code: not a
   comment (`//`, `///`, `/* */`, `#`, a Python docstring) and not test code (a member's tests/, benches/ and
@@ -1715,7 +1717,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   beside others fails).
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` and every
   shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole option counts; an
-  alias's value is judged as the command it stands for), force pushes, `git
+  alias's value is judged as the command it stands for), force, mirror and deleting pushes (`--delete`, `-d`, a
+  `:ref` refspec), another config file for git (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, a moved `HOME`, an
+  `include.path`), `git
   stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
   by every worktree), `git checkout -- <file>`, `checkout -f` and `git restore` without `--staged` (they drop every
   uncommitted change in the file; a `checkout <file>` without `--` reads like a branch and passes),

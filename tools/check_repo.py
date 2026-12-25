@@ -277,7 +277,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_password_literals(files, cwd, base=base) + check_unchecked_pipes(files, cwd)
                 + check_backend_signals(files, cwd) + check_bench_baselines(files, cwd)
                 + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd)
-                + check_decimal_context(files, cwd))
+                + check_decimal_context(files, cwd) + check_review_section(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -433,7 +433,7 @@ def self_test() -> None:
         assert run(root, staged=True), "new crate files without docs/status.md must fail when staged"
         # The same rule over a pull request's commits (CI): files added since the base without status.md.
         commit = ("-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m")
-        (root / "docs/status.md").write_text("# Status\n")
+        (root / "docs/status.md").write_text("# Status\n\n## System reviews\n")
         git("add", "docs/status.md", cwd=root)
         git(*commit, "base", cwd=root)
         assert run(root, staged=False, base="HEAD") == [], run(root, staged=False, base="HEAD")
@@ -583,6 +583,7 @@ def self_test() -> None:
     bench_baselines_self_test()
     test_files_self_test()
     decimal_context_self_test()
+    review_section_self_test()
     print("check_repo self-test passed")
 
 
@@ -4336,6 +4337,83 @@ def decimal_context_self_test() -> None:
         for entry in ("named.py", "none.py", "gone.py"):
             stale = check_decimal_context(files, root, {entry: "r"})
             assert any(e.startswith(f"{entry}: a stale DECIMAL_CONTEXT_ALLOWED") for e in stale), stale
+
+
+# "System reviews" in docs/status.md is the review log: its intro, the table and the "Next review" paragraph. Notes of
+# finished work drifted into it twice (the 2026-12-24b and 2026-12-25g reviews); they belong in docs/status-history.md.
+REVIEW_SECTION = "a paragraph under \"System reviews\" that is neither its intro, a table row nor the \"Next review\" " \
+                 "paragraph: move notes of finished work to docs/status-history.md"
+
+
+def review_section_errors(text: str, name: str = "docs/status.md") -> list[str]:
+    """Known limit: a note glued to the end of the "Next review" paragraph reads as its continuation."""
+    lines = [line.rstrip() for line in text.splitlines()]
+    try:
+        start = lines.index("## System reviews")
+    except ValueError:
+        # A renamed or missing heading would turn the gate off without a word.
+        return [f"{name}: no \"## System reviews\" heading, so the review log gate cannot find its section"]
+    errors, table_seen, previous_blank = [], False, True
+    for n, line in enumerate(lines[start + 1:], start + 2):
+        if line.startswith("## "):
+            break
+        if not line.strip():
+            previous_blank = True
+            continue
+        if line.startswith("|"):
+            table_seen, previous_blank = True, False
+            continue
+        if previous_blank or (table_seen and lines[n - 2].startswith("|")):
+            # A new paragraph: before the table it is the intro, after it only "Next review" may stand.
+            if table_seen and not line.startswith("Next review:"):
+                errors.append(f"{name}:{n}: {REVIEW_SECTION}")
+        previous_blank = False
+    return errors
+
+
+def check_review_section(files: list[str], cwd: Path) -> list[str]:
+    if "docs/status.md" not in files:
+        return []
+    text = read("docs/status.md", cwd)
+    if text is None:
+        return ["docs/status.md: cannot read it from the index, so the review section gate cannot check it"]
+    return review_section_errors(text)
+
+
+def review_section_self_test() -> None:
+    head = "# Status\n\n## System reviews\n\nIntro line.\nMore intro.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n"
+    tail = "\n## Routines\n\nAnything here.\n\nMore.\n"
+    good = head + "Next review: due soon,\nsecond line.\n" + tail
+    assert review_section_errors(good) == [], review_section_errors(good)
+    bad = head + "Next review: due soon.\n\nHardening, a pass: notes.\nmore notes.\n" + tail
+    assert review_section_errors(bad) == [f"docs/status.md:14: {REVIEW_SECTION}"], review_section_errors(bad)
+    glued = head + "Next review: due soon.\n\nA note.\nB note.\n\nC note.\n" + tail
+    assert len(review_section_errors(glued)) == 2, review_section_errors(glued)
+    assert review_section_errors("# Status\n") == ["docs/status.md: no \"## System reviews\" heading, so the review "
+                                                     "log gate cannot find its section"]
+    assert review_section_errors(good.replace("## System reviews", "## System reviews  ")) == []
+    glued_row = head.replace("| 1 | 2 |\n\n", "| 1 | 2 |\nHardening note.\n\n") + "Next review: x.\n" + tail
+    assert review_section_errors(glued_row) == [f"docs/status.md:11: {REVIEW_SECTION}"], review_section_errors(glued_row)
+    # Through the gate itself, as run() calls it: a stray paragraph and an unreadable file both fail.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs").mkdir()
+        (root / "docs/status.md").write_text(bad)
+        git("add", "docs/status.md", cwd=root)
+        assert check_review_section(["docs/status.md"], root) == [f"docs/status.md:14: {REVIEW_SECTION}"]
+        # run() needs a whole repository; that it calls this gate is read from its source.
+        import inspect
+
+        assert "check_review_section(files, cwd)" in inspect.getsource(run), "run() must call check_review_section"
+        git("rm", "-q", "--cached", "docs/status.md", cwd=root)
+        assert check_review_section(["docs/status.md"], root) == [
+            "docs/status.md: cannot read it from the index, so the review section gate cannot check it"]
+    # A paragraph between table rows is refused too, and the next section's paragraphs are not this gate's.
+    split = head.replace("| 1 | 2 |\n", "| 1 | 2 |\n\nStray.\n\n| 3 | 4 |\n") + "Next review: x.\n" + tail
+    assert len(review_section_errors(split)) == 1, review_section_errors(split)
 
 
 if __name__ == "__main__":
