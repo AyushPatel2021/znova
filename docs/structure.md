@@ -1038,8 +1038,9 @@ capabilities it requests.
 ### Server and build settings
 
 The environment settings of `cargo run -p zn-server` and of `zn-build` (and `zn build`), moved here from
-CLAUDE.md's Commands block. `tools/check_repo.py` (`check_guide_settings`) reads the `ZN_*` names here, and the
-operator guides under `docs/guide/` may name only these.
+CLAUDE.md's Commands block. `tools/check_repo.py` (`check_guide_settings`, `check_code_settings`) reads the
+`ZN_*` names here: the operator guides under `docs/guide/` may name only these, and every name the code reads is
+here.
 
 `pnpm build:modules` and `zn build`, env:
 
@@ -1487,6 +1488,24 @@ at most `ZN_FILES_SPOOL_TENANT_BYTES`), `ZN_EXPORT_MIN_READ_BYTES_PER_S` 4194304
 worker's `ZN_IMPORT_WORKER_WALL_S` 3600 (10 to 86400). The start checks between them answer `ZN-H648`. The other import and export settings are listed in
 decisions 3.1 "Limits".
 
+Test and bench settings (read only by tests, test helpers and the bench examples, never by a server or a CLI command
+in production; listed so every `ZN_*` name the code reads is documented, `check_code_settings`):
+
+```
+ZN_TEST_PG_HOST 127.0.0.1, ZN_TEST_PG_PORT 54318
+(dev/compose.yaml and CI), ZN_TEST_PG_OWNER znova,
+ZN_TEST_PG_APP zn_app, ZN_TEST_PG_CONTROL zn_control,
+ZN_TEST_PG_ACROSS and ZN_TEST_PG_AUDIT (the across and
+audit roles, defaults zn_sql::across::DEFAULT_ACROSS_ROLE
+and zn_sql::audit_role::DEFAULT_AUDIT_ROLE): the test
+database and its roles. ZN_BLESS (set: zn-schema's golden
+tests rewrite their files; review the diff).
+ZN_BENCH_DB, ZN_BENCH_ROWS 1000000, ZN_BENCH_TENANTS 1000:
+the zn-install bench examples (recompute_pages,
+start_tenants). ZN_T_LOG_KEEP_MONTHS 12 (1..1200): the
+retention setting of the partition tests' own table.
+```
+
 ## 8. Gates in detail
 
 How each gate in CLAUDE.md "Gates" checks, moved from there verbatim; CLAUDE.md keeps what each gate enforces and
@@ -1577,7 +1596,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `docs/guide/` page, read from the index, is one the `### Server and build settings` block of
   `docs/structure.md` (section 7) or the Commands section below names, a prefix such as
   `ZN_FILTER_*` matching some name there, so a guide never sends an operator to a renamed or missing setting),
-  and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
+  code settings (`check_code_settings`, the other direction: every `ZN_*` name in a quoted string literal of a `.rs`
+  or `.ts` file under `crates/`, `packages/` or `tools/zn-t/` is named in that block or in the Commands section;
+  test and bench settings have their own block there), and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
   has a one-line `run: ... tools/x --self-test` step in a workflow, sits in the self-test list of `.githooks/pre-commit`
   and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the three data generators; a stale
   reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`), and the
