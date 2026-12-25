@@ -208,7 +208,10 @@ and the build cache's hash (decisions 4, the build sandbox). Test: `packages/sdk
 
 Hardening, fifth pass (2026-12-25, in progress): the query model's `Bump` raises a counter in SQL in one wave statement
 (decisions 8 "Waves", *Bumps*; `zn-sql/src/render/bump.rs`, `tests/wave.rs`); turning a user off ends their sessions in
-the same commit (decisions 7.7 "Ending sessions"; `zn-server/tests/user_disable.rs`).
+the same commit (decisions 7.7 "Ending sessions"; `zn-server/tests/user_disable.rs`); one account administrator rule
+for every account-wide gate, user creates, deletes and changes of roles, companies, the active marker or the login
+need it (`ZN-A630`), and `zn check` warns at a record rule writing user records (`ZN-E520`; decisions 7.9 "Account
+administration"; `zn-server/tests/account_admin.rs`).
 
 ## Routines
 

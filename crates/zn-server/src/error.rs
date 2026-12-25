@@ -115,6 +115,10 @@ pub mod code {
     /// `409`: an update moving a numbered record into another series, or a draw whose record has
     /// no series date or keeps a number of another period (`records/sequence.rs`, decisions 7.17).
     pub const SEQUENCE_SERIES: &str = "ZN-H812";
+    /// `403`: a write that only an account administrator makes (a user record created or deleted,
+    /// or its roles, companies, active marker or login changed) by a caller who is not one
+    /// (`records/apply.rs`, [`crate::caller::Caller::account_admin`], docs/decisions.md 7.9).
+    pub const ACCOUNT_ADMIN: &str = "ZN-A630";
 }
 
 impl ApiError {

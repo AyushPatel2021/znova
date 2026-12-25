@@ -12371,6 +12371,27 @@ used: queues and pub/sub (revocation is the auth epoch in Postgres plus the cach
 sharding and replicas (per-tenant rows, read like sessions), consistent hashing (per process state as today),
 object storage and CDN (the list is a local file the operator places).
 
+**Account administration** (hardening, fifth pass, 2026-12-25). One rule names an account administrator:
+`Caller::account_admin` (zn-server `caller.rs`), the update right on the principal model with no record rule
+narrowing it (`rows` equal to `Cond::True`, the test of "Administrators are account-wide" in 7.1). Every
+account-wide gate calls it: the record password route (`ZN-A616`), `audit.read` (7.7), `sequence.manage`
+(7.17), and the writes to user records only an administrator makes. Those writes are creating or deleting a
+user record and changing a user's roles, companies, active marker or login: a caller who may update users only
+through a record rule (a user's own record, say) still saves the other fields, and is refused those with `403
+ZN-A630`. Creating a user is account administration because the login is required, so a create always names
+it; deleting one ends the user's access, so it is gated the same way. The check reads no database and does not
+depend on the record, so it answers the same bytes for the caller's own record, another user's and a missing
+one (rule 9); the record API makes it before it checks the records a body names (no statement sent, tested by
+count), and the writer makes it again on every create, update and delete of the principal model, so an action's
+ops and nested records meet it too (principal writes always go op by op, 2.3). A role run has no user and its
+role may not write users at all (`ZN-E190`). `zn check` warns (`ZN-E520`) at every record rule granting
+create, update or delete on the principal model, since every role it names stops being an administrator. Rule
+17: no statement more on any path; the gate is a scope compile in memory. Tests:
+`crates/zn-server/tests/account_admin.rs` (each guarded field on three ids, byte-identical and at the
+statements of any signed-in request; another field saves; an administrator makes them all; create and delete;
+an action, its earlier op rolled back), `crates/zn-server/src/caller.rs` (the rule), `crates/zn-engine/tests/
+schedules.rs` (the warning per op, none for reading or another model or without a principal).
+
 ### 7.10 Tenant lifecycle and feature flags: design (2026-12-21, lead under autopilot; built in its own pull requests)
 
 Two items of the backend milestone (multi-tenancy, owner 2026-11-20) in the control plane: a tenant's life from

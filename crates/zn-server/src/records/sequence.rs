@@ -15,12 +15,12 @@
 
 use axum::http::StatusCode;
 use zn_engine::manifest::Date;
-use zn_engine::registry::{Field, Model, Operation};
+use zn_engine::registry::{Field, Model};
 use zn_sql::query::{CmpOp, Cond, Value};
 use zn_sql::sequence::{Numbered, Reset, UpdateFill};
 use zn_sql::{DbError, Ident};
 
-use super::{col, related_scope};
+use super::col;
 use crate::caller::Caller;
 use crate::error::{ApiError, code};
 use crate::state::AppState;
@@ -122,16 +122,10 @@ fn period(reset: Reset, date: &Value) -> Option<(String, String)> {
 /// # Errors
 /// The compiler's errors on the principal model's access.
 pub(crate) fn manages(state: &AppState, caller: &Caller) -> Result<bool, ApiError> {
-    let Some(principal) = state.registry().principal() else {
-        return Ok(false);
-    };
     if caller.user.is_none() {
         return Ok(false);
     }
-    Ok(
-        related_scope(state, caller, principal.model, Operation::Update)?
-            .is_some_and(|scope| scope.rows == Cond::True),
-    )
+    caller.account_admin(state)
 }
 
 /// `403 ZN-H810`: a number given on a create by a caller without `sequence.manage`.

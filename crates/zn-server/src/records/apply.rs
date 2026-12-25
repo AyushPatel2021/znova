@@ -246,7 +246,8 @@ impl<'a> Writer<'a> {
     /// Creates `drafts` of `model` together and returns their ids, in order.
     ///
     /// # Errors
-    /// Write errors mapped onto the values, logic failures.
+    /// `403 ZN-A630` a user record created by a caller who does not administer the account
+    /// ([`Writer::account_gate`]), write errors mapped onto the values, logic failures.
     pub async fn create(
         &mut self,
         model: &Model,
@@ -255,6 +256,7 @@ impl<'a> Writer<'a> {
         if drafts.is_empty() {
             return Ok(Vec::new());
         }
+        self.account_gate(model, None)?;
         let mut rows: Vec<NewRow> = Vec::with_capacity(drafts.len());
         for draft in &drafts {
             let mut row = NewRow {
@@ -358,6 +360,7 @@ impl<'a> Writer<'a> {
     /// bumps it, sets `updated_at` and `updated_by`.
     ///
     /// # Errors
+    /// `403 ZN-A630` a change only an account administrator makes ([`Writer::account_gate`]),
     /// `ZN-H406` not in scope, `ZN-H415` version, `ZN-A517` a principal's login taken, write errors.
     pub async fn update(
         &mut self,
@@ -367,6 +370,7 @@ impl<'a> Writer<'a> {
         version: Option<i64>,
         changes: Changes<'_>,
     ) -> Result<(), ApiError> {
+        self.account_gate(model, Some(&changes))?;
         let active = self.active_written(model, &changes);
         let Some((current, was_active)) = self.current(model, scope, id, active.as_ref()).await?
         else {
@@ -465,13 +469,15 @@ impl<'a> Writer<'a> {
     /// it changed, gets the guard's answer instead (an action's `ZN-H427`).
     ///
     /// # Errors
-    /// `ZN-H417` still referenced, the guard's answer, database errors.
+    /// `403 ZN-A630` a user record deleted by a caller who does not administer the account
+    /// ([`Writer::account_gate`]), `ZN-H417` still referenced, the guard's answer, database errors.
     pub async fn delete(
         &mut self,
         model: &Model,
         scope: &Scope,
         id: i64,
     ) -> Result<bool, ApiError> {
+        self.account_gate(model, None)?;
         let rows = self.guarded(model, scope, id);
         if !self.matches(model, rows.clone(), id).await? {
             return match self.refusal(model, scope, id).await? {
@@ -1772,6 +1778,64 @@ impl Writer<'_> {
 }
 
 // ── The wave a schedule page sends before its job commits | docs/decisions.md 7.7 "When" ──
+
+// ── Account administration | docs/decisions.md 7.9 "Account administration" ──
+
+impl Writer<'_> {
+    /// [`account_gate`] for this writer's caller.
+    fn account_gate(&self, model: &Model, changes: Option<&Changes<'_>>) -> Result<(), ApiError> {
+        account_gate(self.state, self.caller, model, changes)
+    }
+}
+
+/// `403 ZN-A630` unless `caller` administers the account
+/// ([`crate::caller::Caller::account_admin`]), when a write to `model` is one only an administrator
+/// makes: a create or a delete of a principal record (`changes` `None`), or an update naming its
+/// roles, companies, active marker or login. Decided before any statement and the same for every
+/// record id, so a missing record and an unreadable one answer alike; any other write, and every
+/// write to another model, passes. The record API calls it before it checks the records a body
+/// names (no statement sent); the writer calls it again for every create, update and delete, so
+/// an action's ops and nested records meet it too.
+///
+/// # Errors
+/// `403 ZN-A630`; the compiler's errors on the principal model's access.
+pub(crate) fn account_gate(
+    state: &AppState,
+    caller: &Caller,
+    model: &Model,
+    changes: Option<&Changes<'_>>,
+) -> Result<(), ApiError> {
+    let Some(p) = state.registry().principal() else {
+        return Ok(());
+    };
+    if p.model != model.handle() {
+        return Ok(());
+    }
+    if let Some(changes) = changes {
+        let names = changes.names();
+        let guarded = [&p.roles, &p.companies, &p.active, &p.login];
+        if !guarded.iter().any(|f| names.contains(f.as_str())) {
+            return Ok(());
+        }
+    }
+    if caller.account_admin(state)? {
+        return Ok(());
+    }
+    tracing::warn!(
+        tenant = caller.tenant().0,
+        actor = caller.user,
+        model = %model.id,
+        code = code::ACCOUNT_ADMIN,
+        "a write only an account administrator makes was refused"
+    );
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        code::ACCOUNT_ADMIN,
+        "only an account administrator creates or deletes users or changes their roles, \
+         companies, active marker or login",
+    )
+    .fix("ask an administrator whose update right on users is not narrowed by a record rule"))
+}
 
 /// The statements of [`Writer::draw_now`]: the draw first when there is one, then the audit records
 /// in their order, with the draw's place. None when there is neither, so nothing is sent; sent in

@@ -500,18 +500,81 @@ fn a_run_role_may_hold_a_write_on_the_users_own_record() {
             json!(["sales:user", "contacts:manager", "people:reader"]);
         findings(m)
     };
+    // The rule's own warning (ZN-E520, below) comes with it either way.
+    let rule = (
+        code::ACCOUNT_RULE,
+        "people".to_owned(),
+        "/rules/0/ops".to_owned(),
+    );
     assert_eq!(
         narrowed(json!(["id", "=", {"$ctx": "user"}])),
-        [],
+        [rule.clone()],
         "own record"
     );
     assert_eq!(
         narrowed(json!(["active", "=", true])),
-        [(
-            code::SCHEDULE_ROLE,
-            "sales".to_owned(),
-            format!("{AT}/run_as")
-        )],
+        [
+            rule,
+            (
+                code::SCHEDULE_ROLE,
+                "sales".to_owned(),
+                format!("{AT}/run_as")
+            )
+        ],
         "every active user"
     );
+}
+
+// ── A record rule writing user records (ZN-E520, docs/decisions.md 7.9 "Account administration") ──
+
+/// `with_people_roles()` with one rule on `model` for `people:reader`, its `ops` as given: the
+/// findings, every severity.
+fn with_rule(model: &str, ops: Json) -> Vec<(&'static str, String, String, bool)> {
+    let mut m = with_people_roles();
+    m[0]["access"][2]["update"] = json!(true);
+    m[0]["access"][2]["create"] = json!(true);
+    m[0]["access"][2]["delete"] = json!(true);
+    m[0]["rules"] = json!([{"name": "own_user", "model": model, "roles": ["people:reader"],
+                            "filter": ["id", "=", {"$ctx": "user"}], "ops": ops}]);
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    check(&manifests)
+        .into_iter()
+        .filter(|f| f.code != code::NO_ACCESS)
+        .map(|f| (f.code, f.module.clone(), f.pointer.clone(), f.is_error()))
+        .collect()
+}
+
+#[test]
+fn a_rule_writing_user_records_warns_that_its_roles_administer_no_account() {
+    let warning = (
+        code::ACCOUNT_RULE,
+        "people".to_owned(),
+        "/rules/0/ops".to_owned(),
+        false,
+    );
+    for ops in [
+        json!({"update": true}),
+        json!({"create": true}),
+        json!({"delete": true}),
+        json!({"read": true, "update": true, "create": true, "delete": true}),
+    ] {
+        assert_eq!(
+            with_rule("people:user", ops.clone()),
+            [warning.clone()],
+            "{ops}"
+        );
+    }
+    // Reading users through a rule, and writing another model through one, are no finding.
+    assert_eq!(with_rule("people:user", json!({"read": true})), [], "reads");
+    assert_eq!(
+        with_rule("people:company", json!({"update": true})),
+        [],
+        "another model"
+    );
+    // Without a principal there is no user model to warn about.
+    let mut m = with(&[nightly()]);
+    m[SALES]["rules"] = json!([{"name": "own_order", "model": "sales:order",
+                                "roles": ["sales:user"], "filter": ["state", "=", "draft"],
+                                "ops": {"update": true}}]);
+    assert_eq!(findings(m), [], "no principal");
 }

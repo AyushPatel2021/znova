@@ -25,7 +25,7 @@ use zn_engine::registry::{Field, Model, Operation, Storage};
 use zn_sql::Tx;
 use zn_sql::request_key::Stored;
 
-use super::apply::{Draft, Writer};
+use super::apply::{Draft, Writer, account_gate};
 use super::attach::{self, Attaching, Keep};
 use super::body::escape;
 use super::changes::{self, Changes, Place};
@@ -152,6 +152,7 @@ async fn creating<'a>(
     let b = body::object(&json, &["values"])?;
     let scope = scope(state, caller, model, Operation::Create, None)?;
     let changes = changes::read(model, b.get("values"), true)?;
+    account_gate(state, caller, model, None)?;
     let (children, stopped) = nested(state, caller, &changes.children);
     // Every record the parent and its children name, in one statement per target model (rule 17);
     // the first unreadable one in request order answers, then an error reading a later child, as
@@ -369,6 +370,7 @@ async fn updating<'a>(
     if changes.is_empty() {
         return Err(ApiError::shape("/values", "nothing to change"));
     }
+    account_gate(state, caller, model, Some(&changes))?;
     let refs: Vec<&links::Refs<'_>> = changes.refs.iter().collect();
     links::check(state, caller, &refs).await?;
     let keep = Keep {
@@ -478,6 +480,7 @@ fn deleting<'a>(
     let model = model(state, model_id)?;
     let id = path_id(id)?;
     let scope = scope(state, caller, model, Operation::Delete, None)?;
+    account_gate(state, caller, model, None)?;
     Ok((model, id, scope))
 }
 
