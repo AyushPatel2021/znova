@@ -13,9 +13,13 @@ use zn_engine::compile::group::{Ungroupable, term};
 use zn_engine::manifest::{MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_PAGE, MAX_VIEWS};
 use zn_engine::physical::Catalog;
 use zn_engine::registry::{Offer, Registry};
-use zn_engine::view_types::{KindState, Place, Shown, ViewKey, ViewKind, ViewTypes};
+use zn_engine::view_types::{KindState, ViewKey, ViewKind, ViewTypes};
 
 const VIEWS: &str = include_str!("fixtures/views.json");
+/// A refusal case: what it shows, the edit, and what the message says.
+type Case = (&'static str, fn(&mut [Json]), &'static str);
+/// An edit of the fixtures that captures values.
+type Edit = Box<dyn FnOnce(&mut [Json])>;
 const CONTACTS: usize = 0;
 const SALES: usize = 1;
 const INVOICING: usize = 2;
@@ -132,164 +136,25 @@ fn the_fixture_views_load_with_no_finding() {
 
 #[test]
 fn the_framework_kinds_are_the_decided_ones() {
-    use ViewKey::{Columns, End, GroupBy, LanePage, Lanes, Page, Rows, Start};
-    let row = |k: &ViewKind| {
-        let state = match &k.state {
-            KindState::Built => "built".to_owned(),
-            KindState::Reserved(step) => format!("reserved: {step}"),
-        };
-        (
-            k.name.clone(),
-            k.version,
-            k.place,
-            state,
-            k.takes.clone(),
-            k.needs.clone(),
-            k.defaults.clone(),
-            k.axis,
-            k.shown,
-        )
-    };
     let types = ViewTypes::framework();
-    let rows: Vec<_> = types.kinds().iter().map(row).collect();
-    let b = |s: &str| s.to_owned();
-    let none: Vec<ViewKey> = Vec::new();
-    let no_defaults: Vec<(ViewKey, u32)> = Vec::new();
-    let expected = vec![
-        (
-            b("list"),
-            1,
-            Place::Records,
-            b("built"),
-            vec![GroupBy],
-            none.clone(),
-            no_defaults.clone(),
-            false,
-            Shown::All,
-        ),
-        (
-            b("board"),
-            1,
-            Place::Records,
-            b("built"),
-            vec![GroupBy, Page, Columns, Lanes, LanePage],
-            none.clone(),
-            vec![(Page, 20), (Columns, 20), (Lanes, 10), (LanePage, 5)],
-            false,
-            Shown::FirstTwo,
-        ),
-        (
-            b("calendar"),
-            1,
-            Place::Records,
-            b("built"),
-            vec![GroupBy, Start, End],
-            vec![Start],
-            no_defaults.clone(),
-            false,
-            Shown::FirstAsColours,
-        ),
-        (
-            b("timeline"),
-            1,
-            Place::Records,
-            b("built"),
-            vec![GroupBy, Start, End, Page, Rows],
-            vec![Start],
-            vec![(Page, 20), (Rows, 20)],
-            false,
-            Shown::First,
-        ),
-        (
-            b("chart"),
-            1,
-            Place::Records,
-            b("built"),
-            vec![GroupBy],
-            none.clone(),
-            no_defaults.clone(),
-            false,
-            Shown::All,
-        ),
-        (
-            b("pivot"),
-            1,
-            Place::Records,
-            b("built"),
-            vec![GroupBy],
-            none.clone(),
-            no_defaults.clone(),
-            true,
-            Shown::All,
-        ),
-        (
-            b("map"),
-            1,
-            Place::Records,
-            b("reserved: VK9 (decisions 4.2 part 7)"),
-            none.clone(),
-            none.clone(),
-            no_defaults.clone(),
-            false,
-            Shown::None,
-        ),
-        (
-            b("form"),
-            1,
-            Place::Record,
-            b("built"),
-            none.clone(),
-            none.clone(),
-            no_defaults.clone(),
-            false,
-            Shown::None,
-        ),
-        (
-            b("search"),
-            1,
-            Place::Search,
-            b("built"),
-            none.clone(),
-            none.clone(),
-            no_defaults.clone(),
-            false,
-            Shown::None,
-        ),
-        (
-            b("insights"),
-            1,
-            Place::Part,
-            b("reserved: 4.1 build step 2"),
-            none.clone(),
-            none.clone(),
-            no_defaults.clone(),
-            false,
-            Shown::None,
-        ),
-        (
-            b("preview"),
-            1,
-            Place::Part,
-            b("reserved: 4.1 build step 3"),
-            none.clone(),
-            none.clone(),
-            no_defaults.clone(),
-            false,
-            Shown::None,
-        ),
-        (
-            b("assistant"),
-            1,
-            Place::Part,
-            b("reserved: 4.1 build step 3"),
-            none.clone(),
-            none,
-            no_defaults,
-            false,
-            Shown::None,
-        ),
-    ];
-    assert_eq!(rows, expected);
+    let rows: Vec<String> = types.kinds().iter().map(golden_row).collect();
+    assert_eq!(
+        rows,
+        [
+            "list v1 Records built takes=group_by needs= defaults= axis=false shown=All",
+            "board v1 Records built takes=group_by,page,columns,lanes,lane_page needs= defaults=page:20,columns:20,lanes:10,lane_page:5 axis=false shown=FirstTwo",
+            "calendar v1 Records built takes=group_by,start,end needs=start defaults= axis=false shown=FirstAsColours",
+            "timeline v1 Records built takes=group_by,start,end,page,rows needs=start defaults=page:20,rows:20 axis=false shown=First",
+            "chart v1 Records built takes=group_by needs= defaults= axis=false shown=All",
+            "pivot v1 Records built takes=group_by needs= defaults= axis=true shown=All",
+            "map v1 Records reserved: VK9 (decisions 4.2 part 7) takes= needs= defaults= axis=false shown=None",
+            "form v1 Record built takes= needs= defaults= axis=false shown=None",
+            "search v1 Search built takes= needs= defaults= axis=false shown=None",
+            "insights v1 Part reserved: 4.1 build step 2 takes= needs= defaults= axis=false shown=None",
+            "preview v1 Part reserved: 4.1 build step 3 takes= needs= defaults= axis=false shown=None",
+            "assistant v1 Part reserved: 4.1 build step 3 takes= needs= defaults= axis=false shown=None",
+        ]
+    );
     assert_eq!(types.rank("list"), Some(0));
     assert_eq!(types.rank("pivot"), Some(5));
     assert_eq!(types.rank("bord"), None);
@@ -316,6 +181,31 @@ fn the_framework_kinds_are_the_decided_ones() {
             ("end", "end")
         ]
     );
+}
+
+/// One kind on one line: name, version, place, state, keys, defaults, axis and terms shown.
+fn golden_row(k: &ViewKind) -> String {
+    let keys = |keys: &[ViewKey]| keys.iter().map(|k| k.name()).collect::<Vec<_>>().join(",");
+    let state = match &k.state {
+        KindState::Built => "built".to_owned(),
+        KindState::Reserved(step) => format!("reserved: {step}"),
+    };
+    let defaults: Vec<String> = k
+        .defaults
+        .iter()
+        .map(|(key, v)| format!("{}:{v}", key.name()))
+        .collect();
+    format!(
+        "{} v{} {:?} {state} takes={} needs={} defaults={} axis={} shown={:?}",
+        k.name,
+        k.version,
+        k.place,
+        keys(&k.takes),
+        keys(&k.needs),
+        defaults.join(","),
+        k.axis,
+        k.shown
+    )
 }
 
 #[test]
@@ -427,7 +317,7 @@ fn more_than_max_views_is_refused_and_max_views_pass() {
 
 #[test]
 fn a_view_id_must_be_the_modules_sorted_and_unique() {
-    let cases: [(&str, fn(&mut [Json]), &str); 5] = [
+    let cases: [Case; 5] = [
         (
             "another module",
             |m| set(m, CONTACTS, "/views/3/id", json!("sales:contact_list")),
@@ -464,7 +354,7 @@ fn a_view_id_must_be_the_modules_sorted_and_unique() {
 #[test]
 fn a_view_model_must_exist_and_be_visible() {
     let (f, k) = only(edited(|m| {
-        set(m, CONTACTS, "/views/3/model", json!("contacts:person"))
+        set(m, CONTACTS, "/views/3/model", json!("contacts:person"));
     }));
     assert_eq!(k, key(code::VIEW, "contacts", "/views/3/model"));
     assert!(f.message.contains("unknown model \"contacts:person\""));
@@ -491,8 +381,7 @@ fn a_view_of_a_disabled_model_is_a_view_of_no_model() {
     // Switching models/tag.ts off removes `contacts:tag`; the references to it say so (ZN-E184).
     let removed = m[CONTACTS]["models"]
         .as_array_mut()
-        .map(|models| models.remove(0))
-        .unwrap_or_else(|| panic!("models"));
+        .map_or_else(|| panic!("models"), |models| models.remove(0));
     assert_eq!(removed["id"], "contacts:tag");
     m[CONTACTS]["module"]["disabled"] = json!(["models/tag.ts"]);
     m[CONTACTS]["views"] =
@@ -520,12 +409,12 @@ fn a_blank_label_is_refused() {
 fn a_generated_views_name_is_that_models_view_of_that_kind() {
     // contact_list as a board, contact_form of another model.
     let (f, k) = only(edited(|m| {
-        set(m, CONTACTS, "/views/3/kind", json!("board"))
+        set(m, CONTACTS, "/views/3/kind", json!("board"));
     }));
     assert_eq!(k, key(code::VIEW, "contacts", "/views/3"));
     assert!(f.message.contains("generated list view"), "{}", f.message);
     let (f, k) = only(edited(|m| {
-        set(m, CONTACTS, "/views/2/model", json!("contacts:tag"))
+        set(m, CONTACTS, "/views/2/model", json!("contacts:tag"));
     }));
     assert_eq!(k, key(code::VIEW, "contacts", "/views/2"));
     assert!(
@@ -572,6 +461,9 @@ fn an_unknown_kind_is_refused_and_nothing_else_is_reported() {
         f.fix.as_deref(),
         Some("use one of: list, board, calendar, timeline, chart, pivot, form, search")
     );
+    // A generated view's name with a reserved kind: the kind alone, not the name rule too.
+    let (_, k) = only(edited(|m| set(m, CONTACTS, "/views/3/kind", json!("map"))));
+    assert_eq!(k, key(code::VIEW_KIND, "contacts", "/views/3/kind"));
 }
 
 #[test]
@@ -580,11 +472,11 @@ fn reserved_and_module_kinds_are_refused() {
     assert_eq!(k, key(code::VIEW_KIND, "contacts", "/views/0/kind"));
     assert!(f.message.contains("reserved: VK9"), "{}", f.message);
     let (f, _) = only(edited(|m| {
-        set(m, CONTACTS, "/views/0/kind", json!("insights"))
+        set(m, CONTACTS, "/views/0/kind", json!("insights"));
     }));
     assert!(f.message.contains("4.1 build step 2"), "{}", f.message);
     let (f, k) = only(edited(|m| {
-        set(m, CONTACTS, "/views/0/kind", json!("contacts:cards"))
+        set(m, CONTACTS, "/views/0/kind", json!("contacts:cards"));
     }));
     assert_eq!(k, key(code::VIEW_KIND, "contacts", "/views/0/kind"));
     assert!(f.message.contains("a module's kind"), "{}", f.message);
@@ -617,7 +509,7 @@ fn sizes_run_from_1_to_max_view_page() {
     }
     for bad in [0, MAX_VIEW_PAGE + 1] {
         let (_, k) = only(edited(|m| {
-            set(m, CONTACTS, "/views/0/lane_page", json!(bad))
+            set(m, CONTACTS, "/views/0/lane_page", json!(bad));
         }));
         assert_eq!(
             k,
@@ -634,7 +526,7 @@ fn start_and_end_are_stored_visible_dates_of_one_kind() {
     for (what, edit, says) in [
         (
             "unknown",
-            Box::new(start("born")) as Box<dyn FnOnce(&mut [Json])>,
+            Box::new(start("born")) as Edit,
             "has no field \"born\"",
         ),
         (
@@ -681,12 +573,12 @@ fn start_and_end_are_stored_visible_dates_of_one_kind() {
     );
     // `end`: another field of start's kind.
     let (f, k) = only(edited(|m| {
-        set(m, CONTACTS, "/views/1/end", json!("last_contacted"))
+        set(m, CONTACTS, "/views/1/end", json!("last_contacted"));
     }));
     assert_eq!(k, key(code::VIEW_KIND, "contacts", "/views/1/end"));
     assert!(f.message.contains("end is start's field"), "{}", f.message);
     let (f, k) = only(edited(|m| {
-        set(m, CONTACTS, "/views/1/end", json!("birthday"))
+        set(m, CONTACTS, "/views/1/end", json!("birthday"));
     }));
     assert_eq!(k, key(code::VIEW_KIND, "contacts", "/views/1/end"));
     assert!(
@@ -744,7 +636,7 @@ fn at_most_max_group_default_terms() {
             CONTACTS,
             "/views/3/group_by",
             terms(MAX_GROUP_DEFAULT_TERMS + 1),
-        )
+        );
     }));
     assert_eq!(k, key(code::VIEW_GROUP, "contacts", "/views/3/group_by"));
     assert!(f.message.contains("9 terms, more than 8"), "{}", f.message);
@@ -753,7 +645,7 @@ fn at_most_max_group_default_terms() {
 #[test]
 fn a_term_twice_is_refused() {
     let (f, k) = only(edited(|m| {
-        set(m, CONTACTS, "/views/3/group_by", json!(["kind", "kind"]))
+        set(m, CONTACTS, "/views/3/group_by", json!(["kind", "kind"]));
     }));
     assert_eq!(k, key(code::VIEW_GROUP, "contacts", "/views/3/group_by/1"));
     assert!(f.message.contains("appears twice"));
@@ -773,7 +665,6 @@ fn each_groupable_rule_from_both_sides() {
             "{ok}"
         );
     }
-    type Edit = Box<dyn FnOnce(&mut [Json])>;
     let plain = |name: &'static str| -> Edit {
         Box::new(move |m: &mut [Json]| set(m, CONTACTS, "/views/3/group_by", json!([name])))
     };
@@ -838,7 +729,7 @@ fn a_bucket_or_an_axis_is_refused_as_not_yet() {
             CONTACTS,
             "/views/3/group_by",
             json!([{"field": "birthday", "bucket": "month"}]),
-        )
+        );
     }));
     assert_eq!(k, key(code::VIEW_GROUP, "contacts", "/views/3/group_by/0"));
     assert!(f.message.contains("VK2 (#601)"), "{}", f.message);
@@ -879,4 +770,30 @@ fn the_shared_predicate_answers_the_route_and_the_check_alike() {
         matches!(term(contact, "birthday"), Err(Ungroupable::Sensitive(f)) if f.name == "birthday")
     );
     assert!(matches!(term(contact, "data"), Err(Ungroupable::Kind(f)) if f.name == "data"));
+}
+
+#[test]
+fn within_a_kind_the_name_comes_before_the_module() {
+    // sales installs after contacts, yet its `a_board` comes first: the name orders a kind's views,
+    // the module only breaks a tie of names.
+    let m = edited(|m| {
+        m[SALES]["views"] = json!([
+            {"id": "sales:a_board", "kind": "board", "model": "contacts:contact"},
+            {"id": "sales:contact_board", "kind": "board", "model": "contacts:contact"}
+        ]);
+    });
+    let reg = load(m);
+    let contact = reg
+        .offered(handle(&reg, "contacts:contact"))
+        .unwrap_or_else(|| panic!("offered"));
+    assert_eq!(
+        offers(&contact.records),
+        [
+            ("contacts:contact_list", "list", false),
+            ("sales:a_board", "board", false),
+            ("contacts:contact_board", "board", false),
+            ("sales:contact_board", "board", false),
+            ("contacts:contact_calendar", "calendar", false)
+        ]
+    );
 }

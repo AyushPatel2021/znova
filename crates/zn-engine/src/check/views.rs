@@ -34,10 +34,10 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
             model,
             findings: &mut *findings,
         };
-        c.name();
         let Some(kind) = c.kind() else {
             continue;
         };
+        c.name();
         c.keys(kind);
         c.window(kind);
         c.grouping();
