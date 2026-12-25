@@ -33,7 +33,7 @@ import type { DefinitionLimits } from "./snapshot.ts";
 import { SPEC } from "./template.ts";
 
 /** Bumped whenever what a stamp covers changes, so every older stamp misses. */
-export const STAMP_FORMAT = 1;
+export const STAMP_FORMAT = 2;
 /** The SDK package: its `src/` and `package.json`. */
 const SDK_ROOT = fileURLToPath(new URL("..", import.meta.url));
 /** A temporary stamp file older than this is left over from a build that was stopped while writing it. */
@@ -62,8 +62,8 @@ export interface Stamp {
   readonly reads: readonly string[];
   /** Whether the build read its dependencies' manifests, whose check of copies on the module path a reuse repeats. */
   readonly readManifests: boolean;
-  /** SHA-256 of `dist/manifest.json`, `dist/logic.js` (null: none) and `schema.lock.json` as written. */
-  readonly outputs: { readonly manifest: string; readonly logic: string | null; readonly lock: string };
+  /** SHA-256 of `dist/manifest.json`, `dist/logic.js` and `dist/generators.json` (null: none) and `schema.lock.json` as written. */
+  readonly outputs: { readonly manifest: string; readonly logic: string | null; readonly generators: string | null; readonly lock: string };
   /** What the build reported, replayed when the module is skipped. */
   readonly notes: readonly string[];
   readonly warnings: readonly BuildWarning[];
@@ -252,6 +252,7 @@ function stampOf(raw: unknown, dir: string): Stamp | undefined {
     typeof s["readManifests"] === "boolean" &&
     hex(outputs["manifest"]) &&
     (outputs["logic"] === null || hex(outputs["logic"])) &&
+    (outputs["generators"] === null || hex(outputs["generators"])) &&
     hex(outputs["lock"]) &&
     isStrings(s["notes"]) &&
     warningsOk;
@@ -266,7 +267,7 @@ function stampOf(raw: unknown, dir: string): Stamp | undefined {
     depends: [...(s["depends"] as readonly string[])],
     reads: [...(s["reads"] as readonly string[])],
     readManifests: s["readManifests"] as boolean,
-    outputs: { manifest: outputs["manifest"] as string, logic: outputs["logic"] as string | null, lock: outputs["lock"] as string },
+    outputs: { manifest: outputs["manifest"] as string, logic: outputs["logic"] as string | null, generators: outputs["generators"] as string | null, lock: outputs["lock"] as string },
     notes: [...(s["notes"] as readonly string[])],
     warnings: list.map((w) => ({
       code: w["code"] as Code,

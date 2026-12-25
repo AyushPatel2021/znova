@@ -24,6 +24,7 @@ import type { Mail } from "./mail.ts";
 import { mailFolders } from "./mail-files.ts";
 import type { Mailbox } from "./mailbox.ts";
 import type { Report } from "./report.ts";
+import { type Generator, generatorFile } from "./generator.ts";
 import { reportFolders } from "./template-files.ts";
 import type { CheckedFiles } from "./shadow.ts";
 import type { Security } from "./security.ts";
@@ -157,8 +158,8 @@ export function freezeExit(): void {
 }
 
 /**
- * Evaluate `module.ts`, every `models/*.ts` it does not list in `disabled`, `roles.ts`, `security.ts`
- * and `schedules.ts` of `dir`. What it returns are views (`snapshot.ts` `viewOf`): copies of what each
+ * Evaluate `module.ts`, every `models/*.ts` it does not list in `disabled`, `roles.ts`, `security.ts`,
+ * `schedules.ts`, `mailboxes.ts`, the mail and report folders and every `generators/*.ts` of `dir`. What it returns are views (`snapshot.ts` `viewOf`): copies of what each
  * definition was when it was made, which no module code holds.
  * `afterModule` runs once `module.ts` is evaluated, before any model file (the sandbox bundles the logic
  * there, leaving out disabled logic files). One evaluation at a time.
@@ -175,6 +176,7 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
   const modelFiles = existsSync(modelsDir) ? readdirSync(modelsDir).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).sort() : [];
   const mailNames = mailFolders(root);
   const reportNames = reportFolders(root);
+  const generatorFiles = tsFiles(join(root, "generators"));
   const named = [
     "module.ts",
     "security.ts",
@@ -184,6 +186,7 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
     ...modelFiles.map((f) => `models/${f}`),
     ...mailNames.map((n) => `mail/${n}/${n}.ts`),
     ...reportNames.map((n) => `reports/${n}/${n}.ts`),
+    ...generatorFiles.map((f) => `generators/${f}`),
   ];
   const urls: ReadonlyMap<string, string> = new Map(named.map((file) => [file, pathToFileURL(join(root, file)).href]));
   const present = new Set(named.filter((file) => existsSync(join(root, file))));
@@ -229,7 +232,9 @@ export async function loadModule(dir: string, checked: CheckedFiles, afterModule
     const mailboxes = present.has("mailboxes.ts") ? await importMailboxes(entry("mailboxes.ts")) : [];
     const reports: Report[] = [];
     for (const name of reportNames) reports.push(await importReport(entry(`reports/${name}/${name}.ts`), module.name, name));
-    return { module, models, extensions, security, roles, schedules, mails, mailboxes, reports };
+    const generators: Generator[] = [];
+    for (const file of generatorFiles) generators.push(await importGenerator(entry(`generators/${file}`), `generators/${file}`));
+    return { module, models, extensions, security, roles, schedules, mails, mailboxes, reports, generators };
   } finally {
     loading = false;
   }
@@ -429,4 +434,58 @@ async function importReport(url: string, module: string, name: string): Promise<
     throw new DefinitionError(`${file} defines ${report.json.id}`, `name it ${module}:${name}, or move it to reports/${report.json.id.slice(report.json.id.indexOf(":") + 1)}/`, CODES.report);
   }
   return report;
+}
+
+// ── Volume generators (decisions 7.26 part 5) ──
+
+/** The `.ts` files of folder `at` but tests, sorted; none when it does not exist. */
+function tsFiles(at: string): string[] {
+  return existsSync(at) ? readdirSync(at).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts")).sort() : [];
+}
+
+/**
+ * `file` (`generators/<name>.ts`) exports exactly one `generator(...)` or `extendGenerator(...)` result, in the file
+ * its model names (`generatorFile`), and every function its `fn` recipes name is a function the file exports
+ * (ZN-E505; the parent checks the rest again, `generator.ts` `readGenerators`). Malformed is ZN-E509.
+ */
+async function importGenerator(url: string, file: string): Promise<Generator> {
+  const exports = await importModule(url);
+  const found = [...new Set(Object.values(exports).filter((value): value is Generator => isKind(value, "generator") || isKind(value, "extend_generator")))];
+  if (found.length !== 1 || found[0] === undefined) {
+    throw new DefinitionError(`${file} exports ${found.length} generator definitions`, "export exactly one generator(...) or extendGenerator(...) result per generators/ file", CODES.generator);
+  }
+  const def = viewOf(found[0], `the generator ${file} exports`);
+  const expected = generatorFile(def);
+  if (expected !== file) {
+    const what = def.kind === "generator" ? `the generator of ${def.json.model}` : `the extendGenerator of ${def.json.model}`;
+    throw new DefinitionError(`${what} is defined in ${file}`, `move it to ${expected}`, CODES.generator);
+  }
+  for (const [field, recipe] of Object.entries(def.json.fields)) {
+    if (recipe.kind !== "fn" || typeof exports[recipe.function] === "function") continue;
+    throw new DefinitionError(
+      `${file}: field ${field}: the fn recipe names ${recipe.function}, which ${file} does not export as a function`,
+      `export function ${recipe.function}(batch) from ${file}`,
+      CODES.recipe,
+    );
+  }
+  return def;
+}
+
+/**
+ * Every `generators/*.ts` file of the real folder `dir` (tests left out) is the file of exactly one of the
+ * `generators` read back from the sandbox's report, and each of those is a file there. Run by the parent, which
+ * trusts neither the reported list nor its files: a definition that silently vanished would leave recipes out of
+ * `dist/generators.json`. A mismatch is ZN-M036, as for model files.
+ */
+export function requireGeneratorFiles(dir: string, generators: readonly Generator[]): void {
+  const files = tsFiles(join(dir, "generators")).map((f) => `generators/${f}`);
+  const reported = generators.map((g) => generatorFile(g));
+  const missing = files.filter((f) => !reported.includes(f));
+  const extra = reported.filter((f) => !files.includes(f));
+  if (missing.length === 0 && extra.length === 0) return;
+  throw new DefinitionError(
+    missing.length > 0 ? `the sandbox reported no generator for ${missing.join(", ")}` : `the sandbox reported generators of no file: ${extra.join(", ")}`,
+    "a definition changed what the build reports; remove the code that does it",
+    CODES.evaluation,
+  );
 }

@@ -98,6 +98,10 @@ export const CODES = {
   templatePatch: "ZN-E498",
   /** A `report(...)` definition or the `reports/` folder is malformed (decisions 7.24 part 3). */
   report: "ZN-E499",
+  /** A malformed volume generator recipe (decisions 7.26 part 5), or an `fn` recipe naming a function its `generators/` file does not export. */
+  recipe: "ZN-E505",
+  /** A malformed `generator(...)` or `extendGenerator(...)` definition or `generators/` file, a generator for a model the module does not define, or an `extendGenerator` for one it does not extend. */
+  generator: "ZN-E509",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];
