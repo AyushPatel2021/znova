@@ -190,18 +190,23 @@ jobs:
           done
           [ -n "$pulled" ] || { echo "neither mirror.gcr.io nor docker.io served $ref in 3 rounds"; exit 1; }
           echo "pulled $pulled"
+          # Two servers, one for each group of test binaries ("run the tests"): they run at once, and tests
+          # that touch server-wide state (roles, connections, locks) must not meet the other group's.
           start() {
-            docker run -d --name zn-postgres -p 54318:5432 -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
+            docker run -d --name "$1" -p "$2:5432" -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
               -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled" \
               postgres -c max_connections=300 -c shared_preload_libraries=pg_stat_statements \
               -c log_min_duration_statement=250ms -c log_parameter_max_length=0 -c log_lock_waits=on \
               -c compute_query_id=on -c track_io_timing=on
           }
-          # Docker sometimes fails to bind the port ("failed programming external connectivity"): one more try,
-          # without the container the failed one left behind.
-          start || { docker rm -f zn-postgres || true; sleep 5; start; }
-          timeout 120 sh -c 'until pg_isready -q -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
-            || { docker logs zn-postgres; echo "Postgres was not ready within 120 s"; exit 1; }
+          for server in zn-postgres:54318 zn-postgres-2:54319; do
+            name="${server%:*}"; port="${server#*:}"
+            # Docker sometimes fails to bind the port ("failed programming external connectivity"): one more
+            # try, without the container the failed one left behind.
+            start "$name" "$port" || { docker rm -f "$name" || true; sleep 5; start "$name" "$port"; }
+            timeout 120 sh -c "until pg_isready -q -h 127.0.0.1 -p $port -U znova; do sleep 1; done" \
+              || { docker logs "$name"; echo "$name was not ready within 120 s"; exit 1; }
+          done
       # The build, the test databases and Postgres's temp files of the million-row plan tests share the runner
       # disk, and one run hit "No space left on device" (53100) when the hosted runner started with about 14 GB
       # free. It now starts with about 85 GB free of 145 GB (measured 2026-12-17), and removing the unused
@@ -241,20 +246,17 @@ jobs:
           # A pull request may start from an older entry of the same toolchain; main restores an exact hit
           # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).
           restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-rust-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
-      - name: application role (no superuser, so row-level security applies)
-        run: psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
-      # Every test database holds 7 connections (zn-testkit: 1 reader, 3 scanners, 3 writers) and the
-      # server tests open request pools of their own beside it, with tests running in parallel: the
-      # default 100 is too tight (docs/decisions.md section 8, "Connections per process").
-      - name: room for the test pools (max_connections 300, as dev/compose.yaml)
+      # max_connections 300 (on the command line above, as dev/compose.yaml, and checked here: #44): every test
+      # database holds 7 connections (zn-testkit: 1 reader, 3 scanners, 3 writers) and the server tests open
+      # request pools of their own beside it, with tests running in parallel, so the default 100 is too tight
+      # (docs/decisions.md section 8, "Connections per process").
+      - name: application role (no superuser, so row-level security applies), both servers
         run: |
-          psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_connections = 300"
-          # The same port bind can fail here: one more try. `start`, not a new container, so the setting stays.
-          docker restart zn-postgres || { sleep 5; docker start zn-postgres; }
-          timeout 60 sh -c 'until pg_isready -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
-            || { echo "Postgres did not come back within 60 s after the restart"; exit 1; }
-          max=$(psql -h 127.0.0.1 -p 54318 -U znova -d znova -At -c "SHOW max_connections")
-          [ "$max" = 300 ] || { echo "max_connections is $max after the restart, not 300"; exit 1; }
+          for port in 54318 54319; do
+            psql -h 127.0.0.1 -p "$port" -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
+            max=$(psql -h 127.0.0.1 -p "$port" -U znova -d znova -At -c "SHOW max_connections")
+            [ "$max" = 300 ] || { echo "max_connections on port $port is $max, not 300"; exit 1; }
+          done
       # zn build, zn check and zn test (crates/zn-cli) run the pinned Node.js and the SDK.
       # actions/setup-node v7.2.0, pinned by commit SHA
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -283,15 +285,59 @@ jobs:
         run: pnpm install --frozen-lockfile
       - run: cargo fmt --all --check
       - run: cargo fetch --locked
-      - run: cargo clippy --frozen --all-targets -- -D warnings
       # The tests compile first, then run under their own bound, so a hung test is cut at 14 minutes with the
       # step named, not at the job's 26, and a compile that slows shows in its own step's time (review
-      # 2026-12-21).
+      # 2026-12-21). One build of the whole workspace; its JSON messages name the test binaries.
       - name: build the tests
-        run: cargo test --frozen --no-run
+        run: cargo test --frozen --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"
+      # #563: the binaries run in two groups at once, zn-server and zn-cli against the rest, each group one
+      # binary at a time against its own Postgres, as `cargo test` runs them: from the package's folder, with
+      # CARGO_MANIFEST_DIR. Run from the built binaries because `cargo test -p` would unify features over
+      # the chosen packages only and build them again. Clippy runs as a third group beside them, off the job's
+      # critical path (the binaries need no cargo lock, so it never waits), and stays in this required check.
+      # Doc tests are not binaries, so cargo runs them after.
       - name: run the tests
         timeout-minutes: 14
-        run: cargo test --frozen
+        run: |
+          set -euo pipefail
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
+            | [.manifest_path, .executable] | @tsv' "$RUNNER_TEMP/tests.json" | sort > "$RUNNER_TEMP/bins.tsv"
+          # grep fails on no match, so a group that lost every binary fails the step.
+          first='/crates/zn-(server|cli)/Cargo\.toml'
+          grep -E "$first" "$RUNNER_TEMP/bins.tsv" > "$RUNNER_TEMP/bins-server.tsv"
+          grep -vE "$first" "$RUNNER_TEMP/bins.tsv" > "$RUNNER_TEMP/bins-rest.tsv"
+          # The list against cargo's own: every target `cargo test` runs as a binary is in exactly one group.
+          want=$(cargo metadata --no-deps --frozen --format-version 1 | jq '[.packages[].targets[] | select(.test)] | length')
+          server_count=$(wc -l < "$RUNNER_TEMP/bins-server.tsv")
+          rest_count=$(wc -l < "$RUNNER_TEMP/bins-rest.tsv")
+          echo "test binaries: $server_count server+cli, $rest_count rest, $want test targets in cargo metadata"
+          [ "$want" -gt 0 ] && [ $((server_count + rest_count)) = "$want" ] \
+            || { echo "the groups do not hold cargo's test binaries"; exit 1; }
+          # Every binary of the group runs; the group fails if any did.
+          run_group() {
+            local list="$1" failed=0 manifest exe dir
+            while IFS=$'\t' read -r manifest exe; do
+              dir="${manifest%/Cargo.toml}"
+              echo "Running ${exe##*/} (${dir##*/})"
+              (cd "$dir" && CARGO_MANIFEST_DIR="$dir" "$exe") < /dev/null \
+                || { echo "FAILED: ${exe##*/} (${dir##*/})"; failed=1; }
+            done < "$list"
+            return "$failed"
+          }
+          # Each line carries its group; the subshell's status is the group's (pipefail). Only the first group
+          # names a port: the other keeps ZN_TEST_PG_PORT unset, so the default port is tested (zn-testkit).
+          (export ZN_TEST_PG_PORT=54319; run_group "$RUNNER_TEMP/bins-server.tsv" 2>&1 | sed -u 's/^/[server+cli] /') &
+          server=$!
+          (run_group "$RUNNER_TEMP/bins-rest.tsv" 2>&1 | sed -u 's/^/[rest] /') &
+          rest=$!
+          (cargo clippy --frozen --all-targets -- -D warnings 2>&1 | sed -u 's/^/[clippy] /') &
+          clippy=$!
+          failed=0
+          wait "$server" || failed=1
+          wait "$rest" || failed=1
+          wait "$clippy" || { echo "FAILED: clippy"; failed=1; }
+          [ "$failed" = 0 ] || { echo "a test binary or clippy failed: search this log for FAILED:"; exit 1; }
+          cargo test --frozen --doc
       # Only a push to main saves, so a pull request can never write the cache that main and later pull
       # requests restore. Saved before the disk report so a failing test run still leaves no half entry:
       # the step runs only after every build and test step passed.

@@ -19,6 +19,7 @@ use zn_sql::queue;
 use zn_sql::{Db, Opening};
 
 use crate::error::JobsError;
+use crate::handler::Handlers;
 use crate::job::{NewJob, enqueue_all};
 use crate::worker::Admit;
 
@@ -59,7 +60,15 @@ pub fn firing_key(schedule: &str, at: i64) -> String {
 /// # Errors
 /// `ZN-J701`; nothing of the tick is kept.
 pub async fn tick(db: &Db, tenant: TenantId, schedules: &[Schedule]) -> Result<Ticked, JobsError> {
-    tick_spread(db, tenant, schedules, Duration::ZERO, Admit::All).await
+    tick_spread(
+        db,
+        tenant,
+        schedules,
+        Duration::ZERO,
+        Admit::All,
+        &Handlers::new(),
+    )
+    .await
 }
 
 /// The most a firing is spread: a day (`ZN-J719` above it).
@@ -130,8 +139,8 @@ fn next_firing(
 /// [`tick`] with each firing spread by at most `spread_max` (see [`offset`]). The kinds of the due
 /// firings are checked for pending jobs in one statement (one probe per kind), the firings are
 /// enqueued in one, and the new states written in one: a tick sends the same statements for one
-/// schedule as for fifty. A schedule `admit`
-/// does not let run (a module schedule of a suspended or held tenant) never enqueues: its state moves
+/// schedule as for fifty. A schedule `admit` does not let run by its kind's registration in
+/// `handlers` (a module or tenant-work schedule of a suspended or held tenant) never enqueues: its state moves
 /// to the next firing, so the tenant leaves the due listing, and is marked `missed`. When the tenant
 /// is admitted again ([`queue::wake_missed`] on a hold's release, or its next firing) the schedule
 /// fires once, however many firings it missed, and the mark is cleared.
@@ -145,6 +154,7 @@ pub async fn tick_spread(
     schedules: &[Schedule],
     spread_max: Duration,
     admit: Admit,
+    handlers: &Handlers,
 ) -> Result<Ticked, JobsError> {
     if spread_max > MAX_SPREAD {
         return Err(JobsError::Spread(spread_max));
@@ -168,7 +178,7 @@ pub async fn tick_spread(
     }
     let mut due_kinds: Vec<String> = plan
         .iter()
-        .filter(|(s, due, _)| due.is_some() && admit.kind(&s.job.kind))
+        .filter(|(s, due, _)| due.is_some() && admit.kind(&s.job.kind, handlers))
         .map(|(s, _, _)| s.job.kind.clone())
         .collect();
     due_kinds.sort();
@@ -180,7 +190,7 @@ pub async fn tick_spread(
     let mut next_states = Vec::with_capacity(plan.len());
     let mut skipped = Vec::new();
     for (s, due, had_missed) in plan {
-        let admitted = admit.kind(&s.job.kind);
+        let admitted = admit.kind(&s.job.kind, handlers);
         // A due firing clears the mark when it may run and sets it when it may not; a state only
         // recomputed keeps it.
         let missed = if due.is_some() { !admitted } else { had_missed };
@@ -237,8 +247,9 @@ pub async fn tick_or_defer(
     schedules: &[Schedule],
     spread_max: Duration,
     admit: Admit,
+    handlers: &Handlers,
 ) -> Result<Ticked, JobsError> {
-    let ticked = tick_spread(db, tenant, schedules, spread_max, admit).await;
+    let ticked = tick_spread(db, tenant, schedules, spread_max, admit, handlers).await;
     if ticked.is_err() {
         let deferred = async {
             let tx = db.begin_with(tenant, TICK_OPENING).await?;

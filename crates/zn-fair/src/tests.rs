@@ -228,18 +228,20 @@ async fn a_wait_ends_with_the_bound_that_held_it() {
 #[tokio::test]
 async fn a_second_waiter_of_a_key_is_held_by_the_key() {
     let f = fair(3, 2);
-    let _x = take(&f, "x", 2);
+    let x = take(&f, "x", 2);
     let _a = take(&f, "a", 1);
     // The first waiter of "a" would fit the key (1 + 1) and waits for the total.
     let first = {
         let f = f.clone();
-        tokio::spawn(async move { f.acquire(&"a", 1, SHORT).await.err() })
+        tokio::spawn(async move { f.acquire(&"a", 1, LONG).await.err() })
     };
     until_waiting(&f, 1).await;
     // The second would pass the key's cap behind it (1 + 1 + 1).
     let second = f.acquire(&"a", 1, SHORT).await.err();
     assert_eq!(second, Some(Busy::Key));
-    assert_eq!(first.await.ok(), Some(Some(Busy::Total)));
+    // The first one waited for the total, not the key: freeing the total lets it in.
+    drop(x);
+    assert_eq!(first.await.ok(), Some(None));
 }
 
 #[tokio::test]

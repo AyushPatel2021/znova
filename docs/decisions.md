@@ -1077,7 +1077,10 @@ only wake a worker sooner.
   purge keeps what is not due, a second run applies nothing).
 - **Every job runs as a principal** (rules 9 and 10): the user who enqueued it, loaded again through
   the principal reader when it runs (a user who can no longer sign in makes the job `dead`), or a
-  schedule's declared role. A role run has no user (`$ctx user` matches nothing, `created_by` and
+  schedule's declared role. A job runs as a user only when its kind carries its caller ("Caller-carrying
+  framework kinds" below), which loads the user again whenever it runs: the module path refuses a user job of
+  any other kind (`ZN-J707`, or `ZN-J716` for a `zn.*` kind) and the worker buries one written past that check
+  (`ZN-J707`; `crates/zn-jobs/tests/admission.rs`). A role run has no user (`$ctx user` matches nothing, `created_by` and
   `updated_by` stay null, `params.user` is null), works in every company of the tenant without reading
   or listing one and in no company of its own (`$ctx company` matches nothing; "Role runs in every
   company" below), and has exactly the role's rights through `Compiler::scope`. Reason: a schedule is the module's
@@ -1497,8 +1500,15 @@ only wake a worker sooner.
   `ZN-J717` (never retried), and the handler reads the loaded principal back with
   `job.caller::<Principal>()`, so it is read once. Registering caller kinds without a reader, or a
   caller kind outside `zn.*`, is `ZN-J713` at start. **Admission:** a held or suspended tenant
-  (`Admit::FrameworkOnly`) runs no effect kind and no caller-carrying kind, only the framework's
-  plain work (rule 19; tested). Logs carry codes and counts only, never outcome text (audit2 F5;
+  (`Admit::FrameworkOnly`) runs framework upkeep only: a `zn.*` kind registered plain (`Handlers::with`) and
+  run as the framework. No effect kind, caller-carrying kind or module kind is leased, nor any kind registered
+  as tenant work (`Handlers::with_tenant_work`: a kind that runs module logic or starts it, whatever its name;
+  the server registers every module schedule so), and a schedule of one is marked missed and fires once on
+  admission. `Admit::kind` decides by the kind's registration, for the lease and the tick alike (rule 19;
+  `crates/zn-jobs/tests/admission.rs` registers one kind of each shape). **One visit, for tests only:**
+  `Worker::pass` and `pass_admitted` run a tenant's jobs under the admission their caller names, without the
+  host's admission check, so they exist only in test builds (zn-jobs' `test-pass` feature, a test-only switch
+  of `tools/check_repo.py`); a server runs tenants only through `Worker::serve` and its admitted listing. Logs carry codes and counts only, never outcome text (audit2 F5;
   tested with a canary in every outcome).
 - **External calls in a business flow** (D3, owner, 2026-12-15: every recommended answer of the design
   taken; the design is kept in the private notes; this contract is recorded before anything of it is
@@ -14584,7 +14594,7 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
   restore would bring back a different set than was deleted, and the answer names no row.
 - **The purge job** (module work: admission holds it while the tenant is held or suspended and it goes on after
   the release; its writes are module records). One handler flag in zn-jobs marks a kind as tenant work
-  (`tenant_work: true` on the kind's registration), and `Admit::kind` holds every kind so marked for a held or
+  (`tenant_work: true` on the kind's registration, `Handlers::with_tenant_work`; 2.3 "Admission"), and `Admit::kind` holds every kind so marked for a held or
   suspended tenant; `zn.trash.purge` sets it, and so do 7.11's erasure kinds and 7.14's automation kinds, one
   mechanism for all three. Each trash statement inserts, in the same
   statement, one delayed job `zn.trash.purge` keyed `trash:<tenant>:<day of purge_at>` (`ON CONFLICT DO NOTHING`),
@@ -15234,10 +15244,10 @@ on the same events and run through the same job kinds and the same access path.
   `ctx.flags` inside the method; never in `when`, which compiles to a filter (`ZN-H621`'s rule). The flag also orders
   the first deploy: a rule can be active only once every instance captures events, so the operator turns it on after
   the rollout, and no event of a server still on the old release is missed by a rule.
-- **Held, suspended, trial-ended, closed and deleting tenants** (7.10 "What each state allows"). Today
-  `Admit::kind` lets `FrameworkOnly` lease every `zn.*` kind by its prefix (zn-jobs `worker.rs`). The fix is the one
-  mechanism 7.13 names, shared with it: one flag on a handler's registration in zn-jobs that marks the kind as tenant
-  work, which `Admit::kind` reads, so `FrameworkOnly` holds every flagged kind and leases only framework upkeep (the
+- **Held, suspended, trial-ended, closed and deleting tenants** (7.10 "What each state allows"). One
+  mechanism, the one 7.13 names and shares (section 2.3 "Admission"): one flag on a handler's registration in zn-jobs
+  marks the kind as tenant work (`Handlers::with_tenant_work`), which `Admit::kind` reads, so `FrameworkOnly` holds
+  every flagged kind and leases only framework upkeep (the
   sweeps, file collection and checks). Every principal-carrying kind (caller- or role-carrying, effect or plain:
   `zn.call`, `zn.call_as`, mail, imports and exports) is tenant work by its shape, and the automation kinds set the
   flag: `zn.auto.dispatch`, `zn.auto.run` and `zn.auto.run_as`, as do 7.15's `zn.hook.send` and `zn.hook.replay`;
