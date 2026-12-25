@@ -230,9 +230,9 @@ detail" (read the matching bullet before changing a gate or when one fails).
   `zn test` pass over all of them; shipped data is checked by `modules/data.test.ts`.
 - TypeScript (CI, pre-commit): `pnpm lint` (oxlint with type-aware promise rules, warnings fail) and
   `check_repo.py`'s whitespace check (decisions 9).
-- `cargo deny check` (CI): licences, bans, wrappers, feature bans, the build-script allowlist, sources, advisories; CI also runs fmt, clippy with
-  warnings as errors and tests against Postgres 18, and, in its own job (`members`, not a required check), checks
-  each member's library alone.
+- `cargo deny check` (CI): licences, bans, wrappers, feature bans, the build-script allowlist, sources, advisories; CI also runs fmt and
+  tests against Postgres 18 (the test binaries in two groups at once, `docs/structure.md` section 8), and, in its
+  own job (`members`, not a required check), clippy with warnings as errors and each member's library alone.
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
   stash` without `-m`, `git checkout -- <file>`, `checkout -f`, `git restore` without `--staged`, `npx`/`pnpm dlx`,
   cooldown bypass and destructive git commands, also through git options, `bash -c`, `eval` and `core.hooksPath`

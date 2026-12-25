@@ -145,6 +145,7 @@ jobs:
       - run: python3 tools/upgrade_gate.py seed-check
 
   rust:
+    # The name is the required check's and stays; clippy runs in `members`, off this job's critical path (#563).
     name: fmt, clippy, test
     needs: [changes, repo]
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
@@ -190,18 +191,23 @@ jobs:
           done
           [ -n "$pulled" ] || { echo "neither mirror.gcr.io nor docker.io served $ref in 3 rounds"; exit 1; }
           echo "pulled $pulled"
+          # Two servers, one for each group of test binaries ("run the tests"): they run at once, and tests
+          # that touch server-wide state (roles, connections, locks) must not meet the other group's.
           start() {
-            docker run -d --name zn-postgres -p 54318:5432 -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
+            docker run -d --name "$1" -p "$2:5432" -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
               -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled" \
               postgres -c max_connections=300 -c shared_preload_libraries=pg_stat_statements \
               -c log_min_duration_statement=250ms -c log_parameter_max_length=0 -c log_lock_waits=on \
               -c compute_query_id=on -c track_io_timing=on
           }
-          # Docker sometimes fails to bind the port ("failed programming external connectivity"): one more try,
-          # without the container the failed one left behind.
-          start || { docker rm -f zn-postgres || true; sleep 5; start; }
-          timeout 120 sh -c 'until pg_isready -q -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
-            || { docker logs zn-postgres; echo "Postgres was not ready within 120 s"; exit 1; }
+          for server in zn-postgres:54318 zn-postgres-2:54319; do
+            name="${server%:*}"; port="${server#*:}"
+            # Docker sometimes fails to bind the port ("failed programming external connectivity"): one more
+            # try, without the container the failed one left behind.
+            start "$name" "$port" || { docker rm -f "$name" || true; sleep 5; start "$name" "$port"; }
+            timeout 120 sh -c "until pg_isready -q -h 127.0.0.1 -p $port -U znova; do sleep 1; done" \
+              || { docker logs "$name"; echo "$name was not ready within 120 s"; exit 1; }
+          done
       # The build, the test databases and Postgres's temp files of the million-row plan tests share the runner
       # disk, and one run hit "No space left on device" (53100) when the hosted runner started with about 14 GB
       # free. It now starts with about 85 GB free of 145 GB (measured 2026-12-17), and removing the unused
@@ -221,12 +227,12 @@ jobs:
           else
             echo "${free} GB free: no removal needed"
           fi
-      # CI-2: the pinned channel with rustfmt and clippy only; rust-analyzer and rust-src stay in
+      # CI-2: the pinned channel with rustfmt only; rust-analyzer and rust-src stay in
       # rust-toolchain.toml for local use. RUSTUP_TOOLCHAIN overrides the file for every later step.
-      - name: toolchain (the pinned channel, rustfmt and clippy only)
+      - name: toolchain (the pinned channel, rustfmt only)
         run: |
           ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
-          rustup toolchain install "$ch" --profile minimal --component rustfmt --component clippy
+          rustup toolchain install "$ch" --profile minimal --component rustfmt
           echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
       - name: cargo cache (restore only here, saved on main below)
         id: cargo-cache
@@ -241,20 +247,15 @@ jobs:
           # A pull request may start from an older entry of the same toolchain; main restores an exact hit
           # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).
           restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-rust-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
-      - name: application role (no superuser, so row-level security applies)
-        run: psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
-      # Every test database holds 7 connections (zn-testkit: 1 reader, 3 scanners, 3 writers) and the
-      # server tests open request pools of their own beside it, with tests running in parallel: the
-      # default 100 is too tight (docs/decisions.md section 8, "Connections per process").
-      - name: room for the test pools (max_connections 300, as dev/compose.yaml)
+      # max_connections 300 (on the command line above, as dev/compose.yaml): every test database holds 7
+      # connections (zn-testkit: 1 reader, 3 scanners, 3 writers) and the server tests open request pools of
+      # their own beside it, with tests running in parallel, so the default 100 is too tight
+      # (docs/decisions.md section 8, "Connections per process").
+      - name: application role (no superuser, so row-level security applies), both servers
         run: |
-          psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_connections = 300"
-          # The same port bind can fail here: one more try. `start`, not a new container, so the setting stays.
-          docker restart zn-postgres || { sleep 5; docker start zn-postgres; }
-          timeout 60 sh -c 'until pg_isready -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
-            || { echo "Postgres did not come back within 60 s after the restart"; exit 1; }
-          max=$(psql -h 127.0.0.1 -p 54318 -U znova -d znova -At -c "SHOW max_connections")
-          [ "$max" = 300 ] || { echo "max_connections is $max after the restart, not 300"; exit 1; }
+          for port in 54318 54319; do
+            psql -h 127.0.0.1 -p "$port" -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
+          done
       # zn build, zn check and zn test (crates/zn-cli) run the pinned Node.js and the SDK.
       # actions/setup-node v7.2.0, pinned by commit SHA
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -283,15 +284,47 @@ jobs:
         run: pnpm install --frozen-lockfile
       - run: cargo fmt --all --check
       - run: cargo fetch --locked
-      - run: cargo clippy --frozen --all-targets -- -D warnings
       # The tests compile first, then run under their own bound, so a hung test is cut at 14 minutes with the
       # step named, not at the job's 26, and a compile that slows shows in its own step's time (review
-      # 2026-12-21).
+      # 2026-12-21). One build of the whole workspace; its JSON messages name the test binaries.
       - name: build the tests
-        run: cargo test --frozen --no-run
+        run: cargo test --frozen --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"
+      # #563: the binaries run in two groups at once, zn-server and zn-cli against the rest, each group one
+      # binary at a time against its own Postgres, as `cargo test` runs them: from the package's folder, with
+      # CARGO_MANIFEST_DIR. Run from the built binaries because `cargo test -p` would unify features over
+      # the chosen packages only and build them again. Doc tests are not binaries, so cargo runs them after.
       - name: run the tests
         timeout-minutes: 14
-        run: cargo test --frozen
+        run: |
+          set -euo pipefail
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
+            | [.manifest_path, .executable] | @tsv' "$RUNNER_TEMP/tests.json" | sort > "$RUNNER_TEMP/bins.tsv"
+          # grep fails on no match, so a group that lost every binary fails the step.
+          first='/crates/zn-(server|cli)/Cargo\.toml'
+          grep -E "$first" "$RUNNER_TEMP/bins.tsv" > "$RUNNER_TEMP/bins-server.tsv"
+          grep -vE "$first" "$RUNNER_TEMP/bins.tsv" > "$RUNNER_TEMP/bins-rest.tsv"
+          wc -l "$RUNNER_TEMP"/bins*.tsv
+          # Every binary of the group runs; the group fails if any did.
+          run_group() {
+            local port="$1" list="$2" failed=0 manifest exe dir
+            while IFS=$'\t' read -r manifest exe; do
+              dir="${manifest%/Cargo.toml}"
+              echo "Running ${exe##*/} (${dir##*/})"
+              (cd "$dir" && CARGO_MANIFEST_DIR="$dir" ZN_TEST_PG_PORT="$port" "$exe") < /dev/null \
+                || { echo "FAILED: ${exe##*/} (${dir##*/})"; failed=1; }
+            done < "$list"
+            return "$failed"
+          }
+          # Each line carries its group; the subshell's status is the group's (pipefail).
+          (run_group 54319 "$RUNNER_TEMP/bins-server.tsv" 2>&1 | sed -u 's/^/[server+cli] /') &
+          server=$!
+          (run_group 54318 "$RUNNER_TEMP/bins-rest.tsv" 2>&1 | sed -u 's/^/[rest] /') &
+          rest=$!
+          failed=0
+          wait "$server" || failed=1
+          wait "$rest" || failed=1
+          [ "$failed" = 0 ] || { echo "a test binary failed: search this log for FAILED:"; exit 1; }
+          cargo test --frozen --doc
       # Only a push to main saves, so a pull request can never write the cache that main and later pull
       # requests restore. Saved before the disk report so a failing test run still leaves no half entry:
       # the step runs only after every build and test step passed.
@@ -318,8 +351,10 @@ jobs:
         run: df -h /
 
   # Its own job beside `rust`, not one of its steps: it took about 56 s on that job's critical path (measured
-  # review of 2026-12-24). It needs no Postgres, Node or pnpm, and it restores the rust job's cargo cache
-  # (the same paths and key) and never saves it. Not a required check yet.
+  # review of 2026-12-24). Clippy over every target runs here too, for the same reason (#563): this check must be
+  # green or skipped before a merge (CLAUDE.md), so watch it by name. It needs no Postgres, Node or pnpm, and it
+  # restores the rust job's cargo cache (the same paths and key) and never saves it: that entry holds the test
+  # build's dependencies, not clippy's, so clippy checks them anew. Not a required check yet.
   # `rquickjs-sys` builds twice here: `cc`'s `parallel` feature is on across the workspace, not for zn-runtime alone.
   members:
     name: each member builds alone
@@ -327,8 +362,8 @@ jobs:
     # As `rust`: fails safe on a failed or cancelled `changes`.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
-    # 10 for the steps (room for a cold cache) and 6 for two checkouts.
-    timeout-minutes: 16
+    # 14 for the steps (room for a cold cache) and 6 for two checkouts.
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -346,10 +381,10 @@ jobs:
         timeout-minutes: 3
         with:
           persist-credentials: false
-      - name: toolchain (the pinned channel, no extra components)
+      - name: toolchain (the pinned channel, clippy only)
         run: |
           ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
-          rustup toolchain install "$ch" --profile minimal
+          rustup toolchain install "$ch" --profile minimal --component clippy
           echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
       # The older entry is allowed on `main` too: nothing is saved here, so no leftovers can pile up, and on a
       # push that changes Cargo.lock the exact entry does not exist yet while `rust` is still building it.
@@ -364,6 +399,7 @@ jobs:
           key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
       - run: cargo fetch --locked
+      - run: cargo clippy --frozen --all-targets -- -D warnings
       # Features unify across the workspace build, so a member whose library leans on a feature only another
       # member turns on builds in the workspace and fails on its own (#71 used tokio::join! with `macros` only in
       # dev-dependencies). Each member's library is checked alone.

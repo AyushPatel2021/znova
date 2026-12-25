@@ -1668,11 +1668,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`RUSTUP_TOOLCHAIN` overrides the file for editor components). The rust job starts Postgres in a step, not a
   service container: the image of `dev/compose.yaml` by the same digest, from Google's Docker Hub mirror first
   and Docker Hub second, three rounds with backoff, so one registry refusing pulls does not fail every PR.
-  Starting (in `rust` and `upgrade`) and restarting the container each get one more try, as Docker sometimes fails
-  to bind the port.
+  Starting a container (in `rust` and `upgrade`) gets one more try, as Docker sometimes fails to bind the port.
   It runs with the server flags of `dev/compose.yaml` (`pg_stat_statements` preloaded, which `answers.rs` reads).
   Its tests build in one step (`cargo test --frozen --no-run`) and run in the next under their own 14-minute
-  `timeout-minutes`, inside the job's 26.
+  `timeout-minutes`, inside the job's 26. There the built test binaries run in two groups at once, `zn-server` and
+  `zn-cli` against the rest (#563), one binary at a time per group, each group against its own Postgres (54318 and
+  54319: tests change server-wide state); every line carries its group and a failed binary prints `FAILED:`. Doc
+  tests run after, through cargo.
   `.github/workflows/scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily, on each push to `main`
   and on demand, read-only, and fails loudly; scheduled runs start 7 to 11 hours late (measured 2026-12-22), so
   the push trigger is what keeps the scan current. `pnpm audit` keeps
@@ -1686,8 +1688,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), build
   scripts only from `[bans.build] allow-build-scripts` (every crate of both targets' graph with a `custom-build`
   target, listed from `cargo metadata --all-features --filter-platform <target>`, a reason beside each; setting
-  the table also denies a native executable in any crate that runs at build time), sources, advisories. CI also runs fmt, clippy with
-  warnings as errors and tests against Postgres 18, and, in its own job (`members`), checks each member's library
+  the table also denies a native executable in any crate that runs at build time), sources, advisories. CI also runs fmt and tests
+  against Postgres 18 (the `rust` job), and, in its own job (`members`), clippy with warnings as errors over every
+  target and then each member's library
   alone (`cargo check -p <member> --lib`: features unify across the workspace build, so a crate that builds only
   beside others fails).
 - `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
