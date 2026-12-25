@@ -1716,9 +1716,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and
   `core.hooksPath` set to anything but `.githooks` (reading it is fine); a heredoc's body is data, like quoted
   text, unless a shell or `eval` reads it. Quotes are read as the shell reads them (`quote_spans`): a backslash
-  outside quotes escapes the next character, `$'...'` reads its own escapes, and a `#` comment is data. From the first `$(` or backtick the shell would run (outside single
-  quotes, or in a heredoc with an unquoted delimiter) the whole rest of the command is judged with nothing blanked:
-  the hook over-approximates on purpose, so a double-quoted message holding one and later a refused phrase is refused
+  outside quotes escapes the next character, `$'...'` reads its own escapes, a `#` comment (not inside `${...}`) is
+  data, and an unclosed quote is not, so nothing misread hides a later line. From the first `$(` or backtick the
+  shell would run (outside single quotes, or in a heredoc with an unquoted delimiter) the whole rest of the
+  command is judged with nothing blanked: the hook over-approximates on purpose, so a double-quoted message holding one and later a refused phrase is refused
   too (single-quote it or use a `<<'EOF'` heredoc). A full shell parser is not the goal; CI is the backstop. Text for the public repository (`gh_text_verdict`, 2026-12-22; it
   catches honest slips, not a hostile shell): `gh issue|pr create|comment|edit|review|close|merge` and `gh
   release create|edit` with an inline body (`--body`, `-b`, a close's `--comment`, `--notes`, `-n`) are refused; a

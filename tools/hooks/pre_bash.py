@@ -166,7 +166,8 @@ def self_test() -> None:
                "diff <(git push --force) x", "tee >(git add -A)",
                "echo it\\'s; git push --force; echo \\'", "echo $'\\''; git push --force; echo ''",
                "echo $'\\''; x=$(git push --force); echo ''", "echo it\\'s; x=$(git add -A); echo \\'",
-               "echo \\\"; git add -A; echo \\\"",
+               "echo \\\"; git add -A; echo \\\"", "echo ${x:- #}; git push --force", "(true)# it's\ngit push --force",
+               "(true)#'\ngit add -A", "echo 'unclosed\ngit push --force",
                 "git commit --no-ve -m x", "git commit --no-ver -m x",
                "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
@@ -535,24 +536,34 @@ def tail_reason(tail: str, cwd: str | None) -> str | None:
 def quote_spans(text: str) -> list[tuple[int, int, str]]:
     """The spans of `text` that are data as the shell reads it, with their kind: `'...'`, `"..."` and `$'...'` (the
     last two read backslash escapes, so `\\'` inside `$'...'` does not close it), and `#` comments to the line's end.
-    A backslash outside quotes escapes the next character, so `\\'` opens nothing. An unclosed quote runs to the end:
-    the shell refuses such a command anyway."""
+    A backslash outside quotes escapes the next character, so `\\'` opens nothing. An unclosed quote is no data: the
+    shell refuses such a command anyway, and judging the rest as command text means no misread comment or quote can
+    hide a later line. A `#` inside `${...}` starts no comment."""
     spans: list[tuple[int, int, str]] = []
-    i, escaped = 0, -1
+    i, escaped, braces = 0, -1, 0
     while i < len(text):
         char = text[i]
         if char == "\\":
             escaped = i + 1
             i += 2
+        elif text.startswith("${", i):
+            braces += 1
+            i += 2
+        elif char == "}" and braces:
+            braces -= 1
+            i += 1
         elif char in "'\"":
             ansi = char == "'" and i > 0 and text[i - 1] == "$" and escaped != i - 1
             reads_escapes = char == '"' or ansi
             j = i + 1
             while j < len(text) and text[j] != char:
                 j += 2 if reads_escapes and text[j] == "\\" else 1
-            spans.append((i - 1 if ansi else i, min(j + 1, len(text)), "$" if ansi else char))
+            if j >= len(text):
+                i += 1
+                continue
+            spans.append((i - 1 if ansi else i, j + 1, "$" if ansi else char))
             i = j + 1
-        elif char == "#" and (i == 0 or text[i - 1] in " \t\n;&|("):
+        elif char == "#" and not braces and (i == 0 or text[i - 1] in " \t\n;&|("):
             end = text.find("\n", i)
             end = len(text) if end < 0 else end
             spans.append((i, end, "#"))
