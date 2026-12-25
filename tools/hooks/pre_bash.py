@@ -57,8 +57,8 @@ SEGMENTS = re.compile(r"&&|\|\||;|\||\n")
 # Quoted text (commit messages, echo arguments) is data, not flags.
 QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 # A quoted word that is a whole option is still the option (`git commit "--no-verify"`), unlike quoted text; an
-# option's value stays data.
-QUOTED_OPTION = re.compile(r"(?<![^\s;&|(])([\"'])(-{1,2}[\w-]+)(=(?:(?!\1).)*)?\1(?![^\s;&|)])")
+# option's value stays data. `$'...'` and `$"..."` are quotes too.
+QUOTED_OPTION = re.compile(r"(?<![^\s;&|(])\$?([\"'])(-{1,2}[\w-]+)(=(?:(?!\1).)*)?\1(?![^\s;&|)])")
 # An alias runs its command under another name, so its value is judged as that command: `git config alias.x '...'` or
 # `git -c alias.x=...`.
 ALIAS = re.compile(r"\bgit\b[^\n|;&\"']*?(?:\sconfig\b[^\n|;&\"']*?\s|\s-c\s*)"
@@ -123,7 +123,8 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
 
 def segment_reason(text: str) -> str | None:
     """The first rule a segment of `text` breaks; `text` holds no quoted data any more."""
-    for segment in SEGMENTS.split(text):
+    # A bracket of a subshell or a process substitution ends a word: `(git push --force)`.
+    for segment in SEGMENTS.split(re.sub(r"[()]", " ", text)):
         segment = segment.strip()
         texts = (segment, GIT_OPTIONS.sub("git", segment))
         # Git's own `-c` settings are not skipped with the read: only `-C dir` and the like.
@@ -161,6 +162,9 @@ def self_test() -> None:
                "cat <<EOF\nit's `git push --force`\nEOF", "cat > f <<EOF\n$(git commit -n -m x)\nEOF",
                'x="$(echo \')\'; git push --force)"', 'x="$(echo \\"(\\"; git add -A)"',
                'x="$(case a in a) git push --force;; esac)"', "cat <<EOF && git push --force\nx\nEOF", "cat > f <<EOF\n`git add -A`\nEOF",
+               "git commit $'--no-verify' -m x", 'git commit $"--no-verify" -m x', "git commit $'-n' -m x",
+               "git push $'--force'", "git add $'-A'", "(git push --force)", "(git add -A)",
+               "diff <(git push --force) x", "tee >(git add -A)",
                 "git commit --no-ve -m x", "git commit --no-ver -m x",
                "git commit --no-veri -m x", "git push --no-verif origin x", "git -C . merge --no-verify side", "git push -f origin main", "npx foo",
                "pnpm dlx foo", "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update",
