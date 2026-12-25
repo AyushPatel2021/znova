@@ -433,7 +433,7 @@ def self_test() -> None:
         assert run(root, staged=True), "new crate files without docs/status.md must fail when staged"
         # The same rule over a pull request's commits (CI): files added since the base without status.md.
         commit = ("-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m")
-        (root / "docs/status.md").write_text("# Status\n")
+        (root / "docs/status.md").write_text("# Status\n\n## System reviews\n")
         git("add", "docs/status.md", cwd=root)
         git(*commit, "base", cwd=root)
         assert run(root, staged=False, base="HEAD") == [], run(root, staged=False, base="HEAD")
@@ -4346,11 +4346,13 @@ REVIEW_SECTION = "a paragraph under \"System reviews\" that is neither its intro
 
 
 def review_section_errors(text: str, name: str = "docs/status.md") -> list[str]:
-    lines = text.splitlines()
+    """Known limit: a note glued to the end of the "Next review" paragraph reads as its continuation."""
+    lines = [line.rstrip() for line in text.splitlines()]
     try:
         start = lines.index("## System reviews")
     except ValueError:
-        return []
+        # A renamed or missing heading would turn the gate off without a word.
+        return [f"{name}: no \"## System reviews\" heading, so the review log gate cannot find its section"]
     errors, table_seen, paragraph_ok, previous_blank = [], False, True, True
     for n, line in enumerate(lines[start + 1:], start + 2):
         if line.startswith("## "):
@@ -4359,8 +4361,9 @@ def review_section_errors(text: str, name: str = "docs/status.md") -> list[str]:
             previous_blank = True
             continue
         if line.startswith("|"):
-            table_seen, paragraph_ok = True, True
-        elif previous_blank:
+            table_seen, paragraph_ok, previous_blank = True, True, False
+            continue
+        if previous_blank or (table_seen and lines[n - 2].startswith("|")):
             # A new paragraph: before the table it is the intro, after it only "Next review" may stand.
             paragraph_ok = not table_seen or line.startswith("Next review:")
             if not paragraph_ok:
@@ -4387,7 +4390,28 @@ def review_section_self_test() -> None:
     assert review_section_errors(bad) == [f"docs/status.md:14: {REVIEW_SECTION}"], review_section_errors(bad)
     glued = head + "Next review: due soon.\n\nA note.\nB note.\n\nC note.\n" + tail
     assert len(review_section_errors(glued)) == 2, review_section_errors(glued)
-    assert review_section_errors("# Status\n") == []
+    assert review_section_errors("# Status\n") == ["docs/status.md: no \"## System reviews\" heading, so the review "
+                                                     "log gate cannot find its section"]
+    assert review_section_errors(good.replace("## System reviews", "## System reviews  ")) == []
+    glued_row = head.replace("| 1 | 2 |\n\n", "| 1 | 2 |\nHardening note.\n\n") + "Next review: x.\n" + tail
+    assert review_section_errors(glued_row) == [f"docs/status.md:11: {REVIEW_SECTION}"], review_section_errors(glued_row)
+    # Through the gate itself, as run() calls it: a stray paragraph and an unreadable file both fail.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs").mkdir()
+        (root / "docs/status.md").write_text(bad)
+        git("add", "docs/status.md", cwd=root)
+        assert check_review_section(["docs/status.md"], root) == [f"docs/status.md:14: {REVIEW_SECTION}"]
+        # run() needs a whole repository; that it calls this gate is read from its source.
+        import inspect
+
+        assert "check_review_section(files, cwd)" in inspect.getsource(run), "run() must call check_review_section"
+        git("rm", "-q", "--cached", "docs/status.md", cwd=root)
+        assert check_review_section(["docs/status.md"], root) == [
+            "docs/status.md: cannot read it from the index, so the review section gate cannot check it"]
     # A paragraph between table rows is refused too, and the next section's paragraphs are not this gate's.
     split = head.replace("| 1 | 2 |\n", "| 1 | 2 |\n\nStray.\n\n| 3 | 4 |\n") + "Next review: x.\n" + tail
     assert len(review_section_errors(split)) == 1, review_section_errors(split)
