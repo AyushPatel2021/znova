@@ -2142,7 +2142,7 @@ fn files(get: &impl Fn(&str) -> Option<String>) -> Result<zn_files::Settings, Co
 /// The audit log's limits (docs/decisions.md 7.7 "Limits", rule 18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AuditSettings {
-    /// `ZN_AUDIT_BODY_BYTES` (16,384, 1,024 to 1,048,576, else `ZN-A560`): the largest audit record
+    /// `ZN_AUDIT_BODY_BYTES` (131,072, 1,024 to 1,048,576, else `ZN-A560`): the largest audit record
     /// an admin action may write; a larger one refuses the action, never truncated.
     pub body: zn_sql::audit::BodyLimit,
     /// `ZN_AUDIT_VERIFY_PAGE` (10,000, 100 to 100,000, else `ZN-A566`): how many records one

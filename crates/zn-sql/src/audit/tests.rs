@@ -1389,9 +1389,8 @@ fn a_user_record_refuses_a_bad_model_user_or_role_and_its_largest_forms_fit_thei
         RolesChange::Set(&consecutive),
     ));
     assert!(run.bytes().len() <= BodyLimit::MIN as usize);
-    // A thousand scattered ids below a million fit the default; at the largest ids an add and a
-    // remove of a thousand each need a larger setting, under its ceiling: refused with ZN-A563
-    // under the default, never cut.
+    // A thousand scattered ids below a million fit the default, and so does the largest delta
+    // (#631, below).
     let scattered: Vec<i64> = (0..1_000).map(|i| 999_999 - 2 * i).collect();
     let fits = ok(Body::user_roles(
         Some(i64::MAX),
@@ -1405,18 +1404,46 @@ fn a_user_record_refuses_a_bad_model_user_or_role_and_its_largest_forms_fit_thei
         "{}",
         fits.bytes().len()
     );
-    let huge: Vec<i64> = (0..1_000).map(|i| i64::MAX - 2 * i).collect();
+}
+
+// ── The largest user.roles body fits the default limit | #631 ──
+
+/// The largest delta a valid write makes: an add and a remove of `ROLE_IDS_MAX` ids each, every id
+/// its own run at the largest ids, by the largest actor about the largest user of the longest model,
+/// through the longest `via`, every character of it written as two escapes. It fits
+/// `ROLES_BODY_MAX`, which stays close to it, and the default limit, so the write appends under the
+/// default setting; one more id than the record API allows is never sent.
+#[test]
+fn the_largest_roles_delta_fits_the_default_limit() {
+    let count = i64::from(ROLE_IDS_MAX);
+    let add: Vec<i64> = (0..count).map(|i| i64::MAX - 2 * i).collect();
+    let remove: Vec<i64> = (0..count).map(|i| i64::MAX - 1 - 2 * i).collect();
+    let operator: String = std::iter::repeat_n('\u{1F600}', VIA_CHARS_MAX as usize - 4).collect();
+    let model = format!("{}:{}", "m".repeat(63), "n".repeat(63));
+    assert_eq!(model.len(), MODEL_CHARS_MAX);
     let largest = ok(Body::user_roles(
         Some(i64::MAX),
-        api(),
-        "base:user",
+        ok(Via::cli(&operator)),
+        &model,
         i64::MAX,
         RolesChange::Delta {
-            add: &huge,
-            remove: &huge,
+            add: &add,
+            remove: &remove,
         },
     ));
     let size = largest.bytes().len();
-    assert!(size > BodyLimit::DEFAULT.get() as usize, "{size}");
-    assert!(size <= BodyLimit::MAX as usize, "{size}");
+    assert_eq!(size, 108_780);
+    assert_eq!(ROLES_BODY_MAX, 109_344);
+    assert!(
+        ROLES_BODY_MAX as usize - size < 2_048,
+        "{size}: the bound stays tight"
+    );
+    assert!(ROLES_BODY_MAX <= BodyLimit::DEFAULT.get());
+    assert_eq!(BodyLimit::DEFAULT.get(), 131_072);
+    assert!(append(TenantId(1), &largest, BodyLimit::DEFAULT).is_ok());
+    // The same body under the old default would have refused the write.
+    assert_eq!(
+        refused(append(TenantId(1), &largest, ok(BodyLimit::new(16_384)))),
+        "ZN-A563"
+    );
 }

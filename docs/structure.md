@@ -1121,7 +1121,9 @@ and across roles; start refused, ZN-H665 or
 ZN-H666, unless it is fit and its writers are in
 place; decisions 7.7),
 the audit log, decisions 7.7: ZN_AUDIT_BODY_BYTES
-16384 (1024..1048576, ZN-A560; a larger record
+131072 (1024..1048576, ZN-A560; the next power
+of two above the largest user.roles record;
+a larger record
 refuses its action, ZN-A563, never cut),
 ZN_AUDIT_VERIFY_PAGE 10000 (100..100000,
 ZN-A566; records a statement of zn audit

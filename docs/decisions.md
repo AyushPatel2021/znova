@@ -10156,9 +10156,17 @@ that framework migrations and the partition run use; the zn-schema planner does 
 - *Moves and export.* Tenant export carries its chain and the importer verifies it; a tenant move makes the
   target's partitions from the source's oldest month first and keeps the chain as it is (tenant ids survive a
   move, and they are in the hash).
-- *Limits* (rule 18): `ZN_AUDIT_BODY_BYTES` (16,384, 1,024 to 1,048,576): a body over it refuses the action
+- *Limits* (rule 18): `ZN_AUDIT_BODY_BYTES` (131,072, 1,024 to 1,048,576): a body over it refuses the action
   with a code and rolls back, never truncated; every kind's inputs are bounded, and a test proves the largest
-  body of each kind fits under the default. The number of records is never capped.
+  body of each kind fits under the default. The number of records is never capped. The default is derived,
+  not picked (2026-12-25, #631): the next power of two above `ROLES_BODY_MAX`, the largest `user.roles` body
+  a valid write makes (an add and a remove of `ROLE_IDS_MAX` ids each, every id its own run at the largest
+  id, the longest `via` with every character past the Basic Multilingual Plane, the longest model and
+  user: 109,344 bytes, the body itself 108,780), so no valid user write is refused for its record (rule 18, data
+  never capped). `ROLE_IDS_MAX` is the record API's `MAX_IDS` (1,000), which zn-server holds at or below
+  it at build time, so raising one raises the default with it. Chosen over splitting a delta across
+  records: one write keeps one record per change, and 128 KiB is one body held at a time, far under the
+  table's 1 MiB ceiling. Before, such a delta answered `500 ZN-A563` under the default of 16,384.
 - *Metrics* (rule 20): `zn_audit_writes_total{kind}` (a fixed label set); verification breaks and anchors
   written, from `zn audit verify` and `zn maintain`; never a tenant label.
 - *Codes.* `ZN-A560`-`ZN-A579` (audit writes, a missing head, the body limit, a forward clock jump,
@@ -10343,7 +10351,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
     256-character subject without a prefix; the kind says what it names), the canonical origins and uses
     in the detail, never the value. The record joins the sealed row's wave: 6 statements in 2 round trips
     (7.6 said 5 in 2). The largest record under the default secret limits (16 origins, 64 uses, a
-    128-byte name) is about 13 KB, under the default 16,384; an operator who raises `ZN_SECRET_ORIGINS`
+    128-byte name) is about 13 KB, under the default 131,072; an operator who raises `ZN_SECRET_ORIGINS`
     or `ZN_SECRET_USES` far enough must raise `ZN_AUDIT_BODY_BYTES` too, and a set over it is refused
     with `ZN-A563`, never cut.
   - *`zn secret delete`* (`secret.delete`, `Body::secret_delete`): the delete, the record and `COMMIT`
@@ -10586,9 +10594,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     the reason for the count raised is this record. No other pinned count moves (no case wrote a user record).
   - *Limits* (rule 18). A body over `ZN_AUDIT_BODY_BYTES` refuses the write (`500`, `ZN-A563` in the log,
     nothing commits), never cut. A role list is at most `MAX_IDS` (1,000) ids per list: a thousand
-    consecutive ids stay two numbers, a thousand scattered ids below a million fit the default 16,384 bytes,
-    and the largest delta (a thousand scattered ids at the largest id, added and removed) needs the setting
-    raised, under its ceiling of 1 MiB (tested).
+    consecutive ids stay two numbers, and the largest delta (a thousand scattered ids at the largest id,
+    added and removed, through the longest `via`) fits the default, which is sized for it (*Limits* above,
+    #631; tested at that delta with the default).
   - *Tests*: `crates/zn-sql/src/audit/tests.rs` (each body's exact bytes, refusals, the sizes above),
     `crates/zn-server/src/records/user_audit/tests.rs` (an unchanged marker notes nothing, every kind one
     append in order, refusals before anything is sent), `crates/zn-server/tests/audit_users.rs` (a create with
@@ -12488,8 +12496,8 @@ server's start alike), so one block keeps each condition one code and the featur
   length the body grows by for one more id of the largest value an id can take (`i64::MAX`), both measured
   before the first transaction with the audit's own canonical encoder, so the page stays right whether 7.7's
   body writes an id as a number or as a string. Written as a bare number, `per_id` is 20 bytes (19 digits and a
-  comma), and with a fixed part of a few hundred bytes that is about 800 entries at the default 16,384 bytes
-  (1,000 such ids are about 20 KB, over the limit) and about 40 at the minimum 1,024; a
+  comma), and with a fixed part of a few hundred bytes that is about 6,500 entries at the default 131,072
+  bytes (16,384 before #631) and about 40 at the minimum 1,024; a
   body that cannot hold even one id refuses the command before anything is written, with 7.7's code. Chosen over
   a count and a hash of the ids because the record must say which tenants changed, and no other table keeps a
   removed entry.
