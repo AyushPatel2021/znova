@@ -3,7 +3,7 @@
 // folder and to the SDK sources, nothing else: no writes, child processes, workers, addons or network),
 // with an empty environment and a capped address space. Reads `{"dir", "hashes", "key"}` on stdin and
 // writes exactly one result to file descriptor 3, then exits at once: the HMAC-SHA256 of the JSON (hex,
-// keyed with `key`), a line break, then the JSON, `{"template", "behaviour", "logic"?}` or `{"error"}`. Once the definitions are loaded, the module's `lib/`, authored model files and `logic/*.ts`
+// keyed with `key`), a line break, then the JSON, `{"template", "behaviour", "logic"?, "generators"?}` or `{"error"}`. Once the definitions are loaded, the module's `lib/`, authored model files and `logic/*.ts`
 // files, less those `module.ts` disables, are bundled with a stand-in of the generated glue (the same
 // exported names; the parent writes the real glue, which needs the dependencies' manifests) and
 // evaluated (`bundle.ts`), so the report says what the bundle exports.
@@ -43,6 +43,7 @@ import { setImmediate } from "node:timers";
 import type { BehaviourJson } from "./behaviour.ts";
 import { bundleLogic, type EvaluatedBundle, evaluateBundle } from "./bundle.ts";
 import type { Authored } from "./define.ts";
+import type { Generator } from "./generator.ts";
 import { disabledNames } from "./disabled.ts";
 import { emitTemplate, validateParts } from "./emit.ts";
 import { CODES, DefinitionError } from "./errors.ts";
@@ -101,7 +102,7 @@ let finished = false;
 let sign: ((text: string) => string) | undefined;
 
 /** Write the result synchronously, all of it, then leave without running exit handlers. */
-function finish(result: { readonly template: unknown; readonly behaviour: BehaviourJson; readonly logic?: EvaluatedBundle } | { readonly error: SandboxError }): never {
+function finish(result: { readonly template: unknown; readonly behaviour: BehaviourJson; readonly logic?: EvaluatedBundle; readonly generators?: readonly Generator[] } | { readonly error: SandboxError }): never {
   if (!finished) {
     finished = true;
     let text: string;
@@ -175,7 +176,8 @@ try {
   await new Promise<void>((resolve) => {
     setImmediate(resolve);
   });
-  finish({ template: emitTemplate(parts), behaviour, ...(logic === undefined ? {} : { logic }) });
+  const generators = parts.generators ?? [];
+  finish({ template: emitTemplate(parts), behaviour, ...(logic === undefined ? {} : { logic }), ...(generators.length === 0 ? {} : { generators }) });
 } catch (error) {
   finish({ error: describe(error) });
 }

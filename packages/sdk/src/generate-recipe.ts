@@ -1,8 +1,9 @@
 // Recipe kinds of volume generators (decisions 7.26 part 5, "Recipe kinds per field"): what one field of a generated
 // record holds. A recipe is plain JSON, the form `dist/generators.json` keeps; `recipe.*` writes it, typed by the
 // field's kind, and `checkRecipe` checks any recipe, written by `recipe.*` or by hand, the moment `generator` or
-// `extendGenerator` is called. What only the registry knows (the field exists, the kind fits it, a decimal range
-// fits its scale, a personal field takes only the catalogue or `fn`) is `zn check`'s (`ZN-E505`-`ZN-E509`).
+// `extendGenerator` is called (a refusal is `ZN-E505`). What only the registry knows (the field exists, the kind
+// fits it, a decimal range fits its scale, a personal field takes only the catalogue or `fn`) is `zn check`'s
+// (`ZN-E505`-`ZN-E509`).
 //
 // Shares (`bool`, the null share, `trashed`) are written as fractions from 0 to 1 with at most four decimals and kept
 // as whole basis points (of 10,000), so every implementation draws them exactly.
@@ -15,7 +16,7 @@
 //   }
 
 import type { Spec } from "./chain.ts";
-import { DefinitionError, FUNCTION_NAME } from "./errors.ts";
+import { CODES, DefinitionError, FUNCTION_NAME } from "./errors.ts";
 import { type FakeKind, FAKE_KINDS } from "./generate-catalogue.ts";
 import { BASIS, type Dist, DISTS, MAX_SPAN } from "./generate-counter.ts";
 
@@ -148,8 +149,9 @@ type ByKind<S extends Spec> = S["kind"] extends "int"
 
 // ── Checks ──
 
+/** A malformed recipe: ZN-E505, the code `zn check` gives the recipes it refuses against the registry. */
 function bad(what: string, why: string, fix?: string): never {
-  throw new DefinitionError(`${what}: ${why}`, fix);
+  throw new DefinitionError(`${what}: ${why}`, fix, CODES.recipe);
 }
 
 /** A share from 0 to 1 with at most four decimals, as basis points. */
