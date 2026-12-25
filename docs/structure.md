@@ -942,7 +942,8 @@ zn jobs requeue <host> (--id N | --kind K [--after N]) [--dry-run] [--json]
                                                 keyset pages of ZN_JOBS_REQUEUE_PAGE (500,
                                                 1..1000) until a short page, each its own
                                                 transaction as the application role with a
-                                                job.requeue record, 6 statements in 2 round
+                                                job.requeue record (the release read on the
+                                                control role, never the owner), 6 statements in 2 round
                                                 trips (4 in 2 when nothing is taken), on
                                                 ZN_DB_STATEMENT_TIMEOUT_MS and
                                                 ZN_DB_LOCK_TIMEOUT_MS; one stdout line per
@@ -970,8 +971,7 @@ zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-p
 of `zn jobs requeue`). Database commands read `ZN_DATABASE_URL`,
 `ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server (`zn serve` also needs `ZN_BREACHED_FILE`, a
 list or `off`: unset refuses the start with `ZN-A623`); `zn migrate`, `zn plan`, `zn tenant
-create`, `zn tenant release`, `zn jobs requeue` (the installed release only, read from the install ledger)
-and `zn maintain` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
+create`, `zn tenant release` and `zn maintain` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
 serve` takes only with `ZN_MIGRATE_ON_START=on` and refuses otherwise (`ZN-H503`). The framework migration lists are built once, in
 `zn_server::migrate::lists`. `zn build` and `zn test` run the SDK
 next to `zn` (above its binary, or in the repository it was built in; never one in the module folder)

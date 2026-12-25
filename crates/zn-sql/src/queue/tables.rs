@@ -283,7 +283,7 @@ pub fn lease_kind_indexes() -> Result<Vec<DdlOp>, IdentError> {
 
 // ── the dead jobs by kind | requeue of a dead job (#660) ──
 
-/// The ops of `jobs-0005-dead-kind` (#660), one partial index built concurrently:
+/// The ops of `jobs-0007-dead-kind` (#660), one partial index built concurrently:
 /// `zn_job__dead_kind__ix (tenant_id, kind, id) WHERE state = 'dead'`, which a requeue by kind reads
 /// in keyset pages by id ([`super::PICK_BY_KIND`]), so a page reads in proportion to the page, never
 /// the kind's other dead rows or another kind's. Without it a page read the purge's index and sorted

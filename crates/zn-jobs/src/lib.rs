@@ -104,7 +104,7 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             ops: zn_sql::queue::lease_kind_indexes()?,
         },
         FrameworkMigration {
-            id: "jobs-0005-dead-kind",
+            id: "jobs-0007-dead-kind",
             ops: zn_sql::queue::dead_kind_index()?,
         },
     ])
@@ -147,7 +147,7 @@ mod tests {
                 ("jobs-0002-lease", 2),
                 ("jobs-0003-purge", 1),
                 ("jobs-0004-lease-kinds", 2),
-                ("jobs-0005-dead-kind", 1)
+                ("jobs-0007-dead-kind", 1)
             ])
         );
         let sql: Vec<String> = list.map_or_else(

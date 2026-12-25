@@ -43,6 +43,16 @@ fn with(env: &Env, vars: &[(&str, &str)]) -> Env {
     Env::new(env.cwd().to_path_buf(), all)
 }
 
+/// `env` without `name`.
+fn without(env: &Env, name: &str) -> Env {
+    let all: BTreeMap<String, String> = env
+        .vars()
+        .filter(|(k, _)| k.as_str() != name)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    Env::new(env.cwd().to_path_buf(), all)
+}
+
 /// Adds `n` dead jobs of `kind` to `tenant`, buried an hour ago, run as `principal` (a SQL
 /// fragment: `NULL, NULL` for the framework, `NULL, 'base:admin'` for a role).
 async fn dead(owner: &Admin, tenant: TenantId, kind: &str, n: u32, principal: &str) -> Result {
@@ -162,7 +172,9 @@ async fn tenant() -> Result<(TestDb, Env, TenantId)> {
 fn requeue_by_kind_and_by_id_with_its_refusals() -> Result {
     zn_sql::block_on(async {
         let (t, env, tenant) = tenant().await?;
-        let env = with(&env, &[("USER", "ops")]);
+        // Every requeue below runs with no owner URL: the release is read on the control role.
+        let env = without(&with(&env, &[("USER", "ops")]), "ZN_ADMIN_DATABASE_URL");
+        assert!(env.vars().all(|(k, _)| k != "ZN_ADMIN_DATABASE_URL"));
         let owner = Admin::connect(t.owner_url()).await?;
         // Five sweep jobs that fit, then one whose role does not fit a framework kind.
         dead(&owner, tenant, "zn.sweep", 5, "NULL, NULL").await?;

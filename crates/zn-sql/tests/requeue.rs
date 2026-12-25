@@ -121,8 +121,8 @@ async fn a_pick_waits_on_a_held_row_and_takes_the_next_when_that_one_left_dead()
             Ok::<_, Box<dyn Error + Send + Sync>>(ids)
         })
     };
-    // Let the page reach the held row (nothing is timed: it waits either way).
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The page reaches the held row and waits on its lock before job 1 leaves dead.
+    waiting_on_a_lock(&t).await?;
     take(first, &[1]).await?;
     // Job 1 failed the recheck (no longer dead) and job 3 took its place: the page stays full.
     let ids = racing.await?.map_err(|e| e.to_string())?;
@@ -172,7 +172,8 @@ async fn the_purge_keeps_a_row_a_requeue_made_ready_while_it_waited() -> Result 
             Ok::<_, Box<dyn Error + Send + Sync>>(deleted)
         })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The purge has chosen job 1 and waits on its lock before the requeue commits.
+    waiting_on_a_lock(&t).await?;
     take(requeue, &[1]).await?;
     // Its repeated conditions fail on the ready row: kept. The other two were due and are gone.
     let deleted = purging.await?.map_err(|e| e.to_string())?;
@@ -180,4 +181,28 @@ async fn the_purge_keeps_a_row_a_requeue_made_ready_while_it_waited() -> Result 
     assert_eq!(state(&db, 1).await?.as_deref(), Some("ready"));
     assert_eq!(state(&db, 2).await?, None);
     Ok(())
+}
+
+/// Returns once a backend of `t`'s database waits on a lock (`pg_stat_activity`), so the race a
+/// test sets up has really happened; an error, never a pass, when none does within 500 polls.
+async fn waiting_on_a_lock(t: &TestDb) -> Result {
+    let (watch, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    for _ in 0..500 {
+        let waiting: i64 = watch
+            .query_one(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+                 AND wait_event_type = 'Lock'",
+                &[],
+            )
+            .await?
+            .try_get(0)?;
+        if waiting > 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Err("no backend waited on a lock".into())
 }

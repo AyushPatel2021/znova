@@ -1113,7 +1113,8 @@ only wake a worker sooner.
     `--after <last id>` (each page prints it). No filter on the error code: it is not indexed and would walk the
     kind's other dead rows inside one page; a kind is what `ZN-J820` buries, so the kind scope covers the rolling
     deploy. By kind reads the new partial index `zn_job__dead_kind__ix (tenant_id, kind, id) WHERE state = 'dead'`
-    (framework migration `jobs-0005-dead-kind`, the next free id when it landed; risk R0, built concurrently, no
+    (framework migration `jobs-0007-dead-kind`: `jobs-0005` and `jobs-0006` stay reserved for the call-user
+    and run-as-key designs; risk R0, built concurrently, no
     rewrite; rule 18: an index for every declared filter). Without it a page would read the purge index
     `(tenant_id, state, finished_at)`, filter the kind after it and sort ties of `finished_at` (one burial gives up
     to `ZN_JOBS_BURY_PAGE` rows the same instant). The cost: a death writes one index entry more. The keep
@@ -1138,10 +1139,10 @@ only wake a worker sooner.
     (`state` is no longer `dead`) and drops out; the plan is `Limit` over `LockRows`, so a row dropped by the
     recheck is replaced by the next one and the page stays full while rows remain, and its short end means the
     set is done. Setup, once per command: the control lookup of the host, the tenant's holds and the suspended
-    view (as `zn tenant token`), and the installed release, read from the install ledger through the install
-    executor as `zn tenant create` and `zn tenant token` read it (so the command needs `ZN_ADMIN_DATABASE_URL`;
-    the owner reads that ledger only, every page runs as the application role); the budget test counts the
-    pages on the tenant pool. As built, the counts are proved on `zn_jobs::requeue` itself
+    view (as `zn tenant token`), and the installed release, read as `zn serve` reads it without migrating
+    (`zn_server::schema::check`: one statement on the control role, then `Served.state` resolves the registry),
+    so the command never needs `ZN_ADMIN_DATABASE_URL` and nothing of it connects as the owner (rule 19);
+    the budget test counts the pages on the tenant pool. As built, the counts are proved on `zn_jobs::requeue` itself
     (`crates/zn-jobs/tests/requeue.rs`), where a page runs without the command's setup statements, and the
     command's test (`crates/zn-cli/tests/jobs.rs`) proves its output, refusals and records.
   - *The purge rechecks its row.* `queue::PURGE` deletes by `id IN (subquery)`, and Postgres rechecks only the
@@ -10747,7 +10748,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
   `user.companies` (#669), `sequence.explicit`, `secret.set`,
   `secret.origins`, `secret.uses`, `secret.delete`, `secret.rotate`, `key.rewrap`, `tenant.hold_release`,
   `module.install`, `audit.drop` (retention, written by the owner only), `job.requeue` (section 2.3 "Requeue of a
-  dead job", when built); a new kind is added in code with its test). A body never holds a secret, a token or a password, even hashed (rules 11, 19; a canary test per
+  dead job", one record per requeuing page); a new kind is added in code with its test). A body never holds a secret, a token or a password, even hashed (rules 11, 19; a canary test per
   kind).
 - *Personal data.* A body holds ids and framework names only: `actor` a user id, `subject` a model and id or
   a framework name, never an email, a login or a person's name. The one exception is `via` `cli:<operator>`,

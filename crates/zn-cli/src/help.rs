@@ -56,7 +56,7 @@ Run `zn <command> --help` for the options of one command.
 Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, and the
 optional settings of zn-server, from the environment; serve also ZN_BREACHED_FILE (a list or off,
 ZN-A623 unset); migrate, plan, tenant create, tenant
-release, jobs requeue and maintain also ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it), which serve refuses
+release and maintain also ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it), which serve refuses
 unless ZN_MIGRATE_ON_START=on (ZN-H503).
 ";
 
@@ -487,15 +487,16 @@ Each page is one transaction of the tenant, as the application role under row-le
 the request writers' bounds (ZN_DB_STATEMENT_TIMEOUT_MS, ZN_DB_LOCK_TIMEOUT_MS), with one
 job.requeue audit record naming its ids ($USER on this machine as the operator). One line per page:
   page N: requeued C (ids A..B), left L, next --after B, audit record S
-each left job under it with its code, then the totals. Payloads and errors are never printed.
+each left job under it with its code and why, then the totals. A job's payload, key and last error
+are never printed.
 
 Options
   --dry-run   pick and report what would be taken and left, change nothing, write no record
   --json      each page as one JSON line (taken, left, next, more, record, kind, retries), then
               the totals
-Needs ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL, ZN_MODULE_PATH and ZN_ADMIN_DATABASE_URL (the
-owner only reads the installed release from the install ledger; the pages run as the application
-role).
+Needs ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, never ZN_ADMIN_DATABASE_URL: the
+installed release is read on the control role as zn serve reads it, and the pages run as the
+application role.
 ";
 
 #[cfg(test)]

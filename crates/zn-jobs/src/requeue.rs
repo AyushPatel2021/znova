@@ -11,6 +11,7 @@
 //! rolled back whole and tried again at most [`REQUEUE_TRIES`] times with full jitter.
 
 use std::fmt;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use zn_sql::audit::{
@@ -324,9 +325,16 @@ enum Try {
 }
 
 impl Try {
-    /// A database error as a try's end: tried again for [`RETRIED`], `ZN-J845` for the guard.
+    /// A database error as a try's end: tried again for [`RETRIED`], `ZN-J845` for the update's
+    /// own guard (`ZNV01`); any other verdict is a database error.
     fn of(error: DbError, after: i64) -> Self {
-        if matches!(error, DbError::Verdict { .. }) {
+        if matches!(
+            error,
+            DbError::Verdict {
+                verdict: zn_sql::query::Verdict::Missing,
+                ..
+            }
+        ) {
             return Self::Stop(RequeueError::Count { after });
         }
         if error.sqlstate().is_some_and(|s| RETRIED.contains(&s)) {
@@ -356,7 +364,8 @@ pub struct RequeueTotals {
 
 /// Every page of `ask` from its cursor, page after page until one comes back short (by id: the one
 /// page), each its own transaction and record; `on_page` sees each page as it ends, so a stopped run
-/// resumes from the last cursor it printed.
+/// resumes from the last cursor it printed, and stops the run before the next page with
+/// [`ControlFlow::Break`] (the command, when its output fails).
 ///
 /// # Errors
 /// As [`requeue`], for the page that failed; the pages before it stay done.
@@ -364,7 +373,7 @@ pub async fn requeue_run(
     db: &Db,
     handlers: &Handlers,
     ask: &Requeue<'_>,
-    on_page: &mut (dyn FnMut(&Requeued) + Send),
+    on_page: &mut impl FnMut(&Requeued) -> ControlFlow<()>,
 ) -> Result<RequeueTotals, RequeueError> {
     let mut totals = RequeueTotals::default();
     let mut page = ask.clone();
@@ -373,7 +382,9 @@ pub async fn requeue_run(
         totals.pages += 1;
         totals.taken += done.taken.len() as u64;
         totals.left += done.left.len() as u64;
-        on_page(&done);
+        if on_page(&done).is_break() {
+            return Ok(totals);
+        }
         match (done.more, done.last) {
             (true, Some(last)) => page.after = last,
             _ => return Ok(totals),

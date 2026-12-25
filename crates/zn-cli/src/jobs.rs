@@ -3,9 +3,10 @@
 //!
 //! Before anything connects: the arguments, the operator every audit record names, the page setting
 //! (`ZN_JOBS_REQUEUE_PAGE`) and whether a page's largest record fits `ZN_AUDIT_BODY_BYTES`
-//! (`ZN-J844`). Then, once per command: the installed release (the install executor's ledger read;
-//! `ZN_MODULE_PATH` must be that release, as for `zn tenant create`), the host's tenant on the control
-//! connection, its holds and the suspended tenants, and the tenant's admission as on every channel.
+//! (`ZN-J844`). Then, once per command: the installed release, read as `zn serve` reads it without
+//! migrating (`zn_server::schema::check`: one statement on the control role, never the owner;
+//! `ZN_MODULE_PATH` must be that release), the host's tenant on the control connection, its holds
+//! and the suspended tenants, and the tenant's admission as on every channel.
 //! The kinds are those of the `Handlers` the server's worker builds over the installed registry
 //! (`zn_server::jobs::handlers`). The pages themselves run as the application role, one transaction
 //! of the tenant each with its `job.requeue` record ([`zn_jobs::requeue`]), on the request writers'
@@ -14,18 +15,22 @@
 
 use std::fmt::Write as _;
 use std::io::Write;
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use zn_auth::{AuthConfig, BreachedFile};
 use zn_engine::manifest::Manifest;
 use zn_engine::registry::Registry;
-use zn_install::Executor;
+use zn_install::State;
 use zn_jobs::{Requeue, RequeuePage, Requeued};
 use zn_server::admission::{Holds, tenant_admission};
+use zn_server::config::Config;
+use zn_server::schema::Check;
 use zn_server::state::AppState;
 use zn_sql::Opening;
 use zn_sql::audit::Via;
+use zn_sql::control::Control;
 use zn_sql::queue::RequeueScope;
 
 use crate::args::{self, Opt};
@@ -152,14 +157,7 @@ pub async fn requeue(env: &Env, request: &RequeueRequest, io: &mut Io<'_>) -> Re
     let control = control(&config).await?;
     let db = pool(&config).await?;
     zn_server::startup::check_pool(&db, &config.app_role).await?;
-    // The installed release: a read of the install executor's ledger, never a write.
-    let executor = Executor::new(
-        crate::database::owner(&config, "jobs requeue")?,
-        config.app_role.clone(),
-        db.clone(),
-    );
-    let (installed, _dev) = executor.installed().await?;
-    crate::tenant::bootstrap::release_matches(&installed.target, &manifests)?;
+    let installed = installed(&config, &control, &manifests).await?;
     let host = request.host.as_str();
     let Some(tenant) = control.tenant_for_host(host).await? else {
         return Err(CliError::Tenant(format!(
@@ -186,7 +184,7 @@ pub async fn requeue(env: &Env, request: &RequeueRequest, io: &mut Io<'_>) -> Re
         ..AuthConfig::default()
     };
     let handlers = zn_server::jobs::handlers(&state, auth, config.jobs_sweep);
-    let mut ask = Requeue {
+    let ask = Requeue {
         tenant,
         scope: &request.scope,
         after: request.after,
@@ -201,23 +199,28 @@ pub async fn requeue(env: &Env, request: &RequeueRequest, io: &mut Io<'_>) -> Re
         body_limit: config.audit.body,
         dry_run: request.dry_run,
     };
-    let mut totals = (0_u64, 0_u64, 0_u64);
-    loop {
-        let done = zn_jobs::requeue(&db, &handlers, &ask).await?;
-        totals.0 += 1;
-        totals.1 += done.taken.len() as u64;
-        totals.2 += done.left.len() as u64;
-        if request.json {
-            writeln!(io.out, "{}", answer(&done))?;
+    // Each page printed as it ends; output that fails stops the run before the next page.
+    let (mut n, mut failed) = (0_u64, None);
+    let totals = zn_jobs::requeue_run(&db, &handlers, &ask, &mut |done| {
+        n += 1;
+        let written = if request.json {
+            writeln!(io.out, "{}", answer(done)).map_err(CliError::from)
         } else {
-            write_page(io.out, totals.0, &done, request.dry_run)?;
+            write_page(io.out, n, done, request.dry_run)
+        };
+        match written {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(e) => {
+                failed = Some(e);
+                ControlFlow::Break(())
+            }
         }
-        match (done.more, done.last) {
-            (true, Some(last)) => ask.after = last,
-            _ => break,
-        }
+    })
+    .await?;
+    if let Some(e) = failed {
+        return Err(e);
     }
-    let (pages, taken, left) = totals;
+    let (pages, taken, left) = (totals.pages, totals.taken, totals.left);
     if request.json {
         writeln!(
             io.out,
@@ -303,6 +306,30 @@ pub fn write_page(
         )?;
     }
     Ok(())
+}
+
+/// The installed release, read as `zn serve` reads it without migrating: one statement on the
+/// control role, never the owner (rule 19). Only that release's kinds are requeued, so
+/// `ZN_MODULE_PATH` must be exactly that release.
+///
+/// # Errors
+/// `ZN-C708` when the release cannot be read as the one on `ZN_MODULE_PATH` or differs from it.
+async fn installed(
+    config: &Config,
+    control: &Control,
+    manifests: &[Manifest],
+) -> Result<State, CliError> {
+    let ids = zn_server::migrate::ids(&crate::database::lists(config)?);
+    let installed = match zn_server::schema::check(control, &ids, manifests).await {
+        Check::Ready(served) => served.state,
+        Check::Behind(why) | Check::Failed(why) => {
+            return Err(CliError::Bootstrap(format!(
+                "the installed release cannot be read as the one on ZN_MODULE_PATH: {why}"
+            )));
+        }
+    };
+    crate::tenant::bootstrap::release_matches(&installed.target, manifests)?;
+    Ok(installed)
 }
 
 #[cfg(test)]

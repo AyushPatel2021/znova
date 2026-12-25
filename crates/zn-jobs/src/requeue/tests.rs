@@ -111,6 +111,16 @@ fn a_try_is_repeated_on_a_lock_wait_or_a_deadlock_only() {
         Try::of(guard, 4),
         Try::Stop(RequeueError::Count { after: 4 })
     ));
+    // Another verdict is no count of the requeue's guard.
+    let other = DbError::Verdict {
+        verdict: zn_sql::query::Verdict::Version,
+        op: 0,
+        ids: vec![2],
+    };
+    assert!(matches!(
+        Try::of(other, 4),
+        Try::Stop(RequeueError::Database(_))
+    ));
 }
 
 #[test]

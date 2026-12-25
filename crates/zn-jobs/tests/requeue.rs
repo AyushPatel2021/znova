@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use common::{T1, T2, quick, row, with_audit};
@@ -221,7 +222,10 @@ async fn pages_by_kind_cost_the_same_whatever_their_size_and_resume_from_the_cur
             t.db(),
             &handlers(),
             &ask(T1, &work, 100, &via)?,
-            &mut |p| pages.push(p.clone()),
+            &mut |p| {
+                pages.push(p.clone());
+                ControlFlow::Continue(())
+            },
         ))
         .await;
         let totals = totals?;
@@ -240,7 +244,10 @@ async fn pages_by_kind_cost_the_same_whatever_their_size_and_resume_from_the_cur
             t.db(),
             &handlers(),
             &ask(T1, &tidy, 100, &via)?,
-            &mut |p| tidied.push(p.record),
+            &mut |p| {
+                tidied.push(p.record);
+                ControlFlow::Continue(())
+            },
         ))
         .await;
         assert_eq!(sent(counts), (16, 6), "{counts}");
@@ -264,9 +271,21 @@ async fn pages_by_kind_cost_the_same_whatever_their_size_and_resume_from_the_cur
             .await?;
         let mut resumed = ask(T1, &work, 100, &via)?;
         resumed.after = pages[0].last.ok_or("a cursor")?;
-        let totals = requeue_run(t.db(), &handlers(), &resumed, &mut |_| {}).await?;
+        let totals = requeue_run(t.db(), &handlers(), &resumed, &mut |_| ControlFlow::Continue(())).await?;
         assert_eq!(totals.taken, 150);
         assert_eq!(ids(t, T1, "work", "dead").await?, work_ids[..100]);
+        // A run told to stop after its first page takes no second one.
+        owner
+            .script("UPDATE zn_job SET state = 'dead', finished_at = now() WHERE tenant_id = 1 AND kind = 'work'")
+            .await?;
+        let mut seen = 0_u32;
+        let totals = requeue_run(t.db(), &handlers(), &ask(T1, &work, 100, &via)?, &mut |_| {
+            seen += 1;
+            ControlFlow::Break(())
+        })
+        .await?;
+        assert_eq!((seen, totals.pages, totals.taken), (1, 1, 100));
+        assert_eq!(ids(t, T1, "work", "dead").await?, work_ids[100..]);
         Ok(())
     })
     .await

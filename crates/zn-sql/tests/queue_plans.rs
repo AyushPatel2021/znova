@@ -722,7 +722,7 @@ const PER_PICKED: u64 = 4;
 /// (`ZN_JOBS_SWEEP_PAGE`, 1,000) behind.
 const BACKLOG: u64 = 1_000;
 
-/// A database with the queue and its indexes up to `jobs-0005-dead-kind`, holding, for tenant 1,
+/// A database with the queue and its indexes up to `jobs-0007-dead-kind`, holding, for tenant 1,
 /// 100,000 dead `work` jobs and 100,000 dead jobs of fifty other kinds, interleaved by id and buried
 /// within the last day, behind [`BACKLOG`] more of each past the keep period with the lowest ids (a
 /// sweep one page behind, which the first page walks before it finds a row to take), vacuumed.
@@ -756,7 +756,7 @@ async fn dead_jobs() -> Result<(TestDb, Client)> {
             "jobs-0004-lease-kinds",
             zn_sql::queue::lease_kind_indexes()?,
         ),
-        ("jobs-0005-dead-kind", zn_sql::queue::dead_kind_index()?),
+        ("jobs-0007-dead-kind", zn_sql::queue::dead_kind_index()?),
     ] {
         m.apply(&FrameworkMigration { id, ops }).await?;
     }
