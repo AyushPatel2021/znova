@@ -59,7 +59,7 @@ fn the_cursor_runs_the_same_walk_and_its_pages_bind_nothing() -> Result<(), Rend
     assert_eq!(d.params, reach(&q(), 1)?.params);
     let f = fetch_reach(4, 500);
     assert_eq!(f.sql, "FETCH FORWARD 500 FROM \"zn$reach4\"");
-    assert!(f.params.is_empty());
+    assert_eq!(f.params, Vec::<Option<Value>>::new());
     Ok(())
 }
 
