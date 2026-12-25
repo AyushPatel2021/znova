@@ -62,6 +62,7 @@ pub fn quick() -> Config {
         metric_kinds: zn_jobs::DEFAULT_METRIC_KINDS,
         bury_page: zn_jobs::BURY_PAGE,
         sweep: zn_jobs::SweepConfig::default(),
+        unhandled_grace: zn_jobs::UNHANDLED_GRACE,
     }
 }
 

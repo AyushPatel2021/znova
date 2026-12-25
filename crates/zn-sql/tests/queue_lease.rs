@@ -62,6 +62,9 @@ async fn lease(
     effects: &str,
 ) -> Result<Vec<Leased>> {
     let sql = LEASE
+        .replace("$10", "1000")
+        .replace("$9", "NULL")
+        .replace("$8", "'[]'")
         .replace("$7", "100")
         .replace("$6", &format!("'{effects}'"))
         .replace("$5", &effect.to_string())
@@ -168,6 +171,9 @@ async fn an_expired_lease_of_a_kind_in_both_sets_is_leased_once() -> Result {
 async fn each_leased_job_carries_how_long_it_was_due() -> Result {
     let (_t, c) = queue_db(READY).await?;
     let sql = LEASE
+        .replace("$10", "1000")
+        .replace("$9", "NULL")
+        .replace("$8", "'[]'")
         .replace("$7", "100")
         .replace("$6", "'[\"eff\"]'")
         .replace("$5", "10")
@@ -209,6 +215,9 @@ async fn a_job_leased_again_after_its_lease_ran_out_waited_from_the_lease_end() 
     )
     .await?;
     let sql = LEASE
+        .replace("$10", "1000")
+        .replace("$9", "NULL")
+        .replace("$8", "'[]'")
         .replace("$7", "100")
         .replace("$6", "'[]'")
         .replace("$5", "0")

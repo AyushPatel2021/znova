@@ -5,7 +5,9 @@
 //! finished jobs still inside their retention it reads fewer than 100 buffers when nothing is due,
 //! and a page of due jobs reads in proportion to the page. With 200,000 running jobs whose lease ran
 //! out on their last attempt, one lease buries exactly its bound and reads in proportion to it
-//! ([`PER_BURIED`] per job), never the backlog.
+//! ([`PER_BURIED`] per job), never the backlog, and its candidates read none of them. With 100,000
+//! due jobs of kinds no worker runs (#598), a lease of another kind reads in proportion to its limit,
+//! and one past the grace buries a page of each state and reads in proportion to it.
 mod common;
 
 use std::error::Error;
@@ -72,10 +74,14 @@ async fn backlog() -> Result<(TestDb, Client)> {
 }
 
 /// `sql` with its parameters written in as literals: tenant 1, `limit`, a 30-second lease, `kinds`
-/// and, for the lease, as many effect jobs of `effects` and a burial of at most 100 (the statements
-/// cast every parameter, so the literals take the same types).
+/// and, for the lease, as many effect jobs of `effects`, a burial of at most 100 and no burial of
+/// jobs without a handler (no grace; [`unhandled`] binds one) (the statements cast every parameter,
+/// so the literals take the same types).
 fn bound(sql: &str, limit: u32, kinds: &str, effects: &str) -> String {
-    sql.replace("$7", "100")
+    sql.replace("$10", "1000")
+        .replace("$9", "NULL")
+        .replace("$8", &format!("'{kinds}'"))
+        .replace("$7", "100")
         .replace("$6", &format!("'{effects}'"))
         .replace("$5", &limit.to_string())
         .replace("$4", &format!("'{kinds}'"))
@@ -271,9 +277,9 @@ async fn the_purge_reads_only_what_is_due() -> Result {
 /// its new row version.
 const PER_BURIED: u64 = 25;
 
-/// A database with the queue (`jobs-0001-queue`, `jobs-0002-lease`) and `sql-0001-across` (the
-/// running jobs' `lease_until` index), as the server's start applies them, holding, for tenant 1,
-/// 200,000 running jobs whose lease ran out on their last attempt, vacuumed.
+/// A database with the queue (`jobs-0001-queue`, `jobs-0002-lease`, `jobs-0004-lease-kinds`) and
+/// `sql-0001-across` (the running jobs' `lease_until` index), as the server's start applies them,
+/// holding, for tenant 1, 200,000 running jobs whose lease ran out on their last attempt, vacuumed.
 async fn expired() -> Result<(TestDb, Client)> {
     let t = TestDb::new("sqlplan", "SELECT 1").await?;
     let app = AppRole::new(id(
@@ -300,6 +306,11 @@ async fn expired() -> Result<(TestDb, Client)> {
     m.apply(&FrameworkMigration {
         id: "jobs-0002-lease",
         ops: zn_sql::queue::lease_indexes()?,
+    })
+    .await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0004-lease-kinds",
+        ops: zn_sql::queue::lease_kind_indexes()?,
     })
     .await?;
     for entry in across::framework_migrations(&app, &across_role)? {
@@ -343,6 +354,13 @@ async fn a_lease_buries_at_most_its_bound_of_a_large_backlog() -> Result {
         "a burial of 100 of 200,000 read {read} buffers, at most {most}:\n{plan}"
     );
     assert_eq!(buried(&c, &lease).await?, 100, "the bound of `bound`");
+    // The expired branch of the lease's own kind reads the jobs with attempts left only
+    // (`zn_job__kind_lease__ix`, #598), never the last attempts waiting for their burial.
+    let p = cte_buffers(&plan, "p")?;
+    assert!(
+        p < MOST,
+        "the candidates beside a burial backlog of 200,000 read {p} buffers:\n{plan}"
+    );
     let one = bound(
         &LEASE.replace("$7", "1"),
         10,
@@ -389,5 +407,133 @@ async fn loaded(owner: &Admin, insert: &str) -> Result {
         .script("ALTER TABLE zn_job SET (autovacuum_enabled = off)")
         .await?;
     owner.script(insert).await?;
+    Ok(())
+}
+
+// ── a backlog of kinds no worker runs | lease kinds (#598) ──
+
+/// A database as [`expired`] builds it, holding for tenant 1 50,000 running jobs of five kinds no
+/// worker here runs, each with attempts left and its lease run out one minute to an hour ago (as a
+/// crash or a rolling deploy leaves them), 50,000 ready jobs of three such kinds due one minute to two
+/// hours ago, and 10 ready `work` jobs, vacuumed.
+async fn foreign() -> Result<(TestDb, Client)> {
+    let t = TestDb::new("sqlplan", "SELECT 1").await?;
+    let app = AppRole::new(id(
+        &std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned())
+    ))?;
+    let across_role = AppRole::new(id(DEFAULT_ACROSS_ROLE))?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0001-queue",
+        ops: zn_sql::queue::tables(&app)?,
+    })
+    .await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    loaded(
+        &owner,
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, run_at, \
+         lease_until, lease_token) \
+         SELECT 1, 'gone:' || (g % 5), '{}', 5, 1, 'running', now() - interval '2 hours', \
+         now() - make_interval(secs => 60 + g % 3600), 'gone' FROM generate_series(1, 50000) AS g; \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+         SELECT 1, 'left:' || (g % 3), '{}', 5, now() - make_interval(secs => 60 + g % 7200) \
+         FROM generate_series(1, 50000) AS g; \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+         SELECT 1, 'work', '{}', 5, now() - interval '1 second' FROM generate_series(1, 10)",
+    )
+    .await?;
+    for (id, ops) in [
+        ("jobs-0002-lease", zn_sql::queue::lease_indexes()?),
+        (
+            "jobs-0004-lease-kinds",
+            zn_sql::queue::lease_kind_indexes()?,
+        ),
+    ] {
+        m.apply(&FrameworkMigration { id, ops }).await?;
+    }
+    for entry in across::framework_migrations(&app, &across_role)? {
+        m.apply(&entry).await?;
+    }
+    m.unlock().await?;
+    owner.script("VACUUM (ANALYZE) zn_job").await?;
+    let (client, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok((t, client))
+}
+
+/// [`bound`] with the burial of jobs without a handler on: `known` the worker's kinds, a grace of
+/// `grace` seconds, a burial page of `page`.
+fn unhandled(limit: u32, known: &str, grace: u64, page: u32) -> String {
+    bound(
+        &LEASE
+            .replace("$10", "1000")
+            .replace("$9", &grace.to_string())
+            .replace("$8", &format!("'{known}'"))
+            .replace("$7", &page.to_string()),
+        limit,
+        known,
+        r#"["test:effect"]"#,
+    )
+}
+
+/// The unhandled count of [`LEASE`] (its last column) in tenant 1's transaction, rolled back.
+async fn unhandled_count(c: &Client, sql: &str) -> Result<i64> {
+    c.batch_execute("BEGIN").await?;
+    c.execute(
+        &format!("SELECT set_config('{TENANT_SETTING}', '1', true)"),
+        &[],
+    )
+    .await?;
+    let rows = c.query(sql, &[]).await;
+    c.batch_execute("ROLLBACK").await?;
+    let rows = rows?;
+    let first = rows.first().ok_or("the lease answered no row")?;
+    Ok(first.get(11))
+}
+
+#[tokio::test]
+async fn a_backlog_of_kinds_no_worker_runs_never_slows_a_lease() -> Result {
+    let (_t, c) = foreign().await?;
+    let work = r#"["work"]"#;
+    let lease = bound(LEASE, 10, work, r#"["test:effect"]"#);
+    // Within the grace (none of the backlog is old enough) and with the burial off, a lease of ten
+    // `work` jobs reads in proportion to them: the five foreign kinds' expired jobs are five empty
+    // ranges of `zn_job__kind_lease__ix` it never enters, and the walks of the kinds one descent
+    // each. Before #598 the expired branch walked all 50,000 (244 ms, 150,000 buffers).
+    for sql in [lease.clone(), unhandled(10, work, 1_000_000_000, 100)] {
+        buffers(&c, &sql).await?;
+        let (read, plan) = buffers(&c, &sql).await?;
+        let most = MOST + PER_LEASED * 10;
+        assert!(
+            read < most,
+            "a lease of 10 beside 100,000 jobs of other kinds read {read} buffers, at most \
+             {most}:\n{plan}"
+        );
+        assert_eq!(
+            unhandled_count(&c, &sql).await?,
+            0,
+            "nothing past the grace"
+        );
+    }
+    // Past an hour's grace, a page of 100 of each state is buried, and the lease reads in
+    // proportion to them, never the backlog.
+    let page = unhandled(10, work, 3600, 100);
+    let (read, plan) = buffers(&c, &page).await?;
+    let most = MOST + PER_LEASED * 10 + PER_BURIED * 200;
+    assert!(
+        read < most,
+        "a lease burying 200 of 100,000 read {read} buffers, at most {most}:\n{plan}"
+    );
+    assert_eq!(unhandled_count(&c, &page).await?, 200);
+    // A kind the worker knows is never buried as unknown, whatever its age.
+    let known = r#"["left:0","left:1","left:2","gone:0","gone:1","gone:2","gone:3","gone:4"]"#;
+    assert_eq!(
+        unhandled_count(&c, &unhandled(0, known, 3600, 100)).await?,
+        0
+    );
     Ok(())
 }

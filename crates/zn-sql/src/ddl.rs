@@ -551,6 +551,17 @@ pub enum IndexFilter {
     /// (docs/decisions.md 7.17 part 4), where a null scope value equals another null (one series)
     /// and an unnumbered row stays outside.
     Numbered { column: Ident },
+    /// `column = value AND left <compare> right`: a state and a comparison of two columns of the same
+    /// row, such as the running jobs on their last attempt (`state = 'running' AND attempts >=
+    /// max_attempts`) and the ones with attempts left (`<`), docs/decisions.md 2.3 "Leases". A query
+    /// uses the index only when it writes the same comparison.
+    EqualsAndCompare {
+        column: Ident,
+        value: Literal,
+        left: Ident,
+        compare: Compare,
+        right: Ident,
+    },
 }
 
 /// What fires a [`Trigger`].
@@ -628,4 +639,13 @@ impl Trigger {
     pub fn function(&self) -> &Ident {
         &self.function
     }
+}
+
+/// How [`IndexFilter::EqualsAndCompare`] compares its two columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Compare {
+    /// `left < right`.
+    Less,
+    /// `left >= right`.
+    AtLeast,
 }

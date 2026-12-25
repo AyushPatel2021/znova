@@ -1,7 +1,9 @@
 //! What the worker's jobs did, per kind (CLAUDE.md rule 20; docs/decisions.md section 8 "Job and
 //! sandbox metrics"): how each leased job ended, its retries, its run time, its wait from due to
 //! lease, the module logic time (engine run and queue wait) of the jobs that called logic, the
-//! running jobs buried for a lease that ran out, and the queue's depth as last read.
+//! running jobs buried for a lease that ran out, the jobs buried for a kind no worker ran within the
+//! grace, the listed tenants skipped after a visit that found nothing, and the queue's depth as last
+//! read.
 //!
 //! The label `kind` is a closed set fixed when the worker is built: the kinds it has handlers for
 //! (the framework's `zn.*` kinds first, then the rest by name), at most [`crate::Config::metric_kinds`]
@@ -114,6 +116,17 @@ const DEPTH_READ: Family = Family {
     name: "zn_job_queue_reads_total",
     help: "Reads of the queue depth, by outcome.",
 };
+const UNHANDLED: Family = Family {
+    name: "zn_jobs_unhandled_total",
+    help: "Jobs buried by a visit because no worker ran their kind within the grace \
+           (ZN_JOBS_UNHANDLED_GRACE_H, ZN-J820).",
+};
+const SKIPPED: Family = Family {
+    name: "zn_jobs_visits_skipped_total",
+    help: "Listed tenants the worker did not visit because its visit within the last poll found \
+           nothing it could lease, bury or tick (jobs of kinds it does not run, or rows other \
+           workers hold).",
+};
 
 /// The label sets of one list of kinds, made once per process and kept (label values are
 /// `&'static str`): as many as there are different kind lists, once in a serving process.
@@ -213,6 +226,8 @@ pub(crate) struct Metrics {
     depth_capped: Option<Gauge>,
     depth_cap: Option<Gauge>,
     depth_reads: Option<Counter>,
+    unhandled: Option<Counter>,
+    skipped: Option<Counter>,
 }
 
 impl Metrics {
@@ -242,6 +257,8 @@ impl Metrics {
             depth_capped: kept(registry.gauge(DEPTH_CAPPED, &[STATE])),
             depth_cap: kept(registry.gauge(DEPTH_CAP, &[])),
             depth_reads: kept(registry.counter(DEPTH_READ, &[READ])),
+            unhandled: kept(registry.counter(UNHANDLED, &[])),
+            skipped: kept(registry.counter(SKIPPED, &[])),
             registry,
             index,
             other,
@@ -316,6 +333,24 @@ impl Metrics {
             if let Some(g) = &self.depth_capped {
                 g.set(&[i], i64::from(counted.capped));
             }
+        }
+    }
+
+    // ── jobs no worker ran and skipped visits | lease kinds (#598) ──
+
+    /// A visit buried `n` jobs of a kind no worker ran within the grace.
+    pub(crate) fn unhandled(&self, n: u64) {
+        if n > 0
+            && let Some(c) = &self.unhandled
+        {
+            c.add(&[], n);
+        }
+    }
+
+    /// The loop skipped a listed tenant whose last visit found nothing.
+    pub(crate) fn skipped(&self) {
+        if let Some(c) = &self.skipped {
+            c.add(&[], 1);
         }
     }
 }
@@ -430,6 +465,9 @@ mod tests {
         m.cut(m.kind("a:b"));
         m.expired(0);
         m.expired(3);
+        m.unhandled(0);
+        m.unhandled(2);
+        m.skipped();
         m.leased(m.kind("unknown:kind"), Duration::from_secs(4), true);
         let text = rendered(&m);
         for line in [
@@ -442,6 +480,8 @@ mod tests {
             "zn_jobs_total{kind=\"a:b\",outcome=\"cut\"} 1\n",
             "zn_jobs_total{kind=\"zn.sweep\",outcome=\"done\"} 1\n",
             "zn_jobs_expired_total 3\n",
+            "zn_jobs_unhandled_total 2\n",
+            "zn_jobs_visits_skipped_total 1\n",
             "zn_job_retries_total{kind=\"other\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"5\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"2.5\"} 0\n",

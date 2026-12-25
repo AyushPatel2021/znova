@@ -1,7 +1,7 @@
 //! SQL text for [`DdlOp`]. Names are always quoted idents, values always typed literals.
 
 use super::{
-    AppRole, Check, Column, ColumnType, CommentOn, CreateControlTable, DdlOp, DefaultExpr,
+    AppRole, Check, Column, ColumnType, CommentOn, Compare, CreateControlTable, DdlOp, DefaultExpr,
     ForeignKey, Function, Identity, Index, IndexFilter, Language, Literal, NamedCheck, OnDelete,
     PartialIndex, PrimaryKey, QUOTE_TAG, ReadGrant, Returns, SEARCH_PATH, Security, SqlText,
     TENANT_COLUMN, TENANT_POLICY, TableColumn, Volatility,
@@ -464,6 +464,19 @@ fn partial_index(p: &PartialIndex) -> String {
         IndexFilter::OneOf { column, values } => {
             let values: Vec<String> = values.iter().map(literal).collect();
             format!("{column} IN ({})", values.join(", "))
+        }
+        IndexFilter::EqualsAndCompare {
+            column,
+            value,
+            left,
+            compare,
+            right,
+        } => {
+            let op = match compare {
+                Compare::Less => "<",
+                Compare::AtLeast => ">=",
+            };
+            format!("{column} = {} AND {left} {op} {right}", literal(value))
         }
         IndexFilter::Numbered { column } => {
             return format!(

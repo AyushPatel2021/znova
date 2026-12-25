@@ -4,7 +4,7 @@
 use super::{JOB_TABLE, SCHEDULE_TABLE, STATES};
 use crate::IdentError;
 use crate::ddl::{
-    AppRole, Check, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, Identity, Index,
+    AppRole, Check, Column, ColumnType, Compare, CreateTable, DdlOp, DefaultExpr, Identity, Index,
     IndexFilter, Literal, NamedCheck, PartialIndex, PrimaryKey, SqlText, TENANT_COLUMN,
     TableColumn,
 };
@@ -224,4 +224,59 @@ pub fn purge_index() -> Result<Vec<DdlOp>, IdentError> {
             values: finished,
         },
     })])
+}
+
+// ── the running jobs by kind and by attempt | lease kinds (#598) ──
+
+/// `state = 'running' AND attempts <compare> max_attempts`.
+fn running(compare: Compare) -> Result<IndexFilter, IdentError> {
+    let running = SqlText::new(STATES[1])
+        .map(Literal::Text)
+        // Only a NUL makes a text unrenderable.
+        .ok_or(IdentError::InvalidChar('\0'))?;
+    Ok(IndexFilter::EqualsAndCompare {
+        column: id("state")?,
+        value: running,
+        left: id("attempts")?,
+        compare,
+        right: id("max_attempts")?,
+    })
+}
+
+/// The ops of `jobs-0004-lease-kinds` (#598), two partial indexes built concurrently that split the
+/// running jobs by their attempts, so no branch of the lease walks rows it never takes:
+/// - `zn_job__kind_lease__ix (tenant_id, kind, lease_until) WHERE state = 'running' AND attempts <
+///   max_attempts`: the lease's expired branch per kind (a backlog of expired jobs of kinds the worker
+///   does not run is never read), the walk of the kinds of running jobs with attempts left, and the
+///   burial of those of a kind no worker ran within the grace;
+/// - `zn_job__last_attempt__ix (tenant_id, lease_until) WHERE state = 'running' AND attempts >=
+///   max_attempts`: the burial of the jobs whose lease ran out on their last attempt, which no longer
+///   walks the running jobs with attempts left before them.
+///
+/// A row enters the second only when it is leased for its last attempt, so a lease writes one index
+/// entry more than before (the first), measured in docs/decisions.md 2.3 "Leases".
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn lease_kind_indexes() -> Result<Vec<DdlOp>, IdentError> {
+    let t = JOB_TABLE;
+    let index = |subject: &str, columns: &[&str]| -> Result<Index, IdentError> {
+        Ok(Index {
+            name: object(t, subject, "ix")?,
+            table: id(t)?,
+            columns: columns.iter().map(|c| id(c)).collect::<Result<_, _>>()?,
+            unique: false,
+            desc_nulls_last: Vec::new(),
+        })
+    };
+    Ok(vec![
+        DdlOp::CreatePartialIndex(PartialIndex {
+            index: index("kind_lease", &[TENANT_COLUMN, "kind", "lease_until"])?,
+            filter: running(Compare::Less)?,
+        }),
+        DdlOp::CreatePartialIndex(PartialIndex {
+            index: index("last_attempt", &[TENANT_COLUMN, "lease_until"])?,
+            filter: running(Compare::AtLeast)?,
+        }),
+    ])
 }
