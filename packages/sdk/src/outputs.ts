@@ -1,12 +1,14 @@
-// Writes zn-build's outputs into a module folder: `dist/manifest.json`, `dist/logic.js`, `dist/generators.json` and
-// `schema.lock.json`. Each lands whole: written to a new temporary file beside it (created exclusively and never
-// through a link, mode 0o644), flushed to disk, then renamed over the file before it; a removed output is unlinked.
-// The caller orders the outputs so the manifest goes last: a build stopped half way never leaves a manifest that
-// names a bundle or a numbering not on disk.
+// Writes generated files into a folder: zn-build's `dist/manifest.json`, `dist/logic.js`, `dist/generators.json` and
+// `schema.lock.json` in a module folder, and zn-types' `.gen/models.d.ts` in a folder of modules. Each lands whole:
+// written to a new temporary file beside it (created exclusively and never through a link, mode 0o644), flushed to
+// disk, then renamed over the file before it; a removed output is unlinked. zn-build writes the bundle and the
+// lockfile, then the manifest, then removes what is gone: a build stopped half way can leave the old manifest beside
+// a new bundle, which install refuses (ZN-M073, the bundle's SHA-256), never a manifest naming a file not on disk.
 //
-// Only a real folder is written into and only a regular file is replaced or removed (ZN-E525): the module folder
-// and its `dist/` must be folders, not symbolic links or anything else, and every output path that exists must be
-// a regular file. All of it is looked at before the first write, so a refusal writes nothing.
+// Only a real folder is written into and only a regular file is replaced or removed (ZN-E525): the folder and the
+// folders of its outputs (`dist/`, `.gen/`) must be folders, not symbolic links or anything else, and every output
+// path that exists must be a regular file. All of it is looked at before the first write, so a refusal writes
+// nothing. A rename replaces the name only, so a file hard-linked there from elsewhere keeps its content.
 //
 // A temporary file a stopped build left behind never collides with a later one (process id and a random suffix)
 // and is removed by the next build once it is older than `LEFTOVER_MS`.
@@ -27,10 +29,15 @@ export type Output =
 /** How old a temporary file of a stopped build is before the next build removes it. */
 export const LEFTOVER_MS = 60 * 60 * 1000;
 /** A temporary output: `.<name>.<pid>.<8 hex>.tmp`. */
-const TEMPORARY = /^\.(manifest\.json|logic\.js|generators\.json|schema\.lock\.json)\.\d+\.[0-9a-f]{8}\.tmp$/;
+const TEMPORARY = /^\.(manifest\.json|logic\.js|generators\.json|schema\.lock\.json|models\.d\.ts)\.\d+\.[0-9a-f]{8}\.tmp$/;
+
+/** Whether `name` is a temporary output of a build: never a definition, so neither copied nor hashed (`copy.ts`). */
+export function isTemporary(name: string): boolean {
+  return TEMPORARY.test(name);
+}
 
 function refused(shown: string, why: string): DefinitionError {
-  return new DefinitionError(`${shown} ${why}`, "zn-build writes only into a real dist folder of the module: remove it and build again", CODES.outputUnsafe);
+  return new DefinitionError(`${shown} ${why}`, "zn-build and zn-types write only into real folders, over regular files: remove it and build again", CODES.outputUnsafe);
 }
 
 function lstatOrUndefined(path: string): Stats | undefined {
@@ -66,7 +73,7 @@ function foldersOf(outputs: readonly Output[]): string[] {
 
 /** Throws ZN-E525 unless `dir` and the folders and existing files of `outputs` are what zn-build may write. */
 export function checkOutputs(dir: string, outputs: readonly Output[]): void {
-  requireFolder(dir, `the module folder ${dir}`, false);
+  requireFolder(dir, `the folder ${dir}`, false);
   for (const folder of foldersOf(outputs)) if (folder !== "") requireFolder(join(dir, folder), `${folder}/ of ${dir}`, true);
   for (const output of outputs) requireRegular(join(dir, output.path), `${output.path} of ${dir}`);
 }

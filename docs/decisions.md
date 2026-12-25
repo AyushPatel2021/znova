@@ -4152,7 +4152,15 @@ measured unless marked as a guess.
   `schema.lock.json`, and checks the child's output as untrusted data (definition code can still shape
   its content; `--frozen-intrinsics` makes prototype tampering throw, as an extra layer only): shape, no
   `__proto__` keys, no self-dependency, roles named after the module, every referenced model and role
-  within the module or its `depends`, then the numbered manifest against `spec/manifest.schema.json`. The permission model
+  within the module or its `depends`, then the numbered manifest against `spec/manifest.schema.json`. It writes only into
+  a real module folder and `dist/`, over regular files or none (`ZN-E525`; zn-types' `.gen/models.d.ts` alike), all
+  checked for every folder of the run before anything is evaluated or written. Each output goes to a temporary file
+  created exclusively beside it, is flushed, then renamed into place: the bundle and the lockfile first, the manifest
+  after them, removals last. A build stopped half way leaves at worst the old manifest beside a new bundle, which
+  install refuses by the bundle's SHA-256 (`ZN-M073`); its leftover temporary files are ignored by git, left out of the
+  copy and the build cache's hash, and removed by a later build after an hour. Accepted residual: a folder on the path
+  swapped for a link between the check and the open is not caught (Node has no `openat`); it needs a writer running
+  beside the build, which module code in the sandbox cannot be. The permission model
   is Node's; a flaw in it is the residual risk, which is why third-party modules also run in their own
   sandboxed runner at run time (section 7).
 - **Build cache and parallel sandboxes** (2026-12-15, T2; `packages/sdk/src/stamp.ts`, `settings.ts`).

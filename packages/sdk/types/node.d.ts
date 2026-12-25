@@ -239,6 +239,7 @@ declare module "node:util" {
 
 declare module "node:test" {
   export function test(name: string, fn: () => void | Promise<void>): void;
+  export function test(name: string, options: { readonly skip: boolean }, fn: () => void | Promise<void>): void;
 }
 
 declare module "node:assert/strict" {

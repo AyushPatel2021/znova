@@ -206,12 +206,14 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
   const generatorsPath = join(dir, GENERATORS_FILE);
   const manifestText = toJson(manifest);
   const generatorsText = generators.length === 0 ? undefined : toJson(generators);
-  // Each output whole, into real folders only, the manifest last (outputs.ts).
+  // Each output whole, into real folders only: what is written, then the manifest, then what is gone (outputs.ts).
   writeOutputs(dir, [
-    generatorsText === undefined ? { path: GENERATORS_FILE, kind: "remove" } : { path: GENERATORS_FILE, kind: "write", text: generatorsText },
-    logic === undefined ? { path: LOGIC_FILE, kind: "remove" } : { path: LOGIC_FILE, kind: "write", text: logic.text },
+    generatorsText === undefined ? { path: GENERATORS_FILE, kind: "keep" } : { path: GENERATORS_FILE, kind: "write", text: generatorsText },
+    logic === undefined ? { path: LOGIC_FILE, kind: "keep" } : { path: LOGIC_FILE, kind: "write", text: logic.text },
     lockChanged ? { path: LOCK_FILE, kind: "write", text: lockText } : { path: LOCK_FILE, kind: "keep" },
     { path: MANIFEST_FILE, kind: "write", text: manifestText },
+    ...(generatorsText === undefined ? [{ path: GENERATORS_FILE, kind: "remove" } as const] : []),
+    ...(logic === undefined ? [{ path: LOGIC_FILE, kind: "remove" } as const] : []),
   ]);
   const result: BuildResult = {
     manifest,

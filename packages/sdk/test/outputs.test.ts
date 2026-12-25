@@ -3,13 +3,16 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import process from "node:process";
 import { test } from "node:test";
 
 import { CODES, DefinitionError } from "../src/errors.ts";
 import { type ManifestJson } from "../src/manifest.ts";
 import { LEFTOVER_MS, writeOutputs } from "../src/outputs.ts";
+import { writeRegistry } from "../src/registry.ts";
+import { treeHash } from "../src/stamp.ts";
 import { build, buildMany, copyExample, EXAMPLES, MODEL_TS, MODULE_TS, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 const refused = (message: RegExp) => (error: unknown) => error instanceof DefinitionError && error.code === CODES.outputUnsafe && message.test(error.message);
@@ -112,7 +115,7 @@ test("outputs land whole and match: the spec examples rebuild --frozen to their 
   });
 });
 
-test("writeOutputs checks every output before the first write, and writes and removes in order", async () => {
+test("writeOutputs checks every output before the first write, then writes, keeps and removes", async () => {
   await withScratch(async (dir) => {
     const root = join(dir, "m");
     mkdirSync(root);
@@ -134,6 +137,103 @@ test("writeOutputs checks every output before the first write, and writes and re
     writeOutputs(root, [{ path: "dist/logic.js", kind: "remove" }, { path: "schema.lock.json", kind: "keep" }]);
     assert.deepEqual(readdirSync(join(root, "dist")), ["manifest.json"]);
     assert.equal(readFileSync(join(root, "schema.lock.json"), "utf8"), "lock\n");
-    assert.throws(() => writeOutputs(join(dir, "missing"), outputs), refused(/the module folder .* does not exist/));
+    assert.throws(() => writeOutputs(join(dir, "missing"), outputs), refused(/the folder .* does not exist/));
+  });
+});
+
+/** Whether this process can be refused a write by a folder's mode (not as root). */
+const modesBind = process.getuid?.() !== 0;
+
+/** Runs `fn` with `folder` read-only, its mode put back afterwards whatever happens. */
+async function readOnly<T>(folder: string, fn: () => Promise<T> | T): Promise<T> {
+  chmodSync(folder, 0o555);
+  try {
+    return await fn();
+  } finally {
+    chmodSync(folder, 0o755);
+  }
+}
+
+test("writeOutputs writes in the order given: a write that fails leaves the outputs after it as they were", { skip: !modesBind }, async () => {
+  await withScratch(async (dir) => {
+    const root = join(dir, "m");
+    mkdirSync(join(root, "dist"), { recursive: true });
+    writeFileSync(join(root, "dist", "manifest.json"), "old manifest\n");
+    const outputs = [
+      { path: "dist/logic.js", kind: "write", text: "logic\n" },
+      { path: "schema.lock.json", kind: "write", text: "lock\n" },
+      { path: "dist/manifest.json", kind: "write", text: "manifest\n" },
+    ] as const;
+    await readOnly(root, () => assert.throws(() => writeOutputs(root, outputs), /EACCES/));
+    assert.equal(readFileSync(join(root, "dist", "logic.js"), "utf8"), "logic\n", "the write before it landed");
+    assert.equal(readFileSync(join(root, "dist", "manifest.json"), "utf8"), "old manifest\n", "the manifest after it is untouched");
+    assert.deepEqual(readdirSync(root).sort(), ["dist"]);
+  });
+});
+
+test("a build whose lockfile cannot be written leaves the old manifest untouched", { skip: !modesBind }, async () => {
+  await withScratch(async (dir) => {
+    const root = crm(dir);
+    await build({ dir: root });
+    const before = readFileSync(join(root, "dist", "manifest.json"));
+    writeFileSync(join(root, "models", "lead.ts"), MODEL_TS("crm:lead", ["name", "email"]));
+    await readOnly(root, () => assert.rejects(() => build({ dir: root }), /EACCES/));
+    assert.deepEqual(readFileSync(join(root, "dist", "manifest.json")), before);
+    const after = await build({ dir: root });
+    assert.equal(after.lockChanged, true);
+    assert.deepEqual(JSON.parse(readFileSync(join(root, "dist", "manifest.json"), "utf8")), after.manifest);
+  });
+});
+
+test("an output hard-linked from another folder is replaced, and the file it shares content with is unchanged", async () => {
+  await withScratch(async (dir) => {
+    const root = crm(dir);
+    const outside = join(dir, "outside.json");
+    writeFileSync(outside, "kept\n");
+    mkdirSync(join(root, "dist"));
+    linkSync(outside, join(root, "dist", "manifest.json"));
+    const result = await build({ dir: root });
+    assert.equal(readFileSync(outside, "utf8"), "kept\n");
+    assert.deepEqual(JSON.parse(readFileSync(join(root, "dist", "manifest.json"), "utf8")), result.manifest);
+  });
+});
+
+test("a temporary lockfile a stopped build left at the top of the module folder is neither hashed nor copied", async () => {
+  await withScratch(async (dir) => {
+    const root = crm(dir);
+    const cache = join(dir, "cache");
+    for (let i = 0; i < 2; i += 1) await build({ dir: root, cache });
+    const hash = treeHash(root);
+    const leftover = join(root, ".schema.lock.json.7.0badf00d.tmp");
+    writeFileSync(leftover, "{ half");
+    assert.equal(treeHash(root), hash);
+    assert.equal((await build({ dir: root, cache })).reused, true);
+    assert.equal(existsSync(leftover), true, "young: kept for a build that may still run");
+    // Any other file at the top still counts.
+    writeFileSync(join(root, ".notes.tmp"), "x");
+    assert.notEqual(treeHash(root), hash);
+  });
+});
+
+test("zn-types writes the registry whole into a real .gen/ only", async () => {
+  await withScratch(async (dir) => {
+    const folder = join(dir, "modules");
+    mkdirSync(folder);
+    const outside = join(dir, "outside");
+    mkdirSync(outside);
+    symlinkSync(outside, join(folder, ".gen"));
+    assert.throws(() => writeRegistry(folder), refused(/\.gen\/ of .* is a symbolic link/));
+    assert.deepEqual(readdirSync(outside), []);
+    renameSync(join(folder, ".gen"), join(dir, "moved-link"));
+    const target = join(dir, "target.txt");
+    writeFileSync(target, "kept\n");
+    mkdirSync(join(folder, ".gen"));
+    symlinkSync(target, join(folder, ".gen", "models.d.ts"));
+    assert.throws(() => writeRegistry(folder), refused(/\.gen\/models\.d\.ts of .* is a symbolic link/));
+    assert.equal(readFileSync(target, "utf8"), "kept\n");
+    renameSync(join(folder, ".gen", "models.d.ts"), join(dir, "moved-file"));
+    const out = writeRegistry(folder);
+    assert.match(readFileSync(out, "utf8"), /^\/\/ Generated by zn-types/);
+    assert.deepEqual(readdirSync(join(folder, ".gen")), ["models.d.ts"]);
   });
 });
