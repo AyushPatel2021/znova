@@ -1700,7 +1700,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
   date").
 - The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, zn-bin]`, running
-  only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`; job-level `if` only, so the
+  only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`, a crate update or a new
+  toolchain included: `Cargo.lock`, the root `Cargo.toml`, `rust-toolchain.toml`, `.cargo/config.toml`; job-level `if` only, so the
   skipped job still reports; a failed `changes` runs it; a failed or skipped `zn-bin` fails it in its first step,
   never skips it). The `zn-bin` job ("zn binary for the upgrade test",
   beside `rust`, so the gate waits for one binary's build, not the whole test run; #563) builds `zn` alone on the rust
