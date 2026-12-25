@@ -1028,8 +1028,8 @@ async fn a_bump_raises_the_counter_above_the_stored_value_or_to_the_floor_in_its
         )
         .await?;
     let db = pool(&t, "bump", |_| {}).await?;
-    let bump = |floor: i64| {
-        Item::Bump(zn_sql::query::Bump {
+    let bump = |floor: i64| -> std::result::Result<Item, zn_sql::RenderError> {
+        Ok(Item::Fixed(zn_sql::Fixed::bump(&zn_sql::query::Bump {
             tenant: TenantId(1),
             from: table("demo_item", "b"),
             column: id("counter"),
@@ -1037,7 +1037,7 @@ async fn a_bump_raises_the_counter_above_the_stored_value_or_to_the_floor_in_its
             set: vec![(id("name"), Value::Text("bumped".to_owned()))],
             key: id("id"),
             keys: vec![900, 900, 901_000],
-        })
+        })?))
     };
     let groups = || async {
         let rows = owner
@@ -1059,14 +1059,14 @@ async fn a_bump_raises_the_counter_above_the_stored_value_or_to_the_floor_in_its
         )
     };
     // Above a floor in the past: the stored value plus one; a key that matches nothing is no error.
-    let answers = write(&db, 1, vec![bump(5)]).await?;
+    let answers = write(&db, 1, vec![bump(5)?]).await?;
     assert_eq!(answers.get(0), Some(&Answer::Count(1)));
     assert_eq!(
         groups().await?,
         [(1, 11, "bumped".to_owned()), (2, 10, "two".to_owned())]
     );
     // A floor above it: the floor.
-    write(&db, 1, vec![bump(1_000)]).await?;
+    write(&db, 1, vec![bump(1_000)?]).await?;
     assert_eq!(groups().await?[0].1, 1_000);
     Ok(())
 }

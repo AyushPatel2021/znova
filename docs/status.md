@@ -207,7 +207,8 @@ zn-types writes `.gen/models.d.ts` the same way. Leftover temporary files are ig
 and the build cache's hash (decisions 4, the build sandbox). Test: `packages/sdk/test/outputs.test.ts`.
 
 Hardening, fifth pass (2026-12-25, in progress): the query model's `Bump` raises a counter in SQL in one wave statement
-(decisions 8 "Waves", *Bumps*; `zn-sql/src/render/bump.rs`, `tests/wave.rs`).
+(decisions 8 "Waves", *Bumps*; `zn-sql/src/render/bump.rs`, `tests/wave.rs`); turning a user off ends their sessions in
+the same commit (decisions 7.7 "Ending sessions"; `zn-server/tests/user_disable.rs`).
 
 ## Routines
 

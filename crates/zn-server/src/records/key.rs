@@ -383,7 +383,9 @@ pub(crate) async fn replay<F: Future>(tx: Tx, read: F) -> F::Output {
 /// kept numbers its caller gave, its `sequence.explicit` audit record follows the draw in the same
 /// wave (7.17 part 5, 7.7: one statement more, no round trip; the audit head's lock is the last
 /// lock the transaction takes), then the records of what it did to user records (`audits`, 7.7
-/// "As built (AUDIT-1, the user writers)": one statement more each). They go in waves of at most
+/// "As built (AUDIT-1, the user writers)": one statement more each), led by the bump that ends
+/// every session of the users the write turned off (7.7 "Ending sessions": one statement more for
+/// all of them, no round trip). They go in waves of at most
 /// `MAX_WAVE_ITEMS` ([`waves`]): no round trip more up to that many, one per full wave past it.
 ///
 /// # Errors
@@ -420,11 +422,11 @@ pub(crate) async fn commit(
         }
     };
     let first_user = items.len();
-    match audits.appends(tx.tenant(), state.audit_body()) {
-        Ok(appends) => items.extend(appends),
+    match audits.closing(tx.tenant(), state.audit_body()) {
+        Ok(closing) => items.extend(closing),
         Err(e) => {
             let _ = tx.rollback().await;
-            return Err(ApiError::internal(&e.to_string()));
+            return Err(e);
         }
     }
     let users = first_user..items.len();

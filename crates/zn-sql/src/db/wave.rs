@@ -39,7 +39,7 @@ use super::generic::{self, FORCE_GENERIC, Generic};
 use super::tx::{self, Pending, Verb};
 use super::{Db, Leased, Opening, ReadRows, Row, Tx, decode_row, read, text_params};
 use crate::audit::{KINDS, Kind};
-use crate::error::DbError;
+use crate::error::{DbError, RenderError};
 use crate::meter;
 use crate::param::texts;
 use crate::query::{
@@ -121,8 +121,6 @@ pub enum Item {
     /// [`Answer::Rows`] or [`Answer::Count`]: a fixed statement of this crate (a request key's
     /// claim and finish, [`crate::request_key`]).
     Fixed(Fixed),
-    /// [`Answer::Count`]: the rows whose counter was raised.
-    Bump(Bump),
 }
 
 impl Item {
@@ -138,7 +136,6 @@ impl Item {
             Self::Guard(q) => q.tenant,
             Self::Lock(q) => q.tenant,
             Self::Fixed(q) => q.tenant,
-            Self::Bump(q) => q.tenant,
         }
     }
 
@@ -156,7 +153,6 @@ impl Item {
             Self::Guard(_) => "guard",
             Self::Lock(_) => "lock",
             Self::Fixed(q) => q.what,
-            Self::Bump(_) => "bump",
         }
     }
 
@@ -166,7 +162,7 @@ impl Item {
             Self::Read(_) | Self::Select(_) | Self::Recompute(_) | Self::Lock(_) => true,
             Self::Insert(q) => !q.returning.is_empty(),
             Self::Update(q) => !q.old.is_empty(),
-            Self::Delete(_) | Self::DeleteLinks(_) | Self::Guard(_) | Self::Bump(_) => false,
+            Self::Delete(_) | Self::DeleteLinks(_) | Self::Guard(_) => false,
             Self::Fixed(q) => q.rows,
         }
     }
@@ -194,7 +190,6 @@ impl Item {
                 render::lock(q)?
             }
             Self::Fixed(q) => q.statement.clone(),
-            Self::Bump(q) => render::bump(q)?,
         })
     }
 
@@ -866,11 +861,7 @@ fn answer(item: &Item, raw: Raw) -> Result<Answer, DbError> {
         (Item::Fixed(q), Raw::Rows(rows)) if q.rows => decoded(&rows).map(Answer::Rows),
         (Item::Fixed(q), Raw::Count(n)) if !q.rows => Ok(Answer::Count(n)),
         (
-            Item::Insert(_)
-            | Item::Update(_)
-            | Item::Delete(_)
-            | Item::DeleteLinks(_)
-            | Item::Bump(_),
+            Item::Insert(_) | Item::Update(_) | Item::Delete(_) | Item::DeleteLinks(_),
             Raw::Count(n),
         ) => Ok(Answer::Count(n)),
         (item, _) => Err(DbError::Decode(format!(
@@ -1083,6 +1074,25 @@ fn stale(result: &Result<Answers, Failed>, hits: &[Option<Generic>]) -> Option<G
         .sqlstate()
         .is_some_and(generic::stale_state)
         .then_some(g)
+}
+
+// ── Counter bumps | docs/decisions.md 7.7 "Ending sessions" ──
+
+impl Fixed {
+    /// The [`Bump`] `q` as a statement of a wave or a write's closing wave; it answers
+    /// [`Answer::Count`], the rows whose counter was raised.
+    ///
+    /// # Errors
+    /// `ZN-S302` no key, `ZN-S304` a column named twice.
+    pub fn bump(q: &Bump) -> Result<Self, RenderError> {
+        Ok(Self {
+            tenant: q.tenant,
+            statement: render::bump(q)?,
+            rows: false,
+            what: "bump",
+            audit: None,
+        })
+    }
 }
 
 #[cfg(test)]

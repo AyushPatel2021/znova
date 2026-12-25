@@ -1622,7 +1622,8 @@ impl Writer<'_> {
     }
 
     /// Draws now, and appends the audit records of what the write did to user records (as coming
-    /// through `job`, 7.7), in one wave of their own: for a transaction its caller commits (a
+    /// through `job`, 7.7) after the bump ending the sessions of the users it turned off (7.7
+    /// "Ending sessions"), in one wave of their own: for a transaction its caller commits (a
     /// schedule page). Nothing is sent when there is neither.
     ///
     /// # Errors
@@ -1640,9 +1641,7 @@ impl Writer<'_> {
                 .map_err(|e| ApiError::internal(&format!("the draw: {e}")))?;
             Some(item)
         };
-        let appends = audits
-            .appends(tenant, self.state.audit_body())
-            .map_err(|e| ApiError::internal(&e.to_string()))?;
+        let appends = audits.closing(tenant, self.state.audit_body())?;
         let (items, drawn) = now_items(draw, appends);
         super::key::sent(self.tx, items)
             .await

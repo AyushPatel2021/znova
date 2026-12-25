@@ -809,3 +809,61 @@ async fn a_cancelled_refresh_is_taken_over_by_its_waiter() -> Result {
     assert_eq!((stats.refreshes, stats.shared), (2, 0), "{stats:?}");
     Ok(())
 }
+
+// ── Ending sessions in the caller's commit | docs/decisions.md 7.7 "Ending sessions" ──
+
+/// Sends the revoke statement of `users` in a write wave of its own; its affected-row count.
+async fn revoke_in_wave(db: &Db, users: &[i64], now: SystemTime) -> Result<u64> {
+    let Some(item) = zn_auth::credential::revoke_item(T1, users, now)? else {
+        return Ok(0);
+    };
+    let mut wave = zn_sql::Wave::new();
+    wave.push(zn_sql::Item::Fixed(item));
+    let answers = db
+        .write(T1, zn_sql::Opening::default(), wave, zn_sql::End::Commit)
+        .await?;
+    match answers.get(0) {
+        Some(zn_sql::Answer::Count(n)) => Ok(*n),
+        other => Err(format!("a bump answers a count, got {other:?}").into()),
+    }
+}
+
+#[tokio::test]
+async fn the_revoke_statement_in_a_callers_wave_ends_every_session_each_time() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
+    assert!(zn_auth::credential::revoke_item(T1, &[], SystemTime::now())?.is_none());
+    let first = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let second = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    // A user with no credential matches no row; the user with one, once however often named.
+    assert_eq!(
+        revoke_in_wave(t.db(), &[7, 8, 7], SystemTime::now()).await?,
+        1
+    );
+    a.forget_principals(T1);
+    for s in [&first, &second] {
+        assert_eq!(
+            a.authenticate(T1, &s.token).await,
+            Err(AuthError::NotSignedIn)
+        );
+    }
+    // The password still signs in, and a session minted after the first bump dies on a second,
+    // even with a clock behind the stored epoch (the bump only ever raises it).
+    let third = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    assert_eq!(
+        a.authenticate(T1, &third.token).await.map(|p| p.user),
+        Ok(7)
+    );
+    assert_eq!(
+        revoke_in_wave(t.db(), &[7], SystemTime::UNIX_EPOCH).await?,
+        1
+    );
+    a.forget_principals(T1);
+    assert_eq!(
+        a.authenticate(T1, &third.token).await,
+        Err(AuthError::NotSignedIn)
+    );
+    Ok(())
+}

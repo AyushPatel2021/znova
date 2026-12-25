@@ -10966,8 +10966,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     protocol bound that data never reaches; this commit and a schedule page's wave are the only waves that
     grow with data (every other holds a fixed handful of statements), so the split lives there and not in
     zn-sql's sender. `roundtrips.rs` `user_cases` pins a save of the marker unchanged at what any
-    one-field update sends (7 statements, 6 round trips) and turning it off at one statement more (8, 6):
-    the reason for the count raised is this record. No other pinned count moves (no case wrote a user record).
+    one-field update sends (7 statements, 6 round trips) and turning it off at three statements more (10,
+    6): this record, then (hardening, fifth pass) the bump and the `session.revoke` of "Ending sessions"
+    below. No other pinned count moves (no case wrote a user record).
   - *Limits* (rule 18). A body over `ZN_AUDIT_BODY_BYTES` refuses the write (`500`, `ZN-A563` in the log,
     nothing commits), never cut. A role list is at most `MAX_IDS` (1,000) ids per list: a thousand
     consecutive ids stay two numbers, and the largest delta (a thousand scattered ids at the largest id,
@@ -10986,8 +10987,28 @@ that framework migrations and the partition run use; the zn-schema planner does 
     the draw first, the split past 64, each failure answered for its statement: the draw's `409`, a refused
     record's `500`, the database's otherwise); a schedule writing users needs no fixture of its own, as it
     writes through the same writer.
-  - *Not here*: `session.revoke` still waits for a caller of `revoke_sessions` (written by
-    `revoke_sessions` itself since #618, below).
+  - *Ending sessions* (hardening, fifth pass, 2026-12-25). Turning a user off ends their sessions for good,
+    in the same commit, so turning the user on again later starts from a new sign-in. The write's closing
+    statements (`UserAudits::closing`, the
+    commit wave and a schedule page's wave alike) lead with one bump for every user the write turned off
+    (`UserAudits::disabled`, each once): `zn_auth::credential::revoke_item` raises each credential's
+    `auth_epoch` in SQL to `GREATEST(auth_epoch + 1, now)` under the row's lock (zn-sql's `Bump`, decisions
+    8 "Waves"), so the value is never one a session already holds, whatever the clock, and no read comes
+    first; a user without a credential matches no row. Each `user.disable` record is followed by that
+    user's `session.revoke` (`keys` false, same actor and `via`), so the log shows the sessions ended.
+    Rule 17: three statements more for one user turned off (its record, the bump, the revoke record), two
+    more for each further user (the bump is shared), no round trip more (`roundtrips.rs` `user_cases` 10
+    statements, 6 round trips; `audit_users.rs` counts one user and two). A refused write sends none of it
+    and every epoch stays. Re-enabling ends nothing (no session is left to end) and needs a new sign-in.
+    In the process that commits, the principal cache drops the tenant as before (7.1); another process
+    serves a session it cached for at most `principal_cache_ttl` (7.1 "Principal cache"), as for every
+    other change of the principal. Tests: `crates/zn-sql/tests/wave.rs` (the bump above the stored value,
+    to the floor, in its tenant only), `crates/zn-auth/tests/sessions.rs` (the statement in a caller's wave
+    ends every session, again after a fresh sign-in, with a clock behind the epoch),
+    `crates/zn-server/src/records/user_audit/tests.rs` (the order of the records, each user once),
+    `crates/zn-server/tests/user_disable.rs` (an old session stays dead when the user is on again while a
+    new sign-in works; an action ending two users; a user without a credential; a refused write keeps every
+    epoch; the token in no answer or record).
   - Design toolkit (rule 21): consistency (each record commits with its write, in the same transaction);
     round trips (one statement more per record, none more per write up to 64 closing statements, one per
     full wave past them); locking (the audit head's row lock,
@@ -23008,7 +23029,8 @@ measurement asks for one).
     pages (the fan-out job of section 4), each page its own wave.
   - *Bumps.* `Bump` raises an `int8` counter in SQL, `SET c = GREATEST(a.c + 1, $floor), <set> WHERE
     a.tenant_id = $1 AND a.<key> = ANY($keys::int8[])`, and answers the rows changed (added for 7.7 "Ending
-    sessions", a query-model change made first and alone). The new value comes from the row as the UPDATE finds
+    sessions", a query-model change made first and alone). It is built as a `Fixed` statement
+    (`Fixed::bump`), so it joins any wave and a write's closing wave, which takes only fixed statements. The new value comes from the row as the UPDATE finds
     it under its lock, never from a value read before, so it is above every committed value and never one the
     column held; with no read first it joins a wave as one statement (rule 17). Reason: `Update` sets values
     keyed by ids the caller already knows, and an epoch moved from a value read in the same transaction could
