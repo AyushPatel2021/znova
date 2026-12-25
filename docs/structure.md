@@ -942,6 +942,30 @@ zn passwords check <file>                       verifies a list as the server do
                                                 and ZN_BREACHED_MAX_SHARDS apply; ZN-A622)
                                                 and prints its entries, shards, bytes, build
                                                 time, age and source
+zn jobs requeue <host> (--id N | --kind K [--after N]) [--dry-run] [--json]
+                                                dead jobs made ready again in place
+                                                (decisions 2.3 "Requeue of a dead job"):
+                                                attempts 0, run_at now, id, payload,
+                                                principal and key kept; only rows buried
+                                                inside ZN_JOBS_KEEP_DEAD_H; by kind in
+                                                keyset pages of ZN_JOBS_REQUEUE_PAGE (500,
+                                                1..1000) until a short page, each its own
+                                                transaction as the application role with a
+                                                job.requeue record (the release read on the
+                                                control role, never the owner), 6 statements in 2 round
+                                                trips (4 in 2 when nothing is taken), on
+                                                ZN_DB_STATEMENT_TIMEOUT_MS and
+                                                ZN_DB_LOCK_TIMEOUT_MS; one stdout line per
+                                                page with its --after cursor (--json: the
+                                                route's answer), never a payload; refused
+                                                before any page: ZN-J841 unknown kind,
+                                                ZN-J844 page setting or record size,
+                                                ZN-C708 not the installed release, ZN-C707
+                                                and ZN-H426 for a host not active or held;
+                                                ZN-J840 no such dead job, ZN-J842 wrong
+                                                principal shape (left, or by --id refused),
+                                                ZN-J843 a lock or deadlock after 3 retries
+                                                (the cursor named), ZN-J845 a broken count
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")
@@ -952,7 +976,8 @@ zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-p
 ```
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
-`ZN-C701`-`ZN-C711`, `ZN-C720`-`ZN-C723`). Database commands read `ZN_DATABASE_URL`,
+`ZN-C701`-`ZN-C711`, `ZN-C720`-`ZN-C723`, and the library codes it passes through, such as `ZN-J840`-`ZN-J845`
+of `zn jobs requeue`). Database commands read `ZN_DATABASE_URL`,
 `ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server (`zn serve` also needs `ZN_BREACHED_FILE`, a
 list or `off`: unset refuses the start with `ZN-A623`); `zn migrate`, `zn plan`, `zn tenant
 create`, `zn tenant release` and `zn maintain` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
@@ -1220,6 +1245,12 @@ dead job is kept; a kept job's enqueue
 idempotency key stays taken), ZN_JOBS_SWEEP_PAGE 1000
 (100..10000; rows one sweep job deletes per
 part, a full page enqueues a follow-up);
+the requeue of dead jobs, decisions 2.3
+"Requeue of a dead job": ZN_JOBS_REQUEUE_PAGE
+500 (1..1000; dead jobs one `zn jobs requeue`
+page takes, one transaction and one audit
+record each; outside it, or its largest
+record over ZN_AUDIT_BODY_BYTES, ZN-J844);
 ZN_JOBS_PAYLOAD_BYTES 65536
 (1024..1048576; the largest job payload as
 compact JSON, ZN-J712; applied once per

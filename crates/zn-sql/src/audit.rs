@@ -41,6 +41,8 @@ pub use body::{
 pub use read::{After, Filter, MAX_MICROS, MIN_MICROS, Page, Record};
 // Appended: the page statement, for the plan tests (#594).
 pub use read::page_statement;
+// Appended: how a requeue chose its jobs (#660).
+pub use body::RequeuedBy;
 pub use verify::{
     ANCHOR_LINE_MAX, Anchor, AnchorCheck, Break, Broken, Head, Verified, VerifyPage,
     VerifyStatement, verify,

@@ -543,3 +543,19 @@ answers cost one more, settled when the request's bill drops; a job lane with it
 for room and no tenant can refuse another's principals, 173 bytes an entry measured (decisions 8 "Writes per principal";
 `zn-auth/src/allowance.rs`, `zn-server/src/writes.rs`, `zn-server/tests/write_allowance.rs`,
 `zn-auth/tests/allowance_memory.rs`).
+
+## Requeue of a dead job (#660, 2026-12-25)
+
+`zn jobs requeue` makes dead jobs `ready` again in place, by id or by kind, one keyset page per
+transaction with its `job.requeue` audit record, as decisions 2.3 "Requeue of a dead job" designs it:
+the page in `crates/zn-sql/src/queue/requeue.rs`, the run in `crates/zn-jobs/src/requeue.rs`, the
+dead-kind index `jobs-0007-dead-kind`, and the purge's repeated conditions. The pages are proved against
+Postgres in `crates/zn-jobs/tests/requeue.rs` (counts, refusals, records, the key race, the next runs).
+The page's own statements are proved in `crates/zn-sql/tests/requeue.rs` (a pick waits on a held row,
+the guarded update raises on another count, the purge keeps a row a requeue made ready while it waited)
+and its plan in `crates/zn-sql/tests/queue_plans.rs` (a page reads in proportion to the page beside
+200,000 dead jobs).
+`zn jobs requeue <host> (--id N | --kind K [--after N]) [--dry-run] [--json]` is in `crates/zn-cli/src/jobs.rs`,
+proved in `crates/zn-cli/tests/jobs.rs` (pages with their cursor, refusals before any page, held and
+suspended tenants, the page setting at 1 and 1,000, no payload printed); the page default of 500 was
+measured beside 100,000 dead jobs (decisions 2.3 *Limits*).

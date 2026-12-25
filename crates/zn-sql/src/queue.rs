@@ -8,6 +8,7 @@
 //! (fractional seconds, so a worker's own deadline never outlives it).
 
 mod give_back;
+mod requeue;
 mod tables;
 mod tick;
 
@@ -18,7 +19,10 @@ use crate::error::DbError;
 use crate::query::{Statement, TenantId, Value};
 
 pub use give_back::{GIVE_BACK, give_back_item, given_back};
-pub use tables::{lease_indexes, lease_kind_indexes, purge_index, tables};
+pub use requeue::{
+    PICK_BY_ID, PICK_BY_KIND, Picked, RequeueScope, pick_item, picked_of, requeue_item,
+};
+pub use tables::{dead_kind_index, lease_indexes, lease_kind_indexes, purge_index, tables};
 pub use tick::{
     FIRINGS, Firings, defer_due_item, defer_unknown_item, firings_item, firings_of, schedules_item,
     schedules_of, set_schedules_item, tick_item, tick_of,
@@ -309,7 +313,13 @@ const DEFER_UNKNOWN: &str = "WITH d AS MATERIALIZED (SELECT \"name\" FROM \"zn_j
 /// Deletes up to `$4` jobs of tenant `$1` finished (`done`) more than `$2` seconds ago or buried
 /// (`dead`) more than `$3` seconds ago. Each branch names its state as a constant, so the condition
 /// implies the filter of `zn_job__finished__ix` ([`purge_index`]) and the purge reads that index.
-pub const PURGE: &str = "DELETE FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND \"id\" IN \
+/// The outer `DELETE` repeats the state and time conditions (#660): Postgres rechecks only the
+/// target's own conditions on a row another transaction changed while the delete waited for it, so
+/// a row a requeue made `ready` meanwhile ([`requeue_item`]) is kept, never deleted. A page can then
+/// delete fewer than `$4` while due rows remain; the next sweep takes them.
+pub const PURGE: &str = "DELETE FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND ((\"state\" = \
+     'done' AND \"finished_at\" < now() - make_interval(secs => $2::float8)) OR (\"state\" = 'dead' \
+     AND \"finished_at\" < now() - make_interval(secs => $3::float8))) AND \"id\" IN \
      (SELECT \"id\" FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND ((\"state\" = 'done' \
      AND \"finished_at\" < now() - make_interval(secs => $2::float8)) OR (\"state\" = 'dead' \
      AND \"finished_at\" < now() - make_interval(secs => $3::float8))) LIMIT $4::int8)";

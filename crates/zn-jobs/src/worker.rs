@@ -39,7 +39,7 @@ use zn_sql::{Db, DbError, End, Item, Opening, Tx, Waits, Wave, WaveError};
 
 use crate::error::{JobsError, code};
 use crate::handler::{Entry, Failure, Handlers, Runs};
-use crate::job::{FRAMEWORK_KINDS, Job, RunAs, refused};
+use crate::job::{FRAMEWORK_KINDS, Job, RunAs};
 use crate::metrics::{Metrics, check_kinds};
 use crate::schedule::{MAX_SPREAD, Schedule, Ticked, tick_or_defer};
 
@@ -661,7 +661,7 @@ impl Worker {
             let why = format!("{}: the job names both a user and a role", code::NO_HANDLER);
             return self.release(tenant, row, &never(why)).await;
         };
-        if let Some(why) = refused(&job.kind, &job.run_as, caller) {
+        if let Err(why) = self.inner.handlers.fits(&job.kind, &job.run_as) {
             let why = format!("{}: {why}", code::PRINCIPAL);
             return self.release(tenant, row, &never(why)).await;
         }
