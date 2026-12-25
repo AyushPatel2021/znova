@@ -33,10 +33,10 @@ export const COLUMNS_PER_SCREEN = 256;
 export const FOLDED_PER_SCREEN = 256;
 
 /**
- * Most sort terms one screen keeps: the default of the server's `ZN_ORDER_TERMS`, so a stored sort is one a
- * read accepts.
+ * Most sort terms one screen keeps: the largest the server's `ZN_ORDER_TERMS` can be set to, so no setting
+ * makes the layout refuse a sort a read accepts. The live limit is the read's to refuse (`ZN-H412`).
  */
-export const SORT_TERMS_PER_SCREEN = 32;
+export const SORT_TERMS_PER_SCREEN = 256;
 
 /** How a list shows on one device: card rows or the table. */
 export type Presentation = "cards" | "table";

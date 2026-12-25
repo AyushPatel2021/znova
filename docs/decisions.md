@@ -6051,10 +6051,12 @@ lists what the backend has and what is missing, each piece to get its own issue.
   a screen key (the main view's name, `<module>:<name>`, at most 128 characters) to an entry of at most four keys:
   `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
   characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
-  term; at most `SORT_TERMS_PER_SCREEN` 32, the default of `ZN_ORDER_TERMS`, so a stored sort is one a read accepts,
-  and no field twice; base 0.4.1, #632; if an operator lowers `ZN_ORDER_TERMS` below 32, a stored sort longer than
-  the setting is refused by the read with `400 ZN-H412`, and the client treats that answer on a stored sort as stale
-  and reads with the view's own order, so a lowered setting never breaks a screen), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
+  term; at most `SORT_TERMS_PER_SCREEN` 256, the largest `ZN_ORDER_TERMS` can be set to, and no field twice; base
+  0.4.2, #677; the bound was 32, the setting's default (base 0.4.1, #632), which capped a raised setting and is not
+  the live limit. The server announces no limits to clients, so the live limit is the read's to refuse: a stored sort
+  longer than the setting is answered `400 ZN-H412`, and the client treats that answer on a stored sort as stale and
+  reads with the view's own order, so a lowered setting never breaks a screen. A client that is later told the limit
+  refuses above it itself), `folded` (at most `FOLDED_PER_SCREEN` 256 group keys of at most 255 characters or `null` for the empty group,
   none twice) and `devices` (device key, at most `DEVICE_KEY_MAX` 64 letters, digits, `_` or `-`, to `{presentation:
   "cards" | "table", used: "YYYY-MM-DD"}`, at most `DEVICES_PER_SCREEN` 8). The code is the logic check `panes_layout`
   of `base:user_preference`: a write breaking any of it is answered `422 ZN-H422` with the constraint `panes_layout`
@@ -6816,6 +6818,39 @@ filestore; nothing else here needs them).
     already builds, no new index), round trips (one statement), bounded work (each branch reads at
     most the page; the branches are bounded by the operator's `ZN_KEYSET_SPLIT_BRANCHES`);
     caching, queues, partitioning and the rest do not apply (a read's plan, nothing stored).
+    *Binds and fixed terms* (#666): every branch writes the whole filter, so each value of it is
+    bound once for all arms and chain parts, `in` lists and row memberships included
+    (`Writer::array`, beside `Writer::value`): an armed page binds exactly what the plain read binds.
+    Bound per arm, a filter of 10,000 lists (the largest `ZN_FILTER_NODES`) read as seven arms
+    passed the wire's 65,535 parameters (`ZN-S306`) where the plain read answered. The shared values
+    are found in a map keyed by the cast, whether an array, and the text sent (every parameter goes
+    out as text, cast in the statement), so equal keys are equal binds and two spellings of one
+    value only miss a share; the linear scan it replaces grew with arms times values squared.
+    Measured (2026-12-25, release build of the renderer alone on the VM, load about 1, median of
+    three): 200 nodes in 9 arms 2.5 ms linear against 1.4 ms with the map; 10,000 nodes in 9 arms
+    2.36 s against 97 ms; 10,000 nodes in 61 arms (the largest `ZN_KEYSET_SPLIT_BRANCHES`) 16.3 s
+    against 606 ms; the plain read of 10,000 nodes 5.4 ms (what remains grows with arms times
+    nodes, the statement's own text). An arm's equality fixes its column, so an order term on that
+    column sorts nothing within the arm: `Model::arms` matches an arm's index against the order
+    without those terms, so a sole rule on an order term (`[state, -date]`, `state = open`) reads its
+    list index, which leaves its own column out of the order it holds.
+    *Node bound* (#666): every branch writes and plans the whole filter, so rendering and planning
+    grow with arms times filter nodes. Past `zn_sql::render::MAX_ARM_NODES` (8,192) the page reads
+    the filter whole (`render::arms_fit`, checked by the renderer and by the server before it
+    divides the keyset split), which gives the same rows: arms only change the plan's shape, so
+    nothing is refused or cut (rule 18). It is a constant, not a `ZN_` setting: a threshold between
+    two plan shapes that answer the same rows, never a protection limit that refuses or cuts, so
+    rule 18's operator settings do not apply. Measured (2026-12-25, release build, the arms fixture of
+    72,000 rows on the dev Postgres 18, best of three, `seller` arms beside `in` lists), render and
+    planning against the plain read: 9 arms of 31 nodes 0.2 + 3.4 ms against 0.04 + 1.1; 9 of 211
+    nodes 1.9 + 19 ms against 0.15 + 2.7; 9 of 1,811 nodes 18 + 155 ms against 1.1 + 18; 9 of 10,011
+    nodes 111 + 964 ms against 6.4 + 107; 61 of 263 nodes 13 + 114 ms against 0.2 + 3.6; 61 of 1,063
+    nodes 60 + 557 ms against 0.6 + 13. So about 1 µs of rendering and 10 µs of planning per arm and
+    node: at the bound about 90 ms, a tenth of the plain page the arms replace on the shape they are
+    for (974 to 1,416 ms in #652), while the default arms over the default filter size (9 of about
+    200 nodes) stay well inside it. A larger bound would let the planning cost of a big filter pass
+    the time the arms save; a smaller one would drop the arms where a filter of a few hundred nodes
+    still gains from them.
   - *Names*: `<table>__<columns>__px`, the columns joined by `__`, a descending one followed by
     `0desc` (`zn_schema::DESC_MARK`), a trailing ascending `id` left out (`demo_item__state__px`,
     `demo_item__ordered_at__0desc__number__px`). A column name starts with a letter and never holds
@@ -7827,12 +7862,16 @@ filestore; nothing else here needs them).
     back and must match the seed. Checks 4 and 5 run on that target, the fresh database with the same modules and `/3`,
     so nobody is held when the second run and the contract run.
   - *The trigger.* The `changes` job gains a second output, `upgrade`, true when a pull request or a push to `main`
-    changes a file in the gate's paths: every file of `crates/zn-sql/src` and `crates/zn-install`, the framework
-    lists (`crates/zn-server/src/migrate.rs`, `crates/zn-auth/src/schema.rs`, `crates/zn-jobs/src/lib.rs`),
-    `crates/zn-schema`, `modules/*/` manifests, `schema.lock.json`, `migrations/`, `data/` and `dist/`, the seed, the
-    fixture, the tool and the workflow, and what `zn` is built with (`Cargo.lock`, the root `Cargo.toml`,
-    `rust-toolchain.toml`, `.cargo/config.toml`: a crate update changes the code that upgrades the data without
-    touching any other path, and ran no upgrade test until they joined). The same rule on both events: a docs-only push to `main` skips `rust` and
+    changes a file in the gate's paths: `FIXED_PATHS` (every file of `crates/zn-install` and `crates/zn-schema`;
+    `crates/zn-server/src/migrate.rs`, `crates/zn-server/src/config.rs`, which it takes the control, app and across
+    roles from, `crates/zn-auth/src/schema.rs` and `crates/zn-cli/src/database.rs`; `modules/*/` `schema.lock.json`,
+    `migrations/`, `data/` and `dist/`; the seed, the fixture, the tool and the workflow; and what `zn` is built
+    with, `Cargo.lock`, the root `Cargo.toml`, `rust-toolchain.toml` and `.cargo/config.toml`, since a crate update
+    changes the code that upgrades the data without touching any other path) plus `src/` and `Cargo.toml` of
+    zn-install, zn-schema, zn-sql and every crate they depend on by path, directly or not, read from the manifests
+    (#676: a list kept by hand missed zn-engine, whose physical naming, manifest parser and path indexes the planner
+    and the install compile in, so a change there changed the DDL an upgrade ran and no upgrade test ran; a
+    member's `Cargo.toml` counts because a change of features alone does not show in `Cargo.lock`). The same rule on both events: a docs-only push to `main` skips `rust` and
     `upgrade` alike (its binary is the commit before's, already proven), and a push that changes the paths runs
     `upgrade` after its `rust`. `upgrade` runs under a job-level `if` on it (never workflow `paths:`), so a skipped job
     still reports. The paths live in the tool (`tools/upgrade_gate.py paths`, which the `changes` step calls), and

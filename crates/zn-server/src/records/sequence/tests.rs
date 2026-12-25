@@ -157,6 +157,38 @@ fn a_failed_draw_answers_by_its_cause() {
         series.extra.as_deref(),
         Some(&("id", serde_json::json!(12)))
     );
+    assert!(
+        series.message.contains("no series date"),
+        "{}",
+        series.message
+    );
+    // A missed series (#666) has its own text and fix, under the same code and id.
+    let missed = draw_error(&DbError::Series {
+        rule: zn_sql::sequence::SERIES_MISSED,
+        ids: vec![14],
+    });
+    assert_eq!(
+        (missed.status, missed.code),
+        (StatusCode::CONFLICT, code::SEQUENCE_SERIES)
+    );
+    assert_eq!(
+        missed.extra.as_deref(),
+        Some(&("id", serde_json::json!(14)))
+    );
+    assert!(
+        missed.message.contains("match no counter of their series"),
+        "{}",
+        missed.message
+    );
+    assert_ne!(missed.fix, series.fix);
+    assert!(
+        missed
+            .fix
+            .as_deref()
+            .is_some_and(|f| f.contains("report it")),
+        "{:?}",
+        missed.fix
+    );
     let max = draw_error(&DbError::CounterMax);
     assert_eq!((max.status, max.code), (StatusCode::CONFLICT, "ZN-S351"));
     let other = draw_error(&DbError::Connect("down".into()));

@@ -1,7 +1,8 @@
 //! The index keys a page may be split on (docs/decisions.md section 3 "Keyset pages split by
 //! runs"): per model, the keys of the indexes the planner builds ([`crate::paths::keys`]: a default
-//! order's index and a filter path's `(column, id)`) and the primary key, read once with the
-//! registry, so the reader splits a keyset page only on an index the planner and the database hold.
+//! order's index, a filter path's `(column, id)` and a sole rule's list index, its column then the
+//! default order without it) and the primary key, read once with the registry, so the reader
+//! splits a keyset page only on an index the planner and the database hold.
 //! The same keys tell which arms of an `OR` a list may read as one ordered branch each
 //! ([`Model::arms`]; section 5 "Indexes for declared paths", *One branch per rule*).
 
@@ -98,17 +99,17 @@ fn held_by(key: &[(Ident, bool)], order: &[OrderBy]) -> usize {
 
 impl Model {
     /// The arms a list of this model read under `filter` in `order` (a compiled order) may read as
-    /// one ordered branch each (`zn_sql::query::Read::arms`): the conditions of the first `OR` among
-    /// `filter`'s conjuncts (through nested `AND`s) that has two or more (through nested `OR`s), each
-    /// holding, among its own conjuncts, an equality of a root column with a value that leads a key
-    /// of an index the planner builds whose other columns hold the whole of `order`, as
-    /// [`Model::held`] counts it. So each branch is one range of its own index, already in the
-    /// page's order: a principal with several sole record rules (each rule's list index, section 5
-    /// *Filter in the default order*), or a model ordered by `id` alone with a `(column, id)` index
-    /// per condition. Empty when no `OR` qualifies: an arm no index hands in order would walk the
-    /// order's index past every row it does not match, where the `OR` stops at the first rows of
-    /// any. The arms are conjuncts of `filter`'s `OR`, so reading `filter AND arm` per arm never
-    /// widens it.
+    /// one ordered branch each (`zn_sql::query::Read::arms`): the conditions of the first `OR`
+    /// among `filter`'s conjuncts (through nested `AND`s) that has two or more (through nested
+    /// `OR`s), each holding, among its own conjuncts, an equality of a root column with a value
+    /// that leads a key of an index the planner builds whose other columns hold the whole of
+    /// `order` (but its terms on that column, which the equality fixes), as [`Model::held`] counts
+    /// it. So each branch is one range of its own index, already in the page's order: a principal
+    /// with several sole record rules (each rule's list index, section 5 *Filter in the default
+    /// order*), or a model ordered by `id` alone with a `(column, id)` index per condition. Empty
+    /// when no `OR` qualifies: an arm no index hands in order would walk the order's index past
+    /// every row it does not match, where the `OR` stops at the first rows of any. The arms are
+    /// conjuncts of `filter`'s `OR`, so reading `filter AND arm` per arm never widens it.
     #[must_use]
     pub fn arms(&self, filter: &Cond, order: &[OrderBy]) -> Vec<Cond> {
         if order.is_empty() {
@@ -130,18 +131,27 @@ impl Model {
     }
 
     /// Whether one of `arm`'s conjuncts is `<root column> = <value>` on a column that leads an index
-    /// key whose other columns hold all of `order`.
+    /// key whose other columns hold all of `order` but its terms on that column: the equality fixes
+    /// the column within the arm, so a term on it sorts nothing there, wherever it stands (a list
+    /// index leaves its column out of the order it holds, #666).
     fn ordered(&self, arm: &Cond, order: &[OrderBy]) -> bool {
         let mut conjuncts = Vec::new();
         flatten(arm, false, &mut conjuncts);
         conjuncts.iter().any(|c| match c {
             Cond::Cmp {
                 col, op: CmpOp::Eq, ..
-            } if col.alias.as_str() == ROOT_ALIAS => self.keys.iter().any(|key| {
-                key.split_first().is_some_and(|((first, _), rest)| {
-                    *first == col.column && held_by(rest, order) == order.len()
+            } if col.alias.as_str() == ROOT_ALIAS => {
+                let rest_of_order: Vec<OrderBy> = order
+                    .iter()
+                    .filter(|t| !(t.col.alias == col.alias && t.col.column == col.column))
+                    .cloned()
+                    .collect();
+                self.keys.iter().any(|key| {
+                    key.split_first().is_some_and(|((first, _), rest)| {
+                        *first == col.column && held_by(rest, &rest_of_order) == rest_of_order.len()
+                    })
                 })
-            }),
+            }
             _ => false,
         })
     }
@@ -326,9 +336,12 @@ mod tests {
     /// index), `t:auditor` through two (`k = 1`, `k = 2`, neither sole, so neither listed), and
     /// `t:viewer` through `x = 1 or b = 1` (inside an `or`, not listed). `t:plain`, ordered by `id`
     /// alone, read by `t:seller` and `t:clerk` through `a = 1` and `b = 1`, each a `(column, id)`.
+    /// `t:staged` in `a, when DESC NULLS LAST, id`, read by them through `a = 1` and `b = 1`, each
+    /// a sole rule: `a`'s list index is `(a, when DESC, id)`, the order without `a` (#666).
     fn armed() -> Registry {
         let int = json!({"kind": "int"});
         let order = json!([{"field": "when", "desc": true}, {"field": "number"}]);
+        let staged = json!([{"field": "a"}, {"field": "when", "desc": true}]);
         let read = |model: &str, role: &str| json!({"model": model, "role": role, "read": true});
         let rule = |name: &str, model: &str, role: &str, filter: Json| {
             json!({"name": name, "model": model, "roles": [role], "filter": filter,
@@ -349,11 +362,15 @@ mod tests {
                             field("when", 5, &json!({"kind": "datetime"}), false),
                             field("number", 6, &json!({"kind": "string", "max": 32}), true)]},
                 {"id": "t:plain", "stable_id": 2, "label": "M", "help": "H", "order": [],
-                 "fields": [field("a", 1, &int, false), field("b", 2, &int, false)]}
+                 "fields": [field("a", 1, &int, false), field("b", 2, &int, false)]},
+                {"id": "t:staged", "stable_id": 3, "label": "M", "help": "H", "order": staged,
+                 "fields": [field("a", 1, &int, false), field("b", 2, &int, false),
+                            field("when", 3, &json!({"kind": "datetime"}), false)]}
             ],
             "access": [read("t:order", "t:seller"), read("t:order", "t:clerk"),
                        read("t:order", "t:auditor"), read("t:order", "t:viewer"),
-                       read("t:plain", "t:seller"), read("t:plain", "t:clerk")],
+                       read("t:plain", "t:seller"), read("t:plain", "t:clerk"),
+                       read("t:staged", "t:seller"), read("t:staged", "t:clerk")],
             "rules": [
                 rule("by_seller", "t:order", "t:seller", json!(["a", "=", {"$ctx": "user"}])),
                 rule("drafts", "t:order", "t:clerk", json!(["b", "=", 1])),
@@ -361,7 +378,9 @@ mod tests {
                 rule("second", "t:order", "t:auditor", json!(["k", "=", 2])),
                 rule("either", "t:order", "t:viewer", json!({"or": [["x", "=", 1], ["b", "=", 1]]})),
                 rule("plain_a", "t:plain", "t:seller", json!(["a", "=", 1])),
-                rule("plain_b", "t:plain", "t:clerk", json!(["b", "=", 1]))
+                rule("plain_b", "t:plain", "t:clerk", json!(["b", "=", 1])),
+                rule("staged_a", "t:staged", "t:seller", json!(["a", "=", 1])),
+                rule("staged_b", "t:staged", "t:clerk", json!(["b", "=", 1]))
             ]
         });
         let manifests: Vec<Manifest> =
@@ -530,6 +549,28 @@ mod tests {
         assert_eq!(m.arms(&eq("a", 1), &order), Vec::<Cond>::new());
         assert_eq!(
             m.arms(&Cond::Or(vec![eq("a", 1)]), &order),
+            Vec::<Cond>::new()
+        );
+    }
+
+    #[test]
+    fn an_arm_on_an_order_term_reads_its_list_index() {
+        let reg = armed();
+        // `a = 1` fixes the order's first term, so `(a, when DESC, id)` hands its rows in the
+        // order; `b = 1`'s list index holds the whole order after `b`.
+        assert_eq!(
+            arms_of(&reg, "t:staged", &["t:seller", "t:clerk"], &[]),
+            [eq("a", 1), eq("b", 1)]
+        );
+        // A caller order with `a` after `when`: `a`'s index still holds it (`a` fixed), but `b`'s
+        // holds `a` first, so the `OR` stays whole.
+        assert_eq!(
+            arms_of(
+                &reg,
+                "t:staged",
+                &["t:seller", "t:clerk"],
+                &[("when", true), ("a", false)]
+            ),
             Vec::<Cond>::new()
         );
     }

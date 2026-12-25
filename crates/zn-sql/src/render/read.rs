@@ -558,7 +558,8 @@ fn remaining(w: &mut Writer, i: usize, limit: &str, tag: &str) {
 /// The root columns a chain's parts select: `tenant_id` and `id`, then every column of the root's
 /// alias the statement names outside the page, in name order: the select list (sort keys read for
 /// a cursor included), the order applied again over the page, each join's column and scope, each
-/// nested read's join, scope, columns, order and joins. `tenant_id` is named by every join's tenant
+/// file join's column, each nested read's join, scope, columns, order and joins (a nested read's
+/// file joins name only its own alias). `tenant_id` is named by every join's tenant
 /// match. A column missed here would fail the statement (no such column), never change its rows.
 pub(super) fn read_columns(q: &Read) -> Vec<Ident> {
     let alias = &q.root.from.alias;
@@ -571,6 +572,9 @@ pub(super) fn read_columns(q: &Read) -> Vec<Ident> {
     }
     for r in &q.refs {
         ref_names(r, alias, &mut named);
+    }
+    for f in &q.files {
+        name(&f.column, alias, &mut named);
     }
     for n in &q.nested {
         name(&n.join.0, alias, &mut named);
@@ -761,9 +765,11 @@ fn page_filter(
 }
 
 /// Whether the page reads its arms ([`Read::arms`]): two or more, on a page cut first without an
-/// offset whose order ends in the root's `id`, so two rows with the same sort keys are one row.
+/// offset whose order ends in the root's `id`, so two rows with the same sort keys are one row,
+/// and few enough for the filter's size ([`arms_fit`]).
 fn unions(q: &Read) -> bool {
     q.arms.len() > 1
+        && arms_fit(&q.root.filter, q.arms.len())
         && cuts_first(q)
         && q.root.offset.is_none()
         && q.root
@@ -877,4 +883,43 @@ fn union_page(
     w.push(" LIMIT ");
     w.push(&text.limit);
     Ok(())
+}
+
+/// The most arms times filter nodes a page reads as its arms (#666). Each branch writes and plans
+/// the whole filter, so the statement's text and Postgres's planning grow with the product, about
+/// 1 µs of rendering and 10 µs of planning per arm and node (measured, decisions 5 *One branch per
+/// rule*). At this bound that is about 90 ms, a tenth of the plain page the arms replace on the
+/// shape they are for (974 to 1,416 ms in #652); past it the page reads the filter whole, which
+/// gives the same rows: nothing is refused or cut. The default filter size read as the default
+/// arms fits (9 arms of a filter of about 200 nodes).
+pub const MAX_ARM_NODES: usize = 8_192;
+
+/// Whether `arms` arms of `filter` stay within [`MAX_ARM_NODES`]: `arms` times its nodes (each
+/// condition, group, negation and `EXISTS` once, through nested ones), counted only as far as the
+/// bound.
+#[must_use]
+pub fn arms_fit(filter: &Cond, arms: usize) -> bool {
+    let mut left = MAX_ARM_NODES / arms.max(1);
+    within(filter, &mut left)
+}
+
+/// Takes one of `left` for `c` and each node under it; false when they run out.
+fn within(c: &Cond, left: &mut usize) -> bool {
+    let Some(rest) = left.checked_sub(1) else {
+        return false;
+    };
+    *left = rest;
+    match c {
+        Cond::And(cs) | Cond::Or(cs) => cs.iter().all(|c| within(c, left)),
+        Cond::Not(c) => within(c, left),
+        Cond::Exists(e) => within(&e.filter, left),
+        Cond::True
+        | Cond::False
+        | Cond::Cmp { .. }
+        | Cond::In { .. }
+        | Cond::IsNull { .. }
+        | Cond::Like { .. }
+        | Cond::Row { .. }
+        | Cond::RowIn { .. } => true,
+    }
 }

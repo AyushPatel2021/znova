@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
+# Git's output is captured before it is tested: in a pipe, a git that fails reads as "no match" and skips the gate.
 root="$(git rev-parse --show-toplevel)"
 "$root/tools/guard.sh"
 python3 "$root/tools/check_repo.py" --staged
@@ -24,7 +25,8 @@ for tool in tools/guard.sh tools/check_repo.py tools/hooks/pre_bash.py tools/pus
   fi
 done
 # Formatting is fast and the most common CI failure: check it before every commit.
-if git diff --cached --name-only | grep -q '\.rs$'; then
+names="$(git diff --cached --name-only)"
+if grep -q '\.rs$' <<<"$names"; then
   (cd "$root" && cargo fmt --all --check) || { echo "pre-commit: run 'cargo fmt --all' and stage the result" >&2; exit 1; }
 fi
 # The .nvmrc Node: nvm is loaded when PATH's node is another one.
@@ -32,16 +34,19 @@ use_pinned_node() {
   local want bin
   want="v$(cat "$root/.nvmrc")"
   if [ "$(node --version 2>/dev/null)" != "$want" ] && [ -s "${NVM_DIR:-$HOME/.nvm}/nvm.sh" ]; then
+    # nvm reads unset variables.
+    set +u
     # shellcheck disable=SC1091
     . "${NVM_DIR:-$HOME/.nvm}/nvm.sh" >/dev/null || true
     if bin="$(nvm which "${want#v}" 2>/dev/null)" && [ -n "$bin" ]; then PATH="$(dirname "$bin"):$PATH"; fi
+    set -u
   fi
   [ "$(node --version 2>/dev/null)" = "$want" ] || { echo "pre-commit: the TypeScript gates need Node $want (run nvm use)" >&2; exit 1; }
 }
 # TypeScript lint (decisions 9): the whole tree, about two seconds. Type-aware rules read the generated types as the
 # last `pnpm typecheck` wrote them; CI regenerates them first.
 # Lint reads the working tree, not the index.
-if git diff --cached --name-only | grep -qE '\.(ts|vue)$|^(\.oxlintrc\.json|package\.json|pnpm-lock\.yaml)$'; then
+if grep -qE '\.(ts|vue)$|^(\.oxlintrc\.json|package\.json|pnpm-lock\.yaml)$' <<<"$names"; then
   use_pinned_node
   (cd "$root" && pnpm --silent lint) || { echo "pre-commit: 'pnpm lint' failed (node_modules installed?)" >&2; exit 1; }
 fi
@@ -53,15 +58,15 @@ fi
 # `git status` check is the backstop. The build needs the .nvmrc Node.
 # The build reads the working tree and the check compares it with the index, so the gate assumes the sources are
 # staged as they are on disk (a partial `git add -p` of a source can pass or fail wrongly). Deletions count too.
-if git diff --cached --name-only | grep -qE '^(packages/sdk/src/|modules/|spec/examples/|spec/upgrade/)'; then
+if grep -qE '^(packages/sdk/src/|modules/|spec/examples/|spec/upgrade/)' <<<"$names"; then
   use_pinned_node
   (cd "$root" && node packages/sdk/src/cli/zn-build.ts --frozen modules/*/ >/dev/null \
     && node packages/sdk/src/cli/zn-build.ts --frozen spec/examples/*/ >/dev/null \
     && for v in $(ls spec/upgrade/fixture | sort -n); do node packages/sdk/src/cli/zn-build.ts --frozen spec/upgrade/fixture/$v/*/ >/dev/null || exit 1; done) \
     || { echo "pre-commit: the frozen build of modules/, spec/examples/ or spec/upgrade/ failed (node_modules installed?)" >&2; exit 1; }
   # Changed, deleted or new (untracked) dist files the index does not have: the second status column, or "??".
-  stale="$(cd "$root" && git status --porcelain --untracked-files=all -- 'modules/*/dist/*' 'spec/examples/*/dist/*' \
-    'spec/upgrade/fixture/*/*/dist/*' \
-    | grep -E '^(.[^ ]|\?\?)' || true)"
+  status="$(cd "$root" && git status --porcelain --untracked-files=all -- 'modules/*/dist/*' 'spec/examples/*/dist/*' \
+    'spec/upgrade/fixture/*/*/dist/*')"
+  stale="$(grep -E '^(.[^ ]|\?\?)' <<<"$status" || true)"
   [ -z "$stale" ] || { echo "pre-commit: rebuilt dists differ from the staged ones; stage them:" >&2; echo "$stale" >&2; exit 1; }
 fi

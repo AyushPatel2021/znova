@@ -1007,3 +1007,168 @@ fn arms_are_read_only_where_a_union_keeps_the_page() {
     bad.arms[1] = stray;
     assert!(scoped_read(&bad).is_err());
 }
+
+/// `seller = 4 OR state = 'draft'` read as its arms beside an `in` list, a row membership, and an
+/// equal number under two casts.
+fn armed_with_lists() -> Read {
+    let mut q = armed(None);
+    let either = q.root.filter.clone();
+    q.root.filter = Cond::And(vec![
+        Cond::In {
+            col: col("t0", "k"),
+            values: vec![Value::Int(1), Value::Int(2)],
+            negated: false,
+        },
+        Cond::RowIn {
+            cols: vec![col("t0", "a"), col("t0", "b")],
+            rows: vec![
+                vec![Value::Int(1), Value::Int(2)],
+                vec![Value::Int(3), Value::Int(4)],
+            ],
+        },
+        cmp_at("t0", "m", Value::Int(1)),
+        cmp_at("t0", "p", Value::Decimal("1".into())),
+        either,
+    ]);
+    q
+}
+
+#[test]
+fn arms_bind_each_list_once() {
+    // #666: an `in` list and a row membership's columns are bound once for every arm, like the
+    // comparisons: the armed page binds exactly what the plain read binds.
+    let plain = |q: &Read| {
+        let mut q = q.clone();
+        q.arms = Vec::new();
+        scoped_read(&q).unwrap()
+    };
+    let q = armed_with_lists();
+    let s = scoped_read(&q).unwrap();
+    assert!(s.sql.contains("SELECT DISTINCT ON ("), "{}", s.sql);
+    assert_eq!(s.params.len(), plain(&q).params.len(), "{:?}", s.params);
+    // Tenant, the list, the two membership columns, `1` as `int8` and as `numeric` (equal text,
+    // other casts: two parameters), the arms' two values, the page's size.
+    assert_eq!(s.params.len(), 9, "{:?}", s.params);
+    assert_eq!(
+        s.sql.matches(r#""t0"."k" = ANY($2::int8[])"#).count(),
+        2,
+        "{}",
+        s.sql
+    );
+    assert_eq!(
+        s.sql
+            .matches("IN (SELECT * FROM unnest($3::int8[], $4::int8[]))")
+            .count(),
+        2,
+        "{}",
+        s.sql
+    );
+    assert_eq!(s.sql.matches(r#""t0"."m" = $5::int8"#).count(), 2);
+    assert_eq!(s.sql.matches(r#""t0"."p" = $6::numeric"#).count(), 2);
+    // With a keyset read as a chain in each arm, the cursor values come once more on both sides.
+    let mut chained = armed_with_lists();
+    chained.keyset = split_read(&values(), 9, None).keyset;
+    let s = scoped_read(&chained).unwrap();
+    assert!(s.sql.contains(r#""zn$a1b2""#), "{}", s.sql);
+    assert_eq!(s.params.len(), plain(&chained).params.len());
+    assert_eq!(s.params.len(), 9 + 3, "{:?}", s.params);
+}
+
+/// `k` arms of `seller` beside `lists` `in` lists: `lists + k + 2` filter nodes (the `AND`, the
+/// lists, the `OR` and its arms).
+fn listed(k: i64, lists: i64) -> Read {
+    let arms: Vec<Cond> = (0..k)
+        .map(|n| cmp_at("t0", "seller", Value::Int(n)))
+        .collect();
+    let mut conjuncts: Vec<Cond> = (0..lists)
+        .map(|i| Cond::In {
+            col: col("t0", "k"),
+            values: vec![Value::Int(2 * i), Value::Int(2 * i + 1)],
+            negated: true,
+        })
+        .collect();
+    conjuncts.push(Cond::Or(arms.clone()));
+    let mut q = armed(None);
+    q.root.filter = Cond::And(conjuncts);
+    q.arms = arms;
+    q
+}
+
+#[test]
+fn arms_read_up_to_their_node_bound_and_the_filter_whole_past_it() {
+    // #666: arms times filter nodes at `MAX_ARM_NODES` read as arms, binding what the plain read
+    // binds; one node past, the filter whole, the plain statement itself (the same rows).
+    let plain = |q: &Read| {
+        let mut q = q.clone();
+        q.arms = Vec::new();
+        scoped_read(&q).unwrap()
+    };
+    let max = i64::try_from(crate::render::MAX_ARM_NODES).unwrap();
+    for k in [2, 7] {
+        let at = max / k - k - 2;
+        let q = listed(k, at);
+        assert!(crate::render::arms_fit(&q.root.filter, q.arms.len()));
+        let s = scoped_read(&q).unwrap();
+        assert_eq!(s.sql.matches("SELECT DISTINCT ON (").count(), 1, "{k} arms");
+        // Tenant, the lists, the arms' values, the page's size: each once.
+        assert_eq!(s.params.len(), usize::try_from(1 + at + k + 1).unwrap());
+        assert_eq!(s.params.len(), plain(&q).params.len());
+        let past = listed(k, at + 1);
+        assert!(!crate::render::arms_fit(&past.root.filter, past.arms.len()));
+        assert_eq!(scoped_read(&past).unwrap(), plain(&past), "{k} arms");
+    }
+    // 10,000 lists, the largest `ZN_FILTER_NODES` (zn-engine's `MAX_FILTER_NODES_SETTING`), with
+    // seven arms: read whole. Bound per arm before #666 they passed the wire's 65,535 parameters
+    // (`ZN-S306`).
+    let largest = listed(7, 10_000);
+    let s = scoped_read(&largest).unwrap();
+    assert_eq!(s, plain(&largest));
+    assert_eq!(s.params.len(), 1 + 10_000 + 7 + 1);
+    // The count stops at the bound, whatever the filter's depth: nested groups count each level.
+    let mut deep = Cond::True;
+    for _ in 0..crate::render::MAX_ARM_NODES {
+        deep = Cond::Not(Box::new(deep));
+    }
+    assert!(!crate::render::arms_fit(&deep, 1));
+    assert!(crate::render::arms_fit(
+        &Cond::True,
+        crate::render::MAX_ARM_NODES
+    ));
+    assert!(!crate::render::arms_fit(
+        &Cond::And(vec![Cond::True]),
+        crate::render::MAX_ARM_NODES
+    ));
+}
+
+#[test]
+fn a_chain_part_selects_a_root_file_join_column() {
+    // #666: a part selects only the columns `read_columns` lists, so a root file join's column
+    // not in the select list must be among them, or the statement fails (no such column).
+    let mut q = armed(None);
+    q.files = vec![photo("t0", "r1", "r2")];
+    let names: Vec<String> = super::super::read::read_columns(&q)
+        .iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    assert_eq!(names, ["tenant_id", "id", "d", "n", "photo__file"]);
+    let s = scoped_read(&q).unwrap();
+    assert_eq!(
+        s.sql
+            .matches(r#""t0"."n", "t0"."photo__file" FROM "demo_item" AS "t0""#)
+            .count(),
+        2,
+        "{}",
+        s.sql
+    );
+    // A nested row's file names the nested alias, never a root column.
+    let mut nested = armed(None);
+    nested.nested = vec![Nested {
+        files: vec![photo("n1", "r3", "r4")],
+        ..lines()
+    }];
+    let names: Vec<String> = super::super::read::read_columns(&nested)
+        .iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    assert!(!names.contains(&"photo__file".to_owned()), "{names:?}");
+}

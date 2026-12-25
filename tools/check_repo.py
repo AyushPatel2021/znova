@@ -3421,7 +3421,7 @@ def check_upgrade_paths(files: list[str], cwd: Path) -> list[str]:
         if m:
             n = code.count("\n", 0, m.start()) + 1
             errors.append(f"{f}:{n}: builds framework migration steps outside the upgrade gate's paths; add the "
-                          "file to PATHS in tools/upgrade_gate.py (docs/decisions.md 5 \"RO2 gate\")")
+                          "file to FIXED_PATHS in tools/upgrade_gate.py (docs/decisions.md 5 \"RO2 gate\")")
     return errors
 
 
@@ -3445,6 +3445,7 @@ def self_test_upgrade_paths() -> None:
         found = check_upgrade_paths(sorted(files), root)
         assert [e.split(":")[0] for e in found] == ["crates/zn-a/src/list.rs", "crates/zn-a/src/new_home.rs",
                                                    "crates/zn-a/src/tests_util.rs"], found
+        assert all("add the file to FIXED_PATHS in tools/upgrade_gate.py" in e for e in found), found
 
 
 # Routine RO6, lessons that became gates.
@@ -3792,11 +3793,11 @@ def password_literals_self_test() -> None:
 
 # A pipeline exits with its last command's status, so `cargo test | tee log` reads green when the tests fail.
 # Agents and scripts have been fooled four times. In a workflow's `run:` script and in a tracked shell script or
-# hook, a check command (cargo, pnpm, node, python, zn, a repository tool) is piped only after
-# `set -o pipefail` in the same script.
+# hook, a check command (cargo, pnpm, node, python, zn, a repository tool) or git, whose output a gate tests, is
+# piped only after `set -o pipefail` in the same script.
 CHECK_COMMAND = re.compile(r"""^\s*(?:\w+=\S*\s+)*(?:(?:env|time|nice|timeout\s+\S+|flock\s+\S+)\s+)*"""
                            r"""(?:(?:ba)?sh\s+(?:-\w+\s+)*)?"""
-                           r"""(?:(?:cargo|pnpm|node|python3?|zn)(?=\s|$)|["']?[\w$.{}/-]*tools/[\w./-]+)""")
+                           r"""(?:(?:cargo|git|pnpm|node|python3?|zn)(?=\s|$)|["']?[\w$.{}/-]*tools/[\w./-]+)""")
 PIPEFAIL = re.compile(r"(?:^|;|&&)\s*set\s[^;&|\n]*?([-+])\w*o\s+pipefail\b")
 
 
@@ -3868,13 +3869,14 @@ def unchecked_pipes_self_test() -> None:
               "      X=1 timeout 5 node a.mjs | grep y\n",
         "a.sh": 'python3 gen.py \\\n  | sort\nif ! "$root/tools/guard.sh" 2>&1 | grep -q x; then :; fi\n'
                 'out="$(cargo metadata | wc -l)"\n',
-        ".githooks/pre-push": "tools/push_crates.py |& head -1\nbash tools/guard.sh | tail\nsh -e tools/x | cat\n",
+        ".githooks/pre-push": "tools/push_crates.py |& head -1\nbash tools/guard.sh | tail\nsh -e tools/x | cat\n"
+                              "if git diff --cached --name-only | grep -q x; then :; fi\n",
     }
     good = {
         flow: "steps:\n  - run: df / | tail -1\n  - run: |\n      set -euo pipefail\n      cargo test | tee log\n"
               "  - run: cargo test || echo no\n",
         "a.sh": "# cargo test | head\nset -o pipefail\ncargo test | grep x\n",
-        ".githooks/pre-push": 'git log | tail -1\necho "cargo test | head"\necho "a; cargo test | head"\ncase x in a|b) cargo test ;; esac\n'
+        ".githooks/pre-push": 'echo git | tail -1\necho "cargo test | head"\necho "a; cargo test | head"\ncase x in a|b) cargo test ;; esac\n'
                               "cargo build >| log\n",
     }
     with tempfile.TemporaryDirectory() as tmp:
@@ -3890,7 +3892,7 @@ def unchecked_pipes_self_test() -> None:
             return check_unchecked_pipes(sorted(tree), root)
 
         at = [e.split(": ")[0] for e in found(bad)]
-        assert at == [".githooks/pre-push:1", ".githooks/pre-push:2", ".githooks/pre-push:3", f"{flow}:2", f"{flow}:5", f"{flow}:11", "a.sh:1", "a.sh:3", "a.sh:4"], at
+        assert at == [".githooks/pre-push:1", ".githooks/pre-push:2", ".githooks/pre-push:3", ".githooks/pre-push:4", f"{flow}:2", f"{flow}:5", f"{flow}:11", "a.sh:1", "a.sh:3", "a.sh:4"], at
         assert found(good) == [], found(good)
 
 
@@ -3983,11 +3985,19 @@ def bench_baselines_self_test() -> None:
 # A test file that no runner reads passes by never running (#630). `pnpm test` runs the globs written in
 # package.json's "test" script, read from there so the two cannot drift; `zn test` reads the direct files of a
 # module's lib/, models/ and logic/ (packages/sdk/src/tests.ts), all within those globs, so they are the one list.
-# Structure 6.6: a module's lib file has its test beside it (model files with behaviour are not gated here).
+# Structure 6.6: a module's lib file, logic file and model file with functions have their test beside them.
 TEST_FILE_SUFFIX = ".test.ts"
-MODULE_LIB = re.compile(r"modules/[^/]+/lib/[^/]+\.ts$")
-# lib/ is flat: no runner reads a test in a folder under it, so a nested lib file is refused.
-NESTED_LIB = re.compile(r"modules/[^/]+/lib/[^/]+/.+\.ts$")
+MODULE_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+\.ts$")
+MODULE_MODEL = re.compile(r"modules/[^/]+/models/[^/]+\.ts$")
+# lib/ and logic/ are flat: no runner reads a test in a folder under them, so a nested file is refused.
+NESTED_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+/.+\.ts$")
+# A `get`, `test`, `run`, `batch` or `compute` member (method, property, shorthand or quoted key) on a line that is not
+# a comment: the functions of `computes`, `defaults`, `checks` and `actions`. A field of one of those names
+# (`run: f.string(...)`) is none. It errs towards asking for a test.
+FUNCTION_KEY = r"(?:get|test|run|batch|compute)"
+MODEL_FUNCTION = re.compile(r"^(?![ \t]*(?://|/?\*)).*?(?:^|[{,])[ \t]*(?:async[ \t]+)?"
+                            rf"(?:{FUNCTION_KEY}[ \t]*(?:\(|:(?![ \t]*f\.)|[,}}]|$)"
+                            rf"""|(["']){FUNCTION_KEY}\1[ \t]*:(?![ \t]*f\.))""", re.M)
 
 
 def test_globs(package_json: str) -> list[re.Pattern]:
@@ -4037,12 +4047,14 @@ def check_test_files(files: list[str], cwd: Path) -> list[str]:
     for f in files:
         if f.endswith((TEST_FILE_SUFFIX, ".d.ts")):
             continue
-        if NESTED_LIB.match(f):
-            errors.append(f"{f}: a module's lib/ holds its files directly; move this one up")
-        elif MODULE_LIB.match(f):
-            beside = f.removesuffix(".ts") + TEST_FILE_SUFFIX
+        beside = f.removesuffix(".ts") + TEST_FILE_SUFFIX
+        if nested := NESTED_LIB.match(f):
+            errors.append(f"{f}: a module's {nested[1]}/ holds its files directly; move this one up")
+        elif flat := MODULE_LIB.match(f):
             if beside not in tracked:
-                errors.append(f"{f}: a module's lib file needs its test beside it, {beside}")
+                errors.append(f"{f}: a module's {flat[1]} file needs its test beside it, {beside}")
+        elif MODULE_MODEL.match(f) and beside not in tracked and MODEL_FUNCTION.search(read(f, cwd) or ""):
+            errors.append(f"{f}: a model file with functions needs its test beside it, {beside}")
     return errors
 
 
@@ -4084,9 +4096,31 @@ def test_files_self_test() -> None:
         for path in ("modules/m/lib/c.ts", "modules/m/lib/c.server.ts"):
             errors = found({path: ""})
             assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib file needs"), errors
-        path = "modules/m/lib/deep/d.ts"
+        for folder in ("lib", "logic"):
+            path = f"modules/m/{folder}/deep/d.ts"
+            errors = found({path: ""})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's {folder}/ holds"), errors
+        # With the globs of logic and model tests, so only the beside-test gate speaks.
+        globs = ' "modules/*/logic/*.test.ts" "modules/*/models/*.test.ts"'
+        wide = {"package.json": json.dumps({"scripts": {"test": script + globs}})}
+        path = "modules/m/logic/e.ts"
         errors = found({path: ""})
-        assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib/ holds"), errors
+        assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's logic file needs"), errors
+        assert found({**wide, path: "", "modules/m/logic/e.test.ts": ""}) == []
+        # A model file needs a test only when it defines functions.
+        path = "modules/m/models/line.ts"
+        for text in ("  get: (o) => o.a,\n", "      test(order) {\n", "  run: confirm,\n",
+                     "  total: { uses: (o) => [o.a], compute: sum },\n", "    async run(order, ctx) {\n",
+                     "    batch(orders, ctx) {\n", "  batch: confirmAll,\n", "  total: { uses, get },\n",
+                     "  named: { test, message },\n", "    get\n", '  "run": confirm,\n', "  'batch': all,\n"):
+            errors = found({path: text})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: a model file with functions"), (text, errors)
+            assert found({**wide, path: text, "modules/m/models/line.test.ts": ""}) == [], text
+        for text in ('  run: f.string("Run"),\n', "  // test: none\n", "   * get: the value\n",
+                     "  ok: HEX.test(value),\n", '  label: "Run the test",\n',
+                     "  // a, test: x\n", "   * of { get } and more\n", '  writes: ["run", "test"],\n',
+                     "  uses: (o) => [o.a, o.run],\n"):
+            assert found({path: text}) == [], text
         # A quoted `**` reaches Node; an unquoted one is sh's to expand, as `*`.
         deep = {"package.json": json.dumps({"scripts": {"test": script + ' "spec/**/*.test.ts"'}}), "spec/a/b.test.ts": ""}
         assert found(deep) == [], "self-test: a quoted ** is not read"
