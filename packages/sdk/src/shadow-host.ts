@@ -9,6 +9,11 @@
 //    returns, `serverFS.useOS`, the answer that would send the compiler to the disk.
 // TypeScript 7.0's virtual file system fell back to the disk for a name it did not hold; 7.1 replaced it with
 // these request file systems.
+//
+// The seal also rests on what the parser asks for. The native compiler's callback file system has operations the
+// JavaScript API cannot configure (appending to a file, changing its times), which most likely go to the disk;
+// only emit, build, watch and tracing reach them. The parser asks for syntax trees and syntactic diagnostics only,
+// never for any of those, and the next TypeScript upgrade must check this again, as it must check the callbacks.
 
 import { createFileSystem, type FileSystemCallbacks, type FileSystemEntries, serverFS } from "typescript/fs";
 
