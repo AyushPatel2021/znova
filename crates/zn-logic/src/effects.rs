@@ -16,7 +16,7 @@ use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Model, ModelRef, Registry, Storage};
 use zn_runtime::{Call, Expect, LogicCode, LogicError, Output};
-use zn_sql::query::{Col, Cond, Select, TableRef, Update, Value};
+use zn_sql::query::{Col, Cond, Reach, ReachEdge, Select, TableRef, Update, Value};
 use zn_sql::{Ident, Tx};
 
 use crate::error::LogicFault;
@@ -27,6 +27,9 @@ use crate::values;
 
 /// Recomputes after which a write gives up: computes that keep changing each other never settle.
 const MAX_ROUNDS: usize = 256;
+
+/// `ZN_CASCADE_INLINE`'s default: the rows a delete's walk reads and notes per page.
+pub const REACH_PAGE: u32 = 10_000;
 
 /// What happened to some rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +63,10 @@ pub struct Effects<'a> {
     /// The caller's params, for logic constraints.
     params: Json,
     dues: Dues<ModelRef>,
+    /// Rows a delete's walk reads and notes per page ([`Effects::reach_page`]).
+    reach_page: u32,
+    /// Walks read behind a cursor so far: the next cursor's number.
+    walks: u32,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -170,6 +177,8 @@ impl<'a> Effects<'a> {
             runtime,
             params,
             dues: Dues::default(),
+            reach_page: REACH_PAGE,
+            walks: 0,
         }
     }
 
@@ -215,75 +224,92 @@ impl<'a> Effects<'a> {
     /// delete with them (`on_delete: cascade`, recursively) and every reference it will empty
     /// (`set_null`). Call it before the delete: walking back needs the rows.
     ///
+    /// One recursive statement reads every row reached, each once ([`zn_sql::query::Reach`]): a
+    /// row two paths reach is noted once and a cycle in the data ends. Up to a page
+    /// ([`Effects::reach_page`]) it is read capped, one statement; past it the same walk runs
+    /// behind a cursor and is read and noted page by page, so no more than a page of ids is ever
+    /// held and nothing is left out at any size (CLAUDE.md rules 17 and 18).
+    ///
     /// # Errors
     /// Database errors.
     pub async fn deleting(&mut self, model: ModelRef, ids: &[i64]) -> Result<(), LogicFault> {
-        let mut seen: BTreeSet<(ModelRef, i64)> = BTreeSet::new();
-        let mut todo = vec![(model, ids.to_vec())];
-        while let Some((m, ids)) = todo.pop() {
-            let fresh: Vec<i64> = ids.into_iter().filter(|i| seen.insert((m, *i))).collect();
-            if fresh.is_empty() {
-                continue;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let (edges, meanings) = reach_edges(self.registry, model)?;
+        if edges.is_empty() {
+            return self.note(model, ids, &Change::Deleted).await;
+        }
+        let tenant = self.tx.tenant();
+        let reach = Reach {
+            tenant,
+            roots: ids.to_vec(),
+            edges,
+        };
+        let page = self.reach_page.max(1);
+        let first = self
+            .tx
+            .reach(&reach, page.saturating_add(1))
+            .await
+            .map_err(LogicFault::db("walking a delete"))?;
+        if first.len() <= page as usize {
+            return self.noted(model, &meanings, &first).await;
+        }
+        // More than a page: the walk again behind a cursor, noted page by page; the capped read's
+        // rows come again in its pages (noting a row twice changes nothing).
+        let cursor = self.walks;
+        self.walks += 1;
+        self.tx
+            .declare_reach(&reach, cursor)
+            .await
+            .map_err(LogicFault::db("walking a delete"))?;
+        loop {
+            let rows = self
+                .tx
+                .fetch_reach(tenant, cursor, page)
+                .await
+                .map_err(LogicFault::db("walking a delete"))?;
+            self.noted(model, &meanings, &rows).await?;
+            if rows.len() < page as usize {
+                return Ok(());
             }
-            self.note(m, &fresh, &Change::Deleted).await?;
-            let set: BTreeSet<i64> = fresh.iter().copied().collect();
-            for other in self.registry.models() {
-                for f in other.fields() {
-                    let (FieldKind::Ref { on_delete, .. }, Some(column)) = (&f.kind, f.column())
-                    else {
-                        continue;
-                    };
-                    if f.target != Some(m) || *on_delete == OnDelete::Restrict {
-                        continue;
-                    }
-                    let hit: Vec<i64> = self
-                        .pointing(other, column, &set)
-                        .await?
-                        .into_iter()
-                        .collect();
-                    match on_delete {
-                        OnDelete::Cascade => todo.push((other.handle(), hit)),
-                        OnDelete::SetNull => {
-                            let field = BTreeSet::from([f.name.clone()]);
-                            self.note(other.handle(), &hit, &Change::Fields(field))
-                                .await?;
-                        }
-                        OnDelete::Restrict => {}
-                    }
+        }
+    }
+
+    /// Sets the rows a delete's walk reads and notes per page (`ZN_CASCADE_INLINE`, at least 1).
+    pub fn reach_page(&mut self, rows: u32) {
+        self.reach_page = rows.max(1);
+    }
+
+    /// Notes one page of a delete's walk: each model's reached rows as deleted, each emptied
+    /// reference as a change of its field.
+    async fn noted(
+        &mut self,
+        root: ModelRef,
+        meanings: &[Meaning],
+        rows: &[(i64, i64)],
+    ) -> Result<(), LogicFault> {
+        let mut by_tag: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        for (tag, id) in rows {
+            by_tag.entry(*tag).or_default().push(*id);
+        }
+        for (tag, ids) in by_tag {
+            let Some(meaning) = usize::try_from(tag).ok().and_then(|i| meanings.get(i)) else {
+                return Err(LogicFault::Value {
+                    model: model_of(self.registry, root)?.id.clone(),
+                    field: String::new(),
+                    message: format!("a delete's walk answered tag {tag}, which it never asked"),
+                });
+            };
+            match meaning {
+                Meaning::Deleted(m) => self.note(*m, &ids, &Change::Deleted).await?,
+                Meaning::Emptied(m, field) => {
+                    let field = BTreeSet::from([field.clone()]);
+                    self.note(*m, &ids, &Change::Fields(field)).await?;
                 }
             }
         }
         Ok(())
-    }
-
-    /// The rows of `model` whose `column` holds one of `ids`.
-    async fn pointing(
-        &self,
-        model: &Model,
-        column: &Ident,
-        ids: &BTreeSet<i64>,
-    ) -> Result<BTreeSet<i64>, LogicFault> {
-        let rows = self
-            .tx
-            .select(&Select {
-                tenant: self.tx.tenant(),
-                from: TableRef {
-                    table: model.table.clone(),
-                    alias: ident(ROOT_ALIAS)?,
-                },
-                columns: vec![col(&ident("id")?)?],
-                filter: Cond::In {
-                    col: col(column)?,
-                    values: ints(ids),
-                    negated: false,
-                },
-                order: vec![],
-                limit: None,
-                offset: None,
-            })
-            .await
-            .map_err(LogicFault::db(format!("reading {}", model.id)))?;
-        Ok(first_ids(&rows))
     }
 
     /// The owner rows reached from `ids` by walking `watch`'s hops backwards.
@@ -711,6 +737,92 @@ fn forget<K: Ord>(due: &mut BTreeMap<K, BTreeSet<i64>>, key: &K, id: i64) {
             due.remove(key);
         }
     }
+}
+
+// ── What a delete reaches | docs/decisions.md 2.2 "On the write path, as built" ──
+
+/// What the rows under one tag of a delete's walk are: rows deleted with the roots, or rows whose
+/// reference the delete empties.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Meaning {
+    Deleted(ModelRef),
+    Emptied(ModelRef, String),
+}
+
+/// The edges of a delete of `root` rows, from the registry (linear in models times fields per
+/// model reached): every `cascade` reference into a model the delete reaches, followed on, and
+/// every `set_null` one, read one level deep. Tag `i` means `meanings[i]`; the root is tag 0
+/// ([`Reach::ROOT`]). `restrict` references are left to the database, which refuses the delete. A
+/// `ref_many` link row goes with either side, and a deleted row's own note already makes due every
+/// owner that reads through a link (its watch walks back over the link table), so the link tables
+/// add nothing to note.
+fn reach_edges(
+    registry: &Registry,
+    root: ModelRef,
+) -> Result<(Vec<ReachEdge>, Vec<Meaning>), LogicFault> {
+    let mut meanings = vec![Meaning::Deleted(root)];
+    let mut edges = Vec::new();
+    let tag_of = |meanings: &[Meaning], m: ModelRef| {
+        meanings
+            .iter()
+            .position(|x| *x == Meaning::Deleted(m))
+            .and_then(|i| i64::try_from(i).ok())
+    };
+    let mut i = 0;
+    while let Some(Meaning::Deleted(target)) = meanings.get(i).cloned() {
+        let from = i64::try_from(i).map_err(|_| LogicFault::Value {
+            model: String::new(),
+            field: String::new(),
+            message: "more tags than a delete's walk can number".into(),
+        })?;
+        i += 1;
+        for other in registry.models() {
+            for f in other.fields() {
+                let (FieldKind::Ref { on_delete, .. }, Some(column)) = (&f.kind, f.column()) else {
+                    continue;
+                };
+                if f.target != Some(target) {
+                    continue;
+                }
+                let tag = match on_delete {
+                    OnDelete::Restrict => continue,
+                    OnDelete::Cascade => {
+                        if let Some(tag) = tag_of(&meanings, other.handle()) {
+                            tag
+                        } else {
+                            meanings.push(Meaning::Deleted(other.handle()));
+                            next_tag(&meanings)?
+                        }
+                    }
+                    OnDelete::SetNull => {
+                        meanings.push(Meaning::Emptied(other.handle(), f.name.clone()));
+                        next_tag(&meanings)?
+                    }
+                };
+                edges.push(ReachEdge {
+                    from,
+                    table: other.table.clone(),
+                    column: column.clone(),
+                    pick: ident("id")?,
+                    tag,
+                });
+            }
+        }
+        // Emptied tags are never left from: skip past them to the next model reached.
+        while matches!(meanings.get(i), Some(Meaning::Emptied(..))) {
+            i += 1;
+        }
+    }
+    Ok((edges, meanings))
+}
+
+/// The tag of the meaning pushed last.
+fn next_tag(meanings: &[Meaning]) -> Result<i64, LogicFault> {
+    i64::try_from(meanings.len().saturating_sub(1)).map_err(|_| LogicFault::Value {
+        model: String::new(),
+        field: String::new(),
+        message: "more tags than a delete's walk can number".into(),
+    })
 }
 
 #[cfg(test)]

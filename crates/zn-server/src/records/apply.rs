@@ -219,13 +219,14 @@ pub(crate) struct Created {
 impl<'a> Writer<'a> {
     pub fn new(state: &'a AppState, tx: &'a Tx, caller: &'a Caller) -> Self {
         let params = params(caller, SystemTime::now());
-        let effects = Effects::new(
+        let mut effects = Effects::new(
             tx,
             state.registry(),
             state.plan(),
             state.runtime(),
             params.clone(),
         );
+        effects.reach_page(state.cascade_inline());
         Self {
             state,
             tx,

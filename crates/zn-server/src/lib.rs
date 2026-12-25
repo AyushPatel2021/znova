@@ -693,6 +693,7 @@ async fn run(
     state.set_reads(config.reads);
     state.set_idempotency(config.idempotency);
     state.set_audit_body(config.audit.body);
+    state.set_cascade_inline(config.cascade_inline);
     state.set_in_flight(
         inflight::InFlight::new(config.listeners.in_flight()).map_err(|e| {
             StartError::Config(config::ConfigError {

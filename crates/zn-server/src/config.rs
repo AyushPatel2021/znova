@@ -341,6 +341,10 @@ pub struct Config {
     /// handler for may stay due before a lease buries it (`ZN-J820`, docs/decisions.md 2.3
     /// "Leases"); longer than two releases with different kinds ever serve side by side.
     pub jobs_unhandled_grace: Duration,
+    /// `ZN_CASCADE_INLINE` (10,000, or `ZN_LOCK_CAP` when lower; 1 to `ZN_LOCK_CAP`): the rows a
+    /// delete's walk reads and notes per page (`zn_logic::effects::Effects::deleting`); a walk
+    /// reaching more reads further pages, never fewer rows (docs/decisions.md 2.2).
+    pub cascade_inline: u32,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -475,6 +479,7 @@ impl fmt::Debug for Config {
             .field("jobs_payload_bytes", &self.jobs_payload_bytes)
             .field("blocking_threads", &self.blocking_threads)
             .field("jobs_unhandled_grace", &self.jobs_unhandled_grace)
+            .field("cascade_inline", &self.cascade_inline)
             .finish()
     }
 }
@@ -620,6 +625,7 @@ impl Config {
             jobs_payload_bytes: jobs_payload_bytes(&get)?,
             blocking_threads: blocking_threads(&get)?,
             jobs_unhandled_grace: jobs_unhandled_grace(&get)?,
+            cascade_inline: cascade_inline(&get, lock_cap(&get)?)?,
         };
         config.relax_fits()?;
         config.blocking_fits().map(|()| config)
@@ -2376,6 +2382,18 @@ fn jobs_unhandled_grace(get: &impl Fn(&str) -> Option<String>) -> Result<Duratio
         hours(zn_jobs::MAX_UNHANDLED_GRACE),
     )
     .map(|h| Duration::from_secs(h * 3600))
+}
+
+/// `ZN_CASCADE_INLINE`: 1 to `lock_cap` (`ZN_LOCK_CAP`) rows a delete's walk reads per page,
+/// [`zn_logic::effects::REACH_PAGE`] by default, or `lock_cap` when that is lower.
+fn cascade_inline(
+    get: &impl Fn(&str) -> Option<String>,
+    lock_cap: u32,
+) -> Result<u32, ConfigError> {
+    let most = u64::from(lock_cap);
+    let default = u64::from(zn_logic::effects::REACH_PAGE).min(most);
+    let n = number(get, "ZN_CASCADE_INLINE", default, 1, most)?;
+    u32::try_from(n).map_err(|_| err("ZN_CASCADE_INLINE", "too large"))
 }
 
 #[cfg(test)]
@@ -5126,6 +5144,39 @@ mod tests {
                     .as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_UNHANDLED_GRACE_H")),
                 "{value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_delete_walk_page_is_a_setting_within_the_lock_cap() {
+        let page = |vars: &[(&'static str, &'static str)]| {
+            with(vars)
+                .map(|c| c.cascade_inline)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(page(&[]), Ok(zn_logic::effects::REACH_PAGE));
+        assert_eq!(page(&[("ZN_CASCADE_INLINE", "1")]), Ok(1));
+        assert_eq!(page(&[("ZN_CASCADE_INLINE", "10000")]), Ok(10_000));
+        // Up to the lock cap, which bounds it, and its default follows a lower cap.
+        assert_eq!(
+            page(&[("ZN_LOCK_CAP", "20000"), ("ZN_CASCADE_INLINE", "20000")]),
+            Ok(20_000)
+        );
+        assert_eq!(page(&[("ZN_LOCK_CAP", "500")]), Ok(500));
+        for (vars, refused) in [
+            (&[("ZN_CASCADE_INLINE", "0")][..], "0"),
+            (&[("ZN_CASCADE_INLINE", "10001")][..], "10001"),
+            (
+                &[("ZN_LOCK_CAP", "500"), ("ZN_CASCADE_INLINE", "501")][..],
+                "501",
+            ),
+            (&[("ZN_CASCADE_INLINE", "many")][..], "many"),
+        ] {
+            let got = page(vars);
+            assert!(
+                got.as_ref().is_err_and(|e| e.contains("ZN_CASCADE_INLINE")),
+                "{refused}: {got:?}"
             );
         }
     }

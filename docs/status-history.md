@@ -550,3 +550,10 @@ and its plan in `crates/zn-sql/tests/queue_plans.rs` (a page reads in proportion
 proved in `crates/zn-cli/tests/jobs.rs` (pages with their cursor, refusals before any page, held and
 suspended tenants, the page setting at 1 and 1,000, no payload printed); the page default of 500 was
 measured beside 100,000 dead jobs (decisions 2.3 *Limits*).
+
+Hardening, eighth pass (2026-12-25): a delete's walk is one recursive statement over every edge (`zn_sql::query::Reach`,
+`render/reach.rs`), each reached row once (a diamond once, a cycle in the data ends), read capped up to
+`ZN_CASCADE_INLINE` ids and past it page by page from a cursor of the transaction, noted page by page
+(`zn_logic::effects::Effects::deleting`), so no more than a page of ids is held and nothing is left out at any size;
+it was one statement per edge and level with every reached id in memory (decisions 2.2 "On the write path, as built";
+`zn-sql/tests/reach.rs`).
