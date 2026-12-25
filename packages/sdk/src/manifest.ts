@@ -30,6 +30,8 @@ export interface ManifestJson {
   readonly partials?: readonly TemplateFileJson[];
   /** From `patches/<name>.html`, sorted by id, written by the build. */
   readonly patches?: readonly TemplateFileJson[];
+  /** From `views/<name>.vue`, each root's declaration, sorted by id, written by the build (decisions 4.2 part 11). */
+  readonly views?: readonly ViewJson[];
   /** Written by the build from `logic/*.ts`, never by definitions. */
   readonly logic?: LogicJson;
 }
@@ -374,6 +376,40 @@ export interface TemplateFileJson {
   readonly id: string;
   readonly source: string;
 }
+
+/**
+ * A view's root declaration (`views/<name>.vue`, decisions 4.2 part 11.3). Keys in the Rust field order;
+ * the optional keys are written only when the author wrote them.
+ */
+export interface ViewJson {
+  /** `<module>:<file name>`. */
+  readonly id: string;
+  /** The kind the root's tag names (`board`, a module's `mail:timeline`); `zn check` knows which exist. */
+  readonly kind: string;
+  readonly model: string;
+  readonly label?: string;
+  /** The default grouping as the query model's `group_by` takes it; never written empty. */
+  readonly group_by?: readonly GroupTermJson[];
+  readonly page?: number;
+  readonly columns?: number;
+  readonly lanes?: number;
+  readonly lane_page?: number;
+  readonly rows?: number;
+  readonly start?: string;
+  readonly end?: string;
+}
+
+/** A date bucket of a group term. */
+export type BucketJson = "day" | "week" | "month" | "quarter" | "year";
+
+/**
+ * A term of a view's default grouping: a field name for a plain term, else the object with its bucket or
+ * its axis (rows when absent, so only `columns` is written); never an object with neither.
+ */
+export type GroupTermJson =
+  | string
+  | { readonly field: string; readonly bucket: BucketJson; readonly axis?: "columns" }
+  | { readonly field: string; readonly bucket?: BucketJson; readonly axis: "columns" };
 
 export type MailAccept = "anyone" | "known" | "aligned";
 

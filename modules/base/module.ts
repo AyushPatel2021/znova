@@ -5,7 +5,7 @@ import { defineModule } from "@znova/sdk";
 // every module's mail and reports include (partials/).
 export default defineModule({
   name: "base",
-  version: "0.4.2",
+  version: "0.5.0",
   framework: "^0.1",
   label: "Base",
   summary: "Users, roles, companies, currencies, countries, languages and units of measure",
