@@ -3993,9 +3993,13 @@ def test_globs(package_json: str) -> list[re.Pattern]:
     them an unquoted `**`, which sh expands as `*` before Node sees it."""
     try:
         script = json.loads(package_json)["scripts"]["test"]
-        # posix=False keeps a word's quotes, which say whether sh leaves it to Node.
+        # posix=False keeps a word's quotes, which say whether sh leaves it to Node. It also cuts a partly quoted word
+        # in pieces (`"y"*.test.ts`), and a piece read alone is a wider glob than sh runs: each `.ts` word must read the
+        # same once quotes are gone. (Whole word counts differ already on the script's `$(node -p "...")`.)
         raw = [(w, w[:1] in "\"'" and w[-1:] == w[:1]) for w in shlex.split(script, posix=False)]
         words = [(w[1:-1] if quoted else w, quoted) for w, quoted in raw]
+        if [w for w, _ in words if ".ts" in w] != [w for w in shlex.split(script) if ".ts" in w]:
+            return []
         words = [(w, quoted) for w, quoted in words if w.endswith(".ts")]
     except (ValueError, KeyError, TypeError, AttributeError):
         return []
@@ -4086,7 +4090,11 @@ def test_files_self_test() -> None:
         # A script that cannot be read fails closed.
         for text in ("", "{}", json.dumps({"scripts": {"test": "node --test"}}),
                      json.dumps({"scripts": {"test": 'node --test "packages/{sdk}/test/*.test.ts"'}}),
-                     json.dumps({"scripts": {"test": script + " spec/**/*.test.ts"}})):
+                     json.dumps({"scripts": {"test": script + " spec/**/*.test.ts"}}),
+                     # Partly quoted words: cut in two, a quote inside one word, and a quote closing before the end.
+                     json.dumps({"scripts": {"test": script + ' "y".test.ts"z"'}}),
+                     json.dumps({"scripts": {"test": script + ' "y"*.test.ts'}}),
+                     json.dumps({"scripts": {"test": script + ' x"y"*.test.ts'}})):
             errors = found({"package.json": text})
             assert len(errors) == 1 and errors[0].startswith("package.json: cannot read"), (text, errors)
         # The whole run reaches the gate.
@@ -4100,8 +4108,9 @@ def test_files_self_test() -> None:
 # quotient of a vector generator. A tracked Python file that imports it must install a context that traps both
 # Inexact and Rounded: `setcontext(X)`, `with localcontext(X)` or `with localcontext(ctx=X)` where X is such a
 # `Context(...)` (inline or assigned to a plain name), `with localcontext(traps=[...])`, or
-# `getcontext().traps[...] = True` for both; nothing may set one of those two traps to False. An install inside a
-# function counts only when something in the file calls that name. Reachability by name is an approximation, and
+# `getcontext().traps[...] = True` for both. Nothing may drop them again: a `traps[...] = False`, a `clear_traps()`, or
+# any other `setcontext` or `localcontext` whose context does not trap both (a bare `localcontext()` too: what it copies
+# is not known here) is refused at its own line. An install inside a function counts only when something in the file calls that name. Reachability by name is an approximation, and
 # nothing here proves every computation runs under the context: a generator's `Fraction` check stays the backstop.
 DECIMAL_CONTEXT = ("imports `decimal` but installs no context that traps Inexact and Rounded, so it rounds to 28 "
                    "digits silently: setcontext(Context(prec=..., traps=[InvalidOperation, Inexact, Rounded])) "
@@ -4110,23 +4119,40 @@ DECIMAL_CONTEXT_ALLOWED = {
     "tools/upgrade_gate.py": "only builds Decimals from text and compares them, both exact in any context",
 }
 DECIMAL_TRAPS = {"Inexact", "Rounded"}
-DECIMAL_UNTRAPPED = "turns the Inexact or Rounded trap off, so `decimal` can round without a word"
+DECIMAL_UNTRAPPED = ("turns off or leaves out the Inexact or Rounded trap, so `decimal` can round without a word: use a "
+                     "context that traps both")
 
 
 def last_name(node: ast.AST) -> str:
     return node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
 
 
-def sets_decimal_traps(tree: ast.Module) -> bool:
-    def trapping_call(node: ast.AST, name: str) -> bool:
-        return isinstance(node, ast.Call) and last_name(node.func) == name and any(
-            k.arg == "traps" and isinstance(k.value, (ast.List, ast.Tuple, ast.Set))
-            and DECIMAL_TRAPS <= {last_name(e) for e in k.value.elts} for k in node.keywords)
+def trapping_call(node: ast.AST, name: str) -> bool:
+    """Whether `node` calls `name` with a literal `traps=` holding both."""
+    return isinstance(node, ast.Call) and last_name(node.func) == name and any(
+        k.arg == "traps" and isinstance(k.value, (ast.List, ast.Tuple, ast.Set))
+        and DECIMAL_TRAPS <= {last_name(e) for e in k.value.elts} for k in node.keywords)
 
+
+def trapping_names(nodes: list[ast.AST]) -> set[str]:
+    """The plain names assigned a `Context` that traps both."""
+    return {t.id for n in nodes if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None
+            and trapping_call(n.value, "Context")
+            for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)}
+
+
+def trapping_context(args: list[ast.expr], named: set[str]) -> bool:
+    return bool(args) and (trapping_call(args[0], "Context")
+                           or (isinstance(args[0], ast.Name) and args[0].id in named))
+
+
+def local_args(call: ast.Call) -> list[ast.expr]:
+    return call.args or [k.value for k in call.keywords if k.arg == "ctx"]
+
+
+def sets_decimal_traps(tree: ast.Module) -> bool:
     nodes = list(ast.walk(tree))
-    named = {t.id for n in nodes if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None
-             and trapping_call(n.value, "Context")
-             for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)}
+    named = trapping_names(nodes)
     called = {last_name(n.func) for n in nodes if isinstance(n, ast.Call)}
 
     def reached(node: ast.AST):
@@ -4137,20 +4163,15 @@ def sets_decimal_traps(tree: ast.Module) -> bool:
             yield child
             yield from reached(child)
 
-    def trapping(args: list[ast.expr]) -> bool:
-        return bool(args) and (trapping_call(args[0], "Context")
-                               or (isinstance(args[0], ast.Name) and args[0].id in named))
-
     flags = set()
     for n in reached(tree):
-        if isinstance(n, ast.Call) and last_name(n.func) == "setcontext" and trapping(n.args):
+        if isinstance(n, ast.Call) and last_name(n.func) == "setcontext" and trapping_context(n.args, named):
             return True
         if isinstance(n, (ast.With, ast.AsyncWith)):
             for item in n.items:
                 e = item.context_expr
                 if isinstance(e, ast.Call) and last_name(e.func) == "localcontext" and (
-                        trapping(e.args or [k.value for k in e.keywords if k.arg == "ctx"])
-                        or trapping_call(e, "localcontext")):
+                        trapping_context(local_args(e), named) or trapping_call(e, "localcontext")):
                     return True
         if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and n.value.value is True:
             for t in n.targets:
@@ -4161,11 +4182,28 @@ def sets_decimal_traps(tree: ast.Module) -> bool:
 
 
 def untraps_decimal(tree: ast.Module) -> list[int]:
-    """The lines that set `<context>.traps[Inexact or Rounded]` to a false constant."""
-    return [n.lineno for n in ast.walk(tree)
-            if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and not n.value.value
-            and any(isinstance(t, ast.Subscript) and last_name(t.value) == "traps"
-                    and last_name(t.slice) in DECIMAL_TRAPS for t in n.targets)]
+    """The lines that drop or leave out one of the two traps, whether or not anything calls them."""
+    nodes = list(ast.walk(tree))
+    named = trapping_names(nodes)
+
+    def drops(n: ast.AST) -> bool:
+        if isinstance(n, ast.Assign):
+            return isinstance(n.value, ast.Constant) and not n.value.value and any(
+                isinstance(t, ast.Subscript) and last_name(t.value) == "traps" and last_name(t.slice) in DECIMAL_TRAPS
+                for t in n.targets)
+        if not isinstance(n, ast.Call):
+            return False
+        called = last_name(n.func)
+        if called == "setcontext":
+            return not trapping_context(n.args, named)
+        if called == "localcontext":
+            # A `traps=` here replaces the context's own.
+            if any(k.arg == "traps" for k in n.keywords):
+                return not trapping_call(n, "localcontext")
+            return not trapping_context(local_args(n), named)
+        return called == "clear_traps"
+
+    return sorted(n.lineno for n in nodes if drops(n))
 
 
 def check_decimal_context(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
@@ -4233,6 +4271,13 @@ def decimal_context_self_test() -> None:
         "off.py": head + "EXACT = Context(traps=[Inexact, Rounded])\nsetcontext(EXACT)\nEXACT.traps[Inexact] = False\n",
         "offcurrent.py": head + "from decimal import getcontext\nsetcontext(Context(traps=[Inexact, Rounded]))\n"
                          "getcontext().traps[Rounded] = False\n",
+        # Each installs a trapping context on line 3, then drops it on line 4.
+        **{f"drop_{name}.py": head + "EXACT = Context(traps=[Inexact, Rounded])\nsetcontext(EXACT)\n" + last
+           for name, last in (("set", "setcontext(Context(prec=9))\n"),
+                              ("local", "with localcontext() as c:\n    pass\n"),
+                              ("override", "with localcontext(EXACT, traps=[Inexact]):\n    pass\n"),
+                              ("clear", "EXACT.clear_traps()\n"),
+                              ("uncalled", "def f(): setcontext(Context())\n"))},
     }
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -4242,7 +4287,9 @@ def decimal_context_self_test() -> None:
         git("add", *good, *bad, cwd=root)
         files = git("ls-files", cwd=root).splitlines()
         found = check_decimal_context(files, root, {})
-        assert sorted(e.partition(":")[0] for e in found) == sorted(bad), found
+        assert {e.partition(":")[0] for e in found} == set(bad), found
+        for name in ("drop_set.py", "drop_local.py", "drop_override.py", "drop_clear.py", "drop_uncalled.py"):
+            assert [e for e in found if e.startswith(name)] == [f"{name}:4: {DECIMAL_UNTRAPPED}"], (name, found)
         assert any(e.startswith("nested.py:2: ") for e in found), found
         assert f"off.py:4: {DECIMAL_UNTRAPPED}" in found and f"offcurrent.py:4: {DECIMAL_UNTRAPPED}" in found, found
         ghost = check_decimal_context([*files, "ghost.py"], root, {})

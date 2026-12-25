@@ -1606,12 +1606,15 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `with localcontext` of such a `Context`, or `getcontext().traps[...] = True` for both), since the default one
   keeps 28 digits and rounds silently. Defining the context without installing it fails, as does installing it in a
   function nothing in the file calls by name, setting either trap to False, or a file that does not parse or cannot
-  be read. Reachability by name is an approximation and nothing proves every computation runs under the context, so
-  a generator's `Fraction` check stays the backstop. `DECIMAL_CONTEXT_ALLOWED` names a file that needs none, with its reason; a stale entry fails.
+  be read. So do, at their own line, a `clear_traps()` and any other `setcontext` or `localcontext` whose context does
+  not trap both, a bare `localcontext()` among them. Reachability by name is an approximation and nothing proves every
+  computation runs under the context, so a generator's `Fraction` check stays the backstop. `DECIMAL_CONTEXT_ALLOWED`
+  names a file that needs none, with its reason; a stale entry fails.
 - Test files (`check_test_files`, #630), reading the index: every tracked `*.test.ts` matches a glob of the
   `test` script in `package.json`, read from there (`zn test` reads `lib/`, `models/` and `logic/` of a module,
   all within those globs), and every `modules/*/lib/*.ts` but a test or a `.d.ts` has `<name>.test.ts` beside
-  it; a file nested under `lib/` is refused. A script whose globs cannot be read, or with an unquoted `**`, fails.
+  it; a file nested under `lib/` is refused. A script whose globs cannot be read, with an unquoted `**` or with a
+  partly quoted word, fails.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
