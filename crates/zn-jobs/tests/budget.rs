@@ -297,3 +297,32 @@ async fn a_failed_job_is_released_in_one_round_trip() -> common::Result {
     .check("a visit with one failed job", sent)?;
     Ok(())
 }
+
+/// A handler that asks to wait (`Failure::Later`, #703) costs what a failed job does: its
+/// transaction rolled back, then its release (the wait, guarded by the lease token) in one wave.
+#[tokio::test]
+async fn a_waiting_job_is_released_in_one_round_trip_as_a_failed_one() -> common::Result {
+    let t = database().await?;
+    let wait = Recorder::new(Act::Later(Duration::from_secs(60)));
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", wait),
+        vec![],
+        quick(),
+    )?;
+    // Warm the statement caches with a wait of the same kind; that job is due a minute later, so
+    // the measured pass takes only the new one.
+    add(t.db(), 1).await?;
+    worker.pass(T1).await?;
+    add(t.db(), 1).await?;
+    let (pass, sent) = measure(worker.pass(T1)).await;
+    let outcomes = pass?.outcomes;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].1, zn_jobs::Outcome::Later);
+    Budget {
+        statements: IDLE.statements + PER_FAILED_JOB.statements,
+        round_trips: IDLE.round_trips + PER_FAILED_JOB.round_trips,
+    }
+    .check("a visit with one waiting job", sent)?;
+    Ok(())
+}

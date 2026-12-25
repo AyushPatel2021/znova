@@ -161,8 +161,8 @@ pub enum Outcome {
     /// The handler panicked, or the queue could not be written: the lease runs out and the job is
     /// leased again (or buried on its last attempt).
     Abandoned,
-    /// An effect job recorded its outcomes and waits ([`crate::Finish::Later`]): `ready` again
-    /// later, the attempt not counted.
+    /// An effect job recorded its outcomes and waits ([`crate::Finish::Later`]), or a handler asked
+    /// to wait ([`Failure::Later`]): `ready` again later, the attempt not counted.
     Later,
 }
 
@@ -752,7 +752,8 @@ impl Worker {
     }
 
     /// Releases a failed job in a new transaction: retried while attempts remain and the failure
-    /// allows it, else buried. The log line carries the error's code and digest, never its text
+    /// allows it, else buried; a handler that asked to wait ([`Failure::Later`]) is released by
+    /// [`Worker::release_later`]. The log line carries the error's code and digest, never its text
     /// (module text may hold anything the logic wrote).
     pub(crate) async fn release(
         &self,
@@ -760,9 +761,14 @@ impl Worker {
         row: &Leased,
         failure: &Failure,
     ) -> Result<Outcome, DbError> {
-        let message = match failure {
-            Failure::Retry(m) | Failure::Never(m) if m.starts_with("ZN-J") => clipped(m),
-            Failure::Retry(m) | Failure::Never(m) => clipped(&format!("{}: {m}", code::FAILED)),
+        let cause = match failure {
+            Failure::Retry(m) | Failure::Never(m) => m.as_str(),
+            Failure::Later(wait) => return self.release_later(tenant, row, *wait).await,
+        };
+        let message = if cause.starts_with("ZN-J") {
+            clipped(cause)
+        } else {
+            clipped(&format!("{}: {cause}", code::FAILED))
         };
         let retry = matches!(failure, Failure::Retry(_)) && row.attempts < row.max_attempts;
         let how = if retry {
@@ -775,9 +781,6 @@ impl Worker {
             Release::Bury { error: &message }
         };
         let released = self.release_write(tenant, row, &how).await?;
-        let cause = match failure {
-            Failure::Retry(m) | Failure::Never(m) => m.as_str(),
-        };
         tracing::info!(
             job = row.id,
             kind = %row.kind,
@@ -1103,6 +1106,54 @@ impl Worker {
         };
         self.inner.metrics.depth(read.as_ref().ok(), cap);
         read
+    }
+
+    // ── a handler's wait | #703 ──
+
+    /// Releases a job whose handler asked to wait ([`Failure::Later`]; its transaction is rolled
+    /// back) in a new transaction, one round trip as a retry's: `ready` again `wait` after the
+    /// database's now, at least [`crate::MIN_LATER`], the attempt its lease took given back and its
+    /// last error kept (`zn_sql::queue::later`). A wait above [`crate::MAX_LATER`] is a handler bug:
+    /// `ZN-J713`, and the job is buried. A lease no longer the job's changes nothing.
+    async fn release_later(
+        &self,
+        tenant: TenantId,
+        row: &Leased,
+        wait: Duration,
+    ) -> Result<Outcome, DbError> {
+        let delay = match crate::effect::later_delay(wait) {
+            Ok(delay) => delay,
+            Err(why) => {
+                tracing::warn!(
+                code = code::EFFECT_MISUSE,
+                job = row.id,
+                kind = %row.kind,
+                "a job handler asked for too long a wait; the job is buried"
+                );
+                let released = self
+                    .release_write(tenant, row, &Release::Bury { error: &why })
+                    .await?;
+                return Ok(if released {
+                    Outcome::Buried
+                } else {
+                    Outcome::LeaseLost
+                });
+            }
+        };
+        let released = self
+            .release_write(tenant, row, &Release::Later { delay })
+            .await?;
+        tracing::info!(
+            job = row.id,
+            kind = %row.kind,
+            wait_s = delay.as_secs_f64(),
+            "job waits"
+        );
+        Ok(if released {
+            Outcome::Later
+        } else {
+            Outcome::LeaseLost
+        })
     }
 }
 

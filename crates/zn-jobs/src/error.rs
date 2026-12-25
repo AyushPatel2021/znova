@@ -36,8 +36,9 @@ pub mod code {
     pub const SCAN: &str = "ZN-J720";
     /// The due page or the visit bound is outside its range: the worker does not start.
     pub const POLL: &str = "ZN-J721";
-    /// An effect handler or its registration broke the contract (a `Finish::Later` beyond
-    /// `MAX_LATER`, a caller-carrying kind outside `zn.*` or without the host's principal reader).
+    /// A handler or its registration broke the contract (a `Finish::Later` or a `Failure::Later`
+    /// beyond `MAX_LATER`, a caller-carrying kind outside `zn.*` or without the host's principal
+    /// reader).
     pub const EFFECT_MISUSE: &str = "ZN-J713";
     /// An effect job's record transaction failed after its perform: the units it performed run again
     /// (at least once, with the same effect keys).

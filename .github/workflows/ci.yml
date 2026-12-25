@@ -557,9 +557,9 @@ jobs:
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
-    # 31: 25 for the steps (room for a cold cache) and 6 for two checkouts; a hung valgrind run still frees the
-    # runner soon. A timeout on a cache-miss run is re-run, never shortened.
-    timeout-minutes: 31
+    # 35: 29 for the steps (room for a cold cache and three valgrind install tries) and 6 for two checkouts; a
+    # hung valgrind run still frees the runner soon. A timeout on a cache-miss run is re-run, never shortened.
+    timeout-minutes: 35
     permissions:
       contents: read
     steps:
@@ -596,8 +596,9 @@ jobs:
           # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).
           restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-perf-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
       - name: valgrind (Ubuntu package, a CI tool never linked or shipped)
-        # Usually 18 s, once 536 s on a slow mirror (#532): each apt call is bounded and the pair is tried twice.
-        timeout-minutes: 8
+        # Usually 18 s, once 536 s on a slow mirror (#532): each apt call is bounded and the pair is tried three
+        # times with a longer wait each time (it has hung once, exit 124). The same step is in bench-measure.yml.
+        timeout-minutes: 12
         # CI-7: the exact version, since the instruction counts of the bench gate depend on it. This is the
         # version in noble's release pocket, which never changes for the life of ubuntu-24.04; moving to
         # another runner image or valgrind is a deliberate change that re-measures tools/bench-baselines.json.
@@ -614,8 +615,14 @@ jobs:
           install_valgrind() {
             sudo timeout 90 apt-get update -q && sudo timeout 120 apt-get install -y -q --no-install-recommends valgrind=1:3.22.0-0ubuntu3
           }
-          # A call stopped half way leaves dpkg to be finished first.
-          install_valgrind || { echo "valgrind: failed or hung, one more try"; sudo dpkg --configure -a; install_valgrind; }
+          for try in 1 2 3; do
+            if install_valgrind; then break; fi
+            if [ "$try" = 3 ]; then echo "valgrind: three tries failed or hung"; exit 1; fi
+            echo "valgrind: try $try failed or hung, one more after a wait"
+            sleep $((try * 20))
+            # A call stopped half way leaves dpkg to be finished first.
+            sudo dpkg --configure -a
+          done
       - run: python3 tools/bench.py --self-test
       - run: cargo fetch --locked
       - run: python3 tools/bench.py check
