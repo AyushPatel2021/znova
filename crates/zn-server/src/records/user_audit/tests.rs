@@ -116,7 +116,7 @@ fn a_write_for_an_operator_names_it_and_no_actor_whatever_its_path() {
 #[test]
 fn a_disable_is_followed_by_its_session_revoke_and_names_the_user_once() {
     let mut a = UserAudits::new(Some(3)).via("action");
-    assert!(a.disabled().is_empty());
+    assert_eq!(a.disabled(), Vec::<i64>::new());
     a.active("base:user", 5, false, true);
     a.created("base:user", 6, false, &[]);
     assert!(
