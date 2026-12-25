@@ -251,7 +251,7 @@ impl<'a> Writer<'a> {
     ///
     /// # Errors
     /// `403 ZN-A630` a user record created by a caller who does not administer the account
-    /// ([`Writer::account_gate`]), write errors mapped onto the values, logic failures.
+    /// ([`account_gate`]), write errors mapped onto the values, logic failures.
     pub async fn create(
         &mut self,
         model: &Model,
@@ -260,8 +260,7 @@ impl<'a> Writer<'a> {
         if drafts.is_empty() {
             return Ok(Vec::new());
         }
-        self.account_gate(model, None)?;
-        self.touched.insert(model.id.clone());
+        self.entering(model, None)?;
         let mut rows: Vec<NewRow> = Vec::with_capacity(drafts.len());
         for draft in &drafts {
             let mut row = NewRow {
@@ -365,7 +364,7 @@ impl<'a> Writer<'a> {
     /// bumps it, sets `updated_at` and `updated_by`.
     ///
     /// # Errors
-    /// `403 ZN-A630` a change only an account administrator makes ([`Writer::account_gate`]),
+    /// `403 ZN-A630` a change only an account administrator makes ([`account_gate`]),
     /// `ZN-H406` not in scope, `ZN-H415` version, `ZN-A517` a principal's login taken, write errors.
     pub async fn update(
         &mut self,
@@ -375,8 +374,7 @@ impl<'a> Writer<'a> {
         version: Option<i64>,
         changes: Changes<'_>,
     ) -> Result<(), ApiError> {
-        self.account_gate(model, Some(&changes))?;
-        self.touched.insert(model.id.clone());
+        self.entering(model, Some(&changes))?;
         let active = self.active_written(model, &changes);
         let Some((current, was_active)) = self.current(model, scope, id, active.as_ref()).await?
         else {
@@ -476,15 +474,14 @@ impl<'a> Writer<'a> {
     ///
     /// # Errors
     /// `403 ZN-A630` a user record deleted by a caller who does not administer the account
-    /// ([`Writer::account_gate`]), `ZN-H417` still referenced, the guard's answer, database errors.
+    /// ([`account_gate`]), `ZN-H417` still referenced, the guard's answer, database errors.
     pub async fn delete(
         &mut self,
         model: &Model,
         scope: &Scope,
         id: i64,
     ) -> Result<bool, ApiError> {
-        self.account_gate(model, None)?;
-        self.touched.insert(model.id.clone());
+        self.entering(model, None)?;
         let rows = self.guarded(model, scope, id);
         if !self.matches(model, rows.clone(), id).await? {
             return match self.refusal(model, scope, id).await? {
@@ -1797,9 +1794,12 @@ impl Writer<'_> {
         std::mem::take(&mut self.touched)
     }
 
-    /// [`account_gate`] for this writer's caller.
-    fn account_gate(&self, model: &Model, changes: Option<&Changes<'_>>) -> Result<(), ApiError> {
-        account_gate(self.state, self.caller, model, changes)
+    /// The start of every create, update and delete of `model`: [`account_gate`] for this
+    /// writer's caller, then `model` noted as touched ([`Writer::touched`]).
+    fn entering(&mut self, model: &Model, changes: Option<&Changes<'_>>) -> Result<(), ApiError> {
+        account_gate(self.state, self.caller, model, changes)?;
+        self.touched.insert(model.id.clone());
+        Ok(())
     }
 }
 
