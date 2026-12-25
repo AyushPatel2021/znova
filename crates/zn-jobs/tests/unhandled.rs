@@ -141,8 +141,8 @@ async fn a_lease_buries_at_most_its_page_of_each_state_and_the_next_continues() 
 
 // ── the indexes over the release before them ──
 
-/// `jobs-0004-lease-kinds` over the release before it with data: only it is pending, it builds two
-/// valid indexes beside the jobs already there, a lease then leases and buries as before, and a
+/// `jobs-0004-lease-kinds` over the release before it with data: only it and the steps after it are
+/// pending, it builds two valid indexes beside the jobs already there, a lease then leases and buries as before, and a
 /// second run finds nothing to apply.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_lease_kind_indexes_upgrade_a_queue_of_the_previous_release() -> common::Result {
@@ -150,8 +150,11 @@ async fn the_lease_kind_indexes_upgrade_a_queue_of_the_previous_release() -> com
     let t = zn_testkit::TestDb::new("jobs", common::SETUP).await?;
     let role = zn_sql::ddl::AppRole::new(zn_sql::Ident::new("zn_app")?)?;
     let list = zn_jobs::framework_migrations(&role)?;
-    let (newest, previous) = list.split_last().ok_or("no migrations")?;
-    assert_eq!(newest.id, "jobs-0004-lease-kinds");
+    let at = list
+        .iter()
+        .position(|x| x.id == "jobs-0004-lease-kinds")
+        .ok_or("no jobs-0004-lease-kinds")?;
+    let (previous, from) = list.split_at(at);
     let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
     m.lock().await?;
     m.ensure_ledger().await?;
@@ -178,8 +181,8 @@ async fn the_lease_kind_indexes_upgrade_a_queue_of_the_previous_release() -> com
     let now = pending(m.applied().await?);
     assert_eq!(
         now.iter().map(|x| x.id).collect::<Vec<_>>(),
-        [newest.id],
-        "only the new step is pending"
+        from.iter().map(|x| x.id).collect::<Vec<_>>(),
+        "only this step and the ones after it are pending"
     );
     for migration in now {
         m.apply(migration).await?;

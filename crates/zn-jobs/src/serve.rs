@@ -446,8 +446,10 @@ impl Worker {
     /// After a visit of `d`: skipped for one poll when it was listed with due jobs and leased,
     /// buried and enqueued nothing (every due job is of a kind this worker does not run, or held by
     /// another worker), which would otherwise visit it again on every round a job's end starts (the
-    /// review of 2026-12-25b measured 10 a second); else no longer skipped. A job enqueued for it
-    /// meanwhile waits at most that poll, as after a lost wake-up.
+    /// review of 2026-12-25b measured 10 a second); else no longer skipped. Never skipped after a
+    /// visit short of effect slots ([`Visit::starved`]): its effect jobs may wait only for a slot,
+    /// and the round a freed slot starts must lease them. A job enqueued for it meanwhile waits at
+    /// most that poll, as after a lost wake-up.
     fn mark_barren(&self, d: &DueTenant, visit: &Visit) {
         let found = !visit.jobs.is_empty()
             || !visit.effects.is_empty()
@@ -455,7 +457,7 @@ impl Worker {
             || visit.unhandled > 0
             || !visit.ticked.enqueued.is_empty();
         let mut barren = self.barren();
-        if d.ready > 0 && !found {
+        if d.ready > 0 && !found && !visit.starved {
             barren.insert(d.tenant, Instant::now() + self.inner.config.poll);
         } else {
             barren.remove(&d.tenant);

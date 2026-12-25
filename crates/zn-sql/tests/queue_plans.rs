@@ -417,22 +417,7 @@ async fn loaded(owner: &Admin, insert: &str) -> Result {
 /// crash or a rolling deploy leaves them), 50,000 ready jobs of three such kinds due one minute to two
 /// hours ago, and 10 ready `work` jobs, vacuumed.
 async fn foreign() -> Result<(TestDb, Client)> {
-    let t = TestDb::new("sqlplan", "SELECT 1").await?;
-    let app = AppRole::new(id(
-        &std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned())
-    ))?;
-    let across_role = AppRole::new(id(DEFAULT_ACROSS_ROLE))?;
-    let m = Migrator::connect(t.owner_url(), 2000).await?;
-    m.lock().await?;
-    m.ensure_ledger().await?;
-    m.apply(&FrameworkMigration {
-        id: "jobs-0001-queue",
-        ops: zn_sql::queue::tables(&app)?,
-    })
-    .await?;
-    let owner = Admin::connect(t.owner_url()).await?;
-    loaded(
-        &owner,
+    queue_with(
         "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, run_at, \
          lease_until, lease_token) \
          SELECT 1, 'gone:' || (g % 5), '{}', 5, 1, 'running', now() - interval '2 hours', \
@@ -443,26 +428,7 @@ async fn foreign() -> Result<(TestDb, Client)> {
          INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
          SELECT 1, 'work', '{}', 5, now() - interval '1 second' FROM generate_series(1, 10)",
     )
-    .await?;
-    for (id, ops) in [
-        ("jobs-0002-lease", zn_sql::queue::lease_indexes()?),
-        (
-            "jobs-0004-lease-kinds",
-            zn_sql::queue::lease_kind_indexes()?,
-        ),
-    ] {
-        m.apply(&FrameworkMigration { id, ops }).await?;
-    }
-    for entry in across::framework_migrations(&app, &across_role)? {
-        m.apply(&entry).await?;
-    }
-    m.unlock().await?;
-    owner.script("VACUUM (ANALYZE) zn_job").await?;
-    let (client, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    Ok((t, client))
+    .await
 }
 
 /// [`bound`] with the burial of jobs without a handler on: `known` the worker's kinds, a grace of
@@ -535,5 +501,147 @@ async fn a_backlog_of_kinds_no_worker_runs_never_slows_a_lease() -> Result {
         unhandled_count(&c, &unhandled(0, known, 3600, 100)).await?,
         0
     );
+    Ok(())
+}
+
+/// A database with the queue (`jobs-0001-queue`, `jobs-0002-lease`, `jobs-0004-lease-kinds`) and
+/// `sql-0001-across`, as the server's start applies them, holding what `insert` loads, vacuumed.
+async fn queue_with(insert: &str) -> Result<(TestDb, Client)> {
+    let t = TestDb::new("sqlplan", "SELECT 1").await?;
+    let app = AppRole::new(id(
+        &std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned())
+    ))?;
+    let across_role = AppRole::new(id(DEFAULT_ACROSS_ROLE))?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0001-queue",
+        ops: zn_sql::queue::tables(&app)?,
+    })
+    .await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    loaded(&owner, insert).await?;
+    for (id, ops) in [
+        ("jobs-0002-lease", zn_sql::queue::lease_indexes()?),
+        (
+            "jobs-0004-lease-kinds",
+            zn_sql::queue::lease_kind_indexes()?,
+        ),
+    ] {
+        m.apply(&FrameworkMigration { id, ops }).await?;
+    }
+    for entry in across::framework_migrations(&app, &across_role)? {
+        m.apply(&entry).await?;
+    }
+    m.unlock().await?;
+    owner.script("VACUUM (ANALYZE) zn_job").await?;
+    let (client, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok((t, client))
+}
+
+/// The worker's kinds in the busy fixture: `busy:0` to `busy:199`, as a JSON array.
+fn busy_kinds() -> String {
+    let kinds: Vec<String> = (0..200).map(|k| format!("\"busy:{k}\"")).collect();
+    format!("[{}]", kinds.join(","))
+}
+
+/// Whether the plan entered `zn_job__kind_lease__ix`, the expired branch's index: some scan of it
+/// that is not marked `never executed`.
+fn expired_branch_ran(plan: &str) -> bool {
+    plan.lines()
+        .any(|l| l.contains("using zn_job__kind_lease__ix") && !l.contains("never executed"))
+}
+
+#[tokio::test]
+async fn a_busy_tenant_pays_for_its_kinds_only_once_a_lease_ran_out() -> Result {
+    // 2,000 live leases over 200 kinds the worker runs, nothing expired (rv659's case).
+    let (_t, c) = queue_with(
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, run_at, \
+         lease_until, lease_token) \
+         SELECT 1, 'busy:' || (g % 200), '{}', 5, 1, 'running', now() - interval '1 minute', \
+         now() + interval '1 hour', 'live' FROM generate_series(1, 2000) AS g",
+    )
+    .await?;
+    let kinds = busy_kinds();
+    let lease = unhandled(10, &kinds, 3600, 100);
+    buffers(&c, &lease).await?;
+    let (_, plan) = buffers(&c, &lease).await?;
+    // The running walk stops at its gate, one descent of the running jobs' `lease_until` index: it
+    // walked 200 kinds on every lease before (406 buffers).
+    let sk = cte_buffers(&plan, "sk")?;
+    assert!(
+        sk < 10,
+        "the running kinds' walk read {sk} buffers:\n{plan}"
+    );
+    // And the expired branch never enters its index: it probed each of the 200 kinds before.
+    assert!(!expired_branch_ran(&plan), "{plan}");
+    // One lease that ran out opens both: its job is leased again.
+    c.batch_execute(
+        "UPDATE zn_job SET lease_until = now() - interval '1 minute' \
+         WHERE id = (SELECT min(id) FROM zn_job)",
+    )
+    .await?;
+    let (_, plan) = buffers(&c, &lease).await?;
+    assert!(expired_branch_ran(&plan), "{plan}");
+    assert!(cte_buffers(&plan, "sk")? > sk, "{plan}");
+    c.batch_execute("BEGIN").await?;
+    c.execute(
+        &format!("SELECT set_config('{TENANT_SETTING}', '1', true)"),
+        &[],
+    )
+    .await?;
+    let rows = c.query(&lease, &[]).await;
+    c.batch_execute("ROLLBACK").await?;
+    let leased = rows?
+        .iter()
+        .filter(|r| r.get::<_, Option<i64>>(1).is_some())
+        .count();
+    assert_eq!(leased, 1, "the job whose lease ran out");
+    Ok(())
+}
+
+/// Runs `sql` (a bound [`LEASE`]) in tenant 1's transaction and commits: its unhandled count.
+async fn unhandled_committed(c: &Client, sql: &str) -> Result<i64> {
+    c.batch_execute("BEGIN").await?;
+    c.execute(
+        &format!("SELECT set_config('{TENANT_SETTING}', '1', true)"),
+        &[],
+    )
+    .await?;
+    let rows = c.query(sql, &[]).await;
+    c.batch_execute(if rows.is_ok() { "COMMIT" } else { "ROLLBACK" })
+        .await?;
+    let rows = rows?;
+    let first = rows.first().ok_or("the lease answered no row")?;
+    Ok(first.get(11))
+}
+
+#[tokio::test]
+async fn the_kind_walk_reaches_the_kinds_past_its_bound_once_the_first_are_buried() -> Result {
+    // Three kinds no worker runs, one ready job each, two hours past their time.
+    let (_t, c) = queue_with(
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+         SELECT 1, 'old:' || k, '{}', 5, now() - interval '2 hours' \
+         FROM unnest(ARRAY['a', 'b', 'c']) AS k",
+    )
+    .await?;
+    // A walk of two kinds ($10): the first lease buries the jobs of `old:a` and `old:b`, the next
+    // one reaches `old:c`, and then nothing is left.
+    let lease = unhandled(0, r#"["work"]"#, 3600, 100).replace("1000::int8", "2::int8");
+    assert!(!lease.contains("1000::int8"), "{lease}");
+    assert_eq!(unhandled_committed(&c, &lease).await?, 2);
+    assert_eq!(unhandled_committed(&c, &lease).await?, 1);
+    assert_eq!(unhandled_committed(&c, &lease).await?, 0);
+    let left = c
+        .query_one(
+            "SELECT count(*) FROM zn_job WHERE state = 'dead' AND last_error LIKE 'ZN-J820:%'",
+            &[],
+        )
+        .await?;
+    assert_eq!(left.get::<_, i64>(0), 3);
     Ok(())
 }

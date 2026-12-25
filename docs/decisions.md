@@ -862,8 +862,9 @@ only wake a worker sooner.
   concurrently): the burial reads `zn_job__last_attempt__ix (tenant_id, lease_until) WHERE state =
   'running' AND attempts >= max_attempts`, and the expired branch of each candidate set is one
   `LATERAL` range per kind of `zn_job__kind_lease__ix (tenant_id, kind, lease_until) WHERE state =
-  'running' AND attempts < max_attempts`, run only when the tenant has a running job with attempts left
-  at all (one descent), so neither walks rows it never takes: before, both filtered `attempts` and
+  'running' AND attempts < max_attempts`, run only when the tenant holds a lease that ran out (one
+  descent of `zn_job__running__ix (tenant_id, lease_until) WHERE state = 'running'`, the check the due
+  listing's lease half makes), so neither walks rows it never takes: before, both filtered `attempts` and
   `kind` after the running jobs' `lease_until` index, and a backlog of expired jobs (a crash, a rolling
   deploy, kinds this worker does not run) slowed every lease of its tenant. This reverses the earlier
   choice (2026-12-24) to leave that walk while a backlog drains: a backlog of kinds no worker here runs
@@ -874,10 +875,21 @@ only wake a worker sooner.
   40,000 last attempts of a known kind with a burial page of 100, 60 ms and 82,597 before, 4.7 ms and
   2,484 after (the page itself); a tenant without a backlog, 1.3 to 1.6 ms and 180 to 213 buffers
   before, 2.0 to 2.3 ms and 222 to 305 after (the walks below, about ten buffers, and noise on a shared
-  machine). The cost: a lease writes one index entry more (`zn_job__kind_lease__ix`; a row enters the
+  machine). A busy tenant (rv659: 2,000 live leases over 200 kinds the worker runs, nothing expired):
+  1.34 ms and 623 buffers before #598; 4.9 ms and 1,434 with this change's first version, whose
+  running-kind walk (406 buffers: it feeds a data-modifying CTE, so it always ran to its end) and
+  expired probes (one per kind) ran whenever the tenant had a running job; 1.9 ms and 626 with the gate
+  on an expired lease (the plan's own nodes 0.74 against 0.84 ms; the rest is the executor's start of
+  the larger statement). With one lease run out the walk and the probes run (5.2 ms, 1,474 buffers;
+  1.8 ms and 647 before #598), only while a lease is expired, which a live worker's leases never are.
+  The gate is read in the statement, not passed from the due listing through `DueTenant`: the same one
+  descent, current rather than as old as the listing, for every visit path (a pass, a wake), and no
+  change to the reviewed cross-tenant function (7.1). The cost: a lease writes one index entry more (`zn_job__kind_lease__ix`; a row enters the
   last-attempt index only when leased for its last attempt). Plan gate: `crates/zn-sql/tests/queue_plans.rs`
   (100,000 due jobs of kinds no worker runs: a lease of ten reads in proportion to them; 200,000 last
-  attempts: the candidates read under 100 buffers). *Kinds no worker runs* (#598): a job of a kind
+  attempts: the candidates read under 100 buffers; the busy tenant above: the running walk reads under
+  10 buffers and the expired branch never enters its index until a lease runs out). *Kinds no worker
+  runs* (#598): a job of a kind
   none of the worker's handlers runs was never leased or buried, so its tenant stayed in the due listing
   for ever and was visited on every round (1,809 leases in 3 minutes). The lease now also buries, with
   `ZN-J820`, the jobs of a kind outside every kind the worker knows (all its handlers, whatever the
@@ -887,21 +899,34 @@ only wake a worker sooner.
   is the burial's above); at most `ZN_JOBS_BURY_PAGE` of each state per lease, found by walking the
   tenant's distinct ready and running kinds (one descent each, at most the known kinds plus
   `zn_sql::queue::KIND_WALK`, 1,000, a constant: it only defers kinds past it to later leases, which
-  reach them once the first are buried), the ready walk only when the tenant's oldest ready job is past
-  the grace. The grace is a setting because it must exceed the time two releases with different kinds
+  reach them once the first are buried; tested with a walk of two), the ready walk only when the
+  tenant's oldest ready job is past the grace, the running walk only when a lease ran out. The grace
+  counts from the job's time, never from when a worker that runs its kind was last seen, so it rests
+  on an invariant: every worker of one release runs the same kinds (its handlers are the release's,
+  whatever the tenant). A fleet where only some workers run a kind (a mixed fleet, a worker started
+  with a subset) must set the grace above that kind's longest backlog, or its jobs are buried while
+  they wait for those workers. The grace is a setting because it must exceed the time two releases with different kinds
   serve side by side (a rolling deploy is minutes; a newer release's kinds are unknown to the older
   workers meanwhile), and an operator running a mixed fleet longer raises it. Buried rather than parked:
   parking moves `run_at` and so delays the job for the workers that do run its kind (a newer release),
-  and a parked row comes back for ever; a buried one sits in the dead letter list for 30 days.
-  `zn_jobs_unhandled_total` counts them. Until the grace ends, the worker skips a listed tenant whose
+  and a parked row comes back for ever; a buried one keeps its payload and its idempotency key in the
+  dead letter list for `ZN_JOBS_KEEP_DEAD_H` (720 hours, 30 days, by default), so enqueueing the same
+  keyed job again adds nothing meanwhile; an admin action that requeues a dead job is #660.
+  `zn_jobs_unhandled_total` counts them, and the `ZN-J820` log line names the tenant, the count and
+  the first 10 of their kinds by name (`zn_sql::queue::UNHANDLED_NAMES`, bounded however many kinds). Until the grace ends, the worker skips a listed tenant whose
   last visit (less than a poll ago) leased, buried and enqueued nothing although listed with due jobs
   (`serve.rs`, `zn_jobs_visits_skipped_total`), so the rounds a job's end starts no longer visit it
   again and again: one visit per poll at most, and a job enqueued for it meanwhile waits that poll at
-  most, as after a lost wake-up; a tenant with a due schedule is always visited (7.1's invariant). The
+  most, as after a lost wake-up; a tenant with a due schedule is always visited (7.1's invariant), and
+  so is one whose last visit got fewer effect slots than it wanted (at its effect share, or the pool
+  full; `Visit::starved`, rv659): its empty lease says nothing about its jobs, and the round a freed
+  slot starts must lease them. The
   due listing itself is unchanged: it cannot know which kinds the other workers run, and listing a
   tenant costs one descent. Tested: `crates/zn-jobs/tests/unhandled.rs` (the grace, both states, a
   suspended tenant, the page, the upgrade over the previous release) and `tests/barren.rs` (twenty rounds
-  after the first visit send no statement; a due schedule is still ticked). Before both (2026-12-06: as
+  after the first visit send no statement; a due schedule is still ticked; a visit that finds work
+  clears the skip; a tenant short of an effect slot is never skipped, so its next effect job is leased
+  on the round its first one's end starts), `tests/logs.rs` (the line names the kinds). Before both (2026-12-06: as
   `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)` a plan that ran the subquery
   again per row skipped the rows the statement had just updated and leased more than `n`, a CI flake in
   `deadline.rs`); each lease counts an attempt, sets `lease_until` from the database clock (no clock

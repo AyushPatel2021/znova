@@ -313,6 +313,10 @@ pub(crate) struct Visit {
     pub(crate) deadline: Instant,
     /// Jobs buried because no worker ran their kind within the grace.
     pub(crate) unhandled: u64,
+    /// It got fewer effect slots than it wanted (the tenant at its effect share, or the pool full):
+    /// an empty lease then says nothing about the tenant's jobs, so the loop never skips it. Also
+    /// set when the lease did not finish in time.
+    pub(crate) starved: bool,
 }
 
 impl Worker {
@@ -504,6 +508,7 @@ impl Worker {
             .saturating_add(fired)
             .min(self.inner.effects_per_tenant);
         let mut effect_slots = self.take_effects(tenant, admit, wanted);
+        let short = effect_slots.len() < usize::try_from(wanted).unwrap_or(usize::MAX);
         // Before the transaction starts: the database counts the lease from that start.
         let started = Instant::now();
         let (kinds, effect_kinds) = self.leased_kinds(admit);
@@ -547,25 +552,18 @@ impl Worker {
                 bound_ms = u64::try_from(config.visit.as_millis()).unwrap_or(u64::MAX),
                 "a tenant's lease did not finish in time; moving on"
             );
-            return Ok(Visit {
-                ticked,
-                tick_error,
-                expired: 0,
-                jobs: Vec::new(),
-                effects: Vec::new(),
-                deadline: started,
-                unhandled: 0,
-            });
+            return Ok(Visit::timed_out(ticked, tick_error, started));
         };
         let (tx, leased) = found?;
         tx.commit().await?;
         let queue::Leases {
             expired,
             unhandled,
+            unhandled_kinds,
             jobs: leased,
             effects,
         } = leased;
-        self.buried(tenant, expired, unhandled);
+        self.buried(tenant, expired, unhandled, &unhandled_kinds);
         slots.truncate(leased.len());
         effect_slots.truncate(effects.len());
         Ok(Visit {
@@ -576,6 +574,7 @@ impl Worker {
             effects: effects.into_iter().zip(effect_slots).collect(),
             deadline: started + config.lease.saturating_sub(config.margin()),
             unhandled,
+            starved: short && !effect_kinds.is_empty(),
         })
     }
 
@@ -1284,8 +1283,10 @@ impl Worker {
     }
 
     /// Counts what a lease of `tenant` buried: `expired` last attempts whose lease ran out, and
-    /// `unhandled` jobs of a kind no worker ran within the grace, logged with `ZN-J820`.
-    fn buried(&self, tenant: TenantId, expired: u64, unhandled: u64) {
+    /// `unhandled` jobs of a kind no worker ran within the grace, logged with `ZN-J820` and the
+    /// first [`queue::UNHANDLED_NAMES`] of their kinds (`kinds`, by name; module-declared names,
+    /// never user data).
+    fn buried(&self, tenant: TenantId, expired: u64, unhandled: u64, kinds: &[String]) {
         self.inner.metrics.expired(expired);
         self.inner.metrics.unhandled(unhandled);
         if unhandled > 0 {
@@ -1293,8 +1294,26 @@ impl Worker {
                 code = code::UNHANDLED,
                 tenant = tenant.0,
                 jobs = unhandled,
+                kinds = %kinds.join(", "),
                 "jobs of a kind no worker ran within the grace were buried"
             );
+        }
+    }
+}
+
+impl Visit {
+    /// A visit whose lease did not finish in time: nothing leased or buried, and never a reason to
+    /// skip the tenant ([`Visit::starved`]).
+    fn timed_out(ticked: Ticked, tick_error: Option<JobsError>, started: Instant) -> Self {
+        Self {
+            ticked,
+            tick_error,
+            expired: 0,
+            jobs: Vec::new(),
+            effects: Vec::new(),
+            deadline: started,
+            unhandled: 0,
+            starved: true,
         }
     }
 }
