@@ -197,10 +197,10 @@ export function readGenerators(value: unknown, module: string, models: ReadonlyS
     if (JSON.stringify(json) !== JSON.stringify(raw)) bad(what, `is not in the form ${call}(...) writes`, "export what generator(...) or extendGenerator(...) returned");
     const own = id.slice(0, id.indexOf(":")) === module;
     if (kind === "generator" && !(own && models.has(id))) {
-      bad(what, own ? `${module} defines no model ${id} (a file module.ts disables defines nothing)` : `${id} is a model of another module`, own ? "give recipes for a model of models/" : `give recipes for the fields ${module} adds with extendGenerator(...) in ${generatorFile({ kind: "extend_generator", json })}`);
+      bad(what, own ? `${module} defines no model ${id} (a file module.ts disables defines nothing)` : `${id} is a model of another module`, own ? `give recipes for a model of models/, or move ${generatorFile({ kind: "generator", json })} out while its model file is disabled` : `give recipes for the fields ${module} adds with extendGenerator(...) in ${generatorFile({ kind: "extend_generator", json })}`);
     }
     if (kind === "extend_generator" && (own || !extended.has(id))) {
-      bad(what, own ? `${id} is a model of ${module} itself` : `${module} does not extend ${id}`, own ? `use generator(...) in ${generatorFile({ kind: "generator", json })}` : `extend ${id} in models/${id.replace(":", "_")}.ts first`);
+      bad(what, own ? `${id} is a model of ${module} itself` : `${module} does not extend ${id} (a file module.ts disables extends nothing)`, own ? `use generator(...) in ${generatorFile({ kind: "generator", json })}` : `extend ${id} in models/${id.replace(":", "_")}.ts first, or move ${generatorFile({ kind: "extend_generator", json })} out while that file is disabled`);
     }
     const file = generatorFile({ kind, json });
     if (byFile.has(file)) bad(what, `is reported twice for ${file}`, "export one definition per generators/ file");

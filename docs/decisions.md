@@ -21788,8 +21788,10 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
     files; a `generator` of a model the module does not define (another module's, or one a disabled model file
     defines) and an `extendGenerator` of a model it does not extend are `ZN-E509`. Reason: the file name says which
     model a recipe is for, so an extending module's patch is found without reading every file, and a recipe can
-    never name fields the module has no say over. `disabled` stays `models/` and `logic/`: generators run only
-    on dev databases, so switching one off while debugging buys nothing.
+    never name fields the module has no say over. A generator of a model or extension whose file is disabled is
+    refused like any enabled definition that refers to it (`ZN-M042`'s rule), and the message says to move the
+    generator out while debugging; `disabled` stays `models/` and `logic/`, since naming `generators/` there changes
+    the manifest's `disabled` contract (zn-engine's `DISABLED_FOLDERS`), a shared change left for when it is needed.
   - *The parent checks again.* The sandbox reports the definitions beside the template, never inside it, so the
     manifest and its hash do not change; `zn-build` reads them back with `readGenerators` (`generator.ts`), every
     entry checked as `generator(...)` checks it and required in exactly the form that writes, and every file of the
