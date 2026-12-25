@@ -6532,7 +6532,11 @@ by part 10. Nothing here is built.
   (256 MiB, 64 to 4096), and a deadline per file, `ZN_BUILD_VIEW_MS` (10 s, 100 ms to 1 h); a parse not done in
   time is stopped and the file is `ZN-E519`. Reason: the file's bytes bound its size, not the parser's time or
   memory; rule 18 asks a timeout of every such boundary. The parent waits on a shared counter, so the build stays
-  synchronous; one worker serves the build, and a new one starts after a stop. The build cache's tool hash
+  synchronous; one worker serves the build, and a new one starts after a stop. As built, the worker starts with an
+  empty environment (rule 11), the build stops it when it ends (`closeViewParser`), so an in-process caller keeps no
+  thread, and a worker that cannot load Vue says so at once, a plain internal error, never a refusal of the view. A
+  worker past its heap ends without an answer, so the deadline bounds that case too: a test refuses a file whose tree
+  needs more than 48 MiB under a 20 MiB heap, the same file parsing under the default. The build cache's tool hash
   adds the `package.json` hash and real path of every package of the parser's resolved closure (the ten above),
   as it does for TypeScript, so a new version of any of them (a lockfile bump of `entities`, which decodes the
   template's entities, included) rebuilds every module. As built, the closure is walked at run time from
@@ -6569,7 +6573,9 @@ by part 10. Nothing here is built.
   also refuses a plain attribute whose name starts with `^`, `.`, `:`, `@`, `#` or `v-`, which Vue's runtime may
   still read as a binding (the form Vue reads as text under `v-pre`, and the runtime's `^` prefix); the guard adds
   `^` and `.` to its `on` and innerHTML patterns, refuses a `^` attribute and `v-pre` in `modules/` and `spec/`,
-  takes a line form whose `=` is on the next line, and reads a `<template>` block that is indented.
+  takes a line form whose `=` is on the next line, and reads a `<template>` block that is indented. As built
+  (hardening of the refused attribute forms): the build and the guard also refuse a plain `innerHTML` or `outerHTML`
+  attribute (any case, with `-`) and an `outerHTML` binding.
 
 **11.2 The root.**
 

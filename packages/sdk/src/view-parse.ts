@@ -12,7 +12,8 @@
 // file with a heap limit (`ZN_BUILD_VIEW_HEAP_MB`) and a deadline per file (`ZN_BUILD_VIEW_MS`): the
 // parent waits for the answer on a shared counter, and a worker that has not answered in time is stopped
 // and the file refused (`why: "time"`). One worker serves every view of a build; a new one starts after a
-// stop or for another heap limit.
+// stop or for another heap limit, and the build stops it when it ends (`closeViewParser`). The worker starts
+// with an empty environment, and one that cannot load Vue says so at once, a plain error of ours.
 
 import { createRequire } from "node:module";
 import { performance } from "node:perf_hooks";
@@ -156,6 +157,8 @@ function parserFor(caps: ViewParseCaps): Parser {
     transferList: [port2],
     resourceLimits: { maxOldGenerationSizeMb: caps.heapMb },
     execArgv: [],
+    // The parse reads none of the environment (rule 11): the worker starts with an empty one.
+    env: {},
   });
   // A worker past its heap ends with an error event; the parent learns it from the missing answer.
   worker.on("error", () => undefined);
@@ -165,6 +168,12 @@ function parserFor(caps: ViewParseCaps): Parser {
   if (!answered(parser, caps.ms)) {
     stop(parser);
     throw new ViewParseError("time", 1, `the view parser did not start within ${caps.ms} ms and ${caps.heapMb} MiB`);
+  }
+  // A worker that could not load the compiler says so before its signal: a failure of ours, never the view's.
+  const failed = receiveMessageOnPort(parser.port)?.message as Answer | undefined;
+  if (failed !== undefined) {
+    stop(parser);
+    throw new Error(`the view parser did not start: ${failed.ok ? "an answer before any request" : failed.message}`);
   }
   return parser;
 }
@@ -194,13 +203,20 @@ function stop(parser: Parser): void {
   );
 }
 
-/** The worker's side: load the compiler, say ready, then answer each request in turn. */
+/** The worker's side: load the compiler, say ready (or why it could not load), then answer each request in turn. */
 function serve(signal: Int32Array, port: MessagePort): void {
-  const vue = compiler();
   const raise = (): void => {
     Atomics.add(signal, 0, 1);
     Atomics.notify(signal, 0);
   };
+  let vue: typeof Vue;
+  try {
+    vue = compiler();
+  } catch (error) {
+    port.postMessage({ ok: false, why: undefined, line: 1, message: error instanceof Error ? error.message : String(error) } satisfies Answer);
+    raise();
+    return;
+  }
   port.on("message", (value) => {
     const { text, bounds } = value as Request;
     let answer: Answer;
@@ -266,3 +282,18 @@ function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewN
 
 const data = workerData as { readonly role?: unknown; readonly signal?: unknown; readonly port?: unknown } | null | undefined;
 if (!isMainThread && data?.role === ROLE && data.signal instanceof Int32Array && data.port instanceof MessagePort) serve(data.signal, data.port);
+
+// ── closing | decisions 4.2 part 11.1 ──
+
+/**
+ * Stops the idle worker, if one runs, and waits for its thread to end, so an in-process caller keeps no
+ * thread after a build (`buildMany` calls it when the build ends). True when a worker was stopped.
+ */
+export async function closeViewParser(): Promise<boolean> {
+  const parser = running;
+  if (parser === undefined) return false;
+  running = undefined;
+  parser.port.close();
+  await parser.worker.terminate();
+  return true;
+}

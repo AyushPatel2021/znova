@@ -32,7 +32,7 @@ import { GENERATORS_FILE, readGenerators } from "./generator.ts";
 import { requireMailFiles } from "./mail-files.ts";
 import { requireReportFiles, withTemplateFiles } from "./template-files.ts";
 import { withViews } from "./view-files.ts";
-import type { ViewParseCaps } from "./view-parse.ts";
+import { closeViewParser, type ViewParseCaps } from "./view-parse.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
@@ -519,6 +519,8 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
     return results;
   } finally {
     for (const reported of reports.values()) removeCopy(reported.copy);
+    // The view parser's worker, if a view started one, ends with the build: an in-process caller keeps no thread.
+    await closeViewParser();
   }
 }
 

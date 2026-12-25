@@ -8,11 +8,13 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
 import type { ManifestJson, ViewJson } from "../src/manifest.ts";
 import { toolsHash, viewParserClosure } from "../src/stamp.ts";
 import { VIEW_HEAP_MB, VIEW_MS } from "../src/settings.ts";
 import { groupBy, viewCaps, viewFolder, viewOf, withViews } from "../src/view-files.ts";
+import { closeViewParser, ViewParseError } from "../src/view-parse.ts";
 import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS } from "../src/view-limits.ts";
 import { build, MODULE_TS, readJson, SPEC, withScratch, writeModule } from "./helpers.ts";
 
@@ -177,7 +179,7 @@ test("a file holds one <template> with no attribute, at most one <script setup l
 
 // ── Rule 3 ──
 
-test("the template refuses what the guard refuses, and bindings that could set an on key or innerHTML", async () => {
+test("the template refuses what the guard refuses, and bindings that could set an on key, innerHTML or outerHTML", async () => {
   const at = (child: string): string => VIEW(`<list-view model="crm:lead">\n    ${child}\n  </list-view>`);
   // Accepted: Vue events and named bindings, a style binding, a slot.
   const fine = '<field name="name" @click="open" v-on:keydown="go" :label="title" v-bind:help="text" .value="v" :style="s" />';
@@ -188,10 +190,19 @@ test("the template refuses what the guard refuses, and bindings that could set a
     ['<p STYLE="color: red" />', /a style attribute/],
     ['<b onclick="go()" />', /an onclick attribute/],
     ['<b onClick="go()" />', /an onClick attribute/],
-    ['<b :innerHTML="x" />', /an innerHTML binding/],
-    ['<b v-bind:inner-html="x" />', /an innerHTML binding/],
-    ['<b .innerHTML="x" />', /an innerHTML binding/],
-    ['<b :innerhtml.camel="x" />', /an innerHTML binding/],
+    ['<b :innerHTML="x" />', /an innerHTML or outerHTML binding/],
+    ['<b v-bind:inner-html="x" />', /an innerHTML or outerHTML binding/],
+    ['<b .innerHTML="x" />', /an innerHTML or outerHTML binding/],
+    ['<b :innerhtml.camel="x" />', /an innerHTML or outerHTML binding/],
+    ['<b :outerHTML="x" />', /:outerHTML, an innerHTML or outerHTML binding/],
+    ['<b .outer-html="x" />', /an innerHTML or outerHTML binding/],
+    // The hardening of the refused attribute forms: a plain attribute of the same names, any case, any '-'.
+    ['<b innerHTML="x" />', /the plain attribute innerHTML, an innerHTML or outerHTML attribute/],
+    ['<b outerHTML="x" />', /the plain attribute outerHTML, an innerHTML or outerHTML attribute/],
+    ['<b inner-html="x" />', /the plain attribute inner-html, an innerHTML or outerHTML attribute/],
+    ['<b INNERHTML="x" />', /the plain attribute INNERHTML/],
+    ['<b OUTER-HTML="x" />', /the plain attribute OUTER-HTML/],
+    ['<b i-nner-h-t-m-l />', /the plain attribute i-nner-h-t-m-l/],
     ['<b :onclick="h" />', /:onclick, a binding of an on key/],
     ['<b v-bind:onClick="h" />', /v-bind:onClick, a binding of an on key/],
     ['<b .onclick="h" />', /\.onclick, a binding of an on key/],
@@ -364,6 +375,7 @@ test("a build writes the views, leaves a disabled one out and refuses a disabled
       { id: "crm:lead_list", kind: "list", model: "crm:lead" },
     ]);
     assert.deepEqual((readJson(built.manifestPath) as ManifestJson).views, built.manifest.views, "written as returned");
+    assert.equal(await closeViewParser(), false, "the build stopped the view parser's worker when it ended");
     writeModule(root, { "module.ts": module(["views/lead_board.vue"]) });
     const off = await build({ dir: root });
     assert.deepEqual(off.manifest.module.disabled, ["views/lead_board.vue"]);
@@ -483,5 +495,51 @@ test("the view parse settings come from the environment, and a value out of rang
     for (const [name, option] of [["ZN_BUILD_VIEW_MS", { viewMs: 99 }], ["ZN_BUILD_VIEW_HEAP_MB", { viewHeapMb: 63 }]] as const) {
       await assert.rejects(() => build({ dir: root, ...option }), new RegExp(`ZN-M122: ${name} is`), name);
     }
+  });
+});
+
+test("closeViewParser stops the idle worker and waits for it, and a later view starts a new one", async () => {
+  await withScratch(async (dir) => {
+    writeModule(dir, { "views/lead_list.vue": VIEW('<list-view model="crm:lead" />') });
+    assert.equal(viewOf(dir, "crm", "lead_list").kind, "list");
+    assert.equal(await closeViewParser(), true, "the worker the view started");
+    assert.equal(await closeViewParser(), false, "none is left");
+    assert.equal(viewOf(dir, "crm", "lead_list").kind, "list");
+    assert.equal(await closeViewParser(), true);
+  });
+});
+
+test("a worker that cannot load Vue fails at once with a plain error, never a refusal of the view", async () => {
+  await withScratch(async (dir) => {
+    // A copy of the parser where no node_modules is above it: its worker's load of Vue fails.
+    const copy = join(dir, "view-parse.ts");
+    writeFileSync(copy, readFileSync(join(import.meta.dirname, "../src/view-parse.ts")));
+    writeFileSync(join(dir, "package.json"), '{"type":"module"}\n');
+    const isolated = (await import(pathToFileURL(copy).href)) as typeof import("../src/view-parse.ts");
+    // A deadline this test never waits out: the failure comes from the worker's message, not the deadline.
+    const caps = { ms: 30_000, heapMb: VIEW_HEAP_MB.fallback };
+    assert.throws(
+      () => isolated.parseView(VIEW('<list-view model="crm:lead" />'), { nodes: MAX_VIEW_NODES, depth: MAX_VIEW_DEPTH }, caps),
+      (e: unknown) => {
+        assert.ok(e instanceof Error && !(e instanceof isolated.ViewParseError) && !(e instanceof ViewParseError), String(e));
+        assert.match(e.message, /^the view parser did not start: .*@vue\/compiler-dom/s);
+        return true;
+      },
+    );
+    assert.equal(await isolated.closeViewParser(), false, "the failed worker was stopped");
+  });
+});
+
+test("a parse past ZN_BUILD_VIEW_HEAP_MB is refused with ZN-E519, and the same file parses under a larger heap", async () => {
+  // About 120 thousand attributes in 240 KiB: Vue's tree of them needs more than 48 MiB, its load less than 10.
+  const big = VIEW(`<list-view model="crm:lead"><b${" a".repeat(120 * 1024)} /></list-view>`);
+  await withScratch(async (dir) => {
+    writeModule(dir, { "views/lead_list.vue": big, "views/lead_form.vue": VIEW('<form-view model="crm:lead" />') });
+    // Under the default heap the parse finishes and Vue's own refusal (the repeated attribute) is the answer.
+    assert.throws(() => viewOf(dir, "crm", "lead_list"), /ZN-E519: views\/lead_list\.vue:2: Duplicate attribute/);
+    // Under 20 MiB the worker runs out of heap: the parent gets no answer and refuses the file at its deadline.
+    assert.throws(() => viewOf(dir, "crm", "lead_list", { ms: 3000, heapMb: 20 }), /ZN-E519: views\/lead_list\.vue:1: the parse did not finish within 3000 ms and 20 MiB/);
+    assert.equal(viewOf(dir, "crm", "lead_form").kind, "form", "a new worker serves the next view");
+    await closeViewParser();
   });
 });

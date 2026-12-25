@@ -12,8 +12,8 @@
 #      The pattern lives encoded in config/banned-terms.b64 so the repo never contains the words.
 #   2. No .tsx, .jsx or .svelte files. Views and components are Vue single files (.vue,
 #      owner 2026-11-25); large scripts and styles move to sibling .ts/.css files. In .vue files no v-html,
-#      innerHTML binding, style="" or on* attribute, no binding of an on* key (`:onclick`, `v-bind:onClick`,
-#      `.onclick`), and in module views (modules/ and spec/) no v-bind with no argument or a dynamic one
+#      innerHTML or outerHTML binding, style="" or on* attribute, no plain innerHTML or outerHTML attribute, no
+#      binding of an on* key (`:onclick`, `v-bind:onClick`, `.onclick`), and in module views (modules/ and spec/) no v-bind with no argument or a dynamic one
 #      (decisions 4.2 part 11.1).
 #   3. No embedded repositories or submodules (an accidental `git add` of a nested checkout).
 #   4. No secret-shaped text in any file in the index or in a commit message (CLAUDE.md rule 11): a PEM private
@@ -56,7 +56,8 @@ SECRETS+="|\\b[a-z][a-z0-9+.-]*://[^\\s/:@\"'\`<>]*:(?!$SECRET_FAKE)[^\\s/@\"'\`
 # a bare binding); a text line inside the template that starts like one is refused too. The `on` forms (with the
 # runtime's `^` and `.` prefixes too) apply to every .vue file; the spread, the dynamic argument, a `^` attribute and
 # v-pre (under which a binding's form is a plain attribute) to modules/ and spec/ only, where module views live
-# (core components forward props with v-bind="forwarded").
+# (core components forward props with v-bind="forwarded"). A plain innerHTML or outerHTML attribute (MARKUP, any
+# case, `inner-html` too) applies to every .vue file, in a tag or on its own line like the `on` forms.
 TAG_ON='(?i)<[a-z][^>]*\s(:|v-bind:|\.|\^)on[a-z]'
 LINE_ON='(?i)^\s*(:|v-bind:|\.|\^)on[a-z][\w-]*\s*(=|$)'
 TAG_SPREAD='(?i)<[a-z][^>]*\sv-bind\s*='
@@ -65,6 +66,8 @@ TAG_DYNAMIC='(?i)<[a-z][^>]*\s(:|v-bind:)\['
 LINE_DYNAMIC='(?i)^\s*(:|v-bind:)\['
 TAG_PLAIN='(?i)<[a-z][^>]*\s(\^[\w-]|v-pre\b)'
 LINE_PLAIN='(?i)^\s*(\^[\w-]|v-pre\b)'
+TAG_MARKUP='(?i)<[a-z][^>]*\s(inner|outer)-?html(?![\w-])'
+LINE_MARKUP='(?i)^\s*(inner|outer)-?html\s*(=|$)'
 VIEW_PATHS=('modules/*.vue' 'spec/*.vue')
 # The line numbers of a .vue file (on stdin) inside its top-level <template> block, the opening and closing lines
 # included, the block's tag indented or not; nested <template> elements are counted so the block ends at its own
@@ -183,22 +186,22 @@ check_index() {
   # inside a tag that opens on the same line (`<b onclick = go()>`); script code such as `const style = 1`
   # or `let online=true` passes. An unquoted value on a continuation line of a tag is not seen.
   local rc=0
-  hits="$(git grep --cached -P -n -I -e '\bv-html\b' -e '(?i)(:|v-bind:|\.|\^)inner-?html\b' \
+  hits="$(git grep --cached -P -n -I -e '\bv-html\b' -e '(?i)(:|v-bind:|\.|\^)(inner|outer)-?html\b' \
     -e '(?i)(^|\s)\^?(style|on[a-z]+)\s*=\s*["'"'"']' \
     -e '(?i)<[a-z][^>]*\s\^?(style|on[a-z]+)\s*=\s*[^\s"'"'"'=>]' -- '*.vue' | cut -d: -f1,2)" || rc=$?
   [ "$rc" -le 1 ] || report "the .vue attribute check could not run (git grep exit $rc)"
-  [ -z "$hits" ] || report ".vue files may not use v-html, innerHTML bindings, style=\"\" or on* attributes, also behind a ^ (CLAUDE.md rule 3):"$'\n'"$hits"
+  [ -z "$hits" ] || report ".vue files may not use v-html, innerHTML or outerHTML bindings, style=\"\" or on* attributes, also behind a ^ (CLAUDE.md rule 3):"$'\n'"$hits"
 
   # Each grep on its own, so one that cannot run is named and never reads as clean.
   local tagged lined inside
   rc=0
-  tagged="$(git grep --cached -P -n -I -e "$TAG_ON" -- '*.vue' | cut -d: -f1,2)" || rc=$?
+  tagged="$(git grep --cached -P -n -I -e "$TAG_ON" -e "$TAG_MARKUP" -- '*.vue' | cut -d: -f1,2)" || rc=$?
   [ "$rc" -le 1 ] || report "the .vue binding check could not run (git grep exit $rc)"
   rc=0
   tagged+=$'\n'"$(git grep --cached -P -n -I -e "$TAG_SPREAD" -e "$TAG_DYNAMIC" -e "$TAG_PLAIN" -- "${VIEW_PATHS[@]}" | cut -d: -f1,2)" || rc=$?
   [ "$rc" -le 1 ] || report "the .vue binding check could not run (git grep exit $rc)"
   rc=0
-  lined="$(git grep --cached -P -n -I -e "$LINE_ON" -- '*.vue' | cut -d: -f1,2)" || rc=$?
+  lined="$(git grep --cached -P -n -I -e "$LINE_ON" -e "$LINE_MARKUP" -- '*.vue' | cut -d: -f1,2)" || rc=$?
   [ "$rc" -le 1 ] || report "the .vue binding check could not run (git grep exit $rc)"
   rc=0
   lined+=$'\n'"$(git grep --cached -P -n -I -e "$LINE_SPREAD" -e "$LINE_DYNAMIC" -e "$LINE_PLAIN" -- "${VIEW_PATHS[@]}" | cut -d: -f1,2)" || rc=$?
@@ -207,7 +210,7 @@ check_index() {
   inside="$(template_hits "$(sort -t: -k1,1 -k2,2n <<<"$lined")")" || rc=$?
   [ "$rc" = 0 ] || report "the .vue binding check could not read a file's template (exit $rc)"
   hits="$(printf '%s\n%s\n' "$tagged" "$inside" | grep -v '^$' | sort -u -t: -k1,1 -k2,2n)" || true
-  [ -z "$hits" ] || report ".vue files may not bind an on* key, and module views (modules/, spec/) may not use v-bind with no argument or with a dynamic argument, a ^ attribute or v-pre (decisions 4.2 part 11.1):"$'\n'"$hits"
+  [ -z "$hits" ] || report ".vue files may not bind an on* key or hold a plain innerHTML or outerHTML attribute, and module views (modules/, spec/) may not use v-bind with no argument or with a dynamic argument, a ^ attribute or v-pre (decisions 4.2 part 11.1):"$'\n'"$hits"
 
   hits="$(git ls-files -s | awk '$1 == "160000" {print $4}')"
   [ -z "$hits" ] || report "embedded repositories are not allowed (git rm --cached them):"$'\n'"$hits"
@@ -264,6 +267,14 @@ self_test() {
   printf '<template><b :innerHTML="x"/></template>\n' > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "an innerHTML binding"
   printf '<template><b .innerHTML="x"/></template>\n' > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "an innerHTML binding with ."
   printf '<template><b ^inner-html="x"/></template>\n' > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "an innerHTML attribute with ^"
+  printf '<template><b :outerHTML="x"/></template>\n' > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "an outerHTML binding"
+  # The hardening of the refused attribute forms: a plain innerHTML or outerHTML attribute, in a tag or on its own line.
+  for form in 'innerHTML="x"' 'outerHTML="x"' 'inner-html="x"' 'INNERHTML="x"' 'Outer-Html' 'innerHTML = "x"'; do
+    printf '<template><b class="a" %s/></template>\n' "$form" > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "a plain attribute in a tag: $form"
+    printf '<template>\n  <b\n    %s\n  />\n</template>\n' "$form" > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "a plain attribute on its own line: $form"
+  done
+  printf '<template>\n  <b\n    innerHTML\n    ="x"\n  />\n</template>\n' > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "a plain innerHTML attribute with its = on the next line"
+  printf '<template>\n  <p class="inner">innerHTML-like text</p>\n  <b data-innerhtml="x" inner="y" innerhtmlx="z" outer-html-z="1"/>\n  <b\n    innerhtmlx="z"\n    outer-html-z\n  />\n</template>\n<script setup lang="ts">\nlet innerHTML = "";\nconst outerHTML = 1;\ninnerHTML = "a";\n</script>\n' > "$tmp/G.vue"; git -C "$tmp" add .; expect 0 "text, a data- attribute and script names like innerHTML pass"
   printf '<template><b ^style="color: red"/></template>\n' > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "a style attribute with ^"
   printf '<template><b\n^onclick="x()"\n/></template>\n' > "$tmp/G.vue"; git -C "$tmp" add .; expect 1 "an on* attribute with ^ at the start of a line"
   printf '<template><p style=color:red /></template>\n' > "$tmp/H.vue"; git -C "$tmp" add .; expect 1 "an unquoted style attribute"

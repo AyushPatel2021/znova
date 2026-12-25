@@ -39,6 +39,8 @@ const TERM = /^([a-z][a-z0-9]*(?:_[a-z0-9]+)*)(?::(day|week|month|quarter|year))
 type Bucket = NonNullable<Exclude<GroupTermJson, string>["bucket"]>;
 /** A size: a decimal integer with no sign and no leading zero; its range is checked after. */
 const SIZE = /^[1-9][0-9]{0,4}$/;
+/** The keys that set an element's markup, lowercased and without `-`: refused as a plain attribute and as a binding. */
+const MARKUP_KEYS: ReadonlySet<string> = new Set(["innerhtml", "outerhtml"]);
 /** The kind keys that are sizes, as written on the root and as the manifest names them. */
 const SIZES: Readonly<Record<string, "page" | "columns" | "lanes" | "lane_page" | "rows">> = { page: "page", columns: "columns", lanes: "lanes", "lane-page": "lane_page", rows: "rows" };
 /** Every attribute a root may hold, each at most once. */
@@ -204,8 +206,9 @@ function rootOf(file: string, nodes: readonly ViewNode[]): ViewElement {
 
 /**
  * Refuses, with ZN-E519 and the line, what `tools/guard.sh` refuses in the repository's own `.vue` files, the
- * bindings that could set an `on` key or `innerHTML` at run time, and a plain attribute named with a binding's
- * prefix (`^`, `.`, `:`, `@`, `#`, `v-`), which the runtime may still read as a binding.
+ * bindings that could set an `on` key, `innerHTML` or `outerHTML` at run time, a plain attribute named with a
+ * binding's prefix (`^`, `.`, `:`, `@`, `#`, `v-`), which the runtime may still read as a binding, and a plain
+ * `innerHTML` or `outerHTML` attribute (any case, with any `-`).
  */
 function refuseForms(file: string, element: ViewElement): void {
   const no = (line: number, what: string, fix: string): never => refuse(`${file}:${line}: ${what}, which rule 3 refuses`, fix, CODES.view);
@@ -215,13 +218,14 @@ function refuseForms(file: string, element: ViewElement): void {
     if (/^([\^.:@#]|v-)/i.test(a.name)) return no(a.line, `the plain attribute ${a.name}, named with a binding's prefix`, "write plain attributes without a prefix, and bindings and listeners outside v-pre");
     if (a.name.toLowerCase() === "style") return no(a.line, "a style attribute", "style through the view's <style scoped> or .css file, with tokens");
     if (/^on[a-z]/i.test(a.name)) return no(a.line, `an ${a.name} attribute`, listener);
+    if (MARKUP_KEYS.has(a.name.toLowerCase().replaceAll("-", ""))) return no(a.line, `the plain attribute ${a.name}, an innerHTML or outerHTML attribute`, "show the value with a field or a component");
   }
   for (const d of element.directives) {
     if (d.name === "html") return no(d.line, "v-html", "show the value with a field or a component");
     if (d.name !== "bind") continue;
     if (d.argument === undefined) return no(d.line, `${d.raw} with no argument`, "bind each attribute by name, e.g. :label");
     if (d.dynamic) return no(d.line, `${d.raw}, a binding with a dynamic argument`, "bind each attribute by name, e.g. :label");
-    if (d.argument.toLowerCase().replaceAll("-", "") === "innerhtml") return no(d.line, `${d.raw}, an innerHTML binding`, "show the value with a field or a component");
+    if (MARKUP_KEYS.has(d.argument.toLowerCase().replaceAll("-", ""))) return no(d.line, `${d.raw}, an innerHTML or outerHTML binding`, "show the value with a field or a component");
     if (/^on[a-z]/i.test(d.argument)) return no(d.line, `${d.raw}, a binding of an on key`, listener);
   }
   for (const child of element.children) if (child.kind === "element") refuseForms(file, child);

@@ -1605,16 +1605,20 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   unless the password is a placeholder (`p`, `pw`, `pass`, `secret`,
   `x...`, `*...`, `{...}`, `$VAR`, `%s`) or the host is reserved (`example`, `example.com`, `.net`, `.org`,
   `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
-  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes (`v-html`, an innerHTML
-  binding with `:`, `v-bind:`, `.` or `^`, and `style` or an `on` attribute, also behind the runtime's `^`) are caught
-  quoted (after whitespace or at the start of a line) or unquoted inside a tag that opens on the same line; a known
+  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes (`v-html`, an innerHTML or
+  outerHTML binding with `:`, `v-bind:`, `.` or `^`, and `style` or an `on` attribute, also behind the runtime's `^`) are caught
+  quoted (after whitespace or at the start of a line) or unquoted inside a tag that opens on the same line (the
+  innerHTML and outerHTML pattern, `(:|v-bind:|\.|\^)(inner|outer)-?html\b`, matches anywhere in a `.vue` file, so it
+  refuses a script line such as `el.innerHTML = ...` too, not only a binding); a known
   limit: a `style` or `on` attribute whose `=` or unquoted value is on a later line is not seen there (in a module
   view the build still refuses it, ZN-E519). The bindings of
   decisions 4.2 part 11.1, which could set an `on` key or `innerHTML` at run time: a binding of an `on` key
   followed by a letter (`:onclick`, `v-bind:onClick`, `.onclick`, `^onclick`, any case) in every `.vue` file, and a
   `v-bind` with no argument (`v-bind="obj"`), a dynamic argument (`:[name]`), a `^` attribute or `v-pre` (under which
   a binding's form is a plain attribute) in `modules/` and `spec/` only (core components forward props with
-  `v-bind="forwarded"`). Each is caught inside a tag on one line (`<[a-z][^>]*\s(:|v-bind:|\.|\^)on[a-z]`,
+  `v-bind="forwarded"`). With them, in every `.vue` file, a plain `innerHTML` or `outerHTML` attribute (any case,
+  `inner-html` too; hardening of the refused attribute forms): `<[a-z][^>]*\s(inner|outer)-?html(?![\w-])` in a tag,
+  `^\s*(inner|outer)-?html\s*(=|$)` on its own line. Each is caught inside a tag on one line (`<[a-z][^>]*\s(:|v-bind:|\.|\^)on[a-z]`,
   `<[a-z][^>]*\sv-bind\s*=`, `<[a-z][^>]*\s(:|v-bind:)\[`, `<[a-z][^>]*\s(\^[\w-]|v-pre\b)`) or on its own line, Vue's
   one-attribute-per-line layout (`^\s*(:|v-bind:|\.|\^)on[a-z][\w-]*\s*(=|$)`, the `=` on that line or the next, or
   none; `^\s*v-bind\s*(=|$)`; `^\s*(:|v-bind:)\[`; `^\s*(\^[\w-]|v-pre\b)`), the line forms only between a file's
