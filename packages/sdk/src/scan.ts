@@ -16,7 +16,7 @@
 // it refuses text between tokens that is not white space or a comment; `comments.test.ts` parses every SDK
 // library with TypeScript's parser before and after and compares every node's kind, line and column.
 
-import { createScanner, SyntaxKind, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind, tokenIsIdentifierOrKeyword } from "typescript/ast";
 
 /** Keywords an expression follows: a `/` after them starts a regular expression. */
 const BEFORE_EXPRESSION: ReadonlySet<SyntaxKind> = new Set([

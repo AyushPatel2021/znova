@@ -694,7 +694,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   first as `@znova/sdk/<library>`, so positions inside it map back too. Reason: logic loads nothing at
   run time, and modules stop carrying their own copies of decimal arithmetic; inlining only what is
   used keeps names a module defines (`round`) free. `import()` and `import.meta` are found with the
-  TypeScript scanner (`typescript/unstable/ast`, already in the workspace), not a pattern: text in
+  TypeScript scanner (`typescript/ast`, already in the workspace), not a pattern: text in
   strings, comments, templates and regular expressions never counts, and `import/**/(` is caught. A
   `/` divides after a name, a literal, `)`, `]`, `}` and every keyword but those an expression follows
   (`return`, `typeof`, `in`, ...), since the scanner returns keywords for words used as names (`type`,
@@ -702,7 +702,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   holding a quote right after `if (...)` or a block could hide an import). That is accepted because the runtime has no
   module loader: in QuickJS-ng `import()` only returns a promise whose loading job never runs (calls run
   no pending jobs), and `import.meta` is `{}` (the conformance suite asserts both). The scanner is from
-  the pinned TypeScript, under its `unstable` entry: the scan tests catch a change on upgrade, and the
+  the pinned TypeScript's `ast` entry (`unstable/ast` until 7.1 dropped the `unstable/` prefix, 2026-12-25): the scan tests catch a change on upgrade, and the
   build sandbox may read the package (read-only grant). Trade-off against section 10 ("write it
   ourselves under about 300 lines"): a lexer for strings, comments, templates and regular expressions
   is about that size, but the package is already a pinned workspace dependency with no added supply
@@ -4993,7 +4993,7 @@ measured unless marked as a guess.
       build:modules` 2.30 s and 2.37 s, `pnpm build:examples` 6.10 s and 6.23 s (8 runs each); the parser on
       the same 380 KB file 1.54 s and 1.92 s (15 runs). Rejected: a better token
       scan (six review rounds of ZN-M092 showed a scan never converges); the compiler's checker for symbol
-      resolution (an RPC per identifier through `typescript/unstable/async`, and it would still need these
+      resolution (an RPC per identifier through `typescript/async`, and it would still need these
       rules for values); refusing computed member access outright (with names resolved, values limited and
       functions only called, `values[i]` reaches nothing new, and refusing it would refuse ordinary loops);
       checking only the model file (lib files and the shared scope are how two of the four first bypasses
@@ -5085,7 +5085,10 @@ measured unless marked as a guess.
       (`*.test.ts`, which the definitions may not load), decoded as UTF-8, stripped of its types by
       Node's own `stripTypeScriptTypes` in strip mode (what Node runs when it loads the file; offsets
       and lines kept), and that JavaScript parsed by TypeScript's own parser (the native compiler
-      behind `typescript/unstable/async`) as an ES module (`.mjs`: JavaScript mode, so `a < b > (c)` is
+      behind `typescript/async`, handed the sources as a full request file system, which it treats as total,
+      with host file system callbacks that answer that nothing exists as the second line, so it reads nothing
+      from disk; TypeScript 7.1 replaced the virtual file system whose missing file fell back to disk)
+      as an ES module (`.mjs`: JavaScript mode, so `a < b > (c)` is
       two comparisons and a leftover type is a syntax error; module mode, so a file with no import or
       export reads `await /re/` as Node does). So a class `extends (...)` or an instantiation `f<T>`
       is read as the code V8 runs (rev40i), and no regular expression, string, comment or line break
@@ -5153,7 +5156,7 @@ measured unless marked as a guess.
       13 took at most 1.8 s for the syntax trees, so 10 s leaves a wide margin. Both times are operator
       settings (rule 18), `ZN-M122` out of range, passed through by `zn build`. Rejected: raising the 30 s
       (the stall does not end, it only waits longer); watching the compiler process for its exit (the client
-      keeps it in a private field of an unstable API); a retry of a batch that ran out of its whole time
+      keeps it in a private field of its client); a retry of a batch that ran out of its whole time
       bound (a slow parser, not a lost compiler, and a second try would only double the wait); one compiler
       kept per build process (a larger change for a rare stall). Tests: a compiler that never answers is
       given up at the deadline on both tries with the request and the stage named; one that exits before
@@ -23654,7 +23657,7 @@ measurement asks for one).
     awaits) need types. `oxlint` default rules: 0.15 s and 2 hits, both deliberate test code. With types:
     about 2 s, and the three promise rules find nothing in the tree and all three planted faults. So a
     pinned tool is cheaper than our own code. `eslint` with `typescript-eslint` cannot run: it needs
-    TypeScript below 6.1 (we pin 7.0.2). Biome lints in 0.96 s without types and reported about 440 hits with
+    TypeScript below 6.1 (we pin 7.1.2). Biome lints in 0.96 s without types and reported about 440 hits with
     its defaults, most of them style.
   - *Rules.* The `correctness` category and `no-floating-promises`, `no-misused-promises`, `await-thenable`,
     warnings fail. Not on: the `suspicious` and `perf` categories (214 and 284 hits, mostly style). Off, each

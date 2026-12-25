@@ -10,9 +10,9 @@ import process from "node:process";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import type { Node, SourceFile } from "typescript/unstable/ast";
-import { API } from "typescript/unstable/async";
-import { createVirtualFileSystem } from "typescript/unstable/fs";
+import type { Node, SourceFile } from "typescript/ast";
+import { API } from "typescript/async";
+import { createFileSystem } from "typescript/fs";
 
 import { stripQuietly } from "../src/bundle.ts";
 import { hardenerPrelude, loadLibrary, prelude } from "../src/libraries.ts";
@@ -119,9 +119,9 @@ test("every SDK library parses to the same syntax tree at the same lines and col
     texts.set(`/zn-comments/${name}.mjs`, stripped);
     texts.set(`/zn-comments/${name}.blanked.mjs`, blanked);
   }
-  const api = new API({ cwd: "/zn-comments", fs: createVirtualFileSystem(Object.fromEntries(texts)) });
+  const api = new API({ cwd: "/zn-comments" });
   try {
-    const snapshot = await api.updateSnapshot({ openFiles: [...texts.keys()] });
+    const snapshot = await api.createSnapshot({ openFiles: [...texts.keys()], fileSystem: createFileSystem([...texts]) });
     const parse = async (path: string): Promise<string[]> => {
       const program = (await snapshot.getDefaultProjectForFile(path))?.program;
       const file = await program?.getSourceFile(path);
