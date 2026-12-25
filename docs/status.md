@@ -200,6 +200,12 @@ so a lease skips its 2.1 to 2.3 ms of planning (decisions 2.3 "Leases", *Prepare
 Proved by `zn-sql/tests/lease_prepared.rs` (one prepare per connection, the stale resend) and `zn-jobs/tests/barren.rs`
 (a visit whose lease timed out is never skipped).
 
+Hardening, sixth pass (2026-12-25): zn-build writes each output whole (a new temporary file beside it, flushed, then
+renamed into place), the lockfile and bundle before the manifest, removals last, and only into a real module folder and
+`dist/` over regular files (`ZN-E525`, looked at for every folder before any is evaluated; `packages/sdk/src/outputs.ts`);
+zn-types writes `.gen/models.d.ts` the same way. Leftover temporary files are ignored by git and left out of the copy
+and the build cache's hash (decisions 4, the build sandbox). Test: `packages/sdk/test/outputs.test.ts`.
+
 ## Routines
 
 Rules: CLAUDE.md, "Routines". The lead updates the last done and next due columns.

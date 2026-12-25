@@ -5,11 +5,12 @@
 // own fields and every extension in the folder (what a module may really see is `zn check`'s to say).
 // Generated, never committed (`.gen/` is ignored); `zn-types` writes it, `pnpm typecheck` runs that first.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 
 import { CODES, DefinitionError } from "./errors.ts";
 import type { FieldJson, ManifestJson } from "./manifest.ts";
+import { writeOutputs } from "./outputs.ts";
 
 /** The registry text for `manifests`. */
 export function registryText(manifests: readonly ManifestJson[]): string {
@@ -57,8 +58,11 @@ export function writeRegistry(folder: string): string {
       throw new DefinitionError(`${path} is not readable JSON: ${error instanceof Error ? error.message : String(error)}`, "rebuild the module with zn-build", CODES.registryStale);
     }
   }
-  const out = join(folder, ".gen", "models.d.ts");
-  mkdirSync(join(folder, ".gen"), { recursive: true });
-  writeFileSync(out, registryText(manifests));
-  return out;
+  // Whole, into a real `.gen/` over a regular file only (outputs.ts, ZN-E525); the folder named is taken as it resolves.
+  const root = realpathSync(folder);
+  writeOutputs(root, [{ path: REGISTRY_FILE, kind: "write", text: registryText(manifests) }]);
+  return join(root, REGISTRY_FILE);
 }
+
+/** The registry's path in its folder. */
+const REGISTRY_FILE = ".gen/models.d.ts";

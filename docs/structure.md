@@ -492,7 +492,8 @@ znova/
   packages/                     TypeScript
     sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), field
                                   chains (chain.ts), conditions, formulas, roles, the filter AST, logic
-                                  bundle and generated glue (`zn-build`, bundle.ts, glue.ts), the records
+                                  bundle and generated glue (`zn-build`, bundle.ts, glue.ts; its outputs
+                                  written whole into real folders only, outputs.ts), the records
                                   runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
                                   mail definitions (mail.ts, the `mail/` layout in mail-files.ts),
                                   reports (report.ts), volume generators (decisions 7.26: `generator` and
