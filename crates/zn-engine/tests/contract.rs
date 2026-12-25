@@ -427,3 +427,58 @@ fn examples_cover_the_privacy_contract() {
     assert!(erasure.reached.len() > 1 && !erasure.edges.is_empty());
     assert_eq!(erasure.delete_order.len(), erasure.reached.len());
 }
+
+/// `spec/manifest.schema.json` lists exactly the keys of a view and of a group term the Rust types
+/// write (decisions 4.2 part 11.3), and its top-level keys include `views` between `patches` and `logic`.
+#[test]
+fn the_schema_lists_the_rust_view_keys() {
+    use zn_engine::manifest::{Axis, Bucket, GroupTerm, View};
+    let schema = read_json(&spec().join("manifest.schema.json"));
+    let keys = |v: &Value| -> Vec<String> {
+        let mut k: Vec<String> = v
+            .as_object()
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default();
+        k.sort();
+        k
+    };
+    let every = View {
+        id: "sales:order_board".into(),
+        kind: "board".into(),
+        model: "sales:order".into(),
+        label: Some("Pipeline".into()),
+        group_by: vec![GroupTerm::Term {
+            field: "quoted_on".into(),
+            bucket: Some(Bucket::Month),
+            axis: Some(Axis::Columns),
+        }],
+        page: Some(1),
+        columns: Some(1),
+        lanes: Some(1),
+        lane_page: Some(1),
+        rows: Some(1),
+        start: Some("quoted_on".into()),
+        end: Some("closed_on".into()),
+    };
+    let written = serde_json::to_value(&every).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        keys(&schema["$defs"]["view"]["properties"]),
+        keys(&written),
+        "manifest.schema.json view keys differ from manifest::View"
+    );
+    let term = &schema["$defs"]["group_term"]["oneOf"][1]["properties"];
+    assert_eq!(
+        keys(term),
+        keys(&written["group_by"][0]),
+        "manifest.schema.json group term keys differ from manifest::GroupTerm"
+    );
+    // The top-level keys in the order the Rust type writes them (the schema's text, since a JSON map
+    // here is sorted).
+    let text =
+        fs::read_to_string(spec().join("manifest.schema.json")).unwrap_or_else(|e| panic!("{e}"));
+    let at = |k: &str| text.find(&format!("\n    \"{k}\": {{"));
+    assert!(
+        at("patches").is_some() && at("patches") < at("views") && at("views") < at("logic"),
+        "views sits between patches and logic"
+    );
+}

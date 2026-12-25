@@ -21,6 +21,7 @@
     "reports": { "description": "From reports/<name>/<name>.ts and its layout, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/report" } },
     "partials": { "description": "From partials/<name>.html, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/template_file" } },
     "patches": { "description": "From patches/<name>.html, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/template_file" } },
+    "views": { "description": "From views/<name>.vue, each root's declaration, sorted by id (decisions 4.2 part 11). Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view" }, "minItems": 1, "maxItems": 512 },
     "logic": { "$ref": "#/$defs/logic" }
   },
   "$defs": {
@@ -569,6 +570,44 @@
         "layout": { "description": "The layout, <name>.html, in the template language.", "type": "string" },
         "assets": { "description": "The image file names of assets/, sorted.", "type": "array", "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*[.](png|jpg|jpeg|svg)$" }, "uniqueItems": true }
       }
+    },
+    "view": {
+      "description": "A view's root declaration (decisions 4.2 part 11.3): the kind its tag names, its model, and the keys the author wrote. Which kind takes which key is zn check's (ZN-E517).",
+      "type": "object",
+      "required": ["id", "kind", "model"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "description": "<module>:<file name>; a generated view's name may run to 70 bytes.", "type": "string", "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*:[a-z][a-z0-9_]{0,69}$" },
+        "kind": { "description": "board for <board-view>, mail:timeline for <mail-timeline-view>; any string, so an unknown kind reaches zn check.", "type": "string", "minLength": 1 },
+        "model": { "$ref": "#/$defs/qualified" },
+        "label": { "description": "What the kind switcher shows when a model offers several views of one kind.", "$ref": "#/$defs/text" },
+        "group_by": { "description": "The default grouping as the query model's group_by takes it; the terms after the first axis term are a pivot's columns.", "type": "array", "items": { "$ref": "#/$defs/group_term" }, "minItems": 1, "maxItems": 8 },
+        "page": { "$ref": "#/$defs/view_size" },
+        "columns": { "$ref": "#/$defs/view_size" },
+        "lanes": { "$ref": "#/$defs/view_size" },
+        "lane_page": { "$ref": "#/$defs/view_size" },
+        "rows": { "$ref": "#/$defs/view_size" },
+        "start": { "description": "The date or datetime field dating a calendar's or a timeline's records.", "$ref": "#/$defs/snake" },
+        "end": { "description": "The field ending them, of start's kind.", "$ref": "#/$defs/snake" }
+      }
+    },
+    "view_size": { "description": "A view's size, 1 to MAX_VIEW_PAGE; a larger live page setting is fitted by the read.", "type": "integer", "minimum": 1, "maximum": 10000 },
+    "group_term": {
+      "description": "A field name for a plain term, else the object with its bucket or its axis (never neither).",
+      "oneOf": [
+        { "$ref": "#/$defs/snake" },
+        {
+          "type": "object",
+          "required": ["field"],
+          "minProperties": 2,
+          "additionalProperties": false,
+          "properties": {
+            "field": { "$ref": "#/$defs/snake" },
+            "bucket": { "enum": ["day", "week", "month", "quarter", "year"] },
+            "axis": { "const": "columns" }
+          }
+        }
+      ]
     },
     "template_file": {
       "description": "A partial or a patch: its id and the text of its file.",

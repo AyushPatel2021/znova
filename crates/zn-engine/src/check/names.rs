@@ -90,6 +90,17 @@ pub(crate) fn is_blank(s: &str) -> bool {
     s.trim().is_empty()
 }
 
+/// A view's file name (`views/<name>.vue`, docs/decisions.md 4.2 part 11.1): `snake_case` of at
+/// most 63 bytes, or up to 70 for a generated view's name (a 63-byte entity and `_list`, `_form` or
+/// `_search`), so the owner can always write that view.
+pub(crate) fn is_view_name(name: &str) -> bool {
+    const ENTITY_MAX: usize = 63;
+    let generated = ["_list", "_form", "_search"]
+        .iter()
+        .any(|s| name.strip_suffix(s).is_some_and(|e| e.len() <= ENTITY_MAX));
+    is_snake(name) && (name.len() <= ENTITY_MAX || generated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,6 +141,25 @@ mod tests {
         for bad in ["", "^", "^0.1.2.3", ">=a", "^0.1  <1", "^01"] {
             assert!(!is_version_range(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn view_names_run_to_63_bytes_or_70_for_a_generated_name() {
+        let entity = format!("a{}", "b".repeat(62));
+        assert!(is_view_name("order_board") && is_view_name(&entity));
+        assert!(
+            !is_view_name(&format!("{entity}c")),
+            "64 bytes, not a generated name"
+        );
+        for suffix in ["_list", "_form", "_search"] {
+            assert!(is_view_name(&format!("{entity}{suffix}")), "{suffix}");
+            assert!(
+                !is_view_name(&format!("{entity}c{suffix}")),
+                "a 64-byte entity{suffix}"
+            );
+        }
+        assert!(!is_view_name(&format!("{entity}_lists")));
+        assert!(!is_view_name("Order") && !is_view_name("order__board") && !is_view_name(""));
     }
 
     #[test]

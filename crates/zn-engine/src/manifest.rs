@@ -9,6 +9,7 @@ mod mail;
 mod privacy;
 mod sequence;
 mod template;
+mod view;
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +28,10 @@ pub use sequence::{
     Sequence, SequenceKind, WHEN_MAX, WIDTH_MAX,
 };
 pub use template::{Brand, Partial, Report, ReportRecords, TemplatePatch};
+pub use view::{
+    Axis, Bucket, GroupTerm, MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH,
+    MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS, View,
+};
 
 use crate::filter::Filter;
 
@@ -81,6 +86,10 @@ pub struct Manifest {
     /// Patches of templates by block name (`patches/<name>.html`), sorted by id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<TemplatePatch>,
+    /// Views (`views/<name>.vue`): each root's declaration, sorted by id (docs/decisions.md 4.2 part
+    /// 11). Serialized before `logic`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<View>,
     /// The module's logic bundle, written by the build when the module has `logic/*.ts` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logic: Option<Logic>,
@@ -468,6 +477,9 @@ impl OnDelete {
 
 /// Folders whose files `disabled` may name: the folders the build loads definitions and logic from.
 pub const DISABLED_FOLDERS: [&str; 2] = ["models", "logic"];
+/// The folder of views `disabled` may name as `views/<name>.vue` (docs/decisions.md 4.2 part 11.3):
+/// the build parses no disabled view and writes no entry for it.
+pub const DISABLED_VIEWS: &str = "views";
 
 impl Manifest {
     /// A dev build: the module has files switched off. Installing it on a non-dev database is refused.

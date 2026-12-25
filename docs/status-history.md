@@ -559,3 +559,12 @@ and its plan in `crates/zn-sql/tests/queue_plans.rs` (a page reads in proportion
 proved in `crates/zn-cli/tests/jobs.rs` (pages with their cursor, refusals before any page, held and
 suspended tenants, the page setting at 1 and 1,000, no payload printed); the page default of 500 was
 measured beside 100,000 dead jobs (decisions 2.3 *Limits*).
+
+## Views in the manifest: the contract (#600 PR 1, 2026-12-26)
+
+The manifest's `views` (decisions 4.2 part 11.3): `crates/zn-engine/src/manifest/view.rs` holds `View`, `GroupTerm`
+and VK1's limits, mirrored in `packages/sdk/src/manifest.ts` and `packages/sdk/src/view-limits.ts` and described in
+`spec/manifest.schema.json` (parity in `crates/zn-engine/tests/contract.rs`). `ZN-E185` accepts a disabled
+`views/<name>.vue` and refuses a manifest that still holds that view. The layout's screen keys run to 134
+characters. The TypeScript half (the build reading `views/`) and the Rust half (`zn check`, the view types
+registry) follow.
