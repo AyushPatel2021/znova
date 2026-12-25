@@ -57,12 +57,15 @@ pub(crate) enum Runs {
     Effect(Arc<dyn Effect>),
 }
 
-/// A registered kind: how it runs, and whether it carries its caller (a `zn.*` kind run as the user
-/// who caused it, the principal reloaded at run).
+/// A registered kind: how it runs, whether it carries its caller (a `zn.*` kind run as the user
+/// who caused it, the principal reloaded at run), and whether it is tenant work.
 #[derive(Clone)]
 pub(crate) struct Entry {
     pub(crate) runs: Runs,
     pub(crate) caller: bool,
+    /// Marked at registration ([`Handlers::with_tenant_work`]): the kind runs module logic or starts
+    /// it, so a tenant admitted for framework work only (held or suspended) never runs it.
+    pub(crate) tenant_work: bool,
 }
 
 /// The handlers of a worker, by kind, and the host's principal reader for caller-carrying kinds.
@@ -222,7 +225,14 @@ pub trait Callers: Send + Sync + 'static {
 
 impl Handlers {
     fn entry_for(mut self, kind: impl Into<String>, runs: Runs, caller: bool) -> Self {
-        self.kinds.insert(kind.into(), Entry { runs, caller });
+        self.kinds.insert(
+            kind.into(),
+            Entry {
+                runs,
+                caller,
+                tenant_work: false,
+            },
+        );
         self
     }
 
@@ -317,6 +327,41 @@ impl Handlers {
 
     pub(crate) fn effect_keys(&self) -> Option<&Arc<dyn EffectKeyer>> {
         self.keys.as_ref()
+    }
+}
+
+// ── Tenant work and framework upkeep (docs/decisions.md 2.3 "Admission") ──
+
+impl Handlers {
+    /// Registers `handler` for `kind` as tenant work, replacing any earlier one: a kind that runs
+    /// module logic or starts it (a module schedule, a purge of module records). A tenant admitted
+    /// for framework work only never runs it, whatever its name.
+    #[must_use]
+    pub fn with_tenant_work(mut self, kind: impl Into<String>, handler: impl Handler) -> Self {
+        self.kinds.insert(
+            kind.into(),
+            Entry {
+                runs: Runs::Plain(Arc::new(handler)),
+                caller: false,
+                tenant_work: true,
+            },
+        );
+        self
+    }
+
+    /// The kinds registered as tenant work, sorted.
+    #[must_use]
+    pub fn tenant_work_kinds(&self) -> Vec<String> {
+        self.sorted(|e| e.tenant_work)
+    }
+}
+
+impl Entry {
+    /// Whether the kind is framework upkeep, all a tenant admitted for framework work only runs:
+    /// a plain kind run as the framework, marked neither tenant work nor caller-carrying. Every
+    /// effect kind and every principal-carrying kind is tenant work by its shape.
+    pub(crate) fn upkeep(&self) -> bool {
+        matches!(self.runs, Runs::Plain(_)) && !self.caller && !self.tenant_work
     }
 }
 
@@ -454,5 +499,27 @@ mod tests {
             Finish::Later(Duration::from_secs(3))
         );
         assert_ne!(Finish::Done, Finish::Later(Duration::ZERO));
+    }
+
+    #[test]
+    fn only_a_plain_kind_run_as_the_framework_and_not_marked_is_upkeep() {
+        let h = Handlers::new()
+            .with("zn.sweep", Nothing)
+            .with_tenant_work("zn.purge", Nothing)
+            .with_caller("zn.compose", Nothing)
+            .with_effect("zn.send", Effectful)
+            .with_caller_effect("zn.mail", Effectful);
+        assert_eq!(h.tenant_work_kinds(), ["zn.purge"]);
+        let upkeep: Vec<String> = h
+            .kinds()
+            .into_iter()
+            .filter(|k| h.entry(k).is_some_and(Entry::upkeep))
+            .collect();
+        assert_eq!(upkeep, ["zn.sweep"]);
+        // A tenant-work kind runs plain, and registering it again plain drops the mark.
+        assert!(h.get("zn.purge").is_some());
+        let again = h.with("zn.purge", Nothing);
+        assert_eq!(again.tenant_work_kinds(), [] as [String; 0]);
+        assert!(again.entry("zn.purge").is_some_and(Entry::upkeep));
     }
 }

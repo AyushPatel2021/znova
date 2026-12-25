@@ -1522,7 +1522,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
   12 (`TcpStream::connect`, `lookup_host`, `to_socket_addrs`, `TcpSocket`, `UdpSocket`, `hyper::client`,
   `hyper_util::client` and `reqwest` only in `crates/zn-egress`, scanned the same way), and test-only
-  switches (zn-sql's `admin` and `meter` features and zn-install's `test-clock` only in dev-dependencies
+  switches (zn-sql's `admin` and `meter` features, zn-install's `test-clock` and zn-jobs' `test-pass` (the
+  one-visit `Worker::pass`, decisions 2.3 "Admission") only in dev-dependencies
   or through zn-testkit, never
   in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency), and connection
   limits (outside tests, `src/` of every crate but zn-testkit: no path to `DbConfig::new`,

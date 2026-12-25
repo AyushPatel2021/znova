@@ -197,18 +197,26 @@ impl std::fmt::Debug for Job {
 pub const FRAMEWORK_KINDS: &str = "zn.";
 
 /// Why `kind` may not run as `run_as`, if it may not: framework kinds run as the framework, and the
-/// framework runs nothing else (rules 9 and 10: no job runs with more access than its principal).
+/// framework runs nothing else; a module kind runs as a role. A job runs as a user only when its kind
+/// carries its caller ([`crate::Handlers::with_caller`]), so the user is loaded again when it runs
+/// (docs/decisions.md 2.3); this rule knows no registration, so it refuses every user job, and the
+/// worker lets one run only for a caller-carrying kind ([`refused`]). Rules 9 and 10: no job runs
+/// with more access than its principal.
 #[must_use]
 pub fn mismatch(kind: &str, run_as: &RunAs) -> Option<String> {
     let framework_kind = kind.starts_with(FRAMEWORK_KINDS);
-    match (framework_kind, run_as == &RunAs::Framework) {
-        (true, false) => Some(format!(
+    match (framework_kind, run_as) {
+        (true, RunAs::Framework) | (false, RunAs::Role(_)) => None,
+        (true, _) => Some(format!(
             "kind {kind:?} is framework work and runs as the framework only"
         )),
-        (false, true) => Some(format!(
-            "kind {kind:?} runs as a user or a role; only {FRAMEWORK_KINDS}* kinds run as the framework"
+        (false, RunAs::Framework) => Some(format!(
+            "kind {kind:?} runs as a role; only {FRAMEWORK_KINDS}* kinds run as the framework"
         )),
-        _ => None,
+        (false, RunAs::User(_)) => Some(format!(
+            "kind {kind:?} runs as a role; a job runs as a user only when its kind carries its \
+             caller, so the user is loaded again when it runs"
+        )),
     }
 }
 
@@ -243,11 +251,13 @@ impl Job {
 }
 
 /// Adds `job` to the queue of `tx`'s tenant, committed with `tx`; its id, or `None` when its
-/// idempotency key is already taken.
+/// idempotency key is already taken. Never a job run as a user: only a caller-carrying kind runs as
+/// one, and the host enqueues those ([`enqueue_caller`]).
 ///
 /// # Errors
 /// `ZN-J716` for a framework kind run as a user (caller-carrying kinds are enqueued by the host,
-/// [`enqueue_caller`]); `ZN-J707` when the kind and the principal do not match ([`mismatch`]);
+/// [`enqueue_caller`]); `ZN-J707` when the kind and the principal do not match ([`mismatch`]: a
+/// module kind run as a user included);
 /// `ZN-J712` for a payload over the limit, `ZN-J730` for a key over [`MAX_KEY_CHARS`]; `ZN-J701`.
 pub async fn enqueue(tx: &Tx, job: &NewJob) -> Result<Option<i64>, JobsError> {
     Ok(queue::enqueue(tx, &queue_row(job)?).await?)
@@ -317,7 +327,7 @@ impl Job {
 
 /// Why `kind` may not run as `run_as` when `caller` says whether the worker registered it as
 /// caller-carrying: such a kind runs as a user and nothing else; every other kind as [`mismatch`]
-/// says.
+/// says, so a user job of a kind that does not load its user again never runs (`ZN-J707`).
 pub(crate) fn refused(kind: &str, run_as: &RunAs, caller: bool) -> Option<String> {
     match (caller, run_as) {
         (true, RunAs::User(_)) => None,
@@ -401,8 +411,8 @@ mod tests {
             mismatch("sales:expire", &RunAs::Role("sales:manager".into())),
             None
         );
-        assert_eq!(mismatch("sales:expire", &RunAs::User(3)), None);
         for (kind, run_as) in [
+            ("sales:expire", RunAs::User(3)),
             ("zn.sweep", RunAs::User(3)),
             ("zn.sweep", RunAs::Role("sales:manager".into())),
             ("sales:expire", RunAs::Framework),
@@ -542,5 +552,31 @@ mod tests {
         assert_eq!(settle(&cell, 2_048).map_err(|e| e.code()), Ok(()));
         assert_eq!(settle(&cell, 4_096).map_err(|e| e.code()), Err("ZN-J731"));
         assert_eq!(cell.get(), Some(&2_048));
+    }
+
+    // ── a job runs as a user only when its kind loads the user again ──
+
+    #[test]
+    fn a_user_job_of_a_kind_that_does_not_load_its_user_again_is_refused() {
+        let user = RunAs::User(3);
+        // The worker: a module kind, or a framework kind not registered caller-carrying.
+        for kind in ["sales:expire", "zn.sweep"] {
+            assert!(refused(kind, &user, false).is_some(), "{kind}");
+        }
+        assert_eq!(refused("zn.mail.send", &user, true), None);
+        // The module path: a module kind as a user is ZN-J707, a framework kind ZN-J716.
+        let module = NewJob::new("sales:expire", json!({}), user.clone());
+        assert_eq!(queue_row(&module).err().map(|e| e.code()), Some("ZN-J707"));
+        let framework = NewJob::new("zn.mail.send", json!({}), user);
+        assert_eq!(
+            queue_row(&framework).err().map(|e| e.code()),
+            Some("ZN-J716")
+        );
+        let role = NewJob::new(
+            "sales:expire",
+            json!({}),
+            RunAs::Role("sales:manager".into()),
+        );
+        assert!(queue_row(&role).is_ok());
     }
 }
