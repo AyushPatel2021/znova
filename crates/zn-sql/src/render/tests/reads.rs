@@ -890,9 +890,29 @@ fn an_arm_stands_where_its_or_stood_among_the_conjuncts() {
             other.arms
         );
     }
-    let mut no_or = q.clone();
-    no_or.root.filter = Cond::And(vec![open, x]);
-    assert_eq!(scoped_read(&no_or).unwrap(), plain(&no_or));
+    // An `OR` of the arms that is not a conjunct of the filter reads it whole: under a `not` (the
+    // arms would read the rows it refuses) or beside another condition in an outer `OR` (they
+    // would miss that condition's rows).
+    let or = Cond::Or(vec![
+        seller.clone(),
+        Cond::Or(vec![draft.clone(), five.clone()]),
+    ]);
+    for filter in [
+        Cond::And(vec![open.clone(), x.clone()]),
+        Cond::Not(Box::new(or.clone())),
+        Cond::And(vec![open.clone(), Cond::Not(Box::new(or.clone()))]),
+        Cond::Or(vec![x.clone(), or.clone()]),
+        Cond::And(vec![open.clone(), Cond::Or(vec![or.clone(), x.clone()])]),
+    ] {
+        let mut other = q.clone();
+        other.root.filter = filter;
+        assert_eq!(
+            scoped_read(&other).unwrap(),
+            plain(&other),
+            "{:?}",
+            other.root.filter
+        );
+    }
 }
 
 #[test]

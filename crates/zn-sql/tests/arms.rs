@@ -7,7 +7,9 @@
 //!    ties, nulls and rows both arms hold, two and three arms return exactly the rows of the plain
 //!    filter in its order, each once; the capped count is the plain filter's.
 //! 2. The plan: each arm is one index scan of its own list index, reading at most the page, with no
-//!    row removed by a filter, a first page and a page deep after a cursor alike.
+//!    row removed by a filter, a first page and a page deep after a cursor alike; with both arms
+//!    only among the oldest rows (#652's shape), still each on its own list index with no row
+//!    removed, where the plain `or` removes the newer rows.
 mod common;
 
 use std::error::Error;
@@ -315,5 +317,45 @@ async fn each_arm_reads_its_own_list_index_in_the_order() -> Result {
     let parts = k.branches.len();
     assert!(parts > 1, "{:?}", k.branches);
     served(&plan_of(&t, &page(&arms, Some(k), 50, None)).await?, parts);
+    Ok(())
+}
+
+/// Shaped like #652: both arms only among the oldest rows, so the plain `or` read in the order
+/// walks the order's index past every newer row. Each arm still reads its own list index and no
+/// row is removed by a filter, so a branch that fell back to the order's index would show here as
+/// the rows it removes.
+#[tokio::test]
+async fn sparse_arms_among_the_oldest_rows_remove_no_row() -> Result {
+    // 60,000 rows in tenant 1; 600 of seller 1 and 480 drafts among the oldest 3,000.
+    let t = fixture(72_000, 3_600).await?;
+    let arms = [seller(1), draft()];
+    let first = page(&arms, None, 50, None);
+    let plan = plan_of(&t, &first).await?;
+    let scans = scans(&plan);
+    let lists = [
+        "ar_order__seller__ordered__0desc__number__px",
+        "ar_order__state__ordered__0desc__number__px",
+    ];
+    assert_eq!(scans.len(), 2, "one scan an arm:\n{plan}");
+    assert!(
+        lists
+            .iter()
+            .all(|list| scans.iter().any(|(i, _)| i == list)),
+        "each arm on its own list index:\n{plan}"
+    );
+    assert!(
+        !plan.contains("ar_order__ordered__0desc__number__px"),
+        "{plan}"
+    );
+    assert!(!plan.contains("Rows Removed by Filter"), "{plan}");
+    assert!(!plan.contains("Seq Scan"), "{plan}");
+    // The same page read as the plain `or` walks the order's index past the newer rows.
+    let whole = plan_of(&t, &plain(first)).await?;
+    let removed: f64 = whole
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("Rows Removed by Filter: "))
+        .filter_map(|n| n.parse::<f64>().ok())
+        .sum();
+    assert!(removed > 10_000.0, "{whole}");
     Ok(())
 }
