@@ -354,3 +354,405 @@ fn two_users_disabled_in_one_write_cost_their_records_one_bump_and_no_round_trip
         Ok(())
     })?
 }
+
+// ── Logins, deletes and companies of user records | #669 ──
+
+/// Gives user `id` a credential with `login` (an administrator's password set, which writes its
+/// own `password.reset` record, not a `user.%` one).
+async fn credential(s: &Server, id: i64, login: &str) -> Result {
+    let source = zn_server::principal::Principals::new(s.state.clone()).ok_or("no principal")?;
+    let auth = zn_auth::Auth::new(s.db.db().clone(), source, zn_auth::AuthConfig::default())?;
+    let password = ["fixture", "user", &id.to_string(), "opaque"].join("-");
+    auth.set_password(s.acme, id, login, &password, false, &common::by()?)
+        .await?;
+    Ok(())
+}
+
+/// The shop where `sales:people` (Mia) also creates users and reads companies, and `sales:user`
+/// (Alice) updates and deletes only her own user record (a record rule narrowing her update right,
+/// so she administers nothing: `ZN-A630`).
+async fn people_admin() -> Result<Server> {
+    shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+        let access = sales["access"].as_array_mut().ok_or("no access")?;
+        let grant = access
+            .iter_mut()
+            .find(|g| g["model"] == USER && g["role"] == "sales:people")
+            .ok_or("no grant of sales:people on base:user")?;
+        grant["create"] = json!(true);
+        let own = access
+            .iter_mut()
+            .find(|g| g["model"] == USER && g["role"] == "sales:user")
+            .ok_or("no grant of sales:user on base:user")?;
+        own["update"] = json!(true);
+        own["delete"] = json!(true);
+        access.push(json!({ "model": "base:company", "role": "sales:people", "read": true }));
+        let rules = sales["rules"].as_array_mut().ok_or("no rules")?;
+        rules.push(json!({
+            "name": "own_user", "model": USER, "roles": ["sales:user"],
+            "filter": ["id", "=", { "$ctx": "user" }],
+            "ops": { "update": true, "delete": true },
+        }));
+        Ok(())
+    })
+    .await
+}
+
+/// Fails unless no audit body of Acme holds `text`.
+async fn nowhere_in_the_log(s: &Server, text: &str) -> Result {
+    s.owner(&format!(
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM zn_audit WHERE tenant_id = {} \
+         AND position('{text}' IN convert_from(body, 'UTF8')) > 0) THEN \
+         RAISE EXCEPTION 'a record holds the text'; END IF; END $$",
+        s.acme.0
+    ))
+    .await
+}
+
+#[test]
+fn a_login_change_writes_one_record_with_the_credential_never_the_login() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        credential(&s, 2, "bob@example.org").await?;
+        // Warm the caches, then a save of another field: what any one-field update sends.
+        patch(&s, 2, json!({ "tz": "Europe/Paris" })).await?;
+        let ((status, found), plain) = patch(&s, 2, json!({ "tz": "Europe/Rome" })).await?;
+        assert_eq!(status, 200, "{found}");
+        // The same login again: the credential's read (as before), no rename and no record.
+        let ((status, found), same) = patch(&s, 2, json!({ "login": "bob@example.org" })).await?;
+        assert_eq!(status, 200, "{found}");
+        user_records(&s, &[]).await?;
+        // A new login (a canary): the credential renamed, one record naming neither login.
+        let canary = "canary-login-669@example.org";
+        let ((status, found), renamed) = patch(&s, 2, json!({ "login": canary })).await?;
+        assert_eq!(status, 200, "{found}");
+        let mut want = vec![record(
+            "user.login",
+            "api",
+            2,
+            &json!({ "credential": true }),
+        )];
+        user_records(&s, &want).await?;
+        nowhere_in_the_log(&s, "canary-login").await?;
+        nowhere_in_the_log(&s, "bob@example").await?;
+        // Rule 17: the old login rides the version read (nothing more for the same login than the
+        // credential's read); a change adds the rename, as before, and its record: no round trip
+        // more.
+        assert_eq!(
+            (same.statements, same.round_trips),
+            (plain.statements + 1, plain.round_trips + 1),
+            "{same:?} against {plain:?}"
+        );
+        assert_eq!(
+            (renamed.statements, renamed.round_trips),
+            (plain.statements + 3, plain.round_trips + 2),
+            "{renamed:?} against {plain:?}"
+        );
+        // Alice has no credential: her login changes and the record says no credential went with it.
+        let ((status, found), _) = patch(&s, 1, json!({ "login": "alice.b@example.org" })).await?;
+        assert_eq!(status, 200, "{found}");
+        want.push(record(
+            "user.login",
+            "api",
+            1,
+            &json!({ "credential": false }),
+        ));
+        // Bob's login changed only in case: the record's value changed, the credential's
+        // normalized name did not.
+        let ((status, found), _) =
+            patch(&s, 2, json!({ "login": "Canary-Login-669@example.org" })).await?;
+        assert_eq!(status, 200, "{found}");
+        want.push(record(
+            "user.login",
+            "api",
+            2,
+            &json!({ "credential": false }),
+        ));
+        user_records(&s, &want).await?;
+        verified(&s).await?;
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_companies_change_writes_one_record_and_costs_what_a_roles_change_costs() -> Result {
+    zn_sql::block_on(async {
+        let s = people_admin().await?;
+        // Warm the caches with a save of another field.
+        patch(&s, 2, json!({ "tz": "Europe/Paris" })).await?;
+        // Bob holds role 1 and company 1: one link more of each, the same shape of write.
+        let ((status, found), roles) = patch(&s, 2, json!({ "roles": [1, 2] })).await?;
+        assert_eq!(status, 200, "{found}");
+        let ((status, found), companies) = patch(&s, 2, json!({ "companies": [1, 2] })).await?;
+        assert_eq!(status, 200, "{found}");
+        assert_eq!(
+            (companies.statements, companies.round_trips),
+            (roles.statements, roles.round_trips),
+            "{companies:?} against {roles:?}"
+        );
+        let mut want = vec![
+            record("user.roles", "api", 2, &json!({ "set": [[1, 2]] })),
+            record("user.companies", "api", 2, &json!({ "set": [[1, 2]] })),
+        ];
+        // The same list again: no change, no record; then a delta.
+        let ((status, found), _) = patch(&s, 2, json!({ "companies": [2, 1] })).await?;
+        assert_eq!(status, 200, "{found}");
+        let ((status, found), _) =
+            patch(&s, 2, json!({ "companies": { "add": [], "remove": [2] } })).await?;
+        assert_eq!(status, 200, "{found}");
+        want.push(record(
+            "user.companies",
+            "api",
+            2,
+            &json!({ "add": [], "remove": [[2, 2]] }),
+        ));
+        user_records(&s, &want).await?;
+        // A login and the companies in one write: one record each, the links first.
+        let ((status, found), _) = patch(
+            &s,
+            2,
+            json!({ "login": "bob.b@example.org", "companies": [1, 2] }),
+        )
+        .await?;
+        assert_eq!(status, 200, "{found}");
+        want.push(record(
+            "user.companies",
+            "api",
+            2,
+            &json!({ "set": [[1, 2]] }),
+        ));
+        want.push(record(
+            "user.login",
+            "api",
+            2,
+            &json!({ "credential": false }),
+        ));
+        user_records(&s, &want).await?;
+        verified(&s).await?;
+        Ok(())
+    })?
+}
+
+#[test]
+fn each_user_deleted_writes_one_record_through_its_path() -> Result {
+    zn_sql::block_on(async {
+        let s = people_admin().await?;
+        let first = s
+            .create(
+                ACME,
+                ALICE,
+                "sales:order",
+                &order("S1", RICH, &[("Pen", "1", "2")]),
+            )
+            .await?;
+        let mut ids = Vec::new();
+        for name in ["noor", "ola", "pim", "quin"] {
+            let values = json!({ "name": name, "login": format!("{name}@example.org") });
+            ids.push(s.create(ACME, MIA, USER, &values).await?);
+        }
+        let [noor, ola, pim, quin] = ids[..] else {
+            return Err("four users".into());
+        };
+        credential(&s, noor, "noor@example.org").await?;
+        credential(&s, pim, "pim@example.org").await?;
+        let made: Vec<Json> = ids
+            .iter()
+            .map(|id| {
+                record(
+                    "user.create",
+                    "api",
+                    *id,
+                    &json!({ "active": true, "roles": [] }),
+                )
+            })
+            .collect();
+        let mut want = made.clone();
+        // The record API, a user with a credential then one without (each delete's absolute count,
+        // its record riding the commit wave, is pinned in `roundtrips.rs` `user_cases`).
+        let (answer, with) = measure(s.delete(ACME, MIA, USER, noor)).await;
+        assert_eq!(answer?.0.as_u16(), 204);
+        let (answer, without) = measure(s.delete(ACME, MIA, USER, ola)).await;
+        assert_eq!(answer?.0.as_u16(), 204);
+        want.push(record(
+            "user.delete",
+            "api",
+            noor,
+            &json!({ "credential": true }),
+        ));
+        want.push(record(
+            "user.delete",
+            "api",
+            ola,
+            &json!({ "credential": false }),
+        ));
+        user_records(&s, &want).await?;
+        // The credential's delete is the one statement between them; each has its record.
+        assert_eq!(
+            (with.statements, with.round_trips),
+            (without.statements + 1, without.round_trips + 1),
+            "{with:?} against {without:?}"
+        );
+        // An action deleting two users: one record per user, `via` `action`.
+        let ops = json!([
+            { "op": "delete", "model": USER, "id": pim.to_string() },
+            { "op": "delete", "model": USER, "id": quin.to_string() },
+        ]);
+        let body = json!({ "ids": [first], "args": { "ops": ops.to_string() } });
+        let (status, found) = s
+            .post(ACME, MIA, "sales:order", "actions/run_ops", &body)
+            .await?;
+        assert_eq!(status.as_u16(), 200, "{found}");
+        want.push(record(
+            "user.delete",
+            "action",
+            pim,
+            &json!({ "credential": true }),
+        ));
+        want.push(record(
+            "user.delete",
+            "action",
+            quin,
+            &json!({ "credential": false }),
+        ));
+        user_records(&s, &want).await?;
+        verified(&s).await?;
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_refused_login_companies_or_delete_write_appends_nothing() -> Result {
+    zn_sql::block_on(async {
+        let s = people_admin().await?;
+        credential(&s, 2, "bob@example.org").await?;
+        credential(&s, 3, "mia@example.org").await?;
+        let before = verified(&s).await?;
+        // Alice administers no account (`ZN-A630`), for every one of the three, her own record
+        // and another's.
+        for id in [1, 2] {
+            for values in [
+                json!({ "login": "x@example.org" }),
+                json!({ "companies": [1, 2] }),
+            ] {
+                let body = json!({ "version": version(&s, id).await?, "values": values });
+                let (status, found) = s.patch(ACME, ALICE, USER, id, &body).await?;
+                assert_eq!(status.as_u16(), 403, "{found}");
+                assert_eq!(found["code"], "ZN-A630", "{found}");
+            }
+            let (status, found) = s.delete(ACME, ALICE, USER, id).await?;
+            assert_eq!(status.as_u16(), 403, "{found}");
+            assert_eq!(found["code"], "ZN-A630", "{found}");
+        }
+        // A missing user, for each.
+        for values in [
+            json!({ "login": "x@example.org" }),
+            json!({ "companies": [1] }),
+        ] {
+            let body = json!({ "version": 1, "values": values });
+            let (status, found) = s.patch(ACME, MIA, USER, 999_999, &body).await?;
+            assert_eq!(status.as_u16(), 404, "{found}");
+        }
+        let (status, found) = s.delete(ACME, MIA, USER, 999_999).await?;
+        assert_eq!(status.as_u16(), 404, "{found}");
+        // A login another user's record holds (the record's unique rule), one only Mia's credential
+        // holds once normalized (`ZN-A517`), and a stale version.
+        let ((status, found), _) = patch(&s, 2, json!({ "login": "mia@example.org" })).await?;
+        assert_eq!(
+            (status, &found["code"]),
+            (409, &json!("ZN-H416")),
+            "{found}"
+        );
+        let ((status, found), _) = patch(&s, 2, json!({ "login": "MIA@example.org" })).await?;
+        assert_eq!(
+            (status, &found["code"]),
+            (409, &json!("ZN-A517")),
+            "{found}"
+        );
+        let stale = version(&s, 2).await?.as_i64().ok_or("no version")? + 1;
+        let stale = json!({ "version": stale, "values": { "login": "y@example.org" } });
+        let (status, found) = s.patch(ACME, MIA, USER, 2, &stale).await?;
+        assert_eq!(status.as_u16(), 409, "{found}");
+        user_records(&s, &[]).await?;
+        assert_eq!(
+            verified(&s).await?,
+            before,
+            "no record of any refused write"
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn an_action_failing_after_a_login_companies_and_delete_write_appends_nothing() -> Result {
+    zn_sql::block_on(async {
+        let s = people_admin().await?;
+        let first = s
+            .create(
+                ACME,
+                ALICE,
+                "sales:order",
+                &order("S1", RICH, &[("Pen", "1", "2")]),
+            )
+            .await?;
+        credential(&s, 2, "bob@example.org").await?;
+        // The login, the companies and a delete, then a failing write: all roll back.
+        let gone = s
+            .create(
+                ACME,
+                MIA,
+                USER,
+                &json!({ "name": "Rae", "login": "rae@example.org" }),
+            )
+            .await?;
+        let made = vec![record(
+            "user.create",
+            "api",
+            gone,
+            &json!({ "active": true, "roles": [] }),
+        )];
+        let before = verified(&s).await?;
+        let failing = json!([
+            { "op": "update", "model": USER, "id": "2", "values": { "login": "z@example.org" } },
+            { "op": "update", "model": USER, "id": "2", "values": { "companies": [1, 2] } },
+            { "op": "delete", "model": USER, "id": gone.to_string() },
+            { "op": "update", "model": "sales:order", "id": "999999", "values": { "terms": "x" } },
+        ]);
+        let body = json!({ "ids": [first], "args": { "ops": failing.to_string() } });
+        let (status, found) = s
+            .post(ACME, MIA, "sales:order", "actions/run_ops", &body)
+            .await?;
+        assert!(!status.is_success(), "{status} {found}");
+        let (_, bob) = s.get(ACME, MIA, USER, 2).await?;
+        assert_eq!(
+            bob["record"]["login"],
+            json!("bob@example.org"),
+            "rolled back"
+        );
+        user_records(&s, &made).await?;
+        assert_eq!(
+            verified(&s).await?,
+            before,
+            "no record of the rolled back writes"
+        );
+        // The same three user writes without the failing one commit and write their three records:
+        // the failing action ran them before it failed, and its rollback took their records too.
+        let ops = Json::Array(failing.as_array().ok_or("ops")?[..3].to_vec());
+        let body = json!({ "ids": [first], "args": { "ops": ops.to_string() } });
+        let (status, found) = s
+            .post(ACME, MIA, "sales:order", "actions/run_ops", &body)
+            .await?;
+        assert_eq!(status.as_u16(), 200, "{found}");
+        let mut want = made;
+        want.extend([
+            record("user.login", "action", 2, &json!({ "credential": true })),
+            record("user.companies", "action", 2, &json!({ "set": [[1, 2]] })),
+            record(
+                "user.delete",
+                "action",
+                gone,
+                &json!({ "credential": false }),
+            ),
+        ]);
+        user_records(&s, &want).await?;
+        Ok(())
+    })?
+}

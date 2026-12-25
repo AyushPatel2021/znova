@@ -11,7 +11,11 @@
 //!   sending the value it already holds writes none);
 //! - `session.revoke` right after each `user.disable`: the same commit ends every session of that
 //!   user ([`UserAudits::disabled`], `zn_auth::credential::revoke_item`), so re-enabling brings
-//!   none back (docs/decisions.md 7.7 "Ending sessions").
+//!   none back (docs/decisions.md 7.7 "Ending sessions");
+//! - `user.login` when a write changed a user's login (the record's value or the credential's
+//!   sign-in name), with whether the credential was renamed, never the login itself;
+//! - `user.companies` when a write changed a user's company links, shaped as `user.roles`;
+//! - `user.delete` for each user record deleted, with whether a credential went with it (#669).
 //!
 //! The actor is the calling user (none for a role run or a caller with no user yet), `via` the path
 //! the write came through: `api` for the record API, `action` for an action, `job` for a schedule
@@ -27,9 +31,17 @@ use super::changes::Links;
 /// What a write did to one user, noted as it happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Noted {
-    Created { active: bool, roles: Vec<i64> },
+    Created {
+        active: bool,
+        roles: Vec<i64>,
+    },
     Roles(Links),
     Active(bool),
+    /// The login changed; whether the credential was renamed with it.
+    Login(bool),
+    /// The record deleted; whether a credential went with it.
+    Deleted(bool),
+    Companies(Links),
 }
 
 /// The user records one write makes, in the order it made them.
@@ -130,6 +142,14 @@ impl UserAudits {
                 Body::user_roles(actor, via, model, user, RolesChange::Delta { add, remove })
             }
             Noted::Active(active) => Body::user_active(actor, via, model, user, *active),
+            Noted::Login(credential) => Body::user_login(actor, via, model, user, *credential),
+            Noted::Deleted(credential) => Body::user_delete(actor, via, model, user, *credential),
+            Noted::Companies(Links::Set(set)) => {
+                Body::user_companies(actor, via, model, user, RolesChange::Set(set))
+            }
+            Noted::Companies(Links::Delta { add, remove }) => {
+                Body::user_companies(actor, via, model, user, RolesChange::Delta { add, remove })
+            }
         }
     }
 }
@@ -190,6 +210,31 @@ impl UserAudits {
     pub(crate) fn revoke(&self, tenant: TenantId) -> Result<Option<Fixed>, crate::error::ApiError> {
         zn_auth::credential::revoke_item(tenant, &self.disabled(), std::time::SystemTime::now())
             .map_err(|e| super::apply::auth_error(&e))
+    }
+}
+
+// ── Logins, deletes and companies | #669 ──
+
+impl UserAudits {
+    /// User `user`'s login written: a record only when it `changed`, the record's value or the
+    /// credential's sign-in name (`renamed`, which a change of case alone may leave as it was).
+    pub(crate) fn login(&mut self, model: &str, user: i64, changed: bool, renamed: bool) {
+        if changed || renamed {
+            self.records
+                .push((model.to_owned(), user, Noted::Login(renamed)));
+        }
+    }
+
+    /// User `user` deleted; `credential` when its credential went with it. One record per user.
+    pub(crate) fn deleted(&mut self, model: &str, user: i64, credential: bool) {
+        self.records
+            .push((model.to_owned(), user, Noted::Deleted(credential)));
+    }
+
+    /// The company links of user `user` changed by `change`.
+    pub(crate) fn companies(&mut self, model: &str, user: i64, change: &Links) {
+        self.records
+            .push((model.to_owned(), user, Noted::Companies(change.clone())));
     }
 }
 

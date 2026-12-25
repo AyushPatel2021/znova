@@ -42,8 +42,10 @@ pub const ROLE_IDS_MAX: u32 = 1_000;
 /// The largest `user.roles` body any valid write makes ([`Body::user_roles`]): an add and a remove of
 /// [`ROLE_IDS_MAX`] ids each, every id apart from the next and at the largest id, so each is its own
 /// run; the longest `via`, every character past the Basic Multilingual Plane; the longest model and
-/// user; the keys, the kind and the actor. The largest body of every other kind is smaller, and
-/// [`BodyLimit::DEFAULT`] is the next power of two above this (docs/decisions.md 7.7 "Limits").
+/// user; the keys, the kind and the actor. A `user.companies` body has the same shape and bounds
+/// and a kind four bytes longer, inside [`ENVELOPE_BYTES`], so this bounds it too (#669). The
+/// largest body of every other kind is smaller, and [`BodyLimit::DEFAULT`] is the next power of two
+/// above this (docs/decisions.md 7.7 "Limits").
 pub const ROLES_BODY_MAX: u32 = 2 * ROLE_IDS_MAX * WIDEST_RUN_BYTES
     + VIA_CHARS_MAX * WIDEST_CHAR_BYTES
     + SUBJECT_CHARS_MAX
@@ -80,13 +82,19 @@ pub enum Kind {
     SequenceExplicit,
     /// A user record made active again (`user.disable`'s other way, docs/decisions.md 7.7).
     UserEnable,
+    /// A user record's login changed (#669): never the login itself (7.7 "Personal data").
+    UserLogin,
+    /// A user record deleted, its credential with it (#669).
+    UserDelete,
+    /// A user record's companies changed (#669).
+    UserCompanies,
     /// A page of dead jobs made ready again by an operator (docs/decisions.md 2.3 "Requeue of a dead
     /// job", #660).
     JobRequeue,
 }
 
 /// Every kind, the fixed label set of `zn_audit_writes_total{kind}` (rule 20).
-pub const KINDS: [Kind; 18] = [
+pub const KINDS: [Kind; 21] = [
     Kind::PasswordSet,
     Kind::PasswordReset,
     Kind::SessionRevoke,
@@ -104,6 +112,9 @@ pub const KINDS: [Kind; 18] = [
     Kind::AuditDrop,
     Kind::SequenceExplicit,
     Kind::UserEnable,
+    Kind::UserLogin,
+    Kind::UserDelete,
+    Kind::UserCompanies,
     Kind::JobRequeue,
 ];
 
@@ -135,6 +146,9 @@ impl Kind {
             Self::AuditDrop => "audit.drop",
             Self::SequenceExplicit => "sequence.explicit",
             Self::UserEnable => "user.enable",
+            Self::UserLogin => "user.login",
+            Self::UserDelete => "user.delete",
+            Self::UserCompanies => "user.companies",
             Self::JobRequeue => "job.requeue",
         }
     }
@@ -658,6 +672,69 @@ impl Body {
         Self::new(Kind::SessionRevoke, actor, via, Some(&subject), detail)
     }
 
+    // ── Logins, deletes and companies of user records | #669 ──
+
+    /// The login of user record `user` changed by `actor` through `via` (`user.login`): about
+    /// `<model>/<user>`, with whether the user's credential, the name they sign in with, was renamed
+    /// with it (`credential`; false for a user who has none yet, or whose sign-in name is already
+    /// the new one once normalized). Never the login, old or new: a login is personal data (7.7
+    /// "Personal data"), and the record's own history keeps the values.
+    ///
+    /// # Errors
+    /// `ZN-A562`: as [`Body::user_roles`].
+    pub fn user_login(
+        actor: Option<i64>,
+        via: Via,
+        model: &str,
+        user: i64,
+        credential: bool,
+    ) -> Result<Self, AuditError> {
+        let subject = user_subject(model, user, &[])?;
+        let mut detail = Map::new();
+        detail.insert("credential".to_owned(), Json::from(credential));
+        Self::new(Kind::UserLogin, actor, via, Some(&subject), detail)
+    }
+
+    /// User record `user` deleted by `actor` through `via` (`user.delete`, one record per user):
+    /// about `<model>/<user>`, with whether a credential, and with it every session and sign-in
+    /// failure of the user, went with the record (`credential`).
+    ///
+    /// # Errors
+    /// `ZN-A562`: as [`Body::user_roles`].
+    pub fn user_delete(
+        actor: Option<i64>,
+        via: Via,
+        model: &str,
+        user: i64,
+        credential: bool,
+    ) -> Result<Self, AuditError> {
+        let subject = user_subject(model, user, &[])?;
+        let mut detail = Map::new();
+        detail.insert("credential".to_owned(), Json::from(credential));
+        Self::new(Kind::UserDelete, actor, via, Some(&subject), detail)
+    }
+
+    /// The companies of user record `user` changed by `actor` through `via` (`user.companies`):
+    /// about `<model>/<user>`, with what the write gave as company record ids in runs, the same
+    /// shape as [`Body::user_roles`]: the whole new list (`set`), or the companies added and
+    /// removed (`add`, `remove`). Written only when the links changed. A list is bounded as a role
+    /// list is ([`ROLE_IDS_MAX`]), so its largest body fits under [`ROLES_BODY_MAX`] too.
+    ///
+    /// # Errors
+    /// `ZN-A562`: a model that is no framework name, a user or company id below 1, or as
+    /// [`Body::new`].
+    pub fn user_companies(
+        actor: Option<i64>,
+        via: Via,
+        model: &str,
+        user: i64,
+        change: RolesChange<'_>,
+    ) -> Result<Self, AuditError> {
+        let mut body = Self::user_roles(actor, via, model, user, change)?;
+        body.kind = Kind::UserCompanies;
+        Ok(body)
+    }
+
     // ── Dead jobs requeued | #660 ──
 
     /// One page of dead jobs of `kind` made ready again through `via` (`job.requeue`, no actor from the
@@ -680,27 +757,7 @@ impl Body {
     }
 }
 
-/// How a requeue chose its jobs ([`Body::job_requeue`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequeuedBy {
-    /// One job named by its id.
-    Id,
-    /// The jobs of one kind.
-    Kind,
-}
-
-impl RequeuedBy {
-    /// The name the record stores.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Id => "id",
-            Self::Kind => "kind",
-        }
-    }
-}
-
-/// What a write gave a user's roles ([`Body::user_roles`]).
+/// What a write gave a user's roles ([`Body::user_roles`]) or companies ([`Body::user_companies`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RolesChange<'a> {
     /// The whole new list.
@@ -906,4 +963,24 @@ fn runs(ids: &[i64]) -> Json {
             .map(|(a, b)| Json::Array(vec![Json::from(a), Json::from(b)]))
             .collect(),
     )
+}
+
+/// How a requeue chose its jobs ([`Body::job_requeue`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequeuedBy {
+    /// One job named by its id.
+    Id,
+    /// The jobs of one kind.
+    Kind,
+}
+
+impl RequeuedBy {
+    /// The name the record stores.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Id => "id",
+            Self::Kind => "kind",
+        }
+    }
 }

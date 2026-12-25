@@ -168,7 +168,9 @@ fn every_record_endpoint_stays_within_its_budget() -> Result {
 /// version read carries the old active marker, so a save of the value it holds costs what any
 /// one-field update costs, and turning it off adds its `user.disable` record, its `session.revoke`
 /// record and the bump ending the user's sessions to the commit wave (7.7 "Ending sessions"):
-/// three statements more, no round trip more.
+/// three statements more, no round trip more. A login change and a delete each add their record
+/// to the commit wave (#669): one statement more than before (8 and 7), no round trip more; the
+/// old login rides the version read.
 fn user_cases() -> Vec<Case> {
     let user = |what, budget, version: i64, values: Json| Case {
         what,
@@ -193,6 +195,23 @@ fn user_cases() -> Vec<Case> {
             2,
             json!({ "active": false }),
         ),
+        user(
+            "change a user's login: the old one rides the version read, the credential's read, \
+             and its record rides the commit wave",
+            budget(9, 7),
+            3,
+            json!({ "login": "bob.b@example.org" }),
+        ),
+        Case {
+            what: "delete a user: the credential's read, and its record rides the commit wave",
+            route: DELETE,
+            budget: budget(8, 6),
+            method: Method::DELETE,
+            path: api("/models/base:user/records/2"),
+            user: MIA.to_owned(),
+            body: None,
+            want: StatusCode::NO_CONTENT,
+        },
     ]
 }
 

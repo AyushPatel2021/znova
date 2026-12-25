@@ -376,11 +376,16 @@ impl<'a> Writer<'a> {
     ) -> Result<(), ApiError> {
         self.entering(model, Some(&changes))?;
         let active = self.active_written(model, &changes);
-        let Some((current, was_active)) = self.current(model, scope, id, active.as_ref()).await?
+        let login = self.login_change(model, &changes);
+        let login_column = login.as_ref().and_then(|(c, _)| c.as_ref());
+        let Some(was) = self
+            .current(model, scope, id, active.as_ref(), login_column)
+            .await?
         else {
             let refused = self.refusal(model, scope, id).await?;
             return Err(refused.unwrap_or_else(|| ApiError::no_record(id)));
         };
+        let current = was.version;
         if version.is_some_and(|v| v != current) {
             return Err(conflict(id));
         }
@@ -392,7 +397,6 @@ impl<'a> Writer<'a> {
             .note(model.handle(), &[id], &names)
             .await
             .map_err(fault)?;
-        let login = self.login_change(model, &changes);
         let Changes {
             mut columns,
             mut values,
@@ -449,17 +453,23 @@ impl<'a> Writer<'a> {
         }
         self.unguard(model, id);
         if let Some((_, now)) = active {
-            self.audits.active(&model.id, id, was_active, now);
+            self.audits.active(&model.id, id, was.active, now);
         }
         for (field, change) in &link_sets {
-            if self.change_links(model, field, id, change).await? && self.is_roles(model, field) {
-                self.audits.roles(&model.id, id, change);
+            if self.change_links(model, field, id, change).await? {
+                if self.is_roles(model, field) {
+                    self.audits.roles(&model.id, id, change);
+                } else if self.is_companies(model, field) {
+                    self.audits.companies(&model.id, id, change);
+                }
             }
         }
-        if let Some(login) = login {
-            zn_auth::credential::rename(self.tx, id, &login)
+        if let Some((_, login)) = login {
+            let renamed = zn_auth::credential::rename(self.tx, id, &login)
                 .await
                 .map_err(|e| auth_error(&e))?;
+            let differs = was.login.as_deref() != Some(login.as_str());
+            self.audits.login(&model.id, id, differs, renamed);
         }
         self.effects
             .note(model.handle(), &[id], &names)
@@ -493,11 +503,14 @@ impl<'a> Writer<'a> {
             .deleting(model.handle(), &[id])
             .await
             .map_err(fault)?;
-        if self.is_principal(model) {
+        let principal = self.is_principal(model);
+        let credential = if principal {
             zn_auth::credential::remove(self.tx, id)
                 .await
-                .map_err(|e| auth_error(&e))?;
-        }
+                .map_err(|e| auth_error(&e))?
+        } else {
+            false
+        };
         let deleted = self
             .tx
             .delete(&Delete {
@@ -520,6 +533,9 @@ impl<'a> Writer<'a> {
             };
         }
         self.unguard(model, id);
+        if principal {
+            self.audits.deleted(&model.id, id, credential);
+        }
         Ok(true)
     }
 
@@ -543,8 +559,13 @@ impl<'a> Writer<'a> {
             .is_some_and(|p| p.model == model.handle())
     }
 
-    /// The new login when `changes` write the login of a principal record.
-    fn login_change(&self, model: &Model, changes: &Changes<'_>) -> Option<String> {
+    /// The new login, with the login field's column, when `changes` write the login of a principal
+    /// record.
+    fn login_change(
+        &self,
+        model: &Model,
+        changes: &Changes<'_>,
+    ) -> Option<(Option<Ident>, String)> {
         let p = self.state.registry().principal()?;
         if p.model != model.handle() {
             return None;
@@ -554,7 +575,9 @@ impl<'a> Writer<'a> {
             .iter()
             .zip(&changes.values)
             .find_map(|(f, v)| match v {
-                Some(Value::Text(login)) if f.name == p.login => Some(login.clone()),
+                Some(Value::Text(login)) if f.name == p.login => {
+                    Some((f.column().cloned(), login.clone()))
+                }
                 _ => None,
             })
     }
@@ -1729,17 +1752,22 @@ impl Writer<'_> {
 
     /// The version of record `id` of `model` inside `scope` (`None`: not there), read with the old
     /// value of the user's active marker when the write sets it (`active`, the column and its new
-    /// value), in the same statement, so its audit record is written only when the value changes;
-    /// `false` when it is not read.
+    /// value) and the old login when it writes that (`login`, its column), in the same statement,
+    /// so their audit records are written only when a value changes; `false` and `None` when not
+    /// read.
     async fn current(
         &mut self,
         model: &Model,
         scope: &Scope,
         id: i64,
         active: Option<&(Ident, bool)>,
-    ) -> Result<Option<(i64, bool)>, ApiError> {
+        login: Option<&Ident>,
+    ) -> Result<Option<Was>, ApiError> {
         let mut columns = vec![sys("version")?];
         if let Some((column, _)) = active {
+            columns.push(col(column)?);
+        }
+        if let Some(column) = login {
             columns.push(col(column)?);
         }
         let read = Select {
@@ -1753,9 +1781,18 @@ impl Writer<'_> {
         };
         let tx = self.tx;
         let rows = self.attached(tx.select(&read)).await??;
+        let at_login = 1 + usize::from(active.is_some());
         Ok(rows.first().and_then(|r| {
-            let was_active = matches!(r.get(1), Some(Some(Value::Bool(true))));
-            int(r.first()).map(|version| (version, was_active))
+            let active = active.is_some() && matches!(r.get(1), Some(Some(Value::Bool(true))));
+            let login = match (login, r.get(at_login)) {
+                (Some(_), Some(Some(Value::Text(text)))) => Some(text.clone()),
+                _ => None,
+            };
+            int(r.first()).map(|version| Was {
+                version,
+                active,
+                login,
+            })
         }))
     }
 
@@ -1876,6 +1913,26 @@ fn now_failed(e: &zn_sql::WaveError, drawn: Option<usize>) -> ApiError {
         Some(at) if Some(at) == drawn => sequence::draw_error(&e.error),
         Some(_) => super::key::audit_failed(&e.error),
         None => ApiError::db(&e.error),
+    }
+}
+
+// ── Logins and companies of user records | #669 ──
+
+/// What the version read of an update found ([`Writer::current`]): the version, the user's old
+/// active marker (`false` when not read) and old login (`None` when not read).
+struct Was {
+    version: i64,
+    active: bool,
+    login: Option<String>,
+}
+
+impl Writer<'_> {
+    /// Whether `field` of `model` is the principal's company links.
+    fn is_companies(&self, model: &Model, field: &Field) -> bool {
+        self.state
+            .registry()
+            .principal()
+            .is_some_and(|p| p.model == model.handle() && p.companies == field.name)
     }
 }
 
