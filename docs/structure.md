@@ -1670,11 +1670,15 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`RUSTUP_TOOLCHAIN` overrides the file for editor components). The rust job starts Postgres in a step, not a
   service container: the image of `dev/compose.yaml` by the same digest, from Google's Docker Hub mirror first
   and Docker Hub second, three rounds with backoff, so one registry refusing pulls does not fail every PR.
-  Starting (in `rust` and `upgrade`) and restarting the container each get one more try, as Docker sometimes fails
-  to bind the port.
+  Starting a container (in `rust` and `upgrade`) gets one more try, as Docker sometimes fails to bind the port.
   It runs with the server flags of `dev/compose.yaml` (`pg_stat_statements` preloaded, which `answers.rs` reads).
-  Its tests build in one step (`cargo test --frozen --no-run`) and run in the next under their own 14-minute
-  `timeout-minutes`, inside the job's 26.
+  Its tests build in one step (`cargo test --frozen --no-run`, its JSON messages written to a file that names the
+  test binaries; the run step fails unless their number is that of cargo metadata's test targets) and run in the next under their own 14-minute
+  `timeout-minutes`, inside the job's 26. There the built test binaries run in two groups at once, `zn-server` and
+  `zn-cli` against the rest (#563), one binary at a time per group, each group against its own Postgres (54318 and
+  54319: tests change server-wide state), and `cargo clippy --all-targets -- -D warnings` runs as a third group
+  beside them, so it stays in this required check and off the critical path; every line carries its group and
+  a failed binary or clippy prints `FAILED:`. Doc tests run after, through cargo.
   `.github/workflows/scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily, on each push to `main`
   and on demand, read-only, and fails loudly; scheduled runs start 7 to 11 hours late (measured 2026-12-22), so
   the push trigger is what keeps the scan current. `pnpm audit` keeps
