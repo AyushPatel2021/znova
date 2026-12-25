@@ -1352,7 +1352,7 @@ fn a_user_disable_and_enable_name_only_the_user() {
     assert_eq!(on.kind(), Kind::UserEnable);
     assert_eq!(doc(&on)["kind"], "user.enable");
     assert_eq!(Kind::UserEnable.as_str(), "user.enable");
-    assert_eq!(KINDS.last(), Some(&Kind::UserEnable));
+    assert_eq!(KINDS.get(16), Some(&Kind::UserEnable));
 }
 
 #[test]
@@ -1488,4 +1488,130 @@ fn each_append_carries_its_kind_and_each_kind_its_place_in_kinds() {
     };
     assert_eq!(fixed.audit, Some(Kind::SessionRevoke));
     assert!(format!("{fixed:?}").contains("SessionRevoke"));
+}
+
+// ── Logins, deletes and companies of user records | #669 ──
+
+#[test]
+fn a_login_change_and_a_delete_name_the_user_and_the_credential_never_the_login() {
+    let api = || ok(Via::named("api"));
+    let login = ok(Body::user_login(Some(3), api(), "base:user", 9, true));
+    assert_eq!(login.kind(), Kind::UserLogin);
+    assert_eq!(
+        text(&login.bytes()),
+        r#"{"actor":3,"detail":{"credential":true},"kind":"user.login","subject":"base:user/9","via":"api"}"#
+    );
+    let gone = ok(Body::user_delete(
+        None,
+        ok(Via::cli("ops")),
+        "base:user",
+        9,
+        false,
+    ));
+    assert_eq!(gone.kind(), Kind::UserDelete);
+    assert_eq!(
+        text(&gone.bytes()),
+        r#"{"actor":null,"detail":{"credential":false},"kind":"user.delete","subject":"base:user/9","via":"cli:ops"}"#
+    );
+    for bad in [
+        Body::user_login(Some(3), api(), "Base:user", 9, true),
+        Body::user_login(Some(3), api(), "base:user", 0, true),
+        Body::user_login(Some(0), api(), "base:user", 9, true),
+        Body::user_delete(Some(3), api(), "", 9, true),
+        Body::user_delete(Some(3), api(), "base:user", -1, true),
+        Body::user_delete(Some(0), api(), "base:user", 9, true),
+    ] {
+        assert_eq!(refused(bad), "ZN-A562");
+    }
+}
+
+#[test]
+fn a_companies_change_keeps_what_the_write_gave_as_runs() {
+    let api = || ok(Via::named("action"));
+    let set = ok(Body::user_companies(
+        Some(3),
+        api(),
+        "base:user",
+        9,
+        RolesChange::Set(&[4, 2, 3, 7]),
+    ));
+    assert_eq!(set.kind(), Kind::UserCompanies);
+    assert_eq!(
+        text(&set.bytes()),
+        r#"{"actor":3,"detail":{"set":[[2,4],[7,7]]},"kind":"user.companies","subject":"base:user/9","via":"action"}"#
+    );
+    let delta = ok(Body::user_companies(
+        Some(3),
+        api(),
+        "base:user",
+        9,
+        RolesChange::Delta {
+            add: &[5],
+            remove: &[],
+        },
+    ));
+    assert_eq!(
+        doc(&delta)["detail"],
+        serde_json::json!({ "add": [[5, 5]], "remove": [] })
+    );
+    for bad in [
+        Body::user_companies(Some(3), api(), "base:user", 9, RolesChange::Set(&[0])),
+        Body::user_companies(
+            Some(3),
+            api(),
+            "base:user",
+            9,
+            RolesChange::Delta {
+                add: &[1],
+                remove: &[-2],
+            },
+        ),
+        Body::user_companies(Some(3), api(), "base user", 9, RolesChange::Set(&[1])),
+    ] {
+        assert_eq!(refused(bad), "ZN-A562");
+    }
+}
+
+/// The largest companies delta (as [`the_largest_roles_delta_fits_the_default_limit`], a kind four
+/// bytes longer) stays under `ROLES_BODY_MAX`, so the default limit holds every valid user write.
+#[test]
+fn the_largest_companies_delta_fits_under_the_roles_bound() {
+    let count = i64::from(ROLE_IDS_MAX);
+    let add: Vec<i64> = (0..count).map(|i| i64::MAX - 2 * i).collect();
+    let remove: Vec<i64> = (0..count).map(|i| i64::MAX - 1 - 2 * i).collect();
+    let operator: String = std::iter::repeat_n('\u{1F600}', VIA_CHARS_MAX as usize - 4).collect();
+    let model = format!("{}:{}", "m".repeat(63), "n".repeat(63));
+    let largest = ok(Body::user_companies(
+        Some(i64::MAX),
+        ok(Via::cli(&operator)),
+        &model,
+        i64::MAX,
+        RolesChange::Delta {
+            add: &add,
+            remove: &remove,
+        },
+    ));
+    let size = largest.bytes().len();
+    assert_eq!(size, 108_784);
+    assert!(size <= ROLES_BODY_MAX as usize);
+    assert!(append(TenantId(1), &largest, BodyLimit::DEFAULT).is_ok());
+}
+
+#[test]
+fn the_new_user_kinds_come_last_in_kinds() {
+    assert_eq!(
+        KINDS[KINDS.len() - 3..],
+        [Kind::UserLogin, Kind::UserDelete, Kind::UserCompanies]
+    );
+    for (kind, name) in [
+        (Kind::UserLogin, "user.login"),
+        (Kind::UserDelete, "user.delete"),
+        (Kind::UserCompanies, "user.companies"),
+    ] {
+        assert_eq!(kind.as_str(), name);
+        assert_eq!(
+            kind.place(),
+            KINDS.iter().position(|k| *k == kind).unwrap_or(99)
+        );
+    }
 }

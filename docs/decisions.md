@@ -10730,7 +10730,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
   verification as a record from the future.
 - *Body.* The exact canonical JSON bytes of every field of the record: `kind`, `actor`, `via`, `subject` and
   the kind's detail. `kind` is a framework name (`password.set`, `password.reset`, `session.revoke`,
-  `user.create`, `user.roles`, `user.disable`, `user.enable`, `sequence.explicit`, `secret.set`,
+  `user.create`, `user.roles`, `user.disable`, `user.enable`, `user.login`, `user.delete`,
+  `user.companies` (#669), `sequence.explicit`, `secret.set`,
   `secret.origins`, `secret.uses`, `secret.delete`, `secret.rotate`, `key.rewrap`, `tenant.hold_release`,
   `module.install`, `audit.drop` (retention, written by the owner only), `job.requeue` (section 2.3 "Requeue of a
   dead job", when built); a new kind is added in code with its test). A body never holds a secret, a token or a password, even hashed (rules 11, 19; a canary test per
@@ -10782,7 +10783,8 @@ that framework migrations and the partition run use; the zn-schema planner does 
   with that right; there is no write path to expose (rule 10). The audit log is not a source of the change
   log: appends are not record changes and reach no consumer.
 - *What writes it.* zn-auth's admin actions (password set and reset, session revoke of another user, user
-  create, roles and disable); the hold release (the same transaction as today, one statement more, its budget
+  create, roles, disable and enable, login change, delete and companies change: "As built (#669)" below); the
+  hold release (the same transaction as today, one statement more, its budget
   restated); `zn tenant token --reset-password` (`via` `cli:<operator>`; the stderr warning stays); the
   install executor once per tenant and run (`module.install` with the module versions, in the run's last
   transaction of that tenant). Section 7.6's secret actions write it when that slice lands. A record create
@@ -11197,7 +11199,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
   - *Where.* Every write of a user record goes through the shared writer (`Writer::create`, `Writer::update`;
     a run of updates on the principal model always goes op by op), so the writer notes what a write did to a
     user and the commit appends the records: the record API, actions and schedule pages alike, never a path
-    of their own. Deletes write none (no kind; the credential goes with the record).
+    of their own. Deletes write `user.delete` since #669 (below).
   - *What.* `user.create` per user record created, its detail `{"active", "roles"}` (role record ids as runs
     `[first, last]`, as `sequence.explicit` keeps record ids); `user.roles` when a write changed the role
     links, its detail what the write gave, not the resulting set (`{"set"}` the list sent, which keeps the
@@ -11222,8 +11224,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     record, one statement each and no round trip more, the audit head's lock the last the transaction
     takes; a refused write commits nothing and leaves none. A schedule page, which its job commits, sends
     them with its draw in one wave of their own before that commit (no round trip more when it draws, one
-    when it only audits). The bound (rule 18): a write appends at most two records per op on the principal
-    model (a create one, an update its roles and its marker), and each such op is already a statement of its
+    when it only audits). The bound (rule 18): a write appends at most five records per op on the principal
+    model (a create or a delete one; an update its roles, its companies, its marker with the
+    `session.revoke` of a disable, and its login; #669), and each such op is already a statement of its
     own (principal runs go op by op), so the records grow with the write and nothing else. They are never
     refused for being many: the draw, the records and the finish go in waves of at most `MAX_WAVE_ITEMS`
     (64), in their order, the draw first, the head lock last and the last wave with the `COMMIT`
@@ -11287,6 +11290,61 @@ that framework migrations and the partition run use; the zn-schema planner does 
     statements too: one round trip more each, the tenant's other audited writes wait for it); limits (the body limit, `MAX_IDS`); idempotency (a
     keyed write's replay is answered from its stored answer and appends nothing again); cache, queue, shard,
     replication: none.
+  - *Logins, deletes and companies* (2026-12-25, #669, branch `fix/user-audits-669`). Three admin actions
+    on users wrote no record (rule 19); now each writes one through the same writer and commit, in the order
+    the write noted them, with the user records after the draw, the bump and `sequence.explicit` (the lock
+    order of `key::closing` and `apply::now_items` is unchanged: the audit head last). Decided under
+    autopilot, with the reasons:
+    - `user.login` when an update of a user record changed its login: the record's value (the old one rides
+      the update's version read, one column more, no statement more) or the credential's sign-in name
+      (`zn_auth::credential::rename` already answers whether it renamed). Its detail is `{"credential"}`,
+      whether the credential was renamed with it (false for a user without one, or for a change of case the
+      normalized sign-in name already had). Never the login, old or new: a login is personal data and
+      "Personal data" above keeps bodies to ids and framework names. So a `user.login` record tells who
+      changed which user's login and when, and whether the sign-in name moved with it, never what the login
+      was or became. The values are kept only where the login field is tracked (7.12 "Tracked fields"),
+      in the record's history, for whoever may read it; `base`'s user login is not tracked today, so nothing
+      keeps the old value. A save sending the login it holds writes none.
+    - `user.delete` for each user record deleted, one record per user, never one per write: a subject is
+      `<model>/<id>`, so the log's `subject` filter finds a user's whole history, create to delete, as it does
+      for every other user kind; a delete of a principal record already goes op by op (`delete_run` refuses
+      the principal model), so the records grow with the write's own statements (rule 18) and never refuse
+      it, as the 64-statement waves above carry any number. Its detail `{"credential"}` says whether a
+      credential, and with it every session and sign-in failure of the user, went with the record
+      (`zn_auth::credential::remove`'s answer). No `session.revoke` follows it, unlike a disable: there is no
+      credential left whose epoch could move, and the detail already says the sessions went.
+    - `user.companies` when an update changed the user's company links (the link writers' answer, as for
+      roles), shaped as `user.roles`: `{"set"}` or `{"add", "remove"}` as the write gave them, company record
+      ids as runs. Its lists are bounded by `MAX_IDS` like role lists, and its kind is four bytes longer
+      than `user.roles`, inside `ROLES_BODY_MAX`'s envelope, so the default body limit holds its largest
+      delta too (108,784 bytes, tested). The current `company` field is not audited: it is no account
+      administration (the account gate does not guard it) and selects among companies the user already has.
+    - A write changing a login and the companies writes one record of each (the links first, then the
+      login), as a write changing roles and the marker writes both.
+    - Rule 17: one statement more per record and no round trip more. `roundtrips.rs` `user_cases` pins a
+      login change at 9 statements and 7 round trips (8 and 7 before) and a user delete at 8 and 6 (7 and 6
+      before); `audit_users.rs` proves a save of the same login costs only the credential's read it cost
+      before, a companies change costs exactly what the same roles change costs, and a delete with a
+      credential one statement more than one without (the credential's delete). The metrics label set
+      (`zn_audit_writes_total{kind}`) grows by the three kinds, every kind always present.
+    - Tests: `crates/zn-sql/src/audit/tests.rs` (each body's exact bytes, refusals, the largest companies
+      delta, the three kinds last in `KINDS`), `crates/zn-server/src/records/user_audit/tests.rs` (an
+      unchanged login notes nothing, a rename alone notes it, one delete record per user with no bump, the
+      order with roles, companies, login and a disable), `crates/zn-server/tests/audit_users.rs` (each action
+      one record with its body, through the record API and an action; a login canary in no record; a login
+      and companies in one write; `ZN-A630` for a caller whose update right a rule narrows, a missing user,
+      a login another user's record holds (`409 ZN-H416`) or only another user's credential holds once
+      normalized (`409 ZN-A517`), a stale version, and an action failing after all three writes leave none,
+      while the same three writes alone commit their three records; the chain verifies).
+    - Not here: a company or role record deleted removes its link rows to users through the link table's
+      cascade, a change of a user's companies or roles that no user write makes and no record shows (it only
+      narrows what the user holds); and a `user.create` does not name the companies the user was created
+      with. Both are #701.
+    - Design toolkit (rule 21): consistency (each record commits with its write); round trips (one statement
+      more per record, none more per write); locking (unchanged: the audit head last); limits (the body limit
+      and `MAX_IDS`, no new one); idempotency (a keyed replay appends nothing again); privacy (no login in a
+      body); cache, queue, shard, replication: none (the principal cache is still forgotten after every write
+      that touches the principal model).
 
 **Design toolkit** (rule 21, section 12): partitioning by time (retention by dropping partitions, never a
 `DELETE`; each partition's indexes small); locking: one row lock per tenant orders its chain, always the last
