@@ -156,55 +156,11 @@ date. Reports are kept in the private notes; this table is the public log.
 | 2026-12-25 | read-only code review (nothing built or run; the repository tools' self-tests in a throwaway worktree; CI timings over 29 main runs) | three agents: SQL, engine, schema, jobs, install and fair share; server, auth, runtime, logic, files, egress, secrets, observability and the CLI; TypeScript SDK, modules, tools and gates, CI and docs; re-check of the 2026-12-24c items | about 20 findings, no P1 (the open P1 stays #383); filed: #630 (every test file runs, a test beside every lib file), #631 (the audit body default), #632 (small follow-ups); comments on #563, #597, #612, #615; fixed since the last review: #472, #573, #594; CI wall p50 705 s |
 | 2026-12-25b | measured (scratch database of 1M orders, 1M lines, 1M contacts, 1M audit rows and 1M jobs plus 100 small tenants, auto_explain with ANALYZE and BUFFERS; CI timings over the last 100 runs; statement budgets read from `roundtrips.rs`) | three agents: SQL, engine, jobs and install; server, auth, runtime and files; TypeScript SDK, tools, CI, docs and cross-crate security; re-check of the 2026-12-25 items | about 22 findings, one P1: a sequence draw of 1000 ids over 1000 series takes 15.1 s (a 1000-order confirm answered 503 `ZN-H453`; 109 ms measured with the position counted in one pass; #615); raised: #598, #615; filed: #650, #652; fixed since the last review: #383 (#635, the sole-rule list at 0.5 to 1.1 ms, from 1,066 ms), #559 (#629), #630 (#634), #647 (#651); the upgrade test now runs on a crate update (#648); statement budgets unchanged apart from the new user routes of #582; tenant isolation clean on every captured statement; CI wall p50 705 s |
 | 2026-12-25c | read-only area reviews, early (nothing built or run), counted toward the next review | three agents, one area each: runtime and jobs (after #659); SQL compiler and engine (after #658 and #656); server and auth | about 24 findings, no P1; the security ones kept private and queued as hardening; filed: #663, #664, #665 (jobs), #666, #667 (SQL), #669, #670 (server), #672 (install holds), and #661 (P1: the lease prepared once with a generic plan, from the #659 review); zn-runtime clean; the per-rule branches of #658 only narrow and keep the tenant filter |
+| 2026-12-25g | read-only code review (nothing built or run; the repository tools' self-tests in a throwaway worktree; CI timings over 29 main runs) | one agent over CI, gates, docs and cross-crate security, after the early area reviews of 2026-12-25c (runtime and jobs, SQL and engine, server and auth) and the TypeScript SDK; re-check of the 2026-12-25 and 2026-12-25b items | 7 findings, no P1; filed: #688 (a bench profile without LTO: the perf job is the critical path in 3 of 7 runs), #689 (the typescript job without a lockfile, more push and config forms in the hook), #690 (test and bench settings documented); #272 narrowed; finished-work notes moved out of this section with a gate; fixed since the last review: #598, #615, #652, #661, #666, #676, #677, #683, #686; the hook reads the shell's quoting (#681, #687); CI wall p50 603 s |
 
-Next review: due by 2027-01-08, or after 15 more pull requests merged after #649, whichever comes first, before new
-builders start. Kind: read-only (the kinds take turns; 2026-12-25b was measured); it also re-checks the open items of
+Next review: due by 2027-01-08, or after 15 more pull requests merged after #687, whichever comes first, before new
+builders start. Kind: measured (the kinds take turns; 2026-12-25g was read-only); it also re-checks the open items of
 the reviews before it.
-
-Hardening, third pass (2026-12-25, #638): effect keys are `zn-` and a keyed digest under a key derived from the master
-key (`zn_secret::keyed`, decisions 7.6 "Derived keys"; the server's worker sets it from a ready master key, `ZN-J713`
-without one). Every blocking file step holds a permit of `ZN_FILES_STORE_STEPS` and its tenant's share until its thread
-is done (`zn_files::Steps`, `503 ZN-F250`), and the blocking pool is `ZN_BLOCKING_THREADS`, file work at most half of
-it. A signed-in user sets at most `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` passwords (`zn_auth::actors`, `429 ZN-A504`,
-counted in `zn_auth_password_set_refusals_total`). Tests: `zn-secret` `keyed` (a known answer),
-`zn-jobs/tests/effects.rs`, `zn-files` `steps` and `store/tests.rs`, `zn-server/tests/passwords.rs`, `secrets.rs`.
-
-Hardening, third pass, second pull request (2026-12-25, #641): a numbered field's index refused for repeated numbers
-logs each tenant to fix with its count; holding those tenants so the rest of the fleet goes on is the next entry
-(decisions 7.17 part 4). Test: `zn-install/tests/numbered.rs`.
-
-Hardening, third pass, holds for repeated numbers (2026-12-25, #655): each tenant whose numbers repeat is held with
-`ZN-H819` (a tenant held for another reason keeps that hold), the release is finished without the index and the rest
-of the fleet upgrades; while the numbers still repeat a run of the same target counts them and records no release, and
-once none repeats it builds the index and moves and releases the held tenants (decisions 7.17 part 4 (2)). Tests:
-`zn-install/tests/numbered.rs`, `zn-sql/tests/control.rs`.
-
-Job lease and kinds no worker runs (2026-12-25, #598): the lease's expired branch is one range per kind and the burial
-reads only last attempts (`jobs-0004-lease-kinds`, two partial indexes), both walked only once a lease ran out, so a
-backlog of expired jobs of foreign kinds no longer slows a lease (244 ms to 2.2 ms beside 50,000) and a busy tenant's
-lease stays as before (626 buffers over 200 kinds); a job of a kind no handler runs is buried after
-`ZN_JOBS_UNHANDLED_GRACE_H` (`ZN-J820`, `zn_jobs_unhandled_total`), and until then the loop skips a tenant whose last
-visit found nothing for one poll, never one short of effect slots (`zn_jobs_visits_skipped_total`; decisions 2.3
-"Leases"). Requeueing a dead job: #660. The planned call and run-as
-key migrations move to `jobs-0005-call-user` and `jobs-0006-run-as-key`. Tests: `zn-jobs/tests/unhandled.rs`,
-`barren.rs`, `zn-sql/tests/queue_plans.rs`.
-
-Hardening, fourth pass (2026-12-25): a job runs as a user only when its kind carries its caller and loads the user
-again (module path `ZN-J707` / `ZN-J716`, the worker buries the rest with `ZN-J707`); a held or suspended tenant leases
-framework upkeep only, decided by each kind's registration (`Handlers::with_tenant_work`, every module schedule so
-registered), for the lease and the tick; `Worker::pass` exists only in test builds (zn-jobs' `test-pass`, a test-only
-switch). Decisions 2.3 "Admission". Tests: `zn-jobs/tests/admission.rs`, `zn-server/tests/jobs.rs`.
-Prepared job lease (2026-12-25, #661): each writer connection prepares the job lease once and runs it on a generic plan
-(`zn-sql/src/db/generic.rs`; the plan mode set for the opening wave's transaction only, a stale statement resent once),
-so a lease skips its 2.1 to 2.3 ms of planning (decisions 2.3 "Leases", *Prepared lease*; `zn_db_wave_prepares_total`).
-Proved by `zn-sql/tests/lease_prepared.rs` (one prepare per connection, the stale resend) and `zn-jobs/tests/barren.rs`
-(a visit whose lease timed out is never skipped).
-
-Hardening, sixth pass (2026-12-25): zn-build writes each output whole (a new temporary file beside it, flushed, then
-renamed into place), the lockfile and bundle before the manifest, removals last, and only into a real module folder and
-`dist/` over regular files (`ZN-E525`, looked at for every folder before any is evaluated; `packages/sdk/src/outputs.ts`);
-zn-types writes `.gen/models.d.ts` the same way. Leftover temporary files are ignored by git and left out of the copy
-and the build cache's hash (decisions 4, the build sandbox). Test: `packages/sdk/test/outputs.test.ts`.
 
 ## Routines
 
@@ -212,7 +168,7 @@ Rules: CLAUDE.md, "Routines". The lead updates the last done and next due column
 
 | Routine | How often | Last done | Next due |
 |---|---|---|---|
-| RO1 Dependency and advisory scan (CI schedule, and every push to `main` since 2026-12-18) | daily | 2026-12-24 (last scheduled run 09:00 UTC, success; the cron runs 6 to 11 h late, the scans on every push to `main` cover the gap; started 2026-12-15, cron moved to 02:23 UTC on 2026-12-21) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without activity: re-enable it |
+| RO1 Dependency and advisory scan (CI schedule, and every push to `main` since 2026-12-18) | daily | 2026-12-25 (last scheduled run 09:13 UTC, success; the cron runs 6 to 11 h late, the scans on every push to `main` cover the gap; started 2026-12-15, cron moved to 02:23 UTC on 2026-12-21) | daily; read a failed run the same day. GitHub disables a scheduled workflow after 60 days without activity: re-enable it |
 | RO8 Action and crate update pass (7-day cooldown) | weekly | 2026-12-25, crate half (#344, #644): 50 lock entries (serde 1.0.230, hyper 1.13.1 with its timer re-checked, rustls 0.23.49 on aws-lc-rs 1.20.0, tokio-postgres 0.7.19, tokio 1.54.2, tracing 0.1.45, base64 0.23.1 for zn-auth so the tree holds one), the cpufeatures build script reviewed and allowed, two bench baselines lowered after hyper 1.13.1; the next pass picks up tokio 1.55.0, cc 1.15.0, libc 0.2.192, thiserror 2.0.24 and smallvec 1.16.7 once past the cooldown. 2026-12-24, actions and pnpm half (pnpm 12.29.0 to 12.30.1; the five actions on their latest releases; oxlint 1.99.0, oxlint-tsgolint 7.1.2000 and typescript 7.1.2 still inside the cooldown; `pnpm audit` clean) | actions and pnpm by 2026-12-31, crates by 2027-01-01 |
 | RO2 Upgrade test gate, previous release to current, with data; a second run changes nothing | every pull request touching manifests, migrations, install | a CI job since 2026-12-24 (`upgrade`, decisions 5 "RO2 gate"), not yet a required check (owner question pending), so the merge flow watches it by name | every pull request the job runs on |
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches, the zn-build cache's `compile/` folders) | weekly | 2026-12-24 (disk 43 %; ten local agent branches already contained in `main` deleted; test templates and the gate databases left, builders were running; dev services re-created so the Postgres log rotation applies; no browser or profile left) | by 2026-12-31 |

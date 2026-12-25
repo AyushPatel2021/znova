@@ -277,7 +277,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_password_literals(files, cwd, base=base) + check_unchecked_pipes(files, cwd)
                 + check_backend_signals(files, cwd) + check_bench_baselines(files, cwd)
                 + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd)
-                + check_decimal_context(files, cwd))
+                + check_decimal_context(files, cwd) + check_review_section(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -583,6 +583,7 @@ def self_test() -> None:
     bench_baselines_self_test()
     test_files_self_test()
     decimal_context_self_test()
+    review_section_self_test()
     print("check_repo self-test passed")
 
 
@@ -4336,6 +4337,60 @@ def decimal_context_self_test() -> None:
         for entry in ("named.py", "none.py", "gone.py"):
             stale = check_decimal_context(files, root, {entry: "r"})
             assert any(e.startswith(f"{entry}: a stale DECIMAL_CONTEXT_ALLOWED") for e in stale), stale
+
+
+# "System reviews" in docs/status.md is the review log: its intro, the table and the "Next review" paragraph. Notes of
+# finished work drifted into it twice (the 2026-12-24b and 2026-12-25g reviews); they belong in docs/status-history.md.
+REVIEW_SECTION = "a paragraph under \"System reviews\" that is neither its intro, a table row nor the \"Next review\" " \
+                 "paragraph: move notes of finished work to docs/status-history.md"
+
+
+def review_section_errors(text: str, name: str = "docs/status.md") -> list[str]:
+    lines = text.splitlines()
+    try:
+        start = lines.index("## System reviews")
+    except ValueError:
+        return []
+    errors, table_seen, paragraph_ok, previous_blank = [], False, True, True
+    for n, line in enumerate(lines[start + 1:], start + 2):
+        if line.startswith("## "):
+            break
+        if not line.strip():
+            previous_blank = True
+            continue
+        if line.startswith("|"):
+            table_seen, paragraph_ok = True, True
+        elif previous_blank:
+            # A new paragraph: before the table it is the intro, after it only "Next review" may stand.
+            paragraph_ok = not table_seen or line.startswith("Next review:")
+            if not paragraph_ok:
+                errors.append(f"{name}:{n}: {REVIEW_SECTION}")
+        previous_blank = False
+    return errors
+
+
+def check_review_section(files: list[str], cwd: Path) -> list[str]:
+    if "docs/status.md" not in files:
+        return []
+    text = read("docs/status.md", cwd)
+    if text is None:
+        return ["docs/status.md: cannot read it from the index, so the review section gate cannot check it"]
+    return review_section_errors(text)
+
+
+def review_section_self_test() -> None:
+    head = "# Status\n\n## System reviews\n\nIntro line.\nMore intro.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n"
+    tail = "\n## Routines\n\nAnything here.\n\nMore.\n"
+    good = head + "Next review: due soon,\nsecond line.\n" + tail
+    assert review_section_errors(good) == [], review_section_errors(good)
+    bad = head + "Next review: due soon.\n\nHardening, a pass: notes.\nmore notes.\n" + tail
+    assert review_section_errors(bad) == [f"docs/status.md:14: {REVIEW_SECTION}"], review_section_errors(bad)
+    glued = head + "Next review: due soon.\n\nA note.\nB note.\n\nC note.\n" + tail
+    assert len(review_section_errors(glued)) == 2, review_section_errors(glued)
+    assert review_section_errors("# Status\n") == []
+    # A paragraph between table rows is refused too, and the next section's paragraphs are not this gate's.
+    split = head.replace("| 1 | 2 |\n", "| 1 | 2 |\n\nStray.\n\n| 3 | 4 |\n") + "Next review: x.\n" + tail
+    assert len(review_section_errors(split)) == 1, review_section_errors(split)
 
 
 if __name__ == "__main__":
