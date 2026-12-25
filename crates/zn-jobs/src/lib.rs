@@ -65,6 +65,7 @@ pub use worker::{
     Admit, BURY_PAGE, Config, DEFAULT_EFFECTS, MAX_EFFECTS, MAX_VISIT, Outcome, Pass, Tenants,
     Worker, code_of, digest, due_scan, effects_share,
 };
+pub use worker::{MAX_UNHANDLED_GRACE, UNHANDLED_GRACE};
 
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";
@@ -90,6 +91,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
         FrameworkMigration {
             id: "jobs-0003-purge",
             ops: zn_sql::queue::purge_index()?,
+        },
+        FrameworkMigration {
+            id: "jobs-0004-lease-kinds",
+            ops: zn_sql::queue::lease_kind_indexes()?,
         },
     ])
 }
@@ -129,7 +134,8 @@ mod tests {
             Ok(vec![
                 ("jobs-0001-queue", 4),
                 ("jobs-0002-lease", 2),
-                ("jobs-0003-purge", 1)
+                ("jobs-0003-purge", 1),
+                ("jobs-0004-lease-kinds", 2)
             ])
         );
         let sql: Vec<String> = list.map_or_else(
@@ -175,6 +181,25 @@ mod tests {
                 && s.contains("\"zn_job__finished__ix\"")
                 && s.contains("WHERE \"state\" IN (E'done', E'dead')")),
             "{purge:?}"
+        );
+        let kinds: Vec<String> = framework_migrations(&role).map_or_else(
+            |_| Vec::new(),
+            |l| {
+                l[3].ops
+                    .iter()
+                    .flat_map(zn_sql::ddl::DdlOp::statements)
+                    .collect()
+            },
+        );
+        assert!(
+            kinds.iter().all(|s| s.contains("CONCURRENTLY"))
+                && kinds
+                    .iter()
+                    .any(|s| s.contains("\"zn_job__kind_lease__ix\""))
+                && kinds
+                    .iter()
+                    .any(|s| s.contains("\"zn_job__last_attempt__ix\"")),
+            "{kinds:?}"
         );
         let sweep = sweep_schedule().map_err(|e| e.to_string());
         assert_eq!(

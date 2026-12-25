@@ -841,7 +841,7 @@ only wake a worker sooner.
   the application role. Columns: `kind` (which handler runs it), `payload` (JSON), `run_as_user` or
   `run_as_role` (one of them, or neither for a framework job), `for_user` (planned with D3, section 2.3
   "External calls in a business flow": the queuing user of a `zn.call_as` job, only beside
-  `run_as_role`, framework migration `jobs-0004-call-user`), `state` (`ready`, `running`, `done`,
+  `run_as_role`, framework migration `jobs-0005-call-user`), `state` (`ready`, `running`, `done`,
   `dead`), `attempts`, `max_attempts`, `run_at`, `lease_until`, `lease_token`, `idempotency_key`,
   `last_error`, `created_at`, `finished_at`. Its schedule state is `zn_job_schedule (tenant_id, name)`
   with the cron it was computed from and `next_at`. The statements are fixed and parameterised in
@@ -857,13 +857,79 @@ only wake a worker sooner.
   default, 1 to 10,000), the oldest lease first, picked `FOR UPDATE SKIP LOCKED` in their own
   `MATERIALIZED` CTE; a tenant with more stays due (its first `lease_until` is past, so the due listing
   keeps it) and the next visits bury the rest (2026-12-24, #536: an unbounded burial of 200,000 such
-  jobs took one lease 3.2 s, 2.65M buffers and 200,000 row locks). While such a backlog lasts, the
-  expired branch of each candidate set still walks the running jobs' `lease_until` index past it
-  (about 3,800 buffers per candidate CTE at 200,000 jobs, shrinking by 1,000 per visit as the backlog
-  drains): left on purpose, since a partial index of retryable running jobs would add an index write to
-  every lease for a cost that only exists while a backlog drains (2026-12-06: as `UPDATE ... WHERE id IN (SELECT ...
-  LIMIT n FOR UPDATE SKIP LOCKED)` a plan that ran the subquery again per row skipped the rows the
-  statement had just updated and leased more than `n`, a CI flake in `deadline.rs`); each lease counts an attempt, sets `lease_until` from the database clock (no clock
+  jobs took one lease 3.2 s, 2.65M buffers and 200,000 row locks). *Running jobs split by attempt*
+  (2026-12-25, #598; framework migration `jobs-0004-lease-kinds`, risk R0, two indexes built
+  concurrently): the burial reads `zn_job__last_attempt__ix (tenant_id, lease_until) WHERE state =
+  'running' AND attempts >= max_attempts`, and the expired branch of each candidate set is one
+  `LATERAL` range per kind of `zn_job__kind_lease__ix (tenant_id, kind, lease_until) WHERE state =
+  'running' AND attempts < max_attempts`, run only when the tenant holds a lease that ran out (one
+  descent of `zn_job__running__ix (tenant_id, lease_until) WHERE state = 'running'`, the check the due
+  listing's lease half makes), so neither walks rows it never takes: before, both filtered `attempts` and
+  `kind` after the running jobs' `lease_until` index, and a backlog of expired jobs (a crash, a rolling
+  deploy, kinds this worker does not run) slowed every lease of its tenant. This reverses the earlier
+  choice (2026-12-24) to leave that walk while a backlog drains: a backlog of kinds no worker here runs
+  never drains by burial, and the review of 2026-12-25b measured one tenant at one core of database
+  time. Measured on one database with Postgres 18 (`jit=off` as every pool sets it, a lease of 3 plain
+  and 2 effect jobs over 20 plain and 2 effect kinds, median of seven): beside 50,000 expired jobs of
+  five foreign kinds with attempts left, 244 ms and 150,325 buffers before, 2.2 ms and 236 after; beside
+  40,000 last attempts of a known kind with a burial page of 100, 60 ms and 82,597 before, 4.7 ms and
+  2,484 after (the page itself); a tenant without a backlog, 1.3 to 1.6 ms and 180 to 213 buffers
+  before, 2.0 to 2.3 ms and 222 to 305 after (the walks below, about ten buffers, and noise on a shared
+  machine). A busy tenant (rv659: 2,000 live leases over 200 kinds the worker runs, nothing expired):
+  1.34 ms and 623 buffers before #598; 4.9 ms and 1,434 with this change's first version, whose
+  running-kind walk (406 buffers: it feeds a data-modifying CTE, so it always ran to its end) and
+  expired probes (one per kind) ran whenever the tenant had a running job; 1.9 ms and 626 with the gate
+  on an expired lease (the plan's own nodes 0.74 against 0.84 ms; the rest is the executor's start of
+  the larger statement). With one lease run out the walk and the probes run (5.2 ms, 1,474 buffers;
+  1.8 ms and 647 before #598), only while a lease is expired, which a live worker's leases never are.
+  The gate is read in the statement, not passed from the due listing through `DueTenant`: the same one
+  descent, current rather than as old as the listing, for every visit path (a pass, a wake), and no
+  change to the reviewed cross-tenant function (7.1). The cost: a lease writes one index entry more (`zn_job__kind_lease__ix`; a row enters the
+  last-attempt index only when leased for its last attempt). Plan gate: `crates/zn-sql/tests/queue_plans.rs`
+  (100,000 due jobs of kinds no worker runs: a lease of ten reads in proportion to them; 200,000 last
+  attempts: the candidates read under 100 buffers; the busy tenant above: the running walk reads under
+  10 buffers and the expired branch never enters its index until a lease runs out). *Kinds no worker
+  runs* (#598): a job of a kind
+  none of the worker's handlers runs was never leased or buried, so its tenant stayed in the due listing
+  for ever and was visited on every round (1,809 leases in 3 minutes). The lease now also buries, with
+  `ZN-J820`, the jobs of a kind outside every kind the worker knows (all its handlers, whatever the
+  tenant's admission lets run now, so a suspended tenant's module jobs are never buried) that have been
+  due for longer than `ZN_JOBS_UNHANDLED_GRACE_H` (1 hour by default, 1 to 720): a ready job since its
+  `run_at`, a running one with attempts left since its lease ran out (one ran out on its last attempt
+  is the burial's above); at most `ZN_JOBS_BURY_PAGE` of each state per lease, found by walking the
+  tenant's distinct ready and running kinds (one descent each, at most the known kinds plus
+  `zn_sql::queue::KIND_WALK`, 1,000, a constant: it only defers kinds past it to later leases, which
+  reach them once the first are buried; tested with a walk of two), the ready walk only when the
+  tenant's oldest ready job is past the grace, the running walk only when a lease ran out. The grace
+  counts from the job's time, never from when a worker that runs its kind was last seen, so it rests
+  on an invariant: every worker of one release runs the same kinds (its handlers are the release's,
+  whatever the tenant). A fleet where only some workers run a kind (a mixed fleet, a worker started
+  with a subset) must set the grace above that kind's longest backlog, or its jobs are buried while
+  they wait for those workers. The grace is a setting because it must exceed the time two releases with different kinds
+  serve side by side (a rolling deploy is minutes; a newer release's kinds are unknown to the older
+  workers meanwhile), and an operator running a mixed fleet longer raises it. Buried rather than parked:
+  parking moves `run_at` and so delays the job for the workers that do run its kind (a newer release),
+  and a parked row comes back for ever; a buried one keeps its payload and its idempotency key in the
+  dead letter list for `ZN_JOBS_KEEP_DEAD_H` (720 hours, 30 days, by default), so enqueueing the same
+  keyed job again adds nothing meanwhile; an admin action that requeues a dead job is #660.
+  `zn_jobs_unhandled_total` counts them, and the `ZN-J820` log line names the tenant, the count and
+  the first 10 of their kinds by name (`zn_sql::queue::UNHANDLED_NAMES`, bounded however many kinds). Until the grace ends, the worker skips a listed tenant whose
+  last visit (less than a poll ago) leased, buried and enqueued nothing although listed with due jobs
+  (`serve.rs`, `zn_jobs_visits_skipped_total`), so the rounds a job's end starts no longer visit it
+  again and again: one visit per poll at most, and a job enqueued for it meanwhile waits that poll at
+  most, as after a lost wake-up; a tenant with a due schedule is always visited (7.1's invariant), and
+  so is one whose last visit got fewer effect slots than it wanted (at its effect share, or the pool
+  full; `Visit::starved`, rv659): its empty lease says nothing about its jobs, and the round a freed
+  slot starts must lease them. The
+  due listing itself is unchanged: it cannot know which kinds the other workers run, and listing a
+  tenant costs one descent. Tested: `crates/zn-jobs/tests/unhandled.rs` (the grace, both states, a
+  suspended tenant, the page, the upgrade over the previous release) and `tests/barren.rs` (twenty rounds
+  after the first visit send no statement; a due schedule is still ticked; a visit that finds work
+  clears the skip; a tenant short of an effect slot is never skipped, so its next effect job is leased
+  on the round its first one's end starts), `tests/logs.rs` (the line names the kinds). Before both (2026-12-06: as
+  `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)` a plan that ran the subquery
+  again per row skipped the rows the statement had just updated and leased more than `n`, a CI flake in
+  `deadline.rs`); each lease counts an attempt, sets `lease_until` from the database clock (no clock
   skew between workers) and a fresh random `lease_token`. A job runs in one transaction that also marks
   it `done`, guarded by its token: a worker whose lease expired and whose job was leased again can
   never complete it, so its effects roll back (database work happens exactly once per success). The
@@ -895,7 +961,8 @@ only wake a worker sooner.
   deadline bounds, and backed by the job lane's `transaction_timeout`), so the database ends any
   statement the worker could not. Jobs run on slots (below), at most one per writer connection, so
   a leased job does not queue for one. A worker leases only the kinds it has
-  handlers for, so another worker's kinds are never buried as unknown. Framework kinds (`zn.*`) run as
+  handlers for, so another worker's kinds are never buried as unknown within the grace (above, *Kinds
+  no worker runs*). Framework kinds (`zn.*`) run as
   the framework only and the framework runs no other kind: `enqueue` refuses a mismatch and a row
   holding one is buried (`ZN-J707`). A failing tick is logged and the tenant's due jobs still run.
 - **Idempotency keys.** Enqueueing with a key the tenant already has does nothing (`ON CONFLICT DO
@@ -1731,7 +1798,7 @@ only wake a worker sooner.
     job row holds only the user's id, a `for_user` column beside `run_as_role` (set by the host, null
     for every other kind), never the set itself, which has no size bound (section 7.1 "No cap on a
     user's companies"; rule 18, data never capped). The column comes with the framework migration
-    `jobs-0004-call-user` (zn-jobs, section 5; rev14d): `ADD COLUMN for_user bigint`, nullable with no
+    `jobs-0005-call-user` (zn-jobs, section 5; rev14d): `ADD COLUMN for_user bigint`, nullable with no
     default (R0, metadata only), and `CHECK (for_user IS NULL OR run_as_role IS NOT NULL)` added `NOT
     VALID` (R0) and then validated (R1, a scan that blocks no writer; every existing row is null),
     built from a new typed variant of `zn_sql::ddl::Check` (which has only `MaxChars`, `OneOf` and
@@ -1983,7 +2050,7 @@ only wake a worker sooner.
     11). `ctx.after.job` (`ZN-M053`) stays separate; calls do not need it.
   - *Build order.* (1) this contract, alone; (2) one `Egress` in the server from `ZN_EGRESS_*` settings,
     with the shares wired; (3) gates G1 and G3; (4) the `zn.call` and `zn.call_as` kinds and the
-    `zn_call` table, the `for_user` column (framework migration `jobs-0004-call-user`, *Who it runs as*) and
+    `zn_call` table, the `for_user` column (framework migration `jobs-0005-call-user`, *Who it runs as*) and
     `Ctx::role_run_for` (with `Ctx::company()` as `Option<i64>`), `Check::NullUnless`, the claim's
     role check, the paged halving write-back with `Finish::Page(pages)`, the page's statement bound
     and `ZN_CALL_PAGE_UNITS` (and `zn_sql::Opening`'s comment, which says bounds above the lane's,
@@ -11718,7 +11785,7 @@ builder before it merges, like the `RoleSet` contract.
   and reload the user with every role at the claim (section 2.3; `zn-server` `jobs.rs` `enqueue_for`,
   `zn-jobs` `Job::of`), so without more an action a key may `act` would run its effects with the user's full
   access. So the job row carries the key's public id (a nullable `run_as_key` column on the queue, zn-jobs
-  framework migration `jobs-0004-run-as-key`, or the next free id when it lands; an expand step, risk R0, with a
+  framework migration `jobs-0006-run-as-key`, or the next free id when it lands; an expand step, risk R0, with a
   `CHECK (run_as_key IS NULL OR run_as_user IS NOT NULL)` added `NOT VALID` and then validated), set whenever
   the enqueuing principal holds a key: a request made with one, and equally a job claimed through one, so a
   `zn.call` job claimed through `Start::Key` passes the key on to its settle and compensation jobs. The claim
@@ -12114,7 +12181,7 @@ The principal cache's budgets (`ZN_AUTH_CACHE_*`) bound key entries too; no new 
    their audit records.
 6. After 4 and 5: API keys: the table, create, list, rotate, revoke (own and administrator), the key start of
    the principal read, the cache's key space, the per-key limiter, the credential-route refusal, the guard's
-   key shape, the key on enqueued jobs (`run_as_key`, `jobs-0004-run-as-key`, the claim through `Start::Key`,
+   key shape, the key on enqueued jobs (`run_as_key`, `jobs-0006-run-as-key`, the claim through `Start::Key`,
    section 2.3's column list updated, announced to every builder as a shared contract), the metrics and every
    route in `observe::ROUTES`.
 Each PR states its codes from the reserved range below, its settings, its budgets and the section 12 concepts.

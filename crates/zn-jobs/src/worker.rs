@@ -91,6 +91,10 @@ pub struct Config {
     /// The framework sweep's keep periods and page (`ZN_JOBS_KEEP_DONE_H`, `ZN_JOBS_KEEP_DEAD_H`,
     /// `ZN_JOBS_SWEEP_PAGE`, `ZN-J721`); the host's sweep handler reads them.
     pub sweep: crate::SweepConfig,
+    /// How long a job of a kind this worker has no handler for may stay due before a lease buries it
+    /// (`ZN-J820`, `ZN_JOBS_UNHANDLED_GRACE_H`, [`UNHANDLED_GRACE`] by default, 1 to 720 hours,
+    /// `ZN-J721`): longer than any time two releases with different kinds serve side by side.
+    pub unhandled_grace: Duration,
 }
 
 impl Default for Config {
@@ -111,6 +115,7 @@ impl Default for Config {
             metric_kinds: crate::DEFAULT_METRIC_KINDS,
             bury_page: BURY_PAGE,
             sweep: crate::SweepConfig::default(),
+            unhandled_grace: UNHANDLED_GRACE,
         }
     }
 }
@@ -170,6 +175,8 @@ pub struct Pass {
     pub expired: u64,
     /// Every leased job and what became of it, in lease order.
     pub outcomes: Vec<(i64, Outcome)>,
+    /// Jobs made `dead` because no worker ran their kind within the grace (`ZN-J820`).
+    pub unhandled: u64,
 }
 
 /// What a worker runs for a tenant (docs/decisions.md 2.3).
@@ -239,6 +246,14 @@ pub(crate) struct Inner {
     pub(crate) cut: tokio::sync::watch::Sender<bool>,
     /// What the jobs did, per kind (rule 20).
     pub(crate) metrics: Metrics,
+    /// Every kind with a handler, sorted: a lease buries jobs of other kinds once due for longer than
+    /// [`Config::unhandled_grace`] (#598).
+    pub(crate) known: Vec<String>,
+    /// Tenants whose last visit leased, buried and ticked nothing although listed with due jobs (jobs
+    /// of kinds this worker does not run, or rows other workers hold), until when the loop skips them
+    /// (one poll after that visit; [`crate::serve`]). Entries end after a poll, so it holds at most
+    /// the tenants visited in the last poll.
+    pub(crate) barren: std::sync::Mutex<HashMap<TenantId, Instant>>,
 }
 
 /// Runs jobs of every tenant it is given. Cheap to clone; clones share one wake signal and the slots.
@@ -296,6 +311,12 @@ pub(crate) struct Visit {
     /// Effect jobs, each with its effect slot.
     pub(crate) effects: Vec<(Leased, Share<TenantId>)>,
     pub(crate) deadline: Instant,
+    /// Jobs buried because no worker ran their kind within the grace.
+    pub(crate) unhandled: u64,
+    /// It got fewer effect slots than it wanted (the tenant at its effect share, or the pool full):
+    /// an empty lease then says nothing about the tenant's jobs, so the loop never skips it. Also
+    /// set when the lease did not finish in time.
+    pub(crate) starved: bool,
 }
 
 impl Worker {
@@ -342,6 +363,7 @@ impl Worker {
         let count = u32::try_from(schedules.len()).unwrap_or(u32::MAX);
         let due_scan = due_scan(writers, count, config.due_scan_max)?;
         let metrics = Metrics::new(handlers.kinds(), config.metric_kinds);
+        let known = handlers.kinds();
         Ok(Self {
             inner: Arc::new(Inner {
                 db,
@@ -358,6 +380,8 @@ impl Worker {
                 effects_per_tenant,
                 cut: tokio::sync::watch::Sender::new(false),
                 metrics,
+                known,
+                barren: std::sync::Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -422,6 +446,7 @@ impl Worker {
             tick_error: visit.tick_error,
             expired: visit.expired,
             outcomes,
+            unhandled: visit.unhandled,
         })
     }
 
@@ -483,6 +508,7 @@ impl Worker {
             .saturating_add(fired)
             .min(self.inner.effects_per_tenant);
         let mut effect_slots = self.take_effects(tenant, admit, wanted);
+        let short = effect_slots.len() < usize::try_from(wanted).unwrap_or(usize::MAX);
         // Before the transaction starts: the database counts the lease from that start.
         let started = Instant::now();
         let (kinds, effect_kinds) = self.leased_kinds(admit);
@@ -502,6 +528,7 @@ impl Worker {
             effect_kinds: &effect_kinds,
             lease: config.lease,
             bury: config.bury_page,
+            unhandled: Some(self.unhandled()),
         };
         let mut wave = Wave::new();
         let at = wave.push(Item::Fixed(queue::lease_item(tenant, &ask)));
@@ -525,23 +552,18 @@ impl Worker {
                 bound_ms = u64::try_from(config.visit.as_millis()).unwrap_or(u64::MAX),
                 "a tenant's lease did not finish in time; moving on"
             );
-            return Ok(Visit {
-                ticked,
-                tick_error,
-                expired: 0,
-                jobs: Vec::new(),
-                effects: Vec::new(),
-                deadline: started,
-            });
+            return Ok(Visit::timed_out(ticked, tick_error, started));
         };
         let (tx, leased) = found?;
         tx.commit().await?;
         let queue::Leases {
             expired,
+            unhandled,
+            unhandled_kinds,
             jobs: leased,
             effects,
         } = leased;
-        self.inner.metrics.expired(expired);
+        self.buried(tenant, expired, unhandled, &unhandled_kinds);
         slots.truncate(leased.len());
         effect_slots.truncate(effects.len());
         Ok(Visit {
@@ -551,6 +573,8 @@ impl Worker {
             jobs: leased.into_iter().zip(slots).collect(),
             effects: effects.into_iter().zip(effect_slots).collect(),
             deadline: started + config.lease.saturating_sub(config.margin()),
+            unhandled,
+            starved: short && !effect_kinds.is_empty(),
         })
     }
 
@@ -1130,6 +1154,13 @@ pub const MAX_VISIT: Duration = Duration::from_mins(5);
 /// a few milliseconds of one lease statement; a larger backlog is buried over the next visits.
 pub const BURY_PAGE: u32 = 1_000;
 
+/// How long a job of a kind no handler of this worker runs may stay due by default before a lease
+/// buries it (`ZN_JOBS_UNHANDLED_GRACE_H`, #598): far longer than a rolling deploy, in which a newer
+/// release's kinds are unknown to the older workers for a few minutes.
+pub const UNHANDLED_GRACE: Duration = Duration::from_hours(1);
+/// The longest grace (`ZN_JOBS_UNHANDLED_GRACE_H`): 30 days, the dead letter list's default keep.
+pub const MAX_UNHANDLED_GRACE: Duration = Duration::from_hours(720);
+
 /// `ZN-J721` unless the due page is 1 to `zn_sql::across::MAX_DUE_LIMIT` tenants, the visit bound
 /// 1 ms to [`MAX_VISIT`] (five minutes, the default lease: a bound above it no longer bounds a visit
 /// in any useful sense), the burial page 1 to `zn_sql::queue::BURY_MAX` jobs and the sweep's
@@ -1168,6 +1199,18 @@ pub(crate) fn check_poll(config: &Config) -> Result<(), JobsError> {
             value: bury,
             min: 1,
             max: max_bury,
+        });
+    }
+    let hours = config.unhandled_grace.as_secs() / 3600;
+    let max_hours = MAX_UNHANDLED_GRACE.as_secs() / 3600;
+    if config.unhandled_grace < Duration::from_hours(1)
+        || config.unhandled_grace > MAX_UNHANDLED_GRACE
+    {
+        return Err(JobsError::Poll {
+            setting: "ZN_JOBS_UNHANDLED_GRACE_H",
+            value: hours,
+            min: 1,
+            max: max_hours,
         });
     }
     crate::sweep::check_sweep(&config.sweep)
@@ -1225,6 +1268,54 @@ fn lost_lease(e: &WaveError, at: usize) -> bool {
                 ..
             }
         )
+}
+
+// ── the burials of a lease | lease kinds (#598) ──
+
+impl Worker {
+    /// The burial of jobs of a kind this worker has no handler for, due for longer than the grace:
+    /// every kind it knows, whatever a tenant's admission lets run now.
+    fn unhandled(&self) -> queue::Unhandled<'_> {
+        queue::Unhandled {
+            known: &self.inner.known,
+            grace: self.inner.config.unhandled_grace,
+        }
+    }
+
+    /// Counts what a lease of `tenant` buried: `expired` last attempts whose lease ran out, and
+    /// `unhandled` jobs of a kind no worker ran within the grace, logged with `ZN-J820` and the
+    /// first [`queue::UNHANDLED_NAMES`] of their kinds (`kinds`, by name; module-declared names,
+    /// never user data).
+    fn buried(&self, tenant: TenantId, expired: u64, unhandled: u64, kinds: &[String]) {
+        self.inner.metrics.expired(expired);
+        self.inner.metrics.unhandled(unhandled);
+        if unhandled > 0 {
+            tracing::warn!(
+                code = code::UNHANDLED,
+                tenant = tenant.0,
+                jobs = unhandled,
+                kinds = %kinds.join(", "),
+                "jobs of a kind no worker ran within the grace were buried"
+            );
+        }
+    }
+}
+
+impl Visit {
+    /// A visit whose lease did not finish in time: nothing leased or buried, and never a reason to
+    /// skip the tenant ([`Visit::starved`]).
+    fn timed_out(ticked: Ticked, tick_error: Option<JobsError>, started: Instant) -> Self {
+        Self {
+            ticked,
+            tick_error,
+            expired: 0,
+            jobs: Vec::new(),
+            effects: Vec::new(),
+            deadline: started,
+            unhandled: 0,
+            starved: true,
+        }
+    }
 }
 
 #[cfg(test)]

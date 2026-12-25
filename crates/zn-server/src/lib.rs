@@ -804,6 +804,7 @@ async fn job_worker(
         metric_kinds: config.jobs_metrics.kinds,
         bury_page: config.jobs_bury_page,
         sweep: config.jobs_sweep,
+        unhandled_grace: config.jobs_unhandled_grace,
         ..zn_jobs::Config::default()
     };
     jobs::worker(state, db, auth, pacing)

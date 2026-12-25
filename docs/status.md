@@ -172,6 +172,16 @@ Hardening, third pass, second pull request (2026-12-25, #641): a numbered field'
 logs each tenant to fix with its count; holding those tenants so the rest of the fleet goes on is decided and built next
 (decisions 7.17 part 4). Test: `zn-install/tests/numbered.rs`.
 
+Job lease and kinds no worker runs (2026-12-25, #598): the lease's expired branch is one range per kind and the burial
+reads only last attempts (`jobs-0004-lease-kinds`, two partial indexes), both walked only once a lease ran out, so a
+backlog of expired jobs of foreign kinds no longer slows a lease (244 ms to 2.2 ms beside 50,000) and a busy tenant's
+lease stays as before (626 buffers over 200 kinds); a job of a kind no handler runs is buried after
+`ZN_JOBS_UNHANDLED_GRACE_H` (`ZN-J820`, `zn_jobs_unhandled_total`), and until then the loop skips a tenant whose last
+visit found nothing for one poll, never one short of effect slots (`zn_jobs_visits_skipped_total`; decisions 2.3
+"Leases"). Requeueing a dead job: #660. The planned call and run-as
+key migrations move to `jobs-0005-call-user` and `jobs-0006-run-as-key`. Tests: `zn-jobs/tests/unhandled.rs`,
+`barren.rs`, `zn-sql/tests/queue_plans.rs`.
+
 ## Routines
 
 Rules: CLAUDE.md, "Routines". The lead updates the last done and next due columns.

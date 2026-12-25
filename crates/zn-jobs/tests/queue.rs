@@ -585,6 +585,7 @@ async fn plain(
         effect_kinds: &[],
         lease,
         bury: zn_jobs::BURY_PAGE,
+        unhandled: None,
     };
     Ok(queue::lease(tx, &ask).await?.jobs)
 }
@@ -610,6 +611,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_kinds: &effect_kinds,
             lease,
             bury: zn_jobs::BURY_PAGE,
+            unhandled: None,
         },
     )
     .await?;
@@ -632,6 +634,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_kinds: &effect_kinds,
             lease,
             bury: zn_jobs::BURY_PAGE,
+            unhandled: None,
         },
     )
     .await?;
@@ -648,6 +651,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_kinds: &effect_kinds,
             lease,
             bury: zn_jobs::BURY_PAGE,
+            unhandled: None,
         },
     )
     .await?;
@@ -682,6 +686,7 @@ async fn the_lease_buries_expired_last_attempts_in_the_same_statement() -> commo
             effect_kinds: &[],
             lease: Duration::from_secs(1),
             bury: zn_jobs::BURY_PAGE,
+            unhandled: None,
         },
     )
     .await?;
@@ -736,16 +741,19 @@ async fn a_completion_with_its_commit_rolls_back_unless_the_lease_is_its_own() -
 
 // ── the purge's index over the previous release | job purge index ──
 
-/// `jobs-0003-purge` over the previous release with data: only the new step is pending, it builds a
-/// valid `zn_job__finished__ix` beside the jobs already there, the purge then deletes the due job
-/// and keeps the rest, and a second run finds nothing to apply.
+/// `jobs-0003-purge` over the release before it with data: only it and the steps after it are
+/// pending, it builds a valid `zn_job__finished__ix` beside the jobs already there, the purge then
+/// deletes the due job and keeps the rest, and a second run finds nothing to apply.
 #[tokio::test]
 async fn the_purge_index_upgrades_a_queue_of_the_previous_release() -> common::Result {
     let t = zn_testkit::TestDb::new("jobs", "SELECT 1").await?;
     let role = zn_sql::ddl::AppRole::new(zn_sql::Ident::new("zn_app")?)?;
     let list = zn_jobs::framework_migrations(&role)?;
-    let (newest, previous) = list.split_last().ok_or("no migrations")?;
-    assert_eq!(newest.id, "jobs-0003-purge");
+    let at = list
+        .iter()
+        .position(|x| x.id == "jobs-0003-purge")
+        .ok_or("no purge migration")?;
+    let (previous, newer) = list.split_at(at);
     let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
     m.lock().await?;
     m.ensure_ledger().await?;
@@ -772,8 +780,8 @@ async fn the_purge_index_upgrades_a_queue_of_the_previous_release() -> common::R
     let now = pending(m.applied().await?);
     assert_eq!(
         now.iter().map(|x| x.id).collect::<Vec<_>>(),
-        [newest.id],
-        "only the new step is pending"
+        newer.iter().map(|x| x.id).collect::<Vec<_>>(),
+        "only the purge step and the ones after it are pending"
     );
     for migration in now {
         m.apply(migration).await?;
@@ -838,6 +846,7 @@ async fn a_lease_buries_at_most_its_bound_and_the_next_lease_continues() -> comm
                 effect_kinds: &[],
                 lease: Duration::from_secs(1),
                 bury: 2,
+                unhandled: None,
             },
         )
         .await?;
