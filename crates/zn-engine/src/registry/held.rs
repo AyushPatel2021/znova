@@ -2,13 +2,16 @@
 //! runs"): per model, the keys of the indexes the planner builds ([`crate::paths::keys`]: a default
 //! order's index and a filter path's `(column, id)`) and the primary key, read once with the
 //! registry, so the reader splits a keyset page only on an index the planner and the database hold.
+//! The same keys tell which arms of an `OR` a list may read as one ordered branch each
+//! ([`Model::arms`]; section 5 "Indexes for declared paths", *One branch per rule*).
 
 use std::collections::{HashMap, HashSet};
 
 use zn_sql::Ident;
-use zn_sql::query::{Dir, OrderBy};
+use zn_sql::query::{CmpOp, Cond, Dir, OrderBy};
 
 use super::{Model, Registry};
+use crate::compile::ROOT_ALIAS;
 use crate::manifest::Manifest;
 use crate::paths::{Leaf, keys};
 use crate::physical::FieldKey;
@@ -89,6 +92,69 @@ fn held_by(key: &[(Ident, bool)], order: &[OrderBy]) -> usize {
             .count()
     };
     along(false).max(along(true))
+}
+
+// ── One branch per rule (docs/decisions.md section 5 "Indexes for declared paths", *One branch per rule*) ──
+
+impl Model {
+    /// The arms a list of this model read under `filter` in `order` (a compiled order) may read as
+    /// one ordered branch each (`zn_sql::query::Read::arms`): the conditions of the first `OR` among
+    /// `filter`'s conjuncts (through nested `AND`s) that has two or more (through nested `OR`s), each
+    /// holding, among its own conjuncts, an equality of a root column with a value that leads a key
+    /// of an index the planner builds whose other columns hold the whole of `order`, as
+    /// [`Model::held`] counts it. So each branch is one range of its own index, already in the
+    /// page's order: a principal with several sole record rules (each rule's list index, section 5
+    /// *Filter in the default order*), or a model ordered by `id` alone with a `(column, id)` index
+    /// per condition. Empty when no `OR` qualifies: an arm no index hands in order would walk the
+    /// order's index past every row it does not match, where the `OR` stops at the first rows of
+    /// any. The arms are conjuncts of `filter`'s `OR`, so reading `filter AND arm` per arm never
+    /// widens it.
+    #[must_use]
+    pub fn arms(&self, filter: &Cond, order: &[OrderBy]) -> Vec<Cond> {
+        if order.is_empty() {
+            return Vec::new();
+        }
+        let mut conjuncts = Vec::new();
+        flatten(filter, false, &mut conjuncts);
+        for c in conjuncts {
+            if !matches!(c, Cond::Or(_)) {
+                continue;
+            }
+            let mut arms = Vec::new();
+            flatten(c, true, &mut arms);
+            if arms.len() > 1 && arms.iter().all(|a| self.ordered(a, order)) {
+                return arms.into_iter().cloned().collect();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Whether one of `arm`'s conjuncts is `<root column> = <value>` on a column that leads an index
+    /// key whose other columns hold all of `order`.
+    fn ordered(&self, arm: &Cond, order: &[OrderBy]) -> bool {
+        let mut conjuncts = Vec::new();
+        flatten(arm, false, &mut conjuncts);
+        conjuncts.iter().any(|c| match c {
+            Cond::Cmp {
+                col, op: CmpOp::Eq, ..
+            } if col.alias.as_str() == ROOT_ALIAS => self.keys.iter().any(|key| {
+                key.split_first().is_some_and(|((first, _), rest)| {
+                    *first == col.column && held_by(rest, order) == order.len()
+                })
+            }),
+            _ => false,
+        })
+    }
+}
+
+/// The parts of `c` through nested `OR`s (`or`) or nested `AND`s (not `or`); `c` itself when it is
+/// neither.
+fn flatten<'c>(c: &'c Cond, or: bool, out: &mut Vec<&'c Cond>) {
+    match c {
+        Cond::Or(parts) if or => parts.iter().for_each(|p| flatten(p, or, out)),
+        Cond::And(parts) if !or => parts.iter().for_each(|p| flatten(p, or, out)),
+        _ => out.push(c),
+    }
 }
 
 #[cfg(test)]
@@ -251,5 +317,220 @@ mod tests {
                 .count();
             assert_eq!(m.held(&compiled), same, "{}", order.model_id);
         }
+    }
+
+    // ── One branch per rule (section 5 "Indexes for declared paths", *One branch per rule*) ──
+
+    /// `t:order` in `when DESC NULLS LAST, number, id`, read by four roles: `t:seller` and
+    /// `t:clerk` through one rule each (`a = $ctx user`, `b = 1`, each a sole rule with its list
+    /// index), `t:auditor` through two (`k = 1`, `k = 2`, neither sole, so neither listed), and
+    /// `t:viewer` through `x = 1 or b = 1` (inside an `or`, not listed). `t:plain`, ordered by `id`
+    /// alone, read by `t:seller` and `t:clerk` through `a = 1` and `b = 1`, each a `(column, id)`.
+    fn armed() -> Registry {
+        let int = json!({"kind": "int"});
+        let order = json!([{"field": "when", "desc": true}, {"field": "number"}]);
+        let read = |model: &str, role: &str| json!({"model": model, "role": role, "read": true});
+        let rule = |name: &str, model: &str, role: &str, filter: Json| {
+            json!({"name": name, "model": model, "roles": [role], "filter": filter,
+                   "ops": {"read": true}})
+        };
+        let manifest = json!({
+            "format": 1,
+            "module": {"name": "t", "version": "0.1.0", "framework": "^0.1", "label": "T",
+                       "summary": "S"},
+            "roles": [{"id": "t:seller", "label": "S", "help": "H"},
+                      {"id": "t:clerk", "label": "C", "help": "H"},
+                      {"id": "t:auditor", "label": "A", "help": "H"},
+                      {"id": "t:viewer", "label": "V", "help": "H"}],
+            "models": [
+                {"id": "t:order", "stable_id": 1, "label": "M", "help": "H", "order": order,
+                 "fields": [field("a", 1, &int, false), field("b", 2, &int, false),
+                            field("k", 3, &int, false), field("x", 4, &int, false),
+                            field("when", 5, &json!({"kind": "datetime"}), false),
+                            field("number", 6, &json!({"kind": "string", "max": 32}), true)]},
+                {"id": "t:plain", "stable_id": 2, "label": "M", "help": "H", "order": [],
+                 "fields": [field("a", 1, &int, false), field("b", 2, &int, false)]}
+            ],
+            "access": [read("t:order", "t:seller"), read("t:order", "t:clerk"),
+                       read("t:order", "t:auditor"), read("t:order", "t:viewer"),
+                       read("t:plain", "t:seller"), read("t:plain", "t:clerk")],
+            "rules": [
+                rule("by_seller", "t:order", "t:seller", json!(["a", "=", {"$ctx": "user"}])),
+                rule("drafts", "t:order", "t:clerk", json!(["b", "=", 1])),
+                rule("first", "t:order", "t:auditor", json!(["k", "=", 1])),
+                rule("second", "t:order", "t:auditor", json!(["k", "=", 2])),
+                rule("either", "t:order", "t:viewer", json!({"or": [["x", "=", 1], ["b", "=", 1]]})),
+                rule("plain_a", "t:plain", "t:seller", json!(["a", "=", 1])),
+                rule("plain_b", "t:plain", "t:clerk", json!(["b", "=", 1]))
+            ]
+        });
+        let manifests: Vec<Manifest> =
+            vec![serde_json::from_value(manifest).unwrap_or_else(|e| panic!("{e}"))];
+        Registry::load(&manifests, &Catalog::default()).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    /// The arms of a search of `model` by `roles` in `terms` (its default order when empty), as
+    /// the server asks for them: the scope's rows, then the compiled order.
+    fn arms_of(reg: &Registry, model: &str, roles: &[&str], terms: &[(&str, bool)]) -> Vec<Cond> {
+        let m = reg.model(model).unwrap_or_else(|| panic!("{model}"));
+        let terms: Vec<OrderTerm> = terms
+            .iter()
+            .map(|(f, desc)| OrderTerm {
+                field: (*f).to_owned(),
+                desc: *desc,
+            })
+            .collect();
+        let ctx = ctx();
+        let mut c = Compiler::new(reg, &ctx);
+        let Ok(crate::compile::Access::Allow(scope)) = c.scope(
+            m.handle(),
+            &reg.role_set(roles.iter().copied()),
+            crate::registry::Operation::Read,
+            None,
+        ) else {
+            panic!("no access to {model}");
+        };
+        let order = c.order(&scope, &terms).unwrap_or_else(|e| panic!("{e:?}"));
+        m.arms(&scope.rows, &order)
+    }
+
+    fn eq(column: &str, value: i64) -> Cond {
+        Cond::Cmp {
+            col: zn_sql::query::Col {
+                alias: Ident::new(ROOT_ALIAS).unwrap_or_else(|e| panic!("{e}")),
+                column: Ident::new(column).unwrap_or_else(|e| panic!("{e}")),
+            },
+            op: CmpOp::Eq,
+            value: zn_sql::query::Value::Int(value),
+        }
+    }
+
+    #[test]
+    fn several_sole_rules_are_one_arm_each() {
+        let reg = armed();
+        // `a = 7` (the user) or `b = 1`, each on its list index in the default order.
+        assert_eq!(
+            arms_of(&reg, "t:order", &["t:seller", "t:clerk"], &[]),
+            [eq("a", 7), eq("b", 1)]
+        );
+        // A model ordered by `id` alone: each `(column, id)` holds the order.
+        assert_eq!(
+            arms_of(&reg, "t:plain", &["t:seller", "t:clerk"], &[]),
+            [eq("a", 1), eq("b", 1)]
+        );
+    }
+
+    #[test]
+    fn an_arm_no_index_hands_in_order_leaves_the_or_whole() {
+        let reg = armed();
+        // One role: no `OR`.
+        assert_eq!(
+            arms_of(&reg, "t:order", &["t:seller"], &[]),
+            Vec::<Cond>::new()
+        );
+        // Two rules of one role: neither is sole, so no list index; with a sole rule beside them,
+        // the `k` arms still have none.
+        assert_eq!(
+            arms_of(&reg, "t:order", &["t:auditor"], &[]),
+            Vec::<Cond>::new()
+        );
+        assert_eq!(
+            arms_of(&reg, "t:order", &["t:seller", "t:auditor"], &[]),
+            Vec::<Cond>::new()
+        );
+        // A condition inside a rule's `or` is not listed: `x = 1` has no list index.
+        assert_eq!(
+            arms_of(&reg, "t:order", &["t:seller", "t:viewer"], &[]),
+            Vec::<Cond>::new()
+        );
+        // An order other than the default: no list index holds it.
+        assert_eq!(
+            arms_of(
+                &reg,
+                "t:order",
+                &["t:seller", "t:clerk"],
+                &[("number", false)]
+            ),
+            Vec::<Cond>::new()
+        );
+        assert_eq!(
+            arms_of(
+                &reg,
+                "t:order",
+                &["t:seller", "t:clerk"],
+                &[("when", false)]
+            ),
+            Vec::<Cond>::new()
+        );
+        // `id` descending on the plain model: each `(column, id)` read backward over its range.
+        assert_eq!(
+            arms_of(&reg, "t:plain", &["t:seller", "t:clerk"], &[("id", true)]),
+            [eq("a", 1), eq("b", 1)]
+        );
+    }
+
+    #[test]
+    fn the_first_or_whose_every_condition_is_ordered_gives_the_arms() {
+        let reg = armed();
+        let m = reg.model("t:order").unwrap_or_else(|| panic!("model"));
+        let ctx = ctx();
+        let order = Compiler::new(&reg, &ctx)
+            .order_with(m.handle(), &[], Reader::Declared("t"))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let unordered = Cond::Or(vec![eq("k", 1), eq("a", 2)]);
+        let ordered = Cond::Or(vec![
+            Cond::And(vec![eq("x", 3), eq("a", 2)]),
+            Cond::Or(vec![eq("b", 1), Cond::And(vec![eq("b", 4), eq("k", 5)])]),
+        ]);
+        // Through nested `AND`s to the conjuncts, past an `OR` with an unordered arm, then through
+        // nested `OR`s to the arms; an arm is ordered by any of its own conjuncts.
+        let filter = Cond::And(vec![
+            eq("x", 9),
+            Cond::And(vec![unordered.clone(), ordered]),
+        ]);
+        assert_eq!(
+            m.arms(&filter, &order),
+            [
+                Cond::And(vec![eq("x", 3), eq("a", 2)]),
+                eq("b", 1),
+                Cond::And(vec![eq("b", 4), eq("k", 5)]),
+            ]
+        );
+        assert_eq!(m.arms(&unordered, &order), Vec::<Cond>::new());
+        // Not an equality, not on the root, or an empty order: no arm.
+        let lt = Cond::Cmp {
+            col: zn_sql::query::Col {
+                alias: Ident::new(ROOT_ALIAS).unwrap_or_else(|e| panic!("{e}")),
+                column: Ident::new("a").unwrap_or_else(|e| panic!("{e}")),
+            },
+            op: CmpOp::Lt,
+            value: zn_sql::query::Value::Int(1),
+        };
+        assert_eq!(
+            m.arms(&Cond::Or(vec![lt, eq("b", 1)]), &order),
+            Vec::<Cond>::new()
+        );
+        let related = Cond::Cmp {
+            col: zn_sql::query::Col {
+                alias: Ident::new("t1").unwrap_or_else(|e| panic!("{e}")),
+                column: Ident::new("a").unwrap_or_else(|e| panic!("{e}")),
+            },
+            op: CmpOp::Eq,
+            value: zn_sql::query::Value::Int(1),
+        };
+        assert_eq!(
+            m.arms(&Cond::Or(vec![related, eq("b", 1)]), &order),
+            Vec::<Cond>::new()
+        );
+        assert_eq!(
+            m.arms(&Cond::Or(vec![eq("a", 1), eq("b", 1)]), &[]),
+            Vec::<Cond>::new()
+        );
+        // A filter with no `OR`, or an `OR` of one arm after folding: nothing.
+        assert_eq!(m.arms(&eq("a", 1), &order), Vec::<Cond>::new());
+        assert_eq!(
+            m.arms(&Cond::Or(vec![eq("a", 1)]), &order),
+            Vec::<Cond>::new()
+        );
     }
 }
