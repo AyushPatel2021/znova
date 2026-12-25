@@ -2,7 +2,8 @@
 //! columns name (each joined under the target's read scope), their related rows nested as one array
 //! per row, and a capped count, all in one snapshot. When [`cuts_first`] holds, the page is cut first
 //! (filter, order, limit over the root table alone) and the joins and nested arrays run for its rows
-//! only.
+//! only; a page with arms ([`Read::arms`]) cuts it as one ordered, limited branch per arm, kept once
+//! each ([`union_page`]).
 //!
 //! Scoped (on a shared reader), with a count:
 //!
@@ -166,16 +167,26 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
     let root = &q.root;
     w.enter(&root.from.alias)?;
     let mark = w.sql.len();
-    if scoped {
-        w.push("\"zn$t\".\"t\" IS NOT NULL AND ");
+    let mut filter = String::new();
+    let mut arms = Vec::new();
+    match armed(q) {
+        None => {
+            page_filter(w, q, &root.filter, scoped, chain)?;
+            filter = w.sql.split_off(mark);
+        }
+        Some(narrowed) => {
+            // Each arm's whole filter, its values shared with the other arms' and the chain's.
+            w.reuse_values(true);
+            for f in &narrowed {
+                if let Err(e) = page_filter(w, q, f, scoped, chain) {
+                    w.reuse_values(false);
+                    return Err(e);
+                }
+                arms.push(w.sql.split_off(mark));
+            }
+            w.reuse_values(false);
+        }
     }
-    w.tenant_filter(&root.from.alias);
-    match (&q.keyset, chain) {
-        (Some(k), None) => and_filter(w, &beside(&root.filter, page_keyset(q, k)))?,
-        _ => and_filter(w, &root.filter)?,
-    }
-    let filter = w.sql.split_off(mark);
-    let arms = arm_texts(w, q, mark)?;
     let mut parts = Vec::new();
     if let Some(branches) = chain {
         w.reuse_values(true);
@@ -229,7 +240,7 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
         // (column grants are only the cross-tenant role's, decisions 7.1).
         w.push("(");
         if !arms.is_empty() {
-            union_page(w, q, &filter, &parts, &arms)?;
+            union_page(w, q, &arms, &parts)?;
         } else if parts.is_empty() {
             w.push("SELECT ");
             w.ident(&root.from.alias);
@@ -407,6 +418,25 @@ fn cuts_first(q: &Read) -> bool {
 }
 
 // ── Keyset pages split by runs (docs/decisions.md section 3 "Keyset pages split by runs") ──
+
+/// The page's `WHERE` text over `filter`: the tenant setting's marker when scoped, the tenant, the
+/// filter, and the keyset's branch or nested condition unless the page reads it as a `chain`.
+fn page_filter(
+    w: &mut Writer,
+    q: &Read,
+    filter: &Cond,
+    scoped: bool,
+    chain: Option<&[Cond]>,
+) -> Result<(), RenderError> {
+    if scoped {
+        w.push("\"zn$t\".\"t\" IS NOT NULL AND ");
+    }
+    w.tenant_filter(&q.root.from.alias);
+    match (&q.keyset, chain) {
+        (Some(k), None) => and_filter(w, &beside(filter, page_keyset(q, k))),
+        _ => and_filter(w, filter),
+    }
+}
 
 /// `filter AND keyset`, folded as one condition, so a page or count with one keyset condition reads
 /// as it did when the keyset sat in the filter.
@@ -738,23 +768,48 @@ fn unions(q: &Read) -> bool {
             .is_some_and(|o| o.col.column.as_str() == "id")
 }
 
-/// Each arm as ` AND <arm>` text, written while only the root alias is in scope (after the page's
-/// filter, before its joins), its values shared with the chain's; empty when the page reads no arms.
-fn arm_texts(w: &mut Writer, q: &Read, mark: usize) -> Result<Vec<String>, RenderError> {
-    let mut texts = Vec::new();
+/// Per arm, `root.filter` with the `OR` whose conditions the arms are replaced by that arm
+/// ([`narrowed`]), or `None` when the page reads no arms: fewer than two, a page [`unions`] refuses,
+/// or no such `OR` among the filter's conjuncts. So a branch never reads a row the filter would not.
+fn armed(q: &Read) -> Option<Vec<Cond>> {
     if !unions(q) {
-        return Ok(texts);
+        return None;
     }
-    w.reuse_values(true);
-    for a in &q.arms {
-        if let Err(e) = and_filter(w, a) {
-            w.reuse_values(false);
-            return Err(e);
+    q.arms
+        .iter()
+        .map(|arm| narrowed(&q.root.filter, &q.arms, arm))
+        .collect()
+}
+
+/// `filter` with its first conjunct (through nested `AND`s) that is an `OR` whose conditions
+/// (through nested `OR`s) are exactly `arms`, in order, replaced by `arm`; `None` when none is.
+/// The branch then holds the arm alone where the `OR` stood, never the `OR` beside it, which
+/// Postgres may read as a bitmap `OR` of every arm's rows.
+fn narrowed(filter: &Cond, arms: &[Cond], arm: &Cond) -> Option<Cond> {
+    match filter {
+        Cond::Or(_) => {
+            let mut leaves = Vec::new();
+            or_leaves(filter, &mut leaves);
+            (leaves.len() == arms.len() && leaves.iter().zip(arms).all(|(l, a)| *l == a))
+                .then(|| arm.clone())
         }
-        texts.push(w.sql.split_off(mark));
+        Cond::And(parts) => parts.iter().enumerate().find_map(|(i, p)| {
+            narrowed(p, arms, arm).map(|n| {
+                let mut parts = parts.clone();
+                parts[i] = n;
+                Cond::And(parts)
+            })
+        }),
+        _ => None,
     }
-    w.reuse_values(false);
-    Ok(texts)
+}
+
+/// The conditions of `c` through nested `OR`s.
+fn or_leaves<'c>(c: &'c Cond, out: &mut Vec<&'c Cond>) {
+    match c {
+        Cond::Or(parts) => parts.iter().for_each(|p| or_leaves(p, out)),
+        _ => out.push(c),
+    }
 }
 
 /// The page cut first as one ordered, limited branch per arm, the first `n` rows of their union
@@ -762,22 +817,23 @@ fn arm_texts(w: &mut Writer, q: &Read, mark: usize) -> Result<Vec<String>, Rende
 ///
 /// ```text
 /// SELECT DISTINCT ON (<order columns>) * FROM (
-///   (SELECT <columns> FROM <root> AS "t0" WHERE <filter> AND <arm 0> ORDER BY <order> LIMIT n)
-///   UNION ALL (SELECT ... AND <arm 1> ... LIMIT n) ...
+///   (SELECT <columns> FROM <root> AS "t0" WHERE <filter, its OR replaced by arm 0>
+///     ORDER BY <order> LIMIT n)
+///   UNION ALL (SELECT ... <filter, its OR replaced by arm 1> ... LIMIT n) ...
 /// ) AS "t0" ORDER BY <order> LIMIT n
 /// ```
 ///
 /// Each branch reads the first `n` rows of its arm on that arm's index, so the first `n` rows of
 /// the union are among them: a row among the union's first `n` is among its own arm's first `n`.
 /// The order ends in `id` ([`unions`]), so `DISTINCT ON` the order's columns keeps a row two arms
-/// both hold once, in the same sort as the page, and compares no other column. With a keyset read
-/// as a chain, each branch is that chain inside its arm (parts `"zn$a<k>b<i>"`).
+/// both hold once, in the same sort as the page, and compares no other column. `arms` are each
+/// arm's whole `WHERE` text ([`armed`], [`page_filter`]). With a keyset read as a chain, each branch
+/// is that chain inside its arm (parts `"zn$a<k>b<i>"`).
 fn union_page(
     w: &mut Writer,
     q: &Read,
-    filter: &str,
-    parts: &[String],
     arms: &[String],
+    parts: &[String],
 ) -> Result<(), RenderError> {
     let root = &q.root;
     let text = page_text(w, q)?;
@@ -794,7 +850,6 @@ fn union_page(
             w.push(" UNION ALL ");
         }
         w.push("(");
-        let narrowed = [filter, arm].concat();
         if parts.is_empty() {
             w.push("SELECT ");
             w.push(&text.columns);
@@ -803,12 +858,12 @@ fn union_page(
             w.push(" AS ");
             w.ident(&root.from.alias);
             w.push(" WHERE ");
-            w.push(&narrowed);
+            w.push(arm);
             w.push(&text.ordered);
             w.push(" LIMIT ");
             w.push(&text.limit);
         } else {
-            chain_parts(w, q, &text, &narrowed, parts, &format!("a{k}"));
+            chain_parts(w, q, &text, arm, parts, &format!("a{k}"));
         }
         w.push(")");
     }

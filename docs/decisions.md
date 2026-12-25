@@ -6616,13 +6616,17 @@ filestore; nothing else here needs them).
 
     ```text
     SELECT DISTINCT ON (<order columns>) * FROM (
-      (SELECT <columns> FROM <root> AS t0 WHERE <filter> AND <arm 0> ORDER BY <order> LIMIT n)
-      UNION ALL (... AND <arm 1> ... LIMIT n)) AS t0 ORDER BY <order> LIMIT n
+      (SELECT <columns> FROM <root> AS t0 WHERE <filter, its or replaced by arm 0>
+        ORDER BY <order> LIMIT n)
+      UNION ALL (... <filter, its or replaced by arm 1> ... LIMIT n)) AS t0 ORDER BY <order> LIMIT n
     ```
 
-    Each branch is `<filter> AND <arm>`, never the arm alone, so the union can only narrow the
-    filter, whatever the arms hold (Postgres drops the `or` from a branch, as the arm implies it). A
-    row among the union's first `n` is among its own arm's first `n`, so the page is exact; the order
+    The renderer itself finds the `or` among the filter's conjuncts whose conditions are exactly the
+    arms and writes each branch as the filter with that `or` replaced by its arm; when the filter
+    holds no such `or` it reads the filter whole. So a branch only ever narrows the filter, whatever
+    the arms hold. Not the filter with the arm beside the `or`: at 60,000 rows Postgres read such a
+    branch as a bitmap `or` of both arms' index ranges, then filtered and sorted them. A row among
+    the union's first `n` is among its own arm's first `n`, so the page is exact; the order
     ends in `id`, so `DISTINCT ON` its columns keeps a row both arms hold once without comparing any
     other column, in the page's own sort. Deduplicating by excluding earlier arms (`AND NOT <arm
     0>`) was rejected: a branch would walk past every row both arms hold, unbounded. A keyset page
@@ -6637,19 +6641,19 @@ filestore; nothing else here needs them).
     it as a bitmap `or` of the two indexes, since it needs no order).
     *Measured* (2026-12-25, dev Postgres 18 in Docker on the VM, warm, 1M orders shaped like the
     sales order with the order's index and both rules' list indexes; an old seller's 3,304 orders
-    and 3,439 drafts, both in the oldest year, 33 in both; page of 50, the range of four to seven
-    runs, other builds running):
+    and 3,439 drafts, both in the oldest year, 33 in both; page of 50, the range of nine runs, other
+    builds running):
 
     | Read | `or` whole (before) | One branch per rule |
     |---|---|---|
-    | first page | 974 to 1,416 ms, 668,981 rows removed by the filter | 0.30 to 0.67 ms, 25 + 26 index rows, a merge append |
-    | a page 2,000 rows deep (split by runs) | 9.7 to 18.9 ms, 2,380 rows removed | 0.80 to 1.8 ms |
-    | the same page, nested keyset (no split) | 1,139 to 1,327 ms, 768,215 rows removed | (not sent) |
-    | count, capped at 10,000 | 19 to 21 ms (bitmap `or`; unchanged) | unchanged |
+    | first page | 974 to 1,416 ms, 668,981 rows removed by the filter | 0.28 to 0.80 ms, 25 + 26 index rows, a merge append |
+    | a page 2,000 rows deep (split by runs) | 7.9 to 18.9 ms, 2,380 rows removed | 0.68 to 0.84 ms |
+    | the same page, nested keyset (no split) | 1,139 to 1,470 ms, 768,215 rows removed | (not sent) |
+    | count, capped at 10,000 | 16 to 81 ms (a bitmap `or`, cold or under load at the top) | unchanged |
 
-    Statement counts unchanged (`roundtrips.rs`). Planning: the first page 0.42 to 1.0 ms against
-    0.42 to 0.45; the deep page 1.2 to 2.2 ms against 2.7 to 4.0 (each arm's chain plans on its
-    own index).
+    Statement counts unchanged (`roundtrips.rs`). Planning: the first page 0.32 to 0.44 ms against
+    0.37 to 0.43; the deep page 1.1 to 1.4 ms against 1.7 to 4.0 (each arm's chain plans on its own
+    index).
     *Toolkit* (section 12): database index applies (each branch one range of an index the planner
     already builds, no new index), round trips (one statement), bounded work (each branch reads at
     most the page; the branches are bounded by the operator's `ZN_KEYSET_SPLIT_BRANCHES`);

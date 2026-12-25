@@ -787,42 +787,42 @@ fn armed(count: Option<u32>) -> Read {
     q
 }
 
+const ORDER: &str =
+    r#" ORDER BY "t0"."d" DESC NULLS LAST, "t0"."n" ASC NULLS LAST, "t0"."id" ASC NULLS LAST"#;
+
 #[test]
 fn arms_are_one_ordered_limited_branch_each_kept_once() {
     let s = scoped_read(&armed(None)).unwrap();
     let branch = |arm: &str| {
         [
             r#"(SELECT "t0"."tenant_id", "t0"."id", "t0"."d", "t0"."n" FROM "demo_item" AS "t0" WHERE "#,
-            r#""zn$t"."t" IS NOT NULL AND "t0"."tenant_id" = $1::int8 AND ("t0"."seller" = $2::int8 OR "t0"."state" = $3::text)"#,
+            r#""zn$t"."t" IS NOT NULL AND "t0"."tenant_id" = $1::int8 AND "#,
             arm,
-            r#" ORDER BY "t0"."d" DESC NULLS LAST, "t0"."n" ASC NULLS LAST, "t0"."id" ASC NULLS LAST LIMIT $6::int8)"#,
+            ORDER,
+            " LIMIT $4::int8)",
         ]
         .concat()
     };
-    let order =
-        r#" ORDER BY "t0"."d" DESC NULLS LAST, "t0"."n" ASC NULLS LAST, "t0"."id" ASC NULLS LAST"#;
     let want = [
         r#"SELECT "zn$q".* FROM "#.to_owned(),
         SCOPE.to_owned(),
         r#"CROSS JOIN LATERAL (SELECT "t0"."id" AS "c0" FROM (SELECT DISTINCT ON ("t0"."d", "t0"."n", "t0"."id") * FROM ("#.to_owned(),
-        branch(r#" AND "t0"."seller" = $4::int8"#),
+        branch(r#""t0"."seller" = $2::int8"#),
         " UNION ALL ".to_owned(),
-        branch(r#" AND "t0"."state" = $5::text"#),
+        branch(r#""t0"."state" = $3::text"#),
         r#") AS "t0""#.to_owned(),
-        order.to_owned(),
-        r#" LIMIT $6::int8) AS "t0""#.to_owned(),
-        order.to_owned(),
+        ORDER.to_owned(),
+        r#" LIMIT $4::int8) AS "t0""#.to_owned(),
+        ORDER.to_owned(),
         r#" OFFSET 0) AS "zn$q""#.to_owned(),
     ]
     .concat();
     assert_eq!(s.sql, want);
-    // The arms' values are bound once for the arms, the page's size once for every branch.
+    // Each arm's value once, the page's size once for every branch; the `OR` is never bound.
     assert_eq!(
         s.params,
         [
             Some(Value::Int(7)),
-            Some(Value::Int(4)),
-            Some(Value::Text("draft".into())),
             Some(Value::Int(4)),
             Some(Value::Text("draft".into())),
             Some(Value::Int(50)),
@@ -832,6 +832,67 @@ fn arms_are_one_ordered_limited_branch_each_kept_once() {
     let plain = read(&armed(None)).unwrap();
     assert!(plain.sql.contains("SELECT DISTINCT ON ("), "{}", plain.sql);
     assert!(!plain.sql.contains("zn$t"), "{}", plain.sql);
+}
+
+#[test]
+fn an_arm_stands_where_its_or_stood_among_the_conjuncts() {
+    // `open AND (x AND (seller = 4 OR (state = draft OR seller = 5)))`: the `OR` found through the
+    // nested `AND`s and its conditions through the nested `OR`s; every other conjunct kept.
+    let open = cmp_at("t0", "stage", Value::Text("open".into()));
+    let x = cmp_at("t0", "x", Value::Int(1));
+    let (seller, draft, five) = (
+        cmp_at("t0", "seller", Value::Int(4)),
+        cmp_at("t0", "state", Value::Text("draft".into())),
+        cmp_at("t0", "seller", Value::Int(5)),
+    );
+    let mut q = armed(None);
+    q.root.filter = Cond::And(vec![
+        open.clone(),
+        Cond::And(vec![
+            x.clone(),
+            Cond::Or(vec![
+                seller.clone(),
+                Cond::Or(vec![draft.clone(), five.clone()]),
+            ]),
+        ]),
+    ]);
+    q.arms = vec![seller.clone(), draft.clone(), five.clone()];
+    let s = scoped_read(&q).unwrap();
+    for arm in [
+        r#""t0"."seller" = $4::int8"#,
+        r#""t0"."state" = $5::text"#,
+        r#""t0"."seller" = $6::int8"#,
+    ] {
+        let want = format!(
+            r#"AND ("t0"."stage" = $2::text AND ("t0"."x" = $3::int8 AND {arm})) ORDER BY"#
+        );
+        assert_eq!(s.sql.matches(&want).count(), 1, "{want} in {}", s.sql);
+    }
+    assert_eq!(s.sql.matches(" UNION ALL ").count(), 2, "{}", s.sql);
+    // Arms that are not the conditions of one `OR` of the filter, in order, read it whole.
+    let plain = |q: &Read| {
+        let mut q = q.clone();
+        q.arms = Vec::new();
+        scoped_read(&q).unwrap()
+    };
+    for arms in [
+        vec![draft.clone(), seller.clone(), five.clone()],
+        vec![seller.clone(), draft.clone()],
+        vec![seller.clone(), Cond::Or(vec![draft.clone(), five.clone()])],
+        vec![x.clone(), open.clone()],
+    ] {
+        let mut other = q.clone();
+        other.arms = arms;
+        assert_eq!(
+            scoped_read(&other).unwrap(),
+            plain(&other),
+            "{:?}",
+            other.arms
+        );
+    }
+    let mut no_or = q.clone();
+    no_or.root.filter = Cond::And(vec![open, x]);
+    assert_eq!(scoped_read(&no_or).unwrap(), plain(&no_or));
 }
 
 #[test]
@@ -853,12 +914,12 @@ fn each_arm_reads_the_keyset_as_its_own_chain_or_branch() {
     assert!(!s.sql.contains(r#""zn$b0""#), "{}", s.sql);
     assert!(
         s.sql
-            .contains(r#"AND "t0"."seller" = $4::int8 AND ("t0"."d" = $6::int8"#),
+            .contains(r#"AND "t0"."seller" = $2::int8 AND ("t0"."d" = $4::int8"#),
         "the arm, then the branch, with the cursor values bound once: {}",
         s.sql
     );
-    // Tenant, the filter's two values, the arms' two, three cursor values, the page's size.
-    assert_eq!(s.params.len(), 9, "{:?}", s.params);
+    // Tenant, the arms' two values, three cursor values, the page's size.
+    assert_eq!(s.params.len(), 7, "{:?}", s.params);
     // One branch (a cursor in the null group) is written in each arm's filter.
     let mut one = armed(None);
     one.keyset = split_read(
@@ -871,7 +932,7 @@ fn each_arm_reads_the_keyset_as_its_own_chain_or_branch() {
     assert!(!s.sql.contains("WITH"), "{}", s.sql);
     assert_eq!(
         s.sql
-            .matches(r#""t0"."d" IS NULL AND ("t0"."n", "t0"."id") > ($4::text, $5::int8)"#)
+            .matches(r#""t0"."d" IS NULL AND ("t0"."n", "t0"."id") > ($3::text, $4::int8)"#)
             .count(),
         2,
         "{}",
@@ -890,6 +951,7 @@ fn the_count_reads_the_filter_alone_beside_arms() {
     );
     assert!(!count.contains("DISTINCT"), "{count}");
     assert!(page.contains("SELECT DISTINCT ON ("), "{page}");
+    assert!(!page.contains(" OR "), "{page}");
 }
 
 #[test]
@@ -918,8 +980,10 @@ fn arms_are_read_only_where_a_union_keeps_the_page() {
     let mut untied = armed(None);
     untied.root.order.pop();
     assert_eq!(scoped_read(&untied).unwrap(), plain(&untied));
-    // An arm that does not render fails the statement, like the filter would.
+    // An arm on an alias out of scope fails the statement, like the filter would.
     let mut bad = armed(None);
-    bad.arms[1] = cmp_at("x9", "state", Value::Int(1));
+    let stray = cmp_at("x9", "state", Value::Int(1));
+    bad.root.filter = Cond::Or(vec![bad.arms[0].clone(), stray.clone()]);
+    bad.arms[1] = stray;
     assert!(scoped_read(&bad).is_err());
 }

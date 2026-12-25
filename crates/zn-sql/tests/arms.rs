@@ -275,9 +275,9 @@ fn scans(plan: &str) -> Vec<(String, f64)> {
 
 #[tokio::test]
 async fn each_arm_reads_its_own_list_index_in_the_order() -> Result {
-    // 60,000 rows in tenant 1; both arms among the oldest 3,000, so the plain `OR` read in the order walks
-    // the order's index past the newer rows, or reads every row of both arms and sorts them.
-    let t = fixture(72_000, 3_600).await?;
+    // 60,000 rows in tenant 1, 10,000 to 12,000 in each arm spread over the whole table, so a
+    // branch that read its arm whole (a bitmap of it, then a sort) would read hundreds of pages.
+    let t = fixture(72_000, 72_000).await?;
     let arms = [seller(1), draft()];
     let first = page(&arms, None, 50, None);
     // `parts` scans an arm: one, or one per branch of a keyset read as a chain.

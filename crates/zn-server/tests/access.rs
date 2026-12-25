@@ -648,6 +648,30 @@ fn a_list_through_several_sole_rules_holds_each_order_once() -> Result {
         ))
         .await?;
         let both = "1;sales:clerk,sales:keeper";
+        // The server reads this list as two arms, one per rule, each on its list index.
+        let reg = s.state.registry();
+        let model = reg.model("sales:order").ok_or("no sales:order")?;
+        let ctx = zn_engine::compile::Ctx::for_user(
+            a,
+            1,
+            1,
+            vec![1],
+            zn_engine::compile::Date::UNIX_EPOCH,
+            0,
+        )
+        .ok_or("no ctx")?;
+        let mut compiler = zn_engine::compile::Compiler::new(reg, &ctx);
+        let roles = reg.role_set(["sales:clerk", "sales:keeper"]);
+        let Ok(zn_engine::compile::Access::Allow(scope)) = compiler.scope(
+            model.handle(),
+            &roles,
+            zn_engine::registry::Operation::Read,
+            None,
+        ) else {
+            return Err("no access".into());
+        };
+        let order = compiler.order(&scope, &[]).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(model.arms(&scope.rows, &order).len(), 2, "{:?}", scope.rows);
         // What the manager (no rule) finds under the rules' `or`: the expected list, in order.
         let either = json!({"or": [["state", "=", "draft"], ["customer", "=", RICH]]});
         let want = found(&s, MIA, "sales:order", either).await?;
@@ -692,9 +716,16 @@ fn a_list_through_several_sole_rules_holds_each_order_once() -> Result {
                 .len(),
             4
         );
-        // A caller filter beside the rules: the drafts of Tight, through the clerk's arm only.
-        let tights = found(&s, both, "sales:order", json!(["customer", "=", tight])).await?;
-        assert_eq!(tights.len(), 1, "D2");
+        // A caller filter beside the rules: the order it names when a rule lets the caller read
+        // it, nothing for one neither rule holds.
+        let named = |n: &str| json!(["number", "=", n]);
+        assert_eq!(found(&s, both, "sales:order", named("D2")).await?.len(), 1);
+        assert_eq!(found(&s, both, "sales:order", named("C1")).await?.len(), 1);
+        assert!(
+            found(&s, both, "sales:order", named("C2"))
+                .await?
+                .is_empty()
+        );
         Ok(())
     })?
 }

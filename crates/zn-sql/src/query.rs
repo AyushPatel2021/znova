@@ -287,12 +287,14 @@ pub struct Read {
     /// as branches (`Keyset`); `None` on a first page and wherever the keyset sits in the filter.
     /// Boxed: most reads have none, and a [`Read`] travels inside a write wave's items.
     pub keyset: Option<Box<Keyset>>,
-    /// Conditions whose `OR` is a conjunct of `root.filter`, each served in the page's order by an
-    /// index of its own (`docs/decisions.md` section 5 "Indexes for declared paths", *One branch
+    /// The conditions of an `OR` among `root.filter`'s conjuncts, each served in the page's order by
+    /// an index of its own (`docs/decisions.md` section 5 "Indexes for declared paths", *One branch
     /// per rule*): two or more, on a page cut first without an offset and ordered last by `id`, the
-    /// page reads one ordered, limited branch per arm, `root.filter AND <arm>`, and keeps the first
-    /// rows of their union once each. They only ever narrow the filter, so the union is never more
-    /// than the filter's rows; empty (or one) reads the filter alone, as does the count.
+    /// page reads one ordered, limited branch per arm, `root.filter` with that `OR` replaced by the
+    /// arm, and keeps the first rows of their union once each. The renderer finds the `OR` itself and
+    /// reads the filter whole when it holds none whose conditions are exactly these, in order, so a
+    /// branch never reads a row the filter would not. Empty (or one) reads the filter whole, as does
+    /// the count.
     pub arms: Vec<Cond>,
 }
 

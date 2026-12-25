@@ -95,7 +95,7 @@ a finished item moves to `docs/status-history.md`.
    for schedules, whose list index measured a doubled write cost (decisions 5 *Measured cost*).
    Several sole rules (#652): a principal holding two roles, each with its own sole rule, lists through
    the `or` of the rules as one ordered, limited branch per rule on its list index, merged and kept once
-   (`Model::arms`, `Read::arms`; 1.0 to 1.4 s at 1M orders before, 0.3 to 0.7 ms after; decisions 5 *One
+   (`Model::arms`, `Read::arms`; 1.0 to 1.4 s at 1M orders before, 0.3 to 0.8 ms after; decisions 5 *One
    branch per rule*); `zn-sql/tests/arms.rs` walks it page by page and checks each branch's plan.
 
 ## Next 9: R4: the per-request compile of filters, order and access rules
