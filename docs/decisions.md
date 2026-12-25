@@ -16964,8 +16964,10 @@ counts, the measured contention, the names of the functions and settings it adde
   `sequence.explicit` record in the commit wave (two statements more, no round trip more). (2) The series key's model and field are the stable keys
   as text, `<module>:<model stable id>` and `<declaring module>:<field stable id>`, so a rename keeps the series.
   (3) The draw's verdicts are `ZNV07` (`zn_guard`'s pattern widened to `ZNV01`-`ZNV07`, re-created by the
-  migration): rule 0 a record to number without its date, rule 1 a kept number of another period, both
-  `ZN-S353` and answered `409 ZN-H812`. (4) A kept number is parsed in Rust (`zn_sql::sequence::kept`: the literal
+  migration): rule 0 a record to number without its date, rule 1 a kept number of another period, rule 2 a
+  dated record whose series key the counter map misses (#657: it was skipped while its counter moved; unreachable
+  while a scope holds only `int8` and `text` values, now refused so the statement rolls back, still one statement at
+  the same budgets), all `ZN-S353` and answered `409 ZN-H812`. (4) A kept number is parsed in Rust (`zn_sql::sequence::kept`: the literal
   parts exactly, the fixed-width date parts from both ends, the counter in the middle canonical, no sign, no leading
   zero past its width); its agreement with its record's date is checked in SQL with the draw; no `LIKE` is used
   and every literal of a format is a bound parameter, never pasted (the SQ0 review). A value that does not match

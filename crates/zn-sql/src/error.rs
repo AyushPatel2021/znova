@@ -220,8 +220,9 @@ pub enum DbError {
     ConcurrentLockSetting { given: String },
     /// `ZN-S353`: the sequence draw found records it cannot number in their series (`rule`
     /// [`crate::sequence::DATE_NULL`]: the declared series date is null; [`crate::sequence::KEPT_PERIOD`]:
-    /// a kept number's date parts name another period than its record's date); at most 10 ids, never
-    /// values. Nothing was committed.
+    /// a kept number's date parts name another period than its record's date;
+    /// [`crate::sequence::SERIES_MISSED`]: the counter map misses the record's series key); at most
+    /// 10 ids, never values. Nothing was committed.
     Series { rule: u32, ids: Vec<i64> },
     /// `ZN-S351`: a series' counter (the next number) would pass its maximum
     /// ([`crate::sequence::COUNTER_MAX`]), so the largest number a series issues or keeps is one
@@ -333,10 +334,12 @@ impl DbError {
             Self::Series { rule, ids } => write!(
                 f,
                 "records {ids:?} cannot be numbered in their series ({})",
-                if *rule == crate::sequence::KEPT_PERIOD {
-                    "a kept number names another period than its record's date"
-                } else {
-                    "the series date is null"
+                match *rule {
+                    crate::sequence::KEPT_PERIOD => {
+                        "a kept number names another period than its record's date"
+                    }
+                    crate::sequence::SERIES_MISSED => "the counter map misses their series",
+                    _ => "the series date is null",
                 }
             ),
             Self::CounterMax => write!(
