@@ -1539,7 +1539,10 @@ impl Source for AuditWrites {
     // Exact below 2^53.
     #[allow(clippy::cast_precision_loss)]
     fn collect(&self, out: &mut Collect<'_>) {
-        let stats: Vec<AuditWriteStats> = self.dbs.iter().map(|db| db.audit_writes()).collect();
+        let mut stats: Vec<AuditWriteStats> = Vec::with_capacity(self.dbs.len());
+        for db in &self.dbs {
+            stats.push(db.audit_writes());
+        }
         for kind in zn_sql::audit::KINDS {
             let n: u64 = stats.iter().map(|s| s.get(kind)).sum();
             out.counter(AUDIT_WRITES, &[("kind", kind.as_str())], n as f64);

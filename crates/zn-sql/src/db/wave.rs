@@ -134,14 +134,6 @@ impl Item {
         }
     }
 
-    /// The kind of audit record it appends, if it is an audit append.
-    fn audit(&self) -> Option<Kind> {
-        match self {
-            Self::Fixed(q) => q.audit,
-            _ => None,
-        }
-    }
-
     /// Its kind, for logs (never its values).
     #[must_use]
     pub fn kind(&self) -> &'static str {
@@ -194,6 +186,14 @@ impl Item {
             }
             Self::Fixed(q) => q.statement.clone(),
         })
+    }
+
+    /// The kind of audit record it appends, if it is an audit append.
+    fn audit(&self) -> Option<Kind> {
+        match self {
+            Self::Fixed(q) => q.audit,
+            _ => None,
+        }
     }
 }
 
@@ -610,37 +610,6 @@ impl Tx {
         judged
     }
 
-    /// Keeps the audit records of a wave that answered until its transaction commits, then counts
-    /// them with the ones kept before ([`Db::audit_writes`]); a failed or rolled-back transaction
-    /// counts none. A wave whose `COMMIT` succeeded but whose answer could not be decoded
-    /// ([`Outcome::Committed`]) committed its records, so they count.
-    fn tally(&self, items: &[Item], result: &Result<Answers, Failed>, end: Option<End>) {
-        let committed = match result {
-            Ok(_) => end == Some(End::Commit),
-            Err(f) => f.error.outcome == Outcome::Committed,
-        };
-        let wave = items.iter().filter_map(Item::audit);
-        let mut kept = self.audits.lock().unwrap_or_else(PoisonError::into_inner);
-        if committed {
-            self.lane.waves.audited(kept.drain(..).chain(wave));
-        } else if result.is_err() || end.is_some() {
-            kept.clear();
-        } else {
-            kept.extend(wave);
-        }
-    }
-
-    /// Counts the audit records kept by this transaction's waves once its `COMMIT` succeeded
-    /// (`committed`), or forgets them ([`Tx::commit`], [`Tx::rollback`]).
-    pub(super) fn settle_audits(&self, committed: bool) {
-        let mut kept = self.audits.lock().unwrap_or_else(PoisonError::into_inner);
-        if committed {
-            self.lane.waves.audited(kept.drain(..));
-        } else {
-            kept.clear();
-        }
-    }
-
     /// Takes the connection out once the transaction ended: back to the lane, or closed when the
     /// session is gone.
     fn release(&mut self, gone: bool) {
@@ -696,6 +665,37 @@ impl Tx {
         let judged = self.run(None, &wave.items, &statements, Some(end)).await;
         self.release(judged.gone);
         judged.result.map_err(|f| f.error)
+    }
+
+    /// Keeps the audit records of a wave that answered until its transaction commits, then counts
+    /// them with the ones kept before ([`Db::audit_writes`]); a failed or rolled-back transaction
+    /// counts none. A wave whose `COMMIT` succeeded but whose answer could not be decoded
+    /// ([`Outcome::Committed`]) committed its records, so they count.
+    fn tally(&self, items: &[Item], result: &Result<Answers, Failed>, end: Option<End>) {
+        let committed = match result {
+            Ok(_) => end == Some(End::Commit),
+            Err(f) => f.error.outcome == Outcome::Committed,
+        };
+        let wave = items.iter().filter_map(Item::audit);
+        let mut kept = self.audits.lock().unwrap_or_else(PoisonError::into_inner);
+        if committed {
+            self.lane.waves.audited(kept.drain(..).chain(wave));
+        } else if result.is_err() || end.is_some() {
+            kept.clear();
+        } else {
+            kept.extend(wave);
+        }
+    }
+
+    /// Counts the audit records kept by this transaction's waves once its `COMMIT` succeeded
+    /// (`committed`), or forgets them ([`Tx::commit`], [`Tx::rollback`]).
+    pub(super) fn settle_audits(&self, committed: bool) {
+        let mut kept = self.audits.lock().unwrap_or_else(PoisonError::into_inner);
+        if committed {
+            self.lane.waves.audited(kept.drain(..));
+        } else {
+            kept.clear();
+        }
     }
 }
 
@@ -883,14 +883,6 @@ impl Db {
         self.inner.write.waves.snapshot()
     }
 
-    /// The audit records this pool's transactions committed, by kind: `zn_audit_writes_total`
-    /// (docs/decisions.md 7.7 "Metrics"). Counted where every append goes through, the wave, once
-    /// its `COMMIT` succeeded, so no writer can forget it and a rolled-back record never counts.
-    #[must_use]
-    pub fn audit_writes(&self) -> AuditWriteStats {
-        self.inner.write.waves.audit_snapshot()
-    }
-
     /// Leases a writer and runs the wave with `BEGIN` first. A pooled connection whose session
     /// turns out gone at `BEGIN`, before anything could run, is replaced and the wave sent again
     /// once.
@@ -933,6 +925,14 @@ impl Db {
         tx.settle_audits(false);
         let judged = tx.run(Some(&begin), &wave.items, &statements, end).await;
         Ok((tx, judged))
+    }
+
+    /// The audit records this pool's transactions committed, by kind: `zn_audit_writes_total`
+    /// (docs/decisions.md 7.7 "Metrics"). Counted where every append goes through, the wave, once
+    /// its `COMMIT` succeeded, so no writer can forget it and a rolled-back record never counts.
+    #[must_use]
+    pub fn audit_writes(&self) -> AuditWriteStats {
+        self.inner.write.waves.audit_snapshot()
     }
 }
 
