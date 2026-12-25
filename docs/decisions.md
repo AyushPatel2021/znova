@@ -7734,12 +7734,22 @@ filestore; nothing else here needs them).
           the run: each hold is read by a select that sets the tenant itself (one round trip, no transaction
           to open and end; 4 statements in 3 round trips each before, also for the 7.17 reads). Measured
           exactly in `crates/zn-install/tests/release.rs` (a run for T2 with nothing to move: 7 statements in 7
-          round trips whether or not T1 is held; asked to contract with T1 held, 9; with T1 and T3, 10; a
+          round trips whether or not T1 is held; asked to contract with T1 held, 9; with T1 and T3, 9 too, and
+          10 once T1's hold is released (see *First hold only* below); a
           run for T2 to a new target with no release pending, asked to contract, T1 held: 55 statements in 47
           round trips, its own release left `Expanded`). With the numbered index unbuilt the run asked to
           contract reuses the 7.17 reads: it sends what the same run not asked to contract sends (30 in 16
           for an idle run of T3, T1 held outside it), one statement more per further held tenant outside
           (`crates/zn-install/tests/numbered.rs`).
+        - *First hold only* (#698, 2026-12-25): a contract that names none of the held tenants (asked for with
+          the plan unchanged, or a run's own release with `Options::contract`) only needs to know whether one
+          is held, so it reads the holds outside the run one by one until the first unreleased hold of another
+          code than repeated numbers (`hold::ContractHolds::any`); only the contract of a pending release ahead
+          of a new target reads them all, since `ZN-M091` names them. A read that finds none has read them all,
+          so the run reads nothing twice. Measured with 2,000 tenants held outside a run for T2 asked to
+          contract: 2,009 statements in 2,009 round trips and 1.17 to 1.42 s before, 9 in 9 and 56 to 60 ms
+          after (the dev Postgres 18, a debug build). The worst case (every hold before the blocking one
+          released or for repeated numbers) reads what it read before.
         - *Tests*: `crates/zn-install/tests/release.rs` (T1 held outside a run for T2: the contract asked for
           waits, a new target is refused with `ZN-M091` naming T1 and T3, a released hold lets the contract run
           and T1 stays held until a run for every tenant moves it) and `crates/zn-install/tests/install.rs` (a
@@ -7887,7 +7897,12 @@ filestore; nothing else here needs them).
     zn-sql's one pager (`Db::held_pages`, which the server's held view uses too; review rev96), stops at
     the page that reaches past the highest tenant asked about, keeps those among its tenants, and reads only their rows, each in its tenant's transaction (row-level
     security scopes it; the code and message never leave the tenant). `zn_install::held`, which the CLI and
-    the tests call, reads the same way. Nothing changes what a tenant keeps, so `SYNC_VERSION` stays
+    the tests call, reads the same way. Since #698 (2026-12-25) each held tenant's row is read by one select
+    that sets the tenant itself (as the reads of 7.17 part 4 and the contract's holds already were), not a
+    transaction of its own: 1 statement in 1 round trip a held tenant instead of 4 in 3. Measured over 2,001
+    held tenants: 8,005 statements in 6,004 round trips and 1.90 s before, 2,002 in 2,002 and 1.18 s after.
+    One pipelined round trip for all of them would need a cross-tenant read in zn-sql that this change does
+    not add; the per-tenant select keeps the code and message under each tenant's row-level security. Nothing changes what a tenant keeps, so `SYNC_VERSION` stays
     (`hold.rs` is in `sync::SOURCES`, so its text moves every tenant once anyway).
   - **Dependency:** a run needs `sql-0004-held-tenants`, which the server's lists apply before any run (`zn
     migrate`, a start that migrates, `zn tenant create`); before it the run fails with `ZN-M080` (`42883`),
@@ -7895,8 +7910,8 @@ filestore; nothing else here needs them).
     Tests that build their own lists apply the queue, the cross-tenant listings and the held listing
     (`zn-install` `tests/common` `listings`).
   - **Budget:** no statement for no tenant; one statement in one round trip for 1 or 100 stale tenants with
-    none held (one more per 10,000 held tenants in the database); 4 statements in 3 round trips more per
-    held tenant among them (`crates/zn-install/tests/release.rs`). A run moving n tenants sends its
+    none held (one more per 10,000 held tenants in the database); 1 statement in 1 round trip more per
+    held tenant among them (4 in 3 before #698; `crates/zn-install/tests/release.rs`). A run moving n tenants sends its
     constant part, one listing, one forget, one record and 18 statements in 14 round trips per tenant
     (was 22 in 17; `crates/zn-install/tests/skip.rs`). At 100,000 stale tenants with none held: one statement
     instead of about 400,000 statements in 300,000 round trips.

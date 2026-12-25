@@ -484,7 +484,8 @@ async fn migrate(
 /// held tenants are listed once for every tenant (`zn_held_tenants`, one statement while fewer than
 /// 10,000 are held), so 1 stale tenant and 100 cost the same with none held, where each tenant
 /// cost a transaction of 4 statements in 3 round trips before (400 and 300 for 100 tenants); only
-/// a held tenant among them is read, as itself.
+/// a held tenant among them is read, as itself, in one statement that sets the tenant itself (#698:
+/// a transaction of 4 statements in 3 round trips each before).
 #[tokio::test]
 async fn the_holds_of_any_number_of_tenants_are_listed_in_one_statement() -> Result {
     let (t, _executor) = database().await?;
@@ -527,10 +528,10 @@ async fn the_holds_of_any_number_of_tenants_are_listed_in_one_statement() -> Res
         codes(&two?),
         [(TenantId(3), "ZN-M130"), (TenantId(7), "ZN-M090")]
     );
-    // Each held tenant's transaction: its tenant set with `BEGIN`, the read, `ROLLBACK`.
+    // The listing, then one statement for each held tenant, which sets the tenant itself.
     zn_testkit::Budget {
-        statements: 1 + 2 * 4,
-        round_trips: 1 + 2 * 3,
+        statements: 1 + 2,
+        round_trips: 1 + 2,
     }
     .check("the holds of 100 tenants, 2 of them held", sent)?;
     let reversed: Vec<TenantId> = hundred.iter().rev().copied().collect();
@@ -581,7 +582,8 @@ const NOTHING_TO_MOVE: zn_testkit::Budget = zn_testkit::Budget {
 /// `NOTHING_TO_MOVE` and what a run that would contract adds to read the tenants held outside it:
 /// one listing of every held tenant (`zn_held_tenants`, one statement per 10,000 held), then one
 /// statement per held tenant outside the run, which sets the tenant itself (row-level security
-/// scopes it).
+/// scopes it). A contract that names none of them (no `ZN-M091`) stops at the first that holds it
+/// back (#698), so `outside` counts the holds read up to that one.
 fn would_contract(outside: u32) -> zn_testkit::Budget {
     zn_testkit::Budget {
         statements: NOTHING_TO_MOVE.statements + 1 + outside,
@@ -636,7 +638,8 @@ async fn a_run_for_some_tenants_waits_for_the_tenants_held_outside_it() -> Resul
         zn_sql::control::ReleasePhase::Expanded
     );
 
-    // A further tenant held outside the run: one statement more.
+    // A further tenant held outside the run: nothing more, the read stops at T1, the first that
+    // holds the contract back (#698).
     let t3 = TenantId(3);
     insert(
         t.db(),
@@ -651,7 +654,7 @@ async fn a_run_for_some_tenants_waits_for_the_tenants_held_outside_it() -> Resul
     .await?;
     let (waited, sent) = zn_testkit::measure(Box::pin(executor.run(&v2, &[T2], &contract))).await;
     assert_eq!(waited?.contracted, None);
-    would_contract(2).check("a run for T2 asked to contract, T1 and T3 held", sent)?;
+    would_contract(1).check("a run for T2 asked to contract, T1 and T3 held", sent)?;
 
     // A new target would contract V2's release first: refused, naming both, nothing applied.
     let refused = executor.run(&fixed(&path)?, &[T2], &paged()?).await;
@@ -671,6 +674,10 @@ async fn a_run_for_some_tenants_waits_for_the_tenants_held_outside_it() -> Resul
     // Released, the holds no longer hold the contract back: the run for T2 contracts V2's release
     // and moves T2 to the fixed module; T1 and T3 stay held until a run moves them.
     executor.release_hold(T1, &release()?).await?;
+    // T1's released hold no longer holds the contract back, so the read goes on to T3.
+    let (waited, sent) = zn_testkit::measure(Box::pin(executor.run(&v2, &[T2], &contract))).await;
+    assert_eq!(waited?.contracted, None, "no contract past T3");
+    would_contract(2).check("a run for T2 asked to contract, T1 released, T3 held", sent)?;
     let refused = executor.run(&fixed(&path)?, &[T2], &paged()?).await;
     let Err(InstallError::ContractHeld { tenants, .. }) = &refused else {
         panic!("expected ZN-M091 for T3: {refused:?}");

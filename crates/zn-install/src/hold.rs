@@ -216,9 +216,10 @@ pub(crate) async fn release(db: &Db, tenant: TenantId) -> Result<bool, InstallEr
 ///
 /// Round trips (CLAUDE.md rule 17; docs/decisions.md 5 "Holds read once for every tenant"): none
 /// for no tenant; one statement for each page of [`zn_sql::across::MAX_HELD_LIMIT`] held tenants of
-/// the whole database (one while fewer are held), whatever the number of `tenants`; then three
-/// (`BEGIN`, the read, `ROLLBACK`) for each of `tenants` that is held, to read its code and
-/// message as that tenant. Needs `sql-0004-held-tenants` applied (the server's migration lists).
+/// the whole database (one while fewer are held), whatever the number of `tenants`; then one for
+/// each of `tenants` that is held, which reads its code and message as that tenant and sets the
+/// tenant itself ([`read_alone`], #698; a transaction of three round trips before). Needs
+/// `sql-0004-held-tenants` applied (the server's migration lists).
 ///
 /// # Errors
 /// `ZN-M080` for a database error (`42883` before `sql-0004-held-tenants` is applied), `ZN-M079`
@@ -243,11 +244,7 @@ pub(crate) async fn holds_among(
     let n = names()?;
     let mut found = Vec::new();
     for &tenant in tenants.iter().filter(|t| listed.contains(t)) {
-        let step = "reading the tenant's hold";
-        let tx = db.begin(tenant).await.map_err(InstallError::db(step))?;
-        let row = read(&tx, &n, false).await?;
-        tx.rollback().await.map_err(InstallError::db(step))?;
-        if let Some(row) = row {
+        if let Some(row) = read_alone(db, &n, tenant).await? {
             found.push((
                 Hold {
                     tenant,
@@ -644,6 +641,9 @@ pub(crate) struct ContractHolds<'a> {
     held: Vec<i64>,
     /// Whether the tenants outside the run were read.
     outside: bool,
+    /// Whether a tenant outside the run was found to hold back a contract by a read that stopped
+    /// there ([`ContractHolds::any`]); `None` before such a read.
+    any_outside: Option<bool>,
 }
 
 impl<'a> ContractHolds<'a> {
@@ -669,6 +669,7 @@ impl<'a> ContractHolds<'a> {
             run,
             held,
             outside: read,
+            any_outside: None,
         }
     }
 
@@ -693,18 +694,85 @@ impl<'a> ContractHolds<'a> {
         Ok(&self.held)
     }
 
-    /// [`ContractHolds::every`] when the run would contract (`contracts`), else
-    /// [`ContractHolds::known`].
+    /// Whether any tenant holds back a contract, for a run that only needs to know (a contract with
+    /// nothing to name in `ZN-M091`, #698): no read when the run's own tenants or an earlier read
+    /// answer it; else the listing, then one statement per held tenant outside the run until the
+    /// first that holds back a contract ([`any_beyond`]). A read that finds none read them all, so
+    /// [`ContractHolds::every`] reads nothing more after it.
     ///
     /// # Errors
     /// As [`ContractHolds::every`].
-    pub(crate) async fn when(&mut self, contracts: bool) -> Result<Vec<i64>, InstallError> {
-        if contracts {
-            Ok(self.every().await?.to_vec())
+    pub(crate) async fn any(&mut self) -> Result<bool, InstallError> {
+        if !self.held.is_empty() {
+            return Ok(true);
+        }
+        if self.outside {
+            return Ok(false);
+        }
+        if let Some(found) = self.any_outside {
+            return Ok(found);
+        }
+        let found = any_beyond(self.db, self.run).await?;
+        self.any_outside = Some(found);
+        // Every held tenant outside the run was read and none holds the contract back.
+        self.outside = !found;
+        Ok(found)
+    }
+
+    /// What the schema half needs of the holds: the tenants that hold back a contract, every one
+    /// when a run that would contract (`contracts`) must name them (`names`: a new release that
+    /// would contract the pending one first, `ZN-M091`), else the known ones; and whether any holds
+    /// it back, which a contract that names none reads only up to the first ([`ContractHolds::any`]).
+    ///
+    /// # Errors
+    /// As [`ContractHolds::every`].
+    pub(crate) async fn when(
+        &mut self,
+        contracts: bool,
+        names: bool,
+    ) -> Result<(Vec<i64>, bool), InstallError> {
+        if contracts && names {
+            let every = self.every().await?.to_vec();
+            let blocked = !every.is_empty();
+            return Ok((every, blocked));
+        }
+        let known = self.known().to_vec();
+        let blocked = if contracts {
+            self.any().await?
         } else {
-            Ok(self.known().to_vec())
+            !known.is_empty()
+        };
+        Ok((known, blocked))
+    }
+}
+
+// ── the first hold outside a run | #698 ──
+
+/// Whether a tenant outside `known` is under an unreleased hold of a code other than repeated
+/// numbers: the listing of every held tenant (as [`held_beyond`]), then each one outside `known`
+/// read as that tenant ([`read_alone`]) until the first such hold, so a run that only needs to know
+/// whether one exists reads one hold where [`held_beyond`] reads them all.
+///
+/// # Errors
+/// `ZN-M080` for a database error, `ZN-M079` for a row this crate did not write.
+async fn any_beyond(db: &Db, known: &[TenantId]) -> Result<bool, InstallError> {
+    let known: std::collections::HashSet<TenantId> = known.iter().copied().collect();
+    let others = db
+        .held_pages(None, zn_sql::across::MAX_HELD_LIMIT, |t| !known.contains(&t))
+        .await
+        .map_err(InstallError::db(
+            "listing the held tenants (zn_held_tenants, from sql-0004-held-tenants: run zn migrate)",
+        ))?;
+    let n = names()?;
+    for tenant in others {
+        if let Some(r) = read_alone(db, &n, tenant).await?
+            && r.code != NUMBERS
+            && r.released_at.is_none()
+        {
+            return Ok(true);
         }
     }
+    Ok(false)
 }
 
 #[cfg(test)]
