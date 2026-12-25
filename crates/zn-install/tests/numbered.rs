@@ -4,6 +4,8 @@
 
 mod common;
 
+use std::fmt::Write as _;
+
 use common::{Result, Shop, T1, T2, database, insert, run, txt};
 use zn_install::{InstallError, Module};
 use zn_sql::admin::Admin;
@@ -197,7 +199,12 @@ async fn numbers_held_twice_stop_the_run_with_the_field_and_the_count_only() -> 
     .await?;
     numbered(&t, T2, &[Some("N0005"), Some("N0005"), Some("N0005")]).await?;
     numbered(&t, TenantId(501), &[Some("N0009"), Some("N0009")]).await?;
-    let refused = run(&executor, &modules).await.err();
+    // The run's log, kept as text: a current-thread test, so every event of the run lands here.
+    let capture = Capture::default();
+    let refused = {
+        let _logging = tracing::dispatcher::set_default(&tracing::Dispatch::new(capture.clone()));
+        run(&executor, &modules).await.err()
+    };
     let Some(e @ InstallError::NumberedDuplicates { .. }) = refused else {
         panic!("not ZN-H819: {refused:?}");
     };
@@ -217,6 +224,31 @@ async fn numbers_held_twice_stop_the_run_with_the_field_and_the_count_only() -> 
     assert!(!text.contains("N000"), "no value in the text: {text}");
     let owner = Admin::connect(t.owner_url()).await?;
     assert_eq!(index(&owner).await?, None, "the invalid index was dropped");
+    // The run logged each tenant to fix with its count, one line each, and no value in any line.
+    let lines = capture.lines();
+    let tenants: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("hold numbers more than once"))
+        .collect();
+    assert_eq!(tenants.len(), 3, "{lines:#?}");
+    for (line, (tenant, count)) in tenants.iter().zip([(1, 2), (2, 1), (501, 1)]) {
+        assert!(
+            line.contains(&format!(
+                "tenant={tenant} count={count} field=shop:item.number "
+            )),
+            "{line}"
+        );
+    }
+    assert!(
+        lines.iter().all(|l| !l.contains("N0")),
+        "a number value in the log: {lines:#?}"
+    );
+    // From the same per-tenant read the operator can run again.
+    assert_eq!(
+        repeated(&t).await?,
+        [(1, 2), (2, 1), (501, 1)],
+        "the tenants whose numbers repeat, by id, each with its count"
+    );
     // Once the numbers are their own, the stopped release resumes and builds the index.
     owner
         .script(
@@ -229,6 +261,7 @@ async fn numbers_held_twice_stop_the_run_with_the_field_and_the_count_only() -> 
              UPDATE shop_item SET number = 'N03' || id WHERE number IS NOT NULL; END $zn$",
         )
         .await?;
+    assert!(repeated(&t).await?.is_empty(), "none left to fix");
     let resumed = run(&executor, &modules).await?;
     assert!(resumed.release.is_some());
     assert_eq!(index(&owner).await?, Some(true));
@@ -295,4 +328,70 @@ async fn a_release_an_older_framework_left_expanding_is_finished_without_them() 
     let again = run(&executor, &v2).await?;
     assert_eq!((again.release, again.ran), (None, 0));
     Ok(())
+}
+
+/// The tenants whose `shop:item.number` values repeat, each with how many numbers, as the run
+/// counts them when the field's unique index cannot be built.
+async fn repeated(t: &zn_testkit::TestDb) -> Result<Vec<(i64, u64)>> {
+    let id = |s: &str| zn_sql::Ident::new(s);
+    let index = zn_sql::ddl::PartialIndex {
+        index: zn_sql::ddl::Index {
+            name: id(INDEX)?,
+            table: id("shop_item")?,
+            columns: vec![id("tenant_id")?, id("number")?],
+            unique: true,
+            desc_nulls_last: vec![],
+        },
+        filter: zn_sql::ddl::IndexFilter::Numbered {
+            column: id("number")?,
+        },
+    };
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    let limit = zn_sql::partition::StatementLimit::DEFAULT;
+    Ok(m.numbered_duplicates(&index, limit).await?)
+}
+
+/// A tracing subscriber that keeps every event's fields as text (`name=value `), for the assertions
+/// on what the run logged.
+#[derive(Clone, Default)]
+struct Capture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl Capture {
+    fn lines(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Writes each field of an event as `name=value `.
+struct Fields<'a>(&'a mut String);
+
+impl tracing::field::Visit for Fields<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        // Writing to a String cannot fail.
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = String::new();
+        event.record(&mut Fields(&mut line));
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(line);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }

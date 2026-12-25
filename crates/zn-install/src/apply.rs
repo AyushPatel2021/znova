@@ -1010,9 +1010,9 @@ const UNIQUE_VIOLATION: &str = "23505";
 
 /// A numbered field's unique index whose build its rows refused (`23505`): the `INVALID` index
 /// the build left is dropped (a failure there is logged; the next run drops it before it builds
-/// again), the numbers held more than once are counted tenant by tenant, and the run stops with
-/// `ZN-H819`, which names the field and the count, never a value (docs/decisions.md 7.17 part 4,
-/// #573).
+/// again), the numbers held more than once are counted tenant by tenant (each tenant with repeats
+/// logged with its count), and the run stops with `ZN-H819`, which names the field and the count,
+/// never a value or a tenant (docs/decisions.md 7.17 part 4, #573).
 async fn numbers_repeat(
     m: &Migrator,
     step: &Step,
@@ -1026,7 +1026,18 @@ async fn numbers_repeat(
         tracing::warn!(step = %step.note(), %error, "dropping the index a failed build left");
     }
     let count = match m.numbered_duplicates(index, statement).await {
-        Ok(n) => Some(n),
+        Ok(repeated) => {
+            // The operator's list of tenants to fix: a tenant id and a count, never a value.
+            for (tenant, count) in &repeated {
+                tracing::warn!(
+                    tenant,
+                    count,
+                    field = %step.subject,
+                    "a tenant's records hold numbers more than once; the field's unique index cannot be built"
+                );
+            }
+            Some(repeated.iter().map(|(_, n)| n).sum())
+        }
         Err(error) => {
             tracing::warn!(step = %step.note(), %error, "counting the numbers held twice");
             None

@@ -8430,6 +8430,11 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   change. In the process that makes the change they are dropped at once: logout drops the session,
   `set_password` and `revoke_sessions` drop the user, and a committed record-API update, delete or
   action write on the principal or role model drops the tenant (`AppState::principals_changed`); a
+  module schedule never writes either (its run role may not, `ZN-E190`, refused when the registry
+  loads, so at install and at start), nor does a framework job kind (`zn.*`, host code): the sweep deletes
+  only ended sessions, spent failure rows, finished jobs and expired request keys, none of which a cached
+  principal outlives, and no caller-carrying kind is registered yet; one that writes the principal or role
+  model calls `AppState::principals_changed` after its commit, as the record API does; a
   read racing such a drop is not stored (a generation counter). A token the database refuses (unknown,
   expired, an inactive user) drops only its own entry, with no generation move, and is remembered as
   unknown for a moment (SEC-2, "Unknown tokens" below). Logout (a route with
@@ -11471,11 +11476,10 @@ through short-lived signed links. This section fixes the rest. Codes `ZN-F230`-`
     `ZN_BLOCKING_THREADS` 512 (16 to 65536, the runtime's own default; both binaries read it before they build
     their runtime), and with a filestore `ZN_FILES_STORE_STEPS` must be at most half of it (`ZN-H430` at
     start): password hashing (its own `zn-fair` share), sandbox builds and name lookups keep the other half.
-    Uploads do not count apart: an upload holds a thread only inside one of these steps. Spool writes run as
-    these steps, awaited one at a time, never through a writer that goes on writing after its owner is
-    dropped, so every write is inside the bound. Metrics: the pool
-    `files_steps`. Design toolkit (section 12): bulkhead (the file work's half of the pool and a share per
-    tenant), timeouts (the permit wait under the store timeout), fair share; no cache, queue or retry added.
+    Uploads do not count apart: an upload holds a thread only inside one of these steps. Spool writes are awaited
+    one at a time, and every spool write runs as one of these steps, so every write is inside the bound. Metrics:
+    the pool `files_steps`. Design toolkit (section 12): bulkhead (the file work's half of the pool and a share
+    per tenant), timeouts (the permit wait under the store timeout), fair share; no cache, queue or retry added.
   - *Not yet.* `ZN_FILES_ORIGIN`, link keys and downloads (step 4); `ZN_FILES_STORE=s3` is refused at start until
     its driver (step 5). A breaker for the store (open after repeated `ZN-F244`, so uploads fail fast while the
     store is down) comes with the S3 driver and its egress breaker (step 5). The spool directory of an
@@ -11986,17 +11990,17 @@ builder before it merges, like the `RoleSet` contract.
   - *Build memory* is about 42 bytes per entry of the largest shard (keys, mixed hashes and peel order 25;
     1.13 slots per key at 15 bytes each), so about 176 MB at the default `--shard-entries`; computed from the
     layout, not measured.
-- *Password sets per user* (2026-12-25, lead under autopilot). A set costs a breached-list lookup and an
-  Argon2id hash, so it is limited per actor as well as by the tenant's hashing share (rule 19: an expensive
-  operation is limited per actor), and no one user holds that share for the rest of the tenant. Each `(tenant, actor)` gets a token bucket (`zn_auth::actors`, the sign-in limiter's `Buckets`):
-  `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` (30, 1 to 60,000; burst and refill per minute) taken before anything of
-  the set is checked, read or hashed, whatever the target and the channel. Past it the set answers `429
-  ZN-A504` with `Retry-After`, the code a sign-in past its limit answers (the client handles one refusal, with
-  its own text), is logged like every refusal and is counted in `zn_auth_password_set_refusals_total` (rule 20).
-  A refusal takes no token. An operator's command (no actor)
-  is not counted. The map is bounded by `ZN_AUTH_PASSWORD_SET_ACTORS` (10,000, 4 to 1,000,000), least
-  recently used evicted. Per process, like the sign-in limiter: tenant-affine routing keeps a tenant's actors
-  on one instance in the common case. No statement more.
+- *Password sets per user* (2026-12-25, lead under autopilot). A set costs a breached-list lookup and an Argon2id
+  hash, so it is limited per actor as well as by the tenant's hashing share (rule 19: an expensive operation is
+  limited per actor), and no one user holds that share for the rest of the tenant. Each `(tenant, actor)` gets a
+  token bucket (`zn_auth::actors`, the sign-in limiter's `Buckets`): `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` (30, 1 to
+  60,000; burst and refill per minute) taken before anything of the set is checked, read or hashed, whatever the
+  target and the channel. Past it the set answers `429 ZN-A504` with `Retry-After`, the code a sign-in past its
+  limit answers (the client handles one refusal, with its own text), is logged like every refusal and is counted
+  in `zn_auth_password_set_refusals_total` (rule 20). A refusal takes no token. An operator's command (no actor)
+  is not counted. The map is bounded by `ZN_AUTH_PASSWORD_SET_ACTORS` (10,000, 4 to 1,000,000), least recently
+  used evicted. Per process, like the sign-in limiter: tenant-affine routing keeps a tenant's actors on one
+  instance in the common case. No statement more.
 
 **Limits, all named** (rule 18; planned settings, listed in section 7 of `docs/structure.md` by the PR that adds
 each): `ZN_AUTH_LIST_PAGE` (50), `ZN_AUTH_LIST_PAGE_MAX` (500, 1 to 10,000), `ZN_API_KEY_MAX_DAYS` (365, 1 to
@@ -16808,6 +16812,24 @@ counts, the measured contention, the names of the functions and settings it adde
   a second run plans nothing); consistency (what the releases record is the planner's only input); limits and timeouts (each count statement bounded, pages of
   500 tenants, two round trips each); scale (O(tenants) only on this failure path, the concurrent build never
   blocks writers); cache, queue, shard, replication: none.
+- Repeated numbers name their tenants, and hold them (2026-12-25, lead under autopilot; hardening). (1) Built:
+  the run logs each tenant whose rows repeat numbers with its count (a warning with the tenant id, the field and
+  the count, never a value), from the same per-tenant read (`Migrator::numbered_duplicates` returns the tenants
+  with repeats and their counts, by id); `ZN-H819`'s text still names the field and the total only. Test:
+  `zn-install/tests/numbered.rs` captures the run's log: one warning each for the three tenants of the
+  repeated-numbers test with its count, no number value in any line, the same tenants from the read, and none
+  once they are fixed. (2) Decided, built in its own pull request: such a tenant is held (`zn_tenant_hold`,
+  `ZN-H819`) and the rest of the fleet goes on, as a tenant whose data cannot move is (section 5 "Shipped
+  data"), instead of one tenant's records stopping every tenant's upgrade. The index is one object over every
+  tenant's rows, so a hold alone cannot let it build: the run finishes the release as an older framework's
+  (`numbered_indexes` false, recorded with the hash of its plan without those builds, so a contract plans again
+  to what it recorded, as for a release an older framework left), leaves the held tenants out of the move (a
+  move would release them), and the next run builds the index again; once the numbers are fixed it builds and
+  the held tenants move and are released. Until that pull request the run stops as described above. Reasons:
+  one tenant's old data must not stop the upgrade of every other, the other tenants' numbers stay guarded by
+  their draws as before this index existed, and the run never rewrites a number, so the held tenant's numbers
+  wait for an operator. Not chosen: an index that leaves the held tenants out (its predicate would change with
+  every hold, so each hold would rebuild it), and stopping the run as now (one tenant blocks the fleet).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
