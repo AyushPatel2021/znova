@@ -757,8 +757,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   every owner reading through a link (its watch walks back over the link table while the link rows
   are still there; `tests/delete_walk.rs` proves it with a stored sum over a link to rows a cascade
   two levels down deletes). Statements: every delete sends one more than before, the declare riding
-  in the first fetch's round trip (the delete routes' budgets in `roundtrips.rs` rose by one
-  statement, none by a round trip); past a page, one fetch per page and the close. Measured
+  in the first fetch's round trip (the delete routes' budgets in `roundtrips.rs`, the purge pages'
+  in `role_runs.rs` and a fallen-back run's extra in `write_runs.rs` rose by one statement, none by a
+  round trip); past a page, one fetch per page and the close. Measured
   (2026-12-26, Postgres 18, `work_mem` 4 MB, a three-level cascade with a `set_null` edge, half of
   each table reached), database time:
 
