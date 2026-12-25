@@ -34,12 +34,10 @@ use axum::extract::{FromRequest, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use serde_json::{Map, Value as Json, json};
-use zn_engine::registry::Operation;
 use zn_sql::audit::{After, Filter, KINDS, Kind, Page, Record, SUBJECT_CHARS_MAX};
-use zn_sql::query::Cond;
 
 use super::json::{self, First, Out};
-use super::{COUNT_CAP, DEFAULT_LIMIT, body, key, related_scope};
+use super::{COUNT_CAP, DEFAULT_LIMIT, body, key};
 use crate::caller::Caller;
 use crate::error::{ApiError, json as respond};
 use crate::harden::{json_body, no_method, no_route};
@@ -110,19 +108,10 @@ pub async fn count(
 /// database. The one gate of the log on every channel (rule 9): MCP, export and search will call it
 /// too; no other channel reads the log today.
 pub(crate) fn reads_audit(state: &AppState, caller: &Caller) -> Result<bool, ApiError> {
-    let Some(principal) = state.registry().principal() else {
-        return Ok(false);
-    };
     if caller.user.is_none() {
         return Ok(false);
     }
-    let scope = related_scope(state, caller, principal.model, Operation::Update)?;
-    Ok(administers(scope.map(|s| s.rows).as_ref()))
-}
-
-/// The rule of [`reads_audit`] on the update scope's rows: only an unnarrowed one.
-fn administers(rows: Option<&Cond>) -> bool {
-    rows == Some(&Cond::True)
+    caller.account_admin(state)
 }
 
 fn refused(pointer: &str, message: impl Into<String>) -> ApiError {

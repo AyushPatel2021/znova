@@ -8,7 +8,10 @@
 //! - `user.roles` when a write changed a user's role links (a list sent again unchanged writes
 //!   none), with what the write gave: the whole list, or the roles added and removed;
 //! - `user.disable` and `user.enable` when a write turned the active marker off or on (a form save
-//!   sending the value it already holds writes none).
+//!   sending the value it already holds writes none);
+//! - `session.revoke` right after each `user.disable`: the same commit ends every session of that
+//!   user ([`UserAudits::disabled`], `zn_auth::credential::revoke_item`), so re-enabling brings
+//!   none back (docs/decisions.md 7.7 "Ending sessions").
 //!
 //! The actor is the calling user (none for a role run or a caller with no user yet), `via` the path
 //! the write came through: `api` for the record API, `action` for an action, `job` for a schedule
@@ -95,29 +98,39 @@ impl UserAudits {
         tenant: TenantId,
         limit: BodyLimit,
     ) -> Result<Vec<Fixed>, AuditError> {
-        self.records
-            .iter()
-            .map(|(model, user, noted)| {
-                let (actor, via) = self.who()?;
-                let body = match noted {
-                    Noted::Created { active, roles } => {
-                        Body::user_create(actor, via, model, *user, (*active, roles))
-                    }
-                    Noted::Roles(Links::Set(set)) => {
-                        Body::user_roles(actor, via, model, *user, RolesChange::Set(set))
-                    }
-                    Noted::Roles(Links::Delta { add, remove }) => Body::user_roles(
-                        actor,
-                        via,
-                        model,
-                        *user,
-                        RolesChange::Delta { add, remove },
-                    ),
-                    Noted::Active(active) => Body::user_active(actor, via, model, *user, *active),
-                }?;
-                audit::append(tenant, &body, limit)
-            })
-            .collect()
+        let mut out = Vec::with_capacity(self.records.len());
+        for (model, user, noted) in &self.records {
+            let (actor, via) = self.who()?;
+            let body = Self::body(actor, via.clone(), model, *user, noted)?;
+            out.push(audit::append(tenant, &body, limit)?);
+            if matches!(noted, Noted::Active(false)) {
+                let revoke = Body::session_revoke(actor, via, model, *user, false)?;
+                out.push(audit::append(tenant, &revoke, limit)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The record body of one noted change.
+    fn body(
+        actor: Option<i64>,
+        via: Via,
+        model: &str,
+        user: i64,
+        noted: &Noted,
+    ) -> Result<Body, AuditError> {
+        match noted {
+            Noted::Created { active, roles } => {
+                Body::user_create(actor, via, model, user, (*active, roles))
+            }
+            Noted::Roles(Links::Set(set)) => {
+                Body::user_roles(actor, via, model, user, RolesChange::Set(set))
+            }
+            Noted::Roles(Links::Delta { add, remove }) => {
+                Body::user_roles(actor, via, model, user, RolesChange::Delta { add, remove })
+            }
+            Noted::Active(active) => Body::user_active(actor, via, model, user, *active),
+        }
     }
 }
 
@@ -147,6 +160,36 @@ impl UserAudits {
     /// ([`super::key::commit`]).
     pub(crate) fn operator(&self) -> Option<&Via> {
         self.operator.as_ref()
+    }
+}
+
+// ── Ending sessions | docs/decisions.md 7.7 "Ending sessions" ──
+
+impl UserAudits {
+    /// The users a write turned off (active marker from on to off), each once, in the order noted:
+    /// the commit ends their sessions in the same wave.
+    pub(crate) fn disabled(&self) -> Vec<i64> {
+        let mut out: Vec<i64> = Vec::new();
+        for (_, user, noted) in &self.records {
+            if matches!(noted, Noted::Active(false)) && !out.contains(user) {
+                out.push(*user);
+            }
+        }
+        out
+    }
+
+    /// The bump ending every session of the users this write turned off ([`Self::disabled`],
+    /// `zn_auth::credential::revoke_item`: one statement for all of them), `None` for none. It
+    /// takes the credential rows' locks, so every closing wave sends it before any audit append
+    /// (the commit wave [`super::key::commit`] and a schedule page's [`super::apply::Writer::draw_now`]
+    /// alike): the audit head's lock stays the last the transaction takes, the order the password
+    /// writers keep too (credential first), and no path ends a user without ending their sessions.
+    ///
+    /// # Errors
+    /// The bump's refusals (`ZN-A518`).
+    pub(crate) fn revoke(&self, tenant: TenantId) -> Result<Option<Fixed>, crate::error::ApiError> {
+        zn_auth::credential::revoke_item(tenant, &self.disabled(), std::time::SystemTime::now())
+            .map_err(|e| super::apply::auth_error(&e))
     }
 }
 

@@ -8836,8 +8836,18 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   join without a gap or an overlap. The bound: a revoked or ended session, a changed password, a
   deactivated user or changed roles or companies are never served from the cache longer than `principal_cache_ttl` after the
   change. In the process that makes the change they are dropped at once: logout drops the session,
-  `set_password` and `revoke_sessions` drop the user, and a committed record-API update, delete or
-  action write on the principal or role model drops the tenant (`AppState::principals_changed`); a
+  `set_password` and `revoke_sessions` drop the user, and a committed record-API create, update or delete or
+  action write that touched the principal, role or company model drops the tenant (`AppState::principals_changed`;
+  hardening, fifth pass: the writer collects every model it inserted into, updated or deleted from, children
+  included, so a company or role deleted with its user links, or a user written as another record's child, is
+  caught too. A link write is recorded under the written model only, which is enough by construction: a link
+  table is named after the model that owns the field and no other field shares one, so the principal's role and
+  company links are written only through the principal model, and a delete of a role or company is a write to
+  the watched role or company model itself. A forget follows every commit attempt of such a write, an unknown
+  outcome (`503 ZN-H455`) included, since that one may have committed; a replay of a keyed write drops the tenant again when the first
+  attempt did, from a `principals` flag kept in the stored answer and never answered, and an answer stored
+  without the flag falls back to the root model and the action's written models; test:
+  `crates/zn-server/tests/principal_cache.rs`); a
   module schedule never writes either (its run role may not, `ZN-E190`, refused when the registry
   loads, so at install and at start), nor does a framework job kind (`zn.*`, host code): the sweep deletes
   only ended sessions, spent failure rows, finished jobs and expired request keys, none of which a cached
@@ -11159,8 +11169,9 @@ that framework migrations and the partition run use; the zn-schema planner does 
     protocol bound that data never reaches; this commit and a schedule page's wave are the only waves that
     grow with data (every other holds a fixed handful of statements), so the split lives there and not in
     zn-sql's sender. `roundtrips.rs` `user_cases` pins a save of the marker unchanged at what any
-    one-field update sends (7 statements, 6 round trips) and turning it off at one statement more (8, 6):
-    the reason for the count raised is this record. No other pinned count moves (no case wrote a user record).
+    one-field update sends (7 statements, 6 round trips) and turning it off at three statements more (10,
+    6): this record, then (hardening, fifth pass) the bump and the `session.revoke` of "Ending sessions"
+    below. No other pinned count moves (no case wrote a user record).
   - *Limits* (rule 18). A body over `ZN_AUDIT_BODY_BYTES` refuses the write (`500`, `ZN-A563` in the log,
     nothing commits), never cut. A role list is at most `MAX_IDS` (1,000) ids per list: a thousand
     consecutive ids stay two numbers, and the largest delta (a thousand scattered ids at the largest id,
@@ -11179,8 +11190,31 @@ that framework migrations and the partition run use; the zn-schema planner does 
     the draw first, the split past 64, each failure answered for its statement: the draw's `409`, a refused
     record's `500`, the database's otherwise); a schedule writing users needs no fixture of its own, as it
     writes through the same writer.
-  - *Not here*: `session.revoke` still waits for a caller of `revoke_sessions` (written by
-    `revoke_sessions` itself since #618, below).
+  - *Ending sessions* (hardening, fifth pass, 2026-12-25). Turning a user off ends their sessions for good,
+    in the same commit, so turning the user on again later starts from a new sign-in. The write's closing
+    statements (the commit wave and a schedule page's wave alike) hold one bump for every user the write turned
+    off (`UserAudits::revoke`, each user once from `UserAudits::disabled`), right after the draw and before
+    every audit append (a `sequence.explicit` record of explicit numbers, then the user records): the audit
+    head lock is taken last, after the credential rows, the order `write_password` and `revoke_sessions` lock
+    them in, so a disable and a password change never wait on each other in a cycle (`40P01`). `zn_auth::credential::revoke_item` raises each credential's
+    `auth_epoch` in SQL to `GREATEST(auth_epoch + 1, now)` under the row's lock (zn-sql's `Bump`, decisions
+    8 "Waves"), so the value is never one a session already holds, whatever the clock, and no read comes
+    first; a user without a credential matches no row. Each `user.disable` record is followed by that
+    user's `session.revoke` (`keys` false, same actor and `via`), so the log shows the sessions ended.
+    Rule 17: three statements more for one user turned off (its record, the bump, the revoke record), two
+    more for each further user (the bump is shared), no round trip more (`roundtrips.rs` `user_cases` 10
+    statements, 6 round trips; `audit_users.rs` counts one user and two). A refused write sends none of it
+    and every epoch stays. Re-enabling ends nothing (no session is left to end) and needs a new sign-in.
+    In the process that commits, the principal cache drops the tenant as before (7.1); another process
+    serves a session it cached for at most `principal_cache_ttl` (7.1 "Principal cache"), as for every
+    other change of the principal. Tests: `crates/zn-sql/tests/wave.rs` (the bump above the stored value,
+    to the floor, in its tenant only), `crates/zn-auth/tests/sessions.rs` (the statement in a caller's wave
+    ends every session, again after a fresh sign-in, with a clock behind the epoch),
+    `crates/zn-server/src/records/user_audit/tests.rs` (the order of the records, each user once),
+    the unit tests of `records/key.rs` and `records/apply.rs` (the bump after the draw and before every
+    append, in the commit wave and a schedule page's wave), `crates/zn-server/tests/user_disable.rs` (an old session stays dead when the user is on again while a
+    new sign-in works; an action ending two users; a user without a credential; a refused write keeps every
+    epoch; the token in no answer or record).
   - Design toolkit (rule 21): consistency (each record commits with its write, in the same transaction);
     round trips (one statement more per record, none more per write up to 64 closing statements, one per
     full wave past them); locking (the audit head's row lock,
@@ -12542,6 +12576,53 @@ families above. API gateway: the routes sit behind admission, CSRF and `protect`
 used: queues and pub/sub (revocation is the auth epoch in Postgres plus the cache TTL),
 sharding and replicas (per-tenant rows, read like sessions), consistent hashing (per process state as today),
 object storage and CDN (the list is a local file the operator places).
+
+**Account administration** (hardening, fifth pass, 2026-12-25). One rule names an account administrator:
+`Caller::account_admin` (zn-server `caller.rs`), the update right on the principal model with no record rule
+narrowing it (`rows` equal to `Cond::True`, the test of "Administrators are account-wide" in 7.1). Every
+account-wide gate calls it: the record password route (`ZN-A616`), `audit.read` (7.7), `sequence.manage`
+(7.17), and the writes to user records only an administrator makes. Those writes are creating or deleting a
+user record and changing a user's roles, companies, active marker or login: a caller who may update users only
+through a record rule (a user's own record, say) still saves the other fields, and is refused those with `403
+ZN-A630`. Creating a user is account administration because the login is required, so a create always names
+it; deleting one ends the user's access, so it is gated the same way. The check reads no database and does not
+depend on the record, so it answers the same bytes for the caller's own record, another user's and a missing
+one (rule 9); the record API makes it before it checks the records a body names (no statement sent, tested by
+count), and the writer makes it again on every create, update and delete of the principal model, so an action's
+ops and nested records meet it too (principal writes always go op by op, 2.3). A role run has no user and its
+role may not write users at all (`ZN-E190`). A condition the gate relies on: a user's roles and companies change only through writes
+to the principal model, because a link table is named after the model that owns the field and no other field
+shares one (no inverse `ref_many` writes the principal's links); `crates/zn-engine/tests/modules.rs`
+`only_the_principal_model_writes_the_principals_link_tables` fails the day a shipped module breaks it, and the
+gate is extended to that write first. `zn check` warns (`ZN-E520`) at every record rule granting
+create, update or delete on the principal model, since every role it names stops being an administrator. A user
+record is deleted only by a delete of it: `zn check` refuses (`ZN-E521`, an error, so the registry does not load)
+a `ref` on the principal model with `on_delete: cascade`, declared by its module or added by an extension, since
+the database would delete users when the target is deleted, past the gate, the user's audit and the sign-in cache.
+Checking that one field kind is enough, and no walk over the cascade graph is needed: a cascade removes rows of a
+table only through a cascading foreign key on that table, so every cascade path that ends in user rows ends in
+such a reference of the user model (a `children` field deletes nothing itself; its inverse is a `ref` with its
+own `on_delete`, and a link table's cascade removes link rows, never users). An erasure deletes and anonymises
+outside the database's cascades, through every reference its person graph does not answer `retain` (7.11), so the
+same error refuses a reference of the principal model whose erasure fate is not `retain`: the inverse of a
+`children` field with no subject (the users would follow their parent), or one answered `delete` or `anonymise`
+(anonymising rewrites the login, which is personal). Answered `{"retain": "<reason>"}`, a user stays a child of
+another record, made through the record API as above; the fate comes from `Registry::erasure_fates`, the person
+graph's own rule, so the check and the erasure never disagree. Likewise `login`, `active`, `roles`
+and `companies` are never computed (`ZN-E183`): a recompute would change who signs in past the same three. A
+user created as another record's child meets the gate in the record API before the records the body names are
+checked, and in the writer again. Rule
+17: no statement more on any path; the gate is a scope compile in memory. Tests:
+`crates/zn-server/tests/account_admin.rs` (each guarded field on three ids, byte-identical and at the
+statements of any signed-in request; another field saves; an administrator makes them all; create and delete;
+an action, its earlier op rolled back), `crates/zn-server/tests/principal_cache.rs` (a user created as an order's
+child: refused for a caller narrowed by a rule, and an administrator's create forgets the tenant's principals; a
+deleted role leaves its holders' principals at once), `crates/zn-server/src/caller.rs` (the rule),
+`crates/zn-engine/tests/schedules.rs` (the warning per op, none for reading or another model or without a
+principal; the cascade error from the principal's module and from an extension, none for `restrict`,
+`set_null`, a cascade into another model or without a principal; the erasure error for an inverse without a
+subject, `delete` and `anonymise`, from an extension too, none for `retain`), `crates/zn-engine/tests/logic.rs` (a computed
+`login`, `active`, `roles` or `companies`).
 
 ### 7.10 Tenant lifecycle and feature flags: design (2026-12-21, lead under autopilot; built in its own pull requests)
 
@@ -23199,6 +23280,14 @@ measurement asks for one).
     more than the pool's cap is `ZN-S334` before sending). It protects one statement,
     never the data: a write over more rows than the cap hands the work to a job that walks them in keyset
     pages (the fan-out job of section 4), each page its own wave.
+  - *Bumps.* `Bump` raises an `int8` counter in SQL, `SET c = GREATEST(a.c + 1, $floor), <set> WHERE
+    a.tenant_id = $1 AND a.<key> = ANY($keys::int8[])`, and answers the rows changed (added for 7.7 "Ending
+    sessions", a query-model change made first and alone). It is built as a `Fixed` statement
+    (`Fixed::bump`), so it joins any wave and a write's closing wave, which takes only fixed statements. The new value comes from the row as the UPDATE finds
+    it under its lock, never from a value read before, so it is above every committed value and never one the
+    column held; with no read first it joins a wave as one statement (rule 17). Reason: `Update` sets values
+    keyed by ids the caller already knows, and an epoch moved from a value read in the same transaction could
+    land equal to one a concurrent write committed in between. Tests: `render/bump.rs`, `tests/wave.rs`.
   - *Prepared texts wait for C4b.* Write texts still change with the row count (one `VALUES` row per
     record), so preparing them per writer would only churn the cache; C4b binds arrays and makes the text
     stable, then point-shaped writes are prepared like the readers'. One exception already: the job lease,

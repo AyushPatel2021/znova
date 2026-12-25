@@ -170,7 +170,7 @@ fn password_error(e: &zn_auth::AuthError) -> ApiError {
 /// from the compiler's scope: [`Cond::True`] only for an account-wide administrator). It reads no
 /// database and does not depend on the record, so nothing tells an existing user from a missing one.
 fn admin_gate(rows: &Cond) -> Result<(), ApiError> {
-    if *rows != Cond::True {
+    if !crate::caller::administers(Some(rows)) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             code::PASSWORD_ADMIN,

@@ -6,9 +6,11 @@
 //! - a write of the roles writes one `user.roles` with what it gave (the whole list, or what it
 //!   added and removed), and none when the links did not change;
 //! - turning the active marker off and on writes `user.disable` and `user.enable`, and a save
-//!   sending the value it holds writes none, nor does a write of another field;
+//!   sending the value it holds writes none, nor does a write of another field; each disable is
+//!   followed by the `session.revoke` of the sessions it ended (7.7 "Ending sessions");
 //! - an action's write comes `via` `action`; a refused write leaves no record;
-//! - each record rides the commit wave: one statement more, no round trip more;
+//! - each record rides the commit wave: one statement more, no round trip more (the disabled
+//!   users' sessions end in one statement more for all of them);
 //! - the chain verifies after all of them.
 
 mod common;
@@ -153,9 +155,10 @@ fn a_create_a_role_change_and_the_active_marker_each_write_their_record() -> Res
             &json!({ "active": false, "roles": [] }),
         ));
         user_records(&s, &want).await?;
+        // The disable's `session.revoke` is in the chain too.
         assert_eq!(
             verified(&s).await?,
-            before + u64::try_from(want.len())?,
+            before + u64::try_from(want.len())? + 1,
             "every record is in the chain"
         );
         Ok(())
@@ -233,9 +236,10 @@ fn a_record_rides_the_commit_wave_one_statement_more_no_round_trip_more() -> Res
             (plain.statements, plain.round_trips),
             "{unchanged:?} against {plain:?}"
         );
+        // Its record, the session revoke and the bump ending the sessions.
         assert_eq!(
             (audited.statements, audited.round_trips),
-            (plain.statements + 1, plain.round_trips),
+            (plain.statements + 3, plain.round_trips),
             "{audited:?} against {plain:?}"
         );
         user_records(&s, &[record("user.disable", "api", 2, &json!({}))]).await?;
@@ -302,7 +306,7 @@ fn a_write_of_more_users_than_one_wave_holds_appends_every_record() -> Result {
 }
 
 #[test]
-fn two_users_in_one_write_cost_two_statements_more_and_no_round_trip_more() -> Result {
+fn two_users_disabled_in_one_write_cost_their_records_one_bump_and_no_round_trip_more() -> Result {
     zn_sql::block_on(async {
         let (s, _) = shop(false).await?;
         let first = s
@@ -333,9 +337,10 @@ fn two_users_in_one_write_cost_two_statements_more_and_no_round_trip_more() -> R
         run("tz", [json!("Europe/Paris"), json!("Europe/Paris")]).await?;
         let plain = run("tz", [json!("Europe/Rome"), json!("Europe/Rome")]).await?;
         let audited = run("active", [json!(false), json!(false)]).await?;
+        // Two records each (the disable and its session revoke) and one bump for both.
         assert_eq!(
             (audited.statements, audited.round_trips),
-            (plain.statements + 2, plain.round_trips),
+            (plain.statements + 5, plain.round_trips),
             "{audited:?} against {plain:?}"
         );
         user_records(

@@ -33,6 +33,8 @@ mod privacy;
 mod schedules;
 mod sequence;
 mod templates;
+// Appended: record rules writing user records (docs/decisions.md 7.9 "Account administration").
+mod accounts;
 
 use serde::Serialize;
 
@@ -250,6 +252,12 @@ pub mod code {
     /// A caller's filter, sort, group or measure on a sensitive field past what decisions 7.11
     /// allows (raised by the compiler and the group route, so every channel answers it).
     pub const SENSITIVE: &str = "ZN-H687";
+    /// A record rule granting create, update or delete on the principal model: the roles it names
+    /// are no account administrators (a warning; docs/decisions.md 7.9 "Account administration").
+    pub const ACCOUNT_RULE: &str = "ZN-E520";
+    /// A `ref` on the principal model with `on_delete: cascade`: deleting its target would delete
+    /// users (docs/decisions.md 7.9 "Account administration").
+    pub const USER_CASCADE: &str = "ZN-E521";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -348,6 +356,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     sequence::check(&registry, &mut findings);
     templates::check(&registry, &mut findings);
     indexes::check(manifests, &mut findings);
+    accounts::check(&registry, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();
     (registry, findings)

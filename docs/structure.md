@@ -119,7 +119,13 @@ znova/
                                   `tests/audit_read.rs`); the audit records of writes to user
                                   records (`records/user_audit.rs`, appended in `records/key.rs`'
                                   commit, decisions 7.7 "As built (AUDIT-1, the user writers)"),
-                                  `tests/audit_users.rs`;
+                                  `tests/audit_users.rs`; a user turned off loses every session in
+                                  the same commit (decisions 7.7 "Ending sessions",
+                                  `tests/user_disable.rs`); writes only an account administrator
+                                  makes (`caller.rs` `account_admin`, `records/apply.rs`
+                                  `account_gate`, decisions 7.9 "Account administration",
+                                  `tests/account_admin.rs`); the principal cache told about every
+                                  model a write touched (`tests/principal_cache.rs`);
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in
@@ -165,6 +171,8 @@ znova/
                                   (`Compiler::formula`, `Compiler::for_formulas`), its result scale
                                   and size checked by `zn check` in `check/formula.rs` (`ZN-E270`,
                                   `E271`, cycles `E275`, the delta warning `E296`);
+                                  `check/accounts.rs`: the warning at a record rule writing user
+                                  records (`ZN-E520`, decisions 7.9 "Account administration");
                                   `tests/fixtures/formulas.json` holds the models of the formula
                                   vectors; mail definitions, mailboxes, action `sends` and timeline
                                   roles: `manifest/mail.rs`, `registry/mail.rs` (ids, shape, expiry,

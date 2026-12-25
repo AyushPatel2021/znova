@@ -1,10 +1,8 @@
-//! The audit read's pure parts: the filter and cursor a body gives, the right's rule and a
+//! The audit read's pure parts: the filter and cursor a body gives and a
 //! record's answer. The routes are proved against Postgres in `tests/audit_read.rs`.
 
 use serde_json::json;
-use zn_sql::Ident;
 use zn_sql::audit::Kind;
-use zn_sql::query::{CmpOp, Col, Value};
 
 use super::*;
 
@@ -100,22 +98,6 @@ fn a_cursor_a_page_answered_is_taken_back() {
     let body = json!({ "after": a.text() });
     assert_eq!(after(map(&body)).ok(), Some(Some(a)));
     assert_eq!(after(map(&json!({}))).ok(), Some(None));
-}
-
-#[test]
-fn only_an_unnarrowed_update_right_reads_the_log() {
-    assert!(administers(Some(&Cond::True)));
-    assert!(!administers(None));
-    assert!(!administers(Some(&Cond::False)));
-    let narrowed = Cond::Cmp {
-        col: Col {
-            alias: Ident::new("t0").unwrap_or_else(|e| panic!("{e}")),
-            column: Ident::new("id").unwrap_or_else(|e| panic!("{e}")),
-        },
-        op: CmpOp::Eq,
-        value: Value::Int(3),
-    };
-    assert!(!administers(Some(&narrowed)));
 }
 
 #[test]

@@ -39,11 +39,12 @@ use super::generic::{self, FORCE_GENERIC, Generic};
 use super::tx::{self, Pending, Verb};
 use super::{Db, Leased, Opening, ReadRows, Row, Tx, decode_row, read, text_params};
 use crate::audit::{KINDS, Kind};
-use crate::error::DbError;
+use crate::error::{DbError, RenderError};
 use crate::meter;
 use crate::param::texts;
 use crate::query::{
-    Delete, DeleteLinks, Guard, Insert, Lock, Read, Recompute, Select, Statement, TenantId, Update,
+    Bump, Delete, DeleteLinks, Guard, Insert, Lock, Read, Recompute, Select, Statement, TenantId,
+    Update,
 };
 use crate::render;
 
@@ -1073,6 +1074,25 @@ fn stale(result: &Result<Answers, Failed>, hits: &[Option<Generic>]) -> Option<G
         .sqlstate()
         .is_some_and(generic::stale_state)
         .then_some(g)
+}
+
+// ── Counter bumps | docs/decisions.md 7.7 "Ending sessions" ──
+
+impl Fixed {
+    /// The [`Bump`] `q` as a statement of a wave or a write's closing wave; it answers
+    /// [`Answer::Count`], the rows whose counter was raised.
+    ///
+    /// # Errors
+    /// `ZN-S302` no key, `ZN-S304` a column named twice.
+    pub fn bump(q: &Bump) -> Result<Self, RenderError> {
+        Ok(Self {
+            tenant: q.tenant,
+            statement: render::bump(q)?,
+            rows: false,
+            what: "bump",
+            audit: None,
+        })
+    }
 }
 
 #[cfg(test)]

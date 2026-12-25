@@ -25,7 +25,7 @@ use zn_engine::registry::{Field, Model, Operation, Storage};
 use zn_sql::Tx;
 use zn_sql::request_key::Stored;
 
-use super::apply::{Draft, Writer};
+use super::apply::{Draft, Writer, account_gate};
 use super::attach::{self, Attaching, Keep};
 use super::body::escape;
 use super::changes::{self, Changes, Place};
@@ -152,6 +152,16 @@ async fn creating<'a>(
     let b = body::object(&json, &["values"])?;
     let scope = scope(state, caller, model, Operation::Create, None)?;
     let changes = changes::read(model, b.get("values"), true)?;
+    account_gate(state, caller, model, None)?;
+    // A user record created as a child meets the same gate, also before any record is checked.
+    for (field, items) in &changes.children {
+        if let (false, Some(child)) = (
+            items.is_empty(),
+            field.target.and_then(|t| state.registry().get(t)),
+        ) {
+            account_gate(state, caller, child, None)?;
+        }
+    }
     let (children, stopped) = nested(state, caller, &changes.children);
     // Every record the parent and its children name, in one statement per target model (rule 17);
     // the first unreadable one in request order answers, then an error reading a later child, as
@@ -221,6 +231,7 @@ pub async fn create(
     let created = w.collided();
     let numbering = w.numbering();
     let audits = w.audits("api");
+    let touched = w.touched();
     drop(w);
     let (id, made) = match done {
         Ok(done) => done,
@@ -237,8 +248,10 @@ pub async fn create(
     // A pointer bounded by the model, never by the data: the record's id and the names of the
     // `children` fields the request gave; a replay reads them again.
     let names: Vec<&str> = made.keys().map(String::as_str).collect();
-    let stored = json!({ "model": c.model.id, "id": id, "made": names });
-    key::commit(
+    let mut stored = json!({ "model": c.model.id, "id": id, "made": names });
+    let changed = state.touches_principals(touched.iter().map(String::as_str));
+    key::flag_principals(&mut stored, changed);
+    let committed = key::commit(
         &state,
         tx,
         claim.as_ref(),
@@ -246,7 +259,13 @@ pub async fn create(
         &numbering,
         &audits,
     )
-    .await?;
+    .await;
+    // Forgotten whatever the commit answered: an unknown outcome (`503 ZN-H455`) may have
+    // committed, and a needless forget costs one re-read.
+    if changed {
+        state.forget_principals(caller.tenant());
+    }
+    committed?;
     created_answer(&state, &caller, c.model, id, &made).await
 }
 
@@ -280,6 +299,9 @@ async fn created_again(
     stored: &Stored,
 ) -> Result<Response, ApiError> {
     let id = key::stored_id(stored)?;
+    if key::principals_flagged(&stored.answer) {
+        state.forget_principals(caller.tenant());
+    }
     let made: Vec<&str> = stored.answer["made"]
         .as_array()
         .map_or_else(Vec::new, |names| {
@@ -369,6 +391,7 @@ async fn updating<'a>(
     if changes.is_empty() {
         return Err(ApiError::shape("/values", "nothing to change"));
     }
+    account_gate(state, caller, model, Some(&changes))?;
     let refs: Vec<&links::Refs<'_>> = changes.refs.iter().collect();
     links::check(state, caller, &refs).await?;
     let keep = Keep {
@@ -435,12 +458,15 @@ pub async fn update(
     .await;
     let numbering = w.numbering();
     let audits = w.audits("api");
+    let touched = w.touched();
     drop(w);
     if let Err(e) = done {
         return Err(rollback(tx, e).await);
     }
-    let stored = json!({ "model": model.id, "id": id });
-    key::commit(
+    let mut stored = json!({ "model": model.id, "id": id });
+    let changed = state.touches_principals(touched.iter().map(String::as_str));
+    key::flag_principals(&mut stored, changed);
+    let committed = key::commit(
         &state,
         tx,
         claim.as_ref(),
@@ -448,8 +474,13 @@ pub async fn update(
         &numbering,
         &audits,
     )
-    .await?;
-    state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));
+    .await;
+    // Forgotten whatever the commit answered: an unknown outcome (`503 ZN-H455`) may have
+    // committed, and a needless forget costs one re-read.
+    if changed {
+        state.forget_principals(caller.tenant());
+    }
+    committed?;
     answer(&state, &caller, model, id, StatusCode::OK).await
 }
 
@@ -462,7 +493,7 @@ async fn updated_again(
     stored: &Stored,
 ) -> Result<Response, ApiError> {
     let id = key::stored_id(stored)?;
-    state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));
+    replayed_principals(state, caller, &stored.answer, &model.id);
     answer(state, caller, model, id, StatusCode::OK)
         .await
         .map(key::replayed)
@@ -478,6 +509,7 @@ fn deleting<'a>(
     let model = model(state, model_id)?;
     let id = path_id(id)?;
     let scope = scope(state, caller, model, Operation::Delete, None)?;
+    account_gate(state, caller, model, None)?;
     Ok((model, id, scope))
 }
 
@@ -499,14 +531,19 @@ pub async fn delete(
     let (model, id, scope) = match deleting(&state, &caller, &model_id, &id) {
         Ok(d) => d,
         Err(e) => {
-            key::refused(&state, keyed.as_ref(), e).await?;
-            return Ok(deleted_again(&state, &caller, &model_id));
+            let stored = key::refused(&state, keyed.as_ref(), e).await?;
+            return Ok(deleted_again(
+                &state,
+                &caller,
+                &model_id,
+                Some(&stored.answer),
+            ));
         }
     };
     let (tx, claim) = match key::begin(&state, &caller, keyed.as_ref()).await? {
         Opened::Fresh(tx, claim) => (tx, claim),
-        Opened::Replay(tx, _) => {
-            let again = deleted_again(&state, &caller, &model.id);
+        Opened::Replay(tx, stored) => {
+            let again = deleted_again(&state, &caller, &model.id, Some(&stored.answer));
             return Ok(key::replay(tx, async { again }).await);
         }
     };
@@ -520,27 +557,41 @@ pub async fn delete(
     .await;
     let numbering = w.numbering();
     let audits = w.audits("api");
+    let touched = w.touched();
     drop(w);
     if let Err(e) = done {
         return Err(rollback(tx, e).await);
     }
     // ponytail: the outbox row for this delete is written here once the outbox table lands.
-    key::commit(
+    let mut stored = json!({});
+    let changed = state.touches_principals(touched.iter().map(String::as_str));
+    key::flag_principals(&mut stored, changed);
+    let committed = key::commit(
         &state,
         tx,
         claim.as_ref(),
-        (StatusCode::NO_CONTENT, &json!({})),
+        (StatusCode::NO_CONTENT, &stored),
         &numbering,
         &audits,
     )
-    .await?;
-    state.principals_changed(caller.tenant(), std::iter::once(model.id.as_str()));
+    .await;
+    // Forgotten whatever the commit answered: an unknown outcome (`503 ZN-H455`) may have
+    // committed, and a needless forget costs one re-read.
+    if changed {
+        state.forget_principals(caller.tenant());
+    }
+    committed?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// A delete repeated with its key: `204` again, and the principal cache told again.
-fn deleted_again(state: &AppState, caller: &Caller, model_id: &str) -> Response {
-    state.principals_changed(caller.tenant(), std::iter::once(model_id));
+fn deleted_again(
+    state: &AppState,
+    caller: &Caller,
+    model_id: &str,
+    stored: Option<&Json>,
+) -> Response {
+    replayed_principals(state, caller, stored.unwrap_or(&Json::Null), model_id);
     key::replayed(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -570,4 +621,17 @@ fn answered(record: Json, more: Json, deferred: Json) -> Json {
         answer.insert("deferred".to_owned(), deferred);
     }
     Json::Object(answer)
+}
+
+// ── The principal cache across replays | docs/decisions.md 7.1 "Principal cache" ──
+
+/// A write repeated with its key tells the principal cache again: as its first attempt did when
+/// the stored answer carries the flag, else (an answer stored by an earlier release) when the
+/// write's own model is one principals are read from.
+fn replayed_principals(state: &AppState, caller: &Caller, stored: &Json, model_id: &str) {
+    if key::principals_flagged(stored) {
+        state.forget_principals(caller.tenant());
+    } else {
+        state.principals_changed(caller.tenant(), std::iter::once(model_id));
+    }
 }

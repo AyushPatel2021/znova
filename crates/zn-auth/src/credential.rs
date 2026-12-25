@@ -115,3 +115,40 @@ pub async fn remove(tx: &Tx, user: i64) -> Result<bool, AuthError> {
         .await?;
     Ok(deleted == 1)
 }
+
+// ── Ending sessions in the caller's commit | docs/decisions.md 7.7 "Ending sessions" ──
+
+/// The statement that ends every session of each of `users` in `tenant`, for the caller's own
+/// commit wave: their credentials' auth epoch raised in SQL to above its stored value and at least
+/// `now` ([`zn_sql::query::Bump`]), so no session minted under an earlier epoch is valid again,
+/// whatever the user's later state. No read comes first. A user with no credential matches no row.
+/// `None` for no user. The caller writes each user's `session.revoke` record in the same commit.
+///
+/// # Errors
+/// `ZN-A518` the framework's table names cannot be built; the database error of a statement that
+/// cannot be rendered.
+pub fn revoke_item(
+    tenant: zn_sql::query::TenantId,
+    users: &[i64],
+    now: SystemTime,
+) -> Result<Option<zn_sql::Fixed>, AuthError> {
+    if users.is_empty() {
+        return Ok(None);
+    }
+    let n = names()?;
+    let now = time::micros(now);
+    let bump = zn_sql::Fixed::bump(&zn_sql::query::Bump {
+        tenant,
+        from: TableRef {
+            table: n.credential.clone(),
+            alias: n.c.clone(),
+        },
+        column: n.auth_epoch.clone(),
+        floor: now,
+        set: vec![(n.updated_at.clone(), ts(now))],
+        key: n.user.clone(),
+        keys: users.to_vec(),
+    })
+    .map_err(|e| AuthError::Database(zn_sql::DbError::Render(e)))?;
+    Ok(Some(bump))
+}

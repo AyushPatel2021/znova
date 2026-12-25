@@ -94,21 +94,29 @@ fn resolve(
             .map_err(|(message, fix)| problems.push((key, message, fix)))
             .ok()
     };
+    // Login, active, roles and companies change only through writes the account check, the user
+    // audit and the session bump see (decisions 7.9 "Account administration"), so none is computed:
+    // a recompute would change them past all three.
+    let written = |f: &Field| f.compute.is_none();
     let login_ok = |f: &Field| {
         matches!(f.kind, FieldKind::String { .. } | FieldKind::Email)
             && f.required
             && !f.secret
+            && written(f)
             && unique_alone(model, &f.name)
     };
     let login = field(
         "login",
         &decl.login,
-        "a required, non-secret string or email field with a unique constraint on it alone",
+        "a required, non-secret, not computed string or email field with a unique constraint on it alone",
         &login_ok,
     );
-    let active = field("active", &decl.active, "a bool field", &|f| {
-        matches!(f.kind, FieldKind::Bool)
-    });
+    let active = field(
+        "active",
+        &decl.active,
+        "a bool field that is not computed",
+        &|f| matches!(f.kind, FieldKind::Bool) && written(f),
+    );
     let company = field("company", &decl.company, "a ref field", &|f| {
         matches!(f.kind, FieldKind::Ref { .. })
     });
@@ -116,9 +124,10 @@ fn resolve(
     let companies = field(
         "companies",
         &decl.companies,
-        "a ref_many field to the model of company",
+        "a ref_many field to the model of company that is not computed",
         &|f| {
             matches!(f.kind, FieldKind::RefMany { .. })
+                && written(f)
                 && company_target.is_none_or(|t| f.target == Some(t))
         },
     );
@@ -129,8 +138,8 @@ fn resolve(
     let roles = field(
         "roles",
         roles_name,
-        "a ref_many field to the role model",
-        &|f| matches!(f.kind, FieldKind::RefMany { .. }),
+        "a ref_many field to the role model that is not computed",
+        &|f| matches!(f.kind, FieldKind::RefMany { .. }) && written(f),
     );
     let tz = decl.tz.as_deref().map(|name| {
         field(

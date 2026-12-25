@@ -1013,3 +1013,60 @@ async fn a_guard_in_a_transaction_rides_the_round_trip_of_the_statement_beside_i
     tx.rollback().await?;
     Ok(())
 }
+
+// ── counter bumps (docs/decisions.md 7.7 "Ending sessions") ──
+
+#[tokio::test]
+async fn a_bump_raises_the_counter_above_the_stored_value_or_to_the_floor_in_its_tenant_only()
+-> Result {
+    let t = migrated().await?;
+    let owner = owner(&t).await?;
+    owner
+        .batch_execute(
+            "ALTER TABLE demo_item ADD COLUMN counter bigint; \
+             UPDATE demo_item SET counter = 10 WHERE id = 900",
+        )
+        .await?;
+    let db = pool(&t, "bump", |_| {}).await?;
+    let bump = |floor: i64| -> std::result::Result<Item, zn_sql::RenderError> {
+        Ok(Item::Fixed(zn_sql::Fixed::bump(&zn_sql::query::Bump {
+            tenant: TenantId(1),
+            from: table("demo_item", "b"),
+            column: id("counter"),
+            floor,
+            set: vec![(id("name"), Value::Text("bumped".to_owned()))],
+            key: id("id"),
+            keys: vec![900, 900, 901_000],
+        })?))
+    };
+    let groups = || async {
+        let rows = owner
+            .query(
+                "SELECT tenant_id, counter, name FROM demo_item WHERE id = 900 ORDER BY tenant_id",
+                &[],
+            )
+            .await?;
+        Ok::<_, Box<dyn Error>>(
+            rows.iter()
+                .map(|r| {
+                    (
+                        r.get::<_, i64>(0),
+                        r.get::<_, i64>(1),
+                        r.get::<_, String>(2),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    // Above a floor in the past: the stored value plus one; a key that matches nothing is no error.
+    let answers = write(&db, 1, vec![bump(5)?]).await?;
+    assert_eq!(answers.get(0), Some(&Answer::Count(1)));
+    assert_eq!(
+        groups().await?,
+        [(1, 11, "bumped".to_owned()), (2, 10, "two".to_owned())]
+    );
+    // A floor above it: the floor.
+    write(&db, 1, vec![bump(1_000)?]).await?;
+    assert_eq!(groups().await?[0].1, 1_000);
+    Ok(())
+}

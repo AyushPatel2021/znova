@@ -226,10 +226,13 @@ pub async fn run(
     let created = w.collided();
     let numbering = w.numbering();
     let audits = w.audits("action");
+    let touched = w.touched();
     drop(w);
     match done {
-        Ok(answer) => {
-            key::commit(
+        Ok(mut answer) => {
+            let changed = state.touches_principals(touched.iter().map(String::as_str));
+            key::flag_principals(&mut answer, changed);
+            let committed = key::commit(
                 &state,
                 tx,
                 claim.as_ref(),
@@ -237,8 +240,14 @@ pub async fn run(
                 &numbering,
                 &audits,
             )
-            .await?;
-            state.principals_changed(caller.tenant(), written(&answer));
+            .await;
+            // Forgotten whatever the commit answered: an unknown outcome (`503 ZN-H455`) may have
+            // committed, and a needless forget costs one re-read.
+            if changed {
+                state.forget_principals(caller.tenant());
+            }
+            committed?;
+            key::unflag_principals(&mut answer);
             Ok(respond(StatusCode::OK, &answer))
         }
         Err(e) => {
@@ -249,10 +258,17 @@ pub async fn run(
 }
 
 /// An action repeated with its key: the answer it gave (ids and messages, never field values),
-/// and the principal cache told again about the models it wrote.
+/// and the principal cache told again when the first attempt told it (an answer stored by an
+/// earlier release: about the models it updated or deleted).
 fn acted_again(state: &AppState, caller: &Caller, stored: &Stored) -> Response {
-    state.principals_changed(caller.tenant(), written(&stored.answer));
-    key::replayed(respond(StatusCode::OK, &stored.answer))
+    if !key::principals_flagged(&stored.answer) {
+        state.principals_changed(caller.tenant(), written(&stored.answer));
+        return key::replayed(respond(StatusCode::OK, &stored.answer));
+    }
+    state.forget_principals(caller.tenant());
+    let mut answer = stored.answer.clone();
+    key::unflag_principals(&mut answer);
+    key::replayed(respond(StatusCode::OK, &answer))
 }
 
 async fn execute(
