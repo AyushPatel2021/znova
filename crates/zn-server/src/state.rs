@@ -83,6 +83,9 @@ struct Inner {
     audit_body: OnceLock<zn_sql::audit::BodyLimit>,
     /// The write allowances per principal ([`AppState::set_writes`]); the defaults until set.
     writes: OnceLock<crate::writes::Writes>,
+    /// The rows a delete's walk reads per page ([`AppState::set_cascade_inline`]); the default
+    /// until set.
+    cascade_inline: OnceLock<u32>,
 }
 
 impl AppState {
@@ -149,6 +152,7 @@ impl AppState {
                 files: OnceLock::new(),
                 audit_body: OnceLock::new(),
                 writes: OnceLock::new(),
+                cascade_inline: OnceLock::new(),
             }),
         }
     }
@@ -552,6 +556,26 @@ impl AppState {
         self.inner
             .writes
             .get_or_init(|| crate::writes::Writes::new(crate::writes::WriteSettings::default()))
+    }
+
+    // ── A delete's walk (docs/decisions.md 2.2 "On the write path, as built") ──
+
+    /// Sets `ZN_CASCADE_INLINE`, the rows a delete's walk reads and notes per page; as
+    /// [`AppState::set_reads`], only the first call counts and it must come before the first
+    /// request.
+    pub fn set_cascade_inline(&self, rows: u32) {
+        if self.inner.cascade_inline.set(rows.max(1)).is_err() {
+            tracing::warn!("the delete walk's page was already fixed; the later one is ignored");
+        }
+    }
+
+    /// The rows a delete's walk reads per page ([`zn_logic::effects::REACH_PAGE`] unless set first).
+    #[must_use]
+    pub fn cascade_inline(&self) -> u32 {
+        *self
+            .inner
+            .cascade_inline
+            .get_or_init(|| zn_logic::effects::REACH_PAGE)
     }
 }
 

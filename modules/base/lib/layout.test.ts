@@ -68,7 +68,7 @@ test("a malformed shape is refused, naming the first thing wrong", () => {
     [[], /not an object of screens/],
     ["x", /not an object of screens/],
     [{ "contact list": {} }, /is not a view name/],
-    [{ [`a:${"b".repeat(SCREEN_KEY_MAX)}`]: {} }, /at most 128/],
+    [{ [`a:${"b".repeat(SCREEN_KEY_MAX)}`]: {} }, /at most 134/],
     [{ "a:b": [] }, /Screen a:b is not an object/],
     [{ "a:b": { widths: {} } }, /unknown key "widths"/],
     [{ "a:b": { columns: {} } }, /columns is not a list/],
@@ -100,6 +100,15 @@ test("a malformed shape is refused, naming the first thing wrong", () => {
   const edge = { "a:b": { columns: [{ field: `a${"b".repeat(FIELD_PATH_MAX - 1)}`, width: COLUMN_WIDTH_MIN }, { field: "c", width: COLUMN_WIDTH_MAX }], folded: ["x".repeat(GROUP_KEY_MAX)] } };
   assert.equal(layoutProblem(edge), true);
   assert.equal(layoutProblem({ [`a:${"b".repeat(SCREEN_KEY_MAX - 2)}`]: {} }), true);
+});
+
+test("a screen key runs to 134 characters, a generated view's id, and 135 is refused", () => {
+  const module = `a${"b".repeat(62)}`;
+  const generated = `${module}:${`c${"d".repeat(62)}`}_search`;
+  assert.equal(generated.length, 134);
+  assert.equal(SCREEN_KEY_MAX, 134);
+  assert.equal(layoutProblem({ [generated]: {} }), true);
+  assert.equal(layoutProblem({ [`${generated}e`]: {} }), "A screen key has 135 characters; at most 134");
 });
 
 test("a key named __proto__ from parsed JSON is checked like any other", () => {

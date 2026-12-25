@@ -3,13 +3,13 @@
 
 /** Views in one module. */
 export const MAX_VIEWS = 512;
-/** Bytes of one view file. */
+/** Bytes of one view file, the template language's bound on a template file. */
 export const MAX_VIEW_BYTES = 256 * 1024;
-/** Nodes of one view's template tree, the root included. */
+/** Nodes of one view's template tree. */
 export const MAX_VIEW_NODES = 10_000;
-/** Depth of one view's template tree, the root at depth 1. */
+/** Depth of one view's template tree. */
 export const MAX_VIEW_DEPTH = 32;
-/** Terms of a view's default grouping, both axes together. */
+/** Terms of a view's default grouping, rows and columns together: the default of `ZN_GROUP_TERMS`. */
 export const MAX_GROUP_DEFAULT_TERMS = 8;
-/** The largest size a view's kind key may set. */
+/** The largest size a view may set (`page`, `columns`, `lanes`, `lane-page`, `rows`). */
 export const MAX_VIEW_PAGE = 10_000;

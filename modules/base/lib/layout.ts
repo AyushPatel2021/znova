@@ -13,8 +13,9 @@ export const DEVICE_UNUSED_DAYS = 90;
 /** Longest device key, the id the client makes and keeps in the browser. */
 export const DEVICE_KEY_MAX = 64;
 
-/** Longest screen key, a view name `<module>:<name>`. */
-export const SCREEN_KEY_MAX = 128;
+/** Longest screen key, a view id `<module>:<name>`: a 63-byte module, `:` and a generated view's
+ * 70-byte name (a 63-byte entity and `_search`, decisions 4.2 part 11.2). */
+export const SCREEN_KEY_MAX = 134;
 
 /** Longest field path a column or a sort term names (`name`, `customer.name`). */
 export const FIELD_PATH_MAX = 255;

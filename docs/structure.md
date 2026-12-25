@@ -200,7 +200,11 @@ znova/
                                   `manifest/sequence.rs` (`Sequence`, the format parser and renderer,
                                   `Reset::period`, `Date`; unit tests in `manifest/sequence/tests.rs`),
                                   `check/sequence.rs` (`ZN-E430`-`E437`, `E439`), `tests/sequence.rs`
-                                  (the findings and `spec/vectors/sequence.json`)
+                                  (the findings and `spec/vectors/sequence.json`); views (decisions
+                                  4.2 part 11): `manifest/view.rs` (`View`, `GroupTerm`, `Bucket`,
+                                  `Axis` and VK1's limits, which the SDK copies in `view-limits.ts`;
+                                  unit tests in `manifest/view/tests.rs`), a disabled
+                                  `views/<name>.vue` accepted by `check/local.rs` (`ZN-E185`)
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -525,7 +529,8 @@ znova/
                                   manifest (view-files.ts: the folder, the blocks, the root, the group-by
                                   grammar, `withViews`; parsed by Vue's template parser in view-parse.ts,
                                   the only importer of Vue, in the build's parent only; the contract
-                                  limits in view-limits.ts; decisions 4.2 part 11), and
+                                  limits it shares with zn-engine's `manifest/view.rs` in
+                                  view-limits.ts; decisions 4.2 part 11), and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules;
@@ -1301,6 +1306,11 @@ writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3
 "Writes in runs");
+deletes, decisions 2.2 "On the write path":
+ZN_CASCADE_INLINE 10000 or ZN_LOCK_CAP if
+lower (1 to ZN_LOCK_CAP; the ids a delete's
+walk reads and notes per page, a walk
+reaching more read page by page);
 install, decisions 5 "Recompute pages":
 ZN_INSTALL_PAGE_ROWS 2000 (1 to 10000,
 ZN-M110; zn migrate --page-rows),

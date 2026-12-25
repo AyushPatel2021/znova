@@ -17,7 +17,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use zn_engine::compile::{CompileError, Compiler, ROOT_ALIAS};
-use zn_engine::manifest::{Constraint, FieldKind};
+use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
 use zn_engine::registry::{Model, ModelRef, Registry};
 use zn_sql::Ident;
 use zn_sql::query::Expr;
@@ -75,6 +75,8 @@ pub struct Plan {
     /// Formulas that did not compile: never after a clean `zn check` (`ZN-F299`), kept so a caller
     /// can refuse to serve rather than skip one silently.
     formula_errors: Vec<CompileError>,
+    /// The stored `ref` fields pointing at each model, for the walk of a delete.
+    incoming: HashMap<ModelRef, Vec<Incoming>>,
 }
 
 /// Groups the fields `pick` selects by (declaring module, function), in declaration order.
@@ -172,6 +174,7 @@ impl Plan {
             if !defaults.is_empty() {
                 plan.defaults.insert(model.handle(), defaults);
             }
+            plan.add_incoming(model);
         }
         plan
     }
@@ -288,6 +291,32 @@ impl Plan {
         }
         formula_order(model, &root, done)
     }
+
+    // ── What a delete reaches (docs/decisions.md 2.2 "On the write path, as built") ──
+
+    /// The stored `ref` fields pointing at rows of `model`, in model then field order.
+    #[must_use]
+    pub fn incoming(&self, model: ModelRef) -> &[Incoming] {
+        self.incoming.get(&model).map_or(&[], Vec::as_slice)
+    }
+
+    /// Records each stored `ref` field of `model` under the model it points at.
+    fn add_incoming(&mut self, model: &Model) {
+        for f in model.fields() {
+            let (FieldKind::Ref { on_delete, .. }, Some(column), Some(target)) =
+                (&f.kind, f.column(), f.target)
+            else {
+                continue;
+            };
+            self.incoming.entry(target).or_default().push(Incoming {
+                from: model.handle(),
+                field: f.name.clone(),
+                table: model.table.clone(),
+                column: column.clone(),
+                on_delete: *on_delete,
+            });
+        }
+    }
 }
 
 /// Watches as `(owner model id, target, hop fields, triggers)`, for tests and diagnostics.
@@ -402,6 +431,17 @@ impl Plan {
         }
         self
     }
+}
+
+/// A stored `ref` field `field` of model `from` (column `column` of `table`), and what a delete of
+/// the row it points at does to its row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incoming {
+    pub from: ModelRef,
+    pub field: String,
+    pub table: Ident,
+    pub column: Ident,
+    pub on_delete: OnDelete,
 }
 
 #[cfg(test)]

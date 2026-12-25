@@ -26,7 +26,9 @@
 //!   order through `noteOrder`; `expire_and_more` cancels its page and order 1 too (`expireAndMore`);
 //!   `own_expire` runs `expireQuotations` as `sales:user` (rule `salesperson = $ctx user`) and
 //!   `audit_expire` as the test role `sales:auditor` (read and update orders, rule
-//!   `salesperson != $ctx user`); `purge_drafts` deletes its page (`purgePage`).
+//!   `salesperson != $ctx user`); `purge_drafts` deletes its page (`purgePage`);
+//! - the compute function `picked`, the rounded sum of the amounts of a `picks` link to order lines,
+//!   for a test that adds that field (`tests/delete_walk.rs`).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -132,6 +134,11 @@ export function handOver(batch, params) {
   const a = params.args;
   return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id),
     values: String(id) === String(a.order) ? { salesperson: String(a.user) } : { terms: "Handed over" } })) };
+}
+const __pickedF = __znRecords.frozenJson("{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"picks\",\"of\":{\"field\":\"amount\"}}],\"scale\":2}");
+const __pickedS = __znRecords.frozenJson("[{\"k\":\"decimal\"},{\"picks\":{\"k\":\"ref_many\",\"s\":{\"amount\":{\"k\":\"decimal\"}}}}]");
+export function picked(batch) {
+  return __znRecords.formula(__pickedF, "picked", __pickedS[0], __pickedS[1], batch, __znDecimal);
 }
 "#;
 

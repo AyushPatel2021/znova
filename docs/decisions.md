@@ -734,7 +734,26 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   alone, like the executor's: no user edited that record. Deletes recompute what pointed at the
   deleted rows too: a path ending in a relation is watched for deletes of what it reaches, and
   before a delete the server notes every row the database will delete with it (`on_delete:
-  cascade`, recursively) and every reference it will empty (`set_null`). The update notes include
+  cascade`, recursively) and every reference it will empty (`set_null`). That walk is one recursive
+  statement over every edge (2026-12-25; `zn_sql::query::Reach`): each model the delete reaches and
+  each emptied reference is a tag, `UNION` keeps each (tag, row) once, so a row two paths reach
+  counts once and a cycle in the data ends, and every edge filters on the tenant. It is read capped
+  at `ZN_CASCADE_INLINE` + 1 rows (default 10,000, or `ZN_LOCK_CAP` when lower; 1 to `ZN_LOCK_CAP`);
+  a walk that reaches more runs again behind a transaction cursor (`DECLARE ... NO SCROLL CURSOR`,
+  `FETCH FORWARD`, then `CLOSE`) and is noted page by page, so at most a page of the walk's ids is
+  held at a time, nothing is left out at any size, and the walk is evaluated once (keyset pages
+  would re-run the recursion per page). The transaction numbers its cursors, so two walks never
+  share one. This replaces the per-edge, per-level walk. The edges come from the plan's incoming
+  references (`zn_logic::plan::Plan::incoming`, worked out once per installation). `restrict`
+  references are left to the database, which refuses the delete; `ref_many` link rows are not
+  walked, since a deleted row's own note already makes due every owner reading through a link (its
+  watch walks back over the link table while the link rows are still there; `tests/delete_walk.rs`
+  proves it with a stored sum over a link to rows a cascade two levels down deletes). A delete
+  reaching more than a page sends the declare, one fetch per page and the close more (tested in
+  `zn-server` `tests/delete_walk.rs`). Measured (2026-12-26, Postgres 18, `work_mem` 4 MB): a walk
+  reaching 1,100,001 rows over two levels reads its first page of 10,000 in 0.39 s and all of it in
+  4.4 s; the backend peaks at 88 MB, the `UNION`'s set of rows seen (about 80 bytes a row), which
+  the close frees before the recomputes. The update notes include
   `version`, `updated_at` and `updated_by`, and a create's own computes reading system columns run
   again after the insert. Recomputes run in rounds (everything due, each model's groups in
   dependency order), at most 256. A value the database itself refuses after a recompute (a check
@@ -747,6 +766,13 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   the rules, answer `ZN-H423` carrying `logic.contract`; broken constraints answer `422 ZN-H422`
   with every violation (`{model, constraint, record, field?, message}`, only `{model, constraint,
   message}` for a row the caller cannot read).
+  - *Toolkit* of the delete walk (rule 21, section 12). Applies: round trips (one statement whatever
+    the depth); database index (each edge probe uses the planner's `(tenant_id, fk)` index); paging (a
+    cursor evaluated once, not keyset pages); limits (the page is an operator setting, the data never
+    capped); timeouts (each statement runs under the writer lane's `statement_timeout`, the fetch loop
+    under the request deadline); rate limit (the delete routes' write allowance); monitoring (no new
+    metric; the meter counts the walk's statements). Does not apply: caching, queues, replication,
+    sharding (a few statements inside the request's transaction).
 - **Whose access loads a batch:** computes, function defaults and logic constraints read their batch as
   a trusted, tenant-scoped framework read (no caller scope, no record rules), so a stored value or a
   verdict never depends on who wrote the row. Only actions load through the caller's scope.
@@ -6273,8 +6299,9 @@ lists what the backend has and what is missing, each piece to get its own issue.
   length bound, with a code, never a silent cut, so a client that does not prune cannot grow
   it. Past that, the move to one row per screen of 4.1 part 2 applies.
 - As built (#607): the contract is `modules/base/lib/layout.ts`, a plain lib file the client imports too. `panes` maps
-  a screen key (the main view's name, `<module>:<name>`, at most 128 characters; 134 once part 11's contract pull
-  request raises it, so a generated view's id fits) to an entry of at most four keys:
+  a screen key (the main view's name, `<module>:<name>`, at most 134 characters since part 11's contract pull
+  request, base 0.5.0, #600, so a generated view's id fits; 128 before, and the check only widened) to an entry of
+  at most four keys:
   `columns` (`{field, width?}` in the order shown, at most `COLUMNS_PER_SCREEN` 256, a field path of at most 255
   characters, no field twice, a width of 16 to 4096 whole CSS pixels), `sort` (`{field, desc?}`, the manifest's order
   term; at most `SORT_TERMS_PER_SCREEN` 256, the largest `ZN_ORDER_TERMS` can be set to, and no field twice; base
@@ -7578,7 +7605,8 @@ filestore; nothing else here needs them).
   constraints are refused (`ZN-M060`) until the filter compiler renders DDL checks. `zn check` refuses the same (`ZN-E335`, one predicate `Constraint::planner_renders` and one fix text in zn-engine, so the two never drift); only `check()` (the CLI) reports it, never the registry load every runtime path shares, which would refuse the spec examples; their contract test exempts it.
 - **Disabled files (owner, 2026-11-22): a debugging switch, never a drop.** `defineModule({ disabled:
   ["models/order_line.ts", "logic/order.ts"] })` switches module files off temporarily. Each entry names an
-  existing file in a folder the build loads (`models/`, `logic/`; `views/` once views exist); a malformed,
+  existing file in a folder the build loads (`models/`, `logic/`, and `views/<name>.vue`, which `zn check` and the
+  manifest schema accept since #600 and the build with VK1's TypeScript half); a malformed,
   repeated or missing entry fails the build (`ZN-M041`, which lists the files that exist). A listed file
   is not evaluated (models) or bundled (logic); what it defined is known from the file name the build
   already requires (`models/<entity>.ts` is `<module>:<entity>`, `models/<owner>_<entity>.ts` the
