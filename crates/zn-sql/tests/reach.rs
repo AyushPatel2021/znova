@@ -3,8 +3,11 @@
 //! diamond, recursive for a cycle), reaches each row once (a diamond counts once and a cycle in the
 //! data ends), reads an emptied reference one level deep and never another tenant's rows; declared
 //! with its first page in one round trip, it is read on page by page, one statement a page, each
-//! row once, whatever the page size, then closed in one more; each walk
-//! of a transaction takes a new cursor, also after a savepoint's rollback closed the one before.
+//! row once, whatever the page size, then closed in one more, or parked and closed with the next
+//! walk's declare in the same round trip; each walk of a transaction takes a new cursor, also after
+//! a savepoint's rollback closed the one before, and a walk parked before that rollback is
+//! forgotten, not closed again. The recursive form forced on a tree or a diamond reaches the same
+//! rows as the level form.
 mod common;
 
 use std::collections::BTreeSet;
@@ -250,6 +253,7 @@ async fn another_tenants_walk_reaches_only_its_rows() -> Result {
     tx.rollback().await?;
     Ok(())
 }
+
 #[tokio::test]
 async fn a_walk_declared_after_a_savepoint_goes_with_its_rollback_and_the_next_one_is_new() -> Result
 {
@@ -291,6 +295,141 @@ async fn a_walk_declared_after_a_savepoint_goes_with_its_rollback_and_the_next_o
     let all: BTreeSet<(i64, i64)> = rows.into_iter().collect();
     assert_eq!(all, expected());
     tx.close_reach(walk).await?;
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_parked_walk_is_closed_with_the_next_declare_in_its_round_trip() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    let (first, rows) = tx.declare_reach(&tree(), 100).await?;
+    assert_eq!(rows.len(), tree_rows().len());
+    let (parked, counts) = zn_sql::meter::measure(tx.park_reach(first)).await;
+    parked?;
+    // Parking sends nothing.
+    assert_eq!((counts.statements, counts.round_trips), (0, 0), "{counts}");
+    for (shape, q, want) in shapes() {
+        let (next, counts) = zn_sql::meter::measure(tx.declare_reach(&q, 100)).await;
+        let (walk, rows) = next?;
+        // The parked walk's close, the declare and its first page, sent together: the close of a
+        // cursor that is not open would fail the declare, so it was open and is closed now.
+        assert_eq!(
+            (counts.statements, counts.round_trips),
+            (3, 1),
+            "{shape}: {counts}"
+        );
+        let got: BTreeSet<(i64, i64)> = rows.into_iter().collect();
+        assert_eq!(got, want, "{shape}");
+        tx.park_reach(walk).await?;
+    }
+    // Two walks open at once, parked one after the other: the second park closes the first
+    // (one statement), so at most one stays parked.
+    let (open, _) = tx.declare_reach(&reach(), 3).await?;
+    let (other, _) = tx.declare_reach(&tree(), 100).await?;
+    assert_eq!(tx.fetch_reach(&open, 100).await?.len(), 5);
+    tx.park_reach(open).await?;
+    let (closed, counts) = zn_sql::meter::measure(tx.park_reach(other)).await;
+    closed?;
+    assert_eq!((counts.statements, counts.round_trips), (1, 1), "{counts}");
+    let (last, counts) = zn_sql::meter::measure(tx.declare_reach(&tree(), 100)).await;
+    assert_eq!((counts.statements, counts.round_trips), (3, 1), "{counts}");
+    tx.close_reach(last?.0).await?;
+    // Closed by hand, nothing is parked: the next declare is two statements.
+    let (after, counts) = zn_sql::meter::measure(tx.declare_reach(&tree(), 100)).await;
+    assert_eq!((counts.statements, counts.round_trips), (2, 1), "{counts}");
+    tx.close_reach(after?.0).await?;
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_walk_parked_before_a_savepoints_rollback_is_forgotten_not_closed_again() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let lock = Select {
+        tenant: TenantId(1),
+        from: TableRef {
+            table: id("walk_a"),
+            alias: id("r"),
+        },
+        columns: vec![Col {
+            alias: id("r"),
+            column: id("id"),
+        }],
+        filter: Cond::In {
+            col: Col {
+                alias: id("r"),
+                column: id("id"),
+            },
+            values: vec![Value::Int(2)],
+            negated: false,
+        },
+        order: vec![],
+        limit: None,
+        offset: None,
+    };
+    let point = id("zn_run");
+    // Rolled back alone, and rolled back with a read sent after it.
+    for with_read in [false, true] {
+        let tx = t.db().begin(TenantId(1)).await?;
+        tx.savepoint_then_select_skip_locked(&point, &lock, RowLock::Update)
+            .await?;
+        let (walk, _) = tx.declare_reach(&tree(), 100).await?;
+        tx.park_reach(walk).await?;
+        if with_read {
+            let rows = tx.rollback_to_savepoint_then_select(&point, &lock).await?;
+            assert_eq!(rows.len(), 1);
+        } else {
+            tx.rollback_to_savepoint(&point).await?;
+        }
+        // The rollback closed the parked walk; a close of it now would fail the declare.
+        let (next, counts) = zn_sql::meter::measure(tx.declare_reach(&tree(), 100)).await;
+        let (walk, rows) = next?;
+        assert_eq!(
+            (counts.statements, counts.round_trips),
+            (2, 1),
+            "read {with_read}: {counts}"
+        );
+        assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), tree_rows());
+        tx.close_reach(walk).await?;
+        tx.rollback().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_recursive_form_forced_on_a_tree_or_a_diamond_reaches_the_same_rows() -> Result {
+    let t = TestDb::new("sql", &setup()).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    for (shape, q, want) in [
+        ("tree", tree(), tree_rows()),
+        ("diamond", diamond(), diamond_rows()),
+    ] {
+        let mut sets = Vec::new();
+        for page in [1_u32, 100] {
+            let (levels, _) = read_all(&tx, &q, page).await?;
+            let (walk, mut rows) = tx.declare_reach_recursive(&q, page).await?;
+            let mut recursive = Vec::new();
+            loop {
+                let last = rows.len() < page as usize;
+                recursive.extend(rows);
+                if last {
+                    break;
+                }
+                rows = tx.fetch_reach(&walk, page).await?;
+            }
+            tx.close_reach(walk).await?;
+            let set: BTreeSet<(i64, i64)> = recursive.iter().copied().collect();
+            assert_eq!(set.len(), recursive.len(), "{shape}, page {page}: twice");
+            assert_eq!(
+                set,
+                levels.into_iter().collect::<BTreeSet<_>>(),
+                "{shape}, page {page}"
+            );
+            sets.push(set);
+        }
+        assert!(sets.iter().all(|s| *s == want), "{shape}: {sets:?}");
+    }
     tx.rollback().await?;
     Ok(())
 }

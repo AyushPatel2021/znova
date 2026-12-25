@@ -224,9 +224,11 @@ impl<'a> Effects<'a> {
     /// One statement reads every row reached, each once ([`zn_sql::query::Reach`]): a row two
     /// paths reach is noted once and a cycle in the data ends. It runs behind a cursor of the
     /// transaction, declared with its first page ([`Effects::reach_page`] rows) in one round trip;
-    /// a walk longer than a page is read and noted page by page, then the cursor is closed, so no
-    /// more than a page of the walk's ids is held at a time and nothing is left out at any size
-    /// (CLAUDE.md rules 17 and 18).
+    /// a walk longer than a page is read and noted page by page, so no more than a page of the
+    /// walk's ids is held at a time and nothing is left out at any size (CLAUDE.md rules 17 and
+    /// 18). The finished walk is parked on the transaction and closed in the round trip of the next
+    /// walk's declare, so a write set of many deletes keeps at most one finished walk open and pays
+    /// no round trip to close it.
     ///
     /// # Errors
     /// Database errors.
@@ -250,26 +252,19 @@ impl<'a> Effects<'a> {
             .declare_reach(&reach, page)
             .await
             .map_err(LogicFault::db("walking a delete"))?;
-        let mut more = false;
         loop {
             self.noted(model, &meanings, &rows).await?;
             if rows.len() < page as usize {
                 break;
             }
-            more = true;
             rows = self
                 .tx
                 .fetch_reach(&cursor, page)
                 .await
                 .map_err(LogicFault::db("walking a delete"))?;
         }
-        if !more {
-            // Done within its first page: it holds less than a page, left to the transaction's end.
-            drop(cursor);
-            return Ok(());
-        }
         self.tx
-            .close_reach(cursor)
+            .park_reach(cursor)
             .await
             .map_err(LogicFault::db("walking a delete"))
     }

@@ -160,3 +160,46 @@ fn rows_decode_as_tags_and_ids_and_refuse_any_other_shape() {
         assert!(matches!(tagged(&[bad]), Err(DbError::Decode(_))));
     }
 }
+
+#[test]
+fn an_edge_from_a_tag_nothing_reaches_is_refused() {
+    // Tag 5 is neither the root nor any edge's tag: its rows are not in scope, in either form.
+    for edges in [
+        vec![edge(Reach::ROOT, "a", "x", 1), edge(5, "b", "y", 2)],
+        vec![
+            edge(Reach::ROOT, "a", "x", 1),
+            edge(1, "a", "parent", 1),
+            edge(5, "b", "y", 2),
+        ],
+    ] {
+        let bad = Reach { edges, ..q() };
+        assert_eq!(
+            declare_reach(&bad, 1),
+            Err(RenderError::UnknownAlias("reach tag 5".to_owned()))
+        );
+    }
+    // A tag reached only further down the list is in scope.
+    let later = Reach {
+        edges: vec![edge(1, "b", "y", 2), edge(Reach::ROOT, "a", "x", 1)],
+        ..q()
+    };
+    assert!(declare_reach(&later, 1).is_ok());
+}
+
+#[test]
+fn the_recursive_form_can_be_forced_on_a_walk_without_cycles() -> Result<(), RenderError> {
+    // The tree of `q` in the recursive form: one branch per edge, gated on the tag it leaves from.
+    let s = declare(&q(), 3, true)?;
+    assert!(
+        s.sql
+            .starts_with("DECLARE \"zn$reach3\" NO SCROLL CURSOR FOR WITH RECURSIVE \"zn$reach\""),
+        "{}",
+        s.sql
+    );
+    assert!(s.sql.contains("\"zn$p\".\"tag\" = 0 AND"), "{}", s.sql);
+    assert!(s.sql.contains("\"zn$p\".\"tag\" = 1 AND"), "{}", s.sql);
+    assert_eq!(s.params, declare_reach(&q(), 3)?.params);
+    // Unforced, the same edges take the level form.
+    assert_eq!(declare(&q(), 3, false)?, declare_reach(&q(), 3)?);
+    Ok(())
+}

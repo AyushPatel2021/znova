@@ -37,9 +37,11 @@
 //!
 //! Either is read from a cursor of the transaction: [`declare_reach`] and the first
 //! [`fetch_reach`] are sent together (one round trip, one evaluation however small the walk), and a
-//! walk longer than a page is read on page by page and then closed ([`close_reach`]), which frees
-//! what it holds on the server. A walk that ends within its first page holds less than a page and
-//! is left to the end of the transaction.
+//! walk longer than a page is read on page by page. A finished walk still holds its executor state
+//! on the server (the CTEs' stored rows, hash tables) until its cursor closes: closed at once
+//! ([`close_reach`], a round trip), or parked on the transaction ([`Tx::park_reach`]) and closed in
+//! the same round trip as the next walk's declare, so a transaction of many deletes keeps at most
+//! one finished walk open at no extra round trip (the last one goes with the transaction).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,13 +52,26 @@ use crate::error::{DbError, RenderError};
 use crate::param::id_array_text;
 use crate::query::{Reach, ReachEdge, Statement, TenantId, Value};
 
-/// The walk's text: the level form when the edges allow it, else the recursive one.
-fn walk(q: &Reach) -> Result<Writer, RenderError> {
+/// The walk's text: the level form when the edges allow it, else the recursive one (always the
+/// recursive one when `force_recursive`, for the tests that compare the two).
+///
+/// # Errors
+/// `ZN-S302` no edges; `ZN-S309` an edge leaving from a tag that is neither the root nor any edge's
+/// tag (nothing reaches it, so its rows are not in scope).
+fn walk(q: &Reach, force_recursive: bool) -> Result<Writer, RenderError> {
     if q.edges.is_empty() {
         return Err(RenderError::Empty("reach edges"));
     }
+    let tags: BTreeSet<i64> = q.edges.iter().map(|e| e.tag).collect();
+    if let Some(e) = q
+        .edges
+        .iter()
+        .find(|e| e.from != Reach::ROOT && !tags.contains(&e.from))
+    {
+        return Err(RenderError::UnknownAlias(format!("reach tag {}", e.from)));
+    }
     let mut w = Writer::new(q.tenant.0);
-    match levels(&q.edges) {
+    match levels(&q.edges).filter(|_| !force_recursive) {
         Some(order) => by_levels(&mut w, q, &order),
         None => recursive(&mut w, q),
     }
@@ -190,9 +205,14 @@ fn cursor(n: u32) -> String {
 /// [`fetch_reach`] reads it, until it is closed or the transaction ends.
 ///
 /// # Errors
-/// `ZN-S302` no edges.
+/// `ZN-S302` no edges; `ZN-S309` an edge from a tag nothing reaches.
 pub fn declare_reach(q: &Reach, n: u32) -> Result<Statement, RenderError> {
-    let Statement { sql, params } = walk(q)?.finish()?;
+    declare(q, n, false)
+}
+
+/// The text of [`declare_reach`], the recursive form forced when `force_recursive`.
+fn declare(q: &Reach, n: u32, force_recursive: bool) -> Result<Statement, RenderError> {
+    let Statement { sql, params } = walk(q, force_recursive)?.finish()?;
     Ok(Statement {
         sql: format!("DECLARE {} NO SCROLL CURSOR FOR {sql}", cursor(n)),
         params,
@@ -242,7 +262,8 @@ fn tagged(rows: &[Row]) -> Result<Vec<(i64, i64)>, DbError> {
 impl Tx {
     /// Runs [`declare_reach`] under the transaction's next cursor number and the first
     /// [`fetch_reach`] of `rows`, sent together (one round trip, two statements): the cursor and its
-    /// first page. Fewer than `rows` rows: the walk is done.
+    /// first page. Fewer than `rows` rows: the walk is done. A walk parked before
+    /// ([`Tx::park_reach`]) is closed first in the same round trip (three statements).
     ///
     /// # Errors
     /// As [`Tx::select`]; `ZN-S322` a row that is not two integers.
@@ -251,18 +272,7 @@ impl Tx {
         q: &Reach,
         rows: u32,
     ) -> Result<(ReachCursor, Vec<(i64, i64)>), DbError> {
-        let n = self.next_cursor();
-        let declare = declare_reach(q, n)?;
-        let page = self
-            .count_then_rows(q.tenant, &declare, &fetch_reach(n, rows))
-            .await?;
-        Ok((
-            ReachCursor {
-                tenant: q.tenant,
-                n,
-            },
-            tagged(&page)?,
-        ))
+        self.declare_walk(q, rows, false).await
     }
 
     /// Runs [`fetch_reach`]: the next at most `rows` `(tag, id)` rows of the walk; fewer once it is
@@ -290,6 +300,66 @@ impl Tx {
         self.count(cursor.tenant, Ok(close_reach(cursor.n)))
             .await
             .map(drop)
+    }
+
+    /// Parks a finished walk on the transaction, sending nothing: the next
+    /// [`Tx::declare_reach`] closes it in its own round trip, and the transaction's end closes the
+    /// last one. A walk parked before and not yet closed is closed now ([`Tx::close_reach`]), so at
+    /// most one stays open. A rollback to a savepoint forgets the parked walk (it closed it if it was
+    /// declared after the savepoint).
+    ///
+    /// # Errors
+    /// As [`Tx::close_reach`], only when another walk was parked.
+    pub async fn park_reach(&self, cursor: ReachCursor) -> Result<(), DbError> {
+        match self.park(cursor.n) {
+            Some(n) => {
+                self.close_reach(ReachCursor {
+                    tenant: cursor.tenant,
+                    n,
+                })
+                .await
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// [`Tx::declare_reach`] with the recursive form forced, for the tests that compare the two
+    /// forms on the same edges (`meter` builds only, which only the tests have).
+    ///
+    /// # Errors
+    /// As [`Tx::declare_reach`].
+    #[cfg(feature = "meter")]
+    pub async fn declare_reach_recursive(
+        &self,
+        q: &Reach,
+        rows: u32,
+    ) -> Result<(ReachCursor, Vec<(i64, i64)>), DbError> {
+        self.declare_walk(q, rows, true).await
+    }
+
+    /// [`Tx::declare_reach`], the recursive form forced when `force_recursive`.
+    async fn declare_walk(
+        &self,
+        q: &Reach,
+        rows: u32,
+        force_recursive: bool,
+    ) -> Result<(ReachCursor, Vec<(i64, i64)>), DbError> {
+        let n = self.next_cursor();
+        let declare = declare(q, n, force_recursive)?;
+        let firsts = match self.take_parked() {
+            Some(parked) => vec![close_reach(parked), declare],
+            None => vec![declare],
+        };
+        let page = self
+            .counts_then_rows(q.tenant, &firsts, &fetch_reach(n, rows))
+            .await?;
+        Ok((
+            ReachCursor {
+                tenant: q.tenant,
+                n,
+            },
+            tagged(&page)?,
+        ))
     }
 }
 
