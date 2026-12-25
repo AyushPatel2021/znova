@@ -6477,7 +6477,10 @@ by part 10. Nothing here is built.
   no argument (`v-bind="obj"`); and a `v-bind` with a dynamic argument (`:[name]`), since either of the last two
   can set `innerHTML` or an `on` key at run time. The guard gains the three as text patterns with self-tests,
   anchored to an attribute inside a tag (`<[a-z][^>]*\s(:|v-bind:|\.)on[a-z]`, `<[a-z][^>]*\sv-bind\s*=` and
-  `<[a-z][^>]*\s(:|v-bind:)\[`, any case where it applies), so script code such as `a ? b :[c]` never matches;
+  `<[a-z][^>]*\s(:|v-bind:)\[`, any case where it applies) or to an attribute on its own line, Vue's usual layout
+  (`^\s*(:|v-bind:|\.)on[a-z]`, `^\s*v-bind\s*=` and `^\s*(:|v-bind:)\[`), with a self-test of each in the
+  one-attribute-per-line layout, so script code such as `a ? b :[c]` never matches (a script line that would start
+  `:[` is written with a space after the colon);
   the last two apply to `.vue` files under `modules/` and `spec/` only, where module views live, because core
   components may forward props with `v-bind="forwarded"`, the idiom of Reka UI, which decisions 10 allows inside
   core components. Reason: a module from outside never brings the client a form the repository refuses. The full
@@ -6524,8 +6527,10 @@ by part 10. Nothing here is built.
   buckets on its terms are VK2 (#601) and the axis is VK6 (#605), both missing in part 9. Until each lands, a
   default with a bucket, or with a `|`, is refused as not yet, `ZN-E518` at build and in `zn check`, the message
   naming the issue that lifts it; VK2 and VK6 each lift their refusal in their own pull request, with its tests.
-  The grammar and the manifest's object form are fixed now, so lifting a refusal changes no contract. Reason: a
-  default the read refuses would fail the first read of every screen of that view.
+  The grammar and the manifest's object form are fixed now, so lifting a refusal changes no manifest type; it still
+  changes what the registry load accepts, so it follows 11.3's rule for new keys and values (the lifting pull
+  request alone, its first use by modules on the module path later). Reason: a default the read refuses would fail
+  the first read of every screen of that view.
 
 **11.3 The manifest.**
 
@@ -6569,7 +6574,14 @@ by part 10. Nothing here is built.
   check 3, and the rule needs no gate of its own. It holds for `views` now, and later for `template`, part 10's
   keys and a screen's `views`. `spec/examples`, which the gate does not install, follow the same order, since
   their writer comes after the reader.
-- A disabled view: `module.disabled` takes `views/<name>.vue` (the place 5 "Disabled files" kept for it). The
+- **The same holds for a value an older release's check refuses.** `check/views.rs` runs in the registry load at
+  the server's start (11.5, `ZN-H432`), so release N-1 stops serving once release N's modules hold a value N-1
+  refuses, even under a key it knows: a bucket or a `|` in a default before VK2 or VK6, a view of a kind going from
+  reserved to built (`map`, VK9; `insights`, `preview` and `assistant` with 4.1). So VK2, VK6, VK9 and 4.1's steps
+  each lift their refusal in one pull request, alone, and modules on the module path use the value (the fixture's
+  `/2` first) only from a later pull request, and once releases are cut, a later release.
+- A disabled view: `module.disabled` takes `views/<name>.vue` (the place 5 "Disabled files" kept for it), its name
+  of the same grammar and length as a view's file name (up to 70 bytes for a generated view's name, 11.1). The
   build does not parse it and writes no entry for it; `ZN-M041` and `ZN-E185` accept the form, and `ZN-E185`
   refuses a manifest that still holds the disabled view's id. Nothing refers to a view at VK1; a screen's `views`
   (4.3 step 5) brings `ZN-M042` and `ZN-E184` for references to a disabled view.
