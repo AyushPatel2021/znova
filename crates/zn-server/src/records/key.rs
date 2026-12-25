@@ -756,6 +756,32 @@ fn audit_item(at: Option<usize>, explicit: Option<usize>, users: &std::ops::Rang
     at.is_some_and(|a| Some(a) == explicit || users.contains(&a))
 }
 
+// ── The principal cache across replays | docs/decisions.md 7.1 "Principal cache" ──
+
+/// The key of a stored answer saying its write touched a model principals are read from
+/// ([`AppState::touches_principals`]), so a replay tells the cache again; never answered.
+const PRINCIPALS: &str = "principals";
+
+/// Sets the principal flag in `stored` when `changed`.
+pub(crate) fn flag_principals(stored: &mut Json, changed: bool) {
+    if changed && let Some(map) = stored.as_object_mut() {
+        map.insert(PRINCIPALS.to_owned(), Json::Bool(true));
+    }
+}
+
+/// Whether `stored` carries the principal flag. An answer without it (stored by an earlier
+/// release, or by a write that changed no principal) leaves the caller to its fallback.
+pub(crate) fn principals_flagged(stored: &Json) -> bool {
+    stored.get(PRINCIPALS) == Some(&Json::Bool(true))
+}
+
+/// Takes the principal flag out of `answer`, which is then what the client gets.
+pub(crate) fn unflag_principals(answer: &mut Json) {
+    if let Some(map) = answer.as_object_mut() {
+        map.remove(PRINCIPALS);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1035,5 +1061,25 @@ mod tests {
         }
         // The `sequence.explicit` record counts as the audit's too.
         assert!(audit_item(Some(1), Some(1), &(2..3)));
+    }
+
+    #[test]
+    fn the_principal_flag_is_kept_only_when_set_and_taken_out_before_answering() {
+        let mut stored = serde_json::json!({ "model": "base:user", "id": 2 });
+        flag_principals(&mut stored, false);
+        assert!(!principals_flagged(&stored), "nothing changed");
+        flag_principals(&mut stored, true);
+        assert!(principals_flagged(&stored));
+        unflag_principals(&mut stored);
+        assert_eq!(stored, serde_json::json!({ "model": "base:user", "id": 2 }));
+        // An answer stored by an earlier release, or not an object, carries none.
+        assert!(!principals_flagged(&serde_json::json!({})));
+        assert!(!principals_flagged(&Json::Null));
+        assert!(!principals_flagged(
+            &serde_json::json!({ "principals": "yes" })
+        ));
+        let mut null = Json::Null;
+        flag_principals(&mut null, true);
+        assert_eq!(null, Json::Null);
     }
 }

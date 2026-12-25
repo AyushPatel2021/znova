@@ -211,7 +211,9 @@ Hardening, fifth pass (2026-12-25, in progress): the query model's `Bump` raises
 the same commit (decisions 7.7 "Ending sessions"; `zn-server/tests/user_disable.rs`); one account administrator rule
 for every account-wide gate, user creates, deletes and changes of roles, companies, the active marker or the login
 need it (`ZN-A630`), and `zn check` warns at a record rule writing user records (`ZN-E520`; decisions 7.9 "Account
-administration"; `zn-server/tests/account_admin.rs`).
+administration"; `zn-server/tests/account_admin.rs`); the principal cache follows every model a write touched,
+the company model included, and a replay of a keyed write (decisions 7.1 "Principal cache";
+`zn-server/tests/principal_cache.rs`).
 
 ## Routines
 

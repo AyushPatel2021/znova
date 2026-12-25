@@ -203,6 +203,9 @@ pub(crate) struct Writer<'a> {
     /// The audit records of what this write does to user records, appended at its commit
     /// (docs/decisions.md 7.7).
     audits: UserAudits,
+    /// Every model this write inserted into, updated or deleted from, children included: what
+    /// the principal cache is told after the commit ([`Writer::touched`], docs/decisions.md 7.1).
+    touched: BTreeSet<String>,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -235,6 +238,7 @@ impl<'a> Writer<'a> {
             numbering: Numbering::default(),
             attaching: None,
             audits: UserAudits::new(caller.user).for_operator(caller.operator()),
+            touched: BTreeSet::new(),
         }
     }
 
@@ -257,6 +261,7 @@ impl<'a> Writer<'a> {
             return Ok(Vec::new());
         }
         self.account_gate(model, None)?;
+        self.touched.insert(model.id.clone());
         let mut rows: Vec<NewRow> = Vec::with_capacity(drafts.len());
         for draft in &drafts {
             let mut row = NewRow {
@@ -371,6 +376,7 @@ impl<'a> Writer<'a> {
         changes: Changes<'_>,
     ) -> Result<(), ApiError> {
         self.account_gate(model, Some(&changes))?;
+        self.touched.insert(model.id.clone());
         let active = self.active_written(model, &changes);
         let Some((current, was_active)) = self.current(model, scope, id, active.as_ref()).await?
         else {
@@ -478,6 +484,7 @@ impl<'a> Writer<'a> {
         id: i64,
     ) -> Result<bool, ApiError> {
         self.account_gate(model, None)?;
+        self.touched.insert(model.id.clone());
         let rows = self.guarded(model, scope, id);
         if !self.matches(model, rows.clone(), id).await? {
             return match self.refusal(model, scope, id).await? {
@@ -1199,6 +1206,7 @@ impl Writer<'_> {
         let Some((_, first)) = rows.first() else {
             return Ok(Ran::Static);
         };
+        self.touched.insert(model.id.clone());
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
         let versions = match self.lock_run(model, &filter, &ids, true).await? {
             Ok(versions) => versions,
@@ -1261,6 +1269,7 @@ impl Writer<'_> {
         if ids.len() < 2 || self.is_principal(model) {
             return Ok(Ran::Static);
         }
+        self.touched.insert(model.id.clone());
         let Some(written) = run_deletes(self.state.registry(), model) else {
             return Ok(Ran::Static);
         };
@@ -1782,6 +1791,12 @@ impl Writer<'_> {
 // ── Account administration | docs/decisions.md 7.9 "Account administration" ──
 
 impl Writer<'_> {
+    /// Every model this write inserted into, updated or deleted from, taken out of the writer: the
+    /// commit's caller tells the principal cache ([`crate::state::AppState::principals_changed`]).
+    pub fn touched(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.touched)
+    }
+
     /// [`account_gate`] for this writer's caller.
     fn account_gate(&self, model: &Model, changes: Option<&Changes<'_>>) -> Result<(), ApiError> {
         account_gate(self.state, self.caller, model, changes)

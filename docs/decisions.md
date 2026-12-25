@@ -8645,8 +8645,14 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   join without a gap or an overlap. The bound: a revoked or ended session, a changed password, a
   deactivated user or changed roles or companies are never served from the cache longer than `principal_cache_ttl` after the
   change. In the process that makes the change they are dropped at once: logout drops the session,
-  `set_password` and `revoke_sessions` drop the user, and a committed record-API update, delete or
-  action write on the principal or role model drops the tenant (`AppState::principals_changed`); a
+  `set_password` and `revoke_sessions` drop the user, and a committed record-API create, update or delete or
+  action write that touched the principal, role or company model drops the tenant (`AppState::principals_changed`;
+  hardening, fifth pass: the writer collects every model it inserted into, updated or deleted from, children
+  and both sides of a link write included, so a company or role deleted with its user links, or a user written
+  as another record's child, is caught too; a replay of a keyed write drops the tenant again when the first
+  attempt did, from a `principals` flag kept in the stored answer and never answered, and an answer stored
+  without the flag falls back to the root model and the action's written models; test:
+  `crates/zn-server/tests/principal_cache.rs`); a
   module schedule never writes either (its run role may not, `ZN-E190`, refused when the registry
   loads, so at install and at start), nor does a framework job kind (`zn.*`, host code): the sweep deletes
   only ended sessions, spent failure rows, finished jobs and expired request keys, none of which a cached
