@@ -577,11 +577,7 @@ impl Config {
             control_database_url: required("ZN_CONTROL_DATABASE_URL")?,
             app_role,
             control_role,
-            module_path: required("ZN_MODULE_PATH")?
-                .split(':')
-                .filter(|p| !p.trim().is_empty())
-                .map(PathBuf::from)
-                .collect(),
+            module_path: module_paths(&required("ZN_MODULE_PATH")?),
             // After the required connection settings, so a bare environment names those first.
             auth: auth_settings(&get, &reads)?,
             logic: logic_settings(&get)?,
@@ -2356,6 +2352,15 @@ pub fn blocking_threads(get: &impl Fn(&str) -> Option<String>) -> Result<usize, 
         number(get, "ZN_BLOCKING_THREADS", 512, 16, 65_536)?,
         "ZN_BLOCKING_THREADS",
     )
+}
+
+/// The folders of `ZN_MODULE_PATH`, `:`-separated, empty parts left out.
+fn module_paths(value: &str) -> Vec<PathBuf> {
+    value
+        .split(':')
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+        .collect()
 }
 
 /// `ZN_JOBS_UNHANDLED_GRACE_H`: 1 to [`zn_jobs::MAX_UNHANDLED_GRACE`] hours,
