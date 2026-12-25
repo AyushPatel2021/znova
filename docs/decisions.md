@@ -4082,7 +4082,8 @@ measured unless marked as a guess.
   path names its version and patch), the definition limits, the parser), and every copy the build finds of
   the `dist/manifest.json` and `schema.lock.json` of each module it reads (its depends, the owners of the
   models it extends, the owners its lockfile's extensions name), in the order the build reads them.
-  Its `dist/manifest.json`, `dist/logic.js` (or its absence) and `schema.lock.json` must also hash as that
+  Its `dist/manifest.json`, `dist/logic.js` and `dist/generators.json` (or their absence; the stamp format 2 since
+  7.26's generators) and `schema.lock.json` must also hash as that
   build wrote them, and every module of the run it reads must be reused too: a module built in the run
   makes every module that reads it built as well (conservative: a dependency rebuilt to identical bytes
   still rebuilds its dependents; real changes almost always change the manifest its dependents read).
@@ -21864,9 +21865,10 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   trashed })`; a module that extends a model gives recipes for its own added fields with `extendGenerator(...)` in
   `generators/<module>_<entity>.ts`. Named, so patchable: an extending module refines a field's recipe the way views
   are patched, and the last module in install order wins per field. `zn-build` compiles them into
-  `dist/generators.json` and their functions (below) into `dist/generators.js`, both outside the manifest and the logic
-  bundle (so a production registry and its bundle hash never carry them) and inside the contents list (7.16). The spec
-  examples get recipes too, so the review scenario runs before first-party modules have orders.
+  `dist/generators.json` and (with DD5, see "As built" below) their functions into `dist/generators.js`, both
+  outside the manifest and the logic bundle (so a production registry and its bundle hash never carry them) and
+  inside the contents list (7.16). The spec examples get recipes too, so the review scenario runs before first-party
+  modules have orders.
 - **Recipe kinds per field**, each typed by the field's kind in the SDK and checked by `zn check` (`ZN-E505`): `int`,
   `decimal` and `money` in a range with a distribution (`uniform`, `normal`, `zipf`), `date` and `instant` in a range
   relative to the run's start, `enum` with weights, `bool` with a share, `text` (words from the built-in word list,
@@ -21944,8 +21946,53 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
     `MAX_PATTERN_WIDTH` 20, `MAX_ENUM_WEIGHTS` 1,000 and `MAX_WEIGHT` 1,000,000, `MAX_RECIPE_DAYS` 36,525, decimal
     bounds of at most 18 digits. Children per parent are bounded only by a safe integer: data is never capped, and a
     parent's children span pages (DD5).
-  - *No code yet.* The SDK refuses a malformed `generator(...)` or recipe with a `DefinitionError` and its fix but no
-    code: `ZN-E505` and `ZN-E509` are assigned with `zn check` in the Rust half, which then tags these too.
+  - *Codes* (assigned by the zn-build half below): the SDK refuses a malformed recipe with `ZN-E505` and a malformed
+    `generator(...)` or `extendGenerator(...)` with `ZN-E509` (its `trashed` share and children counts included, as
+    options of the definition, not recipes); `zn check` raises the same two codes for what needs the registry and
+    `ZN-E506`-`ZN-E508`.
+- *As built (DD4, the zn-build half, 2026-12-25, builder under autopilot).* `zn-build` evaluates `generators/*.ts` in
+  the sandbox with the other definitions and writes `dist/generators.json`; the choices, each with its reason:
+  - *The file* is a JSON array, one `{ "kind", "json" }` entry per definition exactly as `generator(...)` and
+    `extendGenerator(...)` make it, sorted by file path, two-space JSON with a final line break like the manifest.
+    A module without generators writes no file, and a build removes one left from before, as for `dist/logic.js`.
+    Reason: the contract the Rust half was given (#525) names entries, not a wrapper, and the module's name and
+    version are the manifest's beside it; sorting by file keeps one order whatever order the sandbox found them in,
+    so `--frozen` is byte-stable.
+  - *One definition per file, named after its model*: `generators/<entity>.ts` holds the `generator` of
+    `<module>:<entity>`, `generators/<owner>_<entity>.ts` the `extendGenerator` of `<owner>:<entity>`, like model
+    files; a `generator` of a model the module does not define (another module's, or one a disabled model file
+    defines) and an `extendGenerator` of a model it does not extend are `ZN-E509`, and so is anything in
+    `generators/` but snake_case `.ts` files and their `.test.ts` files (a folder, a link, a `.js` or `.md` file), so
+    a recipe never drops out of the file quietly (`models/` still skips such files: #647). Reason: the file name
+    says which model a recipe is for, so an extending module's patch is found without reading every file, and a
+    recipe can never name fields the module has no say over. A generator of a model or extension whose file is disabled is
+    refused like any enabled definition that refers to it (`ZN-M042`'s rule), and the message says to move the
+    generator out while debugging; `disabled` stays `models/` and `logic/`, since naming `generators/` there changes
+    the manifest's `disabled` contract (zn-engine's `DISABLED_FOLDERS`), a shared change left for when it is needed.
+    Generators are demo data only, so a module switches one off by deleting its file (lead, 2026-12-25).
+  - *The parent checks again.* The sandbox reports the definitions beside the template, never inside it, so the
+    manifest and its hash do not change; `zn-build` reads them back with `readGenerators` (`generator.ts`), every
+    entry checked as `generator(...)` checks it and required in exactly the form that writes, and every file of the
+    real folder's `generators/` must be among them (`ZN-M036`, as for model files). Reason: module code shapes what
+    the sandbox reports, so the file is written only from data the parent checked.
+  - *`fn` recipes are checked, `dist/generators.js` waits for DD5.* The build refuses an `fn` recipe whose function
+    the same `generators/` file does not export as a function (`ZN-E505`, checked in the sandbox on the file's
+    exports, like logic exports). Compiling those functions into `dist/generators.js` lands with DD5, which calls
+    them by batch in the logic sandbox. Reason: what that file holds is the loader's contract, not the build's (a
+    second bundle beside `dist/logic.js` in `zn-runtime`, what `generator`, `recipe` and the `generators` helper bind
+    to there, the helper's counter and catalogue inlined as an SDK library); written before its reader, it would be
+    a guess that DD5 rewrites, and no module or example uses `fn` until then. The check runs inside the sandbox, so
+    it is advisory (logic exports are checked again by the parent, `ZN-M039`): DD5's build checks every `fn` name
+    against the exports of the `dist/generators.js` the parent builds itself (`ZN-E505`), so a checked file never
+    names a missing function.
+  - *The contents list and the build cache.* `dist/contents` is SM1's (#408, not built yet) and lists every file of
+    the folder, so `dist/generators.json` is covered with nothing to add. The build cache's stamp hashes the file
+    as an output beside the manifest and the bundle (`STAMP_FORMAT` 2), so a reused module still has a true one.
+  - *The spec examples* carry recipes for every model the review scenario fills (`base` companies and users,
+    `contacts` contacts and tags, `sales` orders, their lines and the credit limit it adds to contacts, `invoicing`
+    invoices and the sales order `sales_invoicing` adds to them): personal fields from the fake catalogue only,
+    websites under the reserved `.example` name, `zipf` picks so a few customers hold most orders, and no recipe for
+    a numbered, computed, secret or `file` field.
 
 **6. Running generators: `zn generate`.**
 

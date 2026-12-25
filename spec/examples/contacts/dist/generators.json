@@ -1,0 +1,75 @@
+[
+  {
+    "kind": "generator",
+    "json": {
+      "model": "contacts:contact",
+      "fields": {
+        "name": {
+          "kind": "fake",
+          "fake": "person.name"
+        },
+        "kind": {
+          "kind": "enum",
+          "weights": [
+            [
+              "person",
+              7
+            ],
+            [
+              "organisation",
+              3
+            ]
+          ]
+        },
+        "email": {
+          "kind": "fake",
+          "fake": "email",
+          "null_bp": 1000
+        },
+        "phone": {
+          "kind": "fake",
+          "fake": "phone",
+          "null_bp": 2500
+        },
+        "website": {
+          "kind": "pattern",
+          "pattern": "https://contact-{n}.example",
+          "null_bp": 6000
+        },
+        "company": {
+          "kind": "pick",
+          "dist": "uniform",
+          "null_bp": 3000
+        },
+        "owner": {
+          "kind": "pick",
+          "dist": "zipf",
+          "null_bp": 2000
+        },
+        "parent": {
+          "kind": "pick",
+          "dist": "zipf",
+          "null_bp": 7000
+        }
+      }
+    }
+  },
+  {
+    "kind": "generator",
+    "json": {
+      "model": "contacts:tag",
+      "fields": {
+        "name": {
+          "kind": "pattern",
+          "pattern": "Tag {n:4}"
+        },
+        "color": {
+          "kind": "int",
+          "min": "0",
+          "max": "11",
+          "dist": "uniform"
+        }
+      }
+    }
+  }
+]

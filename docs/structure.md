@@ -490,9 +490,11 @@ znova/
                                   runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
                                   mail definitions (mail.ts, the `mail/` layout in mail-files.ts),
                                   reports (report.ts), volume generators (decisions 7.26: `generator` and
-                                  `extendGenerator` in generator.ts, the recipe kinds and `recipe.*` in
-                                  generate-recipe.ts, the fake catalogue in generate-catalogue.ts, the
-                                  counter-based generator in generate-counter.ts, the value function and
+                                  `extendGenerator` in generator.ts, with `readGenerators`, zn-build's check
+                                  of what the sandbox reports before it writes dist/generators.json, the
+                                  recipe kinds and `recipe.*` in generate-recipe.ts, the fake catalogue in
+                                  generate-catalogue.ts, the counter-based generator in
+                                  generate-counter.ts, the value function and
                                   the `generators` helper for `fn` recipes in generate-value.ts) and the template files zn-build writes into the
                                   manifest (template-files.ts; the contract limits it shares with
                                   zn-template in template-limits.ts), and
@@ -604,9 +606,10 @@ modules/<name>/
   data/                     shipped records with stable keys (installed always; format below)
   demo/                     sample records, loaded only into tenants with the demo mark, in pages
                             (decisions 7.26; today: only with the executor's demo option)
-  generators/<entity>.ts    exports generator("<module>:<entity>", { fields, children, trashed }):
-                            volume recipes; generators/<module>_<entity>.ts holds extendGenerator(...)
-                            for a model the module extends (decisions 7.26; planned)
+  generators/<entity>.ts    exports one generator("<module>:<entity>", { fields, children, trashed }):
+                            volume recipes; generators/<module>_<entity>.ts exports one
+                            extendGenerator(...) for a model the module extends, and each file the
+                            functions its fn recipes name (decisions 7.26)
   migrations/
     <version>_<what>.ts     defineMigration + its required test
   import-maps/              saved column mappings for data imports (spreadsheet column -> field)
@@ -625,9 +628,9 @@ modules/<name>/
                             named <module>$<entity>$<section>$<name>; the manifest records its
                             SHA-256, exports and source lines); committed for the
                             spec examples and for modules/ (CI rebuilds them `--frozen` and refuses a
-                            diff); generators.json and generators.js when the module has generators/,
-                            outside the manifest and the logic bundle, inside the contents list
-                            (decisions 7.26; planned)
+                            diff); generators.json when the module has generators/ (one entry per
+                            definition, sorted by file), outside the manifest and the logic bundle,
+                            and generators.js with the fn functions (DD5, planned) (decisions 7.26)
 ```
 
 **Shipped data** (`data/`, and `demo/` in the same format; agreed with the install executor,
@@ -919,8 +922,9 @@ zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document fo
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")
 zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-path D]
-                                                @znova/sdk: manifest, logic bundle, lockfile;
-                                                an unchanged module is reused ("unchanged")
+                                                @znova/sdk: manifest, logic bundle, lockfile,
+                                                dist/generators.json when generators/ holds
+                                                recipes; an unchanged module is reused ("unchanged")
 ```
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
@@ -973,8 +977,9 @@ neither among the folders nor built on the module path `ZN-M121`, both before an
 manifests and lockfiles of the modules it reads) and whose files are what that build wrote is reused and printed as `unchanged`
 (`packages/sdk/src/stamp.ts`, decisions 4 "Build cache and parallel sandboxes"); the record of the last
 build lives in `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else
-`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v1/`, and `compile/`, Node's compile
-cache of the SDK sources, a folder per checkout that the sandbox only reads, pruned after 30 idle days: decisions 4
+`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v2/` since the stamp covers
+`dist/generators.json`, and `compile/`, Node's compile cache of the SDK sources, a folder per checkout that
+the sandbox only reads, pruned after 30 idle days: decisions 4
 "The compile cache"), never in the
 repository, and CI sets it `off`, so CI always builds; a cache folder another user could write to is not
 used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`,

@@ -111,11 +111,15 @@ export function prlimitPath(): string {
   return found;
 }
 
-/** What the sandbox reported, unchecked: the manifest template, the behaviour and the evaluated logic bundle, if any. */
+/**
+ * What the sandbox reported, unchecked: the manifest template, the behaviour, the evaluated logic bundle, if any,
+ * and the generator definitions, if any (read back by `generator.ts` `readGenerators`).
+ */
 export interface SandboxResult {
   readonly template: unknown;
   readonly behaviour: unknown;
   readonly logic: unknown;
+  readonly generators: unknown;
 }
 
 /** The sandbox's report plus the bundle this process built from the same private copy. */
@@ -234,8 +238,8 @@ function run(prlimit: string, copy: string, original: string, checked: CheckedFi
         return reject(failed(`exited with code ${String(code)} and no readable result`));
       }
       if (code === 0 && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "template")) {
-        const { template, behaviour, logic } = parsed as { template: unknown; behaviour?: unknown; logic?: unknown };
-        return resolve({ template, behaviour, logic });
+        const { template, behaviour, logic, generators } = parsed as { template: unknown; behaviour?: unknown; logic?: unknown; generators?: unknown };
+        return resolve({ template, behaviour, logic, generators });
       }
       if (code === 1 && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "error")) {
         return reject(rebuild((parsed as { error: SandboxError }).error, shownPaths));

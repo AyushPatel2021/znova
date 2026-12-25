@@ -17,6 +17,7 @@ import type { Mailbox } from "./mailbox.ts";
 import type { Report } from "./report.ts";
 import type { Role, Security } from "./security.ts";
 import type { Authored } from "./define.ts";
+import type { Generator } from "./generator.ts";
 import type { ModelAccessJson, RecordRuleJson } from "./manifest.ts";
 
 export interface ModuleParts {
@@ -34,6 +35,8 @@ export interface ModuleParts {
   readonly mailboxes?: readonly Mailbox[];
   /** From `reports/<name>/<name>.ts`, sorted by id. */
   readonly reports?: readonly Report[];
+  /** From `generators/*.ts`, in file order: never in the template, `zn-build` writes them to `dist/generators.json`. */
+  readonly generators?: readonly Generator[];
 }
 
 /** What a model file written with `model()` / `extend()` adds (`define.ts`). */
