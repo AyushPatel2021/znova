@@ -2064,6 +2064,7 @@ dependencies = [
  "zn-runtime",
  "zn-schema",
  "zn-secret",
+ "zn-server",
  "zn-sql",
  "zn-testkit",
 ]

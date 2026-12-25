@@ -140,6 +140,8 @@ async fn insert(
     next: Next,
 ) -> Response {
     req.extensions_mut().insert(principal);
+    // The bootstrap's writes charge nobody (docs/decisions.md 8 "Writes per principal").
+    req.extensions_mut().insert(crate::writes::Bootstrap::new());
     next.run(req).await
 }
 

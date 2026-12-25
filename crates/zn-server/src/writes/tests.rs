@@ -13,15 +13,19 @@ const T: TenantId = TenantId(1);
 const U: Actor = Actor::User(7);
 const RECORDS: &str = "/api/v1/models/{model}/records";
 
+/// Allowances on a clock that stands still unless a test moves it: every level is exact.
 fn writes(per_minute: u32) -> Writes {
-    Writes::new(WriteSettings {
-        allowance: AllowanceSettings {
-            per_minute,
-            job_per_minute: 300,
-            ..AllowanceSettings::default()
+    Writes::with_clock(
+        WriteSettings {
+            allowance: AllowanceSettings {
+                per_minute,
+                job_per_minute: 300,
+                ..AllowanceSettings::default()
+            },
+            ..WriteSettings::default()
         },
-        ..WriteSettings::default()
-    })
+        WriteClock::manual(),
+    )
 }
 
 /// The real layer on `writes`, with user 7 of tenant 1 signed in when `signed`.
@@ -82,9 +86,9 @@ fn interactive(w: &Writes) -> f64 {
     w.tokens(T, U, Lane::Interactive)
 }
 
-/// Within a second of the refill since the take: the tests run well inside it.
+/// Equal but for float rounding: the clock does not move between the take and the read.
 fn near(got: f64, want: f64) -> bool {
-    (got - want).abs() < 1.5
+    (got - want).abs() < 1e-9
 }
 
 #[test]
@@ -149,7 +153,27 @@ fn exempt_bills_stand_only_in_the_listed_files() {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let code = text.split("#[cfg(test)]").next().unwrap_or("");
         if code.contains("Bill::exempt(") {
-            found.insert(rel);
+            found.insert(rel.clone());
+        }
+        // Any other way to an unbilled meter or an exempt request: only here, and the bootstrap's
+        // mark only in the in-process caller.
+        let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        for (shape, home) in [
+            ("Meter::new", "src/writes.rs"),
+            ("Meter::default", "src/writes.rs"),
+            ("Meter{", "src/writes.rs"),
+            ("MeterRef(", "src/writes.rs"),
+            ("Bootstrap::new", "src/local.rs"),
+            ("Bootstrap(", "src/writes.rs"),
+        ] {
+            let found_here = compact.match_indices(shape).any(|(i, _)| {
+                // Not the tail of a longer name (`KeyMeter::new`, `RunMeter::default`).
+                compact[..i]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+            });
+            assert!(!found_here || rel == home, "{shape} in {rel}");
         }
     }
     let listed: BTreeSet<String> = EXEMPT_FILES.iter().map(|f| (*f).to_owned()).collect();
@@ -202,7 +226,7 @@ async fn past_the_allowance_a_write_is_refused_before_its_handler_with_retry_aft
         .get(axum::http::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
-    assert!(retry.is_some_and(|r| (29..=30).contains(&r)), "{retry:?}");
+    assert_eq!(retry, Some(30));
     assert_eq!(
         ran.load(Ordering::Relaxed),
         2,
@@ -230,7 +254,7 @@ async fn reads_and_routes_with_their_own_allowance_take_nothing_and_an_unclassif
 }
 
 #[tokio::test]
-async fn an_unsigned_request_goes_on_unbilled_and_a_local_one_is_exempt() {
+async fn an_unsigned_request_goes_on_unbilled_and_an_operators_local_one_is_exempt() {
     let w = writes(1);
     let handler = post(|req: Request| async move {
         match req.extensions().get::<MeterRef>() {
@@ -246,9 +270,16 @@ async fn an_unsigned_request_goes_on_unbilled_and_a_local_one_is_exempt() {
     let (status, _, body) = send(&unsigned, post_to("/api/v1/models/x/records", "")).await;
     assert_eq!((status, body.as_str()), (StatusCode::OK, "unmetered"));
     let signed = app(&w, handler, true);
-    for _ in 0..3 {
+    let via = zn_sql::audit::Via::cli("ops").unwrap_or_else(|e| panic!("{e}"));
+    for n in 0..4 {
         let mut req = post_to("/api/v1/models/x/records", "");
         req.extensions_mut().insert(zn_obs::Channel::Local);
+        if n % 2 == 0 {
+            req.extensions_mut()
+                .insert(crate::caller::Operator(via.clone()));
+        } else {
+            req.extensions_mut().insert(Bootstrap::new());
+        }
         let (status, _, body) = send(&signed, req).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, "metered"));
     }
@@ -393,7 +424,7 @@ fn a_refusal_answers_whole_seconds_of_at_least_one() {
 
 #[test]
 fn a_meter_replaces_each_reserve_with_its_answer() {
-    let m = Meter::default();
+    let m = Meter::new();
     let a = m.reserve(10);
     let b = m.reserve(5);
     assert_eq!(m.rows(), 15);
@@ -406,4 +437,57 @@ fn a_meter_replaces_each_reserve_with_its_answer() {
     exempt.meter().answer(held, 3);
     assert_eq!(exempt.meter().rows(), 3);
     assert!(format!("{exempt:?}").starts_with("Bill"));
+}
+
+#[tokio::test]
+async fn a_local_request_with_a_users_session_is_billed_under_its_channel() {
+    let w = writes(2);
+    let handler = post(|meter: MeterRef| async move {
+        let held = meter.reserve(100);
+        meter.answer(held, 100);
+        "metered"
+    });
+    let app = app(&w, handler, true);
+    let local = || {
+        let mut req = post_to("/api/v1/models/x/records", "");
+        req.extensions_mut().insert(zn_obs::Channel::Local);
+        req
+    };
+    let (status, _, body) = send(&app, local()).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "metered"));
+    // One token and one for 100 rows: the lane is empty, so the next local write is refused.
+    assert!(near(interactive(&w), 0.0), "{}", interactive(&w));
+    let (status, headers, body) = send(&app, local()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(headers.contains_key(axum::http::header::RETRY_AFTER));
+    let s = w.stats();
+    assert_eq!(s.takes[1][0], [1, 1], "counted under channel local");
+    assert_eq!(s.takes[0], [[0; 2]; 2]);
+    assert_eq!(s.rows, 100);
+}
+
+#[test]
+fn the_manual_clock_refills_only_when_moved() {
+    let clock = WriteClock::manual();
+    let w = Writes::with_clock(
+        WriteSettings {
+            allowance: AllowanceSettings {
+                per_minute: 60,
+                ..AllowanceSettings::default()
+            },
+            ..WriteSettings::default()
+        },
+        clock.clone(),
+    );
+    let bill = w
+        .take(T, U, Lane::Interactive, 1, Channel::Api)
+        .unwrap_or_else(|r| panic!("{r:?}"));
+    drop(bill);
+    assert!(near(interactive(&w), 59.0));
+    clock.advance(Duration::from_millis(500));
+    assert!(near(interactive(&w), 59.5));
+    // The wall clock answers a time and moves itself; advancing it does nothing.
+    let wall = WriteClock::Wall;
+    wall.advance(Duration::from_secs(60));
+    assert!(wall.now() <= Instant::now());
 }

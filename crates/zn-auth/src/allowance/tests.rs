@@ -455,3 +455,59 @@ fn with_only_ledgers_left_the_largest_holders_ledger_makes_room() {
     let s = a.stats();
     assert_eq!((a.entries(), s.ledgers, s.staff), (4, 3, 1));
 }
+
+#[test]
+fn with_the_bound_full_a_portal_flood_never_evicts_its_own_tenants_staff() {
+    let a = Allowance::new(AllowanceSettings {
+        principals: 12,
+        tenant_staff: 10,
+        tenant_portal: 10,
+        ..settings(60)
+    });
+    let now = Instant::now();
+    for user in 1..=4 {
+        assert_eq!(
+            a.take(V, Actor::User(user), Lane::Interactive, 1, now),
+            Ok(())
+        );
+    }
+    for user in 1..=5 {
+        assert_eq!(
+            a.take(T, Actor::User(user), Lane::Interactive, 1, now),
+            Ok(())
+        );
+    }
+    // Three portal accounts fill the bound with T above its share (8 of 6) and more staff than
+    // portal buckets; every account after them evicts one of T's portal buckets, never its staff.
+    for account in 0..1_000 {
+        assert_eq!(
+            a.take(T, Actor::Portal(account), Lane::Interactive, 1, now),
+            Ok(())
+        );
+    }
+    let stats = a.stats();
+    assert_eq!((stats.staff, stats.portal), (9, 3));
+    assert_eq!(
+        (stats.staff_evicted_clear, stats.staff_evicted_debt),
+        (0, 0)
+    );
+    assert_eq!(a.entries(), 12);
+    for (tenant, users) in [(T, 5), (V, 4)] {
+        for user in 1..=users {
+            let left = a.tokens(tenant, Actor::User(user), Lane::Interactive, now);
+            assert!((left - 59.0).abs() < 1e-9, "{left}");
+        }
+    }
+}
+
+#[test]
+fn a_time_read_before_a_later_one_never_moves_a_bucket_back() {
+    let a = Allowance::new(settings(60));
+    let early = Instant::now();
+    let late = early + Duration::from_secs(10);
+    assert_eq!(a.take(T, U, Lane::Interactive, 1, late), Ok(()));
+    // A settle whose time was read before the take's: charged, with no refill counted twice.
+    assert!(a.settle(T, U, Lane::Interactive, 5, early).abs() < 1e-9);
+    let left = a.tokens(T, U, Lane::Interactive, late);
+    assert!((left - 54.0).abs() < 1e-9, "{left}");
+}

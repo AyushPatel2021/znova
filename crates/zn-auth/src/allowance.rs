@@ -397,49 +397,58 @@ impl State {
             }
             let share = self.share(tenant);
             let own = self.count(tenant);
+            // The tenant itself when above its share, else the largest other holder above it: the
+            // walk stops at the first holder at or below the share, so it never visits them all.
             let victim = if own > share {
                 Some(tenant)
             } else {
                 self.holders
                     .iter()
                     .rev()
-                    .find(|(n, t)| *n > share && *t != tenant.0)
+                    .take_while(|(n, _)| *n > share)
+                    .find(|(_, t)| *t != tenant.0)
                     .map(|(_, t)| TenantId(*t))
             };
-            // Nobody above the share (every holder at it exactly): the tenant's own bucket first,
-            // else the largest holder that has a bucket.
+            // Nobody above the share with a bucket (every holder at it exactly): the tenant's own
+            // bucket first, else the largest holder's.
             let victim = victim
-                .filter(|v| self.tenants.get(v).and_then(Tenant::larger).is_some())
-                .or_else(|| {
-                    self.tenants
-                        .get(&tenant)
-                        .and_then(Tenant::larger)
-                        .map(|_| tenant)
-                })
-                .or_else(|| {
-                    self.holders
-                        .iter()
-                        .rev()
-                        .map(|(_, t)| TenantId(*t))
-                        .find(|t| self.tenants.get(t).and_then(Tenant::larger).is_some())
-                });
-            if let Some((v, larger)) =
-                victim.and_then(|v| Some((v, self.tenants.get(&v)?.larger()?)))
-            {
-                self.evict(v, larger, hasher, now);
+                .and_then(|v| Some((v, self.class_to_evict(v, tenant, class)?)))
+                .or_else(|| Some((tenant, self.class_to_evict(tenant, tenant, class)?)));
+            if let Some((v, from)) = victim {
+                self.evict(v, from, hasher, now);
+                continue;
+            }
+            let Some(&(_, largest)) = self.holders.iter().next_back() else {
+                return;
+            };
+            let largest = TenantId(largest);
+            if let Some(from) = self.class_to_evict(largest, tenant, class) {
+                self.evict(largest, from, hasher, now);
             } else {
-                // Only ledgers are left (each refills within a period): the largest holder's
-                // ledger goes, so admission still never refuses for room.
-                let Some(&(_, v)) = self.holders.iter().next_back() else {
-                    return;
-                };
-                self.change(TenantId(v), |t| {
+                // The largest holder holds only ledgers (each refills within a period): one goes,
+                // so admission still never refuses for room.
+                self.change(largest, |t| {
                     if t.portal.ledger.take().is_none() {
                         t.staff.ledger = None;
                     }
                 });
             }
         }
+    }
+
+    /// The class of `victim`'s to evict a bucket from for a new bucket of `tenant`'s `class`: the
+    /// requested class first when the victim is the tenant itself (a portal account never evicts its
+    /// tenant's staff while portal buckets are left), else the larger class; `None` without a bucket.
+    fn class_to_evict(&self, victim: TenantId, tenant: TenantId, class: Class) -> Option<Class> {
+        let t = self.tenants.get(&victim)?;
+        let held = |c: Class| match c {
+            Class::Staff => !t.staff.buckets.is_empty(),
+            Class::Portal => !t.portal.buckets.is_empty(),
+        };
+        if victim == tenant && held(class) {
+            return Some(class);
+        }
+        t.larger()
     }
 
     /// Drops up to [`EXPIRE_PER_CALL`] refilled buckets from the front of `tenant`'s `class`, and its
@@ -521,9 +530,11 @@ impl State {
         let used = self.tick();
         self.change(tenant, |t| {
             let map = t.map(class);
+            // `now` was read before the lock: never move a bucket's time backwards.
+            let at = map.buckets.get(&key).map_or(now, |old| now.max(old.at));
             let slot = Slot {
                 balance: tokens,
-                at: now,
+                at,
                 burst,
                 used,
             };

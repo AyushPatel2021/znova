@@ -23678,13 +23678,15 @@ measurement asks for one).
   tenants apart; within a tenant each principal has a write allowance, so no one user, key or script takes its
   tenant's writers, and big writes pay by their rows. One call, `writes::take(tenant, actor, lane, cost)`
   (zn-server `writes.rs`, over `zn_auth::allowance::Allowance`), bills every channel, and `Writer::new` takes its
-  meter, so nothing writes records unbilled (`Bill::exempt` only in a tested list of files: the operator's
-  in-process requests, a schedule's own role runs, framework work). The actor is the user; a key of the `api`
+  meter, which only a bill makes (no `Default`, no public constructor), so nothing writes records unbilled
+  (`Bill::exempt` only in a tested list of files: a tool's in-process requests for an operator and the tenant
+  bootstrap's, a schedule's own role runs, framework work; an in-process request with a user's session,
+  `Local::with_auth`, is billed under the channel `local`). The actor is the user; a key of the `api`
   channel bills its own allowance at its `per_minute` (7.9); `mcp` keys and every AI path bill their user (rule
   10); a portal account its own (7.23). Two lanes: requests and tool calls take one token each
   (`ZN_WRITES_PER_MINUTE`, 1,200), and job pages bill their starter's job lane (`ZN_WRITE_JOB_PER_MINUTE`, 6,000),
   reserving a page's whole known cost first (one token and `ZN_LOCK_CAP` rows, 101 by default, given back as far
-  as unspent) and waiting with `later` when it is empty, so background work never spends a person's interactive
+  as unspent) and waiting when it is empty (once a plain handler can put its job back for later, #703), so background work never spends a person's interactive
   tokens. Every row a statement answers, reserved before it is sent and replaced by its answer, costs
   `1 / ZN_WRITE_ROWS_PER_TOKEN` (100) more, settled when the bill drops (a cut request is charged its reserves, a
   statement that failed its reserve, rows answered and rolled back stay charged); debt goes down to one burst,
@@ -23704,8 +23706,11 @@ measurement asks for one).
   - *Memory.* Buckets in memory per process: staff and portal maps per tenant (`ZN_WRITE_TENANT_STAFF`,
     `ZN_WRITE_TENANT_PORTAL`, 10,000 each) under `ZN_WRITE_PRINCIPALS` (100,000, buckets and ledgers together). A
     class at its cap evicts its own least recently used bucket; with the bound full a tenant above its fair share
-    (the bound over the tenants holding entries, within both caps) evicts its own, and one at or below it evicts
-    from the largest holder (an ordered `(count, tenant)` set, O(log tenants)). An evicted bucket's debt moves to
+    (the bound over the tenants holding entries, within both caps) evicts its own, from the class it asks for
+    first and from the other only when that holds no bucket (a portal flood never evicts its tenant's staff while
+    portal buckets are left), and one at or below it evicts from the largest holder above the share (an ordered
+    `(count, tenant)` set, walked only while above the share), else its own, else the largest holder's bucket or,
+    holding only ledgers, its ledger. An evicted bucket's debt moves to
     one of 16 slots of its tenant's and class's ledger (a keyed hash), which refills like a bucket and lowers a new
     bucket's start, so churning new principals sheds no debt; so nothing is refused for room and no tenant can
     refuse another's principals. Buckets refilled whole are dropped a few per call, and a map that shrank to a
@@ -23716,13 +23721,15 @@ measurement asks for one).
     `ZN_WRITE_JOB_PER_MINUTE` below a job page's cost (`1 + ZN_LOCK_CAP / ZN_WRITE_ROWS_PER_TOKEN`) is refused at
     start (`ZN-H430`), since such a page could never run.
   - *As built.* The job lane's take is `writes::page`; no job writes records as a user yet (module schedules run as
-    their role), so the release with `later` is wired with the first user-run kind that writes records (import,
-    3.1; bulk proposals, 7.19), whose handler then answers the wait. MCP and chat call `take` in 7.19's pull
+    their role), so the release is wired with the first user-run kind that writes records (import, 3.1; bulk
+    proposals, 7.19), whose handler then answers the wait through the later outcome of #703. MCP and chat call `take` in 7.19's pull
     requests, portal accounts in 7.23's.
   - *Measured*: `zn_write_allowance_total{channel,lane,outcome}`, `zn_write_allowance_rows_total`,
     `zn_write_allowance_unbilled_rows_total`, `zn_write_allowance_principals{class}` (`staff`, `portal`, `ledger`)
     and `zn_write_allowance_evicted_total{class,debt}`; no tenant label and no audit record. Every path adds no
-    statement (the round-trip budgets are unchanged).
+    statement (the round-trip budgets are unchanged). Every take and settle passes one lock of the process: a
+    bench with a measured baseline follows (#707). Tests run on a hand-moved clock (`WriteClock::manual`, the
+    feature `test-clock`, set only by zn-server's dev-dependency on itself), so no test bounds wall time.
 - **Per tenant without tenant labels** (lead, 2026-12-17, autopilot; system review SV-12(a)). Rule 20 asks for
   numbers per endpoint and per tenant; metric series carry the route and never a tenant id, so the series count
   does not grow with tenants. The per-tenant view comes from the request lines (each carries its tenant id and

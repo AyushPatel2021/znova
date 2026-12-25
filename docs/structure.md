@@ -92,6 +92,12 @@ znova/
                                   as a fixed principal or behind the auth layer, no axum types in
                                   its surface; `logging`: the binaries' stderr logs (`zn-server`,
                                   `zn`), the only `tracing-subscriber` setup;
+                                  `writes`: writes per principal (decisions 8 "Writes per
+                                  principal"): a class for every route, the layer that takes a
+                                  token before a write's handler (`429 ZN-H443`), the bill and its
+                                  row meter settled on drop, the job lane's page, the
+                                  `ZN_WRITE*` settings and the `test-clock` feature's hand-moved
+                                  clock; `writes/tests.rs`, `tests/write_allowance.rs`;
                                   the job worker (`jobs`: the framework sweep and module schedules, a
                                   page at a time as their role through `records::schedule`, `ZN_JOBS`);
                                   no data caps on reads (decisions 3): pages cut to the answer
@@ -451,7 +457,10 @@ znova/
                                   principal cache (`cache.rs`: a shard per tenant, byte budgets, the
                                   shared `Signed` principal and grants, one refresh in flight per
                                   token; unit tests in `cache/tests.rs`), the hash pool's per-tenant share on
-                                  `zn-fair` (`password.rs`; `tests/fairness.rs`); later passkeys,
+                                  `zn-fair` (`password.rs`; `tests/fairness.rs`), the write
+                                  allowances (`allowance.rs`: token buckets per principal and
+                                  lane, staff and portal maps per tenant under one bound with a
+                                  debt ledger; `allowance/tests.rs`, `tests/allowance_memory.rs`); later passkeys,
                                   OAuth 2.1 server, API keys
     zn-secret/                  ● stored secrets (decisions 7.6): `checked` (the one checked open of a
                                   file holding a secret: regular file or a link to one, a nonblocking
@@ -1566,8 +1575,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
   12 (`TcpStream::connect`, `lookup_host`, `to_socket_addrs`, `TcpSocket`, `UdpSocket`, `hyper::client`,
   `hyper_util::client` and `reqwest` only in `crates/zn-egress`, scanned the same way), and test-only
-  switches (zn-sql's `admin` and `meter` features, zn-install's `test-clock` and zn-jobs' `test-pass` (the
-  one-visit `Worker::pass`, decisions 2.3 "Admission") only in dev-dependencies
+  switches (zn-sql's `admin` and `meter` features, zn-install's `test-clock`, zn-jobs' `test-pass` (the
+  one-visit `Worker::pass`, decisions 2.3 "Admission") and zn-server's `test-clock` (the write allowances'
+  hand-moved clock) only in dev-dependencies
   or through zn-testkit, never
   in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency), and connection
   limits (outside tests, `src/` of every crate but zn-testkit: no path to `DbConfig::new`,

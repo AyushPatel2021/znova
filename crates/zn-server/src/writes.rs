@@ -13,10 +13,11 @@
 //!   stays charged at its reserve; rows answered and then rolled back are charged. When the bill
 //!   drops it charges `floor(rows / ZN_WRITE_ROWS_PER_TOKEN)` more, never refusing: the bucket goes
 //!   down to minus one burst, and the rows past that floor are counted as unbilled.
-//! - **Type gate.** `Writer::new` takes a `&Meter`, and a meter comes only from a bill, so nothing
-//!   writes records unbilled; [`Bill::exempt`] stands only in the files [`EXEMPT_FILES`] lists (the
-//!   operator's in-process requests, a schedule's own role runs, framework work), which a test
-//!   checks.
+//! - **Type gate.** `Writer::new` takes a `&Meter`, and a meter comes only from a bill (no
+//!   `Default`, no public constructor), so nothing writes records unbilled; [`Bill::exempt`] stands
+//!   only in the files [`EXEMPT_FILES`] lists (a tool's in-process requests for an operator and the
+//!   bootstrap's, a schedule's own role runs, framework work), which a test checks along with every
+//!   other way to build a meter.
 //! - **Lanes.** Requests take the interactive lane (`ZN_WRITES_PER_MINUTE`); a job page takes its
 //!   starter's job lane ([`page`], `ZN_WRITE_JOB_PER_MINUTE`), reserving its whole known cost first
 //!   (one token and `ZN_LOCK_CAP` rows) and giving back what it did not spend, so background work
@@ -88,7 +89,8 @@ impl WriteSettings {
 pub enum Channel {
     /// A request over HTTP.
     Api,
-    /// An in-process request of a tool (`crate::local`).
+    /// An in-process request with a user's session (`crate::local::Local::with_auth`); a tool's
+    /// requests for an operator and the bootstrap's are exempt and not counted.
     Local,
     /// A job page.
     Job,
@@ -143,6 +145,7 @@ pub struct Writes {
 struct Inner {
     allowance: Allowance,
     settings: WriteSettings,
+    clock: WriteClock,
     takes: [[[AtomicU64; 2]; 2]; 3],
     rows: AtomicU64,
     unbilled_rows: AtomicU64,
@@ -178,13 +181,18 @@ impl From<Refused> for ApiError {
 }
 
 impl Writes {
-    /// The allowances of `settings`.
+    /// The allowances of `settings`, on the monotonic clock.
     #[must_use]
     pub fn new(settings: WriteSettings) -> Self {
+        Self::on(settings, WriteClock::Wall)
+    }
+
+    fn on(settings: WriteSettings, clock: WriteClock) -> Self {
         Self {
             inner: Arc::new(Inner {
                 allowance: Allowance::new(settings.allowance),
                 settings,
+                clock,
                 takes: Default::default(),
                 rows: AtomicU64::new(0),
                 unbilled_rows: AtomicU64::new(0),
@@ -212,7 +220,7 @@ impl Writes {
         cost: u32,
         channel: Channel,
     ) -> Result<Bill, Refused> {
-        self.take_at(tenant, actor, lane, cost, channel, Instant::now())
+        self.take_at(tenant, actor, lane, cost, channel, self.inner.clock.now())
     }
 
     fn take_at(
@@ -232,7 +240,7 @@ impl Writes {
         // The admission token is spent; a page's reserve beyond it pays for rows.
         let prepaid = i64::from(cost.max(1) - 1);
         Ok(Bill {
-            meter: MeterRef(Arc::new(Meter::default())),
+            meter: MeterRef(Arc::new(Meter::new())),
             owed: Some(Owed {
                 writes: self.clone(),
                 tenant,
@@ -260,7 +268,7 @@ impl Writes {
     pub fn tokens(&self, tenant: TenantId, actor: Actor, lane: Lane) -> f64 {
         self.inner
             .allowance
-            .tokens(tenant, actor, lane, Instant::now())
+            .tokens(tenant, actor, lane, self.inner.clock.now())
     }
 
     /// What the allowance did since start and holds now.
@@ -332,7 +340,10 @@ pub fn page(state: &AppState, tenant: TenantId, actor: Actor) -> Result<Bill, Re
 
 /// The rows one bill's work wrote: answered rows and the reserves of statements not answered.
 /// Atomics, so the [`MeterRef`] a handler holds counts without a lock.
-#[derive(Debug, Default)]
+///
+/// Only a [`Bill`] makes one (no `Default`, no public constructor), so `Writer::new`, which takes a
+/// `&Meter`, never writes outside a bill; a test scans the sources for any other way to build one.
+#[derive(Debug)]
 pub struct Meter {
     answered: AtomicU64,
     reserved: AtomicU64,
@@ -344,6 +355,14 @@ pub struct Meter {
 pub struct Reserved(u64);
 
 impl Meter {
+    /// An empty meter: only [`Bill`]'s constructors call it.
+    fn new() -> Self {
+        Self {
+            answered: AtomicU64::new(0),
+            reserved: AtomicU64::new(0),
+        }
+    }
+
     /// Reserves `rows` for a statement about to be sent.
     pub fn reserve(&self, rows: usize) -> Reserved {
         let rows = u64::try_from(rows).unwrap_or(u64::MAX);
@@ -406,7 +425,8 @@ impl<S: Send + Sync> FromRequestParts<S> for MeterRef {
 /// Why a bill is not charged ([`Bill::exempt`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Exempt {
-    /// An operator's in-process request (`crate::local`; no HTTP request carries the channel).
+    /// A tool's in-process request for an operator, or the tenant bootstrap's (`crate::local`; no
+    /// HTTP request carries either mark).
     Operator,
     /// A module schedule's page run as its own role, by no person.
     RoleRun,
@@ -449,7 +469,7 @@ impl Bill {
     pub fn exempt(reason: Exempt) -> Self {
         let _ = reason;
         Self {
-            meter: MeterRef(Arc::new(Meter::default())),
+            meter: MeterRef(Arc::new(Meter::new())),
             owed: None,
         }
     }
@@ -465,7 +485,8 @@ impl Drop for Bill {
     fn drop(&mut self) {
         if let Some(owed) = self.owed.take() {
             let rows = self.meter.rows();
-            owed.writes.settle(&owed, rows, Instant::now());
+            let now = owed.writes.inner.clock.now();
+            owed.writes.settle(&owed, rows, now);
         }
     }
 }
@@ -560,7 +581,8 @@ pub fn class(method: &Method, path: &str) -> Option<RouteClass> {
 /// Route middleware behind the auth layer and inside the request slots: a `write` or `per_call`
 /// route takes a token of the signed-in user's interactive lane before its handler reads anything
 /// (`429 ZN-H443` otherwise), puts the bill's [`MeterRef`] into the request, and settles the bill
-/// once the handler answered (or was dropped). An operator's in-process request is exempt. A
+/// once the handler answered (or was dropped). A tool's in-process request for an operator or the
+/// bootstrap's is exempt; one with a user's session is billed under the channel `local`. A
 /// request without a principal goes on unbilled: its handler answers `401`. A route with no class
 /// is a framework bug, refused with `500`.
 pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -583,14 +605,19 @@ async fn billed(writes: &Writes, mut req: Request, next: Next) -> Response {
         req.extensions().get::<zn_obs::Channel>(),
         Some(zn_obs::Channel::Local)
     );
-    let bill = if local {
+    // Only a tool acting for an operator, or the bootstrap acting as a user not made yet, is
+    // exempt; an in-process request with a user's session is billed like any other.
+    let operated = req.extensions().get::<crate::caller::Operator>().is_some()
+        || req.extensions().get::<Bootstrap>().is_some();
+    let bill = if local && operated {
         Bill::exempt(Exempt::Operator)
     } else {
         let Some(principal) = req.extensions().get::<Arc<Principal>>().cloned() else {
             return next.run(req).await;
         };
         let actor = Actor::User(principal.user);
-        match writes.take(principal.tenant, actor, Lane::Interactive, 1, Channel::Api) {
+        let channel = if local { Channel::Local } else { Channel::Api };
+        match writes.take(principal.tenant, actor, Lane::Interactive, 1, channel) {
             Ok(bill) => bill,
             Err(refused) => return ApiError::from(refused).into_response(),
         }
@@ -599,6 +626,70 @@ async fn billed(writes: &Writes, mut req: Request, next: Next) -> Response {
     let answer = next.run(req).await;
     drop(bill);
     answer
+}
+
+// ── The clock and the bootstrap mark | docs/decisions.md 8 "Writes per principal" ──
+
+/// What reads the time for the allowances: the monotonic clock, or, in tests only (this module's
+/// own and the feature `test-clock`, which only zn-server's dev-dependency on itself enables), a
+/// clock a test moves by hand, so no test bounds elapsed wall time.
+#[derive(Debug, Clone)]
+pub enum WriteClock {
+    /// The monotonic clock, as every build without the feature.
+    Wall,
+    /// A test's clock: the instant it holds, moved only by [`WriteClock::advance`].
+    #[cfg(any(test, feature = "test-clock"))]
+    Manual(Arc<std::sync::Mutex<Instant>>),
+}
+
+impl WriteClock {
+    fn now(&self) -> Instant {
+        match self {
+            Self::Wall => Instant::now(),
+            #[cfg(any(test, feature = "test-clock"))]
+            Self::Manual(at) => *at.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-clock"))]
+impl WriteClock {
+    /// A hand-moved clock standing at the time of the call.
+    #[must_use]
+    pub fn manual() -> Self {
+        Self::Manual(Arc::new(std::sync::Mutex::new(Instant::now())))
+    }
+
+    /// Moves a manual clock `by` forward; the wall clock moves itself.
+    pub fn advance(&self, by: Duration) {
+        if let Self::Manual(at) = self {
+            let mut at = at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *at += by;
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-clock"))]
+impl Writes {
+    /// [`Writes::new`] on `clock`, for tests.
+    #[must_use]
+    pub fn with_clock(settings: WriteSettings, clock: WriteClock) -> Self {
+        Self::on(settings, clock)
+    }
+}
+
+/// A request extension only [`crate::local::Local::as_principal`] inserts: the bootstrap that acts
+/// as the administrator it is creating, before that user exists, is exempt like an operator. No
+/// HTTP request carries an extension, and a test keeps its constructor to `src/local.rs`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Bootstrap(());
+
+impl Bootstrap {
+    /// The mark; only `src/local.rs` calls it.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self(())
+    }
 }
 
 #[cfg(test)]

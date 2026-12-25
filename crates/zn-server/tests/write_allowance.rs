@@ -15,12 +15,13 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::from_fn;
 use common::{ACME, BETA, OTHER, Result, Server, USER, test_principal};
 use serde_json::{Value as Json, json};
-use zn_server::writes::{Actor, AllowanceSettings, Lane, WriteSettings, Writes};
+use zn_server::writes::{Actor, AllowanceSettings, Lane, WriteClock, WriteSettings, Writes};
 
 const ITEMS: &str = "/api/v1/models/demo:item/records";
 
-/// `per_minute` interactive writes a minute and `rows` rows a token, set before the first request.
-fn allow(s: &Server, per_minute: u32, rows: u32) -> Result {
+/// `per_minute` interactive writes a minute and `rows` rows a token, set before the first request, on
+/// a clock that moves only when the test moves it (returned): every level and wait is exact.
+fn allow(s: &Server, per_minute: u32, rows: u32) -> Result<WriteClock> {
     let settings = WriteSettings {
         allowance: AllowanceSettings {
             per_minute,
@@ -29,11 +30,13 @@ fn allow(s: &Server, per_minute: u32, rows: u32) -> Result {
         rows_per_unit: rows,
         ..WriteSettings::default()
     };
-    s.state.set_writes(Writes::new(settings));
+    let clock = WriteClock::manual();
+    s.state
+        .set_writes(Writes::with_clock(settings, clock.clone()));
     if s.state.writes().settings() != settings {
         return Err("the write allowances were fixed before the test set them".into());
     }
-    Ok(())
+    Ok(clock)
 }
 
 /// User 7's interactive tokens in `tenant`.
@@ -151,7 +154,8 @@ fn one_past_the_allowance_every_target_is_refused_alike_and_others_go_on() -> Re
             );
             assert!(!json.to_string().contains(canary), "{json}");
             let retry = retry_after(&h).ok_or("no Retry-After")?;
-            assert!((1..=20).contains(&retry), "{retry}");
+            // Three a minute, the lane empty: the next token in 20 s.
+            assert_eq!(retry, 20);
             answers.push((
                 json["code"].clone(),
                 json["message"].clone(),
@@ -189,10 +193,9 @@ fn a_writes_rows_are_charged_after_it_answered() -> Result {
         let (status, _, json) =
             call(&s, Method::POST, ACME, ITEMS, USER, None, Some(&body)).await?;
         assert_eq!(status, StatusCode::CREATED, "{json}");
-        // One token for the request and two for 250 rows (the item and its notes): 57 of 60, give
-        // or take the refill since.
+        // One token for the request and two for 250 rows (the item and its notes): 57 of 60.
         let left = tokens(&s, s.acme);
-        assert!((57.0..58.5).contains(&left), "{left}");
+        assert!((left - 57.0).abs() < 1e-9, "{left}");
         let seen = s.state.writes().stats();
         assert_eq!(seen.rows, 250);
         assert_eq!(seen.takes[0][0], [1, 0]);
@@ -238,7 +241,7 @@ fn a_held_tenant_and_a_request_refused_a_slot_spend_nothing() -> Result {
         drop(slot);
         let seen = s.state.writes().stats();
         assert_eq!(seen.takes, [[[0; 2]; 2]; 3], "neither took a token");
-        assert!(tokens(&s, s.acme) >= 5.0);
+        assert!((tokens(&s, s.acme) - 5.0).abs() < 1e-9);
         let (status, _) = create(&s, ACME, USER, "Served").await?;
         assert_eq!(status, StatusCode::CREATED);
         Ok(())
@@ -269,7 +272,7 @@ fn a_refused_keyed_write_claims_nothing() -> Result {
             (status, code(&json)),
             (StatusCode::TOO_MANY_REQUESTS, "ZN-H443")
         );
-        assert!(retry_after(&h).is_some_and(|r| (1..=60).contains(&r)));
+        assert_eq!(retry_after(&h), Some(60));
         s.owner(
             "DO $$ BEGIN IF EXISTS (SELECT 1 FROM zn_request_key) THEN \
              RAISE EXCEPTION 'a refused write claimed its key'; END IF; END $$",
@@ -284,7 +287,7 @@ fn after_a_lost_commit_the_retry_meets_the_allowance_then_replays() -> Result {
     zn_sql::block_on(async {
         let mut s = Server::new().await?;
         // A token a second, one per row: the lost create's 63 rows leave the bucket in debt.
-        allow(&s, 60, 1)?;
+        let clock = allow(&s, 60, 1)?;
         // A 1 s request deadline; the item table's commit takes 2 s (a deferred trigger sleeps).
         s.app = zn_server::app(s.state.clone(), Duration::from_secs(1), 64 * 1024, |r| {
             r.layer(from_fn(test_principal))
@@ -330,7 +333,15 @@ fn after_a_lost_commit_the_retry_meets_the_allowance_then_replays() -> Result {
         );
         let wait = retry_after(&h).ok_or("no Retry-After")?;
         assert!((1..=5).contains(&wait), "{wait}");
-        tokio::time::sleep(Duration::from_secs(wait)).await;
+        // Still refused one second short of the wait, served after it.
+        clock.advance(Duration::from_secs(wait - 1));
+        let (status, _, json) = call(&s, Method::POST, ACME, ITEMS, USER, key, Some(&body)).await?;
+        assert_eq!(
+            (status, code(&json)),
+            (StatusCode::TOO_MANY_REQUESTS, "ZN-H443"),
+            "{json}"
+        );
+        clock.advance(Duration::from_secs(1));
         let (status, _, json) = call(&s, Method::POST, ACME, ITEMS, USER, key, Some(&body)).await?;
         // It replays when the first attempt committed and claims afresh when it did not: either
         // way exactly one record.
@@ -366,9 +377,9 @@ fn password_sets_and_an_operators_requests_are_not_counted() -> Result {
             create(&s, ACME, USER, "Refused").await?.0,
             StatusCode::TOO_MANY_REQUESTS
         );
-        // A password set has an allowance of its own: whatever it answers here, never `429 ZN-H443`.
+        // A password set has an allowance of its own: with the lane empty it still reaches its handler.
         let phrase = ["a long", "enough", "phrase"].join(" ");
-        let (_, _, json) = call(
+        let (status, _, json) = call(
             &s,
             Method::POST,
             ACME,
@@ -378,7 +389,12 @@ fn password_sets_and_an_operators_requests_are_not_counted() -> Result {
             Some(&json!({ "password": phrase })),
         )
         .await?;
-        assert_ne!(code(&json), "ZN-H443", "{json}");
+        // Its handler ran and answered for the model (no password on `demo:item`), past the layer.
+        assert_eq!(
+            (status, code(&json)),
+            (StatusCode::NOT_FOUND, "ZN-H425"),
+            "{json}"
+        );
         // An operator's in-process requests charge nobody.
         let principal = zn_auth::Principal {
             tenant: s.acme,
@@ -399,10 +415,10 @@ fn password_sets_and_an_operators_requests_are_not_counted() -> Result {
                 .await?;
             assert_eq!(answer.status, 201, "{}", answer.text);
         }
-        let stats = s.state.writes().stats();
+        let seen = s.state.writes().stats();
         // Two takes of the API channel (one refused), none of the local one.
-        assert_eq!(stats.takes[0][0], [1, 1]);
-        assert_eq!(stats.takes[1], [[0; 2]; 2]);
+        assert_eq!(seen.takes[0][0], [1, 1]);
+        assert_eq!(seen.takes[1], [[0; 2]; 2]);
         Ok(())
     })?
 }
