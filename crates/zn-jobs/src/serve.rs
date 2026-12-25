@@ -19,11 +19,12 @@
 //! - **Schedule state is written where it is born** (the install executor, for a new tenant and for a
 //!   module installed or upgraded: `zn_sql::queue::schedule_state`), so a tenant whose schedule has
 //!   no firing yet is due by the listing's index too; the loop never walks every tenant.
-//! - **Shutdown** (F3): no new lease; running jobs get the grace, then are cut and each released at
-//!   once in a fresh transaction, so they run again without waiting for their leases. Effect jobs
+//! - **Shutdown** (F3): no new lease; running jobs get the grace, then are cut and given back at
+//!   once by their lease tokens, the attempt not counted, in one write per tenant under one visit
+//!   bound (#663), so they run again without waiting for their leases. Effect jobs
 //!   still running after the grace are told to stop: each records what finished (bounded by
 //!   [`crate::effect::RECORD_TRIES`] tries of the visit bound), and only those still running after
-//!   that are cut and released like plain jobs.
+//!   that are cut and given back like plain jobs.
 //! - **Effect jobs** run on effect slots ([`crate::Config::effects`], a share per tenant), never on
 //!   a writer slot while they perform: a visit takes the tenant's free effect slots after its tick,
 //!   as many as its ready jobs (and the jobs the tick enqueued), and leases effect kinds on them.
@@ -349,7 +350,7 @@ impl Worker {
 
     /// Stops: no new lease, the grace for every running job, then plain jobs cut (freeing their
     /// writer slots for the effects' records), effects told to stop and record, and every job
-    /// still listed released.
+    /// still listed given back ([`Worker::release_cuts`]).
     async fn stop(&self, mut running: Running) {
         self.inner.stopping.store(true, Ordering::Release);
         let grace = tokio::time::Instant::now() + self.inner.config.grace;
@@ -372,9 +373,9 @@ impl Worker {
             }
         }
         self.stop_effects(&mut running).await;
-        for (tenant, row) in running.jobs.values() {
-            self.release_cut(*tenant, row).await;
-        }
+        // Every job still listed, given back in one write per tenant under one bound (#663).
+        self.release_cuts(running.jobs.into_values().collect())
+            .await;
     }
 
     /// Effect jobs still running after the grace are told to stop: each records what finished (a

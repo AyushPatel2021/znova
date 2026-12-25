@@ -388,7 +388,7 @@ znova/
                                   (`sweep.rs`: `SweepConfig`, `Swept`, `sweep_parts`, `purge_page`); all SQL in `zn_sql::queue`; job slots on `zn-fair`
                                   (one per writer, a share per tenant), the continuous loop in
                                   `serve.rs` (`Due` listing, round robin, visit bounds, jobs cut at
-                                  shutdown released), spread firings (`tick_spread`, `offset`), the
+                                  shutdown given back by token, one write per tenant), spread firings (`tick_spread`, `offset`), the
                                   lease index migration `jobs-0002-lease`, the purge's index
                                   migration `jobs-0003-purge`; effect jobs (`handler.rs`
                                   `EffectHandler`, `Finish`, `Callers`; `effect.rs` the three-phase

@@ -297,15 +297,14 @@ fn row_of(job: &NewJob) -> Enqueue {
     }
 }
 
-/// [`enqueue`] for every job of `jobs` in one statement (the tick's firings); the ids of those added,
-/// ascending. Nothing is sent when one of them is refused.
+/// Every job of `jobs` checked as [`enqueue`] checks one and made a queue row (the tick's firings,
+/// sent in one statement, [`queue::firings_item`]); nothing when one of them is refused.
 ///
 /// # Errors
 /// `ZN-J707` for any job whose kind and principal do not match; `ZN-J712`, `ZN-J730` for one over a
-/// size limit; `ZN-J701`.
-pub(crate) async fn enqueue_all(tx: &Tx, jobs: &[NewJob]) -> Result<Vec<i64>, JobsError> {
-    let rows = jobs.iter().map(queue_row).collect::<Result<Vec<_>, _>>()?;
-    Ok(queue::enqueue_all(tx, &rows).await?)
+/// size limit.
+pub(crate) fn queue_rows(jobs: &[NewJob]) -> Result<Vec<Enqueue>, JobsError> {
+    jobs.iter().map(queue_row).collect()
 }
 
 // ── Caller-carrying framework kinds (mail M0-C1) ──

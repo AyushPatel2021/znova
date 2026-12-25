@@ -1,9 +1,9 @@
 //! The prepared job lease against Postgres 18, as `zn_app` (docs/decisions.md 2.3 "Leases",
 //! *Prepared lease*, #661; rules 17 and 20): with one writer, every visit's lease after the first
 //! binds the statement the first one prepared, so N visits send their statements as before and one
-//! prepare in all; a mixed wave, a later wave and a wave that also commits run it unnamed; a result type changed under the
-//! prepared statement (`0A000`) makes the opening wave resend itself once, and the lease answers.
-//! Counted with the meter and the pool's wave counters, never timed.
+//! prepare in all; a mixed wave, a later wave and a wave that also commits run it unnamed; a result
+//! type changed under the prepared statement (`0A000`) makes the opening wave resend itself once,
+//! and the lease answers. Counted with the meter and the pool's wave counters, never timed.
 mod common;
 
 use std::error::Error;

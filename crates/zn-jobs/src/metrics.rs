@@ -72,7 +72,7 @@ const JOBS: Family = Family {
            backoff; buried: failed for good or could not run, dead; lease_lost: the lease was no \
            longer this worker's, its work rolled back; abandoned: a panic or a queue write that \
            failed, left to its lease; later: an effect job waiting without spending an attempt; \
-           cut: stopped at shutdown after the grace and released).",
+           cut: stopped at shutdown after the grace and given back).",
 };
 const RETRIES: Family = Family {
     name: "zn_job_retries_total",

@@ -566,7 +566,8 @@ impl Worker {
             return Ok(Visit::timed_out(ticked, tick_error, started));
         };
         let (tx, leased) = found?;
-        tx.commit().await?;
+        self.settle_lease(tenant, tx.commit().await, &leased)
+            .await?;
         let queue::Leases {
             expired,
             unhandled,
@@ -792,38 +793,61 @@ impl Worker {
         })
     }
 
-    /// Releases a job cut at shutdown, in a fresh transaction with no wait: `ready` again at once
-    /// while attempts remain, else `dead` (as if its lease had run out). Its lease token makes this
-    /// safe even if the job's own transaction is still ending. A failure is logged (`ZN-J710`) and
-    /// the job runs again once its lease ends.
-    pub(crate) async fn release_cut(&self, tenant: TenantId, row: &Leased) {
+    /// Gives back the jobs cut at shutdown, each `ready` again at once with the attempt its lease
+    /// counted not counted, whatever attempt it was on (#663: a cut is no failure, so a job longer
+    /// than the grace never dies of rolling deploys; a crash never comes here, so a job that crashes
+    /// its worker still spends its attempts). One write per tenant over its jobs' ids and lease
+    /// tokens, the tenants' writes side by side in this task under one visit bound, so the stop is
+    /// bounded however slow the database is. The tokens make it safe even if a job's own transaction
+    /// is still ending. A write that fails or does not answer in time is logged (`ZN-J710`), and its
+    /// jobs run again once their leases end. Answers how many jobs were not given back, and why.
+    pub(crate) async fn release_cuts(&self, cut: Vec<(TenantId, Leased)>) -> CutsLeft {
+        let metrics = &self.inner.metrics;
+        let mut by_tenant: HashMap<TenantId, Vec<Leased>> = HashMap::new();
+        for (tenant, row) in cut {
+            metrics.cut(metrics.kind(&row.kind));
+            by_tenant.entry(tenant).or_default().push(row);
+        }
         let message = format!(
-            "{}: the job was stopped at shutdown and released",
+            "{}: the job was stopped at shutdown and given back",
             code::TIMED_OUT
         );
-        let how = if row.attempts < row.max_attempts {
-            Release::Retry {
-                delay_secs: 0,
-                error: &message,
-            }
-        } else {
-            Release::Bury { error: &message }
-        };
-        let metrics = &self.inner.metrics;
-        metrics.cut(metrics.kind(&row.kind));
-        let released = self.release_write(tenant, row, &how);
-        match tokio::time::timeout(self.inner.config.visit, released).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(code = code::RELEASE_AT_SHUTDOWN, job = row.id, error = %e, "a job cut at shutdown runs again when its lease ends");
-            }
-            Err(_) => {
-                tracing::warn!(
-                    code = code::RELEASE_AT_SHUTDOWN,
-                    job = row.id,
-                    "releasing a job cut at shutdown timed out; it runs again when its lease ends"
-                );
-            }
+        let total: usize = by_tenant.values().map(Vec::len).sum();
+        let settled = std::sync::atomic::AtomicUsize::new(0);
+        let given = std::sync::atomic::AtomicUsize::new(0);
+        let writes: Vec<GiveBack<'_>> = by_tenant
+            .iter()
+            .map(|(&tenant, rows)| {
+                let (message, settled, given) = (&message, &settled, &given);
+                Box::pin(async move {
+                    match self.give_back(tenant, rows, Some(message)).await {
+                        Ok(_) => {
+                            given.fetch_add(rows.len(), Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            tracing::warn!(code = code::RELEASE_AT_SHUTDOWN, tenant = tenant.0, jobs = rows.len(), error = %e, "jobs cut at shutdown run again when their leases end");
+                        }
+                    }
+                    settled.fetch_add(rows.len(), Ordering::Relaxed);
+                }) as GiveBack<'_>
+            })
+            .collect();
+        let bound = self.inner.config.visit;
+        if tokio::time::timeout(bound, side_by_side(writes))
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                code = code::RELEASE_AT_SHUTDOWN,
+                jobs = total.saturating_sub(settled.load(Ordering::Relaxed)),
+                bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+                "giving back jobs cut at shutdown timed out; they run again when their leases end"
+            );
+        }
+        let (settled, given) = (settled.into_inner(), given.into_inner());
+        CutsLeft {
+            failed: settled.saturating_sub(given),
+            late: total.saturating_sub(settled),
         }
     }
 
@@ -1534,3 +1558,109 @@ mod tests {
         assert!(!lost_lease(&failed(Some(2), Verdict::Version), 2));
     }
 }
+
+// ── leased jobs given back by their tokens | shutdown and lost commits (#663) ──
+
+/// The jobs cut at shutdown that [`Worker::release_cuts`] could not give back: they run again once
+/// their leases end.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CutsLeft {
+    /// Those whose tenant's write failed.
+    pub(crate) failed: usize,
+    /// Those whose tenant's write did not answer within the visit bound.
+    pub(crate) late: usize,
+}
+
+/// One tenant's give-back write, polled in the caller's task ([`side_by_side`]).
+type GiveBack<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// Runs `writes` concurrently in the calling task, so whatever measures the caller's statements
+/// counts theirs too, and a bound around this call drops every write still waiting.
+async fn side_by_side(writes: Vec<GiveBack<'_>>) {
+    let mut running: Vec<Option<GiveBack<'_>>> = writes.into_iter().map(Some).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for slot in &mut running {
+            if let Some(write) = slot {
+                if write.as_mut().poll(cx).is_ready() {
+                    *slot = None;
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+}
+
+impl Worker {
+    /// Gives `rows` of `tenant` back by their lease tokens in one transaction of its own (`BEGIN`,
+    /// the statement and `COMMIT` in one round trip, [`Db::write`]): `ready` now, the attempt their
+    /// lease counted not counted, `last_error` set to `error` or kept. How many were still held by
+    /// their tokens (a lease that ran out and was taken again, or never committed, matches nothing).
+    pub(crate) async fn give_back(
+        &self,
+        tenant: TenantId,
+        rows: &[Leased],
+        error: Option<&str>,
+    ) -> Result<u64, DbError> {
+        let jobs: Vec<(i64, &str)> = rows.iter().map(|r| (r.id, r.token.as_str())).collect();
+        let mut wave = Wave::new();
+        let at = wave.push(Item::Fixed(queue::give_back_item(tenant, &jobs, error)));
+        let answers = self
+            .inner
+            .db
+            .write(tenant, Opening::default(), wave, End::Commit)
+            .await
+            .map_err(|e| e.error)?;
+        queue::given_back(answers.get(at))
+    }
+
+    /// After a lease's `COMMIT` answered `committed`: on an error, which leaves unknown whether the
+    /// lease was kept (its answer lost after it landed, or rolled back), every job it took is given
+    /// back by its token in a fresh write bounded by the visit bound, so a job it leased is never
+    /// left unstarted until its lease runs out, spending an attempt (and buried with `ZN-J704` on its
+    /// last) without running. A rolled-back lease's tokens match nothing. The commit's error is
+    /// returned either way; a give-back that fails is logged.
+    pub(crate) async fn settle_lease(
+        &self,
+        tenant: TenantId,
+        committed: Result<(), DbError>,
+        leased: &queue::Leases,
+    ) -> Result<(), DbError> {
+        let Err(e) = committed else {
+            return Ok(());
+        };
+        let rows: Vec<Leased> = leased.jobs.iter().chain(&leased.effects).cloned().collect();
+        if rows.is_empty() {
+            return Err(e);
+        }
+        let given =
+            tokio::time::timeout(self.inner.config.visit, self.give_back(tenant, &rows, None));
+        match given.await {
+            Ok(Ok(n)) => {
+                tracing::warn!(code = e.code(), tenant = tenant.0, leased = rows.len(), given_back = n, error = %e, "a lease's commit failed; its jobs were given back");
+            }
+            Ok(Err(back)) => {
+                tracing::warn!(code = code::DATABASE, tenant = tenant.0, leased = rows.len(), error = %back, "a lease whose commit failed could not be given back; its jobs run again when their leases end");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    code = code::DATABASE,
+                    tenant = tenant.0,
+                    leased = rows.len(),
+                    "giving back a lease whose commit failed timed out; its jobs run again when their leases end"
+                );
+            }
+        }
+        Err(e)
+    }
+}
+
+#[cfg(test)]
+mod give_back_tests;

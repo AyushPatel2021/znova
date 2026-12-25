@@ -20,12 +20,14 @@ use zn_sql::admin::Admin;
 use zn_sql::query::TenantId;
 use zn_testkit::{Budget, measure};
 
-/// A visit with nothing to run: the tick (no schedules; 5 statements in 4 round trips) and the
-/// lease's transaction, whose `BEGIN` with the tenant carries the one lease statement (the burial,
-/// the plain and the effect jobs) in one round trip, then COMMIT (4 in 2; MR-5, 5 in 4 before).
+/// A visit with nothing to run: the tick (no schedules; 5 statements in 2 round trips, #664: its
+/// `BEGIN` with the tick lock and the states, then `COMMIT`; 5 in 4 before) and the lease's
+/// transaction, whose `BEGIN` with the tenant carries the one lease statement (the burial, the plain
+/// and the effect jobs) in one round trip, then COMMIT (4 in 2; MR-5, 5 in 4 before). 9 in 6 before
+/// #664.
 const IDLE: Budget = Budget {
     statements: 9,
-    round_trips: 6,
+    round_trips: 4,
 };
 
 /// What one job adds to a visit: its statements, and its round trips when it runs alone (BEGIN,
@@ -130,17 +132,19 @@ impl Handler for Lockstep {
     }
 }
 
-/// A tick of new schedules: BEGIN with the tenant and the lock wait, the tick lock, the states, the
-/// first firings written, COMMIT.
+/// A tick of new schedules: BEGIN with the tenant and the lock wait, the tick lock and the states in
+/// one round trip; the first firings written and COMMIT in the second (#664; 6 in 5 before).
 const TICK_NEW: Budget = Budget {
     statements: 6,
-    round_trips: 5,
+    round_trips: 2,
 };
 
-/// A tick of due schedules: as [`TICK_NEW`], and the busy kinds and the firings enqueued.
+/// A tick of due schedules: as [`TICK_NEW`], and the firings, their kinds checked for pending jobs in
+/// the same statement, in the second round trip (#664; 8 in 7 before, the busy check a statement of
+/// its own).
 const TICK_DUE: Budget = Budget {
-    statements: 8,
-    round_trips: 7,
+    statements: 7,
+    round_trips: 2,
 };
 
 /// `n` every-minute schedules, each of its own kind (so none is skipped as busy).
@@ -198,15 +202,16 @@ async fn overdue(owner: &Admin, tenant: TenantId) -> common::Result {
 /// claims, performs (no statement) and records it. The same for 1 unit and for 100: claim and record
 /// batch their units, never a statement per unit.
 ///
-/// `test:send`: the visit as [`IDLE`] (9 statements in 6 round trips; the one lease statement
+/// `test:send`: the visit as [`IDLE`] (9 statements in 4 round trips; the one lease statement
 /// leases plain and effect kinds alike), the claim transaction 5 in 4 (BEGIN with the tenant and
 /// the opening, the handler's select and update, COMMIT), the perform none, the record transaction
-/// 5 in 3 (BEGIN, the handler's update, the completion with COMMIT; MR-5, 20 in 16 before).
+/// 5 in 3 (BEGIN, the handler's update, the completion with COMMIT; MR-5, 20 in 16 before; #664,
+/// 19 in 13 before).
 const EFFECT_BUDGETS: &[(&str, Budget)] = &[(
     "test:send",
     Budget {
         statements: 19,
-        round_trips: 13,
+        round_trips: 11,
     },
 )];
 

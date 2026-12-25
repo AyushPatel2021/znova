@@ -1013,7 +1013,7 @@ only wake a worker sooner.
   not through a spawned commit, so a cut at shutdown (`abort_all`) or the record's visit bound can
   drop a `COMMIT` in flight; the lease token keeps that safe, as decisions 3 "Request keys" says for
   keyed writes: a cut `COMMIT` that rolled back leaves the job leased with its work rolled back, so it
-  runs again, and one that committed leaves nothing for the token to match, so `release_cut` (which
+  runs again, and one that committed leaves nothing for the token to match, so `release_cuts` (which
   first waits on the row lock of a `COMMIT` still running) changes nothing. A
   failure releases the job in a new transaction: `ready` again after a backoff drawn uniformly
   below a window of 30 s doubling to at most 1 h (full jitter, audit2 F7, 2026-12-06: jobs that failed
@@ -1454,10 +1454,10 @@ only wake a worker sooner.
     company` from widening `!=` and `not_in`, and there is no stand-in now.
   Users are unchanged: a
   principal keeps its listed companies, bound inline up to `ZN_COMPANIES_INLINE`, then the membership
-  `EXISTS`. Statements: a schedule page of one record sends 18 statements in 13 round trips, one of
-  each fewer than before (`role_runs.rs` `SCHEDULE_PAGE`); a page of 100 sent 216 in 211, the
+  `EXISTS`. Statements: a schedule page of one record sends 18 statements in 13 round trips (18 in 11
+  since the visit's tick takes two round trips, #664), one of each fewer than before (`role_runs.rs` `SCHEDULE_PAGE`); a page of 100 sent 216 in 211, the
   function's writes costing two of each per record, until its writes became one run ("Writes in
-  runs" below, 2026-12-19): now 18 in 13 like a page of one. Tests: the compiled forms and the closed `$ctx company` on base (`zn-engine` `modules.rs`), no
+  runs" below, 2026-12-19): now 18 in 13 like a page of one (18 in 11 since #664). Tests: the compiled forms and the closed `$ctx company` on base (`zn-engine` `modules.rs`), no
   `IN` array in a role run's scope and the same rows as the old array over seven companies in one
   tenant and two in another, through the role's rules and a schedule filter's `in`, `not_in`, `not`,
   `!=` and null conditions on a company reference and on an int column that is no reference
@@ -1481,10 +1481,25 @@ only wake a worker sooner.
   lease until it is active again. Since 2026-12-18 the worker reads suspension through
   `tenant_admission` like every channel (section 7.1 "Suspended tenants listed while serving"), so a
   poll of the due listing is one statement with due tenants or without. At shutdown the worker leases nothing more and gives running jobs
-  `ZN_JOBS_GRACE` (10 s) to finish; those still running are cut and each released at once in a fresh
-  transaction (`ready` again while attempts remain, else `dead`; the lease token makes it safe), so
-  they run again without waiting for their leases (F3, 2026-12-06; a failed release is `ZN-J710`, and
-  the job then waits for its lease). The worker has its own pool of the application role (`ZN_JOBS_WRITERS`, 2), so jobs never
+  `ZN_JOBS_GRACE` (10 s) to finish; those still running are cut and given back at once by their lease
+  tokens (F3, 2026-12-06; #663, 2026-12-25): `ready` now with the attempt their lease counted not
+  counted, whatever attempt they were on, in one statement per tenant (`zn_sql::queue::GIVE_BACK`, one
+  primary key probe per job), the tenants' writes side by side in the stopping task under one visit
+  bound (`ZN_JOBS_VISIT_MS`), so the stop is bounded however slow the database is (it was one write per
+  job, each with its own bound: up to (writers + effect slots) x the bound after the grace). A write
+  that fails or runs out of the bound is `ZN-J710`, and its jobs wait for their leases (tested: a
+  job leased again under another token, or finished, is never given back; a tenant's write held past
+  the bound counts its jobs as late, the other tenant's answered; `src/worker/give_back_tests.rs`).
+  Before #663 a
+  cut job kept its attempt and one cut on its last attempt was buried, so a job longer than the grace
+  died after a few rolling deploys without ever failing. Giving the attempt back cannot loop: a cut is
+  the only path that returns it, and only a graceful stop cuts; a crash, or a stop the orchestrator
+  kills before the give-back, never runs it, so a job that crashes its worker still spends its
+  attempts and is buried after the last. A job cut at every deploy makes progress only if it finishes
+  inside the grace: one that always needs longer than `ZN_JOBS_GRACE` is cut and rerun at every
+  deploy, and between deploys it runs to its end or to its deadline, where the timeout counts as a
+  failed attempt; an operator raises the grace above the longest job that must survive a
+  rolling deploy (structure 7). The worker has its own pool of the application role (`ZN_JOBS_WRITERS`, 2), so jobs never
   take the connections of requests and sign-ins, and is built before the listener binds (`ZN-H440`
   refuses to serve).
 - **Held tenants** (2026-11-26): the worker admits every tenant through
@@ -1515,11 +1530,15 @@ only wake a worker sooner.
     Not `EXISTS ... OR EXISTS`: with one kind in the table the planner takes `kind = k.kind` to match
     every row and scans the table for the first match, 13,336 buffers for a kind with no job. Gate
     (`crates/zn-sql/tests/queue_plans.rs`, 1,000,000 ready jobs of one kind in one tenant): a lease of
-    another kind and the busy check read under 100 buffers each; a lease of the backlog kind reads
-    under 100 plus 25 per job it takes (its row and the new row version's index entries).
+    another kind, the busy check and a tick's firings (the busy check folded in, #664) read under 100
+    buffers each; a lease of the backlog kind reads
+    under 100 plus 25 per job it takes (its row and the new row version's index entries), and so
+    does a give-back of 10 or 40 leased jobs by their tokens (#663), there and beside 200,000
+    running jobs of its tenant, where its plan is shown to probe the primary key per listed job,
+    never the tenant's running set.
   - *Round trips* (rule 17, `crates/zn-jobs/tests/budget.rs`): a visit with no job sends 9
-    statements in 6 round trips (the tick's transaction with its lock, schedules and deferrals, 5 in
-    4; then the lease's transaction, 4 in 2: its `BEGIN` with the tenant and the one lease statement
+    statements in 4 round trips (9 in 6 before #664; the tick's transaction with its lock, schedules and
+    deferrals, 5 in 2, 5 in 4 before; then the lease's transaction, 4 in 2: its `BEGIN` with the tenant and the one lease statement
     in one round trip through `Db::open`, then the commit, which runs to its answer); each job adds 5
     statements in 3 round trips (its own transaction: the opening with the tenant, the handler's
     statement, then the completion and the commit together through `Tx::finish`). Before MR-5
@@ -1528,18 +1547,30 @@ only wake a worker sooner.
     took a round trip more whenever the second was sent after the first answer (the budget test
     failed 4 runs in 50 under load in the 2026-12-16 review). A failed job's release (retry or bury)
     and an effect job's put-back are one `Db::write`: `BEGIN`, the release and `COMMIT`, 4 statements
-    in 1 round trip (4 in 3 before; a visit with one failed job 17 in 10, `budget.rs`). Folding the lease's `COMMIT` into the same round trip
+    in 1 round trip (4 in 3 before; a visit with one failed job 17 in 8, 17 in 10 before #664, `budget.rs`). Folding the lease's `COMMIT` into the same round trip
     (`Db::write`) would cost the bound's guarantee: a visit bound that fires after the `COMMIT` went
     out could leave leased rows unspawned until their lease ends, so the commit stays its own round
-    trip, sent only after the lease answered. Jobs of one visit run side by side, so their round trips overlap: a visit with
-    two jobs kept in step waits exactly as often as with one (19 statements in 9 round trips; the
+    trip, sent only after the lease answered. A `COMMIT` that answers an error leaves unknown whether
+    the lease was kept (its answer lost after it landed, or rolled back): every job it took is then
+    given back by its token in a fresh write (4 statements in 1 round trip, bounded by the visit bound;
+    `Worker::settle_lease`, #663), so a leased job is never left unstarted until its lease runs out,
+    spending an attempt and buried with `ZN-J704` on its last without having run; a rolled-back lease's
+    tokens match nothing (`src/worker/give_back_tests.rs`). Jobs of one visit run side by side, so their round trips overlap: a visit with
+    two jobs kept in step waits exactly as often as with one (19 statements in 7 round trips, 19 in 9
+    before #664; the
     test runs on one thread with a handler that gates both jobs after their `BEGIN` and their write,
     so the count does not hang on the order the database answers in, and a worker that ran them one
     after another would never pass the first gate; before MR-5 it asserted "no more than one job"
     on a pool of threads and failed 1 run in 20 under load). A tick sends the same count for one schedule as for
-    fifty: 6 statements in 5 round trips for new schedules (BEGIN with the tenant and the lock wait,
-    the tick lock, the states, the new states, COMMIT) and 8 in 7 for due ones (also the busy kinds
-    and the firings).
+    fifty, in two round trips (#664): the `BEGIN` with the tenant and the lock wait, the tick lock and
+    the states in the first (`Db::open`); the firings, the new states, the deferral of schedules the
+    worker does not run and `COMMIT` in the second (`Tx::finish`): 6 statements in 2 round trips for new
+    schedules (6 in 5 before) and 7 in 2 for due ones (8 in 7 before). The busy check is folded into the
+    firings' insert (`zn_sql::queue::FIRINGS`): one `LATERAL` probe per distinct kind, as before, and the
+    insert skips the busy kinds, both in the statement's one snapshot, so a kind is busy exactly as it
+    was before the firings; the plan gate holds it under 100 buffers with 1,000,000 ready jobs. A failed
+    tick's deferral is one `Db::write`, 4 in 1 (4 in 3 before). Shutdown's give-back is one such write
+    per tenant, side by side: two tenants' cut jobs 8 statements in 1 round trip (`give_back_tests.rs`).
   - *Finished jobs* move, in their completing statement, to `zn_job_log`, range-partitioned by
     `finished_at` with partitions created ahead automatically (owner, 2026-12-05, Q2), and retention drops
     partitions instead of deleting rows; idempotency keys that must outlive the hot row live in
@@ -1634,10 +1665,10 @@ only wake a worker sooner.
   **Round trips** (rule 17, `tests/budget.rs`, the test effect kind): a visit leasing one effect
   job, its claim (BEGIN with the tenant and the opening, the handler's select and update, COMMIT),
   its perform (none) and its record (BEGIN, the handler's update, then the completion and COMMIT
-  together through `Tx::finish`) send the same count for 1 unit and for 100: 19 statements in 13
-  round trips (the visit 9 in 6 as an idle one; the claim 5 in 4; the record 5 in 3; MR-5, 20 in 16
-  before). An idle visit of a worker with both plain and effect kinds holding effect slots is the
-  same 9 in 6 (one lease statement). A caller-carrying job's reload adds 1 statement in 1 round trip (the user
+  together through `Tx::finish`) send the same count for 1 unit and for 100: 19 statements in 11
+  round trips (the visit 9 in 4 as an idle one; the claim 5 in 4; the record 5 in 3; MR-5, 20 in 16
+  before; #664, 19 in 13 before). An idle visit of a worker with both plain and effect kinds holding effect slots is the
+  same 9 in 4 (one lease statement). A caller-carrying job's reload adds 1 statement in 1 round trip (the user
   row, its companies and its roles in one joined statement since SV-2; `zn-server` `tests/jobs.rs`).
   The record's finish is an `Item::Fixed` (`zn_sql::queue::release_item`) sent with its `COMMIT`; it
   is not guarded, since a lost lease must still commit the outcomes the claim tokens guard. The
@@ -2244,7 +2275,8 @@ only wake a worker sooner.
       one unit refused in a job of 1 needs no group, so the record is 10 statements in 8 round trips;
       the last unit by id refused in a job of 100 visits 12 groups of which 6 are refused (halves 50,
       25, 12, 6, 3, then 1), so 4 in 3 plus 48 in 23, 52 statements in 26 round trips.
-    - Per job, a visit that leases it (9 statements in 6 round trips since MR-5, section 2.3 "Effect
+    - Per job, a visit that leases it (9 statements in 6 round trips since MR-5, 9 in 4 since #664, which
+      takes 2 round trips off each total below; section 2.3 "Effect
       jobs"; the totals in this item were set at 10 in 8 with a record whose completion and COMMIT
       were two round trips, so on the built path each per-job total below drops by 1 statement and
       3 round trips, and the implementation PR's budget tests fix the exact counts),
@@ -2445,12 +2477,12 @@ only wake a worker sooner.
     `zn_write_run_ops_alone_total` counts the ops a static reason sent op by op. Runs of one op are not
     counted.
   - **Measured** (`zn_sql::meter`, before runs, then now): a schedule page of 100 updates 216
-    statements in 211 round trips, now 19 in 13 (18 in 13 for one record: the savepoint is one
-    statement more in the same round trip); a page deleting 100 records 315 in 310, now 19 in 13 (18
-    for one); a confirm of 100 orders 206 in 205, now 9 in 7 (8 in 7 for one); a purge action of 100
+    statements in 211 round trips, now 19 in 11 (18 in 11 for one record: the savepoint is one
+    statement more in the same round trip; 13 round trips before the visit's tick took two, #664); a
+    page deleting 100 records 315 in 310, now 19 in 11 (18 for one); a confirm of 100 orders 206 in 205, now 9 in 7 (8 in 7 for one); a purge action of 100
     quotations 305 in 304, now 9 in 7 (`role_runs.rs` `SCHEDULE_PAGE`, `SCHEDULE_RUN`, `DELETE_PAGE`,
     `DELETE_RUN`; `roundtrips.rs`). One record over the lock cap is a run of the cap and that record
-    alone, which sends its version read and its update (`OVER_THE_CAP`, 21 in 15). A run that goes op
+    alone, which sends its version read and its update (`OVER_THE_CAP`, 21 in 13; 21 in 15 before #664). A run that goes op
     by op after its read sends five statements in three round trips more than its ops alone (its
     reference check, the savepoint with the read, the rollback with the read that tells held from
     gone; five in four before 2026-12-19, the rollback and that read apart). The budgets of
@@ -3865,7 +3897,7 @@ measured unless marked as a guess.
     or a page already written, raises `ZNV01` through `zn_guard` and writes nothing), the next page's job, and
     `COMMIT`. Measured on the same database: the ledger rows of a 1,000-row page 4 to 7 ms, its keys 9 to 16 ms.
   - *Statements per page do not grow with its rows*, counted from section 2.3's measured effect costs: the visit
-    that leases the job 9 statements in 6 round trips (shared by every job that visit leases), the caller's reload 1
+    that leases the job 9 statements in 6 round trips (9 in 4 since #664, 2 round trips off each total here; shared by every job that visit leases), the caller's reload 1
     in 1, the claim 5 in 4 (BEGIN with the tenant and the opening, the claim token's select and update, COMMIT), the
     resolution 1 in 1, and the record: its BEGIN with the tenant, 2 in 1; the page's savepoint, 1, riding with the
     write's first statement; the write W (the model's create or update run, constant in rows as above); 5 for the
@@ -18126,7 +18158,7 @@ verifier from a closed list and a secret); a call is verified on the raw bytes, 
   (100,000; 1,000 to 10,000,000) with a per-tenant fair share like the principal cache, served at most
   `ZN_INHOOK_CACHE_TTL_MS` (10,000; 0 to 60,000) after their read, and dropped in the process that changes the endpoint
   at once: a pause, a rotation or a delete reaches every other process within the TTL (7.9's bound for keys). The run
-  job: the effect-job counts of 2.3 and 7.14 (the visit 9 in 6; the claim 5 in 4 with the calls, the lookups and the
+  job: the effect-job counts of 2.3 and 7.14 (the visit 9 in 6, 9 in 4 since #664; the claim 5 in 4 with the calls, the lookups and the
   records' `reads` composed into its select; the perform 0 statements and 1 sandbox call; the record 5 in 3 plus one
   write run per model and op, one enqueue statement per effect kind and the calls' update, 0 round trips more; and the
   finish, 5 in 1, its lock statement pipelined before the finishing statement, which holds the release, the
@@ -23096,7 +23128,11 @@ measurement asks for one).
   deletes of one model, are written as one run, a locking read that never waits and one write, and
   go op by op wherever that could answer otherwise (decisions 2.3 "Writes in runs"): a confirm of 100
   orders now sends 9 statements in 7 round trips (8 in 7 for one; the run's savepoint goes with its
-  locking read), a schedule page of 100 19 in 13 (18 in 13 for one).
+  locking read), a schedule page of 100 19 in 11 (18 in 11 for one; 19 in 13 before the tick took two
+  round trips, #664). **Jobs** (#663, #664; 2.3 *Round trips*): a visit with no job 9 statements in 4
+  round trips (9 in 6 before), a tick of due schedules 7 in 2 (8 in 7), of new ones 6 in 2 (6 in 5), a
+  failed tick's deferral 4 in 1 (4 in 3), shutdown's give-back one write per tenant side by side (one
+  write per job before), a lease whose `COMMIT` failed 4 in 1 more, to give its jobs back.
   Creates, updates with links or a login change and the cases a run leaves to one op at a time still
   cost per record (status Next 24.4).
 - **Limits per lane** (2026-12-02, contract C3; audit 1.4, 3.1-3.4, audit2 rank 3). Every connection
@@ -23597,7 +23633,7 @@ measurement asks for one).
   - Jobs per kind, from a registry of the worker's own (`zn_jobs::Worker::registry`, rendered through
     `zn_obs::Source::registry`, a family named twice refused): `zn_jobs_total{kind,outcome}` (done, retried,
     buried, lease_lost, abandoned, later: the worker's `Outcome`; cut: stopped at shutdown after the grace
-    and released), `zn_job_retries_total{kind}` (leases on a second or later attempt),
+    and given back), `zn_job_retries_total{kind}` (leases on a second or later attempt),
     `zn_job_run_seconds{kind}` (lease to outcome), `zn_job_queue_wait_seconds{kind}` (from `run_at`, a
     retry's backoff included, to the lease; for a running job whose lease ran out, from that lease's end,
     so the time a dead worker held it is not counted as queue wait), `zn_job_sandbox_seconds{kind}` and
