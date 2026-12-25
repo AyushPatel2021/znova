@@ -3989,10 +3989,13 @@ MODULE_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+\.ts$")
 MODULE_MODEL = re.compile(r"modules/[^/]+/models/[^/]+\.ts$")
 # lib/ and logic/ are flat: no runner reads a test in a folder under them, so a nested file is refused.
 NESTED_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+/.+\.ts$")
-# A `get`, `test`, `run` or `compute` member (method or property) on a line that is not a comment: the functions
-# of `computes`, `defaults`, `checks` and `actions`. A field of one of those names (`run: f.string(...)`) is none.
-MODEL_FUNCTION = re.compile(r"^(?![ \t]*(?://|/?\*)).*?(?:^|[{,])[ \t]*(?:async[ \t]+)?(?:get|test|run|compute)"
-                            r"[ \t]*(?:\(|:(?![ \t]*f\.))", re.M)
+# A `get`, `test`, `run`, `batch` or `compute` member (method, property, shorthand or quoted key) on a line that is not
+# a comment: the functions of `computes`, `defaults`, `checks` and `actions`. A field of one of those names
+# (`run: f.string(...)`) is none. It errs towards asking for a test.
+FUNCTION_KEY = r"(?:get|test|run|batch|compute)"
+MODEL_FUNCTION = re.compile(r"^(?![ \t]*(?://|/?\*)).*?(?:^|[{,])[ \t]*(?:async[ \t]+)?"
+                            rf"(?:{FUNCTION_KEY}[ \t]*(?:\(|:(?![ \t]*f\.)|[,}}]|$)"
+                            rf"""|(["']){FUNCTION_KEY}\1[ \t]*:(?![ \t]*f\.))""", re.M)
 
 
 def test_globs(package_json: str) -> list[re.Pattern]:
@@ -4105,12 +4108,16 @@ def test_files_self_test() -> None:
         # A model file needs a test only when it defines functions.
         path = "modules/m/models/line.ts"
         for text in ("  get: (o) => o.a,\n", "      test(order) {\n", "  run: confirm,\n",
-                     "  total: { uses: (o) => [o.a], compute: sum },\n", "    async run(order, ctx) {\n"):
+                     "  total: { uses: (o) => [o.a], compute: sum },\n", "    async run(order, ctx) {\n",
+                     "    batch(orders, ctx) {\n", "  batch: confirmAll,\n", "  total: { uses, get },\n",
+                     "  named: { test, message },\n", "    get\n", '  "run": confirm,\n', "  'batch': all,\n"):
             errors = found({path: text})
             assert len(errors) == 1 and errors[0].startswith(f"{path}: a model file with functions"), (text, errors)
             assert found({**wide, path: text, "modules/m/models/line.test.ts": ""}) == [], text
         for text in ('  run: f.string("Run"),\n', "  // test: none\n", "   * get: the value\n",
-                     "  ok: HEX.test(value),\n", '  label: "Run the test",\n'):
+                     "  ok: HEX.test(value),\n", '  label: "Run the test",\n',
+                     "  // a, test: x\n", "   * of { get } and more\n", '  writes: ["run", "test"],\n',
+                     "  uses: (o) => [o.a, o.run],\n"):
             assert found({path: text}) == [], text
         # A quoted `**` reaches Node; an unquoted one is sh's to expand, as `*`.
         deep = {"package.json": json.dumps({"scripts": {"test": script + ' "spec/**/*.test.ts"'}}), "spec/a/b.test.ts": ""}
