@@ -4421,6 +4421,7 @@ def review_section_self_test() -> None:
 # Every setting the code reads is documented (#690): a `ZN_*` name in a string literal of a source file under
 # `crates/`, `packages/` or `tools/zn-t/` must be named in docs/structure.md's settings subsection or CLAUDE.md's
 # Commands, the other direction of check_guide_settings. Comments and markdown are not read: only quoted literals.
+# Known limit: a name built at run time (concat!("ZN_", ...), a JS template literal) is not seen; none exists.
 CODE_SETTING = re.compile(r"[\"'](ZN_[A-Z0-9_]*[A-Z0-9])[\"']")
 CODE_SETTING_ROOTS = ("crates/", "packages/", "tools/zn-t/")
 CODE_SETTING_SUFFIXES = (".rs", ".ts")
@@ -4484,6 +4485,10 @@ def code_settings_self_test() -> None:
         git("add", "docs/structure.md", cwd=root)
         assert check_code_settings(files, root)[0].startswith("docs/structure.md: no `### Server and build"), \
             "a missing settings subsection fails"
+    # run() needs a whole repository; that it calls this gate is read from its source.
+    import inspect
+
+    assert "check_code_settings(files, cwd)" in inspect.getsource(run), "run() must call check_code_settings"
 
 
 if __name__ == "__main__":
