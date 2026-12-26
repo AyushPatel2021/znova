@@ -7372,8 +7372,11 @@ upgrade fixture, and the open item "Compiled client per module set" stays open. 
     binding in the tree lacks its expression. Rust never reads directive syntax itself, so there is one reader of it
     (Vue's). Dynamic arguments are refused (part 5), so there is no `dynamic` key. Absent when empty.
   - `text` and `interpolation`: the text exactly as Vue's template compile sees it (entities decoded, white space
-    condensed as the compiler does by default; a blank text Vue drops is not written). A test proves a file's tree
-    equals the tree of its template block compiled alone.
+    condensed as the compiler does by default; a blank text Vue drops is not written). Blank is Vue's own white
+    space, its tokenizer's ASCII set (space, tab, line feed, form feed, carriage return), never JavaScript's `trim()`:
+    U+00A0 (what `&nbsp;` decodes to) and U+FEFF are text, so beside the root they are a second root, as Vue reads
+    them, and the build already refuses them there (#744). A test proves a file's tree equals the tree of its
+    template block compiled alone.
   - `line` on every node and directive, so `locate.rs` maps a finding to its file line from the node itself, never by
     scanning text.
   - Unknown keys are refused, as everywhere in the manifest.
@@ -7399,7 +7402,10 @@ upgrade fixture, and the open item "Compiled client per module set" stays open. 
   the schema's keys equal to the types'. `MANIFEST_FORMAT` stays 1.
 - JSON nesting: a tree level is two JSON levels, so the deepest allowed view nests about 70 levels with the
   manifest's own and a patch's content a few more, both below serde_json's recursion stop of 128, which stays on. A
-  test parses the deepest allowed view and patch and records the margin.
+  test parses the deepest allowed view and patch and records the margin. The merged tree is deeper:
+  `MAX_MERGED_VIEW_DEPTH` 64 tree levels is over 130 JSON levels, past that stop, so the merged-tree export of the
+  frontend phase is written by zn-engine and read by the client compile only, never read back by serde_json (#744).
+  A Rust reader of it, should one come, first measures the margin at the merged edge and is decided then.
 - **The reader lands one release before any writer (11.3).** PR 1 teaches the reader both keys and lands alone;
   zn-build writes them from PR 3; modules on the module path (`modules/`, the upgrade fixture's `/2`, its version
   raised) use them from a later pull request, and once releases are cut, a later release. The gate's check 3 already
@@ -7594,6 +7600,16 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
   targeted; A removes Q (holding X), B swaps P with content reusing X (accepted in both orders, the same tree). It
   asserts each pair accepted in both orders or refused in both and, when accepted, the same live nodes and
   attributes, differing at most in the relative order of adds at one anchor.
+- **Beside 7.24's patch engine** (#744). This id-based merger is the second patch merger of the system, beside
+  `zn_template::patch` (7.24 part 3, block-based). They share the merged bounds and how they are counted: the same
+  constants (in Rust `MAX_MERGED_VIEW_NODES` and `MAX_MERGED_VIEW_DEPTH` are `zn_template::limits::MAX_MERGED_NODES`
+  and `MAX_MERGED_DEPTH`, not a second pair; `view-limits.ts`'s copy is held equal by its test), the same count (a
+  node is an element, a text or an interpolation; depth with the top level at 1; kept after each op, the refusal at
+  the op that crosses, the rest of that patch and every later patch of the view or template not applied); the views'
+  stand-ins and slots add one node each, which templates do not have. They share no other code: addresses (ids and
+  paths in a perspective against named blocks), the operations and the conflict rule differ. 7.24 keeps its own engine
+  and conflict rule until #738, which decides whether template patches adopt this part's remove and swap refusal, and
+  with it whether they move onto this merger.
 - **The merged tree** (`ZN-E538`): an op past `MAX_MERGED_VIEW_NODES` or `MAX_MERGED_VIEW_DEPTH` is refused there,
   the rest of that patch and every later patch of the view are not applied, and the view is checked no further (7.24
   part 3). Then the rules of a single file are checked on the result: a `v-else` or `v-else-if` follows a `v-if` or
@@ -7633,7 +7649,12 @@ element, a move to one, an element of a module not built on, a failed path, a le
 into itself); `ZN-E537` a conflict; `ZN-E538` the merged tree; `ZN-E539` left for the client compile (a patch
 expression's names outside the view's scope, its script's bindings and the enclosing `v-for` and `v-slot` aliases; a
 kind version mismatch, 11.4). The SDK raises `ZN-E530`, `ZN-E533` and `ZN-E535`, `zn check` all of `ZN-E530` to
-`ZN-E538`. `ZN-E519` keeps the file, the root and the per-file bounds. Pointers: `/views/<i>/template/<j>/children/<k>`
+`ZN-E538`. `ZN-E519` keeps the file, the root and the per-file bounds, and the rule 3 forms on both sides
+(`v-html`, `v-pre`, a static `style` or `on*` attribute, the bindings that could set an `on` key, `innerHTML` or
+`outerHTML`, a `v-bind` with no or a dynamic argument, a plain attribute named with a binding's prefix; #744): part 5
+lists `v-html` and `v-pre` among the refused directives so the policy reads whole, but a form `ZN-E519` refuses is
+refused with `ZN-E519` by the build and by `zn check`, never `ZN-E530`, and its row in `docs/error-codes.md` stays as
+it is. Pointers: `/views/<i>/template/<j>/children/<k>`
 and `/view_patches/<i>/ops/<j>`.
 
 **9. Round trips, limits, security, measurement.**

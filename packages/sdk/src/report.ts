@@ -84,7 +84,7 @@ export function report(id: string, input: ReportDef): Report {
   const customize = listOf(what, "customize", def.customize).map((r, i) => roleId(module, r, `${what}: customize role ${i}`, CODES.report));
   const language = def.language === undefined ? undefined : requirePath(`${what}: language`, def.language, CODES.report);
   if (def.filename !== undefined) {
-    if (typeof def.filename !== "string" || def.filename.trim() === "") bad(what, "filename must be a non-empty string", 'write a text with {path} slots, e.g. "Quotation {number}"');
+    if (typeof def.filename !== "string" || BLANK.test(def.filename)) bad(what, "filename must be a non-empty string", 'write a text with {path} slots, e.g. "Quotation {number}"');
     const bytes = utf8Bytes(def.filename);
     if (bytes > MAX_FILENAME_BYTES) bad(what, `filename is ${bytes} bytes long, more than ${MAX_FILENAME_BYTES}`, "name the file in a few words");
     try {
