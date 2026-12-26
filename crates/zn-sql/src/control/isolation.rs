@@ -583,6 +583,7 @@ mod tests {
                 "zn_due_tenants(int8, int8, int8, int4, int4)",
                 "zn_guard(int8[], text, int4, int4)",
                 "zn_held_tenants(int8, int4)",
+                "zn_parked_tenants(int8, int4)",
                 "zn_queue_depth(int4)",
                 "zn_relaxed_guard(text)",
             ]

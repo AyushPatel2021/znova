@@ -1472,7 +1472,10 @@ mod tests {
             "x.\"attempts\" < x.\"max_attempts\" ORDER BY x.\"lease_until\"",
             "q.\"state\" = 'running' AND q.\"attempts\" < q.\"max_attempts\" ORDER BY q.\"kind\"",
             "'ZN-J820: no worker ran this kind within the grace'",
-            "n.\"unhandled\", n.\"kinds\", n.\"bury_in\" FROM n",
+            "n.\"unhandled\", n.\"kinds\", ",
+            "n.\"bury_in\", n.\"parked\" FROM n",
+            // Parking only under `$11`, of kinds not leased now (#753).
+            "WHERE $11::bool AND NOT $4::jsonb ? e.\"kind\" AND NOT $6::jsonb ? e.\"kind\"",
             // The running kinds' walk and the expired branch behind it start only when a lease ran
             // out (rv659).
             "w.\"state\" = 'running' ORDER BY w.\"lease_until\" LIMIT 1) < now()",
