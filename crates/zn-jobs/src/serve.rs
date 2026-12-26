@@ -29,8 +29,9 @@
 //!   a writer slot while they perform: a visit takes the tenant's free effect slots after its tick,
 //!   as many as its ready jobs (and the jobs the tick enqueued), and leases effect kinds on them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
+use std::ops::Bound;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Waker};
@@ -258,7 +259,7 @@ impl Worker {
         };
         let mut served = Served::default();
         let mut down = false;
-        self.forget_barren();
+        self.listed_barren(*cursor, &page);
         // Ready walk order: the tenants after the ready marker first, then from the start.
         let mut order = page.tenants.clone();
         let after = cursor.ready;
@@ -436,16 +437,14 @@ impl Worker {
         skipped(&mut self.barren(), d, Instant::now())
     }
 
-    /// Drops the skips that ended more than [`crate::Config::barren_max`] ago, at most once a poll
-    /// ([`forget`]).
-    fn forget_barren(&self) {
+    /// After a listing that started at `before` and answered `page`: drops the skips that ended
+    /// more than [`crate::Config::barren_max`] ago, at most once a poll ([`forget`]), and lowers
+    /// to 0 the count kept by the skips of the tenants it walked past without listing ([`emptied`]).
+    fn listed_barren(&self, before: Resume, page: &DuePage) {
         let config = &self.inner.config;
-        forget(
-            &mut self.barren(),
-            Instant::now(),
-            config.poll,
-            config.barren_max,
-        );
+        let mut barren = self.barren();
+        forget(&mut barren, Instant::now(), config.poll, config.barren_max);
+        emptied(&mut barren, before, page);
     }
 
     /// After a visit of `d`: skipped ([`mark`]) when it was listed with due jobs and leased, buried
@@ -490,12 +489,18 @@ pub(crate) struct Skip {
     pub(crate) length: Duration,
     /// The fewest due jobs it was listed with since that visit: a listing with more ends the skip.
     pub(crate) ready: u32,
+    /// What the worker could run for it at that visit: a listing with another admission (released,
+    /// reactivated, or the admission view read again) ends the skip (#732).
+    pub(crate) admit: Admit,
 }
 
 /// The skips of the barren tenants, and when [`forget`] last walked them.
 #[derive(Debug, Default)]
 pub(crate) struct Barren {
-    pub(crate) skips: HashMap<TenantId, Skip>,
+    /// By tenant id, in order, so a listing reads only the skips in the range it walked
+    /// ([`emptied`]); keyed by the id itself, since `zn_sql`'s `TenantId` has no order (a shared
+    /// type, left as it is).
+    pub(crate) skips: BTreeMap<i64, Skip>,
     /// When [`forget`] last dropped the ended skips: it walks the map at most once a poll.
     pub(crate) forgot: Option<Instant>,
 }
@@ -508,14 +513,15 @@ pub(crate) fn next_skip(last: Option<Duration>, poll: Duration, max: Duration) -
 }
 
 /// Whether the tenant listed as `d` is skipped at `now`: its skip has not ended and it is listed
-/// with no more due jobs than the fewest seen since its barren visit. More (a job enqueued for it,
-/// or come due, since, from any process) drops the skip, so it is visited now and its back-off
-/// starts over. Fewer (jobs another worker leased) lowers the count kept, so a job enqueued after
-/// them still shows as one more.
+/// with no more due jobs than the fewest seen since its barren visit, under the same admission.
+/// More (a job enqueued for it, or come due, since, from any process) or another admission (#732:
+/// released, reactivated, or the admission view read again, so jobs it could not run may run now)
+/// drops the skip, so it is visited now and its back-off starts over. Fewer (jobs another worker
+/// leased) lowers the count kept, so a job enqueued after them still shows as one more.
 pub(crate) fn skipped(barren: &mut Barren, d: &DueTenant, now: Instant) -> bool {
-    match barren.skips.get_mut(&d.tenant) {
-        Some(skip) if d.ready > skip.ready => {
-            barren.skips.remove(&d.tenant);
+    match barren.skips.get_mut(&d.tenant.0) {
+        Some(skip) if d.ready > skip.ready || d.admit != skip.admit => {
+            barren.skips.remove(&d.tenant.0);
             false
         }
         Some(skip) => {
@@ -559,28 +565,116 @@ pub(crate) fn mark(
 ) {
     let skips = &mut barren.skips;
     if !is_barren {
-        skips.remove(&d.tenant);
+        skips.remove(&d.tenant.0);
         return;
     }
+    // Under another admission than its last skip's, the back-off starts over (#732).
     let last = if d.ready >= zn_sql::across::READY_CAP {
         None
     } else {
-        skips.get(&d.tenant).map(|s| s.length)
+        skips
+            .get(&d.tenant.0)
+            .filter(|s| s.admit == d.admit)
+            .map(|s| s.length)
     };
     let length = next_skip(last, poll, max);
     // A skip past the clock's range is no skip: the tenant is visited, never lost.
     let Some(until) = now.checked_add(length) else {
-        skips.remove(&d.tenant);
+        skips.remove(&d.tenant.0);
         return;
     };
     skips.insert(
-        d.tenant,
+        d.tenant.0,
         Skip {
             until,
             length,
             ready: d.ready,
+            admit: d.admit,
         },
     );
+}
+
+// ── a tenant whose due jobs all left the due set | its count to 0 (#732) ──
+
+/// After a listing that started at `before` and answered `page`: the skip of every tenant both job
+/// halves walked past without listing it with a due job (no ready job due, no lease expired; the
+/// due listing's count is their sum) keeps 0 as its fewest count, so a job enqueued or come due for
+/// it later shows as more and ends the skip. Without it a tenant whose due jobs all left the set
+/// (leased by another worker, say) is never listed, keeps its old count, and a later job waits out
+/// the whole skip. It reads only the skips inside the narrower of the two halves' walked ranges
+/// (either bounds the answer: a tenant must be in both), at most two ranges of the map in tenant
+/// order, and sends nothing; it reads the whole map only when both halves walked every id (each
+/// found no row of its state, or fewer tenants than its page and went round to its marker).
+pub(crate) fn emptied(barren: &mut Barren, before: Resume, page: &DuePage) {
+    let listed: HashSet<i64> = page
+        .tenants
+        .iter()
+        .filter(|d| d.ready > 0)
+        .map(|d| d.tenant.0)
+        .collect();
+    let ready = (before.ready, page.resume.ready);
+    let leases = (before.leases, page.resume.leases);
+    let (walk, other) = if span(leases.0, leases.1) < span(ready.0, ready.1) {
+        (leases, ready)
+    } else {
+        (ready, leases)
+    };
+    for range in walked(walk.0, walk.1).into_iter().flatten() {
+        for (&id, skip) in barren.skips.range_mut(range) {
+            if skip.ready > 0 && !listed.contains(&id) && passed(other.0, other.1, id) {
+                skip.ready = 0;
+            }
+        }
+    }
+}
+
+/// How many tenant ids the half that started after `before` and stopped at `answer` walked past
+/// ([`walked`]): every id (2^64) when it found no tenant or went round to its marker.
+fn span(before: Option<TenantId>, answer: Option<TenantId>) -> u128 {
+    const ALL: u128 = 1 << 64;
+    let from = |b: Option<TenantId>| b.map_or(i128::from(i64::MIN) - 1, |b| i128::from(b.0));
+    match answer {
+        None => ALL,
+        Some(a) => {
+            let width = i128::from(a.0) - from(before);
+            let width = if width > 0 || before.is_none() {
+                width
+            } else {
+                width + ALL.cast_signed()
+            };
+            width.unsigned_abs()
+        }
+    }
+}
+
+/// The tenant ids a half walked that started after `before` and stopped at `answer`, in the walk
+/// order of [`advance_half`]: from `before` (exclusive; from the first tenant when `None`) to
+/// `answer`, wrapping round past the last tenant when `answer` is not after `before`; every id
+/// when the half found no tenant (`answer` `None`: no row of its state at all).
+fn walked(
+    before: Option<TenantId>,
+    answer: Option<TenantId>,
+) -> [Option<(Bound<i64>, Bound<i64>)>; 2] {
+    match (before, answer) {
+        (_, None) => [Some((Bound::Unbounded, Bound::Unbounded)), None],
+        (None, Some(a)) => [Some((Bound::Unbounded, Bound::Included(a.0))), None],
+        (Some(b), Some(a)) if a.0 > b.0 => {
+            [Some((Bound::Excluded(b.0), Bound::Included(a.0))), None]
+        }
+        (Some(b), Some(a)) => [
+            Some((Bound::Excluded(b.0), Bound::Unbounded)),
+            Some((Bound::Unbounded, Bound::Included(a.0))),
+        ],
+    }
+}
+
+/// Whether the half that started after `before` and stopped at `answer` walked past tenant `id`
+/// ([`walked`]).
+fn passed(before: Option<TenantId>, answer: Option<TenantId>, id: i64) -> bool {
+    walked(before, answer)
+        .into_iter()
+        .flatten()
+        .any(|range| std::ops::RangeBounds::contains(&range, &id))
 }
 
 #[cfg(test)]
