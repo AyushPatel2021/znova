@@ -587,3 +587,12 @@ and VK1's limits, mirrored in `packages/sdk/src/manifest.ts` and `packages/sdk/s
 characters (base 0.5.0, an edge test at 134 and 135), and `ZN-E517` to `E519` are named for the later pull
 requests. The TypeScript half (the build reading `views/`) and the Rust half (`zn check`, the view types
 registry) follow.
+
+## The bench profile without LTO (#688, 2026-12-26)
+
+The perf job's bench binaries build in a `[profile.bench]` with no LTO and 16 code generation units instead of the
+release profile's thin LTO and single unit, and its cargo cache key moved to `cargo-perf-nolto-...` so main saves
+dependencies built that way. The counts moved with the profile and `tools/bench-baselines.json` holds the mean of
+two `bench-measure.yml` runs (noise at most 0.6 %). Cold, with every dependency built, the measure step took 315 s
+and 455 s against 397 s warm on main; the warm time is measured on main after the merge (decisions 8 "The bench
+profile").
