@@ -695,16 +695,19 @@ pub(crate) async fn passed_over(
     Ok(found)
 }
 
-// ── the contract lock: no job enters checking while a contract asked for runs | review of #768 ──
+// ── the contract lock: no job enters checking while a contract runs | review of #768 ──
 
-/// What a contract asked for checks again under the contract lock: the run's tenants (`run`) with
-/// a job checking or deleting their records, over `tables` ([`passed_over`]), and how long it waits
-/// for the lock (`ZN_INSTALL_CASCADE_WAIT_MS`).
+/// What every contract checks again under the contract lock (asked for, or the pending release's
+/// that a new target runs first): the run's tenants (`run`) with a job checking or deleting their
+/// records, over `tables` ([`passed_over`]), how long it waits for the lock
+/// (`ZN_INSTALL_CASCADE_WAIT_MS`), and whether it is the pending release's contract a new target
+/// runs first (`new_target`, which the refusal says).
 pub(crate) struct ContractCheck<'a> {
     pub(crate) db: &'a Db,
     pub(crate) tables: Vec<String>,
     pub(crate) run: &'a [TenantId],
     pub(crate) wait: Duration,
+    pub(crate) new_target: bool,
 }
 
 /// Right before the contract of `release`: [`zn_sql::cascade::CONTRACT_LOCK`] taken exclusive on
@@ -728,6 +731,7 @@ pub(crate) async fn lock_contract(
         return Err(InstallError::ContractJobs {
             release: Some(release),
             tenants: vec![],
+            new_target: check.new_target,
         });
     }
     let found = passed_over(check.db, &check.tables, check.run).await;
@@ -738,6 +742,7 @@ pub(crate) async fn lock_contract(
             Err(InstallError::ContractJobs {
                 release: Some(release),
                 tenants: found.iter().map(|t| t.0).collect(),
+                new_target: check.new_target,
             })
         }
         Err(e) => {

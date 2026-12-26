@@ -367,6 +367,7 @@ async fn the_contract_lock_checks_again_under_it_and_is_free_after_every_path() 
         tables: vec!["zt_head".to_owned()],
         run: &run,
         wait: std::time::Duration::from_millis(wait_ms),
+        new_target: false,
     };
     let mut waits = super::CascadeWaits::default();
     // No job: the try and the check again (one listing), then held until the release.
@@ -397,10 +398,21 @@ async fn the_contract_lock_checks_again_under_it_and_is_free_after_every_path() 
     job(&owner, 1, "checking").await?;
     let refused = super::lock_contract(&m, &check(0), 5, &mut waits).await;
     assert!(
-        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants }) if tenants == &[1]),
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: false }) if tenants == &[1]),
         "{refused:?}"
     );
     assert!(!contract_held(&probe).await?, "free after the refusal");
+    // The pending release's contract a new target runs first refuses the same way, saying so.
+    let first = super::ContractCheck {
+        new_target: true,
+        ..check(0)
+    };
+    let refused = super::lock_contract(&m, &first, 5, &mut waits).await;
+    assert!(
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: true }) if tenants == &[1]),
+        "{refused:?}"
+    );
+    assert!(!contract_held(&probe).await?, "free after that refusal too");
     // A move into checking in flight holds the lock shared: the try waits, then refuses naming
     // the release and no tenant, the time waited counted; the lock is free once the move ends.
     let key = zn_sql::cascade::CONTRACT_LOCK;
@@ -409,7 +421,7 @@ async fn the_contract_lock_checks_again_under_it_and_is_free_after_every_path() 
         .await?;
     let refused = super::lock_contract(&m, &check(200), 5, &mut waits).await;
     assert!(
-        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants }) if tenants.is_empty()),
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: false }) if tenants.is_empty()),
         "{refused:?}"
     );
     assert!(waits.waited_ms > 0, "{waits:?}");
@@ -430,6 +442,7 @@ async fn a_contract_step_that_fails_releases_the_contract_lock() -> TestResult {
         tables: vec!["zt_head".to_owned()],
         run: &run,
         wait: std::time::Duration::ZERO,
+        new_target: false,
     };
     // One contract step adding a foreign key into a table that does not exist: it fails under the
     // lock.
@@ -464,10 +477,73 @@ async fn a_contract_step_that_fails_releases_the_contract_lock() -> TestResult {
         cascade_wait: std::time::Duration::ZERO,
     };
     let mut waits = super::CascadeWaits::default();
-    let ran = crate::apply::locked(&m, Some(&check), 5, &plan, &gate, &mut waits).await;
+    let ran = crate::apply::locked(&m, &check, 5, &plan, &gate, &mut waits).await;
     assert!(ran.is_err(), "{ran:?}");
     assert!(!contract_held(&probe).await?, "free after a failed step");
     assert!(m.try_contract_lock().await?);
     assert!(m.unlock_contract().await?);
+    Ok(())
+}
+
+// ── two waits of one run both reach the outcome | review of #768 ──
+
+#[tokio::test]
+async fn the_expand_adds_its_waits_to_the_contract_locks_wait_before_it() -> TestResult {
+    let (t, m, _probe) = database().await?;
+    let gate = crate::apply::Gate {
+        allowed: zn_schema::Risk::R3,
+        approved: None,
+        contract: false,
+        downgrade: false,
+        retry: crate::apply::Retry::DEFAULT,
+        numbers_held: vec![],
+        relax_wait: std::time::Duration::ZERO,
+        #[cfg(feature = "test-clock")]
+        relax_sleep: crate::apply::RelaxSleep::Wall,
+        statement: zn_sql::partition::StatementLimit::default(),
+        cascade_wait: std::time::Duration::ZERO,
+    };
+    // The pending release's contract lock waited first in the run; then the expand's edge hold
+    // drained and refused held tenants' jobs. A plan without steps: nothing is sent.
+    let mut waits = super::CascadeWaits {
+        waited_ms: 7,
+        refused: 0,
+    };
+    let mut edges = EdgeHold::new(t.db(), steps(), gate.cascade_wait);
+    edges.waits = super::CascadeWaits {
+        waited_ms: 11,
+        refused: 2,
+    };
+    let plan = zn_schema::Plan {
+        lock_timeout_ms: zn_schema::LOCK_TIMEOUT_MS,
+        steps: vec![],
+        catalog: vec![],
+        warnings: vec![],
+        disabled: vec![],
+    };
+    let view = crate::apply::View::new(&gate, None);
+    let (ran, sent) = zn_testkit::measure(crate::apply::expand(
+        &m,
+        &plan,
+        (1, &view),
+        &gate,
+        Some(edges),
+        &mut waits,
+    ))
+    .await;
+    assert_eq!(ran?, 0);
+    zn_testkit::Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check("an expand without steps", sent)?;
+    assert_eq!(
+        waits,
+        super::CascadeWaits {
+            waited_ms: 7 + 11,
+            refused: 2,
+        },
+        "both waits kept"
+    );
     Ok(())
 }

@@ -70,8 +70,8 @@ const CODE_CHARS_MAX: u32 = 16;
 /// (docs/decisions.md 5 "The install waits for delete jobs"): `zn_casca` in ASCII.
 pub const EDGE_LOCK: i64 = 0x7a6e_5f63_6173_6361;
 /// The advisory key every delete job's move into `checking` holds shared for its transaction
-/// ([`crate::db::Tx::phase_entry`]) and the install holds exclusive around a contract asked for, so
-/// no job enters the phase while a contract runs (docs/decisions.md 5 "The install waits for delete
+/// ([`crate::db::Tx::phase_entry`]) and the install holds exclusive around every contract, so no
+/// job enters the phase while a contract runs (docs/decisions.md 5 "The install waits for delete
 /// jobs"): `zn_contr` in ASCII.
 pub const CONTRACT_LOCK: i64 = 0x7a6e_5f63_6f6e_7472;
 /// The migration of part 3: the cross-tenant listing of live delete jobs, the check pass's scratch

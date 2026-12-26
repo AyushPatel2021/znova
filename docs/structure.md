@@ -1444,8 +1444,8 @@ foreign key into a table they may delete
 from, each retake of the edge key, and the
 data half's one wait for the tenants passed
 over, then ZN-M096; the contract lock before
-each contract step of a --contract run, then
-ZN-M091; 0 refuses at once);
+every contract a run runs, then ZN-M091; 0
+refuses at once);
 answers, decisions 3 "Bytes and memory in
 flight": ZN_ANSWER_BYTES 16777216 (65536 to
 1073741824), ZN_ANSWER_MEMORY 268435456 or

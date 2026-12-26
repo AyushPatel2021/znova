@@ -382,11 +382,12 @@ pub(crate) async fn schema(
                 release.id
             )));
         }
-        let check = gate
-            .contract
-            .then(|| contract_check(holds, &state, None, gate));
+        // Under the contract lock on every path (review of #768, lead FINAL): asked for, or run
+        // first by a new target, whose expand needs it (one release expanded at a time), so a
+        // live job refuses the whole run there, nothing changed and the release still expanded.
+        let check = contract_check(holds, &state, None, gate, changed);
         let waits = &mut out.cascade;
-        out.ran += locked(m, check.as_ref(), release.id, &previous, gate, waits).await?;
+        out.ran += locked(m, &check, release.id, &previous, gate, waits).await?;
         // Forgotten first: once its contract steps ran, no server of the release before serves.
         forget_relaxed(m, release.id).await?;
         out.contracted = Some(release.id);
@@ -418,7 +419,8 @@ pub(crate) async fn schema(
     };
     out.ran += expand(m, &plan, (id, &view), gate, edges, &mut out.cascade).await?;
     (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
-    let own = (gate.contract && !blocked).then(|| contract_check(holds, &state, Some(&next), gate));
+    let own = (gate.contract && !blocked)
+        .then(|| contract_check(holds, &state, Some(&next), gate, false));
     close_own(m, (id, &view), &plan, gate, own.as_ref(), &mut out).await?;
     out.state = next;
     Ok(out)
@@ -854,14 +856,14 @@ async fn releases_marked(m: &Migrator) -> Result<(Releases, Option<Mark>), Insta
 
 /// The run's G and the mark it started from.
 #[derive(Debug, Clone, Copy)]
-struct View {
+pub(crate) struct View {
     /// This run's G (`ZN_RELAX_WAIT_MS`), in ms: what the mark stores after it.
     own_ms: i64,
     mark: Option<Mark>,
 }
 
 impl View {
-    fn new(gate: &Gate, mark: Option<Mark>) -> Self {
+    pub(crate) fn new(gate: &Gate, mark: Option<Mark>) -> Self {
         Self {
             own_ms: i64::try_from(gate.relax_wait.as_millis()).unwrap_or(i64::MAX),
             mark,
@@ -1299,8 +1301,8 @@ async fn prechecked<'d>(
 }
 
 /// Release `id`'s relaxes ([`relax`]), then its expand steps ([`run`]) under `edges`, with what
-/// the waits cost put in `cascade` whether the steps succeed or not.
-async fn expand(
+/// the waits cost added to `cascade` whether the steps succeed or not.
+pub(crate) async fn expand(
     m: &Migrator,
     plan: &Plan,
     (id, view): (i64, &View),
@@ -1311,21 +1313,23 @@ async fn expand(
     relax(m, plan, id, view, gate).await?;
     let expanded = run(m, plan, Phase::Expand, gate, edges.as_mut()).await;
     if let Some(e) = &edges {
-        *cascade = e.waits();
+        // Added: the pending release's contract lock may have waited before in the same run.
+        *cascade = cascade.and(e.waits());
     }
     expanded
 }
 
-// ── a contract asked for runs under the contract lock | review of #768 ──
+// ── every contract runs under the contract lock | review of #768 ──
 
-/// What a contract asked for checks under the contract lock: the run's tenants
+/// What a contract checks under the contract lock: the run's tenants
 /// ([`crate::hold::ContractHolds::run`]) over the tables of `state` and, for the run's own release,
-/// of `next`.
+/// of `next`; `new_target` for the pending release's contract a new target runs first.
 fn contract_check<'a>(
     holds: &crate::hold::ContractHolds<'a>,
     state: &State,
     next: Option<&State>,
     gate: &Gate,
+    new_target: bool,
 ) -> crate::cascade::ContractCheck<'a> {
     let tables: BTreeSet<String> = state
         .tables
@@ -1338,25 +1342,23 @@ fn contract_check<'a>(
         tables: tables.into_iter().collect(),
         run: holds.run(),
         wait: gate.cascade_wait,
+        new_target,
     }
 }
 
-/// The contract steps of `plan` (release `release`'s), under the contract lock when asked for
-/// (`check`; [`crate::cascade::lock_contract`]), which is released after them on every path.
+/// The contract steps of `plan` (release `release`'s), under the contract lock (`check`;
+/// [`crate::cascade::lock_contract`]), which is released after them on every path.
 ///
 /// # Errors
 /// `ZN-M091` from the lock; a step's error; `ZN-M079`, `ZN-M080` from the release.
 pub(crate) async fn locked(
     m: &Migrator,
-    check: Option<&crate::cascade::ContractCheck<'_>>,
+    check: &crate::cascade::ContractCheck<'_>,
     release: i64,
     plan: &Plan,
     gate: &Gate,
     waits: &mut crate::cascade::CascadeWaits,
 ) -> Result<usize, InstallError> {
-    let Some(check) = check else {
-        return run(m, plan, Phase::Contract, gate, None).await;
-    };
     crate::cascade::lock_contract(m, check, release, waits).await?;
     match run(m, plan, Phase::Contract, gate, None).await {
         Ok(ran) => crate::cascade::unlock_contract(m).await.map(|()| ran),

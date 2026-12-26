@@ -222,8 +222,9 @@ this ran. Needs ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it):
                       ZN-M096, naming the tenants (a held tenant's job that deleted nothing yet is
                       refused instead, and one past that point stops the run at once); a tenant
                       whose jobs are checking or deleting is passed over and tried again after the
-                      others, in one wait for the run; the time waited and the jobs refused are
-                      printed, and in --json as cascade_waited_ms and cascade_refused
+                      others, in one wait for the run; every contract waits for a job moving into
+                      its checking phase, then stops with ZN-M091; the time waited and the jobs
+                      refused are printed, and in --json as cascade_waited_ms and cascade_refused
   --compute-ms N      how long one recompute page's compute call may run for this run, 1 to 30000
                       ms (default ZN_INSTALL_COMPUTE_MS, else 1000; out of range is ZN-M131, and
                       the variable is checked even when this overrides it): a page past it is
@@ -250,7 +251,9 @@ ZN-M160, or one row alone ran a compute past that
 deadline or memory limit, ZN-M130) with the install error, and how many tenants were already up to
 date and skipped (their last finished target is this one). While a tenant is held, a new target that
 would first contract the pending release is refused (ZN-M091); when only that target fixes the
-tenant, release its hold first with zn tenant release.
+tenant, release its hold first with zn tenant release. So is such a target, with or without
+--contract, while a tenant of the run has a delete job checking or deleting its records: nothing
+changed, the pending release stays expanded and serves; run again once the job ends.
 A step that cannot run in a transaction (a concurrent index build or drop, a concurrent detach)
 waits for its locks up to ZN_INSTALL_CONCURRENT_LOCK_MS (600000, 1000 to 86400000, ZN-S397), not
 the 3000 ms of the other DDL steps: it waits for every older transaction, a long read included,

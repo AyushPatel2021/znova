@@ -18,7 +18,11 @@
 //!    `ZN-M091` naming it, before anything changes; without `--contract` the run moves the others
 //!    and ends with `ZN-M096` naming it; a move into checking in flight (the contract lock held
 //!    shared) makes the contract wait and then refuse with `ZN-M091` naming the release, which stays
-//!    expanded and is contracted by a later run; no key is left behind.
+//!    expanded and is contracted by a later run; no key is left behind;
+//! 6. the pending release's contract a new target runs first, without `--contract`, is checked
+//!    under the contract lock too: a tenant with a job checking its records refuses the whole run
+//!    with `ZN-M091` naming the release and the tenant, nothing changed and the release still
+//!    expanded; once the job ends the same run contracts it and installs the new target.
 mod common;
 
 use std::time::Duration;
@@ -475,7 +479,7 @@ async fn a_contract_asked_for_is_refused_while_a_tenant_would_be_passed_over() -
     };
     let result = f.upgrade(&contract).await;
     assert!(
-        matches!(&result, Err(InstallError::ContractJobs { release: None, tenants }) if tenants == &[1]),
+        matches!(&result, Err(InstallError::ContractJobs { release: None, tenants, new_target: false }) if tenants == &[1]),
         "{result:?}"
     );
     let text = result.err().map_or_default(|e| e.to_string());
@@ -515,6 +519,7 @@ async fn a_move_into_checking_in_flight_makes_the_contract_wait_then_refuse() ->
         Err(InstallError::ContractJobs {
             release: Some(release),
             tenants,
+            new_target: false,
         }) if tenants.is_empty() => *release,
         other => return Err(format!("{other:?}").into()),
     };
@@ -530,6 +535,63 @@ async fn a_move_into_checking_in_flight_makes_the_contract_wait_then_refuse() ->
     let outcome = f.upgrade(&contract(0)?).await?;
     assert_eq!(outcome.contracted, Some(release), "{outcome:?}");
     assert_eq!(outcome.tenants.len(), 2, "{outcome:?}");
+    assert!(
+        f.probe.try_contract_lock().await?,
+        "free after the contract"
+    );
+    assert!(f.probe.unlock_contract().await?);
+    Ok(())
+}
+
+/// `store` with notes at `version`: a new target on the notes release, nothing else changed.
+fn later(path: &common::ModulePath, version: &str) -> Result<Vec<Module>> {
+    let mut store = store(true);
+    store["module"]["version"] = json!(version);
+    path.write(&people(), None, Some(&empty_lock()))?;
+    path.write(&store, None, Some(&empty_lock()))?;
+    path.load()
+}
+
+#[tokio::test]
+async fn a_new_target_runs_the_pending_contract_under_the_lock_and_a_live_job_refuses_it() -> Result
+{
+    let f = fixture().await?;
+    // The notes release, not contracted: it stays pending.
+    let notes = f.upgrade(&waiting(0)?).await?;
+    let pending = notes.release.ok_or("no release")?;
+    assert_eq!(notes.contracted, None, "{notes:?}");
+    // Tenant 1's job enters checking; a new target without --contract would contract the notes
+    // release first: refused, naming the release and the tenant.
+    let job = f.job(T1, &f.other, "checking").await?;
+    let modules = later(&f.path, "1.2.0")?;
+    let result = f.executor.run(&modules, &BOTH, &waiting(0)?).await;
+    assert!(
+        matches!(&result, Err(InstallError::ContractJobs { release: Some(r), tenants, new_target: true }) if *r == pending && tenants == &[1]),
+        "{result:?}"
+    );
+    let text = result.err().map_or_default(|e| e.to_string());
+    assert!(
+        text.starts_with(&format!(
+            "ZN-M091: a new target first runs the contract of release {pending}, which cannot \
+             run while tenant(s) 1 have"
+        )),
+        "{text}"
+    );
+    assert!(f.probe.try_contract_lock().await?, "free after the refusal");
+    assert!(f.probe.unlock_contract().await?);
+    // Nothing changed: the notes release is still the installed target.
+    let (state, _) = f.executor.installed().await?;
+    assert!(state.target.iter().any(|m| m.module.version == "1.1.0"));
+    // A walking job relies on nothing: once tenant 1's job is back there, the same run contracts
+    // the notes release (still expanded: only an expanded release is contracted) and installs the
+    // new target, as before.
+    f.set_state(T1, job, "walking").await?;
+    let outcome = f.executor.run(&modules, &BOTH, &waiting(0)?).await?;
+    assert_eq!(outcome.contracted, Some(pending), "{outcome:?}");
+    assert!(outcome.release.is_some_and(|r| r != pending), "{outcome:?}");
+    assert_eq!(outcome.tenants.len(), 2, "{outcome:?}");
+    let (state, _) = f.executor.installed().await?;
+    assert!(state.target.iter().any(|m| m.module.version == "1.2.0"));
     assert!(
         f.probe.try_contract_lock().await?,
         "free after the contract"

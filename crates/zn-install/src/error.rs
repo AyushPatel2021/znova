@@ -199,9 +199,13 @@ pub enum InstallError {
     /// changed. `Some`: refused right before that release's contract, under the contract lock (the
     /// tenants with such a job read again), or past `ZN_INSTALL_CASCADE_WAIT_MS` while a job's move
     /// into `checking` holds the lock (no tenant named); its contract steps did not run.
+    /// `new_target`: the contract was the pending release's, which a new target runs first, with
+    /// or without `--contract`; the new release's expand needs it, so the whole run is refused,
+    /// nothing changed, and the pending release stays expanded and serves.
     ContractJobs {
         release: Option<i64>,
         tenants: Vec<i64>,
+        new_target: bool,
     },
 }
 
@@ -425,9 +429,11 @@ impl fmt::Display for InstallError {
             | Self::ReleaseText { .. }
             | Self::ReleaseNotNow { .. } => self.fmt_hold(f),
             Self::DeleteJobs { .. } => self.fmt_delete_jobs(f),
-            Self::ContractJobs { release, tenants } => {
-                Self::fmt_contract_jobs(f, *release, tenants)
-            }
+            Self::ContractJobs {
+                release,
+                tenants,
+                new_target,
+            } => Self::fmt_contract_jobs(f, *release, tenants, *new_target),
         }
     }
 }
@@ -699,11 +705,13 @@ impl InstallError {
     }
 
     /// The text of a contract refused for delete jobs (`ZN-M091`): the first tenants by id, then
-    /// how many more.
+    /// how many more; for the pending release's contract a new target runs first (`new_target`),
+    /// what the new target waits for.
     fn fmt_contract_jobs(
         f: &mut fmt::Formatter<'_>,
         release: Option<i64>,
         tenants: &[i64],
+        new_target: bool,
     ) -> fmt::Result {
         let named = tenants
             .iter()
@@ -718,6 +726,25 @@ impl InstallError {
             String::new()
         };
         match release {
+            Some(release) if new_target => {
+                let jobs = if tenants.is_empty() {
+                    "a delete job moves into its checking phase (the contract lock stayed held \
+                     past ZN_INSTALL_CASCADE_WAIT_MS)"
+                        .to_owned()
+                } else {
+                    format!(
+                        "tenant(s) {named}{more} have delete jobs checking or deleting their \
+                         records (their data steps of that release would be passed over)"
+                    )
+                };
+                return write!(
+                    f,
+                    "a new target first runs the contract of release {release}, which cannot run \
+                     while {jobs}; nothing was changed and release {release} stays expanded and \
+                     serves. Run zn migrate again once their delete jobs end (GET \
+                     /api/v1/jobs/{{id}})"
+                );
+            }
             None => write!(
                 f,
                 "the contract cannot run while tenant(s) {named}{more} have delete jobs checking \
@@ -1217,6 +1244,7 @@ mod tests {
             InstallError::ContractJobs {
                 release: None,
                 tenants: (1..=n).collect(),
+                new_target: false,
             }
             .to_string()
         };
@@ -1230,6 +1258,54 @@ mod tests {
         assert!(
             many.contains("tenant(s) 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 2 more have"),
             "{many}"
+        );
+    }
+
+    #[test]
+    fn a_contract_refused_under_the_lock_names_the_release_and_what_to_run() {
+        let text = |tenants: Vec<i64>, new_target: bool| {
+            InstallError::ContractJobs {
+                release: Some(7),
+                tenants,
+                new_target,
+            }
+            .to_string()
+        };
+        // Asked for: the release's contract steps did not run; --contract again or without it.
+        let asked = text(vec![3], false);
+        assert!(
+            asked.starts_with(
+                "ZN-M091: the contract of release 7 cannot run while tenant(s) 3 have"
+            ),
+            "{asked}"
+        );
+        assert!(asked.contains("its contract steps did not run"), "{asked}");
+        assert!(asked.contains("or run without --contract"), "{asked}");
+        let deadline = text(vec![], false);
+        assert!(
+            deadline.contains("release 7 cannot run while a delete job moves into its checking"),
+            "{deadline}"
+        );
+        // A new target: nothing changed, the pending release serves, and running without
+        // --contract is no way out (it runs the same contract first).
+        let first = text(vec![3, 4], true);
+        assert!(
+            first.starts_with(
+                "ZN-M091: a new target first runs the contract of release 7, which cannot run \
+                 while tenant(s) 3, 4 have"
+            ),
+            "{first}"
+        );
+        assert!(
+            first.contains("nothing was changed and release 7 stays expanded and serves"),
+            "{first}"
+        );
+        assert!(first.ends_with("GET /api/v1/jobs/{id})"), "{first}");
+        assert!(!first.contains("--contract"), "{first}");
+        let in_flight = text(vec![], true);
+        assert!(
+            in_flight.contains("which cannot run while a delete job moves into its checking phase"),
+            "{in_flight}"
         );
     }
 }

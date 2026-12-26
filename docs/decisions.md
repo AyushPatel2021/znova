@@ -9808,8 +9808,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     released right after the last trigger step commits; a failed step, a refusal and the connection's end release
     it too, and a release that finds the key not held is `ZN-M079`. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
     to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`; per wait point: the drain, each
-    retake of the key before the first trigger step, the contract lock before each contract step of a
-    `--contract` run, and the data half's one wait for the run, so a run waits at
+    retake of the key before the first trigger step, the contract lock before each contract a run runs,
+    and the data half's one wait for the run, so a run waits at
     most a few times that, never once per tenant) the key is released and the run
     refuses with `ZN-M096`: the tenant ids (the first ten, then how many more), the constraint names and whether
     the phase ran in part.
@@ -9835,21 +9835,33 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     one's jobs in `checking`, `deleting` or `blocked` (`cascade::passed_over`); any found refuses the whole run
     with `ZN-M091` naming them, nothing changed. Reason: the contract runs in the schema half before the walk,
     and a tenant the walk passes over would not have finished the data steps of the release it closes; a refusal
-    with a code beats quietly changing what `--contract` does. Without `--contract` nothing is read. **The
-    contract lock** closes the window between that listing and the contract steps (for the run's own release it
+    with a code beats quietly changing what `--contract` does. Without `--contract` this first listing is not
+    read. **The contract lock** closes the window between that listing and the contract steps (for the run's own release it
     spans the expand and every index build; review of #768, lead FINAL): `zn_sql::cascade::CONTRACT_LOCK`, one key
     for the database. Every move of a job into `checking` sends `Tx::phase_entry` first, in its own transaction:
     one statement that tries the lock shared and the tenant's phase key exclusive, both for the transaction, and
     raises `ZNV01` (`ZN-S330`) when either is held, so the move stays put and is tried on a later visit (0 more
-    round trips than the phase key alone; the worker's move comes in 3b). Right before each contract step of a
-    `--contract` run (the pending release's and the run's own), the install takes the lock exclusive on its
+    round trips than the phase key alone; the worker's move comes in 3b). No contract runs while a job lives, on
+    any path (review of #768, lead FINAL): right before every contract (the pending release's, asked for or run
+    first by a new target with or without `--contract`, and the run's own, asked for), the install takes the
+    lock exclusive on its
     connection (try, polled like the drain up to `ZN_INSTALL_CASCADE_WAIT_MS`, one more wait point), repeats the
     check under it (the listing and the reads) and refuses with `ZN-M091` naming the release and the tenants when
     one shows up; else it runs the contract steps and releases the lock on every path (moved, failed, and the
     connection's end on a panic or drop; a release that finds it not held is `ZN-M079`). Past the wait while a
     move holds it shared: `ZN-M091` naming the release and no tenant. A refused own release is left `Expanded`,
-    as a contract not asked for, so it serves and a later run contracts it. Not `EDGE_LOCK`: the drain waits for
-    live jobs to end, and a fenced job would never end. **A held tenant never
+    as a contract not asked for, so it serves and a later run contracts it. **The pending release's contract a
+    new target runs first** refuses the whole run instead (`ZN-M091` naming the release and the tenants, its
+    error's `new_target` set, the text saying to run again once the jobs end, since running without
+    `--contract` is no way out): nothing is changed, so the pending release stays `Expanded` and serves. It is
+    not skipped while the new target goes on, because the new release's expand needs it: the releases are read
+    as the settled one, the one before it and one expanding (`apply::from_rows`), one `Expanded` at a time, and
+    a pending contract is planned again from the release before (`plan_recorded(before, state)`, checked
+    against its recorded hash), so expanding past it would lose its drops for good, and the release before
+    the pending one, which still serves while it is `Expanded`, would have to serve beside two newer ones.
+    Ending the run with success while leaving the new target uninstalled would quietly not deploy what was
+    asked. A held tenant refuses that contract the same way (`ZN-M091`, `ContractHeld`). Not `EDGE_LOCK`: the
+    drain waits for live jobs to end, and a fenced job would never end. **A held tenant never
     waits:** its jobs in `deleting` or `blocked` stay and resume after the move (it is a stated case: the run
     succeeds, then the job finishes), its `checking` jobs are refused (their check pass read data the step
     changes), and `walking` and `fencing` jobs wait and check the moved data (refusing them would fail deletes for
@@ -9869,9 +9881,11 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     `cascade/tests.rs`. **A `--contract` run:** one listing per 1,000 installed tables (none for a first
     install), plus one read per tenant of the run listed with a live job (a `walking` or `fencing` job relies on
     nothing, so the listing alone would refuse too much); 0 without `--contract` (`cascade/tests.rs` counts 0, 1,
-    2 and 1 + 2). Each contract step of a `--contract` run adds the lock's try and release (+2) and the check
-    again under it (the same listing and reads; 2 for the lock and its check plus 1 for the release with no job,
-    `cascade/tests.rs`).
+    2 and 1 + 2). Every contract a run runs, with or without `--contract`, adds the lock's try and release (+2)
+    and the check again under it (the same listing and reads; 2 for the lock and its check plus 1 for the release
+    with no job, `cascade/tests.rs`); a run of a new target that contracts the pending release first sends these
+    3 more than before. The expand adds its waits to those of the contract before it in the same run, so both
+    reach the outcome (`cascade/tests.rs`).
   - *Tests* (zn-install `tests/cascade_hold.rs`; the keys in zn-sql `tests/across.rs`): every live state holds and
     `ZN-M096` names the tenant and the key with nothing recorded; a job of a root that cannot reach the table, a
     finished or refused job and a plan without such a key hold nothing; the breaker refuses a held tenant's job
@@ -9882,7 +9896,10 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     error and no hang; a waiting tenant is passed over and tenants after it move, with one wait for the run;
     `--contract` with a tenant that would be passed over answers `ZN-M091` naming it and contracts nothing, and
     the same run without it moves the other tenant and ends with `ZN-M096`; a move into `checking` in flight makes
-    the contract wait, then refuse with `ZN-M091` naming the release, which a later run contracts. zn-sql
+    the contract wait, then refuse with `ZN-M091` naming the release, which a later run contracts; a new target
+    without `--contract` whose pending release's contract meets a tenant's `checking` job is refused with
+    `ZN-M091` naming the release and the tenant, nothing changed, and once the job is back to `walking` the same
+    run contracts the pending release and installs the new target. zn-sql
     `tests/across.rs`: a move into `checking` is refused while the install holds the lock or the tenant's phase
     key, and the install's try fails while a move is in flight. Unit tests (`cascade/tests.rs`,
     Postgres): the schema half's counts, the edge key free after a step that fails after the take, the phase key
