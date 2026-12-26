@@ -10,7 +10,7 @@ import { test } from "node:test";
 
 import type { ManifestJson } from "../src/manifest.ts";
 import { viewFileOf, withViews } from "../src/view-files.ts";
-import { MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PATCHES } from "../src/view-limits.ts";
+import { MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PATCHES } from "../src/view-limits.ts";
 import { withScratch, writeModule } from "./helpers.ts";
 
 /** A patch file of `sales:order_form` holding `ops` from line 3. */
@@ -293,4 +293,55 @@ test("withViews writes the patches sorted by id after the views, one patch per v
     writeModule(dir, { "views/p512.vue": PATCH('<remove target="x" />', "sales:v512") });
     assert.throws(() => withViews(dir, HEAD), /ZN-E535: views\/ holds 513 view patches, more than 512/);
   });
+});
+
+test("an op's own values are bounded at MAX_VIEW_ATTR_BYTES before any grammar reads them, at the op's line", async () => {
+  assert.equal(MAX_VIEW_ATTR_BYTES, 4096);
+  const at = MAX_VIEW_ATTR_BYTES;
+  const over = MAX_VIEW_ATTR_BYTES + 1;
+  // At the bound the value reaches its grammar: a 4,096-byte unset key is a key, a 4,096-byte target a target.
+  assert.deepEqual(((await read(PATCH(`<set target="x" unset="${"a".repeat(at)}" />`))) as { ops: { unset: string[] }[] }).ops[0]?.unset, ["a".repeat(at)]);
+  assert.equal(((await read(PATCH(`<remove target="${"a".repeat(at)}" />`))) as { ops: { target: string }[] }).ops[0]?.target, "a".repeat(at));
+  await refusedAll([
+    [PATCH(`<remove target="${"a".repeat(over)}" />`), /<remove>'s target is 4097 bytes, more than 4096/],
+    [PATCH(`<set target="x" unset="${"a".repeat(over)}" />`), /<set>'s unset is 4097 bytes, more than 4096/],
+    [PATCH(`<move target="x" to="${"a".repeat(over)}" place="end" />`), /<move>'s to is 4097 bytes, more than 4096/],
+    [PATCH(`<move target="x" to="y" place="index" index="${"1".repeat(over)}" />`), /<move>'s index is 4097 bytes/],
+    [PATCH(`<add target="x" place="${"a".repeat(over)}"><b /></add>`), /<add>'s place is 4097 bytes/],
+    // A value on a later line than its element is blamed at the element's line, the one the manifest keeps.
+    [PATCH(`<remove\n      target="${"a".repeat(over)}" />`), /<remove>'s target is 4097 bytes/],
+  ]);
+  await refusedAll([[PATCH('<remove target="x" />', "a".repeat(over)), /<patch>'s view is 4097 bytes, more than 4096/]], "ZN-E535", 2);
+});
+
+test("a set and an op's content hold at most MAX_VIEW_ATTRS keys and values of MAX_VIEW_ATTR_BYTES, under the patch's code", async () => {
+  assert.equal(MAX_VIEW_ATTRS, 64);
+  const keys = (n: number): string => Array.from({ length: n }, (_, i) => `data-k${i}="v"`).join(" ");
+  // A set counts its keys as the manifest holds them, `zn check`'s count: attributes, directives and unset keys, the
+  // target apart.
+  assert.equal(typeof (await read(PATCH(`<set target="x" ${keys(MAX_VIEW_ATTRS)} />`))), "object");
+  assert.equal(typeof (await read(PATCH(`<set target="x" ${keys(MAX_VIEW_ATTRS - 3)} :title="t" @click="go" unset="widget" />`))), "object");
+  assert.equal(typeof (await read(PATCH(`<set target="x" title="${"a".repeat(MAX_VIEW_ATTR_BYTES)}" />`))), "object");
+  assert.equal(typeof (await read(PATCH(`<add target="x" place="end"><b ${keys(MAX_VIEW_ATTRS)} /></add>`))), "object");
+  assert.equal(typeof (await read(PATCH(`<add target="x" place="end"><b title="${"a".repeat(MAX_VIEW_ATTR_BYTES)}" /></add>`))), "object");
+  await refusedAll([
+    [PATCH(`<set target="x" ${keys(MAX_VIEW_ATTRS + 1)} />`), /the set writes 65 keys, more than 64/],
+    [PATCH(`<set target="x" ${keys(MAX_VIEW_ATTRS - 2)} :title="t" @click="go" unset="widget" />`), /the set writes 65 keys, more than 64/],
+    [PATCH(`<set target="x" unset="${Array.from({ length: MAX_VIEW_ATTRS + 1 }, (_, i) => `u${i}`).join(", ")}" />`), /the set writes 65 keys, more than 64/],
+    [PATCH(`<set target="x" title="${"a".repeat(MAX_VIEW_ATTR_BYTES + 1)}" />`), /the attribute title's value is 4097 bytes, more than 4096/],
+    [PATCH(`<set target="x" v-if="${"a".repeat(MAX_VIEW_ATTR_BYTES + 1)}" />`), /4097 bytes, more than 4096/],
+    [PATCH(`<add target="x" place="end"><b ${keys(MAX_VIEW_ATTRS + 1)} /></add>`), /<b> holds 65 attributes and directives, more than 64/],
+    [PATCH(`<add target="x" place="end"><b title="${"a".repeat(MAX_VIEW_ATTR_BYTES + 1)}" /></add>`), /the attribute title's value is 4097 bytes/],
+  ]);
+});
+
+test("an attribute's refusal names its element's line, also when the attribute stands on a later line", async () => {
+  await refusedAll([
+    [PATCH('<set target="x"\n      id="y" />'), /a set writes id/],
+    [PATCH('<set target="x"\n      readOnly />'), /the set key readOnly is not in its normal form/],
+    [PATCH('<remove target="x"\n      place="end" />'), /<remove> holds the attribute place/],
+    [PATCH('<set target="x"\n      unset="a, a" />'), /unset holds a twice/],
+  ]);
+  await refusedAll([[PATCH('<add target="x" place="end"><b\n      href="/a" /></add>'), /<b> does not take the attribute href/]], "ZN-E530");
+  await refusedAll([[PATCH('<add target="x" place="end"><b id="a" /></add>\n    <swap target="y"><b\n      id="a" /></swap>'), /the id "a" is written twice, first on line 3/]], "ZN-E533", 4);
 });

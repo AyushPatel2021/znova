@@ -119,19 +119,21 @@ export function keysOf(
     forms.set(key, raw);
   };
   const statics: [string, string][] = [];
+  // An attribute's refusal names the element's line: the manifest keeps no line per attribute, so `zn check` names
+  // the same line (a directive keeps its own).
   for (const a of attributes) {
-    const at = `${scope.file}:${a.line}`;
+    const at = `${scope.file}:${line}`;
     const value = a.value ?? "";
-    bounded(scope, a.line, `the attribute ${a.name}'s value`, value);
+    bounded(scope, line, `the attribute ${a.name}'s value`, value);
     if (REFUSED_ATTRIBUTES.has(a.name.toLowerCase())) refuse(`${at}: the attribute ${a.name}, which views do not take`, ATTRIBUTE_FIX, CODES.viewPolicy);
-    if (a.name === "id") explicitId(scope, a);
+    if (a.name === "id") explicitId(scope, a, line);
     else if (!staticAllowed(holder, tag, a.name)) refuse(`${at}: <${tag}> does not take the attribute ${a.name}`, ATTRIBUTE_FIX, CODES.viewPolicy);
     if (URL_ATTRIBUTES.has(a.name.toLowerCase())) {
       const why = appUrl(value);
       if (why !== undefined) refuse(`${at}: ${a.name} ${JSON.stringify(value)}: ${why}`, "write a relative address or one of https, http, mailto or tel", CODES.viewPolicy);
     }
     // Vue merges a static class with a bound one by design: the only key with two forms.
-    form(a.name === "class" ? "class (static)" : hyphenate(a.name), a.name, a.line);
+    form(a.name === "class" ? "class (static)" : hyphenate(a.name), a.name, line);
     statics.push([a.name, value]);
   }
   const written: ViewDirectiveJson[] = [];
@@ -212,20 +214,23 @@ function placed(scope: TreeScope, holder: Holder, tag: string, d: ViewDirective,
   }
 }
 
-/** Checks an explicit `id`: static, of the id grammar, at most {@link MAX_VIEW_ID_BYTES} bytes, and once in its file (ZN-E533). */
-function explicitId(scope: TreeScope, a: ViewAttribute): void {
-  const at = `${scope.file}:${a.line}`;
+/**
+ * Checks an explicit `id`: static, of the id grammar, at most {@link MAX_VIEW_ID_BYTES} bytes, and once in its file
+ * (ZN-E533). `line` is its element's: a second element with the id is blamed, at its line.
+ */
+function explicitId(scope: TreeScope, a: ViewAttribute, line: number): void {
+  const at = `${scope.file}:${line}`;
   const value = a.value ?? "";
   if (!ID.test(value) || utf8Bytes(value) > MAX_VIEW_ID_BYTES) {
     refuse(`${at}: the id ${JSON.stringify(value)} is not a name of at most ${MAX_VIEW_ID_BYTES} bytes`, 'write the id in lowercase letters, digits and _, starting with a letter, e.g. id="totals"', CODES.viewId);
   }
   const first = scope.ids.get(value);
   if (first !== undefined) refuse(`${at}: the id ${JSON.stringify(value)} is written twice, first on line ${first}`, "give each element its own id", CODES.viewId);
-  scope.ids.set(value, a.line);
+  scope.ids.set(value, line);
 }
 
 /** Refuses a value or an expression past {@link MAX_VIEW_ATTR_BYTES} bytes, with the caller's per-file bound code. */
-function bounded(scope: TreeScope, line: number, what: string, text: string): void {
+export function bounded(scope: TreeScope, line: number, what: string, text: string): void {
   const bytes = utf8Bytes(text);
   if (bytes > MAX_VIEW_ATTR_BYTES) refuse(`${scope.file}:${line}: ${what} is ${bytes} bytes, more than ${MAX_VIEW_ATTR_BYTES}`, "move the long expression into the view's script, or the long text into a field", scope.bounds);
 }

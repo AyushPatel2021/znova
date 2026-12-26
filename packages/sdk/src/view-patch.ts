@@ -18,7 +18,7 @@ import { hyphenate } from "./view-parse.ts";
 import type { ViewElementJson, ViewNodeJson, ViewOpJson, ViewPatchJson, ViewPlaceJson } from "./manifest.ts";
 import { MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTRS } from "./view-limits.ts";
 import { POLICY } from "./view-policy.ts";
-import { grammar, keysOf, treeOf, type TreeScope } from "./view-tree.ts";
+import { bounded, grammar, keysOf, treeOf, type TreeScope } from "./view-tree.ts";
 
 const PATCH_FIX = 'write the patch as <patch view="<module>:<view>"> holding only op elements: add, swap, remove, set, move and wrap';
 const TARGET_FIX = 'write a target as an id, or steps separated by " > ", each an id or <tag>:<id>, e.g. target="main > customer"';
@@ -53,8 +53,11 @@ export function patchOf(scope: TreeScope, module: string, name: string, root: Vi
   const [directive] = root.directives;
   if (directive !== undefined) refuse(`${at(directive.line)}: ${directive.raw} on <patch>, which takes view="..." only`, PATCH_FIX);
   let view: string | undefined;
+  // Every value is bounded before any grammar reads it; an attribute's refusal names its element's line, the one
+  // the manifest keeps.
   for (const a of root.attributes) {
-    if (a.name !== "view") refuse(`${at(a.line)}: <patch> holds the attribute ${a.name}`, PATCH_FIX);
+    bounded(scope, root.line, `<patch>'s ${a.name}`, a.value ?? "");
+    if (a.name !== "view") refuse(`${at(root.line)}: <patch> holds the attribute ${a.name}`, PATCH_FIX);
     view = a.value ?? "";
   }
   if (view === undefined) return refuse(`${at(root.line)}: <patch> names no view`, PATCH_FIX);
@@ -78,16 +81,16 @@ export function patchOf(scope: TreeScope, module: string, name: string, root: Vi
 function opOf(scope: TreeScope, el: ViewElement): ViewOpJson {
   const at = (line: number): string => `${scope.file}:${line}`;
   const op = el.tag;
-  if (el.attributes.length + el.directives.length > MAX_VIEW_ATTRS) {
-    refuse(`${at(el.line)}: <${op}> holds ${el.attributes.length + el.directives.length} attributes and directives, more than ${MAX_VIEW_ATTRS}`, "split the set into two patches' worth of keys, or swap the element");
-  }
   const takes = TAKES[op] ?? [];
   const values = new Map<string, ViewAttribute>();
   const keys: ViewAttribute[] = [];
   for (const a of el.attributes) {
-    if (takes.includes(a.name)) values.set(a.name, a);
-    else if (op === "set") keys.push(a);
-    else refuse(`${at(a.line)}: <${op}> holds the attribute ${a.name}`, `write only ${takes.join(", ")} on <${op}>`);
+    if (takes.includes(a.name)) {
+      // An op's own value (target, to, place, index, unset) is bounded before its grammar reads it.
+      bounded(scope, el.line, `<${op}>'s ${a.name}`, a.value ?? "");
+      values.set(a.name, a);
+    } else if (op === "set") keys.push(a);
+    else refuse(`${at(el.line)}: <${op}> holds the attribute ${a.name}`, `write only ${takes.join(", ")} on <${op}>`);
   }
   if (op !== "set" && el.directives.length > 0) {
     const [d] = el.directives;
@@ -166,13 +169,17 @@ function wrapperOf(scope: TreeScope, el: ViewElement, content: readonly ViewNode
 /** A `set` op: its keys (static attributes and directives, each already in its normal form), checked as an element's, and its `unset`. */
 function setOf(scope: TreeScope, el: ViewElement, target: string, keys: readonly ViewAttribute[], unset: ViewAttribute | undefined): ViewOpJson {
   const at = (line: number): string => `${scope.file}:${line}`;
+  // A set's keys are what the manifest holds: its attributes, directives and unset keys, the target apart; `zn check`
+  // counts the same, so a set the build takes at the edge passes the check at it.
+  const count = keys.length + el.directives.length + (unset === undefined ? 0 : (unset.value ?? "").split(",").length);
+  if (count > MAX_VIEW_ATTRS) refuse(`${at(el.line)}: the set writes ${count} keys, more than ${MAX_VIEW_ATTRS}`, "split the keys between a set and a swap of the element");
   const written = new Set<string>();
   const normal = (line: number, raw: string, key: string, want: string): void => {
     if (key !== want) refuse(`${at(line)}: the set key ${raw} is not in its normal form`, `write it as ${want}`);
   };
   for (const a of keys) {
-    if (SET_REFUSED.has(a.name)) refuse(`${at(a.line)}: a set writes ${a.name}`, a.name === "id" ? "swap the element to give it another id" : "write that in a swap");
-    normal(a.line, a.name, a.name, hyphenate(a.name));
+    if (SET_REFUSED.has(a.name)) refuse(`${at(el.line)}: a set writes ${a.name}`, a.name === "id" ? "swap the element to give it another id" : "write that in a swap");
+    normal(el.line, a.name, a.name, hyphenate(a.name));
     written.add(a.name);
   }
   for (const d of el.directives) {
@@ -181,7 +188,7 @@ function setOf(scope: TreeScope, el: ViewElement, target: string, keys: readonly
     written.add(d.name === "bind" ? (d.argument ?? "") : d.name === "on" ? `@${d.argument ?? ""}` : d.name);
   }
   const { attributes, directives } = keysOf(scope, "set", "set", el.line, keys, el.directives);
-  const dropped = unset === undefined ? undefined : unsetOf(at(unset.line), unset.value ?? "", written);
+  const dropped = unset === undefined ? undefined : unsetOf(at(el.line), unset.value ?? "", written);
   if (attributes === undefined && directives === undefined && dropped === undefined) refuse(`${at(el.line)}: the set writes nothing`, 'write the keys to set, or unset="<key>, ..."');
   return {
     op: "set",
@@ -198,14 +205,16 @@ function unsetOf(at: string, value: string, written: ReadonlySet<string>): reado
   const fix = 'write unset="<key>, ...", each key a name in kebab-case or @<event>, e.g. unset="widget, @click"';
   if (value.trim() === "") return refuse(`${at}: unset is empty`, fix);
   const out: string[] = [];
+  const seen = new Set<string>();
   for (const piece of value.split(",")) {
     const key = piece.trim();
     const event = key.startsWith("@");
     const name = event ? key.slice(1) : key;
     if (!(event ? EVENT : ARGUMENT).test(name) || hyphenate(name) !== name) refuse(`${at}: unset holds ${JSON.stringify(key)}, which is not a key in its normal form`, fix);
     if (SET_REFUSED.has(name)) refuse(`${at}: unset holds ${key}`, "swap the element instead");
-    if (out.includes(key)) refuse(`${at}: unset holds ${key} twice`, "write each key once");
+    if (seen.has(key)) refuse(`${at}: unset holds ${key} twice`, "write each key once");
     if (written.has(key)) refuse(`${at}: the set writes ${key} and unsets it`, "write the key, or unset it");
+    seen.add(key);
     out.push(key);
   }
   return out;
