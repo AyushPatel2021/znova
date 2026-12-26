@@ -624,6 +624,7 @@ const hardener = __znHardener;
 const CODE_WRITE = "ZN-M055";
 const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
+const CODE_COMPANIES_PAGE = "ZN-L620";
 
 
 const DIGITS = /^-?[0-9]+$/;
@@ -917,8 +918,17 @@ function recordId(record      )         {
 }
 
 
+
+
+
+
+
 function callCtx(params        )                          {
-  return { now: params.now, today: params.today, tz: params.tz, user: params.user, company: params.company, companies: params.companies };
+  const given = (params                                                     ).companies;
+  const companies = given === undefined ? NONE : given;
+  const count = (params                                        ).companiesCount ?? (companies === null ? 0 : companies.length);
+  const next = (params                                              ).companiesNext ?? null;
+  return { now: params.now, today: params.today, tz: params.tz, user: params.user, company: params.company, companies, companiesCount: count, companiesNext: next };
 }
 
 
@@ -1116,6 +1126,8 @@ class Recorder {
            ops            = [];
            messages           = [];
 
+  companiesNext                     = undefined;
+
            run         = freeze({ __proto__: null });
           labels = 0;
 
@@ -1234,7 +1246,8 @@ class Recorder {
   }
 
   result()           {
-    return this.messages.length === 0 ? { ops: this.ops } : { ops: this.ops, messages: this.messages };
+    const set           = this.messages.length === 0 ? { ops: this.ops } : { ops: this.ops, messages: this.messages };
+    return this.companiesNext === undefined ? set : { ...set, companiesNext: this.companiesNext };
   }
 }
 
@@ -1512,8 +1525,9 @@ function refList(parent           , name        , col     , rows                
 }
 
 function actionCtx(params        , rec          )                          {
+  const call = callCtx(params);
   return freeze({
-    ...callCtx(params),
+    ...call,
     args: params.args ?? {},
     create(model         , input         ) {
       if (typeof model !== "string") throw fail(CODE_WRITE, "ctx.create(model, values) takes a model id");
@@ -1525,6 +1539,11 @@ function actionCtx(params        , rec          )                          {
     message(text         ) {
       if (typeof text !== "string") throw fail(CODE_WRITE, "ctx.message takes text");
       push(rec.messages, text);
+    },
+    moreCompanies() {
+      const next = call["companiesNext"];
+      if (typeof next !== "string") throw fail(CODE_COMPANIES_PAGE, "ctx.moreCompanies() asks for a next page of companies, and none follows (ctx.companiesNext is null)");
+      rec.companiesNext = next;
     },
     after: freeze({
       mail(id         , record         , options          ) {

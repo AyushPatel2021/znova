@@ -75,6 +75,7 @@ type Node = (row: Record<string, unknown>) => Operand;
 const CODE_WRITE = "ZN-M055";
 const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
+const CODE_COMPANIES_PAGE = "ZN-L620";
 
 /** An id as decimal text. */
 const DIGITS = /^-?[0-9]+$/;
@@ -367,9 +368,18 @@ function recordId(record: Base): bigint {
   return ids[rowOf(record)] ?? 0n;
 }
 
-/** The context of defaults, checks and actions; computes get none (decisions 2.1). */
+/**
+ * The context of defaults, checks and actions; computes get none (decisions 2.1). The fallbacks read the hosts that
+ * send fewer keys: one sending only the whole list (no `companiesCount`) as the list with its length and no next
+ * page, and one sending none of the three (zn-runtime's own calls) as `[]`, 0 and no next page, as before. The
+ * first may go once the server half of #325 lands; the second stays.
+ */
 function callCtx(params: Params): Record<string, unknown> {
-  return { now: params.now, today: params.today, tz: params.tz, user: params.user, company: params.company, companies: params.companies };
+  const given = (params as { readonly companies?: readonly string[] | null }).companies;
+  const companies = given === undefined ? NONE : given;
+  const count = (params as { readonly companiesCount?: number }).companiesCount ?? (companies === null ? 0 : companies.length);
+  const next = (params as { readonly companiesNext?: string | null }).companiesNext ?? null;
+  return { now: params.now, today: params.today, tz: params.tz, user: params.user, company: params.company, companies, companiesCount: count, companiesNext: next };
 }
 
 // ── Values out ──
@@ -566,6 +576,8 @@ const createdOf = new WeakMapOf<object, CreatedEntry>();
 class Recorder {
   readonly ops: WriteOp[] = [];
   readonly messages: string[] = [];
+  /** `params.companiesNext` when the run asked for the next page of companies (`ctx.moreCompanies()`). */
+  companiesNext: string | undefined = undefined;
   /** This run, as `createdOf` names it. */
   readonly run: object = freeze({ __proto__: null });
   private labels = 0;
@@ -685,7 +697,8 @@ class Recorder {
   }
 
   result(): WriteSet {
-    return this.messages.length === 0 ? { ops: this.ops } : { ops: this.ops, messages: this.messages };
+    const set: WriteSet = this.messages.length === 0 ? { ops: this.ops } : { ops: this.ops, messages: this.messages };
+    return this.companiesNext === undefined ? set : { ...set, companiesNext: this.companiesNext };
   }
 }
 
@@ -963,8 +976,9 @@ function refList(parent: DraftBase, name: string, col: Col, rows: readonly unkno
 }
 
 function actionCtx(params: Params, rec: Recorder): Record<string, unknown> {
+  const call = callCtx(params);
   return freeze({
-    ...callCtx(params),
+    ...call,
     args: params.args ?? {},
     create(model: unknown, input: unknown) {
       if (typeof model !== "string") throw fail(CODE_WRITE, "ctx.create(model, values) takes a model id");
@@ -976,6 +990,11 @@ function actionCtx(params: Params, rec: Recorder): Record<string, unknown> {
     message(text: unknown) {
       if (typeof text !== "string") throw fail(CODE_WRITE, "ctx.message takes text");
       push(rec.messages, text);
+    },
+    moreCompanies() {
+      const next = call["companiesNext"];
+      if (typeof next !== "string") throw fail(CODE_COMPANIES_PAGE, "ctx.moreCompanies() asks for a next page of companies, and none follows (ctx.companiesNext is null)");
+      rec.companiesNext = next;
     },
     after: freeze({
       mail(id: unknown, record: unknown, options?: unknown) {
