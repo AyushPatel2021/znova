@@ -1256,7 +1256,31 @@ only wake a worker sooner.
   below the poll it is one poll, the skip without back-off). Reason: one poll each was still a visit
   per poll per tenant for the whole grace (the review of 2026-12-26 measured 100 such tenants at
   3,340 empty leases in 52 s, 64 a second, 4 statements each, and no job ran); with the back-off such
-  a tenant costs about one lease a minute after its first six. The skip ends early, and the back-off
+  a tenant costs about one lease a minute after its first six. *To the burial* (2026-12-26, #776): when
+  every due job a barren visit saw is of a kind outside the worker's own (no due job of a kind it knows,
+  no lease run out), the skip keeps doubling past `ZN_JOBS_BARREN_MAX_MS` up to the first burial of one
+  of them, the earliest such ready job's `run_at` plus the grace (`zn_jobs::serve::skip_cap`). The lease
+  answers that time in its last column (`zn_sql::queue::Leases::bury_in`, still one statement, 4 per
+  visit): only when it took nothing, `dk` walks the tenant's distinct ready kinds with the oldest
+  `run_at` of each, one descent of `zn_job__kind_ready__ix` per kind, at most `KIND_WALK` of them (NULL
+  past it, and NULL when a due one is of a known kind or the running walk found a lease run out).
+  Reason: at one lease a minute, 5,000 such tenants still cost 84 leases a second for the whole grace
+  (the review of 2026-12-26d), for example during a rolling deploy that adds a kind. Nothing this worker
+  runs can come due for such a tenant before the burial without the listing counting more due jobs or
+  another admission, and both still end the skip at once; at the burial the visit buries the job and
+  the skip ends. Measured with 5,000 such tenants (one due job each), the default settings and the real
+  listing, both releases side by side for 25 minutes: over minutes 13 to 25, 4,615 leases a minute before
+  (77 a second, 18,570 statements a minute) and 769 after (13 a second, 3,627 statements a minute, of
+  them 550 listings), still falling as the skips double (computed: about 2.4 a second once they pass
+  2,048 s, then each tenant's burial). The first nine minutes match: the listing walks 5,000 tenants at
+  its page of 100 in about a minute, so a skip shorter than that lap cuts nothing; once whole pages are
+  skipped the relist (#733 below) lists up to 11 times a poll, one statement each. Tested: `tests/barren.rs`
+  (a tenant three seconds from its burial is visited at most 12 times before it, against 56 with
+  the longest skip as its cap), `serve/tests.rs` (the doubling to the burial, the start over on more due jobs and on
+  another admission, the minute's cap again without a burial time) and zn-sql `tests/queue_plans.rs`
+  (the time against 100,000 unrun jobs of three kinds in under 100 buffers, and NULL when the lease took a
+  job, a due job is of a known kind, a lease ran out, the walk reached its bound, or no grace). The skip
+  ends early, and the back-off
   starts over, when the tenant is listed with more due jobs than the fewest seen since its barren visit
   (a job enqueued for it or come due since, from any process: the listing's count is the one signal
   every worker shares, and no wake names a tenant; the fewest, so jobs another worker leased meanwhile
