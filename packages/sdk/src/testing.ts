@@ -22,9 +22,12 @@ type RecordFn = (row: object, ctx: object) => unknown;
 
 const UNDECLARED = "ZN-M052";
 
-/** A call context for tests: tenant 1, user 1 in company 1, the Unix epoch in UTC; `over` replaces parts. */
+/**
+ * A call context for tests: tenant 1, user 1 in company 1 (one company, so the list is whole), the Unix
+ * epoch in UTC; `over` replaces parts.
+ */
 export function ctxOf(over: object = {}): object {
-  return Object.freeze({ now: 0, today: 0, tz: "UTC", user: "1", company: "1", companies: ["1"], ...over });
+  return Object.freeze({ now: 0, today: 0, tz: "UTC", user: "1", company: "1", companies: ["1"], companiesCount: 1, companiesNext: null, ...over });
 }
 
 /** The entry `name` of section `section` of `model`, or a clear error. */

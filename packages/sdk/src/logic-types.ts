@@ -67,10 +67,19 @@ export interface Params {
   /** The user's current company, or `null` in a role run: a role run works in no company of its own. */
   readonly company: string | null;
   /**
-   * The user's companies, or `[]` in a role run: a role run works in every company of its tenant,
-   * which is never read or listed (docs/decisions.md "Jobs and schedules").
+   * The user's companies, lowest id first, or `[]` in a role run: a role run works in every company of
+   * its tenant, which is never read or listed (docs/decisions.md "Jobs and schedules"). `null` when the
+   * user has more than `ZN_COMPANIES_INLINE` (never a cut list): an action reads them a page at a time
+   * through `companiesNext`; on a page call it holds that page (docs/decisions.md 3 "No data caps").
    */
-  readonly companies: readonly string[];
+  readonly companies: readonly string[] | null;
+  /** How many companies the user has, exactly; 0 in a role run. */
+  readonly companiesCount: number;
+  /**
+   * The token of the next page of companies, or `null` when there is none (the list is whole, or this is
+   * its last page). An action returns it unchanged in its write set to be called again with that page.
+   */
+  readonly companiesNext: string | null;
   /**
    * Actions only: the caller's arguments, one entry per declared `params` name (null when omitted
    * without a default), checked like field values and in the JSON encoding of write-set values.
@@ -140,4 +149,9 @@ export type WriteOp =
 export interface WriteSet {
   readonly ops: readonly WriteOp[];
   readonly messages?: readonly string[];
+  /**
+   * `params.companiesNext`, unchanged, to be called again with the next page of companies: the ops and
+   * messages of every call join one write set, applied once. Any other value is `ZN-L620`.
+   */
+  readonly companiesNext?: string;
 }
