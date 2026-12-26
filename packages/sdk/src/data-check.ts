@@ -7,8 +7,9 @@
 // records. It also checks that each committed logic bundle matches the SHA-256 its manifest records.
 // `zn_install::shipped` runs the same checks again at install (ZN-M088).
 //
-// Everything here only reads files. Module code never runs in this process: the logic constraints run in the
-// data sandbox (`data-logic.ts`), on the bundle text read and hashed here, never on a file read again.
+// Everything here only reads files. Module code never runs in this process: the logic constraints run in data
+// sandboxes (`data-logic.ts`), on the bundle text read and hashed here, never on a file read again, a module's
+// rows over as many bounded requests as they take (`requestsOf`, rule 18), up to ZN_BUILD_SANDBOXES at once.
 
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";

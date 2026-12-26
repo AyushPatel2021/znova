@@ -91,8 +91,8 @@ function firstFile(dir: string): string {
  * it stops after the SDK has loaded, before any module code could. A folder without entries for these
  * flags logs no file at all.
  */
-async function sandboxReads(copy: string, folder: string, heapMb = 256): Promise<Map<string, boolean>> {
-  const ran = await node([...sandboxFlags(copy, heapMb), ...compileCacheFlags(folder), ENTRY, folder], { NODE_DEBUG_NATIVE: "COMPILE_CACHE" }, copy);
+async function sandboxReads(copy: string, folder: string, heapMb = 256, run: readonly string[] = []): Promise<Map<string, boolean>> {
+  const ran = await node([...sandboxFlags(copy, heapMb), ...compileCacheFlags(folder), ENTRY, folder, ...run], { NODE_DEBUG_NATIVE: "COMPILE_CACHE" }, copy);
   const reads = new Map<string, boolean>();
   for (const [, url, outcome] of ran.stderr.matchAll(/reading cache from \S+ for StrippedTypeScript (file:\/\/\S+?\.ts)\.\.\.(.*)/g)) {
     const path = fileURLToPath(url ?? "");
@@ -505,5 +505,19 @@ test("a temporary entry real Node leaves behind has the shape pruning removes", 
     const leftovers = readdirSync(join(second, version)).filter((name) => !entries.includes(name));
     assert.ok(leftovers.length > 0, "Node left its temporary entries");
     for (const name of leftovers) assert.match(name, LEFTOVER, "the LEFTOVER shape of compile-cache.ts");
+  });
+});
+
+test("the data sandbox loads the SDK through the warmed compile cache too, and not the evaluation's files (#312)", async () => {
+  await withScratch(async (dir) => {
+    const folder = compileFolder(join(dir, "cache"), unexpected);
+    assert.ok(folder !== undefined);
+    await warmCompileCache(folder, 256);
+    // The data run as `sandbox.ts` `logicInSandbox` starts it: the entry's second argument is `data`.
+    const reads = await sandboxReads(SDK_SRC, folder, 256, ["data"]);
+    assert.ok(reads.get("data-logic.ts") === true && reads.get("seal.ts") === true, `the data sandbox read its files from the cache (${[...reads.keys()].join(", ")})`);
+    assert.ok(!reads.has("evaluate.ts") && !reads.has("load.ts"), "the data sandbox loads none of the evaluation's files");
+    const missed = [...reads].filter(([file, hit]) => !hit && file !== "sandbox-main.ts").map(([file]) => file);
+    assert.deepEqual(missed, [], "every SDK file the data sandbox loads is warmed (add it to sandbox-warm.ts)");
   });
 });

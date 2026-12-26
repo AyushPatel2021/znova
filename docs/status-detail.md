@@ -1771,7 +1771,7 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    persistent `zn_audit` record once that table exists, and optionally a zn-auth "set by bootstrap"
    marker on the credential, so a reset is visible to the tenant's administrators.
    Module `base` is done (row above). Its follow-ups: the data-file checks moved into `zn-build`
-   (`packages/sdk/src/data-check.ts`, logic constraints in the data sandbox `data-logic.ts` run by `sandbox.ts` `logicInSandbox`, sealed by `seal.ts`; every
+   (`packages/sdk/src/data-check.ts`, logic constraints in data sandboxes `data-logic.ts` run by `sandbox.ts` `logicInSandbox`, sealed by `seal.ts`, over bounded requests (`ZN_BUILD_DATA_ROWS`, `ZN_BUILD_DATA_BYTES`); every
    `zn-build` run fails on a finding; #312, done); CI also runs `zn check` and `zn test` over modules/ through the CLI
    (`crates/zn-cli/tests/modules.rs`), next to `crates/zn-engine/tests/modules.rs` and the node:test
    logic tests; guard

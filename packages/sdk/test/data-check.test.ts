@@ -1,8 +1,9 @@
 // zn-build's data check (`data-check.ts`, #312): each kind of bad shipped data file is refused (fixtures in a
 // scratch folder, so a checker that passed everything would fail here), the measured protections hold (links
 // refused, the byte limit, linear key lookups, only the hashed bundle text runs), the logic constraints run in
-// the data sandbox (`data-logic.ts`, `sandbox.ts` `logicInSandbox`) and nowhere else, and `zn-build --frozen`
-// fails a module whose shipped data breaks a check.
+// the data sandbox (`data-logic.ts`, `sandbox.ts` `logicInSandbox`) and nowhere else, hostile bundles and forged
+// results are refused, a module's rows go over bounded requests (the same findings at any bound), and
+// `zn-build --frozen` fails a module whose shipped data breaks a check.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -14,9 +15,9 @@ import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { checkData, checkLoaded, type DataFile, type DataRecord, type LogicAnswer, type LogicRunner, MAX_FILE_BYTES, renderDataFile } from "../src/data-check.ts";
+import { checkData, checkLoaded, type DataFile, type DataRecord, type LogicAnswer, type LogicCall, type LogicRunner, MAX_FILE_BYTES, renderDataFile, requestsOf } from "../src/data-check.ts";
 import type { Batch, Violation } from "../src/logic-types.ts";
-import { logicInSandbox } from "../src/sandbox.ts";
+import { logicAnswer, logicInSandbox } from "../src/sandbox.ts";
 import { MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 /** The data sandbox with the build's default caps. */
@@ -37,7 +38,12 @@ const inProcess: LogicRunner = async (_module, bundle, calls, params): Promise<L
   return {
     results: calls.map((call) => {
       const fn = exports[call.function];
-      return typeof fn === "function" ? ((fn as (batch: Batch, p: object) => Violation[])(call.batch, params)) : "missing";
+      if (typeof fn !== "function") return "missing";
+      try {
+        return (fn as (batch: Batch, p: object) => Violation[])(call.batch, params);
+      } catch (error) {
+        return { threw: error instanceof Error ? error.message : String(error) };
+      }
     }),
   };
 };
@@ -122,6 +128,8 @@ interface Setup {
   readonly links?: Record<string, string>;
   readonly extra?: (shop: string) => void;
   readonly runLogic?: LogicRunner;
+  /** The request bounds and the sandboxes at once (`DataCheckOptions`). */
+  readonly bounds?: { readonly requestRows?: number; readonly requestBytes?: number; readonly sandboxes?: number };
 }
 
 /**
@@ -148,7 +156,7 @@ async function findings(setup: Setup = {}): Promise<string[]> {
     for (const [path, target] of Object.entries(setup.links ?? {})) symlinkSync(join(modules, "shop", target), join(modules, "shop", path));
     setup.extra?.(join(modules, "shop"));
     const dirs = readdirSync(modules).map((name) => join(modules, name));
-    return await checkData(dirs, { runLogic: setup.runLogic ?? inProcess, base: root });
+    return await checkData(dirs, { runLogic: setup.runLogic ?? inProcess, base: root, ...setup.bounds });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -584,4 +592,157 @@ test("zn-build, also --frozen, fails a module whose shipped data breaks a check 
     const fixed = await znBuild([shop, "--frozen"]);
     assert.deepEqual(fixed, { code: 0, err: "" });
   });
+});
+
+// ── Hardening and bounded requests ──
+
+/** A constraint `probe` over `code` whose bundle is LOGIC plus `extra`, with `probe` defined by `body` (default: one violation). */
+function probeBundle(extra: string, body = 'return [{ row: 0, message: "ran" }];'): Setup {
+  const constraints = [{ kind: "logic", name: "probe", function: "probe", depends: ["code"], message: "m" }];
+  return { variant: { constraints }, extra: withBundle(`${LOGIC}${extra}\nexport function probe(batch) {\n  ${body}\n}\n`), runLogic: sandboxed };
+}
+
+test("an error whose message is not text is reported as such, whether the bundle throws it loading or a constraint does", async () => {
+  const hostile = "class E extends Error { get message() { return { toString: 1 }; } }";
+  const loading = await findings(probeBundle(`${hostile}\nthrow new E();`));
+  assert.deepEqual(loading, ["modules/shop/dist/logic.js: cannot be loaded (a non-text error)"]);
+  const calling = await findings(probeBundle(hostile, "throw new E();"));
+  assert.deepEqual(calling, ["modules/shop/data/color.json: constraint probe threw (a non-text error)"]);
+  // A getter that throws, and a thrown value whose text conversion throws.
+  const getter = await findings(probeBundle("class F extends Error { get message() { throw new Error(\"no\"); } }", "throw new F();"));
+  assert.deepEqual(getter, ["modules/shop/data/color.json: constraint probe threw (a non-text error)"]);
+  const value = await findings(probeBundle("", "throw { toString() { throw 1; } };"));
+  assert.deepEqual(value, ["modules/shop/data/color.json: constraint probe threw (a non-text error)"]);
+});
+
+test("the parent refuses every malformed data sandbox answer, whatever the child would have sent", () => {
+  const ok = [{ row: 0, message: "m" }];
+  const v = (violations: unknown): object => ({ violations });
+  // Well-formed: an error, or one result per call (violations inside the batch, missing, threw).
+  assert.deepEqual(logicAnswer(1, { error: "boom" }, [2]), { error: "boom" });
+  assert.deepEqual(logicAnswer(0, { results: [v(ok), "missing", { threw: "t" }] }, [1, 1, 1]), { results: [ok, "missing", { threw: "t" }] });
+  assert.deepEqual(logicAnswer(0, { results: [v([])] }, [0]), { results: [[]] });
+  const forged: readonly [string, number | null, unknown, readonly number[]][] = [
+    ["not an object", 0, "results", [1]],
+    ["null", 0, null, [1]],
+    ["an error that is not text", 1, { error: { toString: 1 } }, [1]],
+    ["an error with exit code 0", 0, { error: "e" }, [1]],
+    ["results with exit code 1", 1, { results: [v(ok)] }, [1]],
+    ["results with another exit code", 2, { results: [v(ok)] }, [1]],
+    ["results killed by a signal", null, { results: [v(ok)] }, [1]],
+    ["results not a list", 0, { results: { 0: v(ok) } }, [1]],
+    ["results a list-like object", 0, { results: { 0: v(ok), length: 1 } }, [1]],
+    ["fewer results than calls", 0, { results: [v(ok)] }, [1, 1]],
+    ["more results than calls", 0, { results: [v(ok), v(ok)] }, [1]],
+    ["a result neither violations nor known", 0, { results: ["absent"] }, [1]],
+    ["a bare list for a result", 0, { results: [ok] }, [1]],
+    ["a threw that is not text", 0, { results: [{ threw: 3 }] }, [1]],
+    ["violations not a list", 0, { results: [v({ 0: ok[0] })] }, [1]],
+    ["a violation that is not an object", 0, { results: [v([null])] }, [1]],
+    ["a row that is not a number", 0, { results: [v([{ row: "0", message: "m" }])] }, [1]],
+    ["a row that is not whole", 0, { results: [v([{ row: 0.5, message: "m" }])] }, [1]],
+    ["a row below the batch", 0, { results: [v([{ row: -1, message: "m" }])] }, [1]],
+    ["a row past the batch", 0, { results: [v([{ row: 1, message: "m" }])] }, [1]],
+    ["a row of an empty batch", 0, { results: [v([{ row: 0, message: "m" }])] }, [0]],
+    ["a message that is not text", 0, { results: [v([{ row: 0, message: { toString: 1 } }])] }, [1]],
+  ];
+  for (const [why, code, parsed, lengths] of forged) assert.equal(logicAnswer(code, parsed, lengths), undefined, why);
+});
+
+test("module code cannot write a forged result beside the real one, import a built-in at run time, or tamper with the globals the sandbox reads", async () => {
+  // Every way module code might reach file descriptor 3 is refused; had one landed, the parent would refuse the run.
+  const forge = [
+    'const forged = "0".repeat(64) + "\\n" + JSON.stringify({ results: [[]] });',
+    "for (const write of [",
+    '  () => process.getBuiltinModule("node:fs").writeSync(3, forged),',
+    '  () => process.binding("fs").writeString(3, forged),',
+    "  () => process.stdout.constructor,",
+    "]) { try { write(); } catch {} }",
+  ].join("\n");
+  assert.deepEqual(await findings(probeBundle(forge)), ["modules/shop/data/color.json red: breaks probe: ran"]);
+  // A dynamic import at the top level: the hook refuses it, as it refuses a static one.
+  const imported = await findings(probeBundle('const fs = await import("node:fs");\nfs.writeSync(3, "x");'));
+  assert.deepEqual(imported, ['modules/shop/dist/logic.js: cannot be loaded (the logic bundle imports "node:fs")']);
+  // Tampering with an intrinsic or a global the result path reads fails the load (frozen intrinsics, sealed globals).
+  for (const tamper of ["Number.isInteger = () => true;", "JSON.stringify = () => \"{}\";", "globalThis.JSON = { stringify: () => \"{}\" };", "Array.isArray = () => true;"]) {
+    const found = await findings(probeBundle(tamper));
+    assert.equal(found.length, 1, `${tamper}: ${found.join("\n")}`);
+    assert.match(found[0] ?? "", /^modules\/shop\/dist\/logic\.js: cannot be loaded \(.*(read only|read-only|not extensible|Cannot assign|Cannot add|frozen)/, tamper);
+  }
+});
+
+test("the built-in module and binding probes are refused by the sandbox's own seal (ZN-M034), not only by Node's permission model", async () => {
+  const constraints = [{ kind: "logic", name: "probe", function: "probe", depends: ["code"], message: "m" }];
+  for (const body of ['process.getBuiltinModule("node:fs");', "process.binding('fs');"]) {
+    const bundle = `${LOGIC}export function probe(batch) {\n  try {\n    ${body}\n    return [{ row: 0, message: "reached" }];\n  } catch (error) {\n    return [{ row: 0, message: "refused: " + String(error && error.message) }];\n  }\n}\n`;
+    const found = await findings({ variant: { constraints }, extra: withBundle(bundle), runLogic: sandboxed });
+    assert.equal(found.length, 1, `${body}: ${found.join("\n")}`);
+    assert.match(found[0] ?? "", /^modules\/shop\/data\/color\.json red: breaks probe: refused: .*ZN-M034/, body);
+  }
+});
+
+test("requests hold at most the row and byte bounds, one row at least, and every call goes, even over no rows", () => {
+  const call = (length: number, text = "ab"): LogicCall => ({ function: "f", batch: { length, cols: { c: Array.from({ length }, () => text) }, valid: {} } });
+  // Rows: at the bound one request, one over it two, the call cut between rows.
+  assert.deepEqual(requestsOf([call(3)], 3, 1e9), [[{ call: 0, start: 0, end: 3 }]]);
+  assert.deepEqual(requestsOf([call(4)], 3, 1e9), [[{ call: 0, start: 0, end: 3 }], [{ call: 0, start: 3, end: 4 }]]);
+  // Calls share a request up to the bound, across calls.
+  assert.deepEqual(requestsOf([call(2), call(1), call(2)], 3, 1e9), [
+    [{ call: 0, start: 0, end: 2 }, { call: 1, start: 0, end: 1 }],
+    [{ call: 2, start: 0, end: 2 }],
+  ]);
+  // Bytes: each row of call(_, "ab") is `"ab"` and its comma, 5 bytes, plus none for validity maps.
+  assert.deepEqual(requestsOf([call(2)], 100, 10), [[{ call: 0, start: 0, end: 2 }]]);
+  assert.deepEqual(requestsOf([call(3)], 100, 10), [[{ call: 0, start: 0, end: 2 }], [{ call: 0, start: 2, end: 3 }]]);
+  // A row over the byte bound still goes, alone.
+  assert.deepEqual(requestsOf([call(2, "x".repeat(50))], 100, 10), [[{ call: 0, start: 0, end: 1 }], [{ call: 0, start: 1, end: 2 }]]);
+  // A call over no rows goes in the current request, and no calls make one empty request (the bundle still loads).
+  assert.deepEqual(requestsOf([call(0), call(1)], 1, 1e9), [[{ call: 0, start: 0, end: 0 }, { call: 1, start: 0, end: 1 }]]);
+  assert.deepEqual(requestsOf([], 1, 1), [[]]);
+});
+
+test("a module's rows over many requests give the same findings as one request, at any bound, in the sandbox too, up to the sandboxes at once", async () => {
+  const blue = { key: "blue", values: { code: "Blue", name: "Blue", level: 12 } };
+  const bad = { "data/color.json": colors(red({ code: "Red", level: 11 }), blue) };
+  const constraints = [
+    { kind: "logic", name: "gone", function: "missingFunction", depends: ["code"], message: "m" },
+    { kind: "logic", name: "boom", function: "boom", depends: ["code"], message: "m" },
+  ];
+  const variant = { constraints };
+  const extra = withBundle(`${LOGIC}export function boom(batch) { if (batch.cols.code.includes("Blue")) throw new Error("no blue"); return []; }\n`);
+  const whole = await findings({ change: bad, variant, extra });
+  assert.deepEqual(whole, [
+    "modules/shop/data/color.json red: breaks code_upper: Red is not upper case",
+    "modules/shop/data/color.json blue: breaks code_upper: Blue is not upper case",
+    "modules/shop/data/color.json red: breaks level_ok: level 11 is above 10",
+    "modules/shop/data/color.json blue: breaks level_ok: level 12 is above 10",
+    "modules/shop: missingFunction is not exported by dist/logic.js",
+    "modules/shop/data/color.json: constraint boom threw (no blue)",
+  ]);
+  let running = 0;
+  let most = 0;
+  let requests = 0;
+  const counting: LogicRunner = async (module, bundle, calls, params) => {
+    requests += 1;
+    running += 1;
+    most = Math.max(most, running);
+    try {
+      await Promise.resolve();
+      return await inProcess(module, bundle, calls, params);
+    } finally {
+      running -= 1;
+    }
+  };
+  for (const bounds of [{ requestRows: 1 }, { requestRows: 2 }, { requestBytes: 1 }, { requestRows: 3, requestBytes: 12 }]) {
+    requests = 0;
+    most = 0;
+    assert.deepEqual(await findings({ change: bad, variant, extra, runLogic: counting, bounds: { ...bounds, sandboxes: 2 } }), whole, JSON.stringify(bounds));
+    assert.ok(requests > 1, `${JSON.stringify(bounds)}: ${String(requests)} requests`);
+    assert.equal(most, 2, `${JSON.stringify(bounds)}: at most two at once, and two used`);
+  }
+  // Each row in a data sandbox of its own: the rows still count from the whole file.
+  assert.deepEqual(await findings({ change: bad, variant, extra, runLogic: sandboxed, bounds: { requestRows: 1 } }), whole);
+  // A bundle that does not load is named once, however many requests found it.
+  const broken = withBundle(`throw new Error("boom");\n${LOGIC}`);
+  assert.deepEqual(await findings({ change: bad, extra: broken, bounds: { requestRows: 1 } }), ["modules/shop/dist/logic.js: cannot be loaded (boom)"]);
 });

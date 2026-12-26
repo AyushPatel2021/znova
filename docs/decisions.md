@@ -8852,12 +8852,23 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   database refuses a record, `ZN-M160` the database refuses a value the load's compute cascade computed);
   the build-time check moved from a test of modules/ into `zn-build` (#312), so every module set, ours
   or an author's, is checked by the build that makes it, and `zn-build --frozen` fails a module whose
-  shipped data breaks a check. The logic constraints run in a data sandbox (`data-logic.ts`, started by
-  `sandbox.ts` `logicInSandbox` with the evaluation sandbox's flags and limits, one process per module and
-  every constraint of the module in it, the result HMAC-signed and its shape checked) on the bundle text
-  the check hashed. Reason: the bundle is module code and the build runs it nowhere else outside a
-  sandbox; importing it into the build's own process, as the test did, would give it the build's files,
-  environment and network. Shipped keys are permanent: a record is never re-keyed (structure.md section 3), since a
+  shipped data breaks a check. The logic constraints run in data sandboxes (`data-logic.ts` through
+  `sandbox-main.ts`, started by `sandbox.ts` `logicInSandbox` with the evaluation sandbox's flags and limits,
+  the compile cache read only, the result HMAC-signed and its shape checked) on the bundle text the check
+  hashed. Reason: the bundle is module code and the build runs it nowhere else outside a sandbox; importing
+  it into the build's own process, as the test did, would give it the build's files, environment and
+  network. Bounded requests (security review of #758, 2026-12-26; rules 18 and 20): a module's calls go
+  over as many requests as its rows take, each of at most `ZN_BUILD_DATA_ROWS` rows and
+  `ZN_BUILD_DATA_BYTES` bytes of values, one row at least, a call cut between rows where a limit falls
+  (`data-check.ts` `requestsOf`), each request in a sandbox of its own and up to `ZN_BUILD_SANDBOXES` at
+  once; one request per module held every batch at once, so large shipped data would run the sandbox out
+  of heap and many violations past `ZN_BUILD_RESULT_BYTES`, refusing data for its size. Cutting a batch
+  changes no finding, because a logic constraint judges each row on its own: the write path hands it only
+  the rows a write changed (section 4 "Logic constraints"). A bundle that does not load is reported once
+  per module however many requests found it. Results are not cached between builds: the constraints read
+  `now` and `today`, which no build cache can prove unchanged, so a cached pass could hide a date-bound
+  violation; the speed comes from the compile cache and the parallel requests instead (`base`, the one
+  module with logic constraints over shipped data, measured in #758). Shipped keys are permanent: a record is never re-keyed (structure.md section 3), since a
   new key is a new record and the old one is retired, not renamed.
   - **A tenant's failed shipped data stops only that tenant** (lead, 2026-11-24; owner may override).
     A `ZN-M089`/`ZN-M090` for one tenant is recorded for that tenant in `zn_tenant_hold` with its code
