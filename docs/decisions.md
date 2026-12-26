@@ -980,38 +980,61 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     everything due now, and what a page changes is due in the next round (`MAX_ROUNDS` as before). The
     constraint pass pages the same way (the read of what exists and the check per page).
   - *Halving* (as the install's recompute pages, section 5 "A page past the deadline"): a page over a limit is
-    tried again at half its ids, down to one row, and the rest of the group keeps the smaller size. By lane
-    (`zn_logic::Halving`, set with `Effects::halving`):
+    tried again at half its ids, down to one row, and the rest of the group keeps the smaller size. Which faults
+    halve is the same on every lane (`zn_logic::effects::halves`):
 
-    | Fault | Request | Job (a schedule's page) | Install (a shipped load) |
-    |---|---|---|---|
-    | `ZN-L612` input limit, `ZN-S335` answer memory, `ZN-L602` engine memory | halves | halves | halves |
-    | `ZN-L601` deadline, `ZN-L609` expired | answers as before | halves | halves |
-    | anything else | answers as before | answers as before | answers as before |
+    | Fault | Halves |
+    |---|---|
+    | `ZN-L612` input limit, `ZN-S335` answer memory, `ZN-L602` engine memory | always |
+    | `ZN-L601` deadline, `ZN-L609` expired | while the deadline of the request or job the write runs within (`zn_logic::runtime::within`) is still ahead; the install runs within none, so always |
+    | anything else | never |
 
     `ZN-L609` counts as the deadline too: a call cut at its deadline answers `ZN-L601`, but the caller's own
-    timer ends at the same instant and wins the race now and then. A request does not halve after the deadline:
-    its call's deadline is the request's own, so a smaller page cannot finish in time either. A page fails before
-    its `UPDATE` (its load, call and read of the current values come first), so nothing is taken back. A page of
-    one row still over a limit answers as before (`ZN-H423` on the record API): one record's input or memory, not
-    the data's size. Each halving is counted,
-    `zn_settle_halvings_total{lane}` (`request`, `job`, `install`; no tenant label).
+    timer ends at the same instant and wins the race now and then. A call gets the earlier of its own deadline
+    (`ZN_LOGIC_DEADLINE_MS`) and the request's. When the request's came first (`ZN_REQUEST_TIMEOUT_MS` at most the
+    logic deadline), the cut leaves no room, no smaller page could finish, and the request answers as before.
+    When the logic deadline came first (the request timeout goes up to 600 s), a smaller page may finish, so it
+    halves: answering at once would refuse a page that fits at half its size, a data cap (review of #760).
+  - *Only before the write.* A fault halves only before the page's `UPDATE` (`PageFault::Unwritten`): in the
+    load, the call or the read of the current values, and anywhere in a constraint page, which writes nothing. A
+    fault in the `UPDATE` or after it (the read behind a short write that tells a frozen reference,
+    `frozen_now`) answers as before (`PageFault::Written`): the page's rows may already hold their new values, so
+    a smaller page would read them as unchanged and never mark what depends on them due, leaving stored computes
+    stale without a word. Nothing written is tried again, so nothing is taken back. The read of what exists,
+    before the page, is outside halving on purpose: a `ZN-S335` there answers at once, since that read is ids
+    only. A page of one row still over a limit answers as before (`ZN-H423` on the record API): one record's
+    input or memory, not the data's size.
+  - *Reported* (rule 20). The request and job halvings are `zn_settle_halvings_total{lane}` (`request`, `job`;
+    no tenant label); a schedule's page puts its halvings on the job's line (`settle_halvings`, with the job id
+    and the schedule), and a failed attempt that halved logs them too, so an operator can lower
+    `ZN_RECOMPUTE_PAGE`. Installs run in `zn migrate`, not the server, so the server has no install series: the
+    shipped load's halvings are per tenant (`Loaded::halvings`), on the install's "tenant data steps done" line
+    and in `zn migrate`'s printout.
+  - *Accepted bound.* A job's halved page size lives only in its attempt: a retry starts again at
+    `ZN_RECOMPUTE_PAGE`, so an attempt cut at the logic deadline may spend up to about log2 of the page size
+    halvings, each up to that deadline (about 10 x 10 s at the defaults), until the attempt's own deadline stops
+    it. Accepted: the attempts are bounded and backed off, each by its deadline, and the job's line tells the
+    operator to lower the page; carrying the size across attempts would need state per job for a rare case.
   - *Who sets what.* The server sets the page size on every `Writer` (`AppState::recompute_page`, fixed before
-    the first request like `ZN_CASCADE_INLINE`); a schedule's page marks its writer as a job's
-    (`Writer::in_job`). The shipped load takes the install's recompute page size (`ZN_INSTALL_PAGE_ROWS`) and the
-    install lane, with no setting of its own; the data half writes the same values, only in pages, so
-    `SYNC_VERSION` stays.
+    the first request like `ZN_CASCADE_INLINE`); a schedule's page marks its writer as a job's (`Writer::in_job`,
+    its halvings counted on the job lane). The shipped load takes the install's recompute page size
+    (`ZN_INSTALL_PAGE_ROWS`) and the install lane, with no setting of its own; the data half writes the same
+    values, only in pages, so `SYNC_VERSION` stays.
   - *Statements* (rule 17). At or under one page per group every count is exactly what it was, so no route
     budget moves. Each further recompute page of a group costs three statements and its load's (the read of what
     exists, the load, which sends about a statement per level of the group's `depends` tree, the read of the
-    current values, the `UPDATE`) and one runtime call; each further constraint page
-    one statement and its load's; all inside the caller's one transaction. A halving adds the halves' statements
-    and nothing else. Traced (`tests/logic.rs`, `settle_trace_product_delete`): a product deleted with 60 lines
-    over 60 orders, `total` due on each order (a load of two statements: the orders, their lines) then a stored
-    sum of the totals on 12 contacts (two: the contacts, their orders), and a logic constraint on the orders
-    (two: the orders, their contacts), at pages of 10: 67 statements after the walk's (1 + 1 + 1 + 6 x 5 + 6 + 2
-    x 5 + 6 x 3), where one page per group sends 17. The design's first count (53) took every load as one
-    statement; a load sends one per level of its tree.
+    current values, the `UPDATE`), then the note's walk back from the rows it changed to what depends on them (a
+    statement per hop, when something does), and one runtime call; each further constraint page one statement
+    and its load's; all inside the caller's one transaction. A halving adds the halves' statements and the failed
+    page's statements up to its fault, nothing else. Traced (`tests/logic.rs`, `settle_trace_product_delete`): a
+    product deleted with 60 lines over 60 orders, `total` due on each order (a load of two statements: the
+    orders, their lines) then a stored sum of the totals on 12 contacts (two: the contacts, their orders), and a
+    logic constraint on the orders (two: the orders, their contacts), at pages of 10: 67 statements after the
+    walk's, 1 (the walk) + 1 (its notes) + 1 (the delete) + 6 x 5 (`total`: what exists, two loads, the current
+    values, the write) + 6 x 1 (each `total` page's walk back to the contacts) + 2 x 5 (`balance`) + 6 x 3 (the
+    constraint: what exists, two loads), where one page per group sends 17 (3 + 5 + 1 + 5 + 3). In
+    `settle_pages_keep_group_order` an `echo` page's walk back is two statements (to the order, then its lines).
+    The design's first count (53) took every load as one statement and left out the walk back.
   - Not chosen: a page by bytes (the loader already stops at the input limit; halving covers it), or starting a
     job for every large settle (a plain update has no continuation; a delete's continuation is the cascade job
     of "Deletes too big for one request" above, #742's second half).
