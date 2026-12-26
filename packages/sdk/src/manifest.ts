@@ -32,6 +32,8 @@ export interface ManifestJson {
   readonly patches?: readonly TemplateFileJson[];
   /** From `views/<name>.vue`, each root's declaration, sorted by id, written by the build (decisions 4.2 part 11). */
   readonly views?: readonly ViewJson[];
+  /** From `views/<name>.vue` files whose root is `<patch>`, sorted by id, written by the build (decisions 4.4). */
+  readonly view_patches?: readonly ViewPatchJson[];
   /** Written by the build from `logic/*.ts`, never by definitions. */
   readonly logic?: LogicJson;
 }
@@ -397,6 +399,8 @@ export interface ViewJson {
   readonly rows?: number;
   readonly start?: string;
   readonly end?: string;
+  /** The root's children (decisions 4.4 part 1); left out when the root has none, never written empty. */
+  readonly template?: readonly ViewNodeJson[];
 }
 
 /** A date bucket of a group term. */
@@ -443,4 +447,95 @@ export interface SequenceJson {
   readonly assign: "create" | { readonly when: { readonly [field: string]: readonly string[] } };
   /** The first number of every new series. */
   readonly start: number;
+}
+
+// ── a view's template tree and a module's view patches | views pipeline contract (#710) ──
+
+/**
+ * One node of a view's template tree (decisions 4.4 part 1): exactly one of an element, a text or an
+ * interpolation, each with the line it starts on. Keys in the Rust field order, written only when they apply;
+ * an optional list or map is left out when empty, never written empty.
+ */
+export type ViewNodeJson = ViewElementJson | ViewTextJson | ViewInterpolationJson;
+
+/** An HTML element, a component or a `<template>`. */
+export interface ViewElementJson {
+  /** As written: lowercase HTML, kebab-case components. */
+  readonly tag: string;
+  readonly line: number;
+  /** Static attributes, sorted by key; a bare attribute is `""`. */
+  readonly attributes?: { readonly [key: string]: string };
+  /** In written order. */
+  readonly directives?: readonly ViewDirectiveJson[];
+  readonly children?: readonly ViewNodeJson[];
+}
+
+/** Text as Vue's template compile sees it: entities decoded, white space condensed. */
+export interface ViewTextJson {
+  readonly text: string;
+  readonly line: number;
+}
+
+/** The expression of `{{ }}`. */
+export interface ViewInterpolationJson {
+  readonly interpolation: string;
+  readonly line: number;
+}
+
+/**
+ * A directive as Vue's parser decided its parts: `:x` is `bind`, `@x` is `on`, `#x` is `slot`; a same-name
+ * shorthand carries the expression Vue compiles for it (the camelized argument).
+ */
+export interface ViewDirectiveJson {
+  /** Without `v-`: `if`, `bind`, `on`, `slot`. */
+  readonly name: string;
+  readonly argument?: string;
+  /** In written order. */
+  readonly modifiers?: readonly string[];
+  readonly expression?: string;
+  readonly line: number;
+}
+
+/** A patch file of a module (decisions 4.4 part 6). */
+export interface ViewPatchJson {
+  /** `<module>:<file name>`. */
+  readonly id: string;
+  /** The view it patches, `<module>:<name>`. */
+  readonly view: string;
+  readonly line: number;
+  /** In file order; always written. */
+  readonly ops: readonly ViewOpJson[];
+}
+
+/** The six ops, in our own words (4 "Views"). */
+export type ViewOpKindJson = "add" | "swap" | "remove" | "set" | "move" | "wrap";
+
+/** Where an add or a move puts its content. */
+export type ViewPlaceJson = "above" | "below" | "start" | "end" | "index";
+
+/**
+ * One op of a patch: one flat set of keys in the Rust field order, written only when they apply (which keys fit
+ * which op is `zn check`'s, `ZN-E535`).
+ */
+export interface ViewOpJson {
+  readonly op: ViewOpKindJson;
+  /** `step (" > " step)*`, a step `id` or `tag:id`. */
+  readonly target: string;
+  /** A move's destination. */
+  readonly to?: string;
+  /** An add's or a move's place. */
+  readonly place?: ViewPlaceJson;
+  /** With the `index` place, 0-based. */
+  readonly index?: number;
+  /** A set's static keys, sorted. */
+  readonly attributes?: { readonly [key: string]: string };
+  /** A set's directive keys. */
+  readonly directives?: readonly ViewDirectiveJson[];
+  /** The keys a set drops. */
+  readonly unset?: readonly string[];
+  /** What an add puts in or a swap puts in place; always written on those ops. */
+  readonly content?: readonly ViewNodeJson[];
+  /** A wrap's one element, with an explicit id and no children. */
+  readonly with?: ViewElementJson;
+  readonly line: number;
 }

@@ -7696,6 +7696,24 @@ upgrade fixture, and the open item "Compiled client per module set" stays open. 
   so the module raises its version (section 5); `zn plan` has no step.
 - A disabled patch file is `views/<name>.vue` in `module.disabled`, as a disabled view: `ZN-M041` and `ZN-E185`
   accept it, and `ZN-E185` refuses a manifest still holding its id.
+- *As built* (PR 1, 2026-12-26, #710; lead under autopilot). Keys in the agreed order: a node `tag, line,
+  attributes, directives, children` (a text `text, line`, an interpolation `interpolation, line`), a directive `name,
+  argument, modifiers, expression, line`, a patch `id, view, line, ops`, an op `op, target, to, place, index,
+  attributes, directives, unset, content, with, line`; a view's `template` is its last key. One form per manifest:
+  an optional list or map (`template`, `attributes`, `directives`, `children`, `modifiers`, `unset`,
+  `view_patches`) is left out when empty and refused when written empty (a view's `group_by` precedent), while
+  `ops` and an add's or a swap's `content` are always written (an empty one is `ZN-E535`); an empty `expression`
+  reads as written (a blank one is `ZN-E530`). A node is read through one reader of every key, so a mixed form or an
+  unknown key fails to parse. An op is one flat set of keys rather than one type per op: which keys fit which op
+  (`index` only with the `index` place, `content` only on an add or a swap, `with` only on a wrap) is `zn check`'s,
+  `ZN-E535` with a pointer, so a hand-edited manifest gets the code and the place instead of a parse error; a wrap's
+  `with` is read as an element. Reason: the build never writes a misfit key, so the choice only decides which
+  answer an edited manifest gets, and a code with a pointer is the better one. `spec/vectors/views.json` holds each
+  case as a module set of files, each with its source as the build reads it (the root inside its one
+  `<template>` block, so the root is on line 2) and the entry the build writes for it, the expected finding (code,
+  module, pointer, line, severity) or `ok`, and its side: `both`, `check` (only `zn check` can judge it) or `build`
+  (only the build can, such as a file's blocks, which the manifest never holds); `url.json` holds each value with
+  its answer in both modes.
 
 **2. Bounds** (rule 18). Named constants of the contract in `manifest/view.rs`, copied in `view-limits.ts`: structural
 limits of a declaration an author writes, never a cap on data (4.3 part 4's and VK1's precedent; the parse's time and
@@ -7745,7 +7763,20 @@ installation. The manifest is untrusted, so `zn check` runs again everything the
   takes, the global attributes and their name grammars, the URL attributes, the directives allowed with their
   modifiers, and the `set` keys refused. TypeScript imports it; Rust reads the same file with `include_str!` into a
   typed table (a test refuses an unknown key in it). Under the SDK's `src/` it is in `stamp.ts`'s SDK hash, so a
-  change rebuilds every module, and it ships with the SDK. Neither side holds a copy of a list.
+  change rebuilds every module, and it ships with the SDK. Neither side holds a copy of a list. *As built* (PR 1): the
+  keys `html` (each tag with its own attributes), `global`, `global_prefixes`, `text_bindings`, `refused_attributes`,
+  `refused_tags`, `url_attributes`, `url_schemes`, `directives` (each with `argument` and `expression`, `none`,
+  `required` or `optional`, and its `modifiers`), `set_refused` and `grammars` (`tag`, `argument`, `event`,
+  `suffix`, `id`), read by `zn_engine::manifest::view_policy` once. A grammar is a regular expression in a small
+  subset (literal characters, classes with ranges, groups, `*`, `+`, `?`, matched whole) that the SDK runs as a
+  `RegExp` and Rust runs through its own Thompson automaton (`manifest/view/grammar.rs`, linear in the name, never
+  backtracking). Rule 15: the workspace holds no regular expression crate, and a small linear subset over constants
+  of our own costs less than `regex` and its sub-crates, so we build it and add no dependency; a hand-written copy of
+  each grammar in Rust would be a second list. A name past `MAX_MATCH_BYTES` (4,096 bytes) matches no grammar, so the
+  matcher bounds its own input (rule 18). A pattern outside the subset fails the policy's read and its test; a `-`
+  in a class is literal only first or last (`[--z]` reads differently in the two engines, so it is refused).
+  `spec/vectors/grammars.json` holds each grammar's accepted and refused names, run by both sides against the
+  policy's patterns, and the patterns outside the subset, run by Rust.
 - **Shared vectors**: `spec/vectors/views.json`, cases of a tree, a patch or a module set with the code and pointer
   expected, or `ok`. The SDK runs the cases a build can judge, zn-engine runs every case; a case only `zn check`
   judges says so (`"side": "check"`, among them an explicit id equal to another element's naming attribute), so none
@@ -8026,7 +8057,10 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
 Frontend phase, with the design that settles "Compiled client per module set": JSON patch files
 (`views/<name>.patch.json`, which 4 "Views" also accepts); the script and style join (a reader, then a writer); the
 client compile (a module set key, an export of the merged trees from zn-engine, canonical text re-parsed equal before
-compiling, the `id`, `safeUrl` and component transforms, a cache per view, `ZN-E539`, the CSP above).
+compiling, the `id`, `safeUrl` and component transforms, a cache per view, `ZN-E539`, the CSP above). The export needs
+a flatter form than the manifest's nested `children`: a merged tree at `MAX_MERGED_VIEW_DEPTH` (64) nests about 130
+JSON levels, past serde_json's default stop of 128, so nested JSON could not be read back (nodes listed with their
+parent's index, for example).
 
 **Section 12 concepts.** Apply: caching (the merge recomputed per registry load, as fresh as every manifest fact; the
 build cache's hashes cover the policy file and the parser); monitoring (stable codes with file lines for every

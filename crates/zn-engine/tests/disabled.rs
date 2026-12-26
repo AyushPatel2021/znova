@@ -251,3 +251,29 @@ fn a_disabled_view_is_listed_and_never_in_views() {
         ]
     );
 }
+
+/// A disabled patch file (`views/<name>.vue` whose root is `<patch>`, docs/decisions.md 4.4 part 1)
+/// is listed as a disabled view is and writes no entry, so a manifest that still holds the patch's
+/// id is `ZN-E185` at the patch.
+#[test]
+fn a_disabled_patch_file_is_listed_and_never_in_view_patches() {
+    let entries = |m: Vec<Json>| -> Vec<String> {
+        codes(&run(m))
+            .into_iter()
+            .filter(|(c, _, _)| *c == code::DISABLED_ENTRY)
+            .map(|(_, module, pointer)| format!("{module}{pointer}"))
+            .collect()
+    };
+    let mut listed = all_json();
+    listed[SALES]["module"]["disabled"] = json!(["views/order_form_more.vue"]);
+    assert_eq!(entries(listed.clone()), Vec::<String>::new());
+    let patch = |id: &str| {
+        json!({"id": id, "view": "sales:order_form", "line": 1,
+               "ops": [{"op": "remove", "target": "customer", "line": 2}]})
+    };
+    listed[SALES]["view_patches"] = json!([
+        patch("sales:order_form_less"),
+        patch("sales:order_form_more")
+    ]);
+    assert_eq!(entries(listed), ["sales/view_patches/1"]);
+}
