@@ -6,8 +6,8 @@
 //!    the writer refuses a body that is not printable ASCII JSON of the record's shape (`ZA562`);
 //! 2. the application role cannot insert, update or delete a record, write the head or reach a
 //!    partition (`42501`); it reads only its own tenant's records;
-//! 3. 100 appends of one tenant at once give `seq` 1 to 100 with no gap or fork, and verification
-//!    holds while appends run beside it;
+//! 3. 100 appends of one tenant, ten at once, give `seq` 1 to 100 with no gap or fork, and
+//!    verification holds while appends run beside it; no caller waits for a connection (#750);
 //! 4. verification finds an edited body, an edited column, an edited `prev_hash`, a removed row, a
 //!    reordered pair, a forged body whose hash was recomputed, a row past the head, an edited head
 //!    and a record from the future, each at the right `seq` and with its code, also across pages;
@@ -126,15 +126,7 @@ impl Log {
 
     /// One action's wave: the record pushed last, committed. Answers its `seq`.
     async fn append(&self, tenant: TenantId, body: &Body) -> Result<i64> {
-        let tx = self.t.db().begin(tenant).await?;
-        let mut wave = Wave::new();
-        let at = wave.push(Item::Fixed(audit::append(
-            tenant,
-            body,
-            BodyLimit::default(),
-        )?));
-        let answers = tx.finish(wave, End::Commit).await?;
-        Ok(audit::appended(answers.get(at))?)
+        append_on(self.t.db(), tenant, body).await
     }
 
     async fn appends(&self, tenant: TenantId, n: u32) -> Result {
@@ -389,23 +381,52 @@ async fn the_application_role_cannot_write_the_log_or_reach_a_partition() -> Res
 #[tokio::test]
 async fn a_hundred_appends_at_once_number_without_a_gap() -> Result {
     with_log("", async |log| {
+        // A pool of its own whose tenant share holds every caller at once: a round of `AT_ONCE`
+        // appends and the verification beside them. No caller ever waits for a connection, so the
+        // outcome never depends on the pool's wait (1 s) and a slow runner (#750); the lane's
+        // counters prove it below. The appends of a round still race for the audit head together.
+        const AT_ONCE: usize = 10;
+        let mut config = zn_sql::DbConfig::requests(log.t.app_url());
+        config.readers = 1;
+        config.scanners = 0;
+        config.writers = AT_ONCE + 2;
+        config.waits.per_tenant = AT_ONCE + 1;
+        let db = zn_sql::Db::connect(&config).await?;
         let body = record("ops")?;
-        let appends = (0..100).map(|_| log.append(ONE, &body));
+        let appends = async {
+            let mut seqs = Vec::with_capacity(100);
+            for _ in 0..100 / AT_ONCE {
+                seqs.extend(join_all((0..AT_ONCE).map(|_| append_on(&db, ONE, &body))).await?);
+            }
+            Ok::<Vec<i64>, Box<dyn Error>>(seqs)
+        };
         let verify = async {
             // Verifications beside the appends see a consistent snapshot: never a false break.
             for _ in 0..5 {
-                let v = log.verify_paged(ONE, VerifyPage::new(100)?, None).await?;
+                let v = audit::verify(
+                    &db,
+                    ONE,
+                    VerifyPage::new(100)?,
+                    VerifyStatement::default(),
+                    audit::KEEP.from_vars(|_| None)?,
+                    None,
+                )
+                .await?;
                 assert_eq!(v.broken, None, "{v:?}");
                 tokio::task::yield_now().await;
             }
             Ok::<(), Box<dyn Error>>(())
         };
-        let (seqs, verified) = tokio::join!(join_all(appends), verify);
+        let (seqs, verified) = tokio::join!(appends, verify);
         verified?;
         let mut seqs = seqs?;
         seqs.sort_unstable();
         assert_eq!(seqs, (1..=100).collect::<Vec<i64>>());
         assert_holds(&log.verify(ONE, None).await?, 100, 100);
+        // Every lease found a connection of its tenant's share at once: none waited, none was
+        // refused.
+        let write = db.lanes().write;
+        assert_eq!((write.waits, write.busy), (0, 0), "{write:?}");
         Ok(())
     })
     .await
@@ -1807,4 +1828,18 @@ async fn a_record_counts_once_its_transaction_commits() -> Result {
         Ok(())
     })
     .await
+}
+
+/// One action's wave on `db`, the record pushed last, committed. Answers its
+/// `seq`.
+async fn append_on(db: &zn_sql::Db, tenant: TenantId, body: &Body) -> Result<i64> {
+    let tx = db.begin(tenant).await?;
+    let mut wave = Wave::new();
+    let at = wave.push(Item::Fixed(audit::append(
+        tenant,
+        body,
+        BodyLimit::default(),
+    )?));
+    let answers = tx.finish(wave, End::Commit).await?;
+    Ok(audit::appended(answers.get(at))?)
 }
