@@ -114,6 +114,7 @@ pub async fn run(
 ) -> Result<Ran, ApiError> {
     let registry = state.registry();
     let mut w = Writer::new(state, tx, caller, meter);
+    w.in_job();
     let (batch, ids) = match schedule.model.and_then(|m| registry.get(m)) {
         Some(model) => {
             let (ids, matched) = page(state, tx, caller, schedule, model, after).await?;

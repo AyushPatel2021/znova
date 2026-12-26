@@ -357,6 +357,10 @@ pub struct Config {
     /// visits find nothing the worker runs, doubled from one poll on each such visit
     /// (docs/decisions.md 2.3 "Leases", #718).
     pub jobs_barren_max: Duration,
+    /// `ZN_RECOMPUTE_PAGE` (1,000, 1 to 10,000, else `ZN-H508`): the due ids one settle page
+    /// recomputes or checks (`zn_logic::Effects::recompute_page`); more due rows take more pages,
+    /// never a refusal (docs/decisions.md 2.2 "Settle pages").
+    pub recompute_page: u32,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -494,6 +498,7 @@ impl fmt::Debug for Config {
             .field("writes", &self.writes)
             .field("cascade_inline", &self.cascade_inline)
             .field("jobs_barren_max", &self.jobs_barren_max)
+            .field("recompute_page", &self.recompute_page)
             .finish()
     }
 }
@@ -642,6 +647,7 @@ impl Config {
             writes: writes(&get, lock_cap(&get)?)?,
             cascade_inline: cascade_inline(&get, lock_cap(&get)?)?,
             jobs_barren_max: jobs_barren_max(&get)?,
+            recompute_page: recompute_page(&get)?,
         };
         config.relax_fits()?;
         config.blocking_fits().map(|()| config)
@@ -2504,6 +2510,17 @@ fn jobs_barren_max(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, Co
         millis(zn_jobs::MAX_BARREN_SKIP),
     )
     .map(Duration::from_millis)
+}
+
+// ── settle pages | docs/decisions.md 2.2 "Settle pages" ──
+
+/// `ZN_RECOMPUTE_PAGE`: 1 to 10,000 due ids per settle page, [`zn_logic::effects::RECOMPUTE_PAGE`]
+/// when unset, else `ZN-H508`.
+fn recompute_page(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    let default = u64::from(zn_logic::effects::RECOMPUTE_PAGE);
+    number(get, "ZN_RECOMPUTE_PAGE", default, 1, 10_000)
+        .and_then(|n| u32::try_from(n).map_err(|_| err("ZN_RECOMPUTE_PAGE", "too large")))
+        .map_err(|e| err(e.var, format!("ZN-H508: {}", e.reason)))
 }
 
 #[cfg(test)]
@@ -5393,6 +5410,28 @@ mod tests {
                     .as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_BARREN_MAX_MS")),
                 "{value}: {refused:?}"
+            );
+        }
+    }
+
+    // ── settle pages | docs/decisions.md 2.2 "Settle pages" ──
+
+    #[test]
+    fn recompute_page_setting_limits() {
+        let page = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.recompute_page)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(page(&[]), Ok(1_000));
+        assert_eq!(page(&[("ZN_RECOMPUTE_PAGE", "1")]), Ok(1));
+        assert_eq!(page(&[("ZN_RECOMPUTE_PAGE", "10000")]), Ok(10_000));
+        for bad in ["0", "10001", "x", "-1", "1.5"] {
+            let got = page(&[("ZN_RECOMPUTE_PAGE", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_RECOMPUTE_PAGE: ZN-H508")),
+                "{bad:?}: {got:?}"
             );
         }
     }

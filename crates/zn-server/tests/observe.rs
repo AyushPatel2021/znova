@@ -622,6 +622,12 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
                 "{series}: {text}"
             );
         }
+        // The settle pages halved, by lane, whether or not a module has logic (decisions 2.2
+        // "Settle pages").
+        for lane in ["request", "job", "install"] {
+            let series = format!("zn_settle_halvings_total{{lane=\"{lane}\"}} 0");
+            assert!(text.contains(&series), "{series}: {text}");
+        }
         // The refused scrapes took nothing from the scraper's budget of 2; above it in one
         // window (60 s, so no wall-clock bound): 429 with Retry-After.
         let second = send(&router, get(Some(format!("Bearer {token}")))?).await?;

@@ -231,6 +231,7 @@ impl<'a> Writer<'a> {
             params.clone(),
         );
         effects.reach_page(state.cascade_inline());
+        effects.recompute_page(state.recompute_page());
         Self {
             state,
             tx,
@@ -1984,6 +1985,16 @@ fn bumped(
         user.map(Value::Int),
     ]);
     Ok(())
+}
+
+// ── Settle pages (docs/decisions.md 2.2 "Settle pages") ──
+
+impl Writer<'_> {
+    /// Marks this write as a job's: a settle page past the logic deadline is tried again at half
+    /// its ids, where a request's answers at once (its deadline is the request's).
+    pub fn in_job(&mut self) {
+        self.effects.halving(zn_logic::Halving::Job);
+    }
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@
 //! refused at once (`logic.late`, `ZN-L611`) (audit 2.3). A request's calls so share its budget.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -108,6 +108,8 @@ pub struct Runtime {
     /// `None` only for [`Runtime::empty`], which has no bundles either.
     pool: Option<Pool<QuickJs>>,
     bundles: HashMap<String, Bundle>,
+    /// Settle pages tried again at half their ids, by lane ([`Runtime::settle_stats`]).
+    halvings: Halvings,
 }
 
 fn fault(module: &str, function: &str, error: LogicError) -> LogicFault {
@@ -168,6 +170,7 @@ impl Runtime {
         Ok(Self {
             pool: Some(pool),
             bundles: compiled,
+            halvings: Halvings::default(),
         })
     }
 
@@ -178,6 +181,7 @@ impl Runtime {
         Self {
             pool: None,
             bundles: HashMap::new(),
+            halvings: Halvings::default(),
         }
     }
 
@@ -473,6 +477,49 @@ impl Runtime {
         self.pool
             .as_ref()
             .map_or(Duration::ZERO, |p| p.config().load_backoff)
+    }
+}
+
+// ── Settle halvings | docs/decisions.md 2.2 "Settle pages" ──
+
+/// Settle pages tried again at half their ids, by lane, since the process started (rule 20; the
+/// server's metrics listener reads it as `zn_settle_halvings_total`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SettleStats {
+    pub request: u64,
+    pub job: u64,
+    pub install: u64,
+}
+
+/// The counters behind [`SettleStats`].
+#[derive(Debug, Default)]
+struct Halvings {
+    request: AtomicU64,
+    job: AtomicU64,
+    install: AtomicU64,
+}
+
+impl Runtime {
+    /// Counts one settle page of `lane` tried again at half its ids.
+    pub(crate) fn halved(&self, lane: crate::effects::Halving) {
+        use crate::effects::Halving;
+        let counter = match lane {
+            Halving::Request => &self.halvings.request,
+            Halving::Job => &self.halvings.job,
+            Halving::Install => &self.halvings.install,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Settle pages tried again at half their ids, by lane (rule 20).
+    #[must_use]
+    pub fn settle_stats(&self) -> SettleStats {
+        let read = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        SettleStats {
+            request: read(&self.halvings.request),
+            job: read(&self.halvings.job),
+            install: read(&self.halvings.install),
+        }
     }
 }
 
@@ -917,5 +964,25 @@ mod tests {
         reply.taken(at);
         reply.taken(now);
         assert_eq!(taken.get(), Some(&at), "the first take is kept");
+    }
+
+    /// Each lane's halvings are counted apart, from zero.
+    #[test]
+    fn settle_halvings_count_by_lane() {
+        use crate::effects::Halving;
+        let r = Runtime::empty();
+        assert_eq!(r.settle_stats(), SettleStats::default());
+        r.halved(Halving::Request);
+        r.halved(Halving::Job);
+        r.halved(Halving::Job);
+        r.halved(Halving::Install);
+        assert_eq!(
+            r.settle_stats(),
+            SettleStats {
+                request: 1,
+                job: 2,
+                install: 1
+            }
+        );
     }
 }

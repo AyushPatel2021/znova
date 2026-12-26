@@ -896,6 +896,46 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   message)` among the constraints, `action({ ..., params })` in the model options, types for logic files
   (`Batch`, `Params` with `args`, `ColumnsResult`, `Violation`, `WriteSet`, `TmpRef`) exported as types
   from `@znova/sdk`, and `@znova/sdk/decimal` for exact decimal arithmetic.
+- **Settle pages** (2026-12-26, #742; lead under autopilot). Before, `Effects::settle` took every due owner of a
+  group as one batch (one read of what exists, one load, one call, one read of the current values, one
+  `UPDATE`), so a write that made many owners due, a delete's cascade above all, failed on its size alone with
+  `ZN-L612` (logic input) or `ZN-L601` (deadline), both `503 ZN-H423`: a data cap (CLAUDE.md rule 18).
+  - *The rule.* Each due group's ids, sorted, go in pages of `ZN_RECOMPUTE_PAGE` ids (1,000 by default, 1 to
+    10,000, else `ZN-H508` at start). Per page: the read of what exists, the load, the call, the read of the
+    current values, the `UPDATE` of what changed, then the note of the page's changed rows. Every page of a
+    group finishes before the next group starts, so a round keeps its dependency order; a round still runs
+    everything due now, and what a page changes is due in the next round (`MAX_ROUNDS` as before). The
+    constraint pass pages the same way (the read of what exists and the check per page).
+  - *Halving* (as the install's recompute pages, section 5 "A page past the deadline"): a page over a limit is
+    tried again at half its ids, down to one row, and the rest of the group keeps the smaller size. By lane
+    (`zn_logic::Halving`, set with `Effects::halving`):
+
+    | Fault | Request | Job (a schedule's page) | Install (a shipped load) |
+    |---|---|---|---|
+    | `ZN-L612` input limit, `ZN-S335` answer memory, `ZN-L602` engine memory | halves | halves | halves |
+    | `ZN-L601` deadline | answers as before | halves | halves |
+    | anything else | answers as before | answers as before | answers as before |
+
+    A request does not halve after the deadline: its call's deadline is the request's own, so a smaller page
+    cannot finish in time either. A page fails before its `UPDATE` (its load, call and read of the current values
+    come first), so nothing is taken back. A page of one row still over a limit answers as before (`ZN-H423` on
+    the record API): one record's input or memory, not the data's size. Each halving is counted,
+    `zn_settle_halvings_total{lane}` (`request`, `job`, `install`; no tenant label).
+  - *Who sets what.* The server sets the page size on every `Writer` (`AppState::recompute_page`, fixed before
+    the first request like `ZN_CASCADE_INLINE`); a schedule's page marks its writer as a job's
+    (`Writer::in_job`). The shipped load takes the install's recompute page size (`ZN_INSTALL_PAGE_ROWS`) and the
+    install lane, with no setting of its own; the data half writes the same values, only in pages, so
+    `SYNC_VERSION` stays.
+  - *Statements* (rule 17). At or under one page per group every count is exactly what it was, so no route
+    budget moves. Each further recompute page of a group costs four statements (the read of what exists, the
+    load, the read of the current values, the `UPDATE`) and one runtime call; each further constraint page two;
+    all inside the caller's one transaction. A halving adds the halves' statements and nothing else. Traced:
+    a product deleted with 60 lines over 60 orders, `total` due on each order then a stored sum of the totals on
+    12 customers, and a logic constraint on the orders, at pages of 10: 53 statements after the walk (1 + 1 + 1 +
+    6 x 4 + 6 + 2 x 4 + 6 x 2), where one page per group sends 14 (`tests/logic.rs`).
+  - Not chosen: a page by bytes (the loader already stops at the input limit; halving covers it), or starting a
+    job for every large settle (a plain update has no continuation; a delete's continuation, the cascade job, is
+    #742's second half).
 
 ### 2.3 Jobs and schedules (2026-11-22)
 

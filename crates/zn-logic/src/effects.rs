@@ -31,6 +31,10 @@ const MAX_ROUNDS: usize = 256;
 /// `ZN_CASCADE_INLINE`'s default: the rows a delete's walk reads and notes per page.
 pub const REACH_PAGE: u32 = 10_000;
 
+/// `ZN_RECOMPUTE_PAGE`'s default: the due ids one settle page recomputes or checks
+/// (docs/decisions.md 2.2 "Settle pages").
+pub const RECOMPUTE_PAGE: u32 = 1_000;
+
 /// What happened to some rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -65,6 +69,10 @@ pub struct Effects<'a> {
     dues: Dues<ModelRef>,
     /// Rows a delete's walk reads and notes per page ([`Effects::reach_page`]).
     reach_page: u32,
+    /// Due ids per settle page ([`Effects::recompute_page`]).
+    page: u32,
+    /// Which faults a settle page halves after ([`Effects::halving`]).
+    halving: Halving,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -176,6 +184,8 @@ impl<'a> Effects<'a> {
             params,
             dues: Dues::default(),
             reach_page: REACH_PAGE,
+            page: RECOMPUTE_PAGE,
+            halving: Halving::Request,
         }
     }
 
@@ -381,7 +391,7 @@ impl<'a> Effects<'a> {
     }
 
     /// The ids among `ids` of rows of `model` that exist.
-    async fn existing(&self, model: &Model, ids: &BTreeSet<i64>) -> Result<Vec<i64>, LogicFault> {
+    async fn existing(&self, model: &Model, ids: &[i64]) -> Result<Vec<i64>, LogicFault> {
         let id = ident("id")?;
         let rows = self
             .tx
@@ -394,7 +404,7 @@ impl<'a> Effects<'a> {
                 columns: vec![col(&id)?],
                 filter: Cond::In {
                     col: col(&id)?,
-                    values: ints(ids),
+                    values: ids.iter().map(|&i| Value::Int(i)).collect(),
                     negated: false,
                 },
                 order: vec![],
@@ -407,7 +417,10 @@ impl<'a> Effects<'a> {
     }
 
     /// Runs every due recompute until nothing changes, then every due logic constraint; returns the
-    /// rows that break one.
+    /// rows that break one. Each group's due ids go in pages of [`Effects::recompute_page`] ids, every
+    /// page of a group before the next group; a page over a size limit is tried again at half its
+    /// ids ([`Effects::halving`]), so no number of due rows is refused for its size alone
+    /// (docs/decisions.md 2.2 "Settle pages").
     ///
     /// # Errors
     /// A logic failure (frames mapped), a returned value that does not fit its field
@@ -440,17 +453,36 @@ impl<'a> Effects<'a> {
                 let Some(group) = self.plan.computes(m).get(g) else {
                     continue;
                 };
-                let ids = self.existing(model, &ids).await?;
-                let changed = self.recompute(model, group, &ids).await?;
-                let fields = group.fields.iter().cloned().collect();
-                self.note(m, &changed, &Change::Fields(fields)).await?;
+                let ids: Vec<i64> = ids.into_iter().collect();
+                let mut pages = Pager::new(&ids, self.page);
+                while let Some(page) = pages.next() {
+                    let live = self.existing(model, page).await?;
+                    match self.recompute(model, group, &live).await {
+                        Ok(changed) => {
+                            pages.done();
+                            let fields = group.fields.iter().cloned().collect();
+                            self.note(m, &changed, &Change::Fields(fields)).await?;
+                        }
+                        Err(fault) => self.halve(&mut pages, live.len(), fault)?,
+                    }
+                }
             }
         }
         let mut broken = Vec::new();
         for ((m, c), ids) in std::mem::take(&mut self.dues.constraints) {
             let model = model_of(self.registry, m)?;
-            let ids = self.existing(model, &ids).await?;
-            broken.extend(self.check(model, c, &ids).await?);
+            let ids: Vec<i64> = ids.into_iter().collect();
+            let mut pages = Pager::new(&ids, self.page);
+            while let Some(page) = pages.next() {
+                let live = self.existing(model, page).await?;
+                match self.check(model, c, &live).await {
+                    Ok(found) => {
+                        pages.done();
+                        broken.extend(found);
+                    }
+                    Err(fault) => self.halve(&mut pages, live.len(), fault)?,
+                }
+            }
         }
         Ok(broken)
     }
@@ -805,6 +837,114 @@ fn next_tag(meanings: &[Meaning]) -> Result<i64, LogicFault> {
     tag_number(meanings.len().saturating_sub(1))
 }
 
+// ── Settle pages | docs/decisions.md 2.2 "Settle pages" ──
+
+/// Which faults a settle page is tried again at half its ids after, by where the write runs. Every
+/// lane halves after a fault of size: the logic input limit (`ZN-L612`), the answer memory
+/// (`ZN-S335`) and the engine's memory (`ZN-L602`). Only a job and the install halve after the
+/// deadline (`ZN-L601`): in a request the call's deadline is the request's, so a smaller page
+/// cannot finish in time either.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Halving {
+    /// A request (the default).
+    #[default]
+    Request,
+    /// A job's write (a schedule's page).
+    Job,
+    /// The install's shipped load.
+    Install,
+}
+
+impl Halving {
+    /// Whether a page that failed with `fault` is tried again at half its ids.
+    #[must_use]
+    pub fn halves(self, fault: &LogicFault) -> bool {
+        match fault {
+            LogicFault::Budget { .. }
+            | LogicFault::Db {
+                error: zn_sql::DbError::AnswerMemory { .. },
+                ..
+            } => true,
+            LogicFault::Logic { error, .. } => match error.code {
+                LogicCode::InputBudget | LogicCode::Memory => true,
+                LogicCode::Timeout => self != Self::Request,
+                _ => false,
+            },
+            LogicFault::Db { .. } | LogicFault::Value { .. } => false,
+        }
+    }
+}
+
+/// The pages of one group's due ids (sorted): `size` ids at a time, smaller once a page is halved,
+/// and kept that small for the rest of the group.
+struct Pager<'i> {
+    ids: &'i [i64],
+    start: usize,
+    size: usize,
+}
+
+impl<'i> Pager<'i> {
+    fn new(ids: &'i [i64], size: u32) -> Self {
+        Self {
+            ids,
+            start: 0,
+            size: usize::try_from(size.max(1)).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// The page to run now, `None` once every id ran.
+    fn next(&self) -> Option<&'i [i64]> {
+        let ids = self.ids;
+        let rest = ids.get(self.start..).filter(|r| !r.is_empty())?;
+        rest.get(..self.size.min(rest.len()))
+    }
+
+    /// The page from [`Pager::next`] ran: the next one starts after it.
+    fn done(&mut self) {
+        let ran = self.size.min(self.ids.len().saturating_sub(self.start));
+        self.start += ran;
+    }
+
+    /// Halves the pages after a page whose `live` ids (those that still exist) failed: `false`
+    /// when it held one live row or none, which no smaller page can help.
+    fn halve(&mut self, live: usize) -> bool {
+        if live <= 1 {
+            return false;
+        }
+        let ran = self.size.min(self.ids.len().saturating_sub(self.start));
+        self.size = (ran / 2).max(1);
+        true
+    }
+}
+
+impl Effects<'_> {
+    /// Sets the due ids one settle page recomputes or checks (`ZN_RECOMPUTE_PAGE`, at least 1).
+    pub fn recompute_page(&mut self, rows: u32) {
+        self.page = rows.max(1);
+    }
+
+    /// Sets which faults a settle page halves after: where this write runs.
+    pub fn halving(&mut self, lane: Halving) {
+        self.halving = lane;
+    }
+
+    /// After a settle page failed with `fault`: `Ok` when the page is tried again at half its ids
+    /// (counted, rule 20), else the fault. The page failed before its `UPDATE` (its load, call and
+    /// read of the current values come first), so nothing is taken back.
+    fn halve(
+        &self,
+        pages: &mut Pager<'_>,
+        live: usize,
+        fault: LogicFault,
+    ) -> Result<(), LogicFault> {
+        if self.halving.halves(&fault) && pages.halve(live) {
+            self.runtime.halved(self.halving);
+            return Ok(());
+        }
+        Err(fault)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1030,5 +1170,101 @@ mod tests {
             )
         );
         Ok(())
+    }
+
+    /// The pages of a group: `size` ids at a time in order, the last one shorter, and smaller for
+    /// the rest of the group once one is halved.
+    #[test]
+    fn a_group_runs_in_pages_and_halves_down_to_one_row() {
+        let ids: Vec<i64> = (1..=25).collect();
+        let mut pages = Pager::new(&ids, 10);
+        let mut ran = Vec::new();
+        while let Some(page) = pages.next() {
+            ran.push(page.to_vec());
+            pages.done();
+        }
+        assert_eq!(
+            ran.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![10, 10, 5]
+        );
+        assert_eq!(ran.concat(), ids);
+        // A page of 10 halves to 5, then to 2, then to 1, and a page of one live row cannot.
+        let mut pages = Pager::new(&ids, 10);
+        assert!(pages.halve(10));
+        assert_eq!(pages.next().map(<[i64]>::len), Some(5));
+        assert!(pages.halve(5));
+        assert_eq!(pages.next(), Some(&ids[..2]));
+        assert!(pages.halve(2));
+        assert_eq!(pages.next(), Some(&ids[..1]));
+        assert!(!pages.halve(1));
+        assert!(!pages.halve(0));
+        pages.done();
+        // The rest of the group stays at the halved size.
+        assert_eq!(pages.next(), Some(&ids[1..2]));
+        // A page whose ids are mostly gone halves on what it held, not what lived.
+        let mut pages = Pager::new(&ids, 10);
+        pages.done();
+        pages.done();
+        assert_eq!(pages.next().map(<[i64]>::len), Some(5));
+        assert!(pages.halve(3));
+        assert_eq!(pages.next(), Some(&ids[20..22]));
+        // Nothing due, and a size of 0 read as 1.
+        assert_eq!(Pager::new(&[], 10).next(), None);
+        assert_eq!(Pager::new(&ids, 0).next(), Some(&ids[..1]));
+    }
+
+    /// Faults of size halve on every lane; the deadline only off a request; nothing else halves.
+    #[test]
+    fn which_faults_halve_by_lane() {
+        let logic = |code| LogicFault::Logic {
+            module: "m".into(),
+            function: "f".into(),
+            error: LogicError::new(code, "x"),
+        };
+        let budget = LogicFault::Budget {
+            model: "m".into(),
+            limit: 1,
+            read: 2,
+        };
+        let memory = LogicFault::Db {
+            step: "s".into(),
+            error: zn_sql::DbError::AnswerMemory {
+                tenant_share: false,
+                waited_ms: 0,
+            },
+        };
+        let lanes = [Halving::Request, Halving::Job, Halving::Install];
+        for lane in lanes {
+            for size in [
+                &budget,
+                &memory,
+                &logic(LogicCode::InputBudget),
+                &logic(LogicCode::Memory),
+            ] {
+                assert!(lane.halves(size), "{lane:?}: {size}");
+            }
+            assert_eq!(
+                lane.halves(&logic(LogicCode::Timeout)),
+                lane != Halving::Request,
+                "{lane:?}"
+            );
+            for other in [
+                logic(LogicCode::Error),
+                logic(LogicCode::Contract),
+                logic(LogicCode::Expired),
+                LogicFault::Db {
+                    step: "s".into(),
+                    error: zn_sql::DbError::Decode("x".into()),
+                },
+                LogicFault::Value {
+                    model: "m".into(),
+                    field: "f".into(),
+                    message: "x".into(),
+                },
+            ] {
+                assert!(!lane.halves(&other), "{lane:?}: {other}");
+            }
+        }
+        assert_eq!(Halving::default(), Halving::Request);
     }
 }

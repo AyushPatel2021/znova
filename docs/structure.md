@@ -1336,6 +1336,9 @@ ZN_CASCADE_INLINE 10000 or ZN_LOCK_CAP if
 lower (1 to ZN_LOCK_CAP; the ids a delete's
 walk reads and notes per page, a walk
 reaching more read page by page);
+settle, decisions 2.2 "Settle pages":
+ZN_RECOMPUTE_PAGE 1000 (1 to 10000, ZN-H508;
+the due ids per settle page);
 install, decisions 5 "Recompute pages":
 ZN_INSTALL_PAGE_ROWS 2000 (1 to 10000,
 ZN-M110; zn migrate --page-rows),

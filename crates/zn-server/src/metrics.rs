@@ -28,7 +28,8 @@
 //!   `zn_logic_runtime_bytes`, the evicted ones a thread has not dropped yet
 //!   `zn_logic_runtime_bytes_unfreed`, and the ones it dropped `zn_logic_evictions_total`). The
 //!   process's compile slots, `zn_runtime::QuickJs::compile_stats` (the `Fair::new` of
-//!   `crates/zn-runtime/src/quickjs/mod.rs`), are pool `logic_compile`.
+//!   `crates/zn-runtime/src/quickjs/mod.rs`), are pool `logic_compile`. The settle pages tried
+//!   again at half their ids, `zn_logic::Runtime::settle_stats`, are `zn_settle_halvings_total`.
 //! - [`Answers`]: `Db::answers` of each pool, its answer memory (`Fair::new`:
 //!   `crates/zn-sql/src/db/memory.rs` -> pools `answers_requests` and `answers_jobs`, in 64 KiB
 //!   permits).
@@ -845,7 +846,15 @@ const LOGIC_EVICTIONS: Family = Family {
            recovered from a panic).",
 };
 
-/// The module logic pool (`zn_logic::Runtime::stats`); nothing when no module has logic.
+const SETTLE_HALVINGS: Family = Family {
+    name: "zn_settle_halvings_total",
+    help: "Settle pages tried again at half their ids after a size limit (or, off requests, the \
+           logic deadline), by lane (request; job: a job's write; install: a shipped load in \
+           this process).",
+};
+
+/// The module logic pool (`zn_logic::Runtime::stats`, nothing when no module has logic) and the
+/// settle pages it halved (`zn_logic::Runtime::settle_stats`).
 pub struct Logic(pub AppState);
 
 impl Source for Logic {
@@ -854,6 +863,14 @@ impl Source for Logic {
     fn collect(&self, out: &mut Collect<'_>) {
         if let Some(slots) = zn_runtime::QuickJs::compile_stats() {
             fair_samples(out, "logic_compile", &slots);
+        }
+        let settle: zn_logic::SettleStats = self.0.runtime().settle_stats();
+        for (lane, n) in [
+            ("request", settle.request),
+            ("job", settle.job),
+            ("install", settle.install),
+        ] {
+            out.counter(SETTLE_HALVINGS, &[("lane", lane)], n as f64);
         }
         let Some(p) = self.0.runtime().stats() else {
             return;

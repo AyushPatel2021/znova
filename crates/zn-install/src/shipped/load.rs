@@ -21,7 +21,7 @@ use serde_json::{Map, Value as Json, json};
 use zn_engine::manifest::Constraint;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Storage};
-use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare, values};
+use zn_logic::{Broken, Change, Create, Effects, Halving, LogicFault, NewRow, prepare, values};
 use zn_sql::query::{
     CmpOp, Col, Cond, DeleteLinks, Insert, Select, TableRef, TenantId, Update, Value,
 };
@@ -182,6 +182,11 @@ struct Load<'a> {
 impl<'a> Load<'a> {
     fn new(c: &'a Context<'a>, tx: &'a Tx, module: &'a str, rows: Vec<Row>) -> Self {
         let params = params();
+        // Settle pages as large as the install's recompute pages, halved past any limit
+        // (docs/decisions.md 2.2 "Settle pages").
+        let mut effects = Effects::new(tx, c.registry, c.plan, c.runtime, params.clone());
+        effects.recompute_page(c.rows.get());
+        effects.halving(Halving::Install);
         let mut visible = vec![module];
         if let Some(m) = c.registry.module(module) {
             visible.extend(m.depends.iter().map(String::as_str));
@@ -209,7 +214,7 @@ impl<'a> Load<'a> {
             index,
             alive: HashMap::new(),
             seen: HashSet::new(),
-            effects: Effects::new(tx, c.registry, c.plan, c.runtime, params.clone()),
+            effects,
             params,
             report: Loaded::default(),
             numbering: Numbering::default(),
