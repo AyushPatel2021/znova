@@ -9,7 +9,7 @@ mod common;
 use common::{all_json, manifest};
 use serde_json::{Value as Json, json};
 use zn_engine::check::{Finding, check, code};
-use zn_engine::manifest::{MAX_VIEW_DEPTH, MAX_VIEW_NODES};
+use zn_engine::manifest::{MAX_VIEW_ATTR_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES};
 use zn_engine::view_components::{Children, Components, NamesBy, Scope};
 
 const SALES: usize = 1;
@@ -627,5 +627,18 @@ fn the_framework_components_are_these() {
         reg.widgets()
             .iter()
             .all(|w| w.version == 1 && !w.kinds.is_empty())
+    );
+}
+
+#[test]
+fn an_interpolation_at_the_value_bound() {
+    let holding = |n: usize| {
+        json!([{"tag": "div", "line": 3,
+            "children": [{"interpolation": "a".repeat(n), "line": 3}]}])
+    };
+    clean(&holding(MAX_VIEW_ATTR_BYTES));
+    assert_eq!(
+        only(&holding(MAX_VIEW_ATTR_BYTES + 1)),
+        key(code::VIEW, "/0/children/0")
     );
 }

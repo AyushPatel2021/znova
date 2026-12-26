@@ -13,7 +13,8 @@ use common::{all_json, manifest};
 use serde_json::{Value as Json, json};
 use zn_engine::check::{Finding, Severity, check, code};
 use zn_engine::manifest::{
-    MAX_MERGED_VIEW_NODES, MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_PATCHES,
+    MAX_MERGED_VIEW_DEPTH, MAX_MERGED_VIEW_NODES, MAX_PATCH_OPS, MAX_TARGET_STEPS,
+    MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PATCHES,
 };
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
@@ -1571,5 +1572,351 @@ fn independent_modules_give_one_tree_or_one_refusal_in_either_order() {
     assert!(
         same > 500 && refused > 500,
         "{same} the same, {refused} refused"
+    );
+}
+
+// ── each bound at its edge: accepted at the limit, refused one past it ──
+
+/// Errors only (a switched-off file warns on every dev build).
+fn errors(extra: Vec<Json>) -> Vec<(&'static str, String, String)> {
+    run(extra)
+        .into_iter()
+        .filter(|f| f.severity == Severity::Error)
+        .map(|f| (f.code, f.module, f.pointer))
+        .collect()
+}
+
+/// `n` nested divs with ids `<prefix>1` (outermost) to `<prefix><n>`, holding `inner`.
+fn chain(prefix: &str, n: usize, inner: &[Json]) -> Json {
+    let mut node = Json::Null;
+    for i in (1..=n).rev() {
+        let children = if node.is_null() {
+            json!(inner)
+        } else {
+            json!([node])
+        };
+        node = json!({"tag": "div", "line": 3, "attributes": {"id": format!("{prefix}{i}")}});
+        if children.as_array().is_some_and(|c| !c.is_empty()) {
+            node["children"] = children;
+        }
+    }
+    node
+}
+
+#[test]
+fn the_patch_files_own_bounds_at_their_edges() {
+    let one = |ops: Json| run(vec![patcher("extra", &["sales"], &["note"], &ops)]);
+    let at = |pointer: &str| vec![key(code::VIEW_PATCH, "extra", pointer)];
+    let keys = |found: Vec<Finding>| -> Vec<(&'static str, String, String)> {
+        found
+            .into_iter()
+            .map(|f| (f.code, f.module, f.pointer))
+            .collect()
+    };
+    // Ops: `MAX_PATCH_OPS` removes of one element (the later ones change nothing).
+    let ops: Vec<Json> = (0..MAX_PATCH_OPS).map(|_| remove("customer")).collect();
+    assert_eq!(one(json!(ops)), Vec::<Finding>::new());
+    // Nodes: the root, one op, a div and its texts make `MAX_VIEW_NODES`, then one more.
+    let filled = |texts: usize| {
+        let texts: Vec<Json> = (0..texts)
+            .map(|i| json!({"text": format!("t{i}"), "line": 4}))
+            .collect();
+        json!([add(
+            "quoted_on",
+            "below",
+            &[json!({"tag": "div", "line": 3,
+            "attributes": {"id": "bulk"}, "children": texts})]
+        )])
+    };
+    assert_eq!(one(filled(MAX_VIEW_NODES - 3)), Vec::<Finding>::new());
+    assert_eq!(
+        keys(one(filled(MAX_VIEW_NODES - 2))),
+        at("/view_patches/0/ops")
+    );
+    // Depth: content starts at level 3 under `<patch>` and its op, so 30 levels reach the bound.
+    let deep = |levels: usize| json!([add("quoted_on", "below", &[chain("d", levels, &[])])]);
+    assert_eq!(one(deep(MAX_VIEW_DEPTH - 2)), Vec::<Finding>::new());
+    let past = format!(
+        "/view_patches/0/ops/0/content/0{}",
+        "/children/0".repeat(MAX_VIEW_DEPTH - 2)
+    );
+    assert_eq!(keys(one(deep(MAX_VIEW_DEPTH - 1))), at(&past));
+    // A set's keys: attributes, directives and unset keys count, the target apart.
+    let keyed = |attributes: usize| {
+        let attributes: serde_json::Map<String, Json> = (0..attributes)
+            .map(|i| (format!("data-k{i}"), json!("x")))
+            .collect();
+        json!([{"op": "set", "target": "customer", "attributes": attributes,
+            "unset": ["help", "widget"], "line": 3}])
+    };
+    assert_eq!(one(keyed(MAX_VIEW_ATTRS - 2)), Vec::<Finding>::new());
+    assert_eq!(
+        keys(one(keyed(MAX_VIEW_ATTRS - 1))),
+        at("/view_patches/0/ops/0")
+    );
+    // Target steps: `MAX_TARGET_STEPS` pass the grammar and are judged as a path.
+    let steps = ["main"; MAX_TARGET_STEPS].join(" > ");
+    assert_eq!(
+        keys(one(json!([remove(&steps)]))),
+        vec![key(
+            code::PATCH_TARGET,
+            "extra",
+            "/view_patches/0/ops/0/target"
+        )]
+    );
+}
+
+#[test]
+fn each_value_of_an_op_at_its_bound() {
+    let one = |ops: Json| run(vec![patcher("extra", &["sales"], &["note"], &ops)]);
+    let long = "a".repeat(MAX_VIEW_ATTR_BYTES + 1);
+    // Bounded before the grammar reads it, and judged no further: one finding each, no ZN-E536.
+    for (op, pointer) in [
+        (remove(&long), "/view_patches/0/ops/0/target"),
+        (
+            json!({"op": "move", "target": "customer", "to": long, "place": "end", "line": 3}),
+            "/view_patches/0/ops/0/to",
+        ),
+        (
+            json!({"op": "set", "target": "customer", "unset": ["help", long], "line": 3}),
+            "/view_patches/0/ops/0/unset/1",
+        ),
+    ] {
+        let found = one(json!([op]));
+        let [f] = found.as_slice() else {
+            panic!("one finding at {pointer}: {found:#?}");
+        };
+        assert_eq!((f.code, f.pointer.as_str()), (code::VIEW_PATCH, pointer));
+        assert!(f.message.contains("bytes"), "{}", f.message);
+    }
+    // At the bound a target is read by its grammar (an id is far shorter), an unset key is kept.
+    let at_bound = "a".repeat(MAX_VIEW_ATTR_BYTES);
+    let found = one(json!([remove(&at_bound)]));
+    let [f] = found.as_slice() else {
+        panic!("one finding: {found:#?}");
+    };
+    assert_eq!(f.pointer, "/view_patches/0/ops/0/target");
+    assert!(!f.message.contains("bytes"), "{}", f.message);
+    assert_eq!(
+        one(json!([{"op": "set", "target": "customer", "unset": [at_bound], "line": 3}])),
+        Vec::<Finding>::new()
+    );
+    // The patched view's name.
+    let mut named = patcher("extra", &["sales"], &[], &json!([remove("customer")]));
+    named["view_patches"][0]["view"] = json!(long);
+    assert_eq!(
+        only(vec![named]),
+        key(code::VIEW_PATCH, "extra", "/view_patches/0/view")
+    );
+    // An interpolation in added content.
+    let holding = |n: usize| {
+        json!([add(
+            "quoted_on",
+            "below",
+            &[json!({"tag": "div", "line": 3,
+            "attributes": {"id": "box"},
+            "children": [{"interpolation": "a".repeat(n), "line": 3}]})]
+        )])
+    };
+    assert_eq!(one(holding(MAX_VIEW_ATTR_BYTES)), Vec::<Finding>::new());
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &["note"],
+            &holding(MAX_VIEW_ATTR_BYTES + 1)
+        )]),
+        key(
+            code::VIEW_PATCH,
+            "extra",
+            "/view_patches/0/ops/0/content/0/children/0"
+        )
+    );
+}
+
+/// Two modules nesting divs below `tabs@1` down to level 61: `a1` at level 2 to `a30` at 31
+/// (`deep_a`), then `b1` at 32 to `b30` at 61 inside `a30` (`deep_b`, on `deep_a`); then the `ops`
+/// of `deep_c`.
+fn deep(ops: &Json) -> Vec<Json> {
+    vec![
+        patcher(
+            "deep_a",
+            &["sales"],
+            &[],
+            &json!([add("tabs@1", "below", &[chain("a", 30, &[])])]),
+        ),
+        patcher(
+            "deep_b",
+            &["sales", "deep_a"],
+            &[],
+            &json!([add("a30", "end", &[chain("b", 30, &[])])]),
+        ),
+        patcher("deep_c", &["sales", "deep_b"], &[], ops),
+    ]
+}
+
+#[test]
+fn the_merged_depth_at_its_edge_for_an_add_a_swap_a_move_and_a_wrap() {
+    let past = |op: usize| {
+        vec![key(
+            code::MERGED_VIEW,
+            "deep_c",
+            &format!("/view_patches/0/ops/{op}"),
+        )]
+    };
+    const {
+        assert!(
+            MAX_MERGED_VIEW_DEPTH == 64,
+            "the levels below are counted for 64"
+        );
+    };
+    // An add at the end of b30 (61): three levels reach 64, four pass it.
+    assert_eq!(
+        errors(deep(&json!([add("b30", "end", &[chain("c", 3, &[])])]))),
+        vec![]
+    );
+    assert_eq!(
+        errors(deep(&json!([add("b30", "end", &[chain("c", 4, &[])])]))),
+        past(0)
+    );
+    // A swap of b30 (61): its content takes b30's level, so four levels reach 64, five pass it.
+    let swap = |n: usize| json!([{"op": "swap", "target": "b30", "content": [chain("c", n, &[])], "line": 3}]);
+    assert_eq!(errors(deep(&swap(4))), vec![]);
+    assert_eq!(errors(deep(&swap(5))), past(0));
+    // A move of tabs@1 (three levels: tabs, details, lines) to the end of b30 reaches 64; into one
+    // more div added there first it passes.
+    let to_end = |target: &str| json!({"op": "move", "target": "tabs@1", "to": target, "place": "end", "line": 3});
+    assert_eq!(errors(deep(&json!([to_end("b30")]))), vec![]);
+    assert_eq!(
+        errors(deep(&json!([
+            add("b30", "end", &[chain("c", 1, &[])]),
+            to_end("c1")
+        ]))),
+        past(1)
+    );
+    // A wrap of the deepest of a chain added at the end of b30: the wrapper pushes it one level down.
+    let wrap = |n: usize| {
+        json!([add("b30", "end", &[chain("c", n, &[])]),
+            {"op": "wrap", "target": format!("c{n}"), "with": {"tag": "div", "line": 3,
+                "attributes": {"id": "w"}}, "line": 3}])
+    };
+    assert_eq!(errors(deep(&wrap(2))), vec![]);
+    assert_eq!(errors(deep(&wrap(3))), past(1));
+}
+
+#[test]
+fn each_refusal_of_a_wrap() {
+    let one = |with: Json, target: &str| {
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([{"op": "wrap", "target": target, "with": with, "line": 3}]),
+        )])
+    };
+    let at = |code: &'static str| key(code, "extra", "/view_patches/0/ops/0/with");
+    // A wrapper that takes no children.
+    assert_eq!(
+        one(
+            json!({"tag": "part", "line": 3, "attributes": {"id": "w", "view": "sales:order_form"}}),
+            "customer"
+        ),
+        at(code::PATCH_TARGET)
+    );
+    // A wrapper that does not take the target.
+    assert_eq!(
+        one(
+            json!({"tag": "tabs", "line": 3, "attributes": {"id": "w"}}),
+            "customer"
+        ),
+        at(code::VIEW_COMPONENT)
+    );
+    // A parent that does not take the wrapper: `<tabs>` takes `<tab>` only.
+    assert_eq!(
+        one(
+            json!({"tag": "group", "line": 3, "attributes": {"id": "w"}}),
+            "details"
+        ),
+        at(code::VIEW_COMPONENT)
+    );
+}
+
+#[test]
+fn each_refusal_of_a_patch_id_and_a_switched_off_view() {
+    let id = |pointer: &str| vec![key(code::VIEW_PATCH, "extra", pointer)];
+    // A name over 63 bytes.
+    let mut long = patcher("extra", &["sales"], &[], &json!([remove("customer")]));
+    long["view_patches"][0]["id"] = json!(format!("extra:{}", "a".repeat(64)));
+    assert_eq!(errors(vec![long]), id("/view_patches/0/id"));
+    // Out of order, and repeated: the later one is named (its view is not judged then).
+    for second in ["extra:a", "extra:b"] {
+        let mut pair = patcher("extra", &["sales"], &[], &Json::Null);
+        pair["view_patches"] = json!([
+            {"id": "extra:b", "view": "sales:order_form", "line": 2, "ops": [remove("customer")]},
+            {"id": second, "view": "sales:no_view", "line": 2, "ops": [remove("customer")]}]);
+        assert_eq!(errors(vec![pair]), id("/view_patches/1/id"), "{second}");
+    }
+    // A patch id that is also a view of the module.
+    let mut both = patcher("extra", &["sales"], &[], &json!([remove("customer")]));
+    both["views"] = json!([{"id": "extra:order_form_extra", "kind": "form", "model": "sales:order",
+        "template": [field("customer", 3)]}]);
+    assert_eq!(errors(vec![both]), id("/view_patches/0/id"));
+    // A view its module switched off has no tree to patch.
+    let mut m = base();
+    m[SALES]["views"] = json!([]);
+    m[SALES]["module"]["disabled"] = json!(["views/order_form.vue"]);
+    m.push(patcher(
+        "extra",
+        &["sales"],
+        &[],
+        &json!([remove("customer")]),
+    ));
+    let manifests: Vec<_> = m.into_iter().map(manifest).collect();
+    let found: Vec<_> = check(&manifests)
+        .into_iter()
+        .filter(|f| f.severity == Severity::Error)
+        .collect();
+    let [f] = found.as_slice() else {
+        panic!("one error: {found:#?}");
+    };
+    assert_eq!(
+        (f.code, f.module.as_str(), f.pointer.as_str()),
+        (code::PATCH_TARGET, "extra", "/view_patches/0/view")
+    );
+    assert!(f.message.contains("switched off"), "{}", f.message);
+}
+
+#[test]
+fn an_added_element_without_an_id_is_named_once_at_the_top_of_its_content() {
+    let bare = json!({"tag": "div", "line": 3, "children": [
+        {"tag": "b", "line": 3}, {"tag": "i", "line": 3, "children": [{"tag": "u", "line": 3}]}]});
+    let found = run(vec![patcher(
+        "extra",
+        &["sales"],
+        &[],
+        &json!([add("quoted_on", "below", &[bare])]),
+    )]);
+    let keys: Vec<_> = found
+        .iter()
+        .map(|f| (f.code, f.severity, f.pointer.as_str()))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![(
+            code::VIEW_FRAGILE,
+            Severity::Warning,
+            "/view_patches/0/ops/0/content/0"
+        )]
+    );
+    // Under an element with an id, nothing is named.
+    let held = chain("box", 1, &[json!({"tag": "b", "line": 3})]);
+    assert_eq!(
+        run(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([add("quoted_on", "below", &[held])]),
+        )]),
+        Vec::<Finding>::new()
     );
 }
