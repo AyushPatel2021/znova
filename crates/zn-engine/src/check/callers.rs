@@ -71,7 +71,7 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
             findings.extend(
                 compiled
                     .into_iter()
-                    .filter(|f| !refused.iter().any(|r| *r == f.pointer)),
+                    .filter(|f| !refused.contains(&f.pointer)),
             );
         }
     }

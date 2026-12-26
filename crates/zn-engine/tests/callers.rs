@@ -131,7 +131,7 @@ fn the_depends_are_the_paths_the_filter_reads_in_order() {
     let logic: Constraint = serde_json::from_value(json!({"kind": "logic", "name": "within",
         "function": "f", "depends": ["owner"], "message": "No"}))
     .unwrap_or_else(|e| panic!("{e}"));
-    assert!(logic.caller_depends().is_empty());
+    assert_eq!(logic.caller_depends(), Vec::<&str>::new());
     // The optional field is written only when there is one, and the shape round trips.
     let text = serde_json::to_value(&check).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(text["field"], "owner");
@@ -210,7 +210,7 @@ fn a_children_field_and_a_field_of_another_module_are_judged() {
     );
 }
 
-/// The fixtures with sales_invoicing switching `names` of `contacts:contact` off.
+/// The fixtures with `sales_invoicing` switching `names` of `contacts:contact` off.
 fn switching_off(names: &[&str]) -> Vec<Json> {
     let mut m = with_check(None);
     m[SALES_INVOICING]["module"]["depends"] = json!(["sales", "invoicing", "contacts"]);
@@ -234,10 +234,9 @@ fn an_extending_module_switches_a_caller_check_off_by_name() {
         &Catalog::default(),
     )
     .unwrap_or_else(|f| panic!("{f:#?}"));
-    let names: Vec<&str> = reg
-        .model("contacts:contact")
-        .map(|c| c.constraints.iter().map(Constraint::name).collect())
-        .unwrap_or_default();
+    let names: Vec<&str> = reg.model("contacts:contact").map_or_else(Vec::new, |c| {
+        c.constraints.iter().map(Constraint::name).collect()
+    });
     assert_eq!(names, ["name_unique"]);
     // A unique rule stays the owner's; an unknown name lists the checks that can be switched off.
     let found: Vec<_> = {
