@@ -833,6 +833,10 @@ async fn check_before_delete<'s>(
     ids: impl IntoIterator<Item = i64>,
     checks: &mut ScopeChecks<'s>,
 ) -> Result<(), ApiError> {
+    let taken = checks.take(model.handle(), ids);
+    if taken.is_empty() {
+        return Ok(());
+    }
     let stored = w.state.plan().stored_columns();
     let deletes_on_stored = reads_stored(
         &delete_scope.rows,
@@ -840,7 +844,7 @@ async fn check_before_delete<'s>(
         stored,
     );
     let mut due = Vec::new();
-    for (m, scope, id) in checks.take(model.handle(), ids) {
+    for (m, scope, id) in taken {
         if deletes_on_stored || reads_stored(&scope.rows, &mut vec![(ROOT_ALIAS, &m.table)], stored)
         {
             checks.check(m, scope, id);
