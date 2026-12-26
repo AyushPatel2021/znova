@@ -852,11 +852,7 @@ async fn listen<S: PrincipalSource>(
 ) -> Result<(), StartError> {
     let auth = auth.map_err(StartError::Auth)?;
     // The unpark side of parked jobs (#753), checked before anything is served.
-    let unparker = worker
-        .as_ref()
-        .map(|w| zn_jobs::Unparker::new(w.clone(), config.jobs_unpark))
-        .transpose()
-        .map_err(|e| StartError::Jobs(e.to_string()))?;
+    let unparker = jobs::unparker(worker.as_ref(), config.jobs_unpark)?;
     breached_list(&auth, warm_until).await;
     state.set_passwords(std::sync::Arc::new(auth.clone()));
     let router = app_with(
@@ -952,11 +948,8 @@ async fn listen<S: PrincipalSource>(
     if let Some(headroom) = headroom {
         headroom.abort();
     }
-    if let Some(depth) = depth {
-        depth.abort();
-    }
-    if let Some(unparking) = unparking {
-        unparking.abort();
+    for task in [depth, unparking].into_iter().flatten() {
+        task.abort();
     }
     if let Some(operator) = operator {
         operator.abort();

@@ -640,3 +640,17 @@ pub fn unpark(mut unparking: Unparking, state: AppState) -> JoinHandle<()> {
         }
     })
 }
+
+/// The unparker of `worker`'s parked jobs with `config`, none without a worker.
+///
+/// # Errors
+/// [`StartError::Jobs`] with `ZN-J747` or `ZN-J748` for a setting outside its range.
+pub fn unparker(
+    worker: Option<&zn_jobs::Worker>,
+    config: zn_jobs::UnparkConfig,
+) -> Result<Option<zn_jobs::Unparker>, StartError> {
+    worker
+        .map(|w| zn_jobs::Unparker::new(w.clone(), config))
+        .transpose()
+        .map_err(|e| StartError::Jobs(e.to_string()))
+}
