@@ -4930,7 +4930,7 @@ measured unless marked as a guess.
   run without prlimit, so it is Linux-only for now), a 60 s timeout, and 4 MB caps on stdout and stderr.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
   locks the process exit functions, and replaces `fetch`, `WebSocket`, `EventSource`, timers and
-  `process.getBuiltinModule`/`binding`/`dlopen`/`loadEnvFile`/`report`/`kill`/`_debugProcess`/`_debugEnd` with non-configurable
+  `process.getBuiltinModule`/`binding`/`_linkedBinding`/`dlopen`/`loadEnvFile`/`chdir`/`report`/`kill`/`_kill`/`execve`/`abort`/`_debugProcess`/`_debugEnd` with non-configurable
   throwers (`ZN-M034`); an import hook that is never removed allows only `@znova/sdk` and the copy's own
   files. The single result goes out on file descriptor 3, which definitions cannot reach; a child killed
   by a signal or over a cap has its result discarded. The parent alone writes `dist/manifest.json` and
