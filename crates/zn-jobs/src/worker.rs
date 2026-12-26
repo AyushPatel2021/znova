@@ -499,29 +499,7 @@ impl Worker {
     ) -> Result<Visit, JobsError> {
         let config = self.inner.config;
         let (ticked, tick_error) = if tick {
-            let ticked = tick_or_defer(
-                &self.inner.db,
-                tenant,
-                &self.inner.schedules,
-                config.spread,
-                admit,
-                &self.inner.handlers,
-            );
-            let ticked = match tokio::time::timeout(config.visit, ticked).await {
-                Ok(ticked) => ticked,
-                Err(_) => Err(JobsError::TimedOut(config.visit)),
-            };
-            match ticked {
-                Ok(ticked) => {
-                    // A tick owed to this tenant is paid.
-                    self.owed().remove(&tenant);
-                    (ticked, None)
-                }
-                Err(e) => {
-                    tracing::warn!(code = e.code(), tenant = tenant.0, error = %e, "the schedule tick failed; running due jobs anyway");
-                    (Ticked::default(), Some(e))
-                }
-            }
+            self.visit_tick(tenant, admit).await
         } else {
             (Ticked::default(), None)
         };
@@ -569,6 +547,9 @@ impl Worker {
             Ok::<_, DbError>((tx, leases))
         };
         let Ok(found) = tokio::time::timeout(config.visit, lease).await else {
+            self.inner
+                .metrics
+                .failed(crate::metrics::Failure::VisitTimedOut);
             tracing::warn!(
                 code = code::VISIT_TIMED_OUT,
                 tenant = tenant.0,
@@ -841,6 +822,7 @@ impl Worker {
                             given.fetch_add(rows.len(), Ordering::Relaxed);
                         }
                         Err(e) => {
+                            self.inner.metrics.failed(crate::metrics::Failure::ReleaseAtShutdown);
                             tracing::warn!(code = code::RELEASE_AT_SHUTDOWN, tenant = tenant.0, jobs = rows.len(), error = %e, "jobs cut at shutdown run again when their leases end");
                         }
                     }
@@ -853,6 +835,9 @@ impl Worker {
             .await
             .is_err()
         {
+            self.inner
+                .metrics
+                .failed(crate::metrics::Failure::ReleaseAtShutdown);
             tracing::warn!(
                 code = code::RELEASE_AT_SHUTDOWN,
                 jobs = total.saturating_sub(settled.load(Ordering::Relaxed)),
@@ -900,9 +885,11 @@ impl Worker {
         match tokio::time::timeout(self.inner.config.visit, ticked).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
+                self.inner.metrics.failed(crate::metrics::Failure::Tick);
                 tracing::warn!(code = code::DATABASE, tenant = tenant.0, error = %e, "the owed schedule tick failed");
             }
             Err(_) => {
+                self.inner.metrics.failed(crate::metrics::Failure::Tick);
                 tracing::warn!(
                     code = code::VISIT_TIMED_OUT,
                     tenant = tenant.0,
@@ -1045,6 +1032,9 @@ impl Worker {
         let wait = self.inner.config.visit;
         let slot = self.inner.slots.acquire(&tenant, 1, wait).await.ok();
         if slot.is_none() {
+            self.inner
+                .metrics
+                .failed(crate::metrics::Failure::VisitTimedOut);
             tracing::warn!(
                 code = code::VISIT_TIMED_OUT,
                 tenant = tenant.0,
@@ -1831,5 +1821,44 @@ mod relist_tests {
                 .is_err_and(|e| e.starts_with("ZN-J721: ZN_JOBS_RELIST_MAX ") && e.contains("1000")),
             "{refused:?}"
         );
+    }
+}
+
+// ── failures logged and gone past | #665 ──
+
+impl Worker {
+    /// Counts `failure` in `zn_jobs_failures_total` (for the paths outside this module).
+    pub(crate) fn failed(&self, failure: crate::metrics::Failure) {
+        self.inner.metrics.failed(failure);
+    }
+
+    /// A visit's tick, bounded by the visit bound: what it did, or its failure, logged and counted
+    /// (moved out of [`Worker::visit`] to keep it short).
+    async fn visit_tick(&self, tenant: TenantId, admit: Admit) -> (Ticked, Option<JobsError>) {
+        let config = self.inner.config;
+        let ticked = tick_or_defer(
+            &self.inner.db,
+            tenant,
+            &self.inner.schedules,
+            config.spread,
+            admit,
+            &self.inner.handlers,
+        );
+        let ticked = match tokio::time::timeout(config.visit, ticked).await {
+            Ok(ticked) => ticked,
+            Err(_) => Err(JobsError::TimedOut(config.visit)),
+        };
+        match ticked {
+            Ok(ticked) => {
+                // A tick owed to this tenant is paid.
+                self.owed().remove(&tenant);
+                (ticked, None)
+            }
+            Err(e) => {
+                self.inner.metrics.failed(crate::metrics::Failure::Tick);
+                tracing::warn!(code = e.code(), tenant = tenant.0, error = %e, "the schedule tick failed; running due jobs anyway");
+                (Ticked::default(), Some(e))
+            }
+        }
     }
 }

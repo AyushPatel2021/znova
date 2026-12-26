@@ -25209,6 +25209,14 @@ measurement asks for one).
   - The queue depth: `zn_job_queue{state}` (ready, running, tenants_ready), `zn_job_queue_capped{state}`,
     `zn_job_queue_cap` and `zn_job_queue_reads_total{outcome}`, from `Db::queue_depth` (7.1) read by
     `Worker::refresh_depth`.
+  - Failures the worker logs and goes on past (2026-12-26, #665 part 1): `zn_jobs_failures_total{failure}`,
+    `visit_timed_out` (`ZN-J709`: a lease, or the wait for a writer slot, past the visit bound),
+    `due_listing` (`ZN-J718`: failed or timed out), `tick` (a schedule tick that failed or timed out, at a
+    visit or when owed), `release_at_shutdown` (`ZN-J710`: jobs cut at shutdown not given back, per tenant
+    write or the whole bound) and `record` (`ZN-J714`: an effect job's outcomes not recorded after its
+    tries), so each has something to alert on beside its log line; `zn_jobs_owed_ticks`, the tenants owed
+    a tick, set after each round (`Worker::owed_ticks` was a gauge only tests read). With them the
+    relist's series (2.3 "Leases", *Relist*). Five fixed label values, no tenant label.
   The kind label is bounded at start: the kinds the worker has handlers for (the framework's `zn.*` kinds
   first, then the rest by name; `zn_jobs::labelled`), at most `ZN_JOBS_METRIC_KINDS` (32, 1 to 64, `ZN-J721`
   in zn-jobs, `ZN-H430` at the server's start) of them, then `other` for every kind past them. The worker

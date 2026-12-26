@@ -688,6 +688,12 @@ async fn a_listing_that_fails_ends_the_relist_until_the_next_wake() -> common::R
         ring.fail.store(base + 2, Ordering::SeqCst);
         listed(&worker, &ring, base + 2).await?;
         reads(&worker, "zn_jobs_relists_total", 1.0).await?;
+        reads(
+            &worker,
+            "zn_jobs_failures_total{failure=\"due_listing\"}",
+            1.0,
+        )
+        .await?;
         // The next wake lists again from 1150 (1151..1250, relisted once, then 1001..1100 goes
         // round past 1050), and a last wake lists once more with nothing to relist: by then every
         // relist is counted, two. A relist after the failure would have made it three.
@@ -695,6 +701,8 @@ async fn a_listing_that_fails_ends_the_relist_until_the_next_wake() -> common::R
         listed(&worker, &ring, base + 5).await?;
         assert_eq!(sample(&worker, "zn_jobs_relists_total"), 2.0);
         assert_eq!(ring.listed(), base + 5);
+        let failed = sample(&worker, "zn_jobs_failures_total{failure=\"due_listing\"}");
+        assert_eq!(failed, 1.0, "the failed listing is counted once");
         Ok(())
     };
     Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;

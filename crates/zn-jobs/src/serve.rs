@@ -44,6 +44,7 @@ use zn_sql::query::TenantId;
 use zn_sql::queue::Leased;
 
 use crate::error::code;
+use crate::metrics::Failure;
 use crate::worker::{Admit, Outcome, Visit, Worker};
 
 /// Tenants asked for per due listing.
@@ -261,9 +262,11 @@ impl Worker {
             Ok(Ok(page)) => page,
             Ok(Err(e)) => {
                 tracing::warn!(code = code::DUE_LISTING, error = %e, "cannot list tenants with due work; retrying next poll");
+                self.inner.metrics.failed(Failure::DueListing);
                 return idle;
             }
             Err(_) => {
+                self.inner.metrics.failed(Failure::DueListing);
                 tracing::warn!(
                     code = code::DUE_LISTING,
                     "listing tenants with due work timed out; retrying next poll"
@@ -311,6 +314,7 @@ impl Worker {
         }
         let before = *cursor;
         *cursor = advance(*cursor, &page, &served);
+        self.inner.metrics.owed(self.owed_ticks());
         Round {
             down,
             relist: Some(Relist::of(

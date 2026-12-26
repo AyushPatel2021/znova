@@ -52,6 +52,14 @@ const CUT: usize = 6;
 /// The queue counts of [`QueueDepth`] (the label `state`).
 const STATES: &[&str] = &["ready", "running", "tenants_ready"];
 const DEPTH_READS: &[&str] = &["ok", "failed"];
+/// The label values of [`Failure`], in its order.
+const FAILURES: &[&str] = &[
+    "visit_timed_out",
+    "due_listing",
+    "tick",
+    "release_at_shutdown",
+    "record",
+];
 
 /// Bounds of a job's run time, in seconds (a lease is five minutes by default).
 const RUN_SECONDS: &[f64] = &[
@@ -141,6 +149,18 @@ const RELISTS: Family = Family {
     name: "zn_jobs_relists_total",
     help: "Due listings made at once after a full page of skipped tenants (ZN_JOBS_RELIST_MAX).",
 };
+const FAILED: Family = Family {
+    name: "zn_jobs_failures_total",
+    help: "Failures the worker logs and goes on past, by kind: a visit step past the visit bound \
+           (ZN-J709), a due listing that failed or timed out (ZN-J718), a schedule tick that failed, \
+           jobs cut at shutdown not given back (ZN-J710), an effect job's outcomes not recorded \
+           (ZN-J714).",
+};
+const OWED: Family = Family {
+    name: "zn_jobs_owed_ticks",
+    help: "Tenants owed a schedule tick (listed with a due schedule while at their share), as last \
+           set after a round.",
+};
 const RELIST_CAPPED: Family = Family {
     name: "zn_jobs_relist_capped_total",
     help: "Full pages of skipped tenants not listed again because ZN_JOBS_RELIST_MAX was spent for \
@@ -165,6 +185,10 @@ const STATE: Label = Label {
 const READ: Label = Label {
     name: "outcome",
     values: DEPTH_READS,
+};
+const FAILURE: Label = Label {
+    name: "failure",
+    values: FAILURES,
 };
 
 /// The labels of `values`, made the first time this process sees that list.
@@ -251,6 +275,23 @@ pub(crate) struct Metrics {
     backed_off: Option<Gauge>,
     relists: Option<Counter>,
     relist_capped: Option<Counter>,
+    failures: Option<Counter>,
+    owed: Option<Gauge>,
+}
+
+/// A failure the worker logs and goes on past (#665), the label of `zn_jobs_failures_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// `ZN-J709`: a visit step (a lease, a writer slot) passed the visit bound.
+    VisitTimedOut,
+    /// `ZN-J718`: the due listing failed or timed out.
+    DueListing,
+    /// A schedule tick failed or timed out, at a visit or when owed.
+    Tick,
+    /// `ZN-J710`: jobs cut at shutdown were not given back.
+    ReleaseAtShutdown,
+    /// `ZN-J714`: an effect job's outcomes could not be recorded.
+    Record,
 }
 
 impl Metrics {
@@ -286,6 +327,8 @@ impl Metrics {
             backed_off: kept(registry.gauge(BACKED_OFF, &[])),
             relists: kept(registry.counter(RELISTS, &[])),
             relist_capped: kept(registry.counter(RELIST_CAPPED, &[])),
+            failures: kept(registry.counter(FAILED, &[FAILURE])),
+            owed: kept(registry.gauge(OWED, &[])),
             registry,
             index,
             other,
@@ -410,6 +453,22 @@ impl Metrics {
             c.add(&[], 1);
         }
     }
+
+    // ── failures logged and gone past, owed ticks | #665 ──
+
+    /// The worker logged `failure` and went on.
+    pub(crate) fn failed(&self, failure: Failure) {
+        if let Some(c) = &self.failures {
+            c.add(&[failure as usize], 1);
+        }
+    }
+
+    /// `n` tenants are owed a tick.
+    pub(crate) fn owed(&self, n: usize) {
+        if let Some(g) = &self.owed {
+            g.set(&[], i64::try_from(n).unwrap_or(i64::MAX));
+        }
+    }
 }
 
 /// `ZN-J721` unless `n` kinds labelled by name is 1 to [`MAX_METRIC_KINDS`].
@@ -530,6 +589,17 @@ mod tests {
         m.relisted();
         m.relisted();
         m.relist_capped();
+        for f in [
+            Failure::VisitTimedOut,
+            Failure::DueListing,
+            Failure::DueListing,
+            Failure::Tick,
+            Failure::ReleaseAtShutdown,
+            Failure::Record,
+        ] {
+            m.failed(f);
+        }
+        m.owed(3);
         m.leased(m.kind("unknown:kind"), Duration::from_secs(4), true);
         let text = rendered(&m);
         for line in [
@@ -548,6 +618,12 @@ mod tests {
             "zn_jobs_barren_backed_off 7\n",
             "zn_jobs_relists_total 2\n",
             "zn_jobs_relist_capped_total 1\n",
+            "zn_jobs_failures_total{failure=\"visit_timed_out\"} 1\n",
+            "zn_jobs_failures_total{failure=\"due_listing\"} 2\n",
+            "zn_jobs_failures_total{failure=\"tick\"} 1\n",
+            "zn_jobs_failures_total{failure=\"release_at_shutdown\"} 1\n",
+            "zn_jobs_failures_total{failure=\"record\"} 1\n",
+            "zn_jobs_owed_ticks 3\n",
             "zn_job_retries_total{kind=\"other\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"5\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"2.5\"} 0\n",
