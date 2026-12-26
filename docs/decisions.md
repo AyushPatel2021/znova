@@ -5009,20 +5009,25 @@ measured unless marked as a guess.
   change 7.5 s on `main`, 0.55 s reused; one leaf module changed 4.6 s, 1.7 s; `modules/` (one module)
   unchanged 3.3 s, 0.38 s; parallel sandboxes alone, the five examples, 4.13 s with one sandbox, 3.61 s
   with two (same CPU time, 6.1 to 6.4 s; four gain nothing on two processors).
-  The data check is stamped too (2026-12-27, #779, lead under autopilot): since #758 every build ran the startup
+  The data check is stamped too (2026-12-26, #779, lead under autopilot): since #758 every build ran the startup
   probe and a data sandbox even when nothing changed (about 2 s of an unchanged build of `modules/base`). One stamp
-  per set of folders a build checks (`data-<SHA-256 of the sorted real paths>.json` in the stamp folder) holds the
+  per set of folders a build checks (`data-<SHA-256 of the sorted absolute paths>.json` in the stamp folder, each path `resolve`d as given, not its
+  real path) holds the
   key of its last check that found nothing: the stamp format, Node's version, every file of the SDK, the check's
   settings (`ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_DATA_ROWS`,
   `ZN_BUILD_DATA_BYTES`, `ZN_BUILD_SANDBOXES`) and a digest `checkData` feeds with every byte it reads as it reads
   it (each folder's path, `dist/manifest.json`, the bundle text, each data file's kind, name and text), so the key
   is of exactly the bytes checked, never of a second read. A check whose reading and reference checks found
   nothing and whose key matches runs no logic constraint (no probe, no sandbox); any finding, before or after the
-  logic, is never stamped, so a bad input is checked every time. The logic constraints are given the time: the key
+  logic, is never stamped and removes the stamp there was, so a bad input is checked every time and a `--rebuild`
+  that finds something leaves no clean check behind for the next build to skip on. The logic constraints are given the time: the key
   holds the day (UTC) they are given, so a constraint on `today` is checked again each day; one comparing a value
   with the time of day (`now`) is checked again the next day, not within it, a trade taken knowingly: install
   checks every record again (`ZN-M088`), CI runs without a cache, and a check per build for a `now` that moves by
-  milliseconds would never be skipped. `--rebuild` runs the check and stamps it. A data stamp no clean check wrote
+  milliseconds would never be skipped. The skip also relies on the logic being pure (2.2 "No clock and no randomness
+  in logic"): the data sandbox's seal leaves `Date`, `Math.random` and `Intl` open, so a constraint that broke that
+  rule could answer otherwise on the same inputs; install runs every constraint again and refuses what fails.
+  `--rebuild` runs the check and stamps it. A data stamp no clean check wrote
   for 30 days is pruned, so the cache does not grow with the sets a machine ever built. Measured A/B on the VM at
   load 4 to 5, five interleaved runs of an unchanged `zn-build modules/base/`, `main` against this change in a
   worktree each: 2.16 to 2.37 s (median 2.26) before, 0.75 to 1.07 s (median 0.97) after.

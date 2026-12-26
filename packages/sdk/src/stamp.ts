@@ -19,12 +19,14 @@
 // could write to is not used (`cacheUsable`). A stamp whose module folder is gone is removed by the next
 // build that uses the cache, only inside a stamp folder this code writes stamps to (it carries a
 // `CACHEDIR.TAG`, written with a stamp whenever it is missing), so it holds at most one small file per
-// module folder on the machine and nothing else is ever removed.
+// module folder on the machine, besides one per set of folders a data check stamped (below), and nothing else is
+// ever removed.
 //
 // The data check (`data-check.ts`) has a stamp of its own per set of folders a build checks (`dataCheckCache`): the
 // key of its last clean check, over the same tools and every byte the check read, so a build whose inputs are all
 // as at that check runs no logic constraint again (no startup probe, no data sandbox; #779). Only a check that
-// found nothing is stamped; a stamp no clean check wrote for 30 days is pruned.
+// found nothing is stamped, a check that finds anything removes the stamp, and a stamp no clean check wrote for 30
+// days is pruned.
 
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, type Stats, statSync, writeFileSync } from "node:fs";
@@ -493,7 +495,8 @@ const DATA_STAMP = /^data-[0-9a-f]{64}\.json$/;
 /**
  * The data check's cache (`data-check.ts` `DataCheckCache`) for the folders `dirs` of one build in the cache folder
  * `cache`, or `undefined` when the cache is not usable (`cacheUsable`, whose warning the build gave already). One
- * stamp per set of folders holds the key of its last clean check: the stamp format, Node's version, the SDK's files,
+ * stamp per set of folders (each folder's absolute path, `resolve`d, not its real path) holds the key of its last
+ * clean check, removed by any check that finds something: the stamp format, Node's version, the SDK's files,
  * the data check's `settings` (each a `NAME value` line) and the digest of every input the check read, so any change
  * to one of them runs the check again. A broken, foreign or unreadable stamp is a miss.
  */
@@ -515,6 +518,13 @@ export function dataCheckCache(cache: string, dirs: readonly string[], settings:
     },
     passed: (inputs) => {
       writeEntry(cache, path, `${JSON.stringify({ format: STAMP_FORMAT, key: keyOf(inputs) })}\n`, warn, "the data check runs again next time");
+    },
+    failed: () => {
+      try {
+        rmSync(path, { force: true });
+      } catch (error) {
+        warn(cacheWarning(`the build cache entry ${path} could not be removed (${(error as Error).message}); remove it by hand, or the next build may skip a check that now finds something`));
+      }
     },
   };
 }

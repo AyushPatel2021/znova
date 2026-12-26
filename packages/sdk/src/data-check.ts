@@ -129,6 +129,11 @@ export interface DataCheckCache {
   readonly hit: (inputs: string) => boolean;
   /** Records that the check of these inputs found nothing. */
   readonly passed: (inputs: string) => void;
+  /**
+   * Forgets the last clean check of these folders: a check found something, so no later build may skip on an earlier
+   * clean one (a `--rebuild` that fails, or a constraint on the time that now fails on unchanged inputs).
+   */
+  readonly failed: () => void;
 }
 
 /**
@@ -232,10 +237,12 @@ export async function checkData(dirs: readonly string[], options: DataCheckOptio
   // probe and the data sandboxes), are not run again (#779). Only a check with no finding is ever recorded.
   const digest = inputs.digest("hex");
   if (errors.length === 0 && options.cache?.hit(digest) === true) return errors;
+  // Any finding: the check goes on to the logic, and its end forgets the last clean check (below).
   // Every shipped record gets a stand-in id: its position among the shipped records of its model, the first holder of a key winning.
   const positions = indexKeys(files);
   await checkLogic(options, [...manifests.keys()].map((module) => planLogic(bundles, module, files.filter((f) => f.module === module), positions, manifests, shown)), errors, now);
   if (errors.length === 0) options.cache?.passed(digest);
+  else options.cache?.failed();
   return errors;
 }
 

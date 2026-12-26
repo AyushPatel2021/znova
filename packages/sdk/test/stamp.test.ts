@@ -666,6 +666,12 @@ test("a data check stamp names its set of folders, and its key the settings and 
     assert.match(warnings.join("\n"), /ZN-M123: the build cache entry .*data-.* is writable by its group or others .*; the data check runs/);
     stamps.passed("a");
     assert.equal(stamps.hit("a"), true);
+    // A check that finds something removes the stamp: nothing clean is left to skip on.
+    stamps.failed();
+    assert.equal(stamps.hit("a"), false);
+    assert.equal(existsSync(path), false);
+    stamps.failed();
+    stamps.passed("a");
     // A cache folder another user could write to is not used at all (the build warned about it already).
     chmodSync(cache, 0o777);
     assert.equal(dataCheckCache(cache, [one, two], settings, warn), undefined);

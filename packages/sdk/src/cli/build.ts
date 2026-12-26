@@ -251,7 +251,7 @@ export async function main(
     // A clean check of inputs all as they are now is not run again (#779): every setting of the check is in its key.
     const settings = [`${SANDBOX_MS.name} ${String(caps.timeoutMs)}`, `${SANDBOX_HEAP_MB.name} ${String(caps.heapMb)}`, `${RESULT_BYTES.name} ${String(caps.resultBytes)}`, `${DATA_ROWS.name} ${String(requestRows)}`, `${DATA_BYTES.name} ${String(requestBytes)}`, `${SANDBOXES.name} ${String(sandboxes)}`];
     const stamps = cache === undefined ? undefined : dataCheckCache(cache, args.dirs, settings, warn);
-    const dataCache = stamps === undefined || !args.rebuild ? stamps : { hit: () => false, passed: stamps.passed };
+    const dataCache = stamps === undefined || !args.rebuild ? stamps : { hit: () => false, passed: stamps.passed, failed: stamps.failed };
     const findings = await checkData(args.dirs, {
       runLogic: logicInSandbox({ ...caps, compile }),
       requestRows,
