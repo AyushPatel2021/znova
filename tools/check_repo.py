@@ -283,7 +283,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd)
                 + check_decimal_context(files, cwd) + check_review_section(files, cwd)
                 + check_code_settings(files, cwd) + check_bench_measure(files, cwd) + check_vue_imports(files, cwd)
-                + check_dependency_exceptions(files, cwd))
+                + check_dependency_exceptions(files, cwd) + check_test_stdout(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -598,6 +598,7 @@ def self_test() -> None:
     dependency_exceptions_self_test()
     ts_clock_bounds_self_test()
     fixture_versions_self_test()
+    test_stdout_self_test()
     print("check_repo self-test passed")
 
 
@@ -5094,6 +5095,81 @@ def fixture_versions_self_test() -> None:
         assert (root / "log").read_text().splitlines() == [
             f"packages/sdk/src/cli/zn-build.ts --frozen spec/upgrade/fixture/{v}/m/" for v in ("1", "2", "10")], \
             (root / "log").read_text()
+
+
+
+# ── Test files keep their stdout | #756 ──
+
+# Under `node --test` each test file runs in its own process and reports every test to the runner over that
+# process's stdout. A test that replaces `process.stdout.write` (or `process.stderr.write`) to capture a command's
+# output swallows any report still buffered, so the runner never counts that test, pass or fail: stamp.test.ts
+# declared 14 tests and reported 13. A `*.test.ts` may not assign to either writer, through `process.` or a bare
+# `stdout`/`stderr` name taken from it, with `.write` or a computed key (`["write"]`), nor hand either stream to
+# `mock.method`, `spyOn`, `Object.defineProperty`/`defineProperties` or `Object.assign`. Read on blanked code
+# (comments, strings and templates are spaces), so a child script's text that writes to its own stdout passes.
+# No allowlist: capture through a writer the command takes, or run it in a child process.
+TEST_STDOUT = ("a test replaces process.stdout.write or process.stderr.write, which swallows the test runner's own "
+               "reports over the file's stdout: pass the command a writer or run it in a child process (#756)")
+TEST_STDOUT_ASSIGN = re.compile(r"(?:(?<![\w$])process\s*\.\s*|(?<![\w$.]))(?:stdout|stderr)\s*"
+                                r"(?:\.\s*write|\[\s*\])\s*(?:\?\?|\|\||&&)?=(?![=>])")
+TEST_STDOUT_HAND = re.compile(r"(?<![\w$])(?:method|spyOn|defineProperty|defineProperties|assign)\s*\(\s*"
+                              r"(?:(?<![\w$])process\s*\.\s*)?(?:stdout|stderr)(?![\w$])(?!\s*[.\[(])")
+
+
+def check_test_stdout(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    for f, original in read_many([f for f in files if f.endswith(TEST_FILE_SUFFIX)], cwd).items():
+        code = blank_ts(original)
+        hits = sorted({m.start() for pattern in (TEST_STDOUT_ASSIGN, TEST_STDOUT_HAND) for m in pattern.finditer(code)})
+        errors += [f"{f}:{code_line(code, at)}: {TEST_STDOUT}" for at in hits]
+    return errors
+
+
+def test_stdout_self_test() -> None:
+    bad = ("process.stdout.write = ((c: string) => true) as typeof process.stdout.write;\n"
+           "  process.stderr.write = fake;\n"
+           "globalThis.process.stdout.write=fake;\n"
+           "const { stdout } = process; stdout.write = fake;\n"
+           'process.stderr["write"] = fake;\n'
+           "process . stdout . write ||= fake;\n"
+           't.mock.method(process.stdout, "write", () => true);\n'
+           "Object.defineProperty(process.stderr, 'write', { value: fake });\n"
+           "Object.assign(stdout, { write: fake });\n"
+           "spyOn( process.stdout , 'write');\n")
+    good = ("process.stdout.write(text);\n"
+            "if (process.stdout.write === real) {}\n"
+            "const write = process.stdout.write.bind(process.stdout);\n"
+            "child.stdout.write = fake;\n"
+            "const out = { write: (t: string) => lines.push(t) };\n"
+            "await main(argv, { out: (t) => o.push(t), err: (t) => e.push(t) });\n"
+            "// process.stdout.write = fake;\n"
+            'const script = "process.stdout.write = fake;";\n'
+            "const code = `process.stderr.write = ${x};`;\n"
+            "mock.method(process.stdout.columns, 'x');\n"
+            "Object.assign(stdoutLines, { a: 1 });\n"
+            "const stdout = spawnSync(cmd).stdout;\n")
+    bad_code, good_code = blank_ts(bad), blank_ts(good)
+    found = sorted({code_line(bad_code, m.start()) for p in (TEST_STDOUT_ASSIGN, TEST_STDOUT_HAND)
+                    for m in p.finditer(bad_code)})
+    assert found == list(range(1, 11)), found
+    missed = [m.group(0) for p in (TEST_STDOUT_ASSIGN, TEST_STDOUT_HAND) for m in p.finditer(good_code)]
+    assert missed == [], missed
+    # Through the gate, as run() calls it: only `*.test.ts` files are read, each finding names its line.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "packages/a/test").mkdir(parents=True)
+        (root / "packages/a/test/bad.test.ts").write_text(bad)
+        (root / "packages/a/test/good.test.ts").write_text(good)
+        (root / "packages/a/test/child.ts").write_text(bad)
+        (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
+        git("add", "Cargo.toml", "packages", cwd=root)
+        errors = check_test_stdout(git("ls-files", cwd=root).splitlines(), root)
+        assert errors == [f"packages/a/test/bad.test.ts:{n}: {TEST_STDOUT}" for n in range(1, 11)], errors
+        assert any(e == f"packages/a/test/bad.test.ts:4: {TEST_STDOUT}" for e in run(root, staged=False)), \
+            "self-test: run skips the gate"
+    import inspect
+    assert "check_test_stdout(files, cwd)" in inspect.getsource(run), "run() must call check_test_stdout"
 
 
 if __name__ == "__main__":
