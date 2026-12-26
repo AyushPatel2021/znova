@@ -7309,7 +7309,8 @@ five recorded texts, each in its own section with its reason: section 2's stack 
 patches, not zn-build), 4 "Views" (targets made exact), 7.16 parts 5 and 6 (view templates need `client`), 7.24
 part 3 and its "As built" (the views' conflict rule, the link check's app mode) and 4.2 part 11.1 (`MAX_VIEWS` counts views
 only). The client compile itself, JSON patch files and the script and style join are the frontend phase's (part 11),
-and the open item "Compiled client per module set" stays open. Nothing here is built.
+7.16's `needs` key and its derive are SM0's (#407, open), which also declares `needs.client` in the examples and the
+upgrade fixture, and the open item "Compiled client per module set" stays open. Nothing here is built.
 
 **1. The manifest: `template` and `view_patches`.**
 
@@ -7537,15 +7538,25 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
   ("`quoted_on` went when `slim` removed `main`"); a stand-in targeted by `set`, `move`, `wrap`, `swap` or an add
   inside it; a `move` to a stand-in or a gone id; a target added by a module M does not build on; a path that fails in
   M's perspective; an add inside, or a move into, a component that takes no children; an `index` past the count; a
-  move into its own subtree. A `remove` of a removed element's stand-in is accepted and changes nothing.
+  move into its own subtree. A `remove` whose target is a removed element's stand-in or a gone id is accepted and
+  changes nothing (both modules want it gone); a `remove` of a swapped element's stand-in by a module that does not
+  build on the swapper is `ZN-E537` (it would drop the swapper's content), and by one that does, it removes that
+  content.
 - **Conflicts** (`ZN-E537`) between modules that do not build on each other: what is kept never depends on their
   order. An op of M is refused when it would undo, hide or overwrite another such module's work: a `remove` or `swap`
-  of an element whose subtree holds a node that module added, set, unset, moved or wrapped; a `set` or `unset` of a
-  key that module wrote to a different value (the same value is accepted); a `move` or `wrap` of an element that
-  module already moved or wrapped. The mirror order of each is refused by `ZN-E536` (the target, or what holds it,
-  went first), so a pair is accepted in both orders or refused in both. A property test applies random pairs of
-  patches over random trees in both orders, descendants of removed and swapped elements included, and asserts it:
-  when accepted, the same live nodes and attributes, differing at most in the relative order of adds at one anchor.
+  of an element whose subtree holds a node that module added, set, unset, moved or wrapped, or a slot it left (a
+  move's slot is its mover's mark, so "A moves X out of P, B removes P" is refused in both orders: `ZN-E537` when A
+  comes first, `ZN-E536` for A's move of a gone X when B does); a `set` or `unset` of a key that module wrote to a
+  different value (the same value is accepted); a `move` or `wrap` of an element that module already moved or
+  wrapped; a swap whose content reuses the id of an element that module removed (the mirror of that module's remove
+  meeting the swap's live element, `ZN-E536`). A stand-in another module left by a `remove` does not refuse a
+  `remove` or `swap` of an ancestor: either way it stays gone. The mirror order of each is refused by `ZN-E536`
+  (the target, or what holds it, went first), so a pair is accepted in both orders or refused in both. A property
+  test applies random pairs of patches over random trees in both orders, descendants of removed and swapped elements
+  included, and these pairs by name: a remove of a gone target beside the remove of its ancestor; a move out of P
+  beside a remove of P; a remove of a swapped element's stand-in; a swap reusing an id another module removed. It
+  asserts each pair accepted in both orders or refused in both and, when accepted, the same live nodes and
+  attributes, differing at most in the relative order of adds at one anchor.
 - **The merged tree** (`ZN-E538`): an op past `MAX_MERGED_VIEW_NODES` or `MAX_MERGED_VIEW_DEPTH` is refused there,
   the rest of that patch and every later patch of the view are not applied, and the view is checked no further (7.24
   part 3). Then the rules of a single file are checked on the result: a `v-else` or `v-else-if` follows a `v-if` or
@@ -7651,12 +7662,12 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    unknown keys in a node, a directive, a patch and an op fail; each node form; the deepest allowed view and patch
    parse; schema parity. The upgrade gate runs and shows no change.
 2. **Rust half**: `views/ids.rs`, `views/policy.rs`, `views/merge.rs`, `view_components.rs`, the app mode of
-   `zn_template::url`, `needs::derive` adding `client`, `registry/views.rs` (patches stored), `check/view_tree.rs`,
+   `zn_template::url`, `registry/views.rs` (patches stored), `check/view_tree.rs`,
    `check/view_patches.rs` (after `check/views.rs` in `check::run`), the codes in `check.rs`, `locate.rs` (node and op
    lines), the `views_merge` bench; the code rows. Tests (`crates/zn-engine/tests/view_tree.rs`, `view_patches.rs`,
    `view_vectors.rs`): one per refusal with its exact code and pointer and nothing else; each bound at its edge; each
    op and place; every id kind, duplicates and gone ids reused; each path in perspective; stand-ins, the gone map and
-   slots; each conflict and its mirror; `unset` as a write; a second remove; the property test with descendants;
+   slots; each conflict and its mirror; `unset` as a write; a remove of a gone target; a slot as its mover's mark; the property test with descendants;
    merged bounds; a `v-else` chain broken by an add and not by a stand-in; visibility by origin and by setter; one
    form per key; each policy line of part 5; the components golden test; `locate.rs`; traces 1 to 5 as tests;
    `contract.rs` and `zn-install --test examples` once PR 3 lands the examples.
@@ -7664,8 +7675,8 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    the compiler's white space), `view-tree.ts` (nodes, per-file bounds, policy, grammars, one form per key, static
    URLs, explicit ids), `view-patch.ts`, `view-files.ts` (`ZN-M053` lifted; patches counted apart from `MAX_VIEWS`),
    `errors.ts`; `spec/examples/sales/views` with full templates and `spec/examples/sales_invoicing/views/
-   order_form_invoicing.vue` (a patch), `needs.client` in both, dists rebuilt, versions raised; the upgrade fixture's
-   `views/entry_board.vue` with a template and `needs.client` in `/2` and `/3`, versions raised; the code rows widened;
+   order_form_invoicing.vue` (a patch), dists rebuilt, versions raised; the upgrade fixture's
+   `views/entry_board.vue` with a template in `/2` and `/3`, versions raised; the code rows widened;
    part 9's measurements. Tests (`view-tree.test.ts`, `view-patch.test.ts`, `view-policy.test.ts`): each refusal with
    code and line; each bound at its edge; each refused element, attribute, modifier and URL form beside accepted
    ones; text and interpolations kept; the tree equal to the template compiled alone; sorted output, and a module
@@ -17586,7 +17597,7 @@ declaration is inside the signed manifest.
   | `jobs` | `schedules`, `runAs` roles (of the module's own) | `schedules.ts`; `runAs` on a call or a trigger | no |
   | `analytics` | rows copied to the analytics store | an `analytics` capability | no (an operator service) |
   | `inhooks` | inbound definitions (`inhooks/<name>/`, decisions 7.18) | an inbound definition; its role also counts as a `jobs` `runAs` use | no: the administrator's endpoint is the tenant's consent |
-  | `client` | code that runs in users' browsers | a `web/` folder, a view or widget with a `<script setup>` (inline or its sibling `.ts`), a `<patch>`, a written view with a `template` (all compile into the client, section 4 "Views"; templates added 2026-12-26, 4.4: a Vue template expression is code, so nearly every module with a written view needs `client`) | no |
+  | `client` | code that runs in users' browsers | a `web/` folder, a view or widget with a `<script setup>` (inline or its sibling `.ts`), a `<patch>`, a written view with a `template` (all compile into the client, section 4 "Views"; templates added 2026-12-26, 4.4: a Vue template expression is code, so nearly every module with a written view needs `client`; SM0 builds this row's derive and declares `needs.client` in the examples and the upgrade fixture) | no |
 
   A call whose `to` is a `{ path }` needs at least one origin or `{ tenant }` entry; which origin the value holds is
   checked at run time (part 6), since a URL field is data.

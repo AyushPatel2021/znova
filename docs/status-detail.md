@@ -1638,15 +1638,16 @@ a finished item moves to `docs/status-history.md`.
       `packages/sdk/src/view-policy.json` and its Rust reader, `spec/vectors/views.json` and `url.json`, `ZN-E185`
       for a disabled patch, the reserved paragraph in `docs/error-codes.md`.
     - PR 2, Rust half: ids, policy, the merge (stand-ins, the gone map, slots, the perspective), the components
-      registry, the app mode of `zn_template::url`, `needs::derive` adding `client`, the tree and patch checks,
+      registry, the app mode of `zn_template::url`, the tree and patch checks,
       `locate.rs`, the `views_merge` bench; merged before PR 3.
     - PR 3, TypeScript half, beside PR 2 on disjoint files: the full parse, `view-tree.ts`, `view-patch.ts`,
-      `view-files.ts` (`ZN-M053` lifted), the examples (full templates, a patch in `sales_invoicing`,
-      `needs.client`), the upgrade fixture's template in `/2` and `/3`, the rule 20 measurements of 4.4 part 9.
+      `view-files.ts` (`ZN-M053` lifted), the examples (full templates, a patch in `sales_invoicing`), the upgrade fixture's template in `/2` and `/3`, the rule 20 measurements of 4.4 part 9.
     - Frontend phase (Background 8), with the design that settles the open item "Compiled client per module set":
       PR 4 JSON patch files (`views/<name>.patch.json`); PR 5 and 6 the script and style join (reader, then writer);
       PR 7 the client compile (set key, export, canonical text re-parsed equal, transforms, cache, `ZN-E539`, the CSP
       of 4.4 part 5).
+    - 7.16's `client` row now counts a written view's `template`; its derive and the `needs.client` declarations of
+      the examples and the upgrade fixture are SM0's (#407), not this item's.
     - Follow-up (P3, engine): template patches (7.24) adopt 4.4 part 6's refusal of a remove or swap over another
       unseen module's additions.
 
