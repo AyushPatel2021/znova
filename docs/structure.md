@@ -1081,7 +1081,8 @@ manifests and lockfiles of the modules it reads) and whose files are what that b
 (`packages/sdk/src/stamp.ts`, decisions 4 "Build cache and parallel sandboxes"); the record of the last
 build lives in `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else
 `~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v2/` since the stamp covers
-`dist/generators.json`, and `compile/`, Node's compile cache of the SDK sources, a folder per checkout that
+`dist/generators.json`, which also holds the data check's last clean check per set of folders
+(`data-<hash>.json`, #779), and `compile/`, Node's compile cache of the SDK sources, a folder per checkout that
 the sandbox only reads, pruned after 30 idle days: decisions 4
 "The compile cache"), never in the
 repository, and CI sets it `off`, so CI always builds; a cache folder another user could write to is not

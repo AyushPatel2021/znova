@@ -8,16 +8,17 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { checkData, checkLoaded, type DataFile, type DataRecord, type LogicAnswer, type LogicCall, type LogicRunner, MAX_FILE_BYTES, renderDataFile, requestsOf } from "../src/data-check.ts";
+import { checkData, checkLoaded, type DataCheckCache, type DataFile, type DataRecord, type LogicAnswer, type LogicCall, type LogicRunner, MAX_FILE_BYTES, renderDataFile, requestsOf } from "../src/data-check.ts";
 import type { Batch, Violation } from "../src/logic-types.ts";
 import { logicAnswer, logicInSandbox } from "../src/sandbox.ts";
+import { DATA_BYTES, DATA_ROWS, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES } from "../src/settings.ts";
 import { MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
 /** The data sandbox with the build's default caps. */
@@ -541,12 +542,12 @@ test("a symlinked module folder is refused, never followed", async () => {
 // ── zn-build ──
 
 /**
- * zn-build run as its own process (its output is the test runner's channel in this one), without the build cache:
- * the exit status and stderr.
+ * zn-build run as its own process (its output is the test runner's channel in this one), without the build cache
+ * unless `cache` names its folder: the exit status and stderr.
  */
-function znBuild(argv: readonly string[]): Promise<{ code: number | null; err: string }> {
-  const env: Record<string, string> = { ZN_BUILD_CACHE: "off" };
-  for (const [name, value] of Object.entries(process.env)) if (value !== undefined && name !== "ZN_BUILD_CACHE") env[name] = value;
+function znBuild(argv: readonly string[], cache = "off", settings: Readonly<Record<string, string>> = {}): Promise<{ code: number | null; err: string }> {
+  const env: Record<string, string> = { ZN_BUILD_CACHE: cache, ...settings };
+  for (const [name, value] of Object.entries(process.env)) if (value !== undefined && env[name] === undefined) env[name] = value;
   const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", ZN_BUILD, ...argv], { env, stdio: ["ignore", "ignore", "pipe"] });
   let err = "";
   child.stderr.setEncoding("utf8");
@@ -591,6 +592,72 @@ test("zn-build, also --frozen, fails a module whose shipped data breaks a check 
     data("RED");
     const fixed = await znBuild([shop, "--frozen"]);
     assert.deepEqual(fixed, { code: 0, err: "" });
+  });
+});
+
+test("zn-build with the build cache checks shipped data once: an unchanged build runs no logic, a change checks it again (#779)", async () => {
+  await withScratch(async (dir) => {
+    const cache = join(dir, "cache");
+    const shop = writeModule(join(dir, "shop"), {
+      "module.ts": MODULE_TS("shop"),
+      "models/color.ts": [
+        'import { f, model } from "@znova/sdk";',
+        'export const Color = model("shop:color", {',
+        '  label: "Color",',
+        '  help: "A color",',
+        "  fields: {",
+        '    code: f.string("Code").help("Code of the color").pii(false).required().max(8),',
+        "  },",
+        "  checks: {",
+        '    code_upper: { uses: (c) => [c.code], test: (c) => c.code === null || c.code === c.code.toUpperCase() || `${c.code} is not upper case`, field: "code", message: "Codes are upper case" },',
+        "  },",
+        "});",
+        "",
+      ].join("\n"),
+    });
+    const data = (code: string): void => {
+      writeModule(shop, { "data/color.json": renderDataFile("shop:color", [{ key: "red", values: { code } }]) });
+    };
+    data("RED");
+    // The first build writes the lockfile, which the second reads: from then on the module and its data are as built.
+    for (let i = 0; i < 2; i += 1) assert.deepEqual(await znBuild([shop], cache), { code: 0, err: "" });
+    const stamps = join(cache, "v2");
+    const [name] = readdirSync(stamps).filter((n) => n.startsWith("data-"));
+    assert.ok(name !== undefined, "the clean check is stamped");
+    // Aged by hand, a day back (pruning keeps it for DATA_STAMP_MS): a check run again would write the stamp anew, a
+    // skipped one leaves it as it is.
+    const aged = (): number => {
+      const back = (Date.now() - 86_400_000) / 1000;
+      utimesSync(join(stamps, name), back, back);
+      return statSync(join(stamps, name)).mtimeMs;
+    };
+    const old = aged();
+    assert.deepEqual(await znBuild([shop], cache), { code: 0, err: "" });
+    assert.equal(statSync(join(stamps, name)).mtimeMs, old, "an unchanged build checks nothing again");
+    data("Red");
+    const changed = await znBuild([shop], cache);
+    assert.equal(changed.code, 1, changed.err);
+    assert.match(changed.err, /breaks code_upper: Red is not upper case/);
+    assert.equal(existsSync(join(stamps, name)), false, "a finding removes the clean stamp");
+    data("RED");
+    assert.deepEqual(await znBuild([shop], cache), { code: 0, err: "" });
+    assert.equal(existsSync(join(stamps, name)), true, "the fixed data is checked and stamped");
+    const before = aged();
+    data("BLUE");
+    assert.deepEqual(await znBuild([shop], cache), { code: 0, err: "" });
+    assert.notEqual(statSync(join(stamps, name)).mtimeMs, before, "other clean data is checked and stamped");
+    const again = aged();
+    assert.deepEqual(await znBuild([shop, "--rebuild"], cache), { code: 0, err: "" });
+    assert.notEqual(statSync(join(stamps, name)).mtimeMs, again, "--rebuild checks again");
+    // Each setting of the check is in its key: another value of any one checks again.
+    for (const setting of [SANDBOX_MS, SANDBOX_HEAP_MB, RESULT_BYTES, DATA_ROWS, DATA_BYTES, SANDBOXES]) {
+      const value = setting.fallback < setting.max ? setting.fallback + 1 : setting.fallback - 1;
+      // Stamped with every default first, so only this setting differs from the stamp's key.
+      assert.deepEqual(await znBuild([shop], cache), { code: 0, err: "" });
+      const stamped = aged();
+      assert.deepEqual(await znBuild([shop], cache, { [setting.name]: String(value) }), { code: 0, err: "" }, setting.name);
+      assert.notEqual(statSync(join(stamps, name)).mtimeMs, stamped, `another ${setting.name} checks again`);
+    }
   });
 });
 
@@ -810,4 +877,96 @@ test("a data sandbox gone before it reads its request fails as that run, never a
     process.removeListener("uncaughtException", keep);
   }
   assert.deepEqual(stray, [], "no error escaped the runs");
+});
+
+test("a clean check is known by the digest of its inputs: an unchanged one runs no logic, a change to any input runs it again (#779)", async () => {
+  const root = mkdtempSync(join(tmpdir(), "zn-data-test-"));
+  const modules = join(root, "modules");
+  const shop = join(modules, "shop");
+  try {
+    for (const name of ["shop", "other"]) {
+      mkdirSync(join(modules, name, "dist"), { recursive: true });
+      writeFileSync(join(modules, name, "module.ts"), "");
+    }
+    const otherManifest = (label: string): string => JSON.stringify({ format: 1, module: { name: "other", version: "0.1.0", framework: "^0.1", label, summary: "o" } });
+    const reset = (): void => {
+      rmSync(join(shop, "data"), { recursive: true, force: true });
+      rmSync(join(shop, "demo"), { recursive: true, force: true });
+      writeFileSync(join(shop, "dist", "manifest.json"), JSON.stringify(manifest({})));
+      writeFileSync(join(shop, "dist", "logic.js"), LOGIC);
+      writeFileSync(join(modules, "other", "dist", "manifest.json"), otherManifest("o"));
+      for (const [path, body] of Object.entries(GOOD)) {
+        mkdirSync(join(shop, path, ".."), { recursive: true });
+        writeFileSync(join(shop, path), typeof body === "string" ? body : renderDataFile(body.model, body.records));
+      }
+    };
+    const BLUE: DataRecord = { key: "blue", values: { code: "BLUE", name: "Blue" } };
+    const clean = new Set<string>();
+    const cache: DataCheckCache = {
+      hit: (inputs) => clean.has(inputs),
+      passed: (inputs) => clean.add(inputs),
+      failed: () => {
+        clean.clear();
+      },
+    };
+    let runs = 0;
+    const counting: LogicRunner = async (...args) => {
+      runs += 1;
+      return inProcess(...args);
+    };
+    const all = ["shop", "other"].map((name) => join(modules, name));
+    const day = 20_000 * 86_400_000;
+    /** The findings, and whether any logic ran. */
+    const check = async (dirs: readonly string[] = all, now = day): Promise<{ readonly found: string[]; readonly ran: boolean }> => {
+      const before = runs;
+      const found = await checkData(dirs, { runLogic: counting, base: root, cache, now });
+      return { found, ran: runs > before };
+    };
+    reset();
+    assert.deepEqual(await check(), { found: [], ran: true }, "the first check runs the logic");
+    assert.equal(clean.size, 1, "and is recorded");
+    assert.deepEqual(await check(), { found: [], ran: false }, "the same inputs run nothing again");
+    assert.deepEqual(await check(all, day + 86_399_999), { found: [], ran: false }, "later the same day neither");
+    // Each input changed alone, from the same start: the logic runs again, and the start is still known after.
+    const changes: readonly (readonly [string, () => void])[] = [
+      ["a data file's bytes", () => writeFileSync(join(shop, "data", "color.json"), renderDataFile("shop:color", [red({ level: 4 }), BLUE]))],
+      ["a new data file", () => writeFileSync(join(shop, "demo", "color.json"), renderDataFile("shop:color", [{ key: "green", values: { code: "GREEN", name: "Green" } }]))],
+      ["a data file gone", () => rmSync(join(shop, "demo", "shade.json"), { force: true })],
+      ["the bundle, with its manifest", () => withBundle(`${LOGIC}\n`)(shop)],
+      ["another module's manifest", () => writeFileSync(join(modules, "other", "dist", "manifest.json"), otherManifest("o2"))],
+      ["a folder that is no module any more", () => rmSync(join(modules, "other", "module.ts"), { force: true })],
+    ];
+    for (const [what, change] of changes) {
+      change();
+      assert.deepEqual(await check(), { found: [], ran: true }, what);
+      reset();
+      writeFileSync(join(modules, "other", "module.ts"), "");
+      assert.deepEqual(await check(), { found: [], ran: false }, `${what}, undone`);
+    }
+    assert.deepEqual(await check([join(modules, "shop")]), { found: [], ran: true }, "another set of folders");
+    assert.deepEqual(await check(all, day + 86_400_000), { found: [], ran: true }, "the next day");
+    // A check with a finding is never recorded: it runs every time.
+    writeFileSync(join(shop, "data", "color.json"), renderDataFile("shop:color", [red({ level: 11 }), BLUE]));
+    for (let i = 0; i < 2; i += 1) {
+      const { found, ran } = await check();
+      assert.equal(ran, true, `a finding is checked again (${String(i)})`);
+      assert.match(found.join("\n"), /level 11 is above 10/);
+    }
+    // A finding before the logic (a file in the wrong layout) is never skipped either, whatever is recorded.
+    reset();
+    writeFileSync(join(shop, "data", "color.json"), `${renderDataFile("shop:color", [red({}), BLUE])} `);
+    assert.match((await check()).found.join("\n"), /not in the canonical layout/);
+    assert.equal(clean.size, 0, "a finding forgets the clean checks");
+    // A --rebuild (no skip) that finds something on unchanged inputs, as a constraint on the time may: the next plain
+    // build checks again and finds it too, never skipping on the clean check of the morning.
+    reset();
+    assert.deepEqual(await check(), { found: [], ran: true });
+    const noon: LogicRunner = async (_module, _bundle, calls) => ({ results: calls.map((_, i) => (i === 0 ? [{ row: 0, field: "code", message: "too late" }] : [])) });
+    const rebuild = await checkData(all, { runLogic: noon, base: root, cache: { ...cache, hit: () => false }, now: day });
+    assert.match(rebuild.join("\n"), /too late/);
+    const next = await checkData(all, { runLogic: noon, base: root, cache, now: day });
+    assert.match(next.join("\n"), /too late/, "the next build is not skipped on the morning's clean check");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
