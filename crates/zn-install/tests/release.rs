@@ -584,11 +584,13 @@ const NOTHING_TO_MOVE: zn_testkit::Budget = zn_testkit::Budget {
 /// one listing of every held tenant (`zn_held_tenants`, one statement per 10,000 held), then one
 /// statement per held tenant outside the run, which sets the tenant itself (row-level security
 /// scopes it). A contract that names none of them (no `ZN-M091`) stops at the first that holds it
-/// back (#698), so `outside` counts the holds read up to that one.
+/// back (#698), so `outside` counts the holds read up to that one. Asked to contract, the run also
+/// lists its tenants with a live delete job first (one statement for up to 1,000 installed tables,
+/// none listed here; docs/decisions.md 5 "The install waits for delete jobs").
 fn would_contract(outside: u32) -> zn_testkit::Budget {
     zn_testkit::Budget {
-        statements: NOTHING_TO_MOVE.statements + 1 + outside,
-        round_trips: NOTHING_TO_MOVE.round_trips + 1 + outside,
+        statements: NOTHING_TO_MOVE.statements + 1 + outside + 1,
+        round_trips: NOTHING_TO_MOVE.round_trips + 1 + outside + 1,
     }
 }
 
@@ -785,11 +787,14 @@ async fn a_contract_reads_past_released_and_numbered_holds_outside_the_run() -> 
 }
 
 /// What a run for T2 to a new target sends with no release pending, asked to contract, T1 held
-/// outside it: the schema half (its expand steps), T2's walk and the read of the tenants held
-/// outside the run (one listing and one statement for T1), measured once.
+/// outside it: the schema half (its expand steps), T2's walk (with its delete phase key tried, its
+/// delete jobs read and the key released: 3 statements, docs/decisions.md 5 "The install waits for
+/// delete jobs"), the read of the tenants held outside the run (one listing and one statement
+/// for T1) and, asked to contract, the listing of the run's tenants with a live delete job (one
+/// statement), measured once.
 const OWN_RELEASE_HELD: zn_testkit::Budget = zn_testkit::Budget {
-    statements: 55,
-    round_trips: 47,
+    statements: 59,
+    round_trips: 51,
 };
 
 /// With no release pending, a run for T2 to a new target asked to contract would contract its own

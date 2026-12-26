@@ -403,6 +403,12 @@ pub struct InstallPages {
     /// in a start that migrates, `zn migrate`, `zn tenant create` and `zn maintain`; out of range is
     /// `ZN-S397` (docs/decisions.md section 5 "Concurrent steps wait longer").
     pub concurrent_lock: zn_sql::control::ConcurrentLock,
+    /// `ZN_INSTALL_CASCADE_WAIT_MS` (900,000, 0 to 86,400,000; [`zn_install::CascadeWait`]): how
+    /// long a start that migrates, `zn migrate` or `zn tenant create` waits for delete jobs too big
+    /// for one request before `ZN-M096`; 0 refuses at once; `zn migrate --cascade-wait-ms`
+    /// overrides it; out of range is `ZN-M102` (docs/decisions.md section 5 "The install waits for
+    /// delete jobs").
+    pub cascade_wait: zn_install::CascadeWait,
 }
 
 /// The answer budget of the request pool (docs/decisions.md section 3 "Bytes and memory in
@@ -717,6 +723,7 @@ impl Config {
             partitions_ahead: self.partitions_ahead,
             partition_statement: self.partition_statement,
             relax_wait: self.relaxed.wait,
+            cascade_wait: self.install.cascade_wait,
             ..zn_install::Options::default()
         }
     }
@@ -1270,9 +1277,9 @@ fn log_level(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigErro
 }
 
 /// `ZN_INSTALL_PAGE_ROWS`, `ZN_INSTALL_PAGE_LOCK_MS`, `ZN_INSTALL_COMPUTE_MS`,
-/// `ZN_INSTALL_PAGE_BUDGET_MS`, `ZN_MIGRATION_LOCK_WAIT_MS` and `ZN_INSTALL_CONCURRENT_LOCK_MS`
-/// ([`InstallPages`]); their `ZN-M110`, `ZN-M112`, `ZN-M131`, `ZN-M145`, `ZN-S396` and `ZN-S397`
-/// inside `ZN-H430`. The page budget follows `ZN_DB_LOCK_TIMEOUT_MS` when unset. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
+/// `ZN_INSTALL_PAGE_BUDGET_MS`, `ZN_MIGRATION_LOCK_WAIT_MS`, `ZN_INSTALL_CONCURRENT_LOCK_MS` and
+/// `ZN_INSTALL_CASCADE_WAIT_MS` ([`InstallPages`]); their `ZN-M110`, `ZN-M112`, `ZN-M131`,
+/// `ZN-M145`, `ZN-S396`, `ZN-S397` and `ZN-M102` inside `ZN-H430`. The page budget follows `ZN_DB_LOCK_TIMEOUT_MS` when unset. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
 /// here as the request writers read it.
 fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, ConfigError> {
     use zn_install::{ComputeDeadline, PageBudget, PageLock, PageRows};
@@ -1286,6 +1293,8 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
         .map_err(|e| err(zn_sql::control::LockWait::VAR, e.to_string()))?;
     let concurrent_lock = zn_sql::control::ConcurrentLock::from_vars(get)
         .map_err(|e| err(zn_sql::control::ConcurrentLock::VAR, e.to_string()))?;
+    let cascade_wait = zn_install::CascadeWait::from_vars(get)
+        .map_err(|e| err(zn_install::CascadeWait::VAR, e.to_string()))?;
     let Some(text) = get(PageLock::VAR) else {
         let lock = PageLock::under(Duration::from_millis(write_lock));
         return Ok(InstallPages {
@@ -1295,6 +1304,7 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
             budget,
             lock_wait,
             concurrent_lock,
+            cascade_wait,
         });
     };
     let lock = PageLock::parse(&text).map_err(|e| err(PageLock::VAR, e.to_string()))?;
@@ -1311,6 +1321,7 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
         budget,
         lock_wait,
         concurrent_lock,
+        cascade_wait,
     })
 }
 
@@ -4119,6 +4130,7 @@ mod tests {
             ("ZN_MIGRATION_LOCK_WAIT_MS", "4000"),
             ("ZN_INSTALL_CONCURRENT_LOCK_MS", "120000"),
             ("ZN_DB_LOCK_TIMEOUT_MS", "1500"),
+            ("ZN_INSTALL_CASCADE_WAIT_MS", "0"),
         ])
         .map(|c| c.install_options())
         .map_err(|e| e.to_string());
@@ -4133,6 +4145,7 @@ mod tests {
                 concurrent_lock: zn_sql::control::ConcurrentLock::new(120_000)
                     .map_err(|e| zn_install::InstallError::Record(e.to_string()))?,
                 writers_lock: Duration::from_millis(1500),
+                cascade_wait: zn_install::CascadeWait::new(0)?,
                 ..zn_install::Options::default()
             })
         })()
@@ -5465,6 +5478,34 @@ mod tests {
             assert!(
                 got.as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_RECOMPUTE_PAGE: ZN-H508")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_cascade_wait_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.install.cascade_wait.get().as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(900_000), "the default");
+        assert_eq!(
+            ms(&[("ZN_INSTALL_CASCADE_WAIT_MS", "0")]),
+            Ok(0),
+            "refuse at once"
+        );
+        assert_eq!(
+            ms(&[("ZN_INSTALL_CASCADE_WAIT_MS", "86400000")]),
+            Ok(86_400_000)
+        );
+        for bad in ["86400001", "-1", "x", "15m"] {
+            let got = ms(&[("ZN_INSTALL_CASCADE_WAIT_MS", bad)]);
+            assert!(
+                got.as_ref().is_err_and(|e| {
+                    e.starts_with("ZN-H430: ZN_INSTALL_CASCADE_WAIT_MS: ZN-M102")
+                }),
                 "{bad:?}: {got:?}"
             );
         }

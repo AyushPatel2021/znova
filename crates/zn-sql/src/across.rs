@@ -883,12 +883,27 @@ impl Db {
         &self,
         through: Option<TenantId>,
         page: u32,
+        keep: impl FnMut(TenantId) -> bool,
+    ) -> Result<Vec<TenantId>, DbError> {
+        self.tenant_pages(&Listing::Held, through, page, keep).await
+    }
+
+    /// The pager behind [`Db::held_pages`] and [`Db::cascade_pages`]: `listing`'s tenants `keep`
+    /// accepts, by keyset pages of `page`, up to `through` when given.
+    async fn tenant_pages(
+        &self,
+        listing: &Listing<'_>,
+        through: Option<TenantId>,
+        page: u32,
         mut keep: impl FnMut(TenantId) -> bool,
     ) -> Result<Vec<TenantId>, DbError> {
         let mut found = Vec::new();
         let mut after = None;
         loop {
-            let rows = self.held_tenants(after, page).await?;
+            let rows = match listing {
+                Listing::Held => self.held_tenants(after, page).await?,
+                Listing::Cascade(models) => self.cascade_tenants(models, after, page).await?,
+            };
             let full = rows.len() >= page as usize;
             after = rows.last().copied();
             let past = matches!((through, after), (Some(t), Some(a)) if a.0 >= t.0);
@@ -934,4 +949,143 @@ pub fn held_migrations(
         id: HELD_MIGRATION,
         ops: vec![held_function(app_role, across_role)?],
     }])
+}
+
+// ── delete jobs listed across tenants (decisions 7.1 "Delete jobs listed across tenants") ──
+
+/// The listing of tenants with a live delete job.
+pub const CASCADE_TENANTS: &str = "zn_cascade_tenants";
+/// The columns of `zn_cascade` the across role may read: the tenant, the root model's table and the
+/// state, never the job's cursor, starter or code.
+pub const CASCADE_COLUMNS: [&str; 3] = [TENANT_COLUMN, "model", "state"];
+/// The most tenants one [`Db::cascade_tenants`] call returns.
+pub const MAX_CASCADE_LIMIT: u32 = 10_000;
+/// The most model tables one [`Db::cascade_tenants`] call names.
+pub const MAX_CASCADE_MODELS: u32 = 1_000;
+
+/// The body of `zn_cascade_tenants(models text[], after int8, "limit" int4)`: the ids of the tenants
+/// after `after` (from the first when it is null), in tenant order, with a live delete job
+/// (`walking`, `fencing`, `checking`, `deleting` or `blocked`) whose root model's table is one of
+/// `models`, at most `limit` (clamped to `1..=MAX_CASCADE_LIMIT` again), and nothing else (CLAUDE.md
+/// rule 8). A loose index scan over the partial index `zn_cascade__live__ix (tenant_id, model)`:
+/// one descent per listed tenant, whatever its number of jobs, with `model = ANY(models)` an index
+/// condition on the second column; done and refused jobs are outside the index. The state list
+/// is the index's own predicate, so the planner proves the index applies.
+pub const CASCADE_TENANTS_BODY: &str = "WITH RECURSIVE walk (tenant_id) AS (
+  (SELECT c.tenant_id FROM zn_cascade AS c
+   WHERE c.tenant_id > coalesce($2, (-9223372036854775807 - 1)) AND c.model = ANY ($1)
+     AND c.state IN ('walking', 'fencing', 'checking', 'deleting', 'blocked')
+   ORDER BY c.tenant_id LIMIT 1)
+  UNION ALL
+  SELECT (SELECT c.tenant_id FROM zn_cascade AS c
+          WHERE c.tenant_id > w.tenant_id AND c.model = ANY ($1)
+            AND c.state IN ('walking', 'fencing', 'checking', 'deleting', 'blocked')
+          ORDER BY c.tenant_id LIMIT 1)
+  FROM walk AS w WHERE w.tenant_id IS NOT NULL
+)
+SELECT w.tenant_id FROM walk AS w WHERE w.tenant_id IS NOT NULL
+LIMIT least(greatest($3, 1), 10000);";
+
+const CASCADE: &str = "SELECT \"tenant_id\" FROM \"zn_cascade_tenants\"(\
+     ARRAY(SELECT jsonb_array_elements_text($1::jsonb)), $2::int8, $3::int4)";
+
+/// A listing of tenant ids the shared pager walks.
+enum Listing<'m> {
+    Held,
+    Cascade(&'m [String]),
+}
+
+impl Db {
+    /// The ids of the tenants after `after` (`None`: from the first) in tenant order with a live
+    /// delete job whose root model's table is one of `models`, at most `limit`: a page; fewer than
+    /// `limit` means the last. One statement on a point reader, whatever the number of tenants or
+    /// jobs; needs no tenant setting.
+    ///
+    /// # Errors
+    /// `ZN-S390` (nothing sent) when `limit` is outside `1..=`[`MAX_CASCADE_LIMIT`] or `models`
+    /// names more than [`MAX_CASCADE_MODELS`] tables (none lists nothing, at no cost); `ZN-S320`,
+    /// `ZN-S321` (`42883` before `sql-0012-cascade-tenants` is applied); `ZN-S322` for an answer of
+    /// another shape.
+    pub async fn cascade_tenants(
+        &self,
+        models: &[String],
+        after: Option<TenantId>,
+        limit: u32,
+    ) -> Result<Vec<TenantId>, DbError> {
+        bound("limit", limit, MAX_CASCADE_LIMIT)?;
+        let named = u32::try_from(models.len()).unwrap_or(u32::MAX);
+        if named > MAX_CASCADE_MODELS {
+            return Err(DbError::Listing {
+                what: "models",
+                asked: named,
+                min: 0,
+                max: MAX_CASCADE_MODELS,
+            });
+        }
+        if models.is_empty() {
+            return Ok(Vec::new());
+        }
+        let st = Statement {
+            sql: CASCADE.to_owned(),
+            params: vec![
+                Some(Value::Json(serde_json::Value::from(models.to_vec()))),
+                after.map(|t| Value::Int(t.0)),
+                Some(Value::Int(i64::from(limit))),
+            ],
+        };
+        held_rows(&self.run_read(&st).await?)
+    }
+
+    /// The tenants with a live delete job of `models` that `keep` accepts, each once, in tenant
+    /// order, by keyset pages of `page` through [`Db::cascade_tenants`] (the pager of
+    /// [`Db::held_pages`]). Any number of tables: they are listed in slices of
+    /// [`MAX_CASCADE_MODELS`], each paged alone, and the tenants merged (rule 18: a release with
+    /// more tables is never refused for its size).
+    ///
+    /// # Errors
+    /// As [`Db::cascade_tenants`], but never for the number of tables.
+    pub async fn cascade_pages(
+        &self,
+        models: &[String],
+        page: u32,
+        mut keep: impl FnMut(TenantId) -> bool,
+    ) -> Result<Vec<TenantId>, DbError> {
+        let slice = usize::try_from(MAX_CASCADE_MODELS).unwrap_or(usize::MAX);
+        let mut found = std::collections::BTreeSet::new();
+        for models in models.chunks(slice) {
+            let listed = self
+                .tenant_pages(&Listing::Cascade(models), None, page, |_| true)
+                .await?;
+            found.extend(listed.into_iter().map(|t| t.0));
+        }
+        Ok(found
+            .into_iter()
+            .map(TenantId)
+            .filter(|t| keep(*t))
+            .collect())
+    }
+}
+
+/// `zn_cascade_tenants`, executable by `app_role` only and owned by `across_role`, reading the
+/// tenant, model and state columns of `zn_cascade` only ([`CASCADE_COLUMNS`]).
+///
+/// # Errors
+/// Never in practice: every name and the body are constants the tests prove valid.
+pub fn cascade_function(app_role: &AppRole, across_role: &AppRole) -> Result<DdlOp, FunctionError> {
+    definer(
+        CASCADE_TENANTS,
+        &[
+            ("models", SqlType::TextArray),
+            ("after", SqlType::Int8),
+            ("limit", SqlType::Int4),
+        ],
+        &[(TENANT_COLUMN, SqlType::Int8)],
+        CASCADE_TENANTS_BODY,
+        vec![read(
+            CASCADE_TENANTS,
+            crate::cascade::JOB_TABLE,
+            &CASCADE_COLUMNS,
+        )?],
+        (app_role, across_role),
+    )
 }

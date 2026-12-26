@@ -1,0 +1,344 @@
+use zn_sql::Ident;
+use zn_sql::ddl::{ForeignKey, OnDelete};
+
+use super::{CascadeWait, EdgeHold, EdgeSteps, changes, edge_steps, letter};
+
+fn id(name: &str) -> Ident {
+    Ident::new(name).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+fn fk(on_delete: OnDelete, replace: bool) -> ForeignKey {
+    ForeignKey {
+        table: id("zt_line"),
+        name: id("zt_line__head__fk"),
+        columns: vec![id("tenant_id"), id("head")],
+        ref_table: id("zt_head"),
+        ref_columns: vec![id("tenant_id"), id("id")],
+        on_delete,
+        replace,
+    }
+}
+
+#[test]
+fn the_wait_holds_from_none_to_a_day() {
+    assert_eq!(CascadeWait::default(), CascadeWait::DEFAULT);
+    assert_eq!(CascadeWait::DEFAULT.get().as_millis(), 900_000);
+    assert_eq!(
+        CascadeWait::parse(" 0 ").map(CascadeWait::get),
+        Ok(std::time::Duration::ZERO)
+    );
+    assert_eq!(
+        CascadeWait::parse("86400000").map(|w| w.get().as_millis()),
+        Ok(86_400_000)
+    );
+    for refused in ["86400001", "-1", "1.5", "", "fifteen"] {
+        assert_eq!(
+            CascadeWait::parse(refused).map_err(|e| e.code()),
+            Err("ZN-M102"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(
+        CascadeWait::new(CascadeWait::MAX_MS + 1).map_err(|e| e.code()),
+        Err("ZN-M102")
+    );
+    let long = "9".repeat(40);
+    let quoted = CascadeWait::parse(&long).map_err(|e| e.to_string());
+    assert!(
+        quoted
+            .as_ref()
+            .is_err_and(|t| t.contains(&"9".repeat(32)) && !t.contains(&"9".repeat(33))),
+        "{quoted:?}"
+    );
+    let read = |value: Option<&str>| {
+        CascadeWait::from_vars(|name| {
+            assert_eq!(name, CascadeWait::VAR);
+            value.map(str::to_owned)
+        })
+    };
+    assert_eq!(read(None), Ok(CascadeWait::DEFAULT));
+    assert_eq!(read(Some("50")).map(|w| w.get().as_millis()), Ok(50));
+    assert_eq!(read(Some("x")).map_err(|e| e.code()), Err("ZN-M102"));
+}
+
+#[test]
+fn a_key_changes_the_edges_only_when_postgres_lacks_it_as_planned() {
+    // Without replace: only an absent key is added.
+    assert!(changes(&fk(OnDelete::Cascade, false), None));
+    assert!(!changes(&fk(OnDelete::Cascade, false), Some('c')));
+    assert!(!changes(&fk(OnDelete::Cascade, false), Some('r')));
+    // With replace: absent, or held with another action.
+    assert!(changes(&fk(OnDelete::Cascade, true), None));
+    assert!(changes(&fk(OnDelete::Cascade, true), Some('r')));
+    assert!(!changes(&fk(OnDelete::Cascade, true), Some('c')));
+    assert!(!changes(&fk(OnDelete::Restrict, true), Some('r')));
+    let null = OnDelete::SetNull(vec![id("head")]);
+    assert_eq!(letter(&null), 'n');
+    assert!(!changes(&fk(null.clone(), true), Some('n')));
+    assert!(changes(&fk(null, true), Some('a')));
+}
+
+// ── the schema half against a database: its statements and the edge key on every path ──
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn role(var: &str, default: &str) -> Result<zn_sql::ddl::AppRole, Box<dyn std::error::Error>> {
+    let name = std::env::var(var).unwrap_or_else(|_| default.to_owned());
+    Ok(zn_sql::ddl::AppRole::new(Ident::new(&name)?)?)
+}
+
+/// A database with the install's tables and the delete jobs' listing, its owner connection holding
+/// nothing, and a second one that probes the keys.
+async fn database() -> Result<
+    (
+        zn_testkit::TestDb,
+        zn_sql::control::Migrator,
+        zn_sql::control::Migrator,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let t = zn_testkit::TestDb::new("install_edges", "SELECT 1").await?;
+    let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+    let app = role("ZN_TEST_PG_APP", "zn_app")?;
+    let across = role("ZN_TEST_PG_ACROSS", zn_sql::across::DEFAULT_ACROSS_ROLE)?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    for migration in crate::framework_migrations(&app)?
+        .into_iter()
+        .chain(zn_sql::cascade::tenant_migrations(&app, &across)?)
+    {
+        m.apply(&migration).await?;
+    }
+    m.unlock().await?;
+    let probe = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+    Ok((t, m, probe))
+}
+
+/// Whether a session other than `probe`'s holds the edge key now.
+async fn edge_held(probe: &zn_sql::control::Migrator) -> Result<bool, Box<dyn std::error::Error>> {
+    let free = probe.try_edge_lock().await?;
+    if free {
+        assert!(probe.unlock_edge().await?);
+    }
+    Ok(!free)
+}
+
+fn steps() -> EdgeSteps {
+    EdgeSteps {
+        models: vec!["zt_head".to_owned()],
+        names: vec!["zt_line__head__fk".to_owned()],
+        first: 0,
+        last: 0,
+    }
+}
+
+#[tokio::test]
+async fn the_schema_half_sends_nothing_without_a_trigger_and_four_statements_with_one() -> TestResult
+{
+    let (t, m, probe) = database().await?;
+    // No foreign key into an installed table: nothing read, nothing listed.
+    let plan = zn_schema::Plan {
+        lock_timeout_ms: zn_schema::LOCK_TIMEOUT_MS,
+        steps: vec![],
+        catalog: vec![],
+        warnings: vec![],
+        disabled: vec![],
+    };
+    let installed = crate::release::State::default();
+    let (found, sent) = zn_testkit::measure(edge_steps(&m, &plan, &installed)).await;
+    assert!(found?.is_none());
+    zn_testkit::Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check("a plan without a trigger", sent)?;
+    // A trigger and no live job: the pre-check's listing, then the key's try, the listing again
+    // and the unlock.
+    let mut edges = EdgeHold::new(t.db(), steps(), std::time::Duration::from_secs(1));
+    let (taken, sent) = zn_testkit::measure(async {
+        edges.precheck(&m).await?;
+        edges.take(&m).await?;
+        let between = edge_held(&probe)
+            .await
+            .map_err(|e| crate::InstallError::Record(e.to_string()))?;
+        edges.release(&m).await?;
+        Ok::<_, crate::InstallError>(between)
+    })
+    .await;
+    assert!(taken?, "the key is held between the take and the release");
+    // The probe's own try runs on its connection inside the scope: one more (it fails, so the
+    // probe has nothing to unlock).
+    zn_testkit::Budget {
+        statements: 4 + 1,
+        round_trips: 4 + 1,
+    }
+    .check("a trigger with no live job", sent)?;
+    assert!(!edge_held(&probe).await?, "released");
+    assert_eq!(
+        edges.waits(),
+        super::CascadeWaits::default(),
+        "no wait, no refusal"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_step_that_fails_after_the_take_releases_the_edge_key() -> TestResult {
+    let (t, m, probe) = database().await?;
+    // One expand step adding a foreign key into a table that does not exist: it fails after the
+    // run took the key for it.
+    let fk = fk(OnDelete::Cascade, false);
+    let plan = zn_schema::Plan {
+        lock_timeout_ms: zn_schema::LOCK_TIMEOUT_MS,
+        steps: vec![zn_schema::Step {
+            op: zn_sql::ddl::DdlOp::AddForeignKey(fk),
+            stage: zn_schema::Stage::ForeignKey,
+            phase: zn_schema::Phase::Expand,
+            risk: zn_schema::Risk::R0,
+            subject: "zt:line.head".to_owned(),
+            reason: "a reference".to_owned(),
+        }],
+        catalog: vec![],
+        warnings: vec![],
+        disabled: vec![],
+    };
+    let gate = crate::apply::Gate {
+        allowed: zn_schema::Risk::R3,
+        approved: None,
+        contract: false,
+        downgrade: false,
+        retry: crate::apply::Retry {
+            attempts: 1,
+            ..crate::apply::Retry::DEFAULT
+        },
+        numbers_held: vec![],
+        relax_wait: std::time::Duration::ZERO,
+        #[cfg(feature = "test-clock")]
+        relax_sleep: crate::apply::RelaxSleep::Wall,
+        statement: zn_sql::partition::StatementLimit::default(),
+        cascade_wait: std::time::Duration::from_secs(1),
+    };
+    let mut hold = EdgeHold::new(t.db(), steps(), gate.cascade_wait);
+    let ran = crate::apply::run(&m, &plan, zn_schema::Phase::Expand, &gate, Some(&mut hold)).await;
+    assert!(ran.is_err(), "{ran:?}");
+    assert!(
+        !edge_held(&probe).await?,
+        "the failed step released the key"
+    );
+    // The connection that ran it is alive and still holds nothing: a start is not refused.
+    assert!(m.try_edge_lock().await?);
+    assert!(m.unlock_edge().await?);
+    Ok(())
+}
+
+// ── the phase key after each path of the data step | review of #768 ──
+
+/// Whether no session holds `tenant`'s phase key now: the owner's exclusive try, released at
+/// once.
+async fn phase_free(
+    owner: &zn_sql::admin::Admin,
+    tenant: i64,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let key = format!("hashtextextended('zn_cascade:' || {tenant}::text, 0)");
+    let tried = owner
+        .script(&format!(
+            "DO $$ BEGIN IF pg_try_advisory_lock({key}) THEN PERFORM pg_advisory_unlock({key}); \
+             ELSE RAISE EXCEPTION 'zn phase key held'; END IF; END $$"
+        ))
+        .await;
+    match tried {
+        Ok(()) => Ok(true),
+        Err(e) if e.to_string().contains("zn phase key held") => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A delete job of `tenant` in `state`, as a start writes it.
+async fn job(owner: &zn_sql::admin::Admin, tenant: i64, state: &str) -> TestResult {
+    owner
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{tenant}', false); \
+             INSERT INTO zn_cascade (tenant_id, model, state, edges) \
+             VALUES ({tenant}, 'zt_head', '{state}', decode(repeat('ab', 32), 'hex'))"
+        ))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_phase_key_is_free_after_a_moved_a_held_a_passed_over_and_a_failed_tenant() -> TestResult
+{
+    use zn_sql::query::TenantId;
+    let (t, m, _probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let mut waits = super::CascadeWaits::default();
+    // Moved: no job, so the key is held through the step and free after the leave.
+    assert!(super::try_enter(&m, t.db(), TenantId(1), false, &mut waits).await?);
+    assert!(!phase_free(&owner, 1).await?, "held through the step");
+    super::leave(&m, TenantId(1)).await?;
+    assert!(phase_free(&owner, 1).await?, "free after a moved tenant");
+    // Passed over: a job deleting the tenant's records, so the try leaves at once.
+    job(&owner, 2, "deleting").await?;
+    assert!(!super::try_enter(&m, t.db(), TenantId(2), false, &mut waits).await?);
+    assert!(
+        phase_free(&owner, 2).await?,
+        "free after a passed-over tenant"
+    );
+    assert_eq!(waits, super::CascadeWaits::default());
+    // Held: its checking job is refused, the tenant enters and is free after the leave.
+    job(&owner, 3, "checking").await?;
+    assert!(super::try_enter(&m, t.db(), TenantId(3), true, &mut waits).await?);
+    assert_eq!(
+        waits.refused, 1,
+        "the held tenant's checking job is refused"
+    );
+    assert!(!phase_free(&owner, 3).await?);
+    super::leave(&m, TenantId(3)).await?;
+    assert!(phase_free(&owner, 3).await?, "free after a held tenant");
+    // A step that failed: the quiet leave frees the key; a second leave finds nothing held.
+    assert!(super::try_enter(&m, t.db(), TenantId(4), false, &mut waits).await?);
+    super::leave_quietly(&m, TenantId(4)).await;
+    assert!(phase_free(&owner, 4).await?, "free after a failed step");
+    assert!(
+        super::leave(&m, TenantId(4)).await.is_err(),
+        "nothing left to release"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_contract_reads_one_listing_per_slice_and_a_tenant_listed_once_each() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, _m, _probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let run = [TenantId(1), TenantId(2), TenantId(3)];
+    let tables = |n: usize| -> Vec<String> {
+        std::iter::once("zt_head".to_owned())
+            .chain((1..n).map(|i| format!("zt_more_{i}")))
+            .collect()
+    };
+    let count = |statements: u32| zn_testkit::Budget {
+        statements,
+        round_trips: statements,
+    };
+    // No installed table (a first install): nothing read.
+    let (found, sent) = zn_testkit::measure(super::passed_over(t.db(), &[], &run)).await;
+    assert_eq!(found?, []);
+    count(0).check("no table", sent)?;
+    // No job: one listing per slice of 1,000 tables.
+    let (found, sent) = zn_testkit::measure(super::passed_over(t.db(), &tables(1), &run)).await;
+    assert_eq!(found?, []);
+    count(1).check("one slice, no job", sent)?;
+    let (found, sent) = zn_testkit::measure(super::passed_over(t.db(), &tables(1_001), &run)).await;
+    assert_eq!(found?, []);
+    count(2).check("two slices, no job", sent)?;
+    // A walking job relies on nothing yet; a deleting one is passed over; a tenant outside the
+    // run is never read: the listing, then one read per tenant of the run listed.
+    job(&owner, 1, "walking").await?;
+    job(&owner, 2, "deleting").await?;
+    job(&owner, 4, "deleting").await?;
+    let (found, sent) = zn_testkit::measure(super::passed_over(t.db(), &tables(1), &run)).await;
+    assert_eq!(found?, [TenantId(2)]);
+    count(1 + 2).check("two tenants of the run listed", sent)?;
+    Ok(())
+}

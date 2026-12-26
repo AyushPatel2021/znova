@@ -240,6 +240,8 @@ UNSEEDED: dict[str, str] = {
     "before starts one yet",
     "zn_cascade_work": "a delete job's records, written only by the job no route of the release before starts "
     "yet",
+    "zn_cascade_value": "a delete job's check pass scratch values, written only while a job no route of the "
+    "release before starts checks its records",
 }
 
 # Framework tables the release before writes only for the held tenant, so they must hold rows there

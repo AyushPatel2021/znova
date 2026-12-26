@@ -1,0 +1,699 @@
+//! The install waits for delete jobs too big for one request (docs/decisions.md 5 "The install waits
+//! for delete jobs"), in both halves.
+//!
+//! - **The schema half.** A step that adds a foreign key into a table the installed release has (a
+//!   new reference, a new link table's target key, an action change), which Postgres does not yet
+//!   hold as planned, changes the edges a live delete job may delete along. Before such a phase runs,
+//!   the tenants with a live job of a root model whose reach holds one of those tables are listed
+//!   across tenants (`zn_cascade_tenants`); the held ones have their jobs that deleted nothing yet
+//!   refused (the breaker), and the run waits for the rest (the drain) holding the edge key
+//!   exclusive, so no new job starts meanwhile, up to `ZN_INSTALL_CASCADE_WAIT_MS`, then refuses with
+//!   `ZN-M096`. Right before the first such step the key is taken again and the listing read once
+//!   more, and the key is held until the last such step commits. Plans without such a step send
+//!   nothing more.
+//! - **The data half.** Before a tenant's data step, its phase key is held shared on the migrator's
+//!   connection and its jobs read: a job checking or deleting its records relies on the computed
+//!   values the step may change, so the step waits for it by the same rule. A held tenant never waits
+//!   (its jobs cannot move while it is held): its `checking` jobs are refused, and its jobs in
+//!   `deleting` or `blocked` resume after the move.
+//!
+//! Every key is taken with a `try` form and polled under the wait (the migrator's connection runs
+//! without a statement timeout), and released on every path.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
+
+use tokio::time::Instant;
+use zn_engine::manifest::{FieldKind, OnDelete as Action};
+use zn_engine::registry::{Model, ModelRef, Registry};
+use zn_schema::{Phase, Plan};
+use zn_sql::Db;
+use zn_sql::across::{MAX_CASCADE_LIMIT, MAX_HELD_LIMIT};
+use zn_sql::cascade::{BEFORE_NO_RETURN, JOB_TABLE, PHASE};
+use zn_sql::control::Migrator;
+use zn_sql::control::migrator::Poll;
+use zn_sql::ddl::{DdlOp, ForeignKey, OnDelete};
+use zn_sql::query::{Col, Cond, Select, TableRef, TenantId, Value};
+
+use crate::error::InstallError;
+use crate::pages::{number, quoted};
+use crate::release::State;
+
+/// The code a refused job carries: the install refused it.
+const REFUSED_BY: &str = "ZN-M096";
+/// The state a held tenant's job is refused in before its data step.
+const CHECKING: &str = "checking";
+/// How long a wait goes before its first log line, then between two.
+const LOG_FIRST: Duration = Duration::from_secs(5);
+const LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// How long an install waits for delete jobs before `ZN-M096`: the operator setting
+/// `ZN_INSTALL_CASCADE_WAIT_MS`, which `zn migrate --cascade-wait-ms` overrides for one run. 0
+/// refuses at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CascadeWait(Duration);
+
+impl CascadeWait {
+    /// The environment variable that sets it, in milliseconds.
+    pub const VAR: &'static str = "ZN_INSTALL_CASCADE_WAIT_MS";
+    /// The shortest wait, in milliseconds: none.
+    pub const MIN_MS: u64 = 0;
+    /// The longest wait, in milliseconds: a day.
+    pub const MAX_MS: u64 = 86_400_000;
+    /// The default: 15 minutes.
+    pub const DEFAULT: Self = Self(Duration::from_mins(15));
+
+    /// A wait of `ms` milliseconds.
+    ///
+    /// # Errors
+    /// `ZN-M102` when `ms` is above [`CascadeWait::MAX_MS`].
+    pub fn new(ms: u64) -> Result<Self, InstallError> {
+        if (Self::MIN_MS..=Self::MAX_MS).contains(&ms) {
+            Ok(Self(Duration::from_millis(ms)))
+        } else {
+            Err(InstallError::CascadeWaitMs {
+                given: ms.to_string(),
+            })
+        }
+    }
+
+    /// The setting as written in the environment or on the command line: decimal digits only
+    /// (milliseconds), surrounding white space ignored.
+    ///
+    /// # Errors
+    /// `ZN-M102` when `text` is not a whole number from [`CascadeWait::MIN_MS`] to
+    /// [`CascadeWait::MAX_MS`]; the error quotes at most its first 32 characters.
+    pub fn parse(text: &str) -> Result<Self, InstallError> {
+        let refused = || InstallError::CascadeWaitMs {
+            given: quoted(text),
+        };
+        number(text)
+            .ok_or_else(refused)
+            .and_then(|n| Self::new(n).map_err(|_| refused()))
+    }
+
+    /// The setting from the environment through `get` (unset: [`CascadeWait::DEFAULT`]).
+    ///
+    /// # Errors
+    /// `ZN-M102`, as [`CascadeWait::parse`].
+    pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, InstallError> {
+        get(Self::VAR).map_or(Ok(Self::DEFAULT), |text| Self::parse(&text))
+    }
+
+    /// The wait.
+    #[must_use]
+    pub const fn get(self) -> Duration {
+        self.0
+    }
+}
+
+impl Default for CascadeWait {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+// ── the schema half ──
+
+/// The steps of a plan's expand phase that change the foreign keys into installed tables, and the
+/// root tables whose live delete jobs they wait for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EdgeSteps {
+    /// The root tables a live job of which may delete from a table these steps point at.
+    pub models: Vec<String>,
+    /// The constraint names of the steps, in plan order.
+    pub names: Vec<String>,
+    /// The positions of the first and the last of them among the phase's steps.
+    pub first: usize,
+    pub last: usize,
+}
+
+/// The delete action letter Postgres holds for `action` (`pg_constraint.confdeltype`).
+fn letter(action: &OnDelete) -> char {
+    match action {
+        OnDelete::Restrict => 'r',
+        OnDelete::Cascade => 'c',
+        OnDelete::SetNull(_) => 'n',
+    }
+}
+
+/// Whether `fk`, a step of the plan, changes what Postgres holds: absent, or with `replace` absent
+/// or of another action (`action`, the letter Postgres holds, `None` when absent). A resumed run
+/// whose keys are already in place, or a replace of the same action, changes nothing.
+fn changes(fk: &ForeignKey, action: Option<char>) -> bool {
+    if fk.replace {
+        action != Some(letter(&fk.on_delete))
+    } else {
+        action.is_none()
+    }
+}
+
+/// The expand steps of `plan` that add a foreign key into a table `installed` has, as Postgres
+/// does not hold it yet, with the root tables to wait for; `None` without one, at no statement for
+/// a plan that adds no key into an installed table and one per such key otherwise (the read the
+/// step's own presence check makes).
+///
+/// # Errors
+/// `ZN-M080` for a database error; `ZN-M077` when the installed manifests do not load.
+pub(crate) async fn edge_steps(
+    m: &Migrator,
+    plan: &Plan,
+    installed: &State,
+) -> Result<Option<EdgeSteps>, InstallError> {
+    let tables: HashSet<&str> = installed.tables.iter().map(|t| t.table.as_str()).collect();
+    let mut found: Vec<(usize, &ForeignKey)> = Vec::new();
+    let phase = plan.steps.iter().filter(|s| s.phase == Phase::Expand);
+    for (i, step) in phase.enumerate() {
+        let DdlOp::AddForeignKey(fk) = &step.op else {
+            continue;
+        };
+        if !tables.contains(fk.ref_table.as_str()) {
+            continue;
+        }
+        let action = m
+            .fk_action(&fk.table, &fk.name)
+            .await
+            .map_err(InstallError::db("reading a foreign key's action"))?;
+        if changes(fk, action) {
+            found.push((i, fk));
+        }
+    }
+    let (Some(&(first, _)), Some(&(last, _))) = (found.first(), found.last()) else {
+        return Ok(None);
+    };
+    let registry = Registry::load(&installed.target, &installed.catalog()?)
+        .map_err(InstallError::Manifests)?;
+    let into: BTreeSet<&str> = found.iter().map(|(_, fk)| fk.ref_table.as_str()).collect();
+    Ok(Some(EdgeSteps {
+        models: roots(&registry, &into, &tables),
+        names: found
+            .iter()
+            .map(|(_, fk)| fk.name.as_str().to_owned())
+            .collect(),
+        first,
+        last,
+    }))
+}
+
+/// The tables of the root models whose delete reaches a table of `into` (the model itself, and
+/// every model a chain of `cascade` references from it leads to), from the installed registry,
+/// plus every installed table no model of the registry holds (a model retired but kept, whose
+/// jobs an older release may have started). Sorted.
+fn roots(registry: &Registry, into: &BTreeSet<&str>, installed: &HashSet<&str>) -> Vec<String> {
+    let mut up: HashMap<ModelRef, Vec<ModelRef>> = HashMap::new();
+    for model in registry.models() {
+        for f in model.fields() {
+            if let (
+                FieldKind::Ref {
+                    on_delete: Action::Cascade,
+                    ..
+                },
+                Some(target),
+            ) = (&f.kind, f.target)
+            {
+                up.entry(model.handle()).or_default().push(target);
+            }
+        }
+    }
+    let table = |r: ModelRef| {
+        registry
+            .models()
+            .iter()
+            .find(|m| m.handle() == r)
+            .map(|m| m.table.as_str().to_owned())
+    };
+    let mut seen: HashSet<ModelRef> = registry
+        .models()
+        .iter()
+        .filter(|m| into.contains(m.table.as_str()))
+        .map(Model::handle)
+        .collect();
+    let mut todo: Vec<ModelRef> = seen.iter().copied().collect();
+    while let Some(next) = todo.pop() {
+        for &parent in up.get(&next).map_or(&[][..], Vec::as_slice) {
+            if seen.insert(parent) {
+                todo.push(parent);
+            }
+        }
+    }
+    let held: HashSet<&str> = registry.models().iter().map(|m| m.table.as_str()).collect();
+    let mut out: BTreeSet<String> = seen.into_iter().filter_map(table).collect();
+    out.extend(
+        installed
+            .iter()
+            .filter(|t| !held.contains(**t))
+            .map(|t| (*t).to_owned()),
+    );
+    out.into_iter().collect()
+}
+
+/// The schema half's hold of one run: the steps, the data connection the listings run on, the
+/// wait, and whether the edge key is held now.
+pub(crate) struct EdgeHold<'a> {
+    db: &'a Db,
+    steps: EdgeSteps,
+    wait: Duration,
+    held: bool,
+    waits: CascadeWaits,
+}
+
+impl<'a> EdgeHold<'a> {
+    pub(crate) fn new(db: &'a Db, steps: EdgeSteps, wait: Duration) -> Self {
+        Self {
+            db,
+            steps,
+            wait,
+            held: false,
+            waits: CascadeWaits::default(),
+        }
+    }
+
+    /// What its waits cost so far.
+    pub(crate) fn waits(&self) -> CascadeWaits {
+        self.waits
+    }
+
+    pub(crate) fn first(&self) -> usize {
+        self.steps.first
+    }
+
+    pub(crate) fn last(&self) -> usize {
+        self.steps.last
+    }
+
+    /// The tenants with a live job of the steps' root tables, every page.
+    async fn listed(&self) -> Result<Vec<TenantId>, InstallError> {
+        self.db
+            .cascade_pages(&self.steps.models, MAX_CASCADE_LIMIT, |_| true)
+            .await
+            .map_err(InstallError::db(
+                "listing the tenants with live delete jobs (zn_cascade_tenants, from \
+                 sql-0012-cascade-tenants: run zn migrate)",
+            ))
+    }
+
+    fn refusal(&self, tenants: &[TenantId], stuck: &[TenantId], in_part: bool) -> InstallError {
+        InstallError::DeleteJobs {
+            tenants: tenants.iter().map(|t| t.0).collect(),
+            stuck: stuck.iter().map(|t| t.0).collect(),
+            steps: self.steps.names.clone(),
+            in_part,
+        }
+    }
+
+    /// Before the release is recorded: one listing; with live jobs, the breaker, then the drain
+    /// holding the edge key, which is released once none is left (the steps before the first key
+    /// may be long index builds; [`EdgeHold::take`] takes it again).
+    ///
+    /// # Errors
+    /// `ZN-M096` past the wait or when a held tenant's job cannot move; `ZN-M080`; `ZN-M079` when
+    /// the key was not held at its release.
+    pub(crate) async fn precheck(&mut self, m: &Migrator) -> Result<(), InstallError> {
+        let listed = self.listed().await?;
+        if listed.is_empty() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + self.wait;
+        let drained = self.drain(m, listed, deadline, false).await;
+        let released = self.release(m).await;
+        drained?;
+        released
+    }
+
+    /// Right before the first step: the edge key, then the listing again, whose snapshot comes
+    /// after every start that held the key ended; live jobs started since the pre-check are
+    /// drained in phase. The key stays held until [`EdgeHold::release`]. A refusal here says the
+    /// phase ran in part: the release is recorded before its first step, so the next run resumes
+    /// it, also when the first trigger is the phase's first step.
+    ///
+    /// # Errors
+    /// As [`EdgeHold::precheck`], the key released first.
+    pub(crate) async fn take(&mut self, m: &Migrator) -> Result<(), InstallError> {
+        let in_part = true;
+        let deadline = Instant::now() + self.wait;
+        let taken = self.lock(m, deadline, in_part).await;
+        let drained = match taken {
+            Ok(()) => match self.listed().await {
+                Ok(listed) if listed.is_empty() => Ok(()),
+                Ok(listed) => self.drain(m, listed, deadline, in_part).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        if let Err(e) = drained {
+            self.release_quietly(m).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Releases the edge key when held.
+    ///
+    /// # Errors
+    /// `ZN-M079` when this session did not hold it; `ZN-M080`.
+    pub(crate) async fn release(&mut self, m: &Migrator) -> Result<(), InstallError> {
+        if !self.held {
+            return Ok(());
+        }
+        self.held = false;
+        let held = m
+            .unlock_edge()
+            .await
+            .map_err(InstallError::db("releasing the delete jobs' edge key"))?;
+        if held {
+            Ok(())
+        } else {
+            Err(InstallError::Record(
+                "the delete jobs' edge key was not held by this backend at its release".to_owned(),
+            ))
+        }
+    }
+
+    /// [`EdgeHold::release`] on a path that already failed: the first error is the one reported,
+    /// so a failed release is logged (the connection's end releases the key in any case).
+    pub(crate) async fn release_quietly(&mut self, m: &Migrator) {
+        if let Err(error) = self.release(m).await {
+            tracing::warn!(%error, "the delete jobs' edge key was not released cleanly");
+        }
+    }
+
+    /// Takes the edge key exclusive, polling while a start holds it shared, up to `deadline`.
+    async fn lock(
+        &mut self,
+        m: &Migrator,
+        deadline: Instant,
+        in_part: bool,
+    ) -> Result<(), InstallError> {
+        if self.held {
+            return Ok(());
+        }
+        let mut poll = Poll::default();
+        loop {
+            if m.try_edge_lock()
+                .await
+                .map_err(InstallError::db("taking the delete jobs' edge key"))?
+            {
+                self.held = true;
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                // No tenant is known yet: a start holding the key so long is a stalled session.
+                return Err(self.refusal(&[], &[], in_part));
+            }
+            tokio::time::sleep(poll.pause(deadline - now)).await;
+        }
+    }
+
+    /// The breaker for `listed`, then the wait holding the edge key until no tenant is listed: a
+    /// held tenant listed again after the breaker has a job past its point of no return, which
+    /// cannot move while it is held, so the run refuses at once.
+    async fn drain(
+        &mut self,
+        m: &Migrator,
+        listed: Vec<TenantId>,
+        deadline: Instant,
+        in_part: bool,
+    ) -> Result<(), InstallError> {
+        let began = Instant::now();
+        let drained = self.drained(m, listed, deadline, in_part).await;
+        self.waits.wait(began.elapsed());
+        drained
+    }
+
+    /// [`EdgeHold::drain`]'s body, timed by it.
+    async fn drained(
+        &mut self,
+        m: &Migrator,
+        listed: Vec<TenantId>,
+        deadline: Instant,
+        in_part: bool,
+    ) -> Result<(), InstallError> {
+        let held = self.breaker(&listed).await?;
+        self.lock(m, deadline, in_part).await?;
+        let mut listed = if held.is_empty() {
+            listed
+        } else {
+            self.listed().await?
+        };
+        let stuck: Vec<TenantId> = listed
+            .iter()
+            .copied()
+            .filter(|t| held.contains(t))
+            .collect();
+        if !stuck.is_empty() {
+            return Err(self.refusal(&listed, &stuck, in_part));
+        }
+        let (start, mut logged) = (Instant::now(), None::<Instant>);
+        let mut poll = Poll::default();
+        while !listed.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(self.refusal(&listed, &[], in_part));
+            }
+            let due = logged.map_or(start + LOG_FIRST, |at| at + LOG_EVERY);
+            if now >= due {
+                logged = Some(now);
+                tracing::warn!(
+                    tenants = listed.len(),
+                    first = listed.first().map_or(0, |t| t.0),
+                    waited_ms = now.duration_since(start).as_millis(),
+                    steps = %self.steps.names.join(", "),
+                    "waiting for delete jobs before adding foreign keys into the tables they delete from"
+                );
+            }
+            tokio::time::sleep(poll.pause(deadline - now)).await;
+            listed = self.listed().await?;
+        }
+        Ok(())
+    }
+
+    /// The breaker: the held tenants among `listed` (one listing per page of held tenants) have
+    /// their jobs of the steps' root tables that deleted nothing yet refused, one statement each;
+    /// answers the held ones.
+    async fn breaker(&mut self, listed: &[TenantId]) -> Result<HashSet<TenantId>, InstallError> {
+        let among: HashSet<TenantId> = listed.iter().copied().collect();
+        let held = self
+            .db
+            .held_pages(None, MAX_HELD_LIMIT, |t| among.contains(&t))
+            .await
+            .map_err(InstallError::db("listing the held tenants"))?;
+        for &tenant in &held {
+            let n = refuse(self.db, tenant, &BEFORE_NO_RETURN, Some(&self.steps.models)).await?;
+            self.waits.refused(n);
+        }
+        Ok(held.into_iter().collect())
+    }
+}
+
+/// Refuses `tenant`'s jobs in `states` (of `models` when given) with `ZN-M096`, in its own
+/// transaction, and logs how many (tenant id and count only).
+async fn refuse(
+    db: &Db,
+    tenant: TenantId,
+    states: &[&str],
+    models: Option<&[String]>,
+) -> Result<usize, InstallError> {
+    let failed = || InstallError::db("refusing a held tenant's delete jobs");
+    let tx = db.begin(tenant).await.map_err(failed())?;
+    let refused = tx.refuse_jobs(states, models, REFUSED_BY).await;
+    let ids = match refused {
+        Ok(ids) => ids,
+        Err(e) => {
+            // The refusal's own error is the one reported; the rollback only ends the transaction.
+            drop(tx.rollback().await);
+            return Err(failed()(e));
+        }
+    };
+    tx.commit().await.map_err(failed())?;
+    if !ids.is_empty() {
+        tracing::warn!(
+            tenant = tenant.0,
+            jobs = ids.len(),
+            code = REFUSED_BY,
+            "a held tenant's delete jobs were refused: they cannot move while it is held"
+        );
+    }
+    Ok(ids.len())
+}
+
+// ── the data half ──
+
+/// Whether `tenant` has a job in one of `states`: one statement that sets the tenant itself.
+async fn has_job(db: &Db, tenant: TenantId, states: &[&str]) -> Result<bool, InstallError> {
+    let ident = |name: &str| {
+        zn_sql::Ident::new(name).map_err(|e| InstallError::Record(format!("{name}: {e}")))
+    };
+    let alias = ident("c")?;
+    let state = Col {
+        alias: alias.clone(),
+        column: ident("state")?,
+    };
+    let select = Select {
+        tenant,
+        from: TableRef {
+            table: ident(JOB_TABLE)?,
+            alias: alias.clone(),
+        },
+        columns: vec![Col {
+            alias,
+            column: ident("id")?,
+        }],
+        filter: Cond::In {
+            col: state,
+            values: states
+                .iter()
+                .map(|s| Value::Text((*s).to_owned()))
+                .collect(),
+            negated: false,
+        },
+        order: vec![],
+        limit: Some(1),
+        offset: None,
+    };
+    let rows = db
+        .select(&select)
+        .await
+        .map_err(InstallError::db("reading the tenant's delete jobs"))?;
+    Ok(!rows.is_empty())
+}
+
+/// Before `tenant`'s data step, one try: its phase key held shared (not taken while a job moves
+/// into the phase that relies on computed values), then its jobs read. A tenant not `held` is not
+/// ready while it has a job checking or deleting its records; a held tenant always is: its
+/// `checking` jobs are refused and the step runs. `true`: ready, the key held until [`leave`];
+/// `false`: not ready, the key released, nothing of the tenant changed (the walk tries it again
+/// later, [`crate::Executor`]'s one wait for the run).
+///
+/// # Errors
+/// `ZN-M080` (the key released).
+pub(crate) async fn try_enter(
+    m: &Migrator,
+    db: &Db,
+    tenant: TenantId,
+    held: bool,
+    waits: &mut CascadeWaits,
+) -> Result<bool, InstallError> {
+    let taken = m
+        .try_phase_shared(tenant)
+        .await
+        .map_err(InstallError::db("taking the tenant's delete phase key"))?;
+    if !taken {
+        return Ok(false);
+    }
+    let checked = if held {
+        match has_job(db, tenant, &[CHECKING]).await {
+            Ok(true) => refuse(db, tenant, &[CHECKING], None).await.map(|n| {
+                waits.refused(n);
+                true
+            }),
+            Ok(false) => Ok(true),
+            Err(e) => Err(e),
+        }
+    } else {
+        has_job(db, tenant, &PHASE).await.map(|found| !found)
+    };
+    match checked {
+        Ok(true) => Ok(true),
+        Ok(false) => leave(m, tenant).await.map(|()| false),
+        Err(e) => {
+            leave_quietly(m, tenant).await;
+            Err(e)
+        }
+    }
+}
+
+/// Releases `tenant`'s phase key after its data step, its release or its hold.
+///
+/// # Errors
+/// `ZN-M079` when this session did not hold it; `ZN-M080`.
+pub(crate) async fn leave(m: &Migrator, tenant: TenantId) -> Result<(), InstallError> {
+    let held = m
+        .unlock_phase_shared(tenant)
+        .await
+        .map_err(InstallError::db("releasing the tenant's delete phase key"))?;
+    if held {
+        Ok(())
+    } else {
+        Err(InstallError::Record(format!(
+            "tenant {}'s delete phase key was not held by this backend at its release",
+            tenant.0
+        )))
+    }
+}
+
+/// [`leave`] on a path that already failed, logged when it fails too.
+pub(crate) async fn leave_quietly(m: &Migrator, tenant: TenantId) {
+    if let Err(error) = leave(m, tenant).await {
+        tracing::warn!(tenant = tenant.0, %error, "the tenant's delete phase key was not released cleanly");
+    }
+}
+
+// ── what the waits cost | rule 20 (review of #768) ──
+
+/// What a run's waits for delete jobs cost (rule 20), on its [`crate::Outcome`] and in `zn migrate
+/// --json`: the time spent waiting, in both halves, and the jobs it refused (a held tenant's jobs
+/// that deleted nothing yet).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CascadeWaits {
+    /// Milliseconds spent waiting for delete jobs: the schema half's drains and the data half's
+    /// wait for the tenants passed over.
+    pub waited_ms: u64,
+    /// Delete jobs refused with `ZN-M096`.
+    pub refused: u64,
+}
+
+impl CascadeWaits {
+    pub(crate) fn wait(&mut self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        self.waited_ms = self.waited_ms.saturating_add(ms);
+    }
+
+    pub(crate) fn refused(&mut self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        self.refused = self.refused.saturating_add(n);
+    }
+
+    /// Both together.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            waited_ms: self.waited_ms.saturating_add(other.waited_ms),
+            refused: self.refused.saturating_add(other.refused),
+        }
+    }
+}
+
+// ── a contract refused for the tenants a walk would pass over | review of #768 ──
+
+/// The tenants of `run` with a job checking or deleting their records, of any of `tables` (the
+/// installed ones): the tenants the walk would pass over, which refuse a contract asked for
+/// (`ZN-M091`). One listing per [`MAX_CASCADE_LIMIT`] tenants with a live job of each slice of
+/// 1,000 tables (none without installed tables), then one read per tenant of `run` listed (a job
+/// `walking` or `fencing` relies on nothing yet, so the listing alone would refuse too much).
+///
+/// # Errors
+/// `ZN-M080`.
+pub(crate) async fn passed_over(
+    db: &Db,
+    tables: &[String],
+    run: &[TenantId],
+) -> Result<Vec<TenantId>, InstallError> {
+    let among: HashSet<TenantId> = run.iter().copied().collect();
+    let listed = db
+        .cascade_pages(tables, MAX_CASCADE_LIMIT, |t| among.contains(&t))
+        .await
+        .map_err(InstallError::db(
+            "listing the tenants with live delete jobs before a contract (zn_cascade_tenants)",
+        ))?;
+    let mut found = Vec::new();
+    for tenant in listed {
+        if has_job(db, tenant, &PHASE).await? {
+            found.push(tenant);
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests;

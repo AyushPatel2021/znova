@@ -29,6 +29,7 @@
 
 pub mod apply;
 pub mod bundle;
+pub mod cascade;
 pub mod error;
 pub mod fit;
 pub mod hold;
@@ -60,6 +61,7 @@ use zn_sql::query::TenantId;
 #[cfg(feature = "test-clock")]
 pub use apply::RelaxSleep;
 pub use apply::{Retry, plan_sha256};
+pub use cascade::{CascadeWait, CascadeWaits};
 pub use error::{InstallError, RelaxCause};
 pub use fit::{Behind, Fit, fit};
 pub use hold::{Hold, Release, Released, held};
@@ -161,6 +163,10 @@ pub struct Options {
     /// with the feature `test-clock`, like `page_clock`.
     #[cfg(feature = "test-clock")]
     pub relax_sleep: RelaxSleep,
+    /// How long the run waits for delete jobs too big for one request before `ZN-M096`
+    /// ([`CascadeWait`]: `ZN_INSTALL_CASCADE_WAIT_MS`, `zn migrate --cascade-wait-ms`;
+    /// docs/decisions.md section 5 "The install waits for delete jobs").
+    pub cascade_wait: CascadeWait,
 }
 
 impl Default for Options {
@@ -190,6 +196,7 @@ impl Default for Options {
             relax_wait: RELAX_WAIT,
             #[cfg(feature = "test-clock")]
             relax_sleep: RelaxSleep::Wall,
+            cascade_wait: CascadeWait::DEFAULT,
         }
     }
 }
@@ -231,6 +238,9 @@ pub struct Outcome {
     /// What the run's partition step did: pending detaches finished, partitions and indexes made,
     /// and the steps that failed without failing the run (docs/decisions.md 7.7 "As built").
     pub partitions: zn_sql::control::migrator::Report,
+    /// What the run's waits for delete jobs cost, both halves (docs/decisions.md 5 "The install
+    /// waits for delete jobs").
+    pub cascade: CascadeWaits,
 }
 
 /// Applies module installs and upgrades: DDL on the owner connection, data as the application role.
@@ -338,6 +348,8 @@ impl Executor {
             .filter(|f| options.demo || f.kind == shipped::Kind::Data)
             .collect();
         let (stale, skipped) = Self::stale(m, input, tenants, options).await?;
+        // A tenant the walk would pass over refuses a contract asked for (review of #768).
+        self.contract_jobs(&installed, &stale, options).await?;
         // A held tenant never has a finished target, so the holds are among the others. A hold an
         // operator released still holds its tenant but no longer the contract, nor does one for
         // repeated numbers (that tenant's data moves like any other's).
@@ -357,6 +369,7 @@ impl Executor {
             #[cfg(feature = "test-clock")]
             relax_sleep: options.relax_sleep.clone(),
             statement: options.partition_statement,
+            cascade_wait: options.cascade_wait.get(),
         };
         let mut holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let (schema, numbers) = self
@@ -374,6 +387,7 @@ impl Executor {
                 reports: Vec::new(),
                 held: Vec::new(),
                 holds,
+                cascade: cascade::CascadeWaits::default(),
             }
         } else {
             let plan = Plan::new(&registry);
@@ -404,6 +418,7 @@ impl Executor {
                 ),
                 clock: recompute::Clock::of(options),
                 audit_body: self.audit_body,
+                cascade_wait: options.cascade_wait.get(),
             };
             let numbered = numbers.walk(schema.numbered);
             self.move_tenants(m, input.key, &context, todo, (holds, numbered))
@@ -425,13 +440,16 @@ impl Executor {
             skipped,
             registry,
             partitions,
+            cascade: schema.cascade.and(moved.cascade),
         })
     }
 
     /// Moves `todo` to the target one tenant after another. Their finished targets are forgotten
     /// first, so a tenant this run stops part way, or holds, is never skipped by a later run; the
     /// tenants moved in full are recorded with `key` in one statement at the end, also when a later
-    /// tenant stops the run (a record lost to a crash only moves that tenant again). `holds` are the
+    /// tenant stops the run (a record lost to a crash only moves that tenant again), but for those
+    /// whose shipped data waits for a delete job (`Loaded::waiting`), which the next run moves again
+    /// until it lands. `holds` are the
     /// holds among `todo` before; `numbered`, what the walk knows of repeated numbers
     /// ([`NumberedWalk`]).
     async fn move_tenants(
@@ -451,11 +469,18 @@ impl Executor {
             reports: Vec::with_capacity(todo.len()),
             held: Vec::new(),
             holds: Vec::new(),
+            cascade: cascade::CascadeWaits::default(),
         };
         let walked = self
-            .walk(context, (todo, numbered), &mut before, &mut moved)
+            .walk(m, context, (todo, numbered), &mut before, &mut moved)
             .await;
-        let done: Vec<TenantId> = moved.reports.iter().map(|r| r.tenant).collect();
+        // A tenant with shipments waiting for a delete job is moved again by the next run.
+        let done: Vec<TenantId> = moved
+            .reports
+            .iter()
+            .filter(|r| r.data.waiting == 0)
+            .map(|r| r.tenant)
+            .collect();
         let marked = m.mark_synced(&done, key).await;
         walked?;
         marked.map_err(InstallError::db("recording the tenants' finished target"))?;
@@ -463,18 +488,79 @@ impl Executor {
         Ok(moved)
     }
 
-    /// The walk of [`Executor::move_tenants`]: each tenant's data half, then its release or its hold.
-    /// Until the serving release built the numbered fields' unique indexes, a tenant held for
-    /// repeated numbers stays held, its target not recorded (so every run visits it), and one this
-    /// run found repeating under an earlier hold is held for its numbers once its data moved.
+    /// The walk of [`Executor::move_tenants`]: each tenant's data half, then its release or its hold,
+    /// under the tenant's delete phase key held shared on `m` ([`cascade::try_enter`]), released
+    /// once its release or hold row is written, on every path. A tenant with a delete job checking
+    /// or deleting its records (a held one never) is passed over and the walk goes on; the tenants
+    /// passed over are tried again after it, in one wait for the whole run
+    /// (`ZN_INSTALL_CASCADE_WAIT_MS`, from the end of the first pass), and those still waiting at
+    /// its end are left unmoved, their targets not recorded, and named by `ZN-M096`.
     async fn walk(
         &self,
+        m: &Migrator,
         context: &tenant::Context<'_>,
         (todo, numbered): (&[TenantId], NumberedWalk<'_>),
         before: &mut HashMap<TenantId, Hold>,
         moved: &mut Moved,
     ) -> Result<(), InstallError> {
+        let mut waiting = Vec::new();
         for &tenant in todo {
+            if !self
+                .visit_tenant(m, context, tenant, &numbered, before, moved)
+                .await?
+            {
+                waiting.push(tenant);
+            }
+        }
+        let Some(deadline) = tokio::time::Instant::now().checked_add(context.cascade_wait) else {
+            return Err(InstallError::Record(
+                "the delete job wait is past the clock".into(),
+            ));
+        };
+        let mut poll = zn_sql::control::migrator::Poll::default();
+        let began = tokio::time::Instant::now();
+        while !waiting.is_empty() {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep(poll.pause(deadline - now)).await;
+            let mut still = Vec::new();
+            for tenant in waiting {
+                if !self
+                    .visit_tenant(m, context, tenant, &numbered, before, moved)
+                    .await?
+                {
+                    still.push(tenant);
+                }
+            }
+            waiting = still;
+        }
+        moved.cascade.wait(began.elapsed());
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        Err(InstallError::DeleteJobs {
+            tenants: waiting.iter().map(|t| t.0).collect(),
+            stuck: vec![],
+            steps: vec![],
+            in_part: false,
+        })
+    }
+
+    /// One tenant of [`Executor::walk`]: its data half, then its release or its hold. Until the
+    /// serving release built the numbered fields' unique indexes, a tenant held for repeated numbers
+    /// stays held, its target not recorded (so every run visits it), and one this run found
+    /// repeating under an earlier hold is held for its numbers once its data moved.
+    async fn tenant_step(
+        &self,
+        context: &tenant::Context<'_>,
+        tenant: TenantId,
+        numbered: &NumberedWalk<'_>,
+        before: &mut HashMap<TenantId, Hold>,
+        moved: &mut Moved,
+    ) -> Result<(), InstallError> {
+        {
             // Boxed: the data steps' future is large, and the executor's future stays small.
             let mut paging = recompute::Paging::default();
             match Box::pin(tenant::sync(context, tenant, &mut paging)).await {
@@ -501,7 +587,7 @@ impl Executor {
                                 tenant = tenant.0,
                                 "tenant still held: its numbers repeat until a run builds the index"
                             );
-                            continue;
+                            return Ok(());
                         }
                         if let Some(why) = numbered.repeating.get(&tenant) {
                             // Its earlier hold ends with its data moved; its numbers still repeat.
@@ -512,7 +598,7 @@ impl Executor {
                             );
                             before.insert(tenant, h.clone());
                             moved.held.push(h);
-                            continue;
+                            return Ok(());
                         }
                     }
                     if hold::release(&self.db, tenant).await? {
@@ -795,6 +881,8 @@ struct Moved {
     reports: Vec<TenantReport>,
     held: Vec<Hold>,
     holds: Vec<Hold>,
+    /// What the data half's waits for delete jobs cost.
+    cascade: cascade::CascadeWaits,
 }
 
 /// The logic runtime of the data steps: each bundle compiled once (off the async reactor) and loaded
@@ -1088,6 +1176,64 @@ impl Numbers {
             built,
             repeating: &self.repeating,
         }
+    }
+}
+
+// ── a tenant whose delete jobs rely on its data is passed over, not waited for alone (rv768) ──
+
+impl Executor {
+    /// One tenant of [`Executor::walk`] when it is ready ([`cascade::try_enter`]): its data half,
+    /// then its release or its hold, its phase key released after on every path. `false` when it is
+    /// not ready (nothing of it changed).
+    async fn visit_tenant(
+        &self,
+        m: &Migrator,
+        context: &tenant::Context<'_>,
+        tenant: TenantId,
+        numbered: &NumberedWalk<'_>,
+        before: &mut HashMap<TenantId, Hold>,
+        moved: &mut Moved,
+    ) -> Result<bool, InstallError> {
+        let held = before.contains_key(&tenant);
+        if !cascade::try_enter(m, &self.db, tenant, held, &mut moved.cascade).await? {
+            return Ok(false);
+        }
+        let stepped = self
+            .tenant_step(context, tenant, numbered, before, moved)
+            .await;
+        match stepped {
+            Ok(()) => cascade::leave(m, tenant).await.map(|()| true),
+            Err(e) => {
+                cascade::leave_quietly(m, tenant).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// With [`Options::contract`], `ZN-M091` when a tenant of the run (`stale`) has a delete job
+    /// checking or deleting its records ([`cascade::passed_over`], over the `installed` tables):
+    /// the walk would pass it over, so it would not finish the data steps of the release the
+    /// contract closes. Before the schema half, so nothing is changed; nothing read without it.
+    ///
+    /// # Errors
+    /// `ZN-M091`; `ZN-M080`.
+    async fn contract_jobs(
+        &self,
+        installed: &release::State,
+        stale: &[TenantId],
+        options: &Options,
+    ) -> Result<(), InstallError> {
+        if !options.contract {
+            return Ok(());
+        }
+        let tables: Vec<String> = installed.tables.iter().map(|t| t.table.clone()).collect();
+        let waiting = cascade::passed_over(&self.db, &tables, stale).await?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        Err(InstallError::ContractJobs {
+            tenants: waiting.iter().map(|t| t.0).collect(),
+        })
     }
 }
 

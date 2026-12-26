@@ -121,6 +121,8 @@ fn insert_errors() {
             got: 1
         })
     );
+    // No insert supplies an `id`, so no row ever has id 0: the cascade's being-deleted guard
+    // (`zn_sql::cascade::InsertGuard`, `CASE ... THEN 0`) relies on it (docs/decisions.md 2.2).
     for sys in ["tenant_id", "id"] {
         let mut q = ins();
         q.columns[0] = id(sys);

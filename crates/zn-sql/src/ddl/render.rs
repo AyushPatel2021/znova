@@ -167,6 +167,7 @@ fn column_type(ty: ColumnType) -> String {
         ColumnType::Timestamptz => "timestamptz".into(),
         ColumnType::Jsonb => "jsonb".into(),
         ColumnType::Bytea => "bytea".into(),
+        ColumnType::Int4Array => "int4[]".into(),
     }
 }
 

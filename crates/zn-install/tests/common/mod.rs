@@ -408,7 +408,8 @@ pub fn int(i: i64) -> Value {
 /// The lists an install run needs after its own, in the server's order: the queue's tables, the
 /// cross-tenant listings that read them, the held tenants' listing (`zn_held_tenants`, read by
 /// every run; `sql-0004-held-tenants`), and the audit log (every run makes its partitions and each
-/// tenant's head; `sql-0008-audit-log`).
+/// tenant's head; `sql-0008-audit-log`), the counter table and the delete jobs' listing
+/// (`sql-0012-cascade-tenants`).
 pub fn listings() -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
     let app = app_role()?;
     let across = std::env::var("ZN_TEST_PG_ACROSS")
@@ -424,6 +425,9 @@ pub fn listings() -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
     )?);
     // Shipped data numbers its records (docs/decisions.md 7.17): the counter table.
     out.extend(zn_sql::sequence::framework_migrations(&app)?);
+    // Every run that adds a reference into an existing table lists the live delete jobs
+    // (docs/decisions.md 5 "The install waits for delete jobs"): `zn_cascade_tenants`.
+    out.extend(zn_sql::cascade::tenant_migrations(&app, &across)?);
     Ok(out)
 }
 

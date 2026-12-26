@@ -252,14 +252,15 @@ async fn finished_targets_go_10000_tenants_per_statement_and_any_number_works() 
     Ok(())
 }
 
-/// What one tenant moved again sends with nothing to change in it, 18 statements in 14 round trips
-/// (its data steps and its release check): the same for every tenant, whatever their number
-/// (CLAUDE.md rule 17). A run moving n tenants sends its constant part (7, the finished targets read
+/// What one tenant moved again sends with nothing to change in it, 21 statements in 17 round trips
+/// (its data steps and its release check, and its delete phase key tried, its delete jobs read and
+/// the key released, docs/decisions.md 5 "The install waits for delete jobs"): the same for every
+/// tenant, whatever their number (CLAUDE.md rule 17). A run moving n tenants sends its constant part (7, the finished targets read
 /// included, the partition step skipped), one listing of the held tenants, one statement making the audit
 /// heads (one more per 500 tenants), one forget, one record (one more of each per 10,000 tenants) and
 /// n times this. Each tenant's own hold read (4 statements in 3 round trips) went with
 /// the listing (docs/decisions.md 5 "Holds read once for every tenant").
-const PER_TENANT: (u32, u32) = (18, 14);
+const PER_TENANT: (u32, u32) = (21, 17);
 /// The listing of the held tenants a run with a tenant to move sends once (`zn_held_tenants`).
 const HOLDS_LISTED: u32 = 1;
 /// The audit heads a run with a tenant to move makes for those that have none, one statement per

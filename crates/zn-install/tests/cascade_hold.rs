@@ -1,0 +1,496 @@
+//! The install waits for delete jobs too big for one request (docs/decisions.md 5 "The install waits
+//! for delete jobs"), against Postgres 18 as `zn_app`:
+//!
+//! 1. a plan adding a foreign key into an installed table waits for every live job (each live state)
+//!    of a root whose reach holds that table, and with no wait left refuses with `ZN-M096` naming the
+//!    tenant and the key, recording nothing of the release; a job of a root that cannot reach the
+//!    table, a finished or refused job, or a plan with no such key holds nothing;
+//! 2. the breaker: a held tenant's job that deleted nothing yet is refused, and the run goes on; a
+//!    held tenant's job past its point of no return refuses the run at once, whatever the wait;
+//! 3. the drain holds the edge key, so a start meanwhile is refused (`ZNV01`), and ends when the job
+//!    does; no key is left behind after success or a refusal;
+//! 4. the data half: a tenant with a job checking or deleting its records waits (with no wait left,
+//!    `ZN-M096` and nothing of the tenant changed); a held tenant never waits: its job in `deleting`
+//!    stays and the tenant moves, its job in `checking` is refused; a session holding the tenant's
+//!    phase key keeps the step out until the wait ends, with no hang and no lock error; a waiting
+//!    tenant is passed over and the walk goes on, with one wait for the run;
+//! 5. a tenant the walk would pass over refuses a contract asked for (`zn migrate --contract`) with
+//!    `ZN-M091` naming it, before anything changes; without `--contract` the run moves the others
+//!    and ends with `ZN-M096` naming it.
+mod common;
+
+use std::time::Duration;
+
+use common::{Result, T1, T2, database, empty_lock, people, rows};
+use serde_json::{Value as Json, json};
+use zn_install::{CascadeWait, Executor, InstallError, Module, Options, Outcome, Tenants};
+use zn_sql::DbError;
+use zn_sql::admin::Admin;
+use zn_sql::cascade::LIVE;
+use zn_sql::control::Migrator;
+use zn_sql::query::{TenantId, Value, Verdict};
+use zn_testkit::TestDb;
+
+/// The fixture's tenants.
+const BOTH: [TenantId; 2] = [T1, T2];
+
+fn text(name: &str, id: u32) -> Json {
+    json!({"name": name, "stable_id": id, "label": "Text", "help": "Text",
+           "type": {"kind": "string", "max": 200}, "required": true, "pii": false})
+}
+
+fn reference(name: &str, id: u32, target: &str, on_delete: &str) -> Json {
+    json!({"name": name, "stable_id": id, "label": "Reference", "help": "A reference",
+           "type": {"kind": "ref", "target": target, "on_delete": on_delete}})
+}
+
+/// Module `store`: heads with lines that go with them (`cascade`), and an unrelated `other`; `note`
+/// adds notes pointing at heads: a foreign key into the installed head table.
+fn store(note: bool) -> Json {
+    let mut models = vec![
+        json!({"id": "store:head", "stable_id": 1, "label": "Head", "help": "A head",
+               "fields": [text("name", 1)]}),
+        json!({"id": "store:line", "stable_id": 2, "label": "Line", "help": "A line",
+               "fields": [text("name", 1), reference("head", 2, "store:head", "cascade")]}),
+        json!({"id": "store:other", "stable_id": 3, "label": "Other", "help": "Unrelated",
+               "fields": [text("name", 1)]}),
+    ];
+    if note {
+        models.push(
+            json!({"id": "store:note", "stable_id": 4, "label": "Note", "help": "A note",
+                   "fields": [text("name", 1), reference("head", 2, "store:head", "restrict")]}),
+        );
+    }
+    let version = if note { "1.1.0" } else { "1.0.0" };
+    json!({"format": 1,
+        "module": {"name": "store", "version": version, "framework": "^0.1", "label": "Store",
+                   "summary": "Heads and lines", "depends": ["people"]},
+        "models": models})
+}
+
+/// Writes `people` and `store` (with notes when `note`) and loads them.
+fn modules(path: &common::ModulePath, note: bool) -> Result<Vec<Module>> {
+    path.write(&people(), None, Some(&empty_lock()))?;
+    path.write(&store(note), None, Some(&empty_lock()))?;
+    path.load()
+}
+
+fn waiting(ms: u64) -> Result<Options> {
+    Ok(Options {
+        cascade_wait: CascadeWait::new(ms)?,
+        ..Options::default()
+    })
+}
+
+fn table(outcome: &Outcome, model: &str) -> Result<String> {
+    Ok(outcome
+        .registry
+        .model(model)
+        .ok_or("no model")?
+        .table
+        .as_str()
+        .to_owned())
+}
+
+/// The database with `store` installed without notes for both tenants, its head and other tables.
+struct Fixture {
+    t: TestDb,
+    executor: Executor,
+    path: common::ModulePath,
+    head: String,
+    other: String,
+    owner: Admin,
+    /// A second owner connection that tries the keys the run holds.
+    probe: Migrator,
+}
+
+async fn fixture() -> Result<Fixture> {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let outcome = executor
+        .run(
+            &modules(&path, false)?,
+            &BOTH,
+            &Options {
+                // Contracted, so a held tenant holds back no contract of the release before.
+                contract: true,
+                ..Options::default()
+            },
+        )
+        .await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let probe = Migrator::connect(t.owner_url(), 2000).await?;
+    Ok(Fixture {
+        probe,
+        head: table(&outcome, "store:head")?,
+        other: table(&outcome, "store:other")?,
+        t,
+        executor,
+        path,
+        owner,
+    })
+}
+
+impl Fixture {
+    /// A delete job of `tenant` on root table `model` in `state`, as a start writes it.
+    async fn job(&self, tenant: TenantId, model: &str, state: &str) -> Result<i64> {
+        self.owner
+            .script(&format!(
+                "SELECT set_config('zn.tenant_id', '{t}', false); \
+                 INSERT INTO zn_cascade (tenant_id, model, state, edges) \
+                 VALUES ({t}, '{model}', '{state}', decode(repeat('ab', 32), 'hex'))",
+                t = tenant.0
+            ))
+            .await?;
+        let found = rows(self.t.db(), tenant, "zn_cascade", &["id"]).await?;
+        match found.last().and_then(|r| r.first()) {
+            Some(Some(Value::Int(id))) => Ok(*id),
+            other => Err(format!("no job: {other:?}").into()),
+        }
+    }
+
+    /// `tenant`'s job `id`'s state and code.
+    async fn state(&self, tenant: TenantId, id: i64) -> Result<(String, Option<String>)> {
+        let found = rows(self.t.db(), tenant, "zn_cascade", &["id", "state", "code"]).await?;
+        for row in found {
+            if let [Some(Value::Int(i)), Some(Value::Text(state)), code] = row.as_slice()
+                && *i == id
+            {
+                let code = match code {
+                    Some(Value::Text(c)) => Some(c.clone()),
+                    _ => None,
+                };
+                return Ok((state.clone(), code));
+            }
+        }
+        Err(format!("no job {id}").into())
+    }
+
+    async fn set_state(&self, tenant: TenantId, id: i64, state: &str) -> Result {
+        self.owner
+            .script(&format!(
+                "SELECT set_config('zn.tenant_id', '{t}', false); \
+                 UPDATE zn_cascade SET state = '{state}' WHERE tenant_id = {t} AND id = {id}",
+                t = tenant.0
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// `tenant` held, as the install holds a tenant whose shipped data failed.
+    async fn hold(&self, tenant: TenantId) -> Result {
+        self.owner
+            .script(&format!(
+                "SELECT set_config('zn.tenant_id', '{t}', false); \
+                 INSERT INTO zn_tenant_hold (tenant_id, code, message) \
+                 VALUES ({t}, 'ZN-M090', 'a record broke a check')",
+                t = tenant.0
+            ))
+            .await?;
+        Ok(())
+    }
+
+    /// The upgrade to notes with `options`.
+    async fn upgrade(&self, options: &Options) -> std::result::Result<Outcome, InstallError> {
+        let modules = modules(&self.path, true).map_err(|e| InstallError::Record(e.to_string()))?;
+        self.executor.run(&modules, &BOTH, options).await
+    }
+
+    /// Whether another session holds the edge key now: this probe's own try, released at once.
+    async fn edge_held(&self) -> Result<bool> {
+        let free = self.probe.try_edge_lock().await?;
+        if free {
+            assert!(self.probe.unlock_edge().await?);
+        }
+        Ok(!free)
+    }
+}
+
+/// `result` is `ZN-M096` naming `tenants` (and `stuck`), with the notes' key as its step when
+/// `schema`.
+fn refused(
+    result: &std::result::Result<Outcome, InstallError>,
+    tenants: &[i64],
+    stuck: &[i64],
+    schema: bool,
+) -> bool {
+    match result {
+        Err(InstallError::DeleteJobs {
+            tenants: t,
+            stuck: s,
+            steps,
+            ..
+        }) => {
+            t == tenants
+                && s == stuck
+                && steps.is_empty() != schema
+                && steps.iter().all(|n| n.contains("note"))
+        }
+        _ => false,
+    }
+}
+
+#[tokio::test]
+async fn a_new_key_into_a_table_a_live_job_deletes_from_waits_and_refuses_with_no_wait_left()
+-> Result {
+    let f = fixture().await?;
+    let job = f.job(T1, &f.head, "walking").await?;
+    let result = f.upgrade(&waiting(0)?).await;
+    assert!(refused(&result, &[1], &[], true), "{result:?}");
+    let text = result.err().map_or_default(|e| e.to_string());
+    assert!(
+        text.starts_with("ZN-M096: tenant(s) 1 have live delete jobs"),
+        "{text}"
+    );
+    assert!(
+        text.contains("nothing of the release was applied"),
+        "{text}"
+    );
+    assert!(!text.contains("abab"), "never a value: {text}");
+    // Nothing of the release: the installed state is the one before, no key was added.
+    let (state, _) = f.executor.installed().await?;
+    assert!(
+        state.target.iter().any(|m| m.module.version == "1.0.0"),
+        "still the release before"
+    );
+    assert!(!f.edge_held().await?, "no key left after a refusal");
+    // Each live state holds; a finished or refused job does not.
+    for state in LIVE {
+        f.set_state(T1, job, state).await?;
+        let result = f.upgrade(&waiting(0)?).await;
+        assert!(refused(&result, &[1], &[], true), "{state}: {result:?}");
+    }
+    f.set_state(T1, job, "done").await?;
+    let other = f.job(T2, &f.head, "refused").await?;
+    let outcome = f.upgrade(&waiting(0)?).await?;
+    assert!(outcome.release.is_some());
+    assert!(!f.edge_held().await?, "no key left after success");
+    assert_eq!(f.state(T2, other).await?.0, "refused");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_that_cannot_reach_the_table_and_a_plan_without_such_a_key_hold_nothing() -> Result {
+    let f = fixture().await?;
+    // A root whose delete cannot reach heads (walking: the data half waits for none).
+    f.job(T1, &f.other, "walking").await?;
+    let outcome = f.upgrade(&waiting(0)?).await?;
+    assert!(outcome.release.is_some());
+    // The same target again with a live job of heads: no key to add, nothing waited for.
+    f.job(T2, &f.head, "walking").await?;
+    let again = f.upgrade(&waiting(0)?).await?;
+    assert_eq!(again.ran, 0, "{again:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_held_tenants_job_that_deleted_nothing_is_refused_and_one_past_that_point_stops_the_run()
+-> Result {
+    let f = fixture().await?;
+    f.hold(T1).await?;
+    let checking = f.job(T1, &f.head, "checking").await?;
+    let deleting = f.job(T1, &f.head, "deleting").await?;
+    // Past its point of no return: refused at once, even with the default wait.
+    let result = f.upgrade(&Options::default()).await;
+    assert!(refused(&result, &[1], &[1], true), "{result:?}");
+    let text = result.err().map_or_default(|e| e.to_string());
+    assert!(
+        text.contains("held tenant(s) 1 have a job past its point"),
+        "{text}"
+    );
+    // The breaker refused the job that deleted nothing yet, with the install's code.
+    assert_eq!(
+        f.state(T1, checking).await?,
+        ("refused".to_owned(), Some("ZN-M096".to_owned()))
+    );
+    assert_eq!(f.state(T1, deleting).await?.0, "deleting");
+    assert!(!f.edge_held().await?);
+    // Once the job past that point ends, the run goes on.
+    f.set_state(T1, deleting, "done").await?;
+    let fencing = f.job(T1, &f.head, "fencing").await?;
+    let outcome = f.upgrade(&waiting(0)?).await?;
+    assert!(outcome.release.is_some());
+    assert_eq!(f.state(T1, fencing).await?.0, "refused");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_drain_holds_the_edge_key_and_ends_when_the_job_does() -> Result {
+    let f = fixture().await?;
+    let job = f.job(T1, &f.head, "deleting").await?;
+    let options = waiting(CascadeWait::MAX_MS)?;
+    let upgrade = f.upgrade(&options);
+    let watch = async {
+        // The barrier: the run holds the edge key while it waits.
+        while !f.edge_held().await? {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // A start meanwhile is refused at its first statement.
+        let start = f.t.db().begin(T2).await?;
+        let guarded = start.edge_guard(3).await;
+        start.rollback().await?;
+        let refused = matches!(
+            guarded,
+            Err(DbError::Verdict {
+                verdict: Verdict::Missing,
+                op: 3,
+                ..
+            })
+        );
+        f.set_state(T1, job, "done").await?;
+        Result::Ok(refused)
+    };
+    let (outcome, start_refused) = tokio::join!(upgrade, watch);
+    assert!(start_refused?, "a start during the drain is refused");
+    assert!(outcome?.release.is_some());
+    assert!(!f.edge_held().await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tenants_data_step_waits_for_its_jobs_and_a_held_tenant_never_does() -> Result {
+    let f = fixture().await?;
+    let all = |ms| -> Result<Options> {
+        Ok(Options {
+            tenants: Tenants::All,
+            ..waiting(ms)?
+        })
+    };
+    let modules = modules(&f.path, false)?;
+    // A job checking T2's records: T2's step waits; with no wait left, ZN-M096 for T2 alone.
+    let checking = f.job(T2, &f.other, "checking").await?;
+    let result = f.executor.run(&modules, &BOTH, &all(0)?).await;
+    assert!(refused(&result, &[2], &[], false), "{result:?}");
+    let text = result.err().map_or_default(|e| e.to_string());
+    assert!(text.contains("nothing of theirs was changed"), "{text}");
+    // In `deleting` or `blocked` too; a walking job relies on nothing yet.
+    for state in ["deleting", "blocked"] {
+        f.set_state(T2, checking, state).await?;
+        let result = f.executor.run(&modules, &BOTH, &all(0)?).await;
+        assert!(refused(&result, &[2], &[], false), "{state}: {result:?}");
+    }
+    f.set_state(T2, checking, "walking").await?;
+    f.executor.run(&modules, &BOTH, &all(0)?).await?;
+    // Held: its job past its point of no return stays and the tenant moves; its checking job
+    // is refused.
+    f.set_state(T2, checking, "deleting").await?;
+    f.hold(T2).await?;
+    let second = f.job(T2, &f.other, "checking").await?;
+    let outcome = f.executor.run(&modules, &BOTH, &all(0)?).await?;
+    assert!(outcome.held.is_empty(), "{outcome:?}");
+    assert_eq!(f.state(T2, checking).await?.0, "deleting");
+    assert_eq!(
+        f.state(T2, second).await?,
+        ("refused".to_owned(), Some("ZN-M096".to_owned()))
+    );
+    assert!(
+        outcome.tenants.iter().any(|r| r.tenant == T2),
+        "the held tenant moved"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_holding_the_phase_key_keeps_the_step_out_until_the_wait_ends() -> Result {
+    let f = fixture().await?;
+    let modules = modules(&f.path, false)?;
+    // The owner's one connection holds tenant 1's phase key, as a job moving into the phase.
+    f.owner
+        .script(&format!(
+            "SELECT pg_advisory_lock(hashtextextended('zn_cascade:' || {}::text, 0))",
+            T1.0
+        ))
+        .await?;
+    let options = Options {
+        tenants: Tenants::All,
+        ..waiting(50)?
+    };
+    let result = f.executor.run(&modules, &BOTH, &options).await;
+    assert!(refused(&result, &[1], &[], false), "{result:?}");
+    f.owner
+        .script(&format!(
+            "SELECT pg_advisory_unlock(hashtextextended('zn_cascade:' || {}::text, 0))",
+            T1.0
+        ))
+        .await?;
+    // Tenant 2 moved past tenant 1 in the refused run: only tenant 1 is left to move.
+    let outcome = f.executor.run(&modules, &BOTH, &waiting(50)?).await?;
+    let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(moved, [T1], "{outcome:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiting_tenant_is_passed_over_and_the_walk_goes_on() -> Result {
+    let f = fixture().await?;
+    let modules = modules(&f.path, false)?;
+    let all = |ms| -> Result<Options> {
+        Ok(Options {
+            tenants: Tenants::All,
+            ..waiting(ms)?
+        })
+    };
+    // Tenant 1 has a job deleting its records: passed over, while tenant 2, after it, moves.
+    let job = f.job(T1, &f.other, "deleting").await?;
+    let result = f.executor.run(&modules, &BOTH, &all(0)?).await;
+    assert!(refused(&result, &[1], &[], false), "{result:?}");
+    f.set_state(T1, job, "walking").await?;
+    let outcome = f.executor.run(&modules, &BOTH, &waiting(0)?).await?;
+    let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(
+        moved,
+        [T1],
+        "tenant 2 moved in the refused run: {outcome:?}"
+    );
+    // Both waiting: one wait for the run. The job of tenant 1 ends inside it, so it moves after
+    // the walk's first pass; tenant 2's never does, so the run names tenant 2 alone.
+    f.set_state(T1, job, "deleting").await?;
+    let other = f.job(T2, &f.other, "blocked").await?;
+    let finish = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        f.set_state(T1, job, "done").await
+    };
+    let options = all(1_500)?;
+    let (result, finished) = tokio::join!(f.executor.run(&modules, &BOTH, &options), finish);
+    finished?;
+    assert!(refused(&result, &[2], &[], false), "{result:?}");
+    f.set_state(T2, other, "done").await?;
+    let outcome = f.executor.run(&modules, &BOTH, &waiting(0)?).await?;
+    let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(moved, [T2], "tenant 1 moved inside the wait: {outcome:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_contract_asked_for_is_refused_while_a_tenant_would_be_passed_over() -> Result {
+    let f = fixture().await?;
+    let job = f.job(T1, &f.other, "deleting").await?;
+    // A walking job of tenant 2 relies on nothing yet: it refuses nothing.
+    f.job(T2, &f.other, "walking").await?;
+    let contract = Options {
+        contract: true,
+        ..waiting(0)?
+    };
+    let result = f.upgrade(&contract).await;
+    assert!(
+        matches!(&result, Err(InstallError::ContractJobs { tenants }) if tenants == &[1]),
+        "{result:?}"
+    );
+    let text = result.err().map_or_default(|e| e.to_string());
+    assert!(
+        text.starts_with("ZN-M091: the contract cannot run while tenant(s) 1 have"),
+        "{text}"
+    );
+    // Nothing changed: the release before is still installed, nothing recorded or contracted.
+    let (state, _) = f.executor.installed().await?;
+    assert!(state.target.iter().any(|m| m.module.version == "1.0.0"));
+    // Without --contract the same run moves tenant 2 and ends with ZN-M096 naming tenant 1.
+    let result = f.upgrade(&waiting(0)?).await;
+    assert!(refused(&result, &[1], &[], false), "{result:?}");
+    f.set_state(T1, job, "done").await?;
+    let outcome = f.upgrade(&contract).await?;
+    let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(moved, [T1], "tenant 2 moved in the run before: {outcome:?}");
+    assert!(outcome.contracted.is_some(), "{outcome:?}");
+    Ok(())
+}
