@@ -16,6 +16,8 @@ import { VIEW_HEAP_MB, VIEW_MS } from "../src/settings.ts";
 import { groupBy, viewCaps, viewFolder, viewOf, withViews } from "../src/view-files.ts";
 import { closeViewParser, VIEW_START_MS, ViewParseError, viewParsersEnding } from "../src/view-parse.ts";
 import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS } from "../src/view-limits.ts";
+// STAND-IN import, from view-limits.ts and manifest.ts when the views contract (#710 PR 1) lands.
+import { type ManifestWithViews, MAX_VIEW_PATCHES } from "../src/view-standin.ts";
 import { build, MODULE_TS, readJson, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 /** A view file whose template holds `root` (one line unless it has line breaks). */
@@ -48,7 +50,7 @@ async function refused(text: string, code: string, why: RegExp, line?: number): 
 // ── The root and the manifest entry ──
 
 test("a root declares the kind from its tag and its keys in the manifest's order", async () => {
-  assert.deepEqual(await entry(VIEW('<list-view model="crm:lead"><field name="name" /></list-view>')), { id: "crm:lead_list", kind: "list", model: "crm:lead" });
+  assert.deepEqual(await entry(VIEW('<list-view model="crm:lead"><field name="name" /></list-view>')), { id: "crm:lead_list", kind: "list", model: "crm:lead", template: [{ tag: "field", line: 2, attributes: { name: "name" } }] });
   const board = await entry(VIEW('<board-view lanes="5" page="10" group-by="state, owner" label="Pipeline" model="crm:lead" columns="3" lane-page="7" name="lead_board" />'), "lead_board");
   assert.deepEqual(board, { id: "crm:lead_board", kind: "board", model: "crm:lead", label: "Pipeline", group_by: ["state", "owner"], page: 10, columns: 3, lanes: 5, lane_page: 7 });
   assert.deepEqual(Object.keys(board), ["id", "kind", "model", "label", "group_by", "page", "columns", "lanes", "lane_page"], "the manifest's key order, whatever the attributes' order");
@@ -62,13 +64,12 @@ test("a root declares the kind from its tag and its keys in the manifest's order
   assert.equal((await entry(VIEW('<list-view model="crm:lead" label="Leads &amp; deals" />'))).label, "Leads & deals");
 });
 
-test("a root that is not a view is refused, a view patch is not built yet", async () => {
+test("a root that is not a view is refused", async () => {
   await refused(VIEW('<Board-View model="crm:lead" />'), "ZN-E519", /the root <Board-View> is not a view/, 2);
   await refused(VIEW('<board model="crm:lead" />'), "ZN-E519", /the root <board> is not a view/, 2);
   await refused(VIEW('<my_mod-view model="crm:lead" />'), "ZN-E519", /not a view/, 2);
   await refused(VIEW('<a-b-c-view model="crm:lead" />'), "ZN-E519", /not a view/, 2);
   await refused(VIEW('<div model="crm:lead" />'), "ZN-E519", /not a view/, 2);
-  await refused(VIEW('<patch view="crm:lead_list" />'), "ZN-M053", /a view patch \(<patch>\) is not built yet/, 2);
 });
 
 test("the root takes static attributes only, each known and written once", async () => {
@@ -194,8 +195,8 @@ test("a file holds one <template> with no attribute, at most one <script setup l
 
 test("the template refuses what the guard refuses, and bindings that could set an on key, innerHTML or outerHTML", async () => {
   const at = (child: string): string => VIEW(`<list-view model="crm:lead">\n    ${child}\n  </list-view>`);
-  // Accepted: Vue events and named bindings, a style binding, a slot.
-  const fine = '<field name="name" @click="open" v-on:keydown="go" :label="title" v-bind:help="text" .value="v" :style="s" />';
+  // Accepted: Vue events and named bindings (the policy's refusals are view-policy.test.ts's).
+  const fine = '<field name="name" @click="open" v-on:keydown="go" :label="title" v-bind:help="text" />';
   assert.equal((await entry(at(fine))).kind, "list");
   const forms: readonly [string, RegExp][] = [
     ['<p v-html="x" />', /v-html, which rule 3 refuses/],
@@ -278,22 +279,37 @@ test("a template of MAX_VIEW_NODES nodes and MAX_VIEW_DEPTH levels passes, one m
   assert.equal((await entry(wide(MAX_VIEW_NODES))).kind, "list");
   await refused(wide(MAX_VIEW_NODES + 1), "ZN-E519", /the template holds more than 10000 nodes/, 1);
   // The root at depth 1, then elements nested inside it.
-  const deep = (depth: number): string => `<template><list-view model="crm:lead">${"<g>".repeat(depth - 1)}${"</g>".repeat(depth - 1)}</list-view></template>`;
+  const deep = (depth: number): string => `<template><list-view model="crm:lead">${"<group>".repeat(depth - 1)}${"</group>".repeat(depth - 1)}</list-view></template>`;
   assert.equal((await entry(deep(MAX_VIEW_DEPTH))).kind, "list");
   await refused(deep(MAX_VIEW_DEPTH + 1), "ZN-E519", /the template nests deeper than 32 levels/, 1);
   // A file far past both bounds stops at the bound, never walks it all.
-  await refused(`<template><list-view model="crm:lead">${"<g>".repeat(20_000)}${"</g>".repeat(20_000)}</list-view></template>`, "ZN-E519", /deeper than 32/);
+  await refused(`<template><list-view model="crm:lead">${"<tab>".repeat(20_000)}${"</tab>".repeat(20_000)}</list-view></template>`, "ZN-E519", /deeper than 32/);
 });
 
-test("a views/ folder of MAX_VIEWS views passes and one more is refused", async () => {
+test("a views/ folder of MAX_VIEWS views and MAX_VIEW_PATCHES patches passes and one more file is refused before any is read", async () => {
   assert.equal(MAX_VIEWS, 512);
+  assert.equal(MAX_VIEW_PATCHES, 512);
   await withScratch(async (dir) => {
     const files: Record<string, string> = {};
-    for (let i = 0; i < MAX_VIEWS; i += 1) files[`views/v${String(i).padStart(3, "0")}.vue`] = "";
+    for (let i = 0; i < MAX_VIEWS + MAX_VIEW_PATCHES; i += 1) files[`views/v${String(i).padStart(4, "0")}.vue`] = "";
     writeModule(dir, files);
-    assert.equal(viewFolder(dir).length, MAX_VIEWS);
-    writeFileSync(join(dir, "views/v512.vue"), "");
-    assert.throws(() => viewFolder(dir), /ZN-E519: views\/ holds 513 views, more than 512/);
+    assert.equal(viewFolder(dir).length, MAX_VIEWS + MAX_VIEW_PATCHES);
+    writeFileSync(join(dir, "views/v1024.vue"), "");
+    assert.throws(() => viewFolder(dir), /ZN-E519: views\/ holds 1025 \.vue files, more than 1024 \(512 views and 512 patches\)/);
+  });
+});
+
+test("a module of MAX_VIEWS views passes and one more view is refused, whatever its patches", async () => {
+  await withScratch(async (dir) => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < MAX_VIEWS; i += 1) files[`views/v${String(i).padStart(3, "0")}.vue`] = VIEW('<list-view model="crm:lead" />');
+    files["views/p_one.vue"] = VIEW('<patch view="crm:v000"><remove target="name" /></patch>');
+    writeModule(dir, files);
+    const out = withViews(dir, HEAD, undefined, true) as ManifestWithViews;
+    assert.equal(out.views?.length, MAX_VIEWS);
+    assert.equal(out.view_patches?.length, 1, "a patch is not counted as a view");
+    writeFileSync(join(dir, "views/v512.vue"), VIEW('<list-view model="crm:lead" />'));
+    assert.throws(() => withViews(dir, HEAD, undefined, true), /ZN-E519: views\/ holds 513 views, more than 512/);
   });
 });
 
@@ -353,16 +369,16 @@ const HEAD: ManifestJson = {
 
 test("withViews writes the views sorted by id between patches and logic, and nothing without views", async () => {
   await withScratch(async (dir) => {
-    assert.equal(JSON.stringify(withViews(dir, HEAD)), JSON.stringify(HEAD), "a module without views writes the same bytes");
+    assert.equal(JSON.stringify(withViews(dir, HEAD, undefined, true)), JSON.stringify(HEAD), "a module without views writes the same bytes");
     mkdirSync(join(dir, "views"));
-    assert.equal(JSON.stringify(withViews(dir, HEAD)), JSON.stringify(HEAD), "an empty views/ too");
+    assert.equal(JSON.stringify(withViews(dir, HEAD, undefined, true)), JSON.stringify(HEAD), "an empty views/ too");
     writeModule(dir, {
       "views/lead_list.vue": VIEW('<list-view model="crm:lead" />'),
       "views/lead_board.vue": VIEW('<board-view model="crm:lead" group-by="state" />'),
       "views/a_form.vue": VIEW('<form-view model="crm:a" />'),
     });
     const sandboxSaid = { ...HEAD, views: [{ id: "crm:fake", kind: "list", model: "crm:lead" }] } as ManifestJson;
-    const out = withViews(dir, sandboxSaid);
+    const out = withViews(dir, sandboxSaid, undefined, true);
     assert.deepEqual(Object.keys(out), ["format", "module", "patches", "views", "logic"]);
     assert.deepEqual(out.views, [
       { id: "crm:a_form", kind: "form", model: "crm:a" },
@@ -370,15 +386,15 @@ test("withViews writes the views sorted by id between patches and logic, and not
       { id: "crm:lead_list", kind: "list", model: "crm:lead" },
     ]);
     const { logic: _logic, ...noLogic } = HEAD;
-    assert.deepEqual(Object.keys(withViews(dir, noLogic)), ["format", "module", "patches", "views"]);
-    const off = withViews(dir, { ...HEAD, module: { ...HEAD.module, disabled: ["views/lead_board.vue"] } });
+    assert.deepEqual(Object.keys(withViews(dir, noLogic, undefined, true)), ["format", "module", "patches", "views"]);
+    const off = withViews(dir, { ...HEAD, module: { ...HEAD.module, disabled: ["views/lead_board.vue"] } }, undefined, true);
     assert.deepEqual(
       off.views?.map((v) => v.id),
       ["crm:a_form", "crm:lead_list"],
       "a disabled view is neither parsed nor written",
     );
     writeFileSync(join(dir, "views/lead_board.vue"), "<template>broken");
-    assert.equal(withViews(dir, { ...HEAD, module: { ...HEAD.module, disabled: ["views/lead_board.vue"] } }).views?.length, 2, "a disabled view is never parsed");
+    assert.equal(withViews(dir, { ...HEAD, module: { ...HEAD.module, disabled: ["views/lead_board.vue"] } }, undefined, true).views?.length, 2, "a disabled view is never parsed");
   });
 });
 

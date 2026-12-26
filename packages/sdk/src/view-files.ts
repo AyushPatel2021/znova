@@ -1,15 +1,18 @@
-// Views (decisions 4.2 part 11): `views/<name>.vue`, one view each, read by the build's parent from the real
-// module folder, never by definition code. At VK1 the build writes each view's root declaration into the
-// manifest (its id, kind, model, label, default grouping and kind keys) and walks the template tree only for
-// its bounds and the forms rule 3 refuses; the tree itself comes with the views pipeline. What needs the
-// installation (whether a kind exists and takes a key, a field's kind and visibility) is `zn check`'s.
+// Views (decisions 4.2 part 11, 4.4): `views/<name>.vue`, one view or one view patch each, read by the build's
+// parent from the real module folder, never by definition code. The build writes each view's root declaration
+// into the manifest (its id, kind, model, label, default grouping and kind keys) with its template tree
+// (`view-tree.ts`), and each patch (a root `<patch view="...">`) into `view_patches` (`view-patch.ts`). What
+// needs the installation (whether a kind exists and takes a key, components, a field's kind and visibility,
+// the merge of patches) is `zn check`'s.
 //
-//   views/<name>.vue    <template> holding one root, at most one <script setup lang="ts">, one <style scoped>
-//   views/<name>.ts     optional, the view's large script (rule 3)
-//   views/<name>.css    optional, the view's large style (rule 3)
+//   views/<name>.vue    <template> holding one root, at most one <script setup lang="ts">, one <style scoped>;
+//                       a patch holds the <template> alone
+//   views/<name>.ts     optional, the view's large script (rule 3); never beside a patch
+//   views/<name>.css    optional, the view's large style (rule 3); never beside a patch
 //
-// Codes: ZN-E519 the folder, the file, the blocks, the root and the tree; ZN-E518 the default grouping;
-// ZN-E517 a malformed kind key; ZN-E119 a blank label; ZN-M053 a view patch (`<patch>`), not built yet.
+// Codes: ZN-E519 the folder, the file, the blocks, the root, the tree's bounds and the forms rule 3 refuses;
+// ZN-E530 and ZN-E533 the template's policy and ids; ZN-E535 a patch file; ZN-E518 the default grouping;
+// ZN-E517 a malformed kind key; ZN-E119 a blank label.
 
 import { lstatSync, readdirSync, type Stats } from "node:fs";
 import { join } from "node:path";
@@ -21,6 +24,9 @@ import type { GroupTermJson, ManifestJson, ViewJson } from "./manifest.ts";
 import { boundedText } from "./template-files.ts";
 import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS } from "./view-limits.ts";
 import { type ViewElement, type ViewNode, parseView, type ViewParseCaps, ViewParseError } from "./view-parse.ts";
+import { patchOf } from "./view-patch.ts";
+import { type ManifestWithViews, MAX_VIEW_PATCHES, PIPELINE_WRITES, type ViewPatchJson, type ViewWithTemplate } from "./view-standin.ts";
+import { treeOf, type TreeScope } from "./view-tree.ts";
 import { type Env, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "./settings.ts";
 
 const FOLDER_FIX = "keep only <name>.vue files in views/, each with an optional <name>.ts and <name>.css beside it, named in snake_case";
@@ -54,7 +60,9 @@ function refuse(why: string, fix: string, code: Code): never {
  * The names of the `.vue` files of the module folder `dir`'s `views/`, sorted: [] when there is no
  * `views/`. Checked on the real folder: `views` is a folder, not a link; it holds only regular files, each a
  * `<name>.vue` or the `<name>.ts` or `<name>.css` of one beside it, every name a view's file name
- * (`isViewName`); at most {@link MAX_VIEWS} views. Anything else is ZN-E519.
+ * (`isViewName`); at most {@link MAX_VIEWS} views and {@link MAX_VIEW_PATCHES} patches, so at most their sum
+ * of `.vue` files before any is read (each kind is counted once the files are read, {@link withViews}).
+ * Anything else is ZN-E519.
  */
 export function viewFolder(dir: string): string[] {
   const root = join(dir, "views");
@@ -67,8 +75,12 @@ export function viewFolder(dir: string): string[] {
   if (!stat.isDirectory()) refuse("views is not a folder", FOLDER_FIX, CODES.view);
   const files = readdirSync(root).sort();
   const views = files.filter((f) => f.endsWith(".vue")).map((f) => f.slice(0, -".vue".length));
-  if (views.length > MAX_VIEWS) {
-    refuse(`views/ holds ${views.length} views, more than ${MAX_VIEWS}`, `keep at most ${MAX_VIEWS} views in one module: move some to a module of their own`, CODES.view);
+  if (views.length > MAX_VIEWS + MAX_VIEW_PATCHES) {
+    refuse(
+      `views/ holds ${views.length} .vue files, more than ${MAX_VIEWS + MAX_VIEW_PATCHES} (${MAX_VIEWS} views and ${MAX_VIEW_PATCHES} patches)`,
+      `keep at most ${MAX_VIEWS} views and ${MAX_VIEW_PATCHES} patches in one module: move some to a module of their own`,
+      CODES.view,
+    );
   }
   const names = new Set(views);
   for (const file of files) {
@@ -85,28 +97,14 @@ export function viewFolder(dir: string): string[] {
 }
 
 /**
- * The manifest entry of `views/<name>.vue` of module `module` in the folder `dir`: read, parsed within
- * `caps` (default {@link viewCaps}) and checked (codes in the header).
+ * The manifest entry of the view `views/<name>.vue` of module `module` in the folder `dir`: read, parsed within
+ * `caps` (default {@link viewCaps}) and checked (codes in the header). A patch file is refused here: read it
+ * with {@link viewFileOf}.
  */
-export function viewOf(dir: string, module: string, name: string, caps: ViewParseCaps = viewCaps()): ViewJson {
-  const file = `views/${name}.vue`;
-  const text = boundedText(dir, file, MAX_VIEW_BYTES, CODES.view, "split it: move the large script and style into the view's .ts and .css files");
-  let nodes: readonly ViewNode[];
-  try {
-    nodes = parseView(text, { nodes: MAX_VIEW_NODES, depth: MAX_VIEW_DEPTH }, caps);
-  } catch (error) {
-    if (!(error instanceof ViewParseError)) throw error;
-    const fix =
-      error.why === "syntax"
-        ? "write the file as a Vue single file component"
-        : error.why === "time"
-          ? `simplify the view, or raise ${VIEW_MS.name} or ${VIEW_HEAP_MB.name}`
-          : "split the view, or move repeated markup into a component";
-    return refuse(`${file}:${error.line}: ${error.message}`, fix, CODES.view);
-  }
-  const root = rootOf(file, nodes);
-  refuseForms(file, root);
-  return declaration(file, module, name, root);
+export function viewOf(dir: string, module: string, name: string, caps: ViewParseCaps = viewCaps()): ViewWithTemplate {
+  const read = viewFileOf(dir, module, name, caps);
+  if ("ops" in read) throw new Error(`views/${name}.vue is a view patch, not a view`);
+  return read;
 }
 
 /**
@@ -157,49 +155,121 @@ export function groupBy(value: string, at: string): GroupTermJson[] {
  * module without views writes a byte-identical manifest. Whatever the sandbox put in its place is dropped.
  * Each file is parsed within `caps` (default {@link viewCaps}).
  */
-export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCaps = viewCaps()): ManifestJson {
+export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCaps = viewCaps(), writes: boolean = PIPELINE_WRITES): ManifestJson {
   const module = manifest.module.name;
   const off = disabledNames(manifest.module.disabled ?? [], "views");
-  const views = viewFolder(dir)
-    .filter((name) => !off.has(name))
-    .map((name) => viewOf(dir, module, name, caps))
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const { views: _views, logic, ...head } = manifest;
-  return { ...head, ...(views.length > 0 ? { views } : {}), ...(logic === undefined ? {} : { logic }) };
+  const views: ViewWithTemplate[] = [];
+  const patches: ViewPatchJson[] = [];
+  for (const name of viewFolder(dir).filter((n) => !off.has(n))) {
+    const read = viewFileOf(dir, module, name, caps);
+    if ("ops" in read) patches.push(read);
+    else views.push(read);
+  }
+  if (views.length > MAX_VIEWS) refuse(`views/ holds ${views.length} views, more than ${MAX_VIEWS}`, `keep at most ${MAX_VIEWS} views in one module: move some to a module of their own`, CODES.view);
+  if (patches.length > MAX_VIEW_PATCHES) refuse(`views/ holds ${patches.length} view patches, more than ${MAX_VIEW_PATCHES}`, `keep at most ${MAX_VIEW_PATCHES} view patches in one module: move some to a module of their own`, CODES.viewPatch);
+  const byView = new Map<string, string>();
+  for (const p of patches) {
+    const other = byView.get(p.view);
+    if (other !== undefined) refuse(`views/${p.id.slice(module.length + 1)}.vue:${p.line}: a second patch of ${p.view}, beside views/${other}.vue`, "write every op of one view in one patch file", CODES.viewPatch);
+    byView.set(p.view, p.id.slice(module.length + 1));
+  }
+  const byId = (a: { readonly id: string }, b: { readonly id: string }): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  views.sort(byId);
+  patches.sort(byId);
+  if (!writes) {
+    // STAND-IN: gone with PIPELINE_WRITES when the views contract (#710 PR 1) lands.
+    const [patch] = patches;
+    if (patch !== undefined) refuse(`views/${patch.id.slice(module.length + 1)}.vue:${patch.line}: a view patch is not written until the manifest reader takes it`, "keep the view patch out of views/ for now", CODES.notYet);
+    for (const [i, v] of views.entries()) {
+      const { template: _template, ...head } = v;
+      views[i] = head;
+    }
+  }
+  const { views: _views, logic, ...head } = manifest as ManifestWithViews;
+  const { view_patches: _patches, ...rest } = head;
+  const out: ManifestWithViews = { ...rest, ...(views.length > 0 ? { views } : {}), ...(patches.length > 0 ? { view_patches: patches } : {}), ...(logic === undefined ? {} : { logic }) };
+  // STAND-IN cast, gone with view-standin.ts when the views contract (#710 PR 1) types the keys in manifest.ts.
+  return out as ManifestJson;
 }
 
-/** The root of a parsed file: its blocks checked, and the one element of its template. */
+/**
+ * The manifest entry of `views/<name>.vue` of module `module` in the folder `dir`, a view or a view patch by its
+ * root: read, parsed within `caps` (default {@link viewCaps}) and checked (codes in the header).
+ */
+export function viewFileOf(dir: string, module: string, name: string, caps: ViewParseCaps = viewCaps()): ViewWithTemplate | ViewPatchJson {
+  const file = `views/${name}.vue`;
+  const text = boundedText(dir, file, MAX_VIEW_BYTES, CODES.view, "split it: move the large script and style into the view's .ts and .css files");
+  let nodes: readonly ViewNode[];
+  try {
+    nodes = parseView(text, { nodes: MAX_VIEW_NODES, depth: MAX_VIEW_DEPTH }, caps);
+  } catch (error) {
+    if (!(error instanceof ViewParseError)) throw error;
+    const fix =
+      error.why === "syntax"
+        ? "write the file as a Vue single file component"
+        : error.why === "time"
+          ? `simplify the view, or raise ${VIEW_MS.name} or ${VIEW_HEAP_MB.name}`
+          : "split the view, or move repeated markup into a component";
+    // A patch's per-file bounds are the patch's code (decisions 4.4 part 2); the parse tells which root it stopped in.
+    const code = error.why !== "syntax" && error.why !== "time" && error.root === "patch" ? CODES.viewPatch : CODES.view;
+    return refuse(`${file}:${error.line}: ${error.message}`, fix, code);
+  }
+  const root = rootOf(file, nodes);
+  refuseForms(file, root);
+  if (root.tag === "patch") {
+    for (const beside of [".ts", ".css"]) {
+      if (exists(join(dir, "views", `${name}${beside}`))) refuse(`views/${name}${beside} is beside a view patch`, "a patch brings no script or style: remove the file", CODES.viewPatch);
+    }
+    return patchOf({ file, bounds: CODES.viewPatch, ids: new Map() }, module, name, root);
+  }
+  const view = declaration(file, module, name, root);
+  const scope: TreeScope = { file, bounds: CODES.view, ids: new Map() };
+  const template = treeOf(scope, root.children, "component");
+  return template.length === 0 ? view : { ...view, template };
+}
+
+/**
+ * The root of a parsed file: its blocks checked, and the one element of its template. A file whose template's
+ * first element is `<patch>` is a patch: its blocks are refused with ZN-E535, and it holds no script or style.
+ */
 function rootOf(file: string, nodes: readonly ViewNode[]): ViewElement {
   const at = (line: number): string => `${file}:${line}`;
+  const block = nodes.find((n): n is ViewElement => n.kind === "element" && n.tag === "template");
+  const patch = block?.children.find((c) => !(c.kind === "text" && c.blank));
+  const isPatch = patch?.kind === "element" && patch.tag === "patch";
+  const code = isPatch ? CODES.viewPatch : CODES.view;
+  const blocks = isPatch ? '<template> holding the <patch>, and nothing else: a patch brings no script or style' : BLOCKS_FIX;
   let template: ViewElement | undefined;
   let script = false;
   let style = false;
   for (const node of nodes) {
     if (node.kind === "text" && node.blank) continue;
-    if (node.kind !== "element") refuse(`${at(node.line)}: text outside a block`, BLOCKS_FIX, CODES.view);
+    if (node.kind !== "element") refuse(`${at(node.line)}: text outside a block`, blocks, code);
     const attributes = node.attributes.map((a) => (a.value === undefined ? a.name : `${a.name}=${a.value}`)).sort();
     const exactly = (want: readonly string[]): boolean => node.directives.length === 0 && JSON.stringify(attributes) === JSON.stringify(want);
     if (node.tag === "template") {
-      if (template !== undefined) refuse(`${at(node.line)}: a second <template>`, BLOCKS_FIX, CODES.view);
-      if (!exactly([])) refuse(`${at(node.line)}: the <template> holds an attribute`, "write <template> with no attribute: no lang, no src", CODES.view);
+      if (template !== undefined) refuse(`${at(node.line)}: a second <template>`, blocks, code);
+      if (!exactly([])) refuse(`${at(node.line)}: the <template> holds an attribute`, "write <template> with no attribute: no lang, no src", code);
       template = node;
+    } else if (isPatch && (node.tag === "script" || node.tag === "style")) {
+      refuse(`${at(node.line)}: a <${node.tag}> in a view patch`, blocks, code);
     } else if (node.tag === "script") {
-      if (script) refuse(`${at(node.line)}: a second <script>`, BLOCKS_FIX, CODES.view);
-      if (!exactly(["lang=ts", "setup"])) refuse(`${at(node.line)}: the <script> is not <script setup lang="ts">`, BLOCKS_FIX, CODES.view);
+      if (script) refuse(`${at(node.line)}: a second <script>`, blocks, code);
+      if (!exactly(["lang=ts", "setup"])) refuse(`${at(node.line)}: the <script> is not <script setup lang="ts">`, blocks, code);
       script = true;
     } else if (node.tag === "style") {
-      if (style) refuse(`${at(node.line)}: a second <style>`, BLOCKS_FIX, CODES.view);
-      if (!exactly(["scoped"])) refuse(`${at(node.line)}: the <style> is not <style scoped>`, BLOCKS_FIX, CODES.view);
+      if (style) refuse(`${at(node.line)}: a second <style>`, blocks, code);
+      if (!exactly(["scoped"])) refuse(`${at(node.line)}: the <style> is not <style scoped>`, blocks, code);
       style = true;
     } else {
-      refuse(`${at(node.line)}: a <${node.tag}> block`, BLOCKS_FIX, CODES.view);
+      refuse(`${at(node.line)}: a <${node.tag}> block`, blocks, code);
     }
   }
-  if (template === undefined) return refuse(`${file}: no <template>`, BLOCKS_FIX, CODES.view);
+  if (template === undefined) return refuse(`${file}: no <template>`, blocks, code);
   const roots = template.children.filter((c) => !(c.kind === "text" && c.blank));
   const [root] = roots;
   if (roots.length !== 1 || root?.kind !== "element") {
-    return refuse(`${at(template.line)}: the <template> holds ${roots.length === 0 ? "nothing" : "more than the root element"}`, "write exactly one root element in the <template>", CODES.view);
+    return refuse(`${at(template.line)}: the <template> holds ${roots.length === 0 ? "nothing" : "more than the root element"}`, "write exactly one root element in the <template>", code);
   }
   return root;
 }
@@ -236,9 +306,6 @@ function refuseForms(file: string, element: ViewElement): void {
 /** The manifest entry the root declares: its tag the kind, its static attributes the keys. */
 function declaration(file: string, module: string, name: string, root: ViewElement): ViewJson {
   const at = (line: number): string => `${file}:${line}`;
-  if (root.tag === "patch") {
-    return refuse(`${at(root.line)}: a view patch (<patch>) is not built yet`, "keep the view patch out of views/ until view patches are built (the views pipeline)", CODES.notYet);
-  }
   const framework = FRAMEWORK_ROOT.exec(root.tag);
   const declared = framework === null ? MODULE_ROOT.exec(root.tag) : null;
   const kind = framework?.[1] ?? (declared === null ? undefined : `${declared[1]}:${declared[2]}`);
@@ -296,4 +363,14 @@ function declaration(file: string, module: string, name: string, root: ViewEleme
 /** The caps of the parse of each view file: `ZN_BUILD_VIEW_MS` and `ZN_BUILD_VIEW_HEAP_MB` of `env`, or their defaults; ZN-M122 out of range. */
 export function viewCaps(env: Env = process.env): ViewParseCaps {
   return { ms: wholeSetting(VIEW_MS, undefined, env), heapMb: wholeSetting(VIEW_HEAP_MB, undefined, env) };
+}
+
+/** Whether anything is at `path` (not followed if it is a link). */
+function exists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
 }

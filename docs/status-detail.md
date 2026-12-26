@@ -1643,6 +1643,8 @@ a finished item moves to `docs/status-history.md`.
     - PR 3, TypeScript half, beside PR 2 on disjoint files: the full parse, `view-tree.ts`, `view-patch.ts`,
       `view-files.ts` (`ZN-M053` lifted), the examples (full templates, a patch in `sales_invoicing`), the upgrade
       fixture's template in `/2` and `/3`, the rule 20 measurements of 4.4 part 9.
+      Built on `feat/views-ts-710` against local stand-ins of PR 1's types, constants and policy
+      (`view-standin.ts`, dropped when PR 1 lands); the pull request opens after PR 1 merges.
     - Frontend phase (Background 8), with the design that settles the open item "Compiled client per module set":
       PR 4 JSON patch files (`views/<name>.patch.json`); PR 5 and 6 the script and style join (reader, then writer);
       PR 7 the client compile (set key, export, canonical text re-parsed equal, transforms, cache, `ZN-E539`, the CSP
