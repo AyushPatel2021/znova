@@ -36,8 +36,6 @@ const SDK_SRC = fileURLToPath(new URL(".", import.meta.url));
 const EVALUATE = fileURLToPath(new URL("./sandbox-main.ts", import.meta.url));
 /** The warm-up child's entry: the SDK sources the sandbox loads, compiled into the compile cache. */
 const WARM = fileURLToPath(new URL("./sandbox-warm.ts", import.meta.url));
-/** The data sandbox's entry (#312): a module's logic constraints over its shipped records. */
-const DATA_LOGIC = fileURLToPath(new URL("./data-logic.ts", import.meta.url));
 /** Most time the warm-up child may take (about 0.6 s cold); past it the build goes on cold. */
 export const WARM_TIMEOUT_MS = 30_000;
 /**
@@ -637,39 +635,53 @@ export function compileCacheFlags(folder: string | undefined): string[] {
 // ── The data sandbox (#312) ──
 
 /**
- * The runner of zn-build's data check (`data-check.ts`): each module's logic constraints run in one data sandbox
- * process (`data-logic.ts`) under the build sandbox's flags and `caps`, on the bundle text the check read and
- * hashed. The result is authenticated like an evaluation's and its shape checked here: one answer per call, each
- * violation a row inside its batch with a text message. A sandbox that fails (a timeout, a crash, a cap) throws.
+ * The runner of zn-build's data check (`data-check.ts`): each bounded request of a module's logic constraints runs
+ * in one data sandbox process (`data-logic.ts`, through `sandbox-main.ts`) under the build sandbox's flags and
+ * `caps`, on the bundle text the check read and hashed, reading the compile cache when `caps.compile` names one.
+ * The result is authenticated like an evaluation's and its shape checked here (`logicAnswer`). A sandbox that
+ * fails (a timeout, a crash, a cap) throws.
  */
-export function logicInSandbox(caps: Pick<Caps, "timeoutMs" | "heapMb" | "resultBytes">): LogicRunner {
+export function logicInSandbox(caps: Pick<Caps, "timeoutMs" | "heapMb" | "resultBytes"> & { readonly compile?: string | undefined }): LogicRunner {
   return async (module, bundle, calls, params) => {
     await requireSandboxedNode();
     const prlimit = prlimitPath();
+    const lengths = calls.map((call) => call.batch.length);
     return runChild<LogicAnswer>(prlimit, {
-      argv: [...sandboxFlags(SDK_SRC, caps.heapMb), DATA_LOGIC],
+      argv: [...sandboxFlags(SDK_SRC, caps.heapMb), ...compileCacheFlags(caps.compile), EVALUATE, caps.compile ?? "", "data"],
       cwd: SDK_SRC,
       caps,
       what: `running the logic constraints of ${module}`,
       shownPaths: (text) => text,
       input: (key) => JSON.stringify({ key, bundle, calls: calls.map(wireCall), params }),
       accept: (code, parsed) => {
-        if (code === 1 && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "error")) {
-          return { ok: { error: String((parsed as { error: unknown }).error) } };
-        }
-        if (code !== 0 || typeof parsed !== "object" || parsed === null || !Object.hasOwn(parsed, "results")) return undefined;
-        const results = (parsed as { results: unknown }).results;
-        if (!Array.isArray(results) || results.length !== calls.length) return undefined;
-        const checked: LogicResult[] = [];
-        for (const [index, result] of (results as unknown[]).entries()) {
-          const one = logicResult(result, calls[index]?.batch.length ?? 0);
-          if (one === undefined) return undefined;
-          checked.push(one);
-        }
-        return { ok: { results: checked } };
+        const answer = logicAnswer(code, parsed, lengths);
+        return answer === undefined ? undefined : { ok: answer };
       },
     });
   };
+}
+
+/**
+ * The data sandbox's authenticated answer to calls over batches of `lengths` rows, checked, or undefined when it is
+ * malformed: exit code 1 with a text `error`, or exit code 0 with one result per call (`logicResult`). The child
+ * builds the same shapes itself, so these checks only ever refuse a sandbox gone wrong.
+ */
+export function logicAnswer(code: number | null, parsed: unknown, lengths: readonly number[]): LogicAnswer | undefined {
+  if (typeof parsed !== "object" || parsed === null) return undefined;
+  if (code === 1 && Object.hasOwn(parsed, "error")) {
+    const error = (parsed as { error: unknown }).error;
+    return typeof error === "string" ? { error } : undefined;
+  }
+  if (code !== 0 || !Object.hasOwn(parsed, "results")) return undefined;
+  const results = (parsed as { results: unknown }).results;
+  if (!Array.isArray(results) || results.length !== lengths.length) return undefined;
+  const checked: LogicResult[] = [];
+  for (const [index, result] of (results as unknown[]).entries()) {
+    const one = logicResult(result, lengths[index] ?? 0);
+    if (one === undefined) return undefined;
+    checked.push(one);
+  }
+  return { results: checked };
 }
 
 /** A call as the data sandbox reads it: BigInt columns as decimal strings, bit sets as numbers. */
@@ -687,7 +699,7 @@ function wireCall(call: LogicCall): WireCall {
 }
 
 /** One answer of the data sandbox, checked: `missing`, `threw` with a text, or violations inside the batch's `length` rows. */
-function logicResult(result: unknown, length: number): LogicResult | undefined {
+export function logicResult(result: unknown, length: number): LogicResult | undefined {
   if (result === "missing") return result;
   if (typeof result !== "object" || result === null) return undefined;
   if (Object.hasOwn(result, "threw")) {

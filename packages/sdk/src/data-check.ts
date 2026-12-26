@@ -17,6 +17,8 @@ import process from "node:process";
 
 import type { Batch, TextColumn, TypedColumn, Violation } from "./logic-types.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
+import { inTurn } from "./sandbox.ts";
+import { DATA_BYTES, DATA_ROWS, SANDBOXES, wholeSetting } from "./settings.ts";
 
 type ModelJson = NonNullable<ManifestJson["models"]>[number];
 type FieldJson = ModelJson["fields"][number];
@@ -68,7 +70,10 @@ function inline(value: unknown): string {
   return JSON.stringify(value);
 }
 
-/** How the check runs a module's logic constraints: in the data sandbox (`data-logic.ts`), or a stand-in in tests. */
+/**
+ * How the check runs one bounded request of a module's logic constraints: in the data sandbox (`data-logic.ts`),
+ * or a stand-in in tests. A module's calls are split over as many requests as its rows take (`checkData`).
+ */
 export type LogicRunner = (module: string, bundle: string, calls: readonly LogicCall[], params: LogicParams) => Promise<LogicAnswer>;
 
 /** One logic constraint of one data file: the exported function to call and the batch of the file's records. */
@@ -102,6 +107,12 @@ export interface DataCheckOptions {
   readonly runLogic: LogicRunner;
   /** Findings name each folder relative to this one (default: the working directory). */
   readonly base?: string;
+  /** Most rows one request holds, over all its calls; default `ZN_BUILD_DATA_ROWS`. */
+  readonly requestRows?: number;
+  /** Most bytes of column values (as JSON) one request holds, one row at least; default `ZN_BUILD_DATA_BYTES`. */
+  readonly requestBytes?: number;
+  /** Most requests running at once; default `ZN_BUILD_SANDBOXES`. */
+  readonly sandboxes?: number;
 }
 
 /**
@@ -192,7 +203,7 @@ export async function checkData(dirs: readonly string[], options: DataCheckOptio
   checkLoaded(files, manifests, shown, errors);
   // Every shipped record gets a stand-in id: its position among the shipped records of its model, the first holder of a key winning.
   const positions = indexKeys(files);
-  for (const module of manifests.keys()) await checkLogic(options.runLogic, bundles, module, files.filter((f) => f.module === module), positions, manifests, shown, errors);
+  await checkLogic(options, [...manifests.keys()].map((module) => planLogic(bundles, module, files.filter((f) => f.module === module), positions, manifests, shown)), errors);
   return errors;
 }
 
@@ -514,33 +525,32 @@ function column(field: FieldJson, values: readonly unknown[], idOf: (value: unkn
   return undefined;
 }
 
+/** What one module's logic constraints need: its findings and calls in file and constraint order, and its bundle. */
+interface LogicPlan {
+  readonly module: string;
+  readonly at: string;
+  readonly file: string;
+  readonly bundle: string;
+  /** A finding of the planning, or the call whose answer gives the findings. */
+  readonly steps: readonly ({ readonly finding: string } | { readonly call: number; readonly file: DataFile; readonly constraint: string })[];
+  readonly calls: readonly LogicCall[];
+}
+
 /**
- * The logic constraints of `module`'s data files, run once for the module by `runLogic` on the bundle text read
- * and hashed above. A file with a value finding is not run (its values may not fit their columns), and a bundle
- * that is missing, refused or stale was reported above and is not run. Findings keep file order.
+ * The calls of `module`'s logic constraints over its data files, on the bundle text read and hashed above, or
+ * undefined when there is nothing to run. A file with a value finding is not run (its values may not fit their
+ * columns), and a bundle that is missing, refused or stale was reported above and is not run.
  */
-async function checkLogic(
-  runLogic: LogicRunner,
-  bundles: Map<string, string>,
-  module: string,
-  files: readonly DataFile[],
-  positions: KeyIndex,
-  manifests: Map<string, ManifestJson>,
-  shown: ReadonlyMap<string, string>,
-  errors: string[],
-): Promise<void> {
+function planLogic(bundles: Map<string, string>, module: string, files: readonly DataFile[], positions: KeyIndex, manifests: Map<string, ManifestJson>, shown: ReadonlyMap<string, string>): LogicPlan | undefined {
   const logic = manifests.get(module)?.logic;
   const bundle = bundles.get(module);
-  if (logic === undefined || bundle === undefined) return;
-  const at = shown.get(module) ?? module;
+  if (logic === undefined || bundle === undefined) return undefined;
   // Every shipped record gets a stand-in id: its position among the shipped records of its model, from 1.
   const idOf = (value: unknown, target: string): bigint => {
     const [, owner = "", key = ""] = KEY_REF.exec((value as KeyRef).$key) ?? [];
     return BigInt(positions.get(`${owner}\0${target}`)?.get(key)?.[0]?.position ?? 0);
   };
-  // In file and constraint order: a finding of this pass, or the call whose answer gives the findings.
-  type Step = { readonly finding: string } | { readonly call: number; readonly file: DataFile; readonly constraint: string };
-  const steps: Step[] = [];
+  const steps: LogicPlan["steps"][number][] = [];
   const calls: LogicCall[] = [];
   for (const file of files) {
     if (!file.clean) continue;
@@ -564,31 +574,156 @@ async function checkLogic(
     }
   }
   // The bundle is loaded whenever a clean file has a logic constraint, so one that does not load is always named.
-  if (steps.length === 0) return;
-  const now = Date.now();
-  const answer = await runLogic(module, bundle, calls, { now, today: Math.floor(now / 86_400_000), tz: "UTC", user: null, company: null, companies: [] });
-  if ("error" in answer) {
-    // Reported once, in place of every finding of the module's constraints.
-    errors.push(`${at}/${logic.file}: cannot be loaded (${answer.error})`);
-    return;
+  if (steps.length === 0) return undefined;
+  return { module, at: shown.get(module) ?? module, file: logic.file, bundle, steps, calls };
+}
+
+/** Rows `start` to `end` of call `call` of a plan, as one request carries them. */
+export interface Slice {
+  readonly call: number;
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * Every plan's calls split into bounded requests (rule 18: shipped data is never capped, so a module's rows go over
+ * as many requests as they take): at most `rows` rows and `bytes` bytes of column values (as JSON) each, one row at
+ * least, a call cut between rows where a limit falls. A call over no rows still goes (it names a missing export),
+ * and a plan with no calls gets one empty request (it names a bundle that does not load). Logic constraints judge
+ * each row on its own (the write path hands them only the rows a write changed, decisions 4 "Logic constraints"),
+ * so a batch cut in two gives the same violations.
+ */
+export function requestsOf(calls: readonly LogicCall[], rows: number, bytes: number): Slice[][] {
+  const requests: Slice[][] = [];
+  let current: Slice[] = [];
+  let used = { rows: 0, bytes: 0 };
+  const flush = (): void => {
+    requests.push(current);
+    current = [];
+    used = { rows: 0, bytes: 0 };
+  };
+  calls.forEach((call, index) => {
+    const { length } = call.batch;
+    if (length === 0) current.push({ call: index, start: 0, end: 0 });
+    let start = 0;
+    while (start < length) {
+      let end = start;
+      let taken = 0;
+      while (end < length) {
+        const size = rowBytes(call.batch, end);
+        const empty = used.rows === 0 && end === start;
+        if (!empty && (used.rows + end - start + 1 > rows || used.bytes + taken + size > bytes)) break;
+        taken += size;
+        end += 1;
+      }
+      if (end > start) {
+        current.push({ call: index, start, end });
+        used = { rows: used.rows + end - start, bytes: used.bytes + taken };
+      }
+      if (end < length) flush();
+      start = end;
+    }
+  });
+  if (current.length > 0 || requests.length === 0) flush();
+  return requests;
+}
+
+/** The bytes row `row` of `batch` takes on the wire (`sandbox.ts` `wireCall`): each value as JSON and its separator. */
+function rowBytes(batch: Batch, row: number): number {
+  let size = 0;
+  for (const col of Object.values(batch.cols)) {
+    if (Array.isArray(col)) size += JSON.stringify((col as TextColumn)[row] ?? null).length + 1;
+    else if (col instanceof BigInt64Array) size += String(col[row] ?? 0n).length + 3;
+    else size += 2;
   }
-  for (const step of steps) {
-    if ("finding" in step) {
-      errors.push(step.finding);
+  // The row's bit in each validity map, as a share of the number its byte becomes.
+  return size + Object.keys(batch.valid).length;
+}
+
+/** Rows `start` to `end` of `batch`, validity bits moved to the slice's own rows. */
+function sliceBatch(batch: Batch, start: number, end: number): Batch {
+  if (start === 0 && end === batch.length) return batch;
+  const cols: Record<string, TextColumn | TypedColumn> = {};
+  for (const [name, col] of Object.entries(batch.cols)) {
+    if (Array.isArray(col) || ArrayBuffer.isView(col)) cols[name] = (col as TextColumn | TypedColumn).slice(start, end);
+    else throw new Error(`the data check cannot cut the nested column ${name}`);
+  }
+  const valid: Record<string, Uint8Array> = {};
+  for (const [name, bits] of Object.entries(batch.valid)) {
+    const cut = new Uint8Array(Math.ceil((end - start) / 8));
+    for (let row = start; row < end; row += 1) {
+      if ((((bits[row >> 3] ?? 0) >> (row & 7)) & 1) === 1) cut[(row - start) >> 3] = (cut[(row - start) >> 3] ?? 0) | (1 << ((row - start) & 7));
+    }
+    valid[name] = cut;
+  }
+  return { length: end - start, cols, valid };
+}
+
+/**
+ * Runs every plan's requests, up to `sandboxes` at once, and adds the findings, each module's in file and
+ * constraint order. A bundle that does not load is reported once, in place of its module's constraint findings;
+ * a call cut over several requests reports its violations in row order, its rows counted from the whole batch.
+ */
+async function checkLogic(options: DataCheckOptions, plans: readonly (LogicPlan | undefined)[], errors: string[]): Promise<void> {
+  const rows = wholeSetting(DATA_ROWS, options.requestRows);
+  const bytes = wholeSetting(DATA_BYTES, options.requestBytes);
+  const sandboxes = wholeSetting(SANDBOXES, options.sandboxes);
+  const work = plans.flatMap((plan) => (plan === undefined ? [] : requestsOf(plan.calls, rows, bytes).map((slices) => ({ plan, slices }))));
+  const now = Date.now();
+  const params: LogicParams = { now, today: Math.floor(now / 86_400_000), tz: "UTC", user: null, company: null, companies: [] };
+  const answers = await inTurn(work.length, sandboxes, async (i) => {
+    const item = work[i];
+    if (item === undefined) throw new Error(`the data check has no request ${i}`);
+    const calls = item.slices.flatMap((slice): LogicCall[] => {
+      const call = item.plan.calls[slice.call];
+      return call === undefined ? [] : [{ function: call.function, batch: sliceBatch(call.batch, slice.start, slice.end) }];
+    });
+    return options.runLogic(item.plan.module, item.plan.bundle, calls, params);
+  });
+  for (const plan of plans) {
+    if (plan === undefined) continue;
+    // Each call's answers from every request that carried a slice of it, in row order.
+    const parts = plan.calls.map((): { start: number; result: LogicResult }[] => []);
+    let error: string | undefined;
+    work.forEach((item, i) => {
+      if (item.plan !== plan) return;
+      const answer = answers[i];
+      if (answer === undefined) return;
+      if ("error" in answer) {
+        error ??= answer.error;
+        return;
+      }
+      item.slices.forEach((slice, k) => {
+        const result = answer.results[k];
+        if (result !== undefined) parts[slice.call]?.push({ start: slice.start, result });
+      });
+    });
+    if (error !== undefined) {
+      errors.push(`${plan.at}/${plan.file}: cannot be loaded (${error})`);
       continue;
     }
-    const result = answer.results[step.call];
-    const fn = calls[step.call]?.function ?? "";
-    if (result === "missing") {
-      errors.push(`${at}: ${fn} is not exported by ${logic.file}`);
-      continue;
-    }
-    if (result !== undefined && "threw" in result) {
-      errors.push(`${step.file.where}: constraint ${step.constraint} threw (${result.threw})`);
-      continue;
-    }
-    for (const violation of result ?? []) {
-      errors.push(`${step.file.where} ${step.file.records[violation.row]?.key ?? `row ${violation.row}`}: breaks ${step.constraint}: ${violation.message}`);
+    for (const step of plan.steps) {
+      if ("finding" in step) {
+        errors.push(step.finding);
+        continue;
+      }
+      const answered = parts[step.call] ?? [];
+      const fn = plan.calls[step.call]?.function ?? "";
+      if (answered.some((p) => p.result === "missing")) {
+        errors.push(`${plan.at}: ${fn} is not exported by ${plan.file}`);
+        continue;
+      }
+      const threw = answered.find((p) => typeof p.result === "object" && "threw" in p.result);
+      if (threw !== undefined && typeof threw.result === "object" && "threw" in threw.result) {
+        errors.push(`${step.file.where}: constraint ${step.constraint} threw (${threw.result.threw})`);
+        continue;
+      }
+      for (const { start, result } of answered) {
+        for (const violation of Array.isArray(result) ? (result as readonly Violation[]) : []) {
+          const row = start + violation.row;
+          errors.push(`${step.file.where} ${step.file.records[row]?.key ?? `row ${row}`}: breaks ${step.constraint}: ${violation.message}`);
+        }
+      }
     }
   }
 }
