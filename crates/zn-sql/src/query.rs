@@ -905,6 +905,11 @@ pub struct Reach {
     /// The roots' table, whose rows `roots` the walk's lock takes `FOR UPDATE` by `id`, with the
     /// rows below them it reaches (`render::lock_reach`, #741).
     pub root: Ident,
+    /// More tags the walk's lock takes besides the roots and every tag an edge leaves from: the
+    /// rows of a tag another transaction can still attach a row to that the delete removes
+    /// unwalked (a deleted model a `ref_many` link targets, whose link rows the database's cascade
+    /// removes). Each is an edge's `tag` (`render::lock_reach`, #741).
+    pub locked: Vec<i64>,
 }
 
 impl Reach {

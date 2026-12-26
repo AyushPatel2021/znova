@@ -567,6 +567,20 @@ impl Tx {
     pub(super) fn forget_parked(&self) {
         self.parked.store(0, Ordering::Relaxed);
     }
+
+    /// Counts a delete's walk run again on this transaction's lane ([`super::LaneStat::walk_redos`],
+    /// #741): the walk before read another tally than its lock.
+    pub fn walk_redone(&self) {
+        self.lane.counters().walk_redone();
+    }
+
+    /// Counts a delete refused on this transaction's lane ([`super::LaneStat::walk_refusals`]) and
+    /// answers its error: `ZN-S333` ([`DbError::Unsettled`]) after `tries` walks that never settled.
+    #[must_use]
+    pub fn walk_refused(&self, tries: u32) -> DbError {
+        self.lane.counters().walk_refused();
+        DbError::Unsettled { tries }
+    }
 }
 
 impl Drop for Tx {

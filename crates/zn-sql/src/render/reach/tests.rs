@@ -26,6 +26,7 @@ fn q() -> Reach {
             edge(1, "sales_note", "line", 2),
         ],
         root: id("sales_order"),
+        locked: vec![],
     }
 }
 
@@ -303,10 +304,12 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
         edges: vec![],
         ..q()
     };
+    // No edges is no walk: the declare refuses it, the lock takes the roots alone.
     assert_eq!(
-        lock_reach(&empty, 5),
+        declare_reach(&empty, 5),
         Err(RenderError::Empty("reach edges"))
     );
+    assert!(lock_reach(&empty, 5).is_ok());
     let unknown = Reach {
         edges: vec![edge(5, "a", "x", 6)],
         ..q()
@@ -315,6 +318,62 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
         lock_reach(&unknown, 5),
         Err(RenderError::UnknownAlias("reach tag 5".to_owned()))
     );
+    Ok(())
+}
+
+#[test]
+fn a_lock_takes_the_linked_tags_too_and_the_roots_alone_with_no_edges() -> Result<(), RenderError> {
+    // The notes below the lines are a leaf, but a link targets them: locked and counted.
+    let linked = Reach {
+        locked: vec![2],
+        ..q()
+    };
+    let s = lock_reach(&linked, 9)?;
+    assert!(
+        s.sql.ends_with(&format!(
+            "{} UNION ALL {} UNION ALL {}) AS \"zn$l\")",
+            locked("sales_order", 0, 9),
+            locked("sales_order_line", 1, 9),
+            locked("sales_note", 2, 9),
+        )),
+        "{}",
+        s.sql
+    );
+    // Its walk now goes down to the notes, as the declare's.
+    assert!(s.sql.contains("\"zn$t2\""), "{}", s.sql);
+    assert_eq!(locked_tags(&linked), BTreeSet::from([0, 1, 2]));
+    // The root among them changes nothing.
+    let root_too = Reach {
+        locked: vec![0],
+        ..q()
+    };
+    assert_eq!(lock_reach(&root_too, 9)?, lock_reach(&q(), 9)?);
+    // No edges: the roots alone, as the flat walk reads them.
+    let alone = Reach {
+        edges: vec![],
+        ..q()
+    };
+    assert_eq!(
+        lock_reach(&alone, 4)?.sql,
+        format!(
+            "WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (SELECT DISTINCT 0::int8, \
+             \"zn$r\".\"id\" FROM unnest($2::int8[]) AS \"zn$r\" (\"id\"){}{}) AS \"zn$l\")",
+            counts(4),
+            locked("sales_order", 0, 4),
+        )
+    );
+    // A locked tag no edge reaches is refused, with edges or without.
+    for edges in [q().edges, vec![]] {
+        let stray = Reach {
+            edges,
+            locked: vec![7],
+            ..q()
+        };
+        assert_eq!(
+            lock_reach(&stray, 4),
+            Err(RenderError::UnknownAlias("locked reach tag 7".to_owned()))
+        );
+    }
     Ok(())
 }
 

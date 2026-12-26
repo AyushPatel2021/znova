@@ -380,6 +380,11 @@ impl Leased {
     fn dropped(&self) {
         self.gate.counters.cut_dropped();
     }
+
+    /// The lane's counters, for what a transaction reports of itself (a delete walk's redo).
+    pub(crate) fn counters(&self) -> &Counters {
+        &self.gate.counters
+    }
 }
 
 /// A scanner leased for one range read. Dropped before [`Scan::done`] (the read was cancelled), it

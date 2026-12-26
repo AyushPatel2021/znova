@@ -93,6 +93,11 @@ pub struct LaneStat {
     /// stopped on this side), each replaced by a reopen (`docs/decisions.md` section 3 "Bytes and
     /// memory in flight").
     pub cut_drops: u64,
+    /// Delete walks run again because the walk before read another tally than its lock (#741,
+    /// docs/decisions.md 2.2 "Rows attached during a walk").
+    pub walk_redos: u64,
+    /// Deletes refused because no walk of `WALK_TRIES` settled (`ZN-S333`).
+    pub walk_refusals: u64,
 }
 
 /// Every lane's [`LaneStat`].
@@ -114,6 +119,8 @@ pub(crate) struct Counters {
     reopens: AtomicU64,
     in_flight: AtomicUsize,
     cut_drops: AtomicU64,
+    walk_redos: AtomicU64,
+    walk_refusals: AtomicU64,
 }
 
 impl Counters {
@@ -130,6 +137,8 @@ impl Counters {
             lock_timeouts: get(&self.lock_timeouts),
             reopens: get(&self.reopens),
             cut_drops: get(&self.cut_drops),
+            walk_redos: get(&self.walk_redos),
+            walk_refusals: get(&self.walk_refusals),
         }
     }
 
@@ -140,6 +149,16 @@ impl Counters {
     /// A scanner dropped in the middle of an answer.
     pub(crate) fn cut_dropped(&self) {
         self.cut_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A delete's walk run again ([`LaneStat::walk_redos`]).
+    pub(crate) fn walk_redone(&self) {
+        self.walk_redos.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A delete refused for a walk that never settled ([`LaneStat::walk_refusals`]).
+    pub(crate) fn walk_refused(&self) {
+        self.walk_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
     fn waited(&self, d: Duration) {
@@ -857,5 +876,25 @@ mod tests {
             ["point", "range", "write"]
         );
         assert_eq!(Lane::Range.to_string(), "scanner");
+    }
+
+    // ── a delete walk's redo and refusal | rows attached during a walk (#741) ──
+
+    #[test]
+    fn counters_count_walk_redos_and_refusals_apart() {
+        let c = Counters::default();
+        assert_eq!(
+            (
+                c.snapshot(1, 0, 1).walk_redos,
+                c.snapshot(1, 0, 1).walk_refusals
+            ),
+            (0, 0)
+        );
+        c.walk_redone();
+        c.walk_redone();
+        c.walk_refused();
+        let s = c.snapshot(1, 0, 1);
+        assert_eq!((s.walk_redos, s.walk_refusals), (2, 1));
+        assert_eq!((s.lock_timeouts, s.waits), (0, 0));
     }
 }

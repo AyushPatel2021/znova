@@ -458,20 +458,23 @@ impl ReachCursor {
     }
 }
 
-/// The tags a walk's lock takes and counts: the roots and every tag some edge leaves from (a row
-/// another transaction can attach rows below). A tag no edge leaves from (a row deleted with
-/// nothing below it, an emptied reference) is left alone: nothing hangs from it in the walk, and a
-/// row of it moving away only makes its owners due once more.
+/// The tags a walk's lock takes and counts: the roots, every tag some edge leaves from (a row
+/// another transaction can attach rows below) and the tags of [`Reach::locked`] (deleted rows a
+/// link can point at). Any other tag (a row deleted with nothing below it and no link to it, an
+/// emptied reference) is left alone: nothing hangs from it that the delete removes, and a row of it
+/// moving away only makes its owners due once more.
 fn locked_tags(q: &Reach) -> BTreeSet<i64> {
     let mut tags: BTreeSet<i64> = q.edges.iter().map(|e| e.from).collect();
     tags.insert(Reach::ROOT);
+    tags.extend(q.locked.iter().copied());
     tags
 }
 
 /// The walk's lock (docs/decisions.md 2.2 "Rows attached during a walk", #741): the walk over the
 /// edges into the tags it locks ([`locked_tags`]), materialized, and, when it holds at most `cap`
 /// rows (the pool's `lock_cap`, `ZN_LOCK_CAP`), each of its rows locked `FOR UPDATE` in id order,
-/// the roots in [`Reach::root`] and one locked read per tag; answers how many rows that walk read
+/// the roots in [`Reach::root`] and one locked read per tag in the edges' order (breadth first
+/// from the roots, as the plan's walk finds them); answers how many rows that walk read
 /// (counted up to `cap + 1`, so a walk past the cap is never read whole here), their mark
 /// ([`Tally`], zero past the cap) and how many rows it locked (none past the cap). Sent before
 /// [`declare_reach`] in its round trip: under `READ COMMITTED` the declare takes its snapshot
@@ -480,7 +483,9 @@ fn locked_tags(q: &Reach) -> BTreeSet<i64> {
 /// KEY SHARE` on the row it hangs from, which `FOR UPDATE` holds off), as does a move of a locked
 /// row. The walk the cursor reads then counts the same rows under those tags unless one changed
 /// while the lock ran ([`ReachCursor::counted`]). Past the cap the gate (`"n" <= cap`, a constant
-/// for the planner) stops the mark and the locked reads before they read a row.
+/// for the planner) stops the mark and the locked reads before they read a row. With no edges
+/// the walk is the roots alone ([`Tx::lock_reach`]: a delete with nothing below it whose model a
+/// link targets).
 ///
 /// ```text
 /// WITH "zn$w" ("tag", "id") AS MATERIALIZED (<the walk over the locked tags>),
@@ -498,15 +503,26 @@ fn locked_tags(q: &Reach) -> BTreeSet<i64> {
 /// ```
 ///
 /// # Errors
-/// As [`declare_reach`].
+/// As [`declare_reach`], except that no edges is a lock of the roots alone; `ZN-S309` a tag of
+/// [`Reach::locked`] no edge reaches.
 pub fn lock_reach(q: &Reach, cap: u32) -> Result<Statement, RenderError> {
     lock(q, false, cap)
 }
 
 /// The text of [`lock_reach`], the recursive form forced when `force_recursive`.
 fn lock(q: &Reach, force_recursive: bool, cap: u32) -> Result<Statement, RenderError> {
-    // The whole walk's checks first, so the lock refuses what the declare refuses.
-    walk(q, force_recursive)?;
+    // The whole walk's checks first, so the lock refuses what the declare refuses; a delete with no
+    // edges locks its roots alone (no walk, no declare).
+    if !q.edges.is_empty() {
+        walk(q, force_recursive)?;
+    }
+    if let Some(t) = q
+        .locked
+        .iter()
+        .find(|t| **t != Reach::ROOT && !q.edges.iter().any(|e| e.tag == **t))
+    {
+        return Err(RenderError::UnknownAlias(format!("locked reach tag {t}")));
+    }
     let tags = locked_tags(q);
     let inner = Reach {
         edges: q
@@ -662,6 +678,25 @@ fn finish(a: &mut u32, b: &mut u32, c: &mut u32) {
     *b = b.wrapping_sub(a.rotate_left(14));
     *c ^= *b;
     *c = c.wrapping_sub(b.rotate_left(24));
+}
+
+// ── the roots locked alone | link rows attached during a delete (#741) ──
+
+impl Tx {
+    /// Runs [`lock_reach`] alone, for a delete with no edges whose model a `ref_many` link targets:
+    /// the roots locked `FOR UPDATE` (within the pool's lock cap), so a link row another transaction
+    /// adds to one of them waits for this transaction rather than being removed by the cascade
+    /// unnoted. One statement and round trip; nothing to compare after it, since the roots are
+    /// given and nothing is walked below them.
+    ///
+    /// # Errors
+    /// As [`Tx::select`]; as [`lock_reach`]; `ZN-S322` an answer that is not one row of three
+    /// numbers.
+    pub async fn lock_reach(&self, q: &Reach) -> Result<(), DbError> {
+        let cap = self.lock_cap();
+        let rows = self.rows(q.tenant, lock(q, false, cap)).await?;
+        reached(&rows, cap).map(drop)
+    }
 }
 
 #[cfg(test)]

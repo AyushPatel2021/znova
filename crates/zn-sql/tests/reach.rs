@@ -8,10 +8,11 @@
 //! a savepoint's rollback closed the one before, and a walk parked before that rollback is
 //! forgotten, not closed again. The recursive form forced on a tree or a diamond reaches the same
 //! rows as the level form. A declare the database refuses fails the transaction, which still rolls
-//! back. Every reached row is locked before the walk is declared (#741): a row another transaction
-//! attaches below the walk afterwards waits and is refused, so what the walk notes is what the
-//! delete removes; one attached while the lock waits shows in the lock's count, and the next walk
-//! settles.
+//! back. Before the walk is declared its lock takes the roots, every row something hangs from and
+//! every row of a tag a link can point at (#741): a row another transaction attaches below the walk
+//! afterwards waits and is refused, so what the walk notes is what the delete removes; one attached
+//! while the lock waits shows in the lock's count, and the next walk settles (or, grown past the
+//! lock cap, is read unlocked); a delete with no edges locks its roots alone.
 mod common;
 
 use std::collections::BTreeSet;
@@ -85,6 +86,7 @@ fn reach() -> Reach {
             edge(1, "walk_d", "b_id", 3),
         ],
         root: id("walk_a"),
+        locked: vec![],
     }
 }
 
@@ -525,6 +527,7 @@ fn race() -> Reach {
             edge(2, "race_d", "c_id", 3),
         ],
         root: id("race_a"),
+        locked: vec![],
     }
 }
 
@@ -948,5 +951,128 @@ async fn past_the_cap_a_row_attached_after_the_walk_goes_unnoted_the_gap_left_fo
         removed.difference(&noted).copied().collect::<Vec<_>>(),
         [(2, 101)]
     );
+    Ok(())
+}
+
+/// Whether `client` (the owner) can lock row `id` of `table` (tenant 1) at once.
+async fn row_free(client: &tokio_postgres::Client, table: &str, id: i64) -> Result<bool> {
+    let took = client
+        .batch_execute(&format!(
+            "BEGIN; SELECT 1 FROM {table} WHERE tenant_id = 1 AND id = {id} FOR UPDATE NOWAIT"
+        ))
+        .await;
+    client.batch_execute("ROLLBACK").await?;
+    match took {
+        Ok(()) => Ok(true),
+        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) => {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[tokio::test]
+async fn a_tag_a_link_targets_is_locked_and_counted_and_roots_alone_lock_with_no_edges() -> Result {
+    let t = TestDb::new("sql", &RACE.replace("{policy}", zn_sql::TENANT_POLICY_EXPR)).await?;
+    let (owner, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    let owner_conn = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    // Without the emptied references, grandchild 100 is a leaf of the walk: left unlocked, unless a
+    // link targets its tag.
+    for (locked, held) in [(vec![], false), (vec![2], true)] {
+        let tx = t.db().begin(TenantId(1)).await?;
+        let q = Reach {
+            locked: locked.clone(),
+            edges: race().edges.into_iter().take(2).collect(),
+            ..race()
+        };
+        let (walk, rows) = tx.declare_reach(&q, 100).await?;
+        assert_eq!(
+            walk.reached().map(|r| r.rows),
+            Some(if held { 3 } else { 2 }),
+            "locked {locked:?}"
+        );
+        assert!(walk.settled(walk.counted(&rows)), "locked {locked:?}");
+        assert_eq!(row_free(&owner, "race_c", 100).await?, !held, "{locked:?}");
+        assert!(!row_free(&owner, "race_b", 10).await?);
+        tx.close_reach(walk).await?;
+        tx.rollback().await?;
+    }
+    // No edges: the roots alone, one statement in one round trip.
+    let tx = t.db().begin(TenantId(1)).await?;
+    let alone = Reach {
+        edges: vec![],
+        ..race()
+    };
+    let (locked, counts) = zn_sql::meter::measure(tx.lock_reach(&alone)).await;
+    locked?;
+    assert_eq!((counts.statements, counts.round_trips), (1, 1), "{counts}");
+    assert!(!row_free(&owner, "race_a", 1).await?);
+    assert!(row_free(&owner, "race_a", 2).await?);
+    tx.rollback().await?;
+    // Past the cap, nothing.
+    let mut config = zn_sql::DbConfig::requests(t.app_url());
+    config.lock_cap = 1;
+    let db = zn_sql::Db::connect(&config).await?;
+    let tx = db.begin(TenantId(1)).await?;
+    tx.lock_reach(&Reach {
+        roots: vec![1, 2],
+        ..alone
+    })
+    .await?;
+    assert!(row_free(&owner, "race_a", 1).await?);
+    tx.rollback().await?;
+    drop(owner);
+    owner_conn.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_redo_grown_past_the_cap_by_the_rows_attached_meanwhile_is_read_unlocked() -> Result {
+    // The lock's tags hold three rows (root 1, child 10, grandchild 100) at a cap of three: the
+    // first walk is locked and checked. A grandchild attached while its lock waits makes the walk
+    // after it four rows: the redo's lock is past the cap, takes nothing and compares nothing, and
+    // the walk settles unchecked (docs/decisions.md 2.2 "Rows attached during a walk", the gap
+    // handed to deletes too big for one request).
+    let t = TestDb::new("sql", &RACE.replace("{policy}", zn_sql::TENANT_POLICY_EXPR)).await?;
+    let (t2, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    let t2_conn = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    t2.batch_execute("BEGIN; INSERT INTO race_c VALUES (1, 101, 10)")
+        .await?;
+    let (watcher, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    let watcher_conn = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut config = zn_sql::DbConfig::requests(t.app_url());
+    config.lock_cap = 3;
+    let db = zn_sql::Db::connect(&config).await?;
+    let tx = db.begin(TenantId(1)).await?;
+    let q = race();
+    let (walked, committed) = tokio::join!(tx.declare_reach(&q, 100), async {
+        lock_waits(&watcher).await?;
+        t2.batch_execute("COMMIT").await?;
+        Ok::<(), Box<dyn Error>>(())
+    });
+    committed?;
+    let (walk, rows) = walked?;
+    assert_eq!(walk.reached().map(|r| r.rows), Some(3));
+    assert!(
+        !walk.settled(walk.counted(&rows)),
+        "the first walk met the attach"
+    );
+    tx.park_reach(walk).await?;
+    let (again, rows) = tx.declare_reach(&race(), 100).await?;
+    assert_eq!(again.reached(), None, "four rows to lock, past the cap");
+    assert!(again.settled(again.counted(&rows)));
+    assert!(rows.contains(&(2, 101)));
+    tx.close_reach(again).await?;
+    tx.rollback().await?;
+    drop(t2);
+    drop(watcher);
+    t2_conn.await?;
+    watcher_conn.await?;
     Ok(())
 }

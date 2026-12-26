@@ -254,13 +254,16 @@ impl<'a> Effects<'a> {
     /// walk's declare, so a write set of many deletes keeps at most one finished walk open and pays
     /// no round trip to close it.
     ///
-    /// The declare's round trip first locks the roots and every row something can hang from
-    /// ([`zn_sql::render::lock_reach`]), up to the pool's lock cap, so a row another transaction
-    /// attaches below the delete is either in the walk or waits for this transaction (#741). A walk
-    /// whose tally (count and mark) differs from its lock's met a concurrent change while the lock
-    /// ran, and is walked again (a row noted twice is noted once), at most [`WALK_TRIES`] times. A
-    /// walk past the cap is locked and checked by no one: read once, as before (the gap handed to
-    /// deletes too big for one request).
+    /// The declare's round trip first locks the roots, every row something can hang from and every
+    /// deleted row a `ref_many` link can point at ([`zn_sql::render::lock_reach`]), up to the
+    /// pool's lock cap, so a row or link row another transaction attaches below the delete is
+    /// either in the walk or waits for this transaction (#741); a delete with no edges locks its
+    /// roots alone when a link targets its model. A walk whose tally (count and mark) differs from
+    /// its lock's met a concurrent change while the lock ran, and is walked again (a row noted
+    /// twice is noted once; counted in [`zn_sql::LaneStat::walk_redos`]), at most [`WALK_TRIES`]
+    /// times. A walk past the cap, the first or a redo grown past it by the rows attached
+    /// meanwhile, is locked and checked by no one: read once, as before (the gap handed to deletes
+    /// too big for one request).
     ///
     /// # Errors
     /// Database errors; `ZN-S333` ([`zn_sql::DbError::Unsettled`]) when no walk of [`WALK_TRIES`]
@@ -270,18 +273,27 @@ impl<'a> Effects<'a> {
             return Ok(());
         }
         let (edges, meanings) = reach_edges(self.plan, model)?;
-        if edges.is_empty() {
-            return self.note(model, ids, &Change::Deleted).await;
-        }
         let tenant = self.tx.tenant();
         let reach = Reach {
             tenant,
             roots: ids.to_vec(),
+            locked: linked_tags(self.plan, &meanings)?,
             edges,
             root: model_of(self.registry, model)?.table.clone(),
         };
+        if reach.edges.is_empty() {
+            // Nothing below the roots; a link row added to one would still go with it unnoted,
+            // so the roots of a model a link targets are locked first (#741).
+            if self.plan.linked(model) {
+                self.tx
+                    .lock_reach(&reach)
+                    .await
+                    .map_err(LogicFault::db("locking a delete"))?;
+            }
+            return self.note(model, ids, &Change::Deleted).await;
+        }
         let page = self.reach_page.max(1);
-        for _ in 0..WALK_TRIES {
+        for attempt in 1..=WALK_TRIES {
             let (cursor, mut rows) = self
                 .tx
                 .declare_reach(&reach, page)
@@ -308,10 +320,13 @@ impl<'a> Effects<'a> {
             if settled {
                 return Ok(());
             }
+            if attempt < WALK_TRIES {
+                self.tx.walk_redone();
+            }
         }
         Err(LogicFault::Db {
             step: "walking a delete".to_owned(),
-            error: zn_sql::DbError::Unsettled { tries: WALK_TRIES },
+            error: self.tx.walk_refused(WALK_TRIES),
         })
     }
 
@@ -918,6 +933,21 @@ fn next_tag(meanings: &[Meaning]) -> Result<i64, LogicFault> {
     tag_number(meanings.len().saturating_sub(1))
 }
 
+/// The tags of a walk's deleted models a `ref_many` link targets, past the roots (which are always
+/// locked): their rows' link rows go with them by the database's cascade, so the walk's lock takes
+/// them too ([`Reach::locked`], #741).
+fn linked_tags(plan: &Plan, meanings: &[Meaning]) -> Result<Vec<i64>, LogicFault> {
+    let mut tags = Vec::new();
+    for (i, meaning) in meanings.iter().enumerate().skip(1) {
+        if let Meaning::Deleted(m) = meaning
+            && plan.linked(*m)
+        {
+            tags.push(tag_number(i)?);
+        }
+    }
+    Ok(tags)
+}
+
 // ── Computed references to records being deleted | docs/decisions.md 2.2 "Deletes too big for one request" ──
 
 impl Effects<'_> {
@@ -1317,7 +1347,9 @@ mod tests {
             model(4, "mark", vec![to("line", "line", "set_null")]),
             model(5, "hold", vec![to("head", "head", "restrict")]),
             model(6, "tag", vec![json!({"name": "heads", "label": "Heads", "help": "Links",
-                                        "type": {"kind": "ref_many", "target": "walk:head"}})]),
+                                        "type": {"kind": "ref_many", "target": "walk:head"}}),
+                                 json!({"name": "parts", "label": "Parts", "help": "Links",
+                                        "type": {"kind": "ref_many", "target": "walk:part"}})]),
             model(7, "other", vec![]),
         ]});
         let manifest: zn_engine::manifest::Manifest =
@@ -1397,6 +1429,42 @@ mod tests {
             let (edges, meanings) = reach_edges(&Plan::new(&reg), walk_model(&reg, name))?;
             assert!(edges.is_empty(), "{name}");
             assert_eq!(meanings, vec![Meaning::Deleted(walk_model(&reg, name))]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_walk_locks_the_deleted_models_a_link_targets_past_the_roots() -> Result<(), LogicFault> {
+        let reg = walk_registry();
+        let plan = Plan::new(&reg);
+        // Links target heads and parts: a head's delete locks the parts it reaches (the head, the
+        // root, is locked anyway), a line's too; nothing else is linked.
+        for (root, linked) in [
+            ("head", vec!["part"]),
+            ("line", vec!["part"]),
+            ("mark", vec![]),
+        ] {
+            let (_, meanings) = reach_edges(&plan, walk_model(&reg, root))?;
+            let tags = linked_tags(&plan, &meanings)?;
+            let names: Vec<&str> = tags
+                .iter()
+                .map(
+                    |t| match usize::try_from(*t).ok().and_then(|i| meanings.get(i)) {
+                        Some(Meaning::Deleted(m)) => reg.get(*m).map_or("?", |m| m.id.as_str()),
+                        _ => "?",
+                    },
+                )
+                .map(|id| id.trim_start_matches("walk:"))
+                .collect();
+            assert_eq!(names, linked, "{root}");
+        }
+        for (model, linked) in [
+            ("head", true),
+            ("part", true),
+            ("line", false),
+            ("tag", false),
+        ] {
+            assert_eq!(plan.linked(walk_model(&reg, model)), linked, "{model}");
         }
         Ok(())
     }
