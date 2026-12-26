@@ -19,7 +19,8 @@ file, outside every bracket, read on the text with comments, strings and templat
 `blank_ts`). A file that makes top-level tests in a loop or a helper states the count it expects on a line of
 its own, `// tests: N`, which replaces the literal count: only a real comment counts, never the same text inside a
 template or a string, and a stated count equal to the literal count is refused, so the line is there only when
-it is needed (#761); two such lines are refused too. A tracked test file
+it is needed (#761); two such lines are refused too, and so is a real comment that reads like one but is not exactly
+`// tests: N` on a line of its own (indented, other spacing, a trailing space: `//`, spaces, `tests`, spaces, `:`; #764). A tracked test file
 missing from the report reports none. Blind spots of the literal count: a top-level `function test(...)` helper
 counts its own declaration as a test; `if (cond) test(...)` counts though it may not run; and a test called
 through an aliased import (`import { test as check }`) is not counted. Each shows up as a difference, so such a
@@ -45,6 +46,8 @@ from check_repo import blank_ts  # noqa: E402  (beside this file, not an install
 # A literal test call: the name, not after `.` or another name character (`t.test(` is a subtest).
 # A stated count, for a file that makes top-level tests in a loop or a helper: a line of its own.
 COUNT_LINE = re.compile(r"^// tests: (\d+)$", re.M)
+# What reads like a count line: a near miss of COUNT_LINE (indented, other spacing, a trailing space) is refused.
+COUNT_LOOSE = re.compile(r"^(\s*)//\s*tests\s*:", re.M)
 GAP = "top-level tests, the report holds"
 GAP_HINT = ("(a test's report never reached the runner, or the file makes tests in a loop or a helper: state the "
             "count on a line `// tests: N`)")
@@ -123,7 +126,18 @@ def self_test() -> None:
               "// test(\"commented\")\nconst text = `\ntest(\"in a template\")\n`;\nconst s = \"test(1)\";\n"
               "await test (\"f\", async () => {});\nlatest(1); contest(2); it.todo(\"g\"); runner.test(\"h\");\n")
     assert declared(source) == 5, declared(source)
-    assert declared(source + "// tests: 9\n") == 9 and declared("  // tests: 9\ntest(1);\n") == 1
+    assert declared(source + "// tests: 9\n") == 9
+    # A near miss of the count line is refused, never ignored (#764); prose that only starts with "tests" passes.
+    for near in ("  // tests: 9\n", "//tests: 9\n", "// tests:9\n", "// tests: 9 \n",
+                 "//  tests : 9\n", "\t// tests: nine\n"):
+        try:
+            declared(f"test(1);\n{near}")
+        except ValueError as error:
+            assert "line 2 reads like a stated count: write it as `// tests: N` on a line of its own" in str(error), error
+        else:
+            raise AssertionError(f"accepted the near miss {near!r}")
+    assert declared("// tests cover the loop\ntest(1);\n") == 1
+    assert declared("const t = `\n  // tests: 9\n`;\ntest(1);\n") == 1
     try:
         declared("// tests: 1\n// tests: 2\n")
     except ValueError as error:
@@ -201,6 +215,11 @@ def declared(text: str) -> int:
     # A real comment only: the same text inside a template or a string is not one (#761).
     starts = {start for start, _ in comments}
     stated = [m.group(1) for m in COUNT_LINE.finditer(text) if m.start() in starts]
+    exact = {m.start() for m in COUNT_LINE.finditer(text)}
+    for m in COUNT_LOOSE.finditer(text):
+        if m.end(1) in starts and m.start() not in exact:
+            line = text.count("\n", 0, m.start()) + 1
+            raise ValueError(f"line {line} reads like a stated count: write it as `// tests: N` on a line of its own")
     if len(stated) > 1:
         raise ValueError("a test file has two `// tests: N` lines")
     depth, depths = 0, []
