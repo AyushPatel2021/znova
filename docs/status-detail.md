@@ -1681,7 +1681,8 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   `zn_cascade_tenants`, the check pass's scratch table `zn_cascade_value`, `zn_cascade.ahead` and `queue_job`);
   the edge key, the phase key and the foreign key action read on the migrator (tests in
   `crates/zn-sql/tests/across.rs`); the install's wait in both halves (`crates/zn-install/src/cascade.rs`,
-  `ZN-M096`, `ZN_INSTALL_CASCADE_WAIT_MS`, `ZN-M102`, `zn migrate --cascade-wait-ms`). Left: the start, the job, the
+  `ZN-M096`, `ZN_INSTALL_CASCADE_WAIT_MS`, `ZN-M102`, `zn migrate --cascade-wait-ms`; tests in
+  `crates/zn-install/tests/cascade_hold.rs`). Left: the start, the job, the
   jobs route and the settings (part 3), the trash and purge on the same walk (part 4), and the install wait
   (`ZN-M096`, with the job that starts deletes). Prerequisite of part 3: no job starts until the install
   executor's recompute pages and a shipped load's own recomputes check computed references against records

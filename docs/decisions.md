@@ -9439,6 +9439,71 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     matters and stays. Well inside the 8 minute budget. With a cache hit (the first
     later pull request, #545's run): the job takes 1 min 28 s, the gate itself 71 s.
 
+- **The install waits for delete jobs (lead, 2026-12-26; deletes too big for one request, part 3a; CLAUDE.md
+  rules 17, 18, 19).** A delete job too big for one request (section 2.2) walks the references into the tables it
+  deletes from as Postgres held them when it started. A foreign key added into such a table while the job runs
+  (a new reference, a new link table's key, an action changed with `replace`) makes rows referenceable that no
+  check of the job guards: a `cascade` key would delete unknown rows in the same statement, a `set null` key empty
+  references without a version bump. And a job checking or deleting records relies on computed values a
+  tenant's data step may change. So the install waits, in both halves (`zn_install::cascade`).
+  - *The schema half.* The trigger is an expand step `AddForeignKey` whose `ref_table` the installed release has,
+    which Postgres does not hold as planned (absent; with `replace`, absent or of another `confdeltype`;
+    `Migrator::fk_action`). A new table pointing at a new table, a drop, and a resumed run whose keys are in place
+    trigger nothing. The tables waited for are the root models whose reach holds a trigger's table (the model
+    itself and every model a chain of `cascade` references from it leads to), from the installed release's
+    registry, plus every installed table no model of it holds (retired but kept). Where: in `apply::schema` after
+    `ZN-M091` and the pending release's contract (which only drops) and before the release is recorded, so a
+    refusal records nothing and a resumed release is checked too. The pre-check lists the tenants
+    (`zn_cascade_tenants`, section 7.1 "Delete jobs listed across tenants"); none: go on without the key. Some:
+    the breaker (below), then the drain: the edge key `zn_sql::cascade::EDGE_LOCK` taken exclusive (session level,
+    try form, polled 50 ms doubling to 1 s, jittered) and held while the listing is polled, so every new start is
+    refused at its first statement (`Tx::edge_guard`, `ZNV01` through `zn_guard`, a try, never a wait; 3b's start
+    sends it) while live jobs go on. Once none is left the key is released (the steps before the first trigger may
+    be long index builds), taken again right before the first trigger step, the listing read once more (its
+    snapshot comes after every start that held the key ended; jobs started meanwhile are drained in phase), and
+    released right after the last trigger step commits; a failed step, a refusal and the connection's end release
+    it too, and a release that finds the key not held is `ZN-M079`. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
+    to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`) the key is released and the run
+    refuses with `ZN-M096`: the tenant ids (the first ten, then how many more), the constraint names and whether
+    the phase ran in part.
+  - *The breaker.* The worker never moves a held tenant's jobs, so they could never end. The held tenants among the
+    listed ones (`Db::held_pages`, keep = listed) have their jobs of the tables waited for that deleted nothing yet
+    (`walking`, `fencing`, `checking`) refused with code `ZN-M096` in one conditional statement each
+    (`Tx::refuse_jobs`; the worker's own move is conditional too, so exactly one wins). Listed again: a held tenant
+    still listed has a job past its point of no return (`deleting` or `blocked`), which cannot move while it is
+    held, so the run refuses at once (no point draining for 15 minutes) and names it.
+  - *The data half.* Before a tenant's data step the run holds the tenant's phase key
+    (`hashtextextended('zn_cascade:' || tenant, 0)`) shared, session level, on the migrator's connection (a job
+    entering the phase that relies on computed values takes it exclusive for a moment), then reads its jobs. A
+    tenant with a job in `checking`, `deleting` or `blocked` waits for it by the same rule (the key released
+    between two reads); `ZN-M096` past the wait names it, with nothing of the tenant changed. **A held tenant never
+    waits:** its jobs in `deleting` or `blocked` stay and resume after the move (it is a stated case: the run
+    succeeds, then the job finishes), its `checking` jobs are refused (their check pass read data the step
+    changes), and `walking` and `fencing` jobs wait and check the moved data (refusing them would fail deletes for
+    nothing). The key is released once the tenant's release or hold row is written, on every path. What a tenant
+    keeps does not change, so `SYNC_VERSION` stays (`cascade.rs` is in `sync::SOURCES`).
+  - *Round trips* (rule 17). A plan with no `AddForeignKey` into an installed table: 0 statements more; each such
+    key costs its presence read (one statement). With triggers and no live job: the listing at the pre-check, then
+    the try, the listing and the unlock: 4 statements in 4 round trips (two connections). Draining: one try, one
+    listing per poll, one unlock. The breaker: one held listing per 10,000 held tenants and one statement (and its
+    transaction) per held tenant listed. **The data half: +3 statements per tenant** (the try on the owner
+    connection, one select that sets the tenant itself, the unlock), 0 per page or record; a tenant that waits adds
+    one read and one try and unlock per poll, a held tenant with a `checking` job one refusal. The per-tenant budget
+    of a run (`tests/skip.rs`, `PER_TENANT`) rose from 18 statements in 14 round trips to 21 in 17, and the held
+    tenant run of `tests/release.rs` from 55 in 47 to 58 in 50, for this reason. The data half's +3 is measured
+    by those two tests; the schema half's counts follow from its code (one statement per call above) and no
+    route or install test pins them yet.
+  - *Tests* (zn-install `tests/cascade_hold.rs`; the keys in zn-sql `tests/across.rs`): every live state holds and
+    `ZN-M096` names the tenant and the key with nothing recorded; a job of a root that cannot reach the table, a
+    finished or refused job and a plan without such a key hold nothing; the breaker refuses a held tenant's job
+    that deleted nothing and stops the run at once for one past that point; the drain holds the edge key, a start
+    meanwhile is refused with `ZNV01`, and the run ends when the job does; no edge key is left after success or a
+    refusal; the data half waits for `checking`, `deleting` and `blocked`, never for a held tenant, whose
+    `checking` job is refused; a session holding the phase key keeps the step out until the wait ends, with no lock
+    error and no hang.
+  - *Not built here:* the comparison of a job's edges with `pg_constraint` (its start and the worker's adoption)
+    needs a new condition of the query model and comes with them in part 3b.
+
 ## 6. AI
 
 - Development: `zn check --json` reports every finding with code, file, line, fix and doc link; `zn mcp`
@@ -9583,7 +9648,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   tenant ids and counts across tenants. This is a documented exception to rule 8, and each function is
   tested. The set: `zn_due_tenants` (tenants with a ready job or a schedule due), `zn_queue_depth`
   (capped counts only), `zn_held_tenants` (held tenants with the number of their hold's code, added
-  2026-12-18 below) and `zn_change_tenants` (tenants with new change rows); adding one is a decision
+  2026-12-18 below), `zn_change_tenants` (tenants with new change rows) and `zn_cascade_tenants`
+  (tenants with a live delete job, added 2026-12-26 below); adding one is a decision
   recorded here. Each is created by a framework migration through a typed `DdlOp::Function` with its body
   a constant in zn-sql (rule 7), `SET search_path` fixed, `EXECUTE` revoked from `PUBLIC` and granted to
   the application role only, and is owned by a dedicated `NOLOGIN` role (`zn_across` by default; never
@@ -11215,6 +11281,30 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   rollout test reads `newer` from a real ledger row, and refuses the same marked objects on a steady schema;
   zn-sql `tests/control.rs` refuses a marked definer the role owns and a marked definer in `pg_catalog`, and
   answers `newer` on a missing ledger, a known one and one with an extra id.
+- **Delete jobs listed across tenants (lead, 2026-12-26; deletes too big for one request, part 3a; CLAUDE.md
+  rules 8, 17, 18, 19).** The install must find every tenant with a live delete job before it changes the foreign
+  keys into a table such a job may delete from (section 5 "The install waits for delete jobs"). A fourth reviewed
+  definer, `zn_cascade_tenants(models text[], after int8, "limit" int4) RETURNS TABLE (tenant_id int8)`, in the
+  shape of `zn_held_tenants`: owned by the across role, which holds column `SELECT` on `zn_cascade (tenant_id,
+  model, state)` only (never the job's cursor, starter, code or edges) and one policy; `EXECUTE` to the
+  application role only; **tenant ids only**. Its body (`zn_sql::across::CASCADE_TENANTS_BODY`) is a loose
+  index scan over the partial index `zn_cascade__live__ix (tenant_id, model) WHERE state IN (walking, fencing,
+  checking, deleting, blocked)`: one descent per listed tenant whatever its number of jobs, `model = ANY($1)` an
+  index condition on the second column, done and refused jobs outside the index, at most
+  `least(greatest($3, 1), 10000)` tenants. `ddl::DEFINERS` grows to four, with the typed argument
+  `SqlType::TextArray` (the one array type of a reviewed signature); the start check `ZN-H497` and the catalog
+  test cover it like the others (re-owned, `SECURITY INVOKER`, another search path, an old signature).
+  `Db::cascade_tenants(models, after, limit)` refuses a limit outside 1 to 10,000 or more than 1,000 tables with
+  `ZN-S390` before anything is sent, and lists nothing for no table at no cost; `Db::cascade_pages` is the one
+  pager `Db::held_pages` uses too (generalised, not copied). Migration `sql-0012-cascade-tenants` (risk R0)
+  holds the definer, the check pass's scratch table `zn_cascade_value` (3b writes it) and the columns
+  `zn_cascade.ahead` and `queue_job` (nullable), in the server's lists after the held listing (the definer binds
+  `zn_cascade` when created). *Round trips:* one statement whatever the number of tenants while fewer than
+  10,000 have a live job of the tables named, one more per further 10,000 (measured with 7 and 10,004 tenants
+  beside 50,000 finished jobs, by the live index, never a sequential scan). *Tests* (zn-sql `tests/across.rs`):
+  the catalog, the columns granted, tenant ids only (`model`, `state`, `cursor`, `starter` are not columns of
+  the answer), the application role reads no other tenant's job, another role is refused, the limit clamped in
+  the body, the bounds refused before anything is sent, keyset pages.
 
 ### 7.2 Egress (batch D)
 
