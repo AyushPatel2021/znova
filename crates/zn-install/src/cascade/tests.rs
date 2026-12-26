@@ -230,3 +230,78 @@ async fn a_step_that_fails_after_the_take_releases_the_edge_key() -> TestResult 
     assert!(m.unlock_edge().await?);
     Ok(())
 }
+
+// ── the phase key after each path of the data step | review of #768 ──
+
+/// Whether no session holds `tenant`'s phase key now: the owner's exclusive try, released at
+/// once.
+async fn phase_free(
+    owner: &zn_sql::admin::Admin,
+    tenant: i64,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let key = format!("hashtextextended('zn_cascade:' || {tenant}::text, 0)");
+    let tried = owner
+        .script(&format!(
+            "DO $$ BEGIN IF pg_try_advisory_lock({key}) THEN PERFORM pg_advisory_unlock({key}); \
+             ELSE RAISE EXCEPTION 'zn phase key held'; END IF; END $$"
+        ))
+        .await;
+    match tried {
+        Ok(()) => Ok(true),
+        Err(e) if e.to_string().contains("zn phase key held") => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// A delete job of `tenant` in `state`, as a start writes it.
+async fn job(owner: &zn_sql::admin::Admin, tenant: i64, state: &str) -> TestResult {
+    owner
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{tenant}', false); \
+             INSERT INTO zn_cascade (tenant_id, model, state, edges) \
+             VALUES ({tenant}, 'zt_head', '{state}', decode(repeat('ab', 32), 'hex'))"
+        ))
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_phase_key_is_free_after_a_moved_a_held_a_passed_over_and_a_failed_tenant() -> TestResult
+{
+    use zn_sql::query::TenantId;
+    let (t, m, _probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let mut waits = super::CascadeWaits::default();
+    // Moved: no job, so the key is held through the step and free after the leave.
+    assert!(super::try_enter(&m, t.db(), TenantId(1), false, &mut waits).await?);
+    assert!(!phase_free(&owner, 1).await?, "held through the step");
+    super::leave(&m, TenantId(1)).await?;
+    assert!(phase_free(&owner, 1).await?, "free after a moved tenant");
+    // Passed over: a job deleting the tenant's records, so the try leaves at once.
+    job(&owner, 2, "deleting").await?;
+    assert!(!super::try_enter(&m, t.db(), TenantId(2), false, &mut waits).await?);
+    assert!(
+        phase_free(&owner, 2).await?,
+        "free after a passed-over tenant"
+    );
+    assert_eq!(waits, super::CascadeWaits::default());
+    // Held: its checking job is refused, the tenant enters and is free after the leave.
+    job(&owner, 3, "checking").await?;
+    assert!(super::try_enter(&m, t.db(), TenantId(3), true, &mut waits).await?);
+    assert_eq!(
+        waits.refused, 1,
+        "the held tenant's checking job is refused"
+    );
+    assert!(!phase_free(&owner, 3).await?);
+    super::leave(&m, TenantId(3)).await?;
+    assert!(phase_free(&owner, 3).await?, "free after a held tenant");
+    // A step that failed: the quiet leave frees the key; a second leave finds nothing held.
+    assert!(super::try_enter(&m, t.db(), TenantId(4), false, &mut waits).await?);
+    super::leave_quietly(&m, TenantId(4)).await;
+    assert!(phase_free(&owner, 4).await?, "free after a failed step");
+    assert!(
+        super::leave(&m, TenantId(4)).await.is_err(),
+        "nothing left to release"
+    );
+    Ok(())
+}
