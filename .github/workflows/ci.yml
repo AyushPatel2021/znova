@@ -591,6 +591,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
+          # The key names the bench profile ("nolto"): rename it when [profile.bench] changes (decisions 8).
           key: cargo-perf-nolto-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           # A pull request may start from an older entry of the same toolchain; main restores an exact hit
           # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).

@@ -24311,8 +24311,12 @@ measurement asks for one).
   warm gain is measured on main after the merge, on the second run (the first saves the cache). The counts
   move with the profile (`zn-obs/render` -2.9 %, `zn-obs/request` +10.1 %, `zn-runtime/pool_call` +7.0 %,
   `zn-server/layer` +8.5 %, `zn-server/listener` +11.9 %, `zn-server/line` -2.8 %, the others within
-  0.5 %; heap blocks unchanged), and `tools/bench-baselines.json` holds the mean of the two runs. Noise
-  between the two runs: at most 0.6 % (`zn-server/host`), 0.44 % for `layer`, well inside the gate's 2 %.
+  0.6 %; heap blocks unchanged), and `tools/bench-baselines.json` holds the mean of the two runs. Noise
+  between the two runs: at most 0.6 % (`zn-server/host`), 0.44 % for `layer`, well inside the gate's 2 %. That is noise for the same source: with 16 units and no LTO an
+  unrelated edit can move code between units and change what is inlined, and the counts no longer show
+  the release binary's inlining across crates. When the gate moves with no change to a benched path,
+  re-measure through `bench-measure.yml`, and revisit `codegen-units` if that recurs. The cache key holds
+  no profile, so a later `[profile.bench]` change renames it again.
 
 ## 9. Repository
 
