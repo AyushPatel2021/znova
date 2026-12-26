@@ -10,7 +10,10 @@
 Every bench is a `[[bench]] harness = false` binary of a workspace crate that runs its workload as many
 times as its first argument says. Each runs under `valgrind --tool=cachegrind --cache-sim=no` and
 `valgrind --tool=dhat` with 0 iterations and with the bench's `iterations`; the difference divided by the
-iterations is the cost of one, start-up cancelled out. Instructions (Ir) above the baseline by more than
+iterations is the cost of one, start-up cancelled out. The iterations are the baseline's; a bench with none yet
+(measured before its baseline is committed) takes the count its crate declares under
+`[package.metadata.zn-bench.iterations]` (`views_merge = 2`, for a bench whose one iteration is heavy), else
+10,000. Instructions (Ir) above the baseline by more than
 2 % fail; below it by more than 5 % fail too ("lower the baseline": committed numbers stay true, as
 statement budgets do). Heap blocks per iteration must match to 0.01. A bench without a baseline fails, so
 does a baseline without a bench.
@@ -43,6 +46,27 @@ def benches(root: Path, jobs: str | None) -> dict[str, str]:
     if run.returncode != 0:
         sys.exit(f"bench: cargo bench --no-run failed:\n{run.stderr[-4000:]}")
     return executables(run.stdout)
+
+
+def declared_iterations(root: Path) -> dict[str, int]:
+    """`crate/bench` to the iterations its crate declares, for a bench measured before its baseline exists."""
+    run = subprocess.run(["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked"], cwd=root,
+                         capture_output=True, text=True, check=False)
+    if run.returncode != 0:
+        sys.exit(f"bench: cargo metadata failed:\n{run.stderr[-4000:]}")
+    return declared(run.stdout)
+
+
+def declared(metadata_json: str) -> dict[str, int]:
+    found = {}
+    for package in json.loads(metadata_json).get("packages", []):
+        table = ((package.get("metadata") or {}).get("zn-bench") or {}).get("iterations") or {}
+        for bench, count in table.items():
+            # A count that is no positive integer is a typo, never a silent default.
+            if type(count) is not int or count <= 0:
+                sys.exit(f"bench: {package['name']}/{bench}: declared iterations {count!r} is not a positive integer")
+            found[f"{package['name']}/{bench}"] = count
+    return found
 
 
 def executables(cargo_json: str) -> dict[str, str]:
@@ -138,9 +162,10 @@ def main() -> int:
     path = root / BASELINES
     baselines = json.loads(path.read_text()) if path.exists() else {}
     found = benches(root, os.environ.get("ZN_BENCH_JOBS", "2"))
+    declared_counts = declared_iterations(root)
     measured = {}
     for name, exe in sorted(found.items()):
-        iterations = int(baselines.get(name, {}).get("iterations", DEFAULT_ITERATIONS))
+        iterations = int(baselines.get(name, {}).get("iterations", declared_counts.get(name, DEFAULT_ITERATIONS)))
         measured[name] = measure_one(exe, iterations)
         print(f"bench: {name}: {json.dumps(measured[name])}", flush=True)
     if command == "update":
@@ -184,6 +209,19 @@ def self_test() -> None:
     assert any("without a bench" in e for e in check(base, {}))
     unset = check({"a": {"iterations": 10, "ir": None, "blocks": None}}, ok)
     assert len(unset) == 1 and "no numbers" in unset[0], unset
+    metadata = json.dumps({"packages": [
+        {"name": "zn-engine", "metadata": {"zn-bench": {"iterations": {"views_merge": 10}}}},
+        {"name": "zn-obs", "metadata": None},
+        {"name": "zn-sql", "metadata": {"other": {}}},
+    ]})
+    assert declared(metadata) == {"zn-engine/views_merge": 10}, declared(metadata)
+    for bad in (0, -1, "10", 2.5, True):
+        try:
+            declared(json.dumps({"packages": [{"name": "x", "metadata": {"zn-bench": {"iterations": {"b": bad}}}}]}))
+        except SystemExit as stop:
+            assert "not a positive integer" in str(stop), stop
+        else:
+            raise AssertionError(f"declared iterations {bad!r} was accepted")
     print("bench self-test passed")
 
 

@@ -2008,7 +2008,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   without one, on a count above or below its budget, or on a read of 100 records sending more than a
   read of one.
 - Rule 20 (CI): the `perf` job runs every bench binary (`[[bench]] harness = false`, iterations as its
-  argument; built in the `bench` profile, no LTO and 16 code generation units, decisions 8 "The bench
+  argument: the baseline's count, else for a bench measured before its baseline exists the one its crate
+  declares under `[package.metadata.zn-bench.iterations]`, a positive integer, else 10,000; built in the `bench` profile, no LTO and 16 code generation units, decisions 8 "The bench
   profile") under valgrind through `tools/bench.py check`: instructions per iteration above
   `tools/bench-baselines.json` by 2 % or below it by 5 % fail, heap blocks per iteration exact, a bench
   without a baseline or a baseline without a bench fails. `tools/check_repo.py` fails on a reporting

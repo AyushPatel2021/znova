@@ -18,3 +18,7 @@ zn-template = { path = "../zn-template" }
 [[bench]]
 name = "views_merge"
 harness = false
+
+# The iterations of a bench measured before its baseline exists (tools/bench.py): one load is heavy.
+[package.metadata.zn-bench.iterations]
+views_merge = 2

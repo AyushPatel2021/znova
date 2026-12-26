@@ -51,6 +51,8 @@ fn base() -> Value {
             "summary": "Items to sell", "depends": []},
         "models": [{"id": "shop:item", "stable_id": 1, "label": "Item", "help": "An item",
             "display": "f0", "fields": fields}],
+        "roles": [{"id": "shop:user", "label": "Seller", "help": "Sells the items"}],
+        "access": [{"model": "shop:item", "role": "shop:user", "read": true}],
         "views": views})
 }
 
@@ -89,16 +91,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         manifests.push(serde_json::from_value(patcher(m))?);
     }
     let catalog = Catalog::default();
-    // The set must load clean: a refusal would measure an early return.
-    let loaded = Registry::load(&manifests, &catalog)
-        .map_err(|f| format!("the bench set does not load: {f:?}"))?;
-    let merged = loaded.merged("shop:view_00").ok_or("no merged view")?;
-    if !merged.findings.is_empty() || merged.count() < GROUPS * (FIELDS_PER_GROUP + 1) {
-        return Err("the bench view did not merge whole".into());
-    }
+    // Every iteration must load clean: a refusal would measure an early return, so it ends the run.
+    // No load outside the loop, so a run of 0 iterations costs only the manifests above.
     for _ in 0..n {
         let registry = Registry::load(black_box(&manifests), &catalog)
             .map_err(|f| format!("the bench set does not load: {f:?}"))?;
+        if !registry.warnings().is_empty() {
+            return Err(format!(
+                "the bench set loads with warnings: {:?}",
+                registry.warnings()
+            )
+            .into());
+        }
         black_box(registry);
     }
     Ok(())
