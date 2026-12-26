@@ -1253,10 +1253,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     condition names (`chainLock` in `chain.ts` says why a field is not editable), and the type of `field` already
     leaves out computed and readonly fields.
     An extension's `checks: { name: false }` needed no change (the SDK cannot see the target's checks; the engine
-    resolves the name). The manifest schema's `caller` branch comes with the engine pull request, so until it
-    lands a module declaring a caller check builds no manifest; no example or module declares one yet, and the
-    end-to-end build test (a module with a caller check through zn-build) lands with that pull request: the
-    engine PR adds a test of the `disabled.ts` caller case and a template test that flips from the schema refusal.
+    resolves the name). The manifest schema's `caller` branch came with the engine pull request, with the
+    end-to-end build test, a test of the `disabled.ts` caller case and the template test (below).
   - *As built, the engine half* (2026-12-27, #783). `Constraint::Caller { name, filter, message, field }` in the
     manifest and the `caller` branch of `spec/manifest.schema.json`; `Constraint::caller_depends` derives the
     depends (the distinct paths the filter reads, in reading order) and `Constraint::name` names any kind.
@@ -1272,7 +1270,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     caller check off like a logic check and names both in its texts. `spec/vectors/checks.json` holds the
     refusals (`check`, each with every finding) and the meaning (`meaning`: a filter, a row, a caller of kind
     user, role run or portal, and whether it passes) for the SDK and the server half to share; `zn check` passes
-    every meaning case, and each compiles for a user and a role run. `ZN-E544` stays free.
+    every meaning case, and each compiles for a user and a role run. `ZN-E544` stays free. End to end:
+    `spec/examples/contacts` declares `own_company` on `contacts:contact` (the company empty or one of the
+    caller's; version raised to 0.1.1, dists rebuilt), which zn-build records, the schema takes and `zn check`
+    passes (`tests/contract.rs`); `template.test.ts` checks the schema takes a caller check with exactly its keys
+    and refuses another key, and `disabled.test.ts` that a caller check reaching a disabled extension's field is
+    `ZN-M042` like a `where` check.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
