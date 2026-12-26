@@ -33,7 +33,9 @@ pub const REACH_PAGE: u32 = 10_000;
 
 /// The walks one delete makes before it gives up (`ZN-S333`): each walk after the first means
 /// another transaction attached a row below the delete, or moved one away, while its lock ran
-/// (docs/decisions.md 2.2 "Rows attached during a walk").
+/// (docs/decisions.md 2.2 "Rows attached during a walk"). The next walk runs at once: every row
+/// the last one locked stays locked, so only a change inside the next lock statement's own
+/// milliseconds can unsettle it, and a pause would hold those locks longer for nothing.
 pub const WALK_TRIES: u32 = 3;
 
 /// What happened to some rows.
@@ -239,11 +241,13 @@ impl<'a> Effects<'a> {
     /// walk's declare, so a write set of many deletes keeps at most one finished walk open and pays
     /// no round trip to close it.
     ///
-    /// The declare's round trip first locks every row the walk reaches ([`zn_sql::render::lock_reach`]),
-    /// so a row another transaction attaches below the delete is either in the walk or waits for
-    /// this transaction (#741). A walk that reads another number of rows than its lock met a
-    /// concurrent change while the lock ran, and is walked again (a row noted twice is noted once),
-    /// at most [`WALK_TRIES`] times.
+    /// The declare's round trip first locks the roots and every row something can hang from
+    /// ([`zn_sql::render::lock_reach`]), up to the pool's lock cap, so a row another transaction
+    /// attaches below the delete is either in the walk or waits for this transaction (#741). A walk
+    /// whose tally (count and mark) differs from its lock's met a concurrent change while the lock
+    /// ran, and is walked again (a row noted twice is noted once), at most [`WALK_TRIES`] times. A
+    /// walk past the cap is locked and checked by no one: read once, as before (the gap handed to
+    /// deletes too big for one request).
     ///
     /// # Errors
     /// Database errors; `ZN-S333` ([`zn_sql::DbError::Unsettled`]) when no walk of [`WALK_TRIES`]
@@ -283,7 +287,7 @@ impl<'a> Effects<'a> {
                     .await
                     .map_err(LogicFault::db("walking a delete"))?;
             }
-            let settled = read == cursor.reached();
+            let settled = cursor.settled(read);
             self.tx
                 .park_reach(cursor)
                 .await

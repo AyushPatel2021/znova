@@ -732,15 +732,15 @@ async fn a_row_attached_while_the_lock_waits_shows_in_the_count_and_the_next_wal
     // The lock counted the root, child 10 and grandchild 100 (it leaves the references below
     // unlocked); the walk after it counts grandchild 101 too.
     assert_eq!(
-        walk.reached().rows,
-        3,
+        walk.reached().map(|r| r.rows),
+        Some(3),
         "the lock counted the walk before T2 committed"
     );
     assert_eq!(walk.counted(&rows).rows, 4);
     tx.park_reach(walk).await?;
     // Walked again, the lock reads what the walk reads: settled, and every row is locked now.
     let (again, rows) = tx.declare_reach(&race(), 100).await?;
-    assert_eq!(again.reached(), again.counted(&rows));
+    assert_eq!(again.reached(), Some(again.counted(&rows)));
     assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), first);
     tx.close_reach(again).await?;
     tx.rollback().await?;
@@ -783,11 +783,14 @@ async fn a_row_moved_away_while_another_attaches_keeps_the_count_but_not_the_mar
     let (walk, rows) = walked?;
     let first: BTreeSet<(i64, i64)> = rows.iter().copied().collect();
     assert_eq!(first, BTreeSet::from([(0, 1), (1, 11), (2, 110)]));
-    assert_eq!(walk.reached().rows, walk.counted(&rows).rows);
-    assert_ne!(walk.reached(), walk.counted(&rows), "the mark differs");
+    assert_eq!(
+        walk.reached().map(|r| r.rows),
+        Some(walk.counted(&rows).rows)
+    );
+    assert!(!walk.settled(walk.counted(&rows)), "the mark differs");
     tx.park_reach(walk).await?;
     let (again, rows) = tx.declare_reach(&race(), 100).await?;
-    assert_eq!(again.reached(), again.counted(&rows));
+    assert_eq!(again.reached(), Some(again.counted(&rows)));
     assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), first);
     tx.close_reach(again).await?;
     tx.rollback().await?;
@@ -795,5 +798,155 @@ async fn a_row_moved_away_while_another_attaches_keeps_the_count_but_not_the_mar
     drop(watcher);
     t2_conn.await?;
     watcher_conn.await?;
+    Ok(())
+}
+
+// ── like for like, and the lock cap | rows attached during a walk (#741) ──
+
+#[tokio::test]
+async fn a_calm_walk_tallies_what_its_lock_tallied_in_every_form_and_page() -> Result {
+    // The lock's walk is the declare's restricted to the locked tags, and the cursor counts only
+    // those tags: the same rows on both sides, so a walk nothing changes under settles at once,
+    // in either form, read in one page or row by row (and the server's hash is the mark's).
+    let t = TestDb::new("sql", &setup()).await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    for (shape, q, want) in shapes() {
+        let locked: BTreeSet<i64> = q
+            .edges
+            .iter()
+            .map(|e| e.from)
+            .chain([Reach::ROOT])
+            .collect();
+        for recursive in [false, true] {
+            for page in [100, 1] {
+                let (walk, mut rows) = if recursive {
+                    tx.declare_reach_recursive(&q, page).await?
+                } else {
+                    tx.declare_reach(&q, page).await?
+                };
+                let mut read = zn_sql::render::Tally::default();
+                let mut all = BTreeSet::new();
+                loop {
+                    let last = rows.len() < page as usize;
+                    read += walk.counted(&rows);
+                    all.extend(rows);
+                    if last {
+                        break;
+                    }
+                    rows = tx.fetch_reach(&walk, page).await?;
+                }
+                let what = format!("{shape}, recursive {recursive}, page {page}");
+                assert_eq!(all, want, "{what}");
+                let mut mine = zn_sql::render::Tally::default();
+                for (tag, id) in want.iter().filter(|(tag, _)| locked.contains(tag)) {
+                    mine += zn_sql::render::Tally::of(*tag, *id);
+                }
+                assert_eq!(walk.reached(), Some(mine), "{what}");
+                assert!(walk.settled(read), "{what}");
+                tx.close_reach(walk).await?;
+            }
+        }
+    }
+    tx.rollback().await?;
+    Ok(())
+}
+
+/// Whether `client` (the owner, outside the walk's transaction) can lock `race_a` row 1 and
+/// `race_b` row 10 at once: `Ok(true)` when it can, `Ok(false)` when another transaction holds one.
+async fn free(client: &tokio_postgres::Client) -> Result<bool> {
+    let took = client
+        .batch_execute(
+            "BEGIN; SELECT 1 FROM race_a WHERE tenant_id = 1 AND id = 1 FOR UPDATE NOWAIT; \
+             SELECT 1 FROM race_b WHERE tenant_id = 1 AND id = 10 FOR UPDATE NOWAIT",
+        )
+        .await;
+    client.batch_execute("ROLLBACK").await?;
+    match took {
+        Ok(()) => Ok(true),
+        Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) => {
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[tokio::test]
+async fn the_lock_takes_its_rows_up_to_the_cap_and_none_past_it() -> Result {
+    let t = TestDb::new("sql", &RACE.replace("{policy}", zn_sql::TENANT_POLICY_EXPR)).await?;
+    let (owner, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    let owner_conn = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let everything = BTreeSet::from([(0, 1), (1, 10), (2, 100), (3, 1000)]);
+    // The lock's tags hold three rows: root 1, child 10 and grandchild 100.
+    for (cap, locks) in [
+        (3, true),
+        (zn_sql::db::LOCK_CAP, true),
+        (2, false),
+        (1, false),
+    ] {
+        let mut config = zn_sql::DbConfig::requests(t.app_url());
+        config.lock_cap = cap;
+        let db = zn_sql::Db::connect(&config).await?;
+        let tx = db.begin(TenantId(1)).await?;
+        let (walk, rows) = tx.declare_reach(&race(), 100).await?;
+        assert_eq!(
+            rows.iter().copied().collect::<BTreeSet<_>>(),
+            everything,
+            "cap {cap}: the walk reads every row either way"
+        );
+        assert_eq!(walk.reached().is_some(), locks, "cap {cap}");
+        assert_eq!(free(&owner).await?, !locks, "cap {cap}");
+        if locks {
+            assert_eq!(walk.reached().map(|r| r.rows), Some(3), "cap {cap}");
+        } else {
+            // Nothing locked, nothing to compare: any walk is settled.
+            assert!(walk.settled(zn_sql::render::Tally::default()), "cap {cap}");
+        }
+        tx.close_reach(walk).await?;
+        tx.rollback().await?;
+    }
+    drop(owner);
+    owner_conn.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn past_the_cap_a_row_attached_after_the_walk_goes_unnoted_the_gap_left_for_big_deletes()
+-> Result {
+    // Past the cap the walk is today's, unlocked (docs/decisions.md 2.2 "Rows attached during a
+    // walk": closing it is handed to deletes too big for one request): a grandchild attached below
+    // child 10 after the walk is not refused, and the cascade removes it unnoted.
+    let t = TestDb::new("sql", &RACE.replace("{policy}", zn_sql::TENANT_POLICY_EXPR)).await?;
+    let mut config = zn_sql::DbConfig::requests(t.app_url());
+    config.lock_cap = 2;
+    let db = zn_sql::Db::connect(&config).await?;
+    let tx = db.begin(TenantId(1)).await?;
+    let (walk, rows) = tx.declare_reach(&race(), 100).await?;
+    let noted: BTreeSet<(i64, i64)> = rows.into_iter().collect();
+    assert_eq!(walk.reached(), None);
+    tx.close_reach(walk).await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    owner
+        .script("SET lock_timeout = '200ms'; INSERT INTO race_c VALUES (1, 101, 10)")
+        .await?;
+    let before = present(t.db()).await?;
+    tx.delete(&Delete {
+        tenant: TenantId(1),
+        from: TableRef {
+            table: id("race_a"),
+            alias: id("r"),
+        },
+        ids: vec![1],
+        filter: Cond::True,
+    })
+    .await?;
+    tx.commit().await?;
+    let after = present(t.db()).await?;
+    let removed: BTreeSet<(i64, i64)> = before.difference(&after).copied().collect();
+    assert_eq!(
+        removed.difference(&noted).copied().collect::<Vec<_>>(),
+        [(2, 101)]
+    );
     Ok(())
 }

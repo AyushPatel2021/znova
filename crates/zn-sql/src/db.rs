@@ -134,7 +134,8 @@ pub struct DbConfig {
     /// Most rows one [`crate::query::Lock`] of a wave may lock: its `cap` is at most this, or the
     /// wave is refused before sending (`ZN-S334`). A protection setting, never a cap on data: a
     /// caller with more rows hands the work to a job that walks them in keyset pages. [`LOCK_CAP`]
-    /// by default (the server's `ZN_LOCK_CAP`).
+    /// by default (the server's `ZN_LOCK_CAP`). A delete's walk locks its rows first only up to
+    /// it (`render::lock_reach`); a walk reaching more is read unlocked (#741).
     pub lock_cap: u32,
     /// Most bytes one read answer keeps, as the JSON the server writes and as wire bytes
     /// ([`MAX_ANSWER_BYTES`] by default, the server's `ZN_ANSWER_BYTES`; `db/read/size.rs`): a
@@ -252,7 +253,7 @@ pub(crate) struct Leased {
     opener: Opener,
     /// [`DbConfig::answer_cells`], for [`Tx::read`].
     answer_cells: u64,
-    /// [`DbConfig::lock_cap`], for a wave's locks.
+    /// [`DbConfig::lock_cap`], for a wave's locks and a delete walk's lock.
     lock_cap: u32,
     /// The pool's answer budget, for [`Tx::read`]; `None` (a lane built apart from a pool): no byte
     /// budget and no answer memory.

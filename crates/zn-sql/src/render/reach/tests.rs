@@ -207,20 +207,33 @@ fn the_recursive_form_can_be_forced_on_a_walk_without_cycles() -> Result<(), Ren
 
 // ── the lock before the walk | rows attached during a walk (#741) ──
 
+/// The lock's tail after its walk at `cap`: the capped count, the gated mark and the locked reads'
+/// count, up to the first locked read.
+fn counts(cap: u32) -> String {
+    format!(
+        "), \"zn$n\" (\"n\") AS MATERIALIZED (SELECT count(*) FROM (SELECT 1 FROM \"zn$w\" LIMIT \
+         {}) AS \"zn$k\") SELECT (SELECT \"n\" FROM \"zn$n\"), (SELECT \
+         coalesce(bit_xor(hashint8extended(\"id\", \"tag\")), 0) FROM \"zn$w\" WHERE (SELECT \"n\" \
+         FROM \"zn$n\") <= {cap}), (SELECT count(*) FROM (",
+        u64::from(cap) + 1
+    )
+}
+
+/// The locked read of `table`'s rows under `tag`, gated on `cap`.
+fn locked(table: &str, tag: i64, cap: u32) -> String {
+    format!(
+        "SELECT 1 FROM (SELECT 1 FROM \"{table}\" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" = \
+         $1::int8 AND (SELECT \"n\" FROM \"zn$n\") <= {cap} AND \"zn$c\".\"id\" IN (SELECT \"id\" \
+         FROM \"zn$w\" WHERE \"tag\" = {tag}) ORDER BY \"zn$c\".\"id\" FOR UPDATE OF \"zn$c\") AS \
+         \"zn$l{tag}\""
+    )
+}
+
 #[test]
 fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), RenderError> {
     // `q`'s tree: orders (the roots) and their lines are locked, the notes below the lines (a tag
     // no edge leaves from) are not; the lock's walk stops at the lines.
-    let s = lock_reach(&q())?;
-    let roots = "SELECT 1 FROM (SELECT 1 FROM \"sales_order\" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" \
-                 = $1::int8 AND \"zn$c\".\"id\" IN (SELECT \"id\" FROM \"zn$w\" WHERE \"tag\" = 0) \
-                 FOR UPDATE OF \"zn$c\") AS \"zn$l0\"";
-    let lines = "SELECT 1 FROM (SELECT 1 FROM \"sales_order_line\" AS \"zn$c\" WHERE \
-                 \"zn$c\".\"tenant_id\" = $1::int8 AND \"zn$c\".\"id\" IN (SELECT \"id\" FROM \
-                 \"zn$w\" WHERE \"tag\" = 1) FOR UPDATE OF \"zn$c\") AS \"zn$l1\"";
-    let counts = "SELECT (SELECT count(*) FROM \"zn$w\"), (SELECT \
-                  coalesce(bit_xor(\"id\" # (\"tag\" << 56)), 0) FROM \"zn$w\"), (SELECT count(*) \
-                  FROM (";
+    let s = lock_reach(&q(), 10_000)?;
     let walk = "WITH \"zn$t0\" (\"id\") AS (SELECT DISTINCT \"zn$r\".\"id\" FROM \
                 unnest($2::int8[]) AS \"zn$r\" (\"id\")), \"zn$t1\" (\"id\") AS (SELECT \
                 \"zn$c\".\"id\" FROM \"sales_order_line\" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" = \
@@ -229,13 +242,22 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
     assert_eq!(
         s.sql,
         format!(
-            "WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED ({walk}) {counts}{roots} UNION ALL \
-             {lines}) AS \"zn$l\")"
+            "WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED ({walk}{}{} UNION ALL {}) AS \"zn$l\")",
+            counts(10_000),
+            locked("sales_order", 0, 10_000),
+            locked("sales_order_line", 1, 10_000),
         )
     );
     // The walk's own parameters, the same as its declare's.
     assert_eq!(s.params, declare_reach(&q(), 0)?.params);
     assert_eq!(locked_tags(&q()), BTreeSet::from([0, 1]));
+    // The cap is the pool's: at its least and its largest.
+    assert!(lock_reach(&q(), 1)?.sql.contains(&counts(1)));
+    assert!(
+        lock_reach(&q(), crate::db::MAX_LOCK_CAP)?
+            .sql
+            .contains("LIMIT 1000001) AS \"zn$k\"")
+    );
     // A tag reached over two edges of one table is locked once.
     let twice = Reach {
         edges: vec![
@@ -245,30 +267,34 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
         ],
         ..q()
     };
-    assert_eq!(lock_reach(&twice)?.sql.matches("FOR UPDATE OF").count(), 2);
+    assert_eq!(
+        lock_reach(&twice, 5)?.sql.matches("FOR UPDATE OF").count(),
+        2
+    );
     // One level only: the roots alone, read as the walk reads them.
     let flat = Reach {
         edges: vec![edge(Reach::ROOT, "sales_note", "order", 1)],
         ..q()
     };
-    let s = lock_reach(&flat)?;
+    let s = lock_reach(&flat, 3)?;
     assert_eq!(
         s.sql,
         format!(
             "WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (SELECT DISTINCT 0::int8, \
-             \"zn$r\".\"id\" FROM unnest($2::int8[]) AS \"zn$r\" (\"id\")) {counts}{roots}) AS \
-             \"zn$l\")"
+             \"zn$r\".\"id\" FROM unnest($2::int8[]) AS \"zn$r\" (\"id\"){}{}) AS \"zn$l\")",
+            counts(3),
+            locked("sales_order", 0, 3),
         )
     );
     assert_eq!(s.params, declare_reach(&flat, 0)?.params);
     // A cycle: the recursive walk inside, its one tag locked; and the recursive form forced.
     assert!(
-        lock_reach(&cycle())?
+        lock_reach(&cycle(), 5)?
             .sql
             .starts_with("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (WITH RECURSIVE")
     );
     assert!(
-        lock(&q(), true)?
+        lock(&q(), true, 5)?
             .sql
             .starts_with("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (WITH RECURSIVE")
     );
@@ -277,73 +303,146 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
         edges: vec![],
         ..q()
     };
-    assert_eq!(lock_reach(&empty), Err(RenderError::Empty("reach edges")));
+    assert_eq!(
+        lock_reach(&empty, 5),
+        Err(RenderError::Empty("reach edges"))
+    );
     let unknown = Reach {
         edges: vec![edge(5, "a", "x", 6)],
         ..q()
     };
     assert_eq!(
-        lock_reach(&unknown),
+        lock_reach(&unknown, 5),
         Err(RenderError::UnknownAlias("reach tag 5".to_owned()))
     );
     Ok(())
 }
 
 #[test]
-fn a_cursor_counts_only_the_tags_its_lock_took() {
-    let reached = Tally {
-        rows: 3,
-        mark: 0x0300_0000_0000_006d,
+fn a_lock_reads_its_rows_by_their_pick_column_in_its_order() -> Result<(), RenderError> {
+    // An edge answering another column than `id` names and orders its rows by that column.
+    let picked = Reach {
+        edges: vec![
+            ReachEdge {
+                pick: id("code"),
+                ..edge(Reach::ROOT, "line", "order", 1)
+            },
+            edge(1, "note", "line", 2),
+        ],
+        ..q()
     };
-    let cursor = ReachCursor {
-        tenant: TenantId(7),
-        n: 0,
-        reached,
-        counted: locked_tags(&q()),
-    };
-    assert_eq!(cursor.reached(), reached);
-    // Tag 2 is not one the lock took (no edge leaves from it): its rows are not counted.
-    let read = cursor.counted(&[(0, 3), (2, 100), (1, 10), (2, 101)]);
-    assert_eq!(read.rows, 2);
-    assert_eq!(read.mark, 0x0100_0000_0000_0009);
-    assert_eq!(cursor.counted(&[]), Tally::default());
+    let s = lock_reach(&picked, 5)?;
+    assert!(
+        s.sql.contains(
+            "AND \"zn$c\".\"code\" IN (SELECT \"id\" FROM \"zn$w\" WHERE \"tag\" = 1) ORDER BY \
+             \"zn$c\".\"code\" FOR UPDATE OF \"zn$c\") AS \"zn$l1\""
+        ),
+        "{}",
+        s.sql
+    );
+    Ok(())
 }
 
 #[test]
-fn a_tally_adds_pages_and_tells_a_moved_row_from_an_attached_one() {
+fn a_cursor_counts_only_the_tags_its_lock_took() {
+    let reached = Tally::of(0, 3);
+    let cursor = ReachCursor {
+        tenant: TenantId(7),
+        n: 0,
+        reached: Some(reached),
+        counted: locked_tags(&q()),
+    };
+    assert_eq!(cursor.reached(), Some(reached));
+    // Tag 2 is not one the lock took (no edge leaves from it): its rows are not counted.
+    let mut want = Tally::of(0, 3);
+    want += Tally::of(1, 10);
+    let read = cursor.counted(&[(0, 3), (2, 100), (1, 10), (2, 101)]);
+    assert_eq!(read, want);
+    assert_eq!(cursor.counted(&[]), Tally::default());
+    // Settled only on the lock's own tally.
+    assert!(cursor.settled(cursor.counted(&[(0, 3), (2, 100)])));
+    assert!(!cursor.settled(read));
+    assert!(!cursor.settled(Tally::default()));
+    // Past the cap nothing was locked or counted: any walk is settled.
+    let unlocked = ReachCursor {
+        reached: None,
+        ..cursor
+    };
+    assert_eq!(unlocked.reached(), None);
+    assert!(unlocked.settled(read));
+    assert!(unlocked.settled(Tally::default()));
+}
+
+#[test]
+fn a_tally_adds_pages_and_tells_moved_rows_from_attached_ones() {
     let mut read = Tally::default();
     read += Tally::of(0, 1);
     read += Tally::of(1, 10);
+    assert_eq!(read.rows, 2);
     assert_eq!(
-        read,
-        Tally {
-            rows: 2,
-            mark: 0x0100_0000_0000_000b
-        }
+        read.mark,
+        hash_int8_extended(1, 0) ^ hash_int8_extended(10, 1)
     );
     // Child 10 moved away and child 11 attached: the same count, another mark.
     let mut other = Tally::of(0, 1);
     other += Tally::of(1, 11);
     assert_eq!(other.rows, read.rows);
     assert_ne!(other, read);
+    // Two rows swapped for two whose raw ids exclusive-or alike (2 ^ 3 = 4 ^ 5): the hashes differ.
+    let mut gone = Tally::of(1, 2);
+    gone += Tally::of(1, 3);
+    let mut came = Tally::of(1, 4);
+    came += Tally::of(1, 5);
+    assert_eq!(2 ^ 3, 4 ^ 5);
+    assert_ne!(gone, came);
     // The same id under another tag marks otherwise too.
     assert_ne!(Tally::of(1, 10), Tally::of(2, 10));
-    // A tag past the top byte wraps as Postgres' shift does, never panics.
-    assert_eq!(Tally::of(257, 0).mark, 1 << 56);
-    // Postgres answers `5::int8 # (128::int8 << 56)` with the same sign bit.
-    assert_eq!(Tally::of(128, 5).mark, i64::MIN ^ 5);
+}
+
+#[test]
+fn the_hash_is_postgres_hashint8extended() {
+    // `SELECT hashint8extended(value, seed)` on Postgres 18, both halves of the value and of the
+    // seed, negative values (the high half inverted) and a seed of zero (no first mix).
+    for (value, seed, want) in [
+        (0, 0, 4_154_612_158_245_552_303),
+        (1, 0, -3_670_598_878_359_251_130),
+        (1, 1, -7_620_678_293_940_249_823),
+        (10, 2, -7_985_297_509_084_234_765),
+        (-5, 3, 4_566_310_048_417_840_633),
+        (1_099_511_627_783, 1, -6_936_225_698_059_423_088),
+        (-4_611_686_018_427_387_904, 9, 8_639_363_648_825_056_621),
+        (123_456_789, 255, -41_178_423_411_564_447),
+        (i64::MAX, 128, 3_400_046_620_576_647_282),
+        (-i64::MAX, -1, -7_068_394_026_547_714_130),
+    ] {
+        assert_eq!(hash_int8_extended(value, seed), want, "{value}, {seed}");
+    }
 }
 
 #[test]
 fn the_lock_answers_one_row_of_three_numbers() {
     let row = |cells: Vec<Option<Value>>| -> Row { cells };
-    assert_eq!(
-        reached(&[row(vec![
-            Some(Value::Int(6)),
+    let three = |walk: i64| {
+        vec![row(vec![
+            Some(Value::Int(walk)),
             Some(Value::Int(-9)),
-            Some(Value::Int(5))
-        ])]),
-        Ok(Tally { rows: 6, mark: -9 })
+            Some(Value::Int(5)),
+        ])]
+    };
+    assert_eq!(
+        reached(&three(6), 10),
+        Ok(Some(Tally { rows: 6, mark: -9 }))
+    );
+    // At the cap the walk is locked and checked; one row past it (the lock counts at most cap + 1),
+    // nothing was locked.
+    assert_eq!(
+        reached(&three(10), 10),
+        Ok(Some(Tally { rows: 10, mark: -9 }))
+    );
+    assert_eq!(reached(&three(11), 10), Ok(None));
+    assert_eq!(
+        reached(&three(0), 10),
+        Ok(Some(Tally { rows: 0, mark: -9 }))
     );
     for (rows, why) in [
         (vec![], "a walk's lock that is not one row"),
@@ -379,6 +478,6 @@ fn the_lock_answers_one_row_of_three_numbers() {
             "a walk's lock counted below zero",
         ),
     ] {
-        assert_eq!(reached(&rows), Err(DbError::Decode(why.to_owned())));
+        assert_eq!(reached(&rows, 10), Err(DbError::Decode(why.to_owned())));
     }
 }
