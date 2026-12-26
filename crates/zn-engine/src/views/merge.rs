@@ -1700,26 +1700,50 @@ impl Merger<'_, '_> {
     // ── after every patch: the rules of a single file, on the result ──
 
     fn merged_rules(&mut self) {
-        let mut todo = vec![0];
-        let mut found: Vec<(usize, &'static str)> = Vec::new();
-        while let Some(ix) = todo.pop() {
-            todo.extend(self.children_of(ix).iter().rev().copied());
-            let Some(e) = self.el(ix) else {
+        // One pass in document order; each parent's frame carries, along its children, whether
+        // the next element follows a `v-if` or `v-else-if` (slots and stand-ins without one are
+        // passed over) and the latest op that put a node there, the culprit of a broken chain.
+        let mut found: Vec<(usize, &'static str, Option<OpRef>)> = Vec::new();
+        let mut frames: Vec<(usize, usize, bool, Option<OpRef>)> = vec![(0, 0, false, None)];
+        while let Some(&(parent, i, open, last)) = frames.last() {
+            let Some(&ix) = self.children_of(parent).get(i) else {
+                frames.pop();
                 continue;
             };
-            if e.state != State::Live {
-                continue;
+            let (mut open, mut last) = (open, last);
+            match self.out.nodes.get(ix).map(|n| &n.kind) {
+                Some(Kind::Slot { .. }) => {}
+                Some(Kind::Element(e)) => {
+                    let has = |names: &[&str]| {
+                        e.directives
+                            .iter()
+                            .any(|d| names.contains(&d.value.name.as_str()))
+                    };
+                    let chains = has(&["if", "else-if"]);
+                    if e.state == State::Live {
+                        if has(&["else", "else-if"]) && !open {
+                            found.push((ix, "else", last));
+                        }
+                        if e.tag == "template" && has(&["slot"]) && !self.in_component(ix) {
+                            found.push((ix, "slot", self.op_of(parent)));
+                        }
+                    }
+                    if chains {
+                        open = true;
+                    } else if e.state == State::Live {
+                        open = false;
+                    }
+                }
+                _ => open = false,
             }
-            let names: Vec<&str> = e.directives.iter().map(|d| d.value.name.as_str()).collect();
-            if names.iter().any(|n| matches!(*n, "else" | "else-if")) && !self.follows_if(ix) {
-                found.push((ix, "else"));
+            last = self.op_of(ix).or(last);
+            if let Some(frame) = frames.last_mut() {
+                *frame = (parent, i + 1, open, last);
             }
-            if e.tag == "template" && names.contains(&"slot") && !self.in_component(ix) {
-                found.push((ix, "slot"));
-            }
+            frames.push((ix, 0, false, None));
         }
-        for (ix, rule) in found {
-            let (module, pointer) = self.blame(ix, rule);
+        for (ix, rule, culprit) in found {
+            let (module, pointer) = self.blame(ix, culprit);
             let message = if rule == "else" {
                 "with every patch applied, a v-else or v-else-if no longer follows a v-if or v-else-if"
             } else {
@@ -1733,37 +1757,6 @@ impl Merger<'_, '_> {
                 "keep the chain together, or the <template> directly in its component",
             );
         }
-    }
-
-    /// Whether the element before `ix` (slots and stand-ins without `v-if` skipped) has `v-if` or
-    /// `v-else-if`.
-    fn follows_if(&self, ix: usize) -> bool {
-        let Some(parent) = self.out.nodes.get(ix).and_then(|n| n.parent) else {
-            return false;
-        };
-        let siblings = self.children_of(parent);
-        let Some(i) = siblings.iter().position(|&c| c == ix) else {
-            return false;
-        };
-        for &s in siblings[..i].iter().rev() {
-            match self.out.nodes.get(s).map(|n| &n.kind) {
-                Some(Kind::Slot { .. }) => {}
-                Some(Kind::Element(e)) => {
-                    let chains = e
-                        .directives
-                        .iter()
-                        .any(|d| matches!(d.value.name.as_str(), "if" | "else-if"));
-                    if chains {
-                        return true;
-                    }
-                    if e.state == State::Live {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-        }
-        false
     }
 
     /// Whether `ix`'s rendered parent is a component (a swap's content renders in its stand-in's
@@ -1785,27 +1778,13 @@ impl Merger<'_, '_> {
         })
     }
 
-    /// The op that broke a single file's rule at `ix`, else the element itself.
-    fn blame(&self, ix: usize, rule: &str) -> (String, String) {
-        let op_of = |n: usize| {
-            self.out.nodes.get(n).and_then(|x| match x.kind {
-                Kind::Slot { op, .. } => Some(op),
-                _ => x.op,
-            })
-        };
-        let mut culprit = None;
-        if rule == "else"
-            && let Some(parent) = self.out.nodes.get(ix).and_then(|n| n.parent)
-        {
-            let siblings = self.children_of(parent);
-            let i = siblings.iter().position(|&c| c == ix).unwrap_or(0);
-            culprit = siblings[..i].iter().rev().find_map(|&s| op_of(s));
-        } else if let Some(parent) = self.out.nodes.get(ix).and_then(|n| n.parent) {
-            culprit = op_of(parent);
-        }
+    /// The op that broke a single file's rule at `ix` (`culprit`: for a chain the latest op before
+    /// it among its siblings, for a slot the op that put its parent there), else the op that last
+    /// moved or added `ix`, else the element itself.
+    fn blame(&self, ix: usize, culprit: Option<OpRef>) -> (String, String) {
         let culprit = culprit
             .or_else(|| self.el(ix).and_then(|e| e.moves.last().map(|mv| mv.op)))
-            .or_else(|| op_of(ix));
+            .or_else(|| self.op_of(ix));
         if let Some(op) = culprit {
             return (self.module_name(op.patch + 1), self.op_pointer(op));
         }
@@ -1954,9 +1933,6 @@ impl Merger<'_, '_> {
         };
         for p in policy.element(&keys, Scope::Keys) {
             let pointer = format!("{base}{}", p.at);
-            if self.out.findings.iter().any(|f| f.pointer == pointer) {
-                continue;
-            }
             self.refuse(p.code, &module, pointer, p.message, &p.fix);
             ok = false;
         }
@@ -2042,6 +2018,14 @@ impl Merger<'_, '_> {
             message,
             "move it to an element outside it",
         );
+    }
+
+    /// The op that put node `n` where it is: a slot's mover, else the op that added it.
+    fn op_of(&self, n: usize) -> Option<OpRef> {
+        self.out.nodes.get(n).and_then(|x| match x.kind {
+            Kind::Slot { op, .. } => Some(op),
+            _ => x.op,
+        })
     }
 }
 

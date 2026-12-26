@@ -19,13 +19,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::view_tree::{content, element, too_deep};
+use super::view_tree::{content, element, file as file_is_clean, too_deep};
 use super::{Finding, code};
 use crate::manifest::{
     FieldKind, MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS,
     MAX_VIEW_NODES, Op, OpKind, Place, ViewPolicy, view_policy,
 };
-use crate::registry::{Model, ModelRef, Registry, ViewPatch};
+use crate::registry::{Model, ModelRef, Registry, View, ViewPatch};
 use crate::view_components::{Components, PropKind, Scope as ChildScope};
 use crate::views::merge::{self, Base, Context, Kind, Merged, State, node_count};
 use crate::views::policy::{Policy, escape, hyphenate, is_reference};
@@ -47,36 +47,12 @@ pub(super) fn check(reg: &Registry, clean_views: &HashSet<String>, findings: &mu
             by_view.entry(p.declared.view.as_str()).or_default().push(p);
         }
     }
-    let closure = Closure::new(reg);
-    let builds_on = |m: &str, other: &str| closure.builds_on(m, other);
-    let ctx = Context {
-        components,
-        builds_on: &builds_on,
-        policy: Some(Policy {
-            bound: code::VIEW_PATCH,
-            ..policy
-        }),
-    };
     for v in reg.views() {
         if !clean_views.contains(v.id()) {
             continue;
         }
-        let patches: Vec<merge::Patch<'_>> = by_view
-            .get(v.id())
-            .into_iter()
-            .flatten()
-            .map(|p| merge::Patch {
-                module: &p.origin.module,
-                pointer: &p.origin.pointer,
-                declared: &p.declared,
-            })
-            .collect();
-        let base = Base {
-            module: &v.origin.module,
-            pointer: &v.origin.pointer,
-            template: &v.declared.template,
-        };
-        let merged = merge::merge(base, &patches, &ctx);
+        let patches = by_view.get(v.id()).map_or(&[][..], Vec::as_slice);
+        let merged = merge_view(reg, policy, v, patches);
         let stopped = merged.stopped;
         findings.extend(merged.findings.iter().cloned());
         if !stopped {
@@ -91,31 +67,57 @@ pub(super) fn check(reg: &Registry, clean_views: &HashSet<String>, findings: &mu
     }
 }
 
-/// Which modules each module builds on: itself and every module it depends on, directly or not.
-struct Closure {
-    under: HashMap<String, HashSet<String>>,
+/// The view `id` merged as [`check`] merges it (`Registry::merged`): `None` for no written view, a
+/// view whose file `check::view_tree` refuses, or a view policy that does not read; each patch
+/// [`shape`] refuses left out. The findings are those [`check`] reports, so they are not kept here.
+pub(crate) fn merged(reg: &Registry, id: &str) -> Option<Merged> {
+    let v = reg.view(id)?;
+    let rules = view_policy().ok()?;
+    let components = Components::framework_once();
+    let mut reported = Vec::new();
+    let file = Policy {
+        rules,
+        components,
+        bound: code::VIEW,
+    };
+    if !file_is_clean(&file, v, &mut reported) {
+        return None;
+    }
+    let policy = Policy {
+        bound: code::VIEW_PATCH,
+        ..file
+    };
+    let patches: Vec<&ViewPatch> = reg
+        .view_patches()
+        .iter()
+        .filter(|p| p.declared.view == id && shape(&policy, rules, p, &mut reported))
+        .collect();
+    Some(merge_view(reg, policy, v, &patches))
 }
 
-impl Closure {
-    fn new(reg: &Registry) -> Self {
-        let mut under: HashMap<String, HashSet<String>> = HashMap::new();
-        // Install order: every module after its dependencies, so theirs are complete.
-        for m in reg.modules() {
-            let mut set = HashSet::new();
-            for d in &m.depends {
-                set.insert(d.clone());
-                if let Some(deeper) = under.get(d) {
-                    set.extend(deeper.iter().cloned());
-                }
-            }
-            under.insert(m.name.clone(), set);
-        }
-        Self { under }
-    }
-
-    fn builds_on(&self, m: &str, other: &str) -> bool {
-        m == other || self.under.get(m).is_some_and(|s| s.contains(other))
-    }
+/// `v` merged with `patches`, its clean patches in module order, under the element policy: the one
+/// merge [`check`] and [`merged`] share.
+fn merge_view(reg: &Registry, policy: Policy<'_>, v: &View, patches: &[&ViewPatch]) -> Merged {
+    let patches: Vec<merge::Patch<'_>> = patches
+        .iter()
+        .map(|p| merge::Patch {
+            module: &p.origin.module,
+            pointer: &p.origin.pointer,
+            declared: &p.declared,
+        })
+        .collect();
+    let builds_on = |m: &str, other: &str| reg.builds_on(m, other);
+    let ctx = Context {
+        components: policy.components,
+        builds_on: &builds_on,
+        policy: Some(policy),
+    };
+    let base = Base {
+        module: &v.origin.module,
+        pointer: &v.origin.pointer,
+        template: &v.declared.template,
+    };
+    merge::merge(base, &patches, &ctx)
 }
 
 /// A patch file on its own; whether it is clean.

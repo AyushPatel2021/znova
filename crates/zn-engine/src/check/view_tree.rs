@@ -60,7 +60,7 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) -> HashSet<Stri
 }
 
 /// One view's file; whether it is clean.
-fn file(policy: &Policy<'_>, v: &View, findings: &mut Vec<Finding>) -> bool {
+pub(super) fn file(policy: &Policy<'_>, v: &View, findings: &mut Vec<Finding>) -> bool {
     let template = &v.declared.template;
     if template.is_empty() {
         return true;

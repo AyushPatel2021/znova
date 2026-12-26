@@ -413,6 +413,9 @@ pub struct Registry {
     offered: Vec<Offered>,
     /// Every view patch, in install order of the declaring modules, then by id (4.4).
     view_patches: Vec<ViewPatch>,
+    /// Each module's bases, every module it depends on directly or not (4.4 part 6): built once at
+    /// load, and only when a module patches a view, the merge being its one reader.
+    bases: HashMap<String, HashSet<String>>,
 }
 
 impl Registry {

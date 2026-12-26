@@ -5,16 +5,15 @@
 //! `check::views` (`ZN-E517`, `ZN-E518`) and the generated view names there too.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::build::{Builder, origin};
 use super::{ModelRef, Origin, Registry};
 use crate::check::names::{is_blank, is_snake, is_view_name};
 use crate::check::{Finding, code};
 use crate::manifest::{self, MAX_VIEW_ATTR_BYTES, MAX_VIEW_PATCHES, MAX_VIEWS, Manifest};
-use crate::view_components::Components;
 use crate::view_types::{Place, ViewTypes};
-use crate::views::merge::{self, Merged};
+use crate::views::merge::Merged;
 
 /// A view of the module set, its model resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,55 +271,20 @@ impl Registry {
     }
 
     /// Whether module `m` builds on `other` (4.4 part 6): `m` itself, or a module it depends on,
-    /// directly or through others.
+    /// directly or through others. Read from the relation built once at load, which is built only
+    /// when a module patches a view: the merge of a view with its patches is the one asker.
     #[must_use]
-    pub fn builds_on(&self, m: &str, other: &str) -> bool {
-        if m == other {
-            return true;
-        }
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::from([m]);
-        let mut todo: Vec<&str> = vec![m];
-        while let Some(at) = todo.pop() {
-            let depends = self.module(at).map_or(&[][..], |x| x.depends.as_slice());
-            for d in depends {
-                if d == other {
-                    return true;
-                }
-                if seen.insert(d) {
-                    todo.push(d);
-                }
-            }
-        }
-        false
+    pub(crate) fn builds_on(&self, m: &str, other: &str) -> bool {
+        m == other || self.bases.get(m).is_some_and(|s| s.contains(other))
     }
 
-    /// The view `id` with every patch of the module set applied in module order, as `zn check`
-    /// merges it (4.4 part 6): `None` for no written view `id`.
+    /// The view `id` with every patch of the module set applied in module order, exactly as `zn
+    /// check` merges it (4.4 part 6): under the element policy, each patch file `zn check` refuses
+    /// on its own left out. `None` for no written view `id`, a view whose file `zn check` refuses,
+    /// or a view policy that does not read, so a tree `zn check` did not judge is never returned.
     #[must_use]
     pub fn merged(&self, id: &str) -> Option<Merged> {
-        let v = self.view(id)?;
-        let patches: Vec<merge::Patch<'_>> = self
-            .view_patches
-            .iter()
-            .filter(|p| p.declared.view == id)
-            .map(|p| merge::Patch {
-                module: &p.origin.module,
-                pointer: &p.origin.pointer,
-                declared: &p.declared,
-            })
-            .collect();
-        let builds_on = |m: &str, other: &str| self.builds_on(m, other);
-        let ctx = merge::Context {
-            components: Components::framework_once(),
-            builds_on: &builds_on,
-            policy: None,
-        };
-        let base = merge::Base {
-            module: &v.origin.module,
-            pointer: &v.origin.pointer,
-            template: &v.declared.template,
-        };
-        Some(merge::merge(base, &patches, &ctx))
+        crate::check::merged_view(self, id)
     }
 }
 
@@ -463,6 +427,29 @@ impl Builder<'_> {
         self.findings
             .push(Finding::error(code::PATCH_TARGET, module, at, message).fix(fix));
         false
+    }
+}
+
+impl Registry {
+    /// Builds [`Registry::builds_on`]'s relation in one pass over the modules in install order, each
+    /// after its dependencies so theirs are complete: nothing when no module patches a view.
+    pub(super) fn bases(&mut self) {
+        if self.view_patches.is_empty() {
+            return;
+        }
+        let mut bases: HashMap<String, HashSet<String>> =
+            HashMap::with_capacity(self.modules.len());
+        for m in &self.modules {
+            let mut set = HashSet::new();
+            for d in &m.depends {
+                if let Some(deeper) = bases.get(d) {
+                    set.extend(deeper.iter().cloned());
+                }
+                set.insert(d.clone());
+            }
+            bases.insert(m.name.clone(), set);
+        }
+        self.bases = bases;
     }
 }
 

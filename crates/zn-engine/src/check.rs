@@ -41,6 +41,9 @@ mod views;
 mod view_patches;
 mod view_tree;
 
+/// A view merged as `zn check` merges it, for `Registry::merged`.
+pub(crate) use view_patches::merged as merged_view;
+
 use serde::Serialize;
 
 use crate::manifest::Manifest;

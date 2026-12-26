@@ -9,9 +9,10 @@
 use std::hint::black_box;
 
 use serde_json::{Value, json};
-use zn_engine::manifest::Manifest;
+use zn_engine::manifest::{Manifest, view_policy};
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
+use zn_engine::view_components::Components;
 
 const VIEWS: usize = 64;
 const GROUPS: usize = 50;
@@ -91,8 +92,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         manifests.push(serde_json::from_value(patcher(m))?);
     }
     let catalog = Catalog::default();
+    // The process-wide parts a load reads once (the framework's components, the view policy) are
+    // read here, in a run of 0 iterations too, so each iteration costs the same whatever their
+    // count.
+    black_box(Components::framework_once());
+    black_box(view_policy().map_err(|why| format!("the view policy does not read: {why}"))?);
     // Every iteration must load clean: a refusal would measure an early return, so it ends the run.
-    // No load outside the loop, so a run of 0 iterations costs only the manifests above.
+    // No load outside the loop, so a run of 0 iterations costs only the manifests and the parts above.
     for _ in 0..n {
         let registry = Registry::load(black_box(&manifests), &catalog)
             .map_err(|f| format!("the bench set does not load: {f:?}"))?;
