@@ -78,6 +78,16 @@ struct Inner {
     relaxed_pages: crate::relaxed::Pages,
     /// The filestore ([`AppState::set_files`]); none until set, and none without `ZN_FILES_STORE`.
     files: OnceLock<Arc<zn_files::Files>>,
+    /// The audit body limit of the record writes' records ([`AppState::set_audit_body`]); the
+    /// default until set.
+    audit_body: OnceLock<zn_sql::audit::BodyLimit>,
+    /// The write allowances per principal ([`AppState::set_writes`]); the defaults until set.
+    writes: OnceLock<crate::writes::Writes>,
+    /// The rows a delete's walk reads per page ([`AppState::set_cascade_inline`]); the default
+    /// until set.
+    cascade_inline: OnceLock<u32>,
+    /// The due ids per settle page ([`AppState::set_recompute_page`]); the default until set.
+    recompute_page: OnceLock<u32>,
 }
 
 impl AppState {
@@ -142,6 +152,10 @@ impl AppState {
                 relaxed_watch: Watch::new(),
                 relaxed_pages: crate::relaxed::Pages::default(),
                 files: OnceLock::new(),
+                audit_body: OnceLock::new(),
+                writes: OnceLock::new(),
+                cascade_inline: OnceLock::new(),
+                recompute_page: OnceLock::new(),
             }),
         }
     }
@@ -228,23 +242,38 @@ impl AppState {
             .unwrap_or_else(PoisonError::into_inner) = Arc::new(holds);
     }
 
-    /// After a committed write that touched `models` in `tenant`: when one of them is the principal
-    /// or the role model, the sign-in machinery drops the tenant's cached principals, so a user
-    /// deactivated or given other roles or companies is read again at their next request
+    /// After a committed write that touched `models` in `tenant`: when one of them is the principal,
+    /// the role or the company model ([`AppState::touches_principals`]), the sign-in machinery drops
+    /// the tenant's cached principals, so a user deactivated or given other roles or companies, or
+    /// whose company or role was deleted with its links, is read again at their next request
     /// (docs/decisions.md 7.1 "Principal cache").
-    pub fn principals_changed<'a>(
-        &self,
-        tenant: TenantId,
-        mut models: impl Iterator<Item = &'a str>,
-    ) {
+    pub fn principals_changed<'a>(&self, tenant: TenantId, models: impl Iterator<Item = &'a str>) {
+        if self.touches_principals(models) {
+            self.forget_principals(tenant);
+        }
+    }
+
+    /// Whether a write that touched `models` may have changed a principal: one of them is the
+    /// principal model, the role model or the company model (the target of the principal's
+    /// companies, whose delete takes the user links along). A plain company rename counts too; it
+    /// costs a re-read only.
+    pub fn touches_principals<'a>(&self, mut models: impl Iterator<Item = &'a str>) -> bool {
         let registry = self.registry();
         let Some(p) = registry.principal() else {
-            return;
+            return false;
         };
-        let watched = [p.model, p.role_model].map(|m| registry.get(m).map(|m| m.id.as_str()));
-        if models.any(|m| watched.contains(&Some(m)))
-            && let Some(passwords) = self.passwords()
-        {
+        let company = registry
+            .get(p.model)
+            .and_then(|m| m.field(&p.companies))
+            .and_then(|f| f.target);
+        let watched = [Some(p.model), Some(p.role_model), company]
+            .map(|m| m.and_then(|m| registry.get(m)).map(|m| m.id.as_str()));
+        models.any(|m| watched.contains(&Some(m)))
+    }
+
+    /// Drops `tenant`'s cached principals in this process (no sign-in machinery: nothing).
+    pub fn forget_principals(&self, tenant: TenantId) {
+        if let Some(passwords) = self.passwords() {
             passwords.forget_principals(tenant);
         }
     }
@@ -492,6 +521,85 @@ impl AppState {
     #[must_use]
     pub fn files_arc(&self) -> Option<Arc<zn_files::Files>> {
         self.inner.files.get().cloned()
+    }
+
+    // ── The record writes' audit records (docs/decisions.md 7.7, 7.17 part 5) ──
+
+    /// Sets `ZN_AUDIT_BODY_BYTES` for the records the record writes append (`sequence.explicit`);
+    /// as [`AppState::set_reads`], only the first call counts and it must come before the first
+    /// request.
+    pub fn set_audit_body(&self, limit: zn_sql::audit::BodyLimit) {
+        if self.inner.audit_body.set(limit).is_err() {
+            tracing::warn!("the audit body limit was already fixed; the later one is ignored");
+        }
+    }
+
+    /// The audit body limit ([`zn_sql::audit::BodyLimit::DEFAULT`] unless set first).
+    #[must_use]
+    pub fn audit_body(&self) -> zn_sql::audit::BodyLimit {
+        *self
+            .inner
+            .audit_body
+            .get_or_init(zn_sql::audit::BodyLimit::default)
+    }
+
+    // ── Writes per principal (docs/decisions.md 8 "Writes per principal") ──
+
+    /// Sets the write allowances (`ZN_WRITE*`); as [`AppState::set_reads`], only the first call
+    /// counts and it must come before the first request.
+    pub fn set_writes(&self, writes: crate::writes::Writes) {
+        if self.inner.writes.set(writes).is_err() {
+            tracing::warn!("the write allowances were already fixed; the later ones are ignored");
+        }
+    }
+
+    /// The write allowances (the defaults of [`crate::writes::WriteSettings`] unless set first).
+    #[must_use]
+    pub fn writes(&self) -> &crate::writes::Writes {
+        self.inner
+            .writes
+            .get_or_init(|| crate::writes::Writes::new(crate::writes::WriteSettings::default()))
+    }
+
+    // ── A delete's walk (docs/decisions.md 2.2 "On the write path, as built") ──
+
+    /// Sets `ZN_CASCADE_INLINE`, the rows a delete's walk reads and notes per page; as
+    /// [`AppState::set_reads`], only the first call counts and it must come before the first
+    /// request.
+    pub fn set_cascade_inline(&self, rows: u32) {
+        if self.inner.cascade_inline.set(rows.max(1)).is_err() {
+            tracing::warn!("the delete walk's page was already fixed; the later one is ignored");
+        }
+    }
+
+    /// The rows a delete's walk reads per page ([`zn_logic::effects::REACH_PAGE`] unless set first).
+    #[must_use]
+    pub fn cascade_inline(&self) -> u32 {
+        *self
+            .inner
+            .cascade_inline
+            .get_or_init(|| zn_logic::effects::REACH_PAGE)
+    }
+
+    // ── Settle pages (docs/decisions.md 2.2 "Settle pages") ──
+
+    /// Sets `ZN_RECOMPUTE_PAGE`, the due ids one settle page recomputes or checks; as
+    /// [`AppState::set_reads`], only the first call counts and it must come before the first
+    /// request.
+    pub fn set_recompute_page(&self, rows: u32) {
+        if self.inner.recompute_page.set(rows.max(1)).is_err() {
+            tracing::warn!("the settle page was already fixed; the later one is ignored");
+        }
+    }
+
+    /// The due ids one settle page recomputes or checks ([`zn_logic::effects::RECOMPUTE_PAGE`]
+    /// unless set first).
+    #[must_use]
+    pub fn recompute_page(&self) -> u32 {
+        *self
+            .inner
+            .recompute_page
+            .get_or_init(|| zn_logic::effects::RECOMPUTE_PAGE)
     }
 }
 

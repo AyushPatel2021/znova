@@ -10,6 +10,8 @@
 //!   (`zn_fair`), and [`Worker::serve`] finds due tenants through [`Due`] in one statement per round.
 //! - [`Schedule`]s fire jobs on a cron timetable through [`tick`], one tick per tenant at a time under
 //!   an advisory lock.
+//! - The framework sweep ([`SWEEP_KIND`]) deletes one page of each of its parts per job and enqueues a
+//!   keyed follow-up for the parts whose page was full ([`Swept`], [`purge_page`]).
 //! - Every job runs as a principal ([`RunAs`]): its user, a schedule's role, or the framework for
 //!   framework work. The handler builds the caller; this crate grants nothing.
 //! - An [`EffectHandler`] runs an external effect (mail, a webhook, an AI call) in three phases:
@@ -30,24 +32,24 @@ mod error;
 mod handler;
 mod job;
 mod metrics;
+mod requeue;
 mod schedule;
 mod serve;
+mod sweep;
 mod worker;
 
-use std::time::Duration;
-
 use zn_engine::cron::Cron;
-use zn_sql::Tx;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
 
-pub use effect::{EffectKeys, MAX_LATER, MIN_LATER, OutcomeSink, RECORD_TRIES};
+pub use effect::{EffectKeyer, EffectKeys, MAX_LATER, MIN_LATER, OutcomeSink, RECORD_TRIES};
 pub use error::{JobsError, code};
 pub use handler::{
     Acting, Callers, Claiming, EffectHandler, Failure, Finish, Handler, Handlers, Loading,
     Performing, Recording, Running,
 };
 pub use job::{
-    FRAMEWORK_KINDS, Job, MAX_ATTEMPTS, NewJob, RunAs, enqueue, enqueue_caller, mismatch,
+    FRAMEWORK_KINDS, Job, MAX_ATTEMPTS, MAX_KEY_CHARS, MAX_PAYLOAD_BYTES, MIN_PAYLOAD_BYTES,
+    NewJob, PAYLOAD_BYTES, RunAs, enqueue, enqueue_caller, mismatch, set_payload_limit,
 };
 pub use metrics::{DEFAULT_METRIC_KINDS, MAX_METRIC_KINDS, OTHER_KIND, OUTCOMES, labelled};
 pub use schedule::{
@@ -55,21 +57,31 @@ pub use schedule::{
     offset, tick, tick_or_defer, tick_spread,
 };
 pub use serve::{DUE_PAGE, Due, DuePage, DueTenant, Resume};
+pub use sweep::{
+    KEEP_DEAD, KEEP_DONE, LEGACY_KEYS_ONLY, MAX_KEEP, MAX_SWEEP_PAGE, MIN_KEEP, MIN_SWEEP_PAGE,
+    PARTS_KEY, SWEEP_FAILURES, SWEEP_JOBS, SWEEP_KEYS, SWEEP_PAGE, SWEEP_PARTS, SWEEP_SESSIONS,
+    SweepConfig, Swept, follow_up_key, purge_page, sweep_parts,
+};
 pub use worker::{
     Admit, BURY_PAGE, Config, DEFAULT_EFFECTS, MAX_EFFECTS, MAX_VISIT, Outcome, Pass, Tenants,
     Worker, code_of, digest, due_scan, effects_share,
 };
+pub use worker::{MAX_UNHANDLED_GRACE, UNHANDLED_GRACE};
+// Appended: the requeue of dead jobs (#660).
+pub use requeue::{
+    Left, MAX_REQUEUE_PAGE, MIN_REQUEUE_PAGE, REQUEUE_PAGE, REQUEUE_PAGE_VAR, REQUEUE_TRIES,
+    Requeue, RequeueError, RequeuePage, RequeueTotals, Requeued, requeue, requeue_body,
+    requeue_run,
+};
+// Appended: the back-off of a barren tenant's skip (#718).
+pub use worker::{BARREN_SKIP, MAX_BARREN_SKIP};
+pub use worker::{MAX_RELIST, RELIST_MAX};
 
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";
 /// The framework sweep's schedule: hourly, at minute 17 (away from the top of the hour).
 pub const SWEEP_SCHEDULE: &str = "zn:sweep";
 const SWEEP_CRON: &str = "17 * * * *";
-/// How long finished jobs are kept: `done` a week, `dead` thirty days.
-pub const KEEP_DONE: Duration = Duration::from_hours(7 * 24);
-pub const KEEP_DEAD: Duration = Duration::from_hours(30 * 24);
-/// Jobs deleted per statement by [`purge`].
-const PURGE_PAGE: u32 = 1000;
 
 /// The migrations that create the queue tables, granting DML to `app_role`; the server's runner
 /// applies them after zn-install's.
@@ -90,6 +102,22 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: "jobs-0003-purge",
             ops: zn_sql::queue::purge_index()?,
         },
+        FrameworkMigration {
+            id: "jobs-0004-lease-kinds",
+            ops: zn_sql::queue::lease_kind_indexes()?,
+        },
+        FrameworkMigration {
+            id: "jobs-0007-dead-kind",
+            ops: zn_sql::queue::dead_kind_index()?,
+        },
+        FrameworkMigration {
+            id: "jobs-0008-running-kind",
+            ops: zn_sql::queue::running_kind_index()?,
+        },
+        FrameworkMigration {
+            id: "jobs-0009-drop-state-ix",
+            ops: zn_sql::queue::state_index_drop()?,
+        },
     ])
 }
 
@@ -105,23 +133,6 @@ pub fn sweep_schedule() -> Result<Schedule, JobsError> {
         cron,
         job: NewJob::new(SWEEP_KIND, serde_json::json!({}), RunAs::Framework),
     })
-}
-
-/// Deletes the tenant's jobs finished longer ago than [`KEEP_DONE`] (`done`) or [`KEEP_DEAD`]
-/// (`dead`), a page at a time; how many.
-///
-/// # Errors
-/// `ZN-J701`.
-pub async fn purge(tx: &Tx) -> Result<u64, JobsError> {
-    let secs = |d: Duration| u32::try_from(d.as_secs()).unwrap_or(u32::MAX);
-    let mut total = 0;
-    loop {
-        let n = zn_sql::queue::purge(tx, secs(KEEP_DONE), secs(KEEP_DEAD), PURGE_PAGE).await?;
-        total += n;
-        if n < u64::from(PURGE_PAGE) {
-            return Ok(total);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -145,7 +156,11 @@ mod tests {
             Ok(vec![
                 ("jobs-0001-queue", 4),
                 ("jobs-0002-lease", 2),
-                ("jobs-0003-purge", 1)
+                ("jobs-0003-purge", 1),
+                ("jobs-0004-lease-kinds", 2),
+                ("jobs-0007-dead-kind", 1),
+                ("jobs-0008-running-kind", 1),
+                ("jobs-0009-drop-state-ix", 1)
             ])
         );
         let sql: Vec<String> = list.map_or_else(
@@ -192,6 +207,25 @@ mod tests {
                 && s.contains("WHERE \"state\" IN (E'done', E'dead')")),
             "{purge:?}"
         );
+        let kinds: Vec<String> = framework_migrations(&role).map_or_else(
+            |_| Vec::new(),
+            |l| {
+                l[3].ops
+                    .iter()
+                    .flat_map(zn_sql::ddl::DdlOp::statements)
+                    .collect()
+            },
+        );
+        assert!(
+            kinds.iter().all(|s| s.contains("CONCURRENTLY"))
+                && kinds
+                    .iter()
+                    .any(|s| s.contains("\"zn_job__kind_lease__ix\""))
+                && kinds
+                    .iter()
+                    .any(|s| s.contains("\"zn_job__last_attempt__ix\"")),
+            "{kinds:?}"
+        );
         let sweep = sweep_schedule().map_err(|e| e.to_string());
         assert_eq!(
             sweep.map(|s| (s.name, s.job.kind, s.job.run_as)),
@@ -200,6 +234,89 @@ mod tests {
                 SWEEP_KIND.to_owned(),
                 RunAs::Framework
             ))
+        );
+    }
+
+    #[test]
+    fn the_dead_kind_index_is_built_concurrently() {
+        let role = zn_sql::Ident::new("zn_app")
+            .ok()
+            .and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role name");
+        };
+        let dead: Vec<String> = framework_migrations(&role).map_or_else(
+            |_| Vec::new(),
+            |l| {
+                l[4].ops
+                    .iter()
+                    .flat_map(zn_sql::ddl::DdlOp::statements)
+                    .collect()
+            },
+        );
+        assert!(
+            dead.iter().any(|s| s.contains("CONCURRENTLY")
+                && s.contains("\"zn_job__dead_kind__ix\"")
+                && s.contains("(\"tenant_id\", \"kind\", \"id\")")
+                && s.contains("WHERE \"state\" = E'dead'")),
+            "{dead:?}"
+        );
+    }
+
+    // ── the running jobs by kind | the busy and firing probes (#717) ──
+
+    #[test]
+    fn the_running_kind_index_is_built_concurrently() {
+        let role = zn_sql::Ident::new("zn_app")
+            .ok()
+            .and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role name");
+        };
+        let running: Vec<String> = framework_migrations(&role).map_or_else(
+            |_| Vec::new(),
+            |l| {
+                l[5].ops
+                    .iter()
+                    .flat_map(zn_sql::ddl::DdlOp::statements)
+                    .collect()
+            },
+        );
+        assert!(
+            running.len() == 1
+                && running.iter().all(|s| s.contains("CONCURRENTLY")
+                    && s.contains("\"zn_job__running_kind__ix\"")
+                    && s.contains("(\"tenant_id\", \"kind\")")
+                    && s.contains("WHERE \"state\" = E'running'")),
+            "{running:?}"
+        );
+    }
+
+    // ── the state index leaves | drop the state index (#595) ──
+
+    #[test]
+    fn the_state_index_is_dropped_concurrently_and_only_it() {
+        let role = zn_sql::Ident::new("zn_app")
+            .ok()
+            .and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role name");
+        };
+        let drop: Vec<String> = framework_migrations(&role).map_or_else(
+            |_| Vec::new(),
+            |l| {
+                // By id: jobs-0005 and jobs-0006 are reserved and land later, so positions move.
+                l.iter()
+                    .filter(|m| m.id == "jobs-0009-drop-state-ix")
+                    .flat_map(|m| m.ops.iter())
+                    .flat_map(zn_sql::ddl::DdlOp::statements)
+                    .collect()
+            },
+        );
+        assert_eq!(
+            drop,
+            ["DROP INDEX CONCURRENTLY IF EXISTS \"zn_job__state__ix\""],
+            "{drop:?}"
         );
     }
 }

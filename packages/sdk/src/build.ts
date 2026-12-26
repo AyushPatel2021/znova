@@ -1,6 +1,7 @@
 // Builds a module folder: evaluates its definitions and bundles its logic in the sandbox
 // (`sandbox.ts`, `bundle.ts`), numbers the result through `schema.lock.json`, and writes
-// `dist/manifest.json`, `dist/logic.js` and the lockfile. Only this process writes. Every logic function
+// `dist/manifest.json`, `dist/logic.js`, `dist/generators.json` (its volume generators, outside the manifest and
+// the bundle, decisions 7.26 part 5) and the lockfile. Only this process writes. Every logic function
 // the manifest names must be exported by the bundle (ZN-M039); the manifest records the bundle's
 // SHA-256, so the installer can refuse a bundle that changed after the build.
 //
@@ -15,7 +16,7 @@
 // is written.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import process from "node:process";
 
@@ -26,13 +27,18 @@ import { compileFolder } from "./compile-cache.ts";
 import { keptByDisabled, ownerKey, requireNoDisabledReferences } from "./disabled.ts";
 import { type BuildWarning, CODES, DefinitionError } from "./errors.ts";
 import { type Decisions, EMPTY_LOCK, type Lockfile, own, parseLock, reconcile } from "./lock.ts";
-import { requireDisabledFiles, requireModelFiles } from "./load.ts";
+import { requireDisabledFiles, requireGeneratorFiles, requireModelFiles } from "./load.ts";
+import { GENERATORS_FILE, readGenerators } from "./generator.ts";
 import { requireMailFiles } from "./mail-files.ts";
+import { requireReportFiles, withTemplateFiles } from "./template-files.ts";
+import { withViews } from "./view-files.ts";
+import { closeViewParser, type ViewParseCaps } from "./view-parse.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
+import { checkOutputs, type Output, writeOutputs } from "./outputs.ts";
 import { buildLimits, bundleOf, type ReportBounds, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
-import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "./settings.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
 import { cacheUsable, ownHash, pruneStamps, readStamp, removeStamp, type Stamp, STAMP_FORMAT, sha256Hex, toolsHash, treeHash, writeStamp } from "./stamp.ts";
 import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate, type Template } from "./template.ts";
@@ -71,6 +77,9 @@ export interface BuildOptions {
   readonly sandboxMs?: number;
   readonly sandboxHeapMb?: number;
   readonly resultBytes?: number;
+  /** The parse of each view file: its time (ms) and its worker's heap (MiB); default `ZN_BUILD_VIEW_MS` and `ZN_BUILD_VIEW_HEAP_MB`. */
+  readonly viewMs?: number;
+  readonly viewHeapMb?: number;
   /** Called with each problem of the cache (ZN-M123, a warning): the build goes on and builds the module. */
   readonly onWarning?: (warning: BuildWarning) => void;
   /**
@@ -93,6 +102,8 @@ export interface BuildResult {
   readonly lockChanged: boolean;
   /** `dist/logic.js`, when the module has logic. */
   readonly logicPath: string | undefined;
+  /** `dist/generators.json`, when the module has volume generators (`generators/*.ts`). */
+  readonly generatorsPath: string | undefined;
   /**
    * The module was not built: its inputs were those of its last build and its files are what that build
    * wrote (`stamp.ts`); `notes` and `warnings` are that build's.
@@ -132,13 +143,14 @@ interface Finished {
   readonly result: BuildResult;
   readonly manifestText: string;
   readonly logicText: string | undefined;
+  readonly generatorsText: string | undefined;
   readonly lockText: string;
   /** Whether `dependencyManifests` ran, whose check of copies on the module path a reused module repeats. */
   readonly readManifests: boolean;
 }
 
 /** Writes one evaluated folder, whose dependencies in the same run are written already. */
-function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: Given): Finished {
+function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: Given, views: ViewParseCaps): Finished {
   const { dir, modulePath, template } = pending;
   let readManifests = false;
   const manifestsOf: typeof dependencyManifests = (...args) => {
@@ -151,6 +163,11 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
   requireDisabledFiles(dir, template.name, template.disabled);
   requireModelFiles(dir, template);
   requireMailFiles(dir, template.name, template.json.mails ?? []);
+  requireReportFiles(dir, template.name, template.json.reports ?? []);
+  // Read back from what the sandbox reported, which module code shapes: checked again, and every file of the real
+  // folder's generators/ must be among them.
+  const generators = readGenerators(pending.reported.generators, template.name, new Set(template.models.map((m) => m.id)), new Set(template.extensions.map((e) => e.target)));
+  requireGeneratorFiles(dir, generators);
   const lockPath = join(dir, "schema.lock.json");
   const before = existsSync(lockPath) ? readFileSync(lockPath, "utf8") : undefined;
   const owners = ownerKeys(
@@ -175,7 +192,8 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
       CODES.lockStale,
     );
   }
-  const numbered = numberTemplate(template, lock, owners);
+  // The template files' texts and the views come from the real folder, never from the sandbox.
+  const numbered = withViews(dir, withTemplateFiles(dir, numberTemplate(template, lock, owners)), views);
   // Paths through a dependency's relations reach a disabled extension's field too: read their manifests.
   const dependencies = template.disabled.length === 0 ? [] : manifestsOf(dir, template.depends, modulePath, given);
   requireNoDisabledReferences(numbered, template.disabled, kept, dependencies);
@@ -190,12 +208,18 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
   checkManifest(manifest);
   const manifestPath = join(dir, "dist", "manifest.json");
   const logicPath = join(dir, LOGIC_FILE);
+  const generatorsPath = join(dir, GENERATORS_FILE);
   const manifestText = toJson(manifest);
-  mkdirSync(join(dir, "dist"), { recursive: true });
-  writeFileSync(manifestPath, manifestText);
-  if (logic === undefined) rmSync(logicPath, { recursive: true, force: true });
-  else writeFileSync(logicPath, logic.text);
-  if (lockChanged) writeFileSync(lockPath, lockText);
+  const generatorsText = generators.length === 0 ? undefined : toJson(generators);
+  // Each output whole, into real folders only: what is written, then the manifest, then what is gone (outputs.ts).
+  writeOutputs(dir, [
+    generatorsText === undefined ? { path: GENERATORS_FILE, kind: "keep" } : { path: GENERATORS_FILE, kind: "write", text: generatorsText },
+    logic === undefined ? { path: LOGIC_FILE, kind: "keep" } : { path: LOGIC_FILE, kind: "write", text: logic.text },
+    lockChanged ? { path: LOCK_FILE, kind: "write", text: lockText } : { path: LOCK_FILE, kind: "keep" },
+    { path: MANIFEST_FILE, kind: "write", text: manifestText },
+    ...(generatorsText === undefined ? [{ path: GENERATORS_FILE, kind: "remove" } as const] : []),
+    ...(logic === undefined ? [{ path: LOGIC_FILE, kind: "remove" } as const] : []),
+  ]);
   const result: BuildResult = {
     manifest,
     lock,
@@ -205,9 +229,10 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
     lockPath,
     lockChanged,
     logicPath: logic === undefined ? undefined : logicPath,
+    generatorsPath: generatorsText === undefined ? undefined : generatorsPath,
     reused: false,
   };
-  return { result, manifestText, logicText: logic?.text, lockText, readManifests };
+  return { result, manifestText, logicText: logic?.text, generatorsText, lockText, readManifests };
 }
 
 function defaultModulePath(dir: string): string[] {
@@ -403,6 +428,9 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
   const dirs = options.dirs.map((d) => realpathSync(resolve(d)));
   const twice = dirs.find((d, i) => dirs.indexOf(d) !== i);
   if (twice !== undefined) throw new DefinitionError(`the module folder ${twice} is given twice`, "give each module folder once", CODES.buildOrder);
+  // Every folder's outputs are where zn-build may write them (ZN-E525), before any is evaluated, reused or written;
+  // each write checks again (outputs.ts).
+  for (const dir of dirs) checkOutputs(dir, OUTPUT_PATHS);
   const limits = buildLimits(options.definitionLimits);
   let bounds: ReportBounds = {
     ...(options.parser === undefined ? {} : { parser: options.parser }),
@@ -416,6 +444,8 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
     sandboxHeapMb: wholeSetting(SANDBOX_HEAP_MB, options.sandboxHeapMb),
     resultBytes: wholeSetting(RESULT_BYTES, options.resultBytes),
   };
+  // Read with the others, so a setting out of range is refused before anything is copied or started.
+  const views: ViewParseCaps = { ms: wholeSetting(VIEW_MS, options.viewMs), heapMb: wholeSetting(VIEW_HEAP_MB, options.viewHeapMb) };
   // One warning per build: a cache that cannot be used fails the same way for every module.
   let warned = false;
   const warn = (warning: BuildWarning): void => {
@@ -481,7 +511,7 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
     });
     const results: BuildResult[] = [];
     for (const next of buildOrder(nodes)) {
-      const result = next.kind === "reused" ? reuse(next, given) : finishAndStamp(next, { decisions, frozen: options.frozen === true, given, cache, decided, warn });
+      const result = next.kind === "reused" ? reuse(next, given) : finishAndStamp(next, { decisions, frozen: options.frozen === true, given, cache, decided, warn, views });
       options.onBuilt?.(result);
       results.push(result);
     }
@@ -489,6 +519,9 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
     return results;
   } finally {
     for (const reported of reports.values()) removeCopy(reported.copy);
+    // The view parser's worker, if a view started one, ends with the build: an in-process caller keeps no thread.
+    // A failed close never hides the build's own error.
+    await closeViewParser().catch(() => false);
   }
 }
 
@@ -585,7 +618,8 @@ type Node = Built | Reused;
 
 /**
  * `dir` as a {@link Candidate}: its stamp's tools and folder hash are those of now, and `dist/manifest.json`,
- * `dist/logic.js` (or its absence) and `schema.lock.json` hash as that build wrote them; else `undefined`.
+ * `dist/logic.js` and `dist/generators.json` (or their absence) and `schema.lock.json` hash as that build wrote them;
+ * else `undefined`.
  */
 function candidateOf(dir: string, stamp: Stamp | undefined, tools: string, copyBytes: number | undefined): Candidate | undefined {
   if (stamp === undefined) return undefined;
@@ -594,9 +628,9 @@ function candidateOf(dir: string, stamp: Stamp | undefined, tools: string, copyB
   try {
     const manifest = readFileSync(join(dir, "dist", "manifest.json"));
     const lock = readFileSync(join(dir, "schema.lock.json"));
-    const logicPath = join(dir, LOGIC_FILE);
-    const logic = stamp.outputs.logic === null ? !existsSync(logicPath) : sha256Hex(readFileSync(logicPath)) === stamp.outputs.logic;
-    if (!logic || sha256Hex(manifest) !== stamp.outputs.manifest || sha256Hex(lock) !== stamp.outputs.lock) return undefined;
+    const same = (file: string, hash: string | null): boolean => (hash === null ? !existsSync(join(dir, file)) : sha256Hex(readFileSync(join(dir, file))) === hash);
+    const files = same(LOGIC_FILE, stamp.outputs.logic) && same(GENERATORS_FILE, stamp.outputs.generators);
+    if (!files || sha256Hex(manifest) !== stamp.outputs.manifest || sha256Hex(lock) !== stamp.outputs.lock) return undefined;
     const utf8 = new TextDecoder("utf-8", { fatal: true });
     return { stamp, manifestText: utf8.decode(manifest), lockText: utf8.decode(lock) };
   } catch {
@@ -680,6 +714,7 @@ interface Run {
   readonly cache: string | undefined;
   readonly decided: boolean;
   readonly warn: (warning: BuildWarning) => void;
+  readonly views: ViewParseCaps;
 }
 
 /**
@@ -701,7 +736,7 @@ function finishAndStamp(node: Built, run: Run): BuildResult {
       // A lockfile that does not read: the build refuses it with the reason.
     }
   }
-  const finished = finish(node, run.decisions, run.frozen, run.given);
+  const finished = finish(node, run.decisions, run.frozen, run.given, run.views);
   if (cache === undefined) return finished.result;
   const { result } = finished;
   if (before === undefined || node.own === undefined || result.lockChanged) {
@@ -717,7 +752,12 @@ function finishAndStamp(node: Built, run: Run): BuildResult {
     depends: [...node.depends],
     reads: [...before.reads],
     readManifests: finished.readManifests,
-    outputs: { manifest: sha256Hex(finished.manifestText), logic: finished.logicText === undefined ? null : sha256Hex(finished.logicText), lock: sha256Hex(finished.lockText) },
+    outputs: {
+      manifest: sha256Hex(finished.manifestText),
+      logic: finished.logicText === undefined ? null : sha256Hex(finished.logicText),
+      generators: finished.generatorsText === undefined ? null : sha256Hex(finished.generatorsText),
+      lock: sha256Hex(finished.lockText),
+    },
     notes: [...result.notes],
     warnings: [...result.warnings],
   };
@@ -744,6 +784,14 @@ function reuse(node: Reused, given: Given): BuildResult {
     lockPath,
     lockChanged: false,
     logicPath: stamp.outputs.logic === null ? undefined : join(dir, LOGIC_FILE),
+    generatorsPath: stamp.outputs.generators === null ? undefined : join(dir, GENERATORS_FILE),
     reused: true,
   };
 }
+
+// ── The output paths (outputs.ts) ──
+
+const MANIFEST_FILE = "dist/manifest.json";
+const LOCK_FILE = "schema.lock.json";
+/** Every output of a build, only checked. */
+const OUTPUT_PATHS: readonly Output[] = [GENERATORS_FILE, LOGIC_FILE, LOCK_FILE, MANIFEST_FILE].map((path) => ({ path, kind: "keep" }));

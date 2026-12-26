@@ -4,11 +4,13 @@
 //! reserved in 1 MiB steps against `ZN_FILES_SPOOL_BYTES` and the tenant's share (`503 ZN-F237`).
 //! Memory is the chunk in hand and one hash state, whatever the size. Once the body is in,
 //! [`Upload::finish`] reads the type and an image's size from the spool file (at most
-//! `ZN_FILES_SNIFF_BYTES`).
+//! `ZN_FILES_SNIFF_BYTES`). Each spool write and the sniff are blocking file steps of the tenant
+//! ([`crate::Steps`]), so a stalled disk ties up permits, never the whole blocking pool.
 
+use std::io::Write as _;
+use std::sync::Arc;
 use std::time::Instant;
 
-use tokio::io::AsyncWriteExt as _;
 use zn_fair::Share;
 use zn_sql::query::TenantId;
 
@@ -38,7 +40,7 @@ pub struct Upload<'a> {
     pub(crate) slot: Slot,
     pub(crate) limit: u64,
     pub(crate) spool: Share<TenantId>,
-    pub(crate) file: tokio::fs::File,
+    pub(crate) file: Arc<std::fs::File>,
     pub(crate) removal: Removal,
     pub(crate) hasher: aws_lc_rs::digest::Context,
     pub(crate) len: u64,
@@ -66,8 +68,8 @@ impl Upload<'_> {
     ///
     /// # Errors
     /// `ZN-F231` past the limit (nothing of the chunk is written), `ZN-F249` past the tenant's bytes
-    /// per minute, `ZN-F237` when the spool or the tenant's share of it is full, or a spool write
-    /// failure.
+    /// per minute, `ZN-F237` when the spool or the tenant's share of it is full, `ZN-F250` when no
+    /// file step is free, or a spool write failure.
     pub async fn push(&mut self, chunk: &[u8], now: Instant) -> Result<(), FilesError> {
         let n = chunk.len() as u64;
         let len = self.len.saturating_add(n);
@@ -82,7 +84,14 @@ impl Upload<'_> {
                 .await
                 .map_err(|_| FilesError::SpoolFull)?;
         }
-        self.file.write_all(chunk).await.map_err(|e| spool_io(&e))?;
+        let (file, owned) = (self.file.clone(), chunk.to_vec());
+        self.files
+            .steps
+            .run(self.slot.tenant, move || {
+                (&*file).write_all(&owned).map_err(|e| spool_io(&e))
+            })
+            .await
+            .map_err(spool_step)?;
         self.hasher.update(chunk);
         self.len = len;
         Counters::add(&self.files.counters.bytes, n);
@@ -100,18 +109,21 @@ impl Upload<'_> {
         self.len == 0
     }
 
-    /// The body is in: the spool file flushed, its hash finished, its head sniffed.
+    /// The body is in (every write was awaited, so the spool file holds it): its hash finished, its
+    /// head sniffed.
     ///
     /// # Errors
-    /// A spool write or read failure.
-    pub async fn finish(mut self) -> Result<Spooled, FilesError> {
-        self.file.flush().await.map_err(|e| spool_io(&e))?;
-        let file = self.file.into_std().await;
-        let cap = self.files.settings.sniff_bytes;
-        let sniffed = tokio::task::spawn_blocking(move || sniff::sniff(&file, cap))
+    /// `ZN-F250` when no file step is free, or a spool read failure.
+    pub async fn finish(self) -> Result<Spooled, FilesError> {
+        let (file, cap) = (self.file.clone(), self.files.settings.sniff_bytes);
+        let sniffed = self
+            .files
+            .steps
+            .run(self.slot.tenant, move || {
+                sniff::sniff(&*file, cap).map_err(|e| spool_io(&e))
+            })
             .await
-            .map_err(|_| FilesError::Spool(std::io::ErrorKind::Other))?
-            .map_err(|e| spool_io(&e))?;
+            .map_err(spool_step)?;
         let digest = self.hasher.finish();
         let mut sha256 = [0_u8; 32];
         sha256.copy_from_slice(digest.as_ref());
@@ -154,6 +166,14 @@ impl Spooled {
     }
 }
 
+/// A spool step that panicked is the spool failing (an internal error), not the store.
+fn spool_step(e: FilesError) -> FilesError {
+    match e {
+        FilesError::Store(_) => FilesError::Spool(std::io::ErrorKind::Other),
+        e => e,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +185,16 @@ mod tests {
         assert_eq!(permits_for(SPOOL_STEP), 1);
         assert_eq!(permits_for(SPOOL_STEP + 1), 2);
         assert_eq!(permits_for(u64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn a_spool_step_that_panicked_is_the_spool_failing() {
+        let panicked = spool_step(FilesError::Store("stopped".into()));
+        assert!(matches!(
+            panicked,
+            FilesError::Spool(std::io::ErrorKind::Other)
+        ));
+        let busy = spool_step(FilesError::Steps { tenant: true });
+        assert!(matches!(busy, FilesError::Steps { tenant: true }));
     }
 }

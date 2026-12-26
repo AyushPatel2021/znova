@@ -31,7 +31,7 @@
 // of `grammar.free` only when called; the SDK cannot see which function it resolves to, so what the SDK
 // functions return is branded (`condition.ts`) and anything else is refused where it is used.
 
-import { createScanner, SyntaxKind, tokenIsIdentifierOrKeyword } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind, tokenIsIdentifierOrKeyword } from "typescript/ast";
 
 import type { Code } from "./errors.ts";
 

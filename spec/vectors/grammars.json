@@ -1,0 +1,119 @@
+{
+  "description": "Names each grammar of the element policy (packages/sdk/src/view-policy.json, docs/decisions.md 4.4 part 5) accepts and refuses, run by both sides against the policy's own patterns: zn-engine through manifest::view::grammar (policy/tests.rs), the SDK through new RegExp(`^(?:${pattern})$`) (view-limits.test.ts). Each name is matched whole. outside_subset lists patterns the Rust reader refuses (the subset both engines read alike), run by zn-engine only.",
+  "grammars": {
+    "tag": {
+      "accept": [
+        "a",
+        "h1",
+        "p",
+        "field",
+        "action-button",
+        "mail-timeline-2",
+        "x-1-2"
+      ],
+      "refuse": [
+        "",
+        "1a",
+        "Field",
+        "actionButton",
+        "action--button",
+        "action-",
+        "-action",
+        "a_b",
+        "a b",
+        "a:b",
+        "é"
+      ]
+    },
+    "argument": {
+      "accept": [
+        "label",
+        "modelValue",
+        "data-url",
+        "x1",
+        "a-B"
+      ],
+      "refuse": [
+        "",
+        "Label",
+        "1a",
+        "-a",
+        "a_b",
+        "a:b",
+        "a.b",
+        "a b",
+        "[x]"
+      ]
+    },
+    "event": {
+      "accept": [
+        "click",
+        "row-click",
+        "update:modelValue",
+        "update:model-value"
+      ],
+      "refuse": [
+        "",
+        "Click",
+        "update:",
+        ":x",
+        "a:b:c",
+        "a::b",
+        "update:Model",
+        "on click"
+      ]
+    },
+    "suffix": {
+      "accept": [
+        "id",
+        "row-id",
+        "x1",
+        "a-"
+      ],
+      "refuse": [
+        "",
+        "Row",
+        "1a",
+        "-a",
+        "a_b",
+        "a:b",
+        "a.b"
+      ]
+    },
+    "id": {
+      "accept": [
+        "main",
+        "lines_box",
+        "a1",
+        "a_",
+        "box2_b"
+      ],
+      "refuse": [
+        "",
+        "Main",
+        "lines-box",
+        "_a",
+        "1a",
+        "a b",
+        "a:b",
+        "a@1",
+        "a>b"
+      ]
+    }
+  },
+  "outside_subset": [
+    "a|b",
+    "a.b",
+    "^a",
+    "a$",
+    "\\d",
+    "a{2}",
+    "[^a]",
+    "[]",
+    "()",
+    "a**",
+    "[--z]",
+    "[a-c-e]",
+    "[a--]"
+  ]
+}

@@ -265,6 +265,7 @@ pub fn ensure_key(tenant: TenantId, wrapped: &[u8], master_version: i64) -> Fixe
         },
         rows: true,
         what: "secret data key",
+        audit: None,
     }
 }
 
@@ -318,6 +319,7 @@ pub fn set(secret: &SetSecret<'_>) -> Fixed {
         },
         rows: false,
         what: "secret set",
+        audit: None,
     }
 }
 
@@ -337,6 +339,7 @@ pub fn delete(tenant: TenantId, name: &str) -> Fixed {
         },
         rows: true,
         what: "secret delete",
+        audit: None,
     }
 }
 
@@ -354,6 +357,7 @@ pub fn fetch(tenant: TenantId, names: &[String]) -> Fixed {
         },
         rows: true,
         what: "secret fetch",
+        audit: None,
     }
 }
 

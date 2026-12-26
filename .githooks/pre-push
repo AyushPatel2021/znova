@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Clippy before every push (routine RO6): a red CI run emails the owner, and pushing before clippy
+# Clippy, and tools/check_repo.py --base origin/main, before every push (routine RO6): a red CI run emails the owner, and pushing before clippy
 # finished happened twice. Lints the workspace crates the pushed commits change since they left
 # origin/main (a file outside crates/ counts for each crate that compiles it in with include_str! or
 # include_bytes!), plus the members that depend on them directly (a bigger future or a changed signature
@@ -10,8 +10,10 @@ root="$(git rev-parse --show-toplevel)"
 cd "$root"
 zero=0000000000000000000000000000000000000000
 changed=""
+pushes_head=""
 while read -r _local_ref local_sha _remote_ref _remote_sha; do
   [ "$local_sha" = "$zero" ] && continue
+  [ "$local_sha" = "$(git rev-parse HEAD)" ] && pushes_head=1
   base="$(git merge-base origin/main "$local_sha" 2>/dev/null || true)"
   if [ -z "$base" ]; then
     echo "pre-push: no merge base with origin/main (fetch it?): linting everything since the first commit" >&2
@@ -20,6 +22,13 @@ while read -r _local_ref local_sha _remote_ref _remote_sha; do
   changed+="$(git diff --name-only "$base" "$local_sha")"$'\n'
 done
 [ -n "${changed//[[:space:]]/}" ] || exit 0
+
+# The repository checks against origin/main too (#564): the added-files status rule passed --staged and turned CI
+# red once (#501). They read the checkout, so they run when the push holds HEAD; another ref is CI's to check.
+if [ -n "$pushes_head" ]; then
+  python3 "$root/tools/check_repo.py" --base origin/main \
+    || { echo "pre-push: tools/check_repo.py --base origin/main failed: fix it before pushing" >&2; exit 1; }
+fi
 
 crates="$(printf '%s' "$changed" | python3 "$root/tools/push_crates.py")"
 [ -n "$crates" ] || exit 0

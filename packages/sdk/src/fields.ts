@@ -165,6 +165,7 @@ export function makeField<T extends Traits>(type: FieldTypeJson, options: Common
   if (options.label !== undefined) {
     requireText("field label", options.label);
   }
+  if (options.secret === true) refuseSecret(type, options);
   const field: { -readonly [K in keyof FieldDef]: FieldDef[K] } = { type, help: options.help };
   if (options.label !== undefined) field.label = options.label;
   if (options.required === true) field.required = true;
@@ -545,5 +546,19 @@ export function requireEndAtSystemColumn(what: string, path: string, code?: Code
   const column = path.split(".").slice(0, -1).find(isSystemColumnName);
   if (column !== undefined) {
     throw new DefinitionError(`${what} uses ${path}: a path ends at a system column`, `end the path at ${column}`, code);
+  }
+}
+
+/**
+ * Refuses a secret field `zn check` would (`ZN-E139`): a kind other than string, text and json, or one with
+ * an index, a default or a function default. At definition, so `zn-build` never writes the literal default of
+ * a secret into `dist/manifest.json`.
+ */
+function refuseSecret(type: FieldTypeJson, options: Common<unknown>): void {
+  if (type.kind !== "string" && type.kind !== "text" && type.kind !== "json") {
+    throw new DefinitionError(`only string, text and json fields can be secret, not ${type.kind} (zn check ZN-E139)`, "store the secret in a string, text or json field", CODES.authoring);
+  }
+  if (options.index === true || options.default !== undefined || options.defaultFunction !== undefined) {
+    throw new DefinitionError("a secret field cannot be indexed or have a default (zn check ZN-E139)", "remove index, default and defaultFunction from the secret field", CODES.authoring);
   }
 }

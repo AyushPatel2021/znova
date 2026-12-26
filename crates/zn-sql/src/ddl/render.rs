@@ -1,7 +1,7 @@
 //! SQL text for [`DdlOp`]. Names are always quoted idents, values always typed literals.
 
 use super::{
-    AppRole, Check, Column, ColumnType, CommentOn, CreateControlTable, DdlOp, DefaultExpr,
+    AppRole, Check, Column, ColumnType, CommentOn, Compare, CreateControlTable, DdlOp, DefaultExpr,
     ForeignKey, Function, Identity, Index, IndexFilter, Language, Literal, NamedCheck, OnDelete,
     PartialIndex, PrimaryKey, QUOTE_TAG, ReadGrant, Returns, SEARCH_PATH, Security, SqlText,
     TENANT_COLUMN, TENANT_POLICY, TableColumn, Volatility,
@@ -107,6 +107,7 @@ pub(super) fn statements(op: &DdlOp) -> Vec<String> {
             rights,
         } => vec![grant(table, role, rights)],
         DdlOp::Data(super::DataStep::AuditStart) => vec![crate::audit::START.to_owned()],
+        DdlOp::NoDelete { .. } | DdlOp::FillFactor { .. } => vec![kept_rows(op)],
     }
 }
 
@@ -166,6 +167,7 @@ fn column_type(ty: ColumnType) -> String {
         ColumnType::Timestamptz => "timestamptz".into(),
         ColumnType::Jsonb => "jsonb".into(),
         ColumnType::Bytea => "bytea".into(),
+        ColumnType::Int4Array => "int4[]".into(),
     }
 }
 
@@ -218,6 +220,7 @@ fn check(check: &Check) -> String {
             format!("octet_length({column}) BETWEEN {min} AND {max}")
         }
         Check::AtLeast { column, min } => format!("{column} >= {min}"),
+        Check::Between { column, min, max } => format!("{column} BETWEEN {min} AND {max}"),
     }
 }
 
@@ -463,6 +466,25 @@ fn partial_index(p: &PartialIndex) -> String {
             let values: Vec<String> = values.iter().map(literal).collect();
             format!("{column} IN ({})", values.join(", "))
         }
+        IndexFilter::EqualsAndCompare {
+            column,
+            value,
+            left,
+            compare,
+            right,
+        } => {
+            let op = match compare {
+                Compare::Less => "<",
+                Compare::AtLeast => ">=",
+            };
+            format!("{column} = {} AND {left} {op} {right}", literal(value))
+        }
+        IndexFilter::Numbered { column } => {
+            return format!(
+                "{} NULLS NOT DISTINCT WHERE {column} IS NOT NULL",
+                create_index(&p.index)
+            );
+        }
     };
     format!("{} WHERE {filter}", create_index(&p.index))
 }
@@ -672,4 +694,17 @@ fn read_only(table: &Ident, app_role: &AppRole) -> String {
 fn grant(table: &Ident, role: &AppRole, rights: &[super::TableRight]) -> String {
     let rights: Vec<&str> = rights.iter().map(|r| r.as_sql()).collect();
     format!("GRANT {} ON {table} TO {role}", rights.join(", "))
+}
+
+/// The text of [`DdlOp::NoDelete`] and [`DdlOp::FillFactor`] (a sequence counter's table, whose rows
+/// stay and are updated in place); empty for any other op.
+fn kept_rows(op: &DdlOp) -> String {
+    match op {
+        DdlOp::NoDelete { table, app_role } => format!("REVOKE DELETE ON {table} FROM {app_role}"),
+        DdlOp::FillFactor { table, percent } => format!(
+            "ALTER TABLE {table} SET (fillfactor = {})",
+            (*percent).clamp(10, 100)
+        ),
+        _ => String::new(),
+    }
 }

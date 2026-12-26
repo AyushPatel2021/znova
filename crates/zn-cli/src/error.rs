@@ -77,6 +77,9 @@ pub enum CliError {
     /// `ZN-C723`: `zn maintain` could not write every tenant's audit anchor (the partition steps
     /// reported stay done).
     Anchors(String),
+    /// The requeue of dead jobs, with its own `ZN-J84x` code (`zn jobs requeue`; docs/decisions.md
+    /// 2.3 "Requeue of a dead job").
+    Requeue(zn_jobs::RequeueError),
 }
 
 impl CliError {
@@ -110,6 +113,7 @@ impl CliError {
             Self::Audit(e) => e.code(),
             Self::Unverified(_) => "ZN-C722",
             Self::Anchors(_) => "ZN-C723",
+            Self::Requeue(e) => e.code(),
         }
     }
 
@@ -185,6 +189,7 @@ impl fmt::Display for CliError {
             Self::Refused(e) => e.fmt(f),
             Self::Secret(e) => e.fmt(f),
             Self::Audit(e) => e.fmt(f),
+            Self::Requeue(e) => e.fmt(f),
         }
     }
 }
@@ -254,6 +259,12 @@ impl From<zn_sql::audit::AuditError> for CliError {
 impl From<zn_secret::SecretError> for CliError {
     fn from(e: zn_secret::SecretError) -> Self {
         Self::Secret(e)
+    }
+}
+
+impl From<zn_jobs::RequeueError> for CliError {
+    fn from(e: zn_jobs::RequeueError) -> Self {
+        Self::Requeue(e)
     }
 }
 

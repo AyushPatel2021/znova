@@ -11,7 +11,7 @@ import { test } from "node:test";
 import type { BuildManyOptions, BuildResult } from "../src/build.ts";
 import { main } from "../src/cli/build.ts";
 import type { BuildWarning } from "../src/errors.ts";
-import { pruneStamps, readStamp, type Stamp, sha256Hex, stampFolder, toolsHash, treeHash, writeStamp } from "../src/stamp.ts";
+import { DATA_STAMP_MS, dataCheckCache, pruneStamps, readStamp, type Stamp, STAMP_FORMAT, sha256Hex, stampFolder, toolsHash, treeHash, writeStamp } from "../src/stamp.ts";
 import { buildMany, copyExample, MODEL_TS, MODULE_TS, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 /** A parser that finds every file clean and logs each start to the file a folder's `parser-log.ts` names. */
@@ -222,7 +222,7 @@ test("a stamp whose module folder is gone, or a leftover of a stopped build, is 
   await withScratch(async (dir) => {
     const cache = join(dir, "cache");
     const stamps = stampFolder(cache);
-    assert.equal(stamps, join(cache, "v1"), "a folder per stamp format");
+    assert.equal(stamps, join(cache, `v${String(STAMP_FORMAT)}`), "a folder per stamp format");
     const one = writeModule(join(dir, "one"), { "module.ts": MODULE_TS("one") });
     const two = writeModule(join(dir, "two"), { "module.ts": MODULE_TS("two") });
     for (let i = 0; i < 2; i += 1) await buildMany({ dirs: [one, two], cache });
@@ -242,10 +242,10 @@ test("a stamp whose module folder is gone, or a leftover of a stopped build, is 
     const unrelated = file("unrelated.txt", "kept\n");
     // A stamp over the 64 KB pruning reads, whose folder is gone: found from its start and removed.
     const gone = join(dir, "gone");
-    file(`${sha256Hex(gone)}.json`, `{"format":1,"dir":${JSON.stringify(gone)},"notes":["${"x".repeat(100_000)}"]}`);
+    file(`${sha256Hex(gone)}.json`, `{"format":${String(STAMP_FORMAT)},"dir":${JSON.stringify(gone)},"notes":["${"x".repeat(100_000)}"]}`);
     file(`${"d".repeat(64)}.json`, "{ not a stamp");
     // Another format's folder belongs to another SDK version: never touched.
-    const other = join(cache, "v2");
+    const other = join(cache, `v${String(STAMP_FORMAT + 1)}`);
     mkdirSync(other, { recursive: true });
     writeFileSync(join(other, "CACHEDIR.TAG"), readFileSync(join(stamps, "CACHEDIR.TAG")));
     writeFileSync(join(other, `${"c".repeat(64)}.json`), "{}");
@@ -428,18 +428,8 @@ test("a module renamed in a changed folder drops the reuse of the modules readin
 async function cli(argv: readonly string[], env: Readonly<Record<string, string | undefined>>): Promise<{ code: number; out: string; err: string }> {
   const err: string[] = [];
   const out: string[] = [];
-  // oxlint-disable-next-line typescript/unbound-method -- kept to put back
-  const realErr = process.stderr.write;
-  // oxlint-disable-next-line typescript/unbound-method -- kept to put back
-  const realOut = process.stdout.write;
-  process.stderr.write = ((chunk: string) => (err.push(String(chunk)), true)) as typeof process.stderr.write;
-  process.stdout.write = ((chunk: string) => (out.push(String(chunk)), true)) as typeof process.stdout.write;
-  try {
-    return { code: await main(argv, { env }), out: out.join(""), err: err.join("") };
-  } finally {
-    process.stderr.write = realErr;
-    process.stdout.write = realOut;
-  }
+  const code = await main(argv, { env, out: (text) => out.push(text), err: (text) => err.push(text) });
+  return { code, out: out.join(""), err: err.join("") };
 }
 
 test("zn-build prints unchanged for a reused module, builds everything with --rebuild, and warns (ZN-M123) when the cache cannot be written", async () => {
@@ -449,7 +439,7 @@ test("zn-build prints unchanged for a reused module, builds everything with --re
     const lines = async (argv: readonly string[], vars: Readonly<Record<string, string>> = env): Promise<string> => {
       const { code, out, err } = await cli(argv, vars);
       assert.equal(code, 0, err);
-      // Only the build's lines: the test runner reports through stdout too.
+      // Only the lines naming a manifest written or left unchanged.
       return (out.match(/(?:wrote|unchanged) \S*dist\/manifest\.json[^\n]*\n/g) ?? []).join("");
     };
     assert.match(await lines([one]), /^wrote .*one\/dist\/manifest\.json, .*one\/schema\.lock\.json\n$/);
@@ -472,6 +462,10 @@ test("zn-build prints unchanged for a reused module, builds everything with --re
       ["ZN_BUILD_CHECK_BATCH_BYTES", "268435457"],
       ["ZN_BUILD_CHECK_MS", "999"],
       ["ZN_BUILD_CHECK_REQUEST_MS", "3600001"],
+      ["ZN_BUILD_VIEW_MS", "99"],
+      ["ZN_BUILD_VIEW_HEAP_MB", "4097"],
+      ["ZN_BUILD_DATA_ROWS", "0"],
+      ["ZN_BUILD_DATA_BYTES", "268435457"],
       ["ZN_BUILD_CACHE", "relative/cache"],
     ] as const) {
       const refused = await cli([one], { [name]: value });
@@ -507,7 +501,7 @@ test("the typescript package is a tool by its manifest and its real path; a miss
 /** A stamp of `dir` that reads back (`readStamp`), with made-up hashes. */
 function stampOf(dir: string): Stamp {
   const hex = "a".repeat(64);
-  return { format: 1, dir, own: hex, deps: hex, name: "one", depends: [], reads: [], readManifests: false, outputs: { manifest: hex, logic: null, lock: hex }, notes: [], warnings: [] };
+  return { format: STAMP_FORMAT, dir, own: hex, deps: hex, name: "one", depends: [], reads: [], readManifests: false, outputs: { manifest: hex, logic: null, generators: null, lock: hex }, notes: [], warnings: [] };
 }
 
 test("a stamp folder without CACHEDIR.TAG is not pruned; writing a stamp tags it whenever the tag is missing", async () => {
@@ -563,7 +557,7 @@ test("a stamp folder replaced by a link after the cache was checked gets no stam
     writeStamp(cache, stampOf(one), warn);
     assert.deepEqual(readdirSync(elsewhere), [], "nothing written through the link, not even the tag");
     assert.equal(warnings.length, 1);
-    assert.match(warnings[0] ?? "", /the build cache folder .*v1 is not a folder \(a link is not followed\); no stamp is written there/);
+    assert.match(warnings[0] ?? "", /the build cache folder .*v2 is not a folder \(a link is not followed\); no stamp is written there/);
     warnings.length = 0;
     rmSync(stampFolder(cache), { force: true });
     // A stamp file named through a link: a miss, never read through it.
@@ -630,7 +624,70 @@ test("pruning reads only the tag's signature, from a regular file it opened with
     pruneStamps(cache, warn);
     assert.deepEqual(warnings, []);
     assert.equal(existsSync(dead), false);
-    // A temporary stamp is a new file: one planted at its name is never written through.
-    assert.ok(readFileSync(new URL("../src/stamp.ts", import.meta.url).pathname, "utf8").includes('writeFileSync(temporary, `${JSON.stringify(stamp)}\\n`, { mode: 0o600, flag: "wx" })'));
+    // A temporary stamp is a new file: one planted at its name is never written through (`writeEntry`).
+    assert.ok(readFileSync(new URL("../src/stamp.ts", import.meta.url).pathname, "utf8").includes('writeFileSync(temporary, text, { mode: 0o600, flag: "wx" })'));
+  });
+});
+
+test("a data check stamp names its set of folders, and its key the settings and inputs; a foreign or broken one is a miss; old ones are pruned (#779)", async () => {
+  await withScratch(async (dir) => {
+    const cache = join(dir, "cache");
+    const warnings: string[] = [];
+    const warn = (w: BuildWarning): void => {
+      warnings.push(`${w.code}: ${w.message}`);
+    };
+    const one = join(dir, "one");
+    const two = join(dir, "two");
+    const settings = ["ZN_BUILD_SANDBOX_MS 60000"];
+    const stamps = dataCheckCache(cache, [two, one], settings, warn);
+    assert.ok(stamps !== undefined);
+    assert.equal(stamps.hit("a"), false, "no stamp yet");
+    stamps.passed("a");
+    assert.equal(stamps.hit("a"), true);
+    assert.equal(stamps.hit("b"), false, "other inputs");
+    // The set is the folders' set: their order does not matter, another folder does.
+    assert.equal(dataCheckCache(cache, [one, two], settings, warn)?.hit("a"), true);
+    assert.equal(dataCheckCache(cache, [one], settings, warn)?.hit("a"), false);
+    assert.equal(dataCheckCache(cache, [one, two], ["ZN_BUILD_SANDBOX_MS 60001"], warn)?.hit("a"), false, "another setting");
+    const [name] = readdirSync(stampFolder(cache)).filter((n) => n.startsWith("data-"));
+    assert.ok(name !== undefined);
+    assert.equal(name, `data-${sha256Hex([one, two].sort().join("\0"))}.json`);
+    const path = join(stampFolder(cache), name);
+    // A broken stamp, or one of another format, is a miss.
+    const good = readFileSync(path, "utf8");
+    writeFileSync(path, "{ not json");
+    assert.equal(stamps.hit("a"), false);
+    writeFileSync(path, good.replace(`"format":${String(STAMP_FORMAT)}`, `"format":${String(STAMP_FORMAT + 1)}`));
+    assert.equal(stamps.hit("a"), false);
+    // One another user could write to is a miss with a warning (ZN-M123), and a later clean check replaces it.
+    writeFileSync(path, good);
+    chmodSync(path, 0o666);
+    assert.equal(stamps.hit("a"), false);
+    assert.match(warnings.join("\n"), /ZN-M123: the build cache entry .*data-.* is writable by its group or others .*; the data check runs/);
+    stamps.passed("a");
+    assert.equal(stamps.hit("a"), true);
+    // A check that finds something removes the stamp: nothing clean is left to skip on.
+    stamps.failed();
+    assert.equal(stamps.hit("a"), false);
+    assert.equal(existsSync(path), false);
+    stamps.failed();
+    stamps.passed("a");
+    // A cache folder another user could write to is not used at all (the build warned about it already).
+    chmodSync(cache, 0o777);
+    assert.equal(dataCheckCache(cache, [one, two], settings, warn), undefined);
+    chmodSync(cache, 0o700);
+    // Pruning: a data stamp no clean check wrote for DATA_STAMP_MS goes, a newer one and its leftovers' rules hold.
+    const leftover = `data-${"e".repeat(64)}.json.1.abcd0123.tmp`;
+    writeFileSync(join(stampFolder(cache), leftover), "{");
+    const old = (Date.now() - DATA_STAMP_MS - 60_000) / 1000;
+    const stale = `data-${"f".repeat(64)}.json`;
+    writeFileSync(join(stampFolder(cache), stale), good);
+    utimesSync(join(stampFolder(cache), stale), old, old);
+    utimesSync(join(stampFolder(cache), leftover), old, old);
+    pruneStamps(cache, warn);
+    const left = readdirSync(stampFolder(cache));
+    assert.equal(left.includes(stale), false, "the old data stamp is pruned");
+    assert.equal(left.includes(leftover), false, "and a leftover of a stopped write");
+    assert.equal(left.includes(name), true, "the fresh one is kept");
   });
 });

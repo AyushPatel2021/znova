@@ -32,7 +32,8 @@ pub enum RenderError {
     /// `ZN-S308`: values of different kinds in one `In` list, one insert/update column or one
     /// column of a row membership's rows ([`crate::query::Cond::RowIn`]).
     MixedKinds(String),
-    /// `ZN-S309`: a column refers to an alias that is not in scope.
+    /// `ZN-S309`: a column refers to an alias that is not in scope, or a walk's edge leaves from a
+    /// tag nothing reaches ([`crate::query::Reach`]).
     UnknownAlias(String),
     /// `ZN-S310`: the same record id twice in one batched update.
     DuplicateId(i64),
@@ -53,6 +54,10 @@ pub enum RenderError {
     /// `ZN-S315`: a statement sent through a method that would drop its answer (`why` names the
     /// statement and the method to use).
     WrongMethod(&'static str),
+    /// `ZN-S350`: a sequence format or draw that cannot be rendered (`what` says why: a part outside
+    /// the grammar, a width out of range, a start out of range, nothing to draw); refused before
+    /// anything is sent.
+    Sequence(String),
 }
 
 impl RenderError {
@@ -75,6 +80,7 @@ impl RenderError {
             Self::Guard(_) => "ZN-S317",
             Self::TooManyRows { .. } => "ZN-S314",
             Self::WrongMethod(_) => "ZN-S315",
+            Self::Sequence(_) => "ZN-S350",
         }
     }
 }
@@ -114,6 +120,7 @@ impl fmt::Display for RenderError {
                 )
             }
             Self::WrongMethod(why) => write!(f, "sent through the wrong method: {why}"),
+            Self::Sequence(what) => write!(f, "a sequence draw cannot be rendered: {what}"),
         }
     }
 }
@@ -212,6 +219,21 @@ pub enum DbError {
     /// [`crate::control::ConcurrentLock::MAX_MS`], or not a whole number of milliseconds; `given` is
     /// the text as written, cut at 32 characters.
     ConcurrentLockSetting { given: String },
+    /// `ZN-S353`: the sequence draw found records it cannot number in their series (`rule`
+    /// [`crate::sequence::DATE_NULL`]: the declared series date is null; [`crate::sequence::KEPT_PERIOD`]:
+    /// a kept number's date parts name another period than its record's date;
+    /// [`crate::sequence::SERIES_MISSED`]: the counter map misses the record's series key); at most
+    /// 10 ids, never values. Nothing was committed.
+    Series { rule: u32, ids: Vec<i64> },
+    /// `ZN-S351`: a series' counter (the next number) would pass its maximum
+    /// ([`crate::sequence::COUNTER_MAX`]), so the largest number a series issues or keeps is one
+    /// below it; never wrapped. Nothing was committed.
+    CounterMax,
+    /// `ZN-S333`: a delete's walk read other rows than its lock read, `tries` times in a row: other
+    /// transactions kept attaching rows below the delete, or moving them away, while it locked
+    /// them (docs/decisions.md 2.2 "Rows attached during a walk"). Nothing was deleted; retry
+    /// shortly.
+    Unsettled { tries: u32 },
 }
 
 impl DbError {
@@ -239,6 +261,9 @@ impl DbError {
             Self::MigrationLockBusy { .. } => "ZN-S395",
             Self::LockWaitSetting { .. } => "ZN-S396",
             Self::ConcurrentLockSetting { .. } => "ZN-S397",
+            Self::Series { .. } => "ZN-S353",
+            Self::CounterMax => "ZN-S351",
+            Self::Unsettled { .. } => "ZN-S333",
         }
     }
 
@@ -250,19 +275,22 @@ impl DbError {
             Self::ReadLocked { .. } => Some(LOCK_NOT_AVAILABLE),
             Self::Verdict { verdict, .. } => Some(verdict.sqlstate()),
             Self::LockCap { .. } => Some(LOCK_CAP_STATE),
+            Self::Series { .. } => Some(crate::sequence::SERIES_STATE),
+            Self::CounterMax => Some("23514"),
             _ => None,
         }
     }
 
     /// How soon a retry may get past this error, for every channel's answer (`Retry-After`): every
-    /// connection busy and a lock wait 1 s, a statement past its bound 2 s; `None` for anything a
-    /// quick retry does not fix.
+    /// connection busy, a lock wait and a delete's walk that did not settle 1 s, a statement past
+    /// its bound 2 s; `None` for anything a quick retry does not fix.
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Busy { .. } | Self::ReadLocked { .. } | Self::AnswerMemory { .. } => {
-                Some(Duration::from_secs(1))
-            }
+            Self::Busy { .. }
+            | Self::ReadLocked { .. }
+            | Self::AnswerMemory { .. }
+            | Self::Unsettled { .. } => Some(Duration::from_secs(1)),
             _ => match self.sqlstate() {
                 Some(LOCK_NOT_AVAILABLE) => Some(Duration::from_secs(1)),
                 Some(QUERY_CANCELED) => Some(Duration::from_secs(2)),
@@ -300,6 +328,34 @@ impl DbError {
                  whole number of milliseconds from {} to {}",
                 crate::control::ConcurrentLock::MIN_MS,
                 crate::control::ConcurrentLock::MAX_MS
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl DbError {
+    /// The text of the sequence draw's refusals ([`DbError::Series`], [`DbError::CounterMax`]),
+    /// after their code.
+    fn fmt_sequence(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Series { rule, ids } => write!(
+                f,
+                "records {ids:?} cannot be numbered in their series ({})",
+                match *rule {
+                    crate::sequence::KEPT_PERIOD => {
+                        "a kept number names another period than its record's date"
+                    }
+                    crate::sequence::SERIES_MISSED => "the counter map misses their series",
+                    _ => "the series date is null",
+                }
+            ),
+            Self::CounterMax => write!(
+                f,
+                "a series' counter would pass its maximum of {} (the largest number a series \
+                 issues or keeps is {}); nothing was committed",
+                crate::sequence::COUNTER_MAX,
+                crate::sequence::COUNTER_MAX - 1
             ),
             _ => Ok(()),
         }
@@ -400,6 +456,12 @@ impl fmt::Display for DbError {
                     "every permit is in use"
                 }
             ),
+            Self::Series { .. } | Self::CounterMax => self.fmt_sequence(f),
+            Self::Unsettled { tries } => write!(
+                f,
+                "the rows below a delete kept changing while it locked them ({tries} walks); \
+                 nothing was deleted, retry shortly"
+            ),
         }
     }
 }
@@ -419,6 +481,12 @@ impl From<tokio_postgres::Error> for DbError {
                 Self::Ended(format!("{} ({})", db.message(), db.code().code()))
             }
             Some(db) if let Some(v) = verdict(db.code().code(), db.detail()) => v,
+            Some(db)
+                if db.code().code() == "23514"
+                    && db.constraint() == Some(crate::sequence::NEXT_CHECK) =>
+            {
+                Self::CounterMax
+            }
             Some(db) => {
                 let sqlstate = db.code().code();
                 Self::Query {
@@ -444,7 +512,7 @@ const ENDED: [&str; 2] = ["25P03", "25P04"];
 /// The SQLSTATE `zn_guard` raises when a [`crate::query::Lock`] matched more rows than its cap.
 pub(crate) const LOCK_CAP_STATE: &str = "ZNV06";
 
-/// A `zn_guard` raise (`ZNV01`-`ZNV06`, `DETAIL` `{"op": n, "rule": n, "ids": [...]}`) as its
+/// A `zn_guard` raise (`ZNV01`-`ZNV07`, `DETAIL` `{"op": n, "rule": n, "ids": [...]}`) as its
 /// error; `None` for any other SQLSTATE, or a `DETAIL` that is not ours (then it stays a plain
 /// [`DbError::Query`], which keeps its SQLSTATE).
 fn verdict(sqlstate: &str, detail: Option<&str>) -> Option<DbError> {
@@ -467,6 +535,9 @@ fn verdict(sqlstate: &str, detail: Option<&str>) -> Option<DbError> {
         .collect::<Option<Vec<i64>>>()?;
     if sqlstate == LOCK_CAP_STATE {
         return Some(DbError::LockCap { cap: rule });
+    }
+    if sqlstate == crate::sequence::SERIES_STATE {
+        return Some(DbError::Series { rule, ids });
     }
     Verdict::from_sqlstate(sqlstate, rule).map(|verdict| DbError::Verdict { verdict, op, ids })
 }
@@ -751,5 +822,20 @@ mod tests {
             let text = e.to_string();
             assert!(text.starts_with("ZN-S335") && text.contains(says), "{text}");
         }
+    }
+
+    // ── a delete's walk that did not settle | rows attached during a walk (#741) ──
+
+    #[test]
+    fn an_unsettled_walk_has_its_code_and_a_short_retry() {
+        let e = DbError::Unsettled { tries: 3 };
+        assert_eq!(e.code(), "ZN-S333");
+        assert_eq!(
+            e.to_string(),
+            "ZN-S333: the rows below a delete kept changing while it locked them (3 walks); \
+             nothing was deleted, retry shortly"
+        );
+        assert_eq!(e.sqlstate(), None);
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(1)));
     }
 }

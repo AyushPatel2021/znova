@@ -13,7 +13,7 @@ Sources (see DEPENDENCIES.md "Data sources"):
   BG and HR on EUR), a few readable country names, the currency symbols, the language endonyms and the
   units with their exact SI and international factors.
 Codes stay ISO 4217 / ISO 3166-1 alpha-2 / BCP 47, and record keys are the lower-cased codes.
-Output: one record per line, exactly as modules/data_check.ts renderDataFile writes it.
+Output: one record per line, exactly as packages/sdk/src/data-check.ts renderDataFile writes it.
 """
 
 import hashlib

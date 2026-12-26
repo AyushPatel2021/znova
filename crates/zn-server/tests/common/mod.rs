@@ -159,6 +159,7 @@ pub async fn install_all(owner: &Admin, manifests: &[Manifest]) -> Result {
         app_role: &app_role()?,
         path_indexes: Some(&std::collections::BTreeSet::new()),
         older_files: false,
+        numbered_held: true,
     })?;
     owner
         .script(&set_lock_timeout(plan.lock_timeout_ms))
@@ -241,6 +242,8 @@ impl Server {
             id: zn_sql::files::MIGRATION,
             ops: zn_sql::files::tables(&app_role()?)?,
         }]);
+        // The delete jobs' tables, which every write checks (docs/decisions.md 2.2).
+        lists.push(zn_sql::cascade::framework_migrations(&app_role()?)?);
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         // Marked by a run of this framework with G a day, so the view is trusted for a day.
         owner
@@ -483,6 +486,8 @@ pub fn err(answer: &(StatusCode, Json)) -> (StatusCode, &str, Option<&str>) {
 }
 
 pub mod jobs;
+pub mod serve;
+pub mod settle;
 pub mod shop;
 
 // ── renamed fields (C5b: answers counted under the names they are written with) ──

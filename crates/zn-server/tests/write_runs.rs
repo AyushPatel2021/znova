@@ -1177,7 +1177,7 @@ fn a_run_whose_write_meets_fewer_rows_than_it_locked_goes_op_by_op() -> Result {
                 json!([update(3, &terms), update(4, &terms)]),
                 (4, 3),
             ),
-            ("deletes", json!([delete(3), delete(4)]), (6, 5)),
+            ("deletes", json!([delete(3), delete(4)]), (8, 5)),
         ] {
             let mut answers = Vec::new();
             let mut sent = Vec::new();
@@ -1188,7 +1188,10 @@ fn a_run_whose_write_meets_fewer_rows_than_it_locked_goes_op_by_op() -> Result {
             }
             // The run costs what op by op alone costs plus the savepoint and the locking read
             // (one round trip, two statements), the write and the rollback (one each), and for
-            // deletes the two reads their notes repeat (one each): the fixed price of a short write.
+            // deletes the reads their notes repeat: the walk, a cursor declared with its first page
+            // behind its lock (one round trip, three statements; a walk declared before the rollback
+            // goes with it and the ops alone declare new ones), and one more read: the fixed price
+            // of a short write.
             let [
                 (together_statements, together_trips),
                 (alone_statements, alone_trips),
@@ -1325,6 +1328,26 @@ fn runs_past_the_savepoints_of_a_transaction_go_op_by_op() -> Result {
             (64, 2, 0),
             "{meter:?}"
         );
+        Ok(())
+    })?
+}
+
+/// Records updated then deleted in the same set (#702): the deletes go as one run, after the
+/// updated records' scope is checked, and answer and write what op by op does.
+#[test]
+fn a_run_deleting_records_the_set_updated_writes_what_op_by_op_writes() -> Result {
+    zn_sql::block_on(async {
+        let pair = pair().await?;
+        let ops = json!([
+            update(5, &json!({ "terms": "Goes" })),
+            update(6, &json!({ "terms": "Goes" })),
+            update(7, &json!({ "terms": "Stays" })),
+            delete(5),
+            delete(6),
+            delete(8),
+        ]);
+        let (answer, _) = same(&pair, "updated then deleted", &ops).await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
         Ok(())
     })?
 }

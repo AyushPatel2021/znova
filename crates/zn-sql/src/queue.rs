@@ -7,7 +7,10 @@
 //! machines agree on when a lease ends. Times cross as whole epoch seconds, except a lease's length
 //! (fractional seconds, so a worker's own deadline never outlives it).
 
+mod give_back;
+mod requeue;
 mod tables;
+mod tick;
 
 use serde_json::Value as Json;
 
@@ -15,7 +18,20 @@ use crate::db::{Answer, Fixed, Row, Tx};
 use crate::error::DbError;
 use crate::query::{Statement, TenantId, Value};
 
-pub use tables::{lease_indexes, purge_index, tables};
+pub use give_back::{GIVE_BACK, give_back_item, given_back};
+pub use requeue::{
+    PICK_BY_ID, PICK_BY_KIND, Picked, RequeueScope, pick_item, picked_of, requeue_item,
+};
+pub use tables::{
+    dead_kind_index, lease_indexes, lease_kind_indexes, purge_index, running_kind_index, tables,
+};
+// Appended: the state index leaves (#595).
+pub use requeue::REQUEUE;
+pub use tables::state_index_drop;
+pub use tick::{
+    FIRINGS, Firings, defer_due_item, defer_unknown_item, firings_item, firings_of, schedules_item,
+    schedules_of, set_schedules_item, tick_item, tick_of,
+};
 
 /// The queue: one row per job.
 pub const JOB_TABLE: &str = "zn_job";
@@ -26,6 +42,14 @@ pub const STATES: [&str; 4] = ["ready", "running", "done", "dead"];
 /// The most expired last-attempt jobs one lease buries ([`Ask::bury`], the top of `ZN_JOBS_BURY_PAGE`):
 /// a lease's burial stays a few milliseconds and its locks a bounded set however large the backlog.
 pub const BURY_MAX: u32 = 10_000;
+/// The kinds a lease's walk of the tenant's ready (and of its running) kinds reads past the ones the
+/// worker knows, when it looks for jobs no worker ran within the grace ([`Unhandled`]): the walk is
+/// one index descent per kind, so a tenant holding more unknown kinds than this has the first ones
+/// by name buried first, and the walk reaches the rest once those are gone.
+pub const KIND_WALK: u32 = 1_000;
+/// The most kind names of the jobs one lease buried for having no handler that it reports (in
+/// [`LEASE`]'s text as the literal 10): the log line names them, bounded however many kinds there are.
+pub const UNHANDLED_NAMES: usize = 10;
 /// The cron of a schedule state written where the schedule is born (an install, an upgrade, a new
 /// tenant): matching no cron, it makes the next tick compute the first firing (never one in the
 /// past), and its `next_at` of now makes the tenant due for that tick.
@@ -41,12 +65,17 @@ const ENQUEUE: &str = "INSERT INTO \"zn_job\" (\"tenant_id\", \"kind\", \"payloa
 /// One kind set's candidates for [`LEASE`], `$kinds` its kinds (a JSON array) and `$limit` its most
 /// rows. Two index-ordered branches, never one `OR` that sorts the tenant's whole due set (audit 3
 /// T6): per kind the oldest ready jobs (`(tenant_id, kind, run_at, id) WHERE state = 'ready'`), and
-/// the running jobs whose lease ran out with attempts left (`(tenant_id, lease_until) WHERE state =
-/// 'running'`), each at most `$limit` rows; the oldest `$limit` of them by `run_at` are leased. A
-/// limit of 0 reads nothing (the `Limit` node never starts its input). Each candidate also says
-/// since when it was due (`due`): a ready job since its `run_at`, an expired one since its lease
-/// ran out (`lease_until`, never null there: the branch reads `lease_until < now()`), so the lease
-/// a dead worker held is never counted as queue wait.
+/// per kind the running jobs whose lease ran out with attempts left (`(tenant_id, kind, lease_until)
+/// WHERE state = 'running' AND attempts < max_attempts`, #598: one range per kind, so a backlog of
+/// expired jobs of kinds the worker does not run is never read), each at most `$limit` rows; the
+/// oldest `$limit` of them by `run_at` are leased. The expired branch runs only when `sk` walked a
+/// kind, and `sk` walks only when the tenant holds a lease that ran out (one descent of
+/// `zn_job__running__ix (tenant_id, lease_until) WHERE state = 'running'`, the due listing's lease
+/// half), so an idle tenant, and a busy one whose leases all hold, pays that one descent, never one
+/// per kind (rv659: 200 kinds cost 406 buffers on every lease before). A limit of 0 reads nothing (the `Limit` node never starts its
+/// input). Each candidate also says since when it was due (`due`): a ready job since its `run_at`, an
+/// expired one since its lease ran out (`lease_until`, never null there: the branch reads
+/// `lease_until < now()`), so the lease a dead worker held is never counted as queue wait.
 macro_rules! candidates {
     ($kinds:literal, $limit:literal) => {
         concat!(
@@ -61,42 +90,101 @@ macro_rules! candidates {
             $limit,
             "::int8 FOR UPDATE SKIP LOCKED) AS r UNION ALL SELECT e.\"id\", e.\"run_at\", ",
             "e.\"lease_until\" ",
-            "FROM (SELECT x.\"id\", x.\"run_at\", x.\"lease_until\" FROM \"zn_job\" AS x ",
-            "WHERE x.\"tenant_id\" = $1::int8 ",
-            "AND x.\"state\" = 'running' AND x.\"lease_until\" < now() ",
-            "AND x.\"attempts\" < x.\"max_attempts\" ",
-            "AND x.\"kind\" IN (SELECT jsonb_array_elements_text(",
+            "FROM unnest(ARRAY(SELECT jsonb_array_elements_text(",
             $kinds,
-            "::jsonb)) ORDER BY x.\"lease_until\" LIMIT ",
+            "::jsonb))) AS v(\"kind\") CROSS JOIN LATERAL (SELECT x.\"id\", x.\"run_at\", ",
+            "x.\"lease_until\" FROM \"zn_job\" AS x WHERE x.\"tenant_id\" = $1::int8 ",
+            "AND x.\"state\" = 'running' AND x.\"kind\" = v.\"kind\" AND x.\"lease_until\" < now() ",
+            "AND x.\"attempts\" < x.\"max_attempts\" ORDER BY x.\"lease_until\" LIMIT ",
             $limit,
-            "::int8 FOR UPDATE SKIP LOCKED) AS e) AS d ORDER BY d.\"run_at\", d.\"id\" LIMIT ",
+            "::int8 FOR UPDATE SKIP LOCKED) AS e WHERE EXISTS (SELECT 1 FROM sk ",
+            "WHERE sk.\"kind\" IS NOT NULL)) AS d ORDER BY d.\"run_at\", d.\"id\" LIMIT ",
             $limit,
             "::int8"
         )
     };
 }
 
+/// The distinct kinds of the tenant's jobs in one state, one index descent each in kind order (a loose
+/// index scan), at most `$10` of them: `$name` the CTE, `$state` the state's condition on `q`, `$gate`
+/// the anchor's condition.
+macro_rules! kinds_walk {
+    ($name:literal, $state:literal, $gate:literal) => {
+        concat!(
+            $name,
+            " (\"n\", \"kind\") AS (SELECT 1, (SELECT q.\"kind\" FROM \"zn_job\" AS q ",
+            "WHERE q.\"tenant_id\" = $1::int8 AND ",
+            $state,
+            " ORDER BY q.\"kind\" LIMIT 1)",
+            $gate,
+            " UNION ALL SELECT r.\"n\" + 1, (SELECT q.\"kind\" FROM \"zn_job\" AS q ",
+            "WHERE q.\"tenant_id\" = $1::int8 AND ",
+            $state,
+            " AND q.\"kind\" > r.\"kind\" ORDER BY q.\"kind\" LIMIT 1) FROM ",
+            $name,
+            " AS r WHERE r.\"kind\" IS NOT NULL AND r.\"n\" < $10::int8)"
+        )
+    };
+}
+
+/// The jobs of one state whose kind is none of `$8` (the kinds the worker knows) and which have been
+/// due for longer than the grace `$9` (seconds; NULL buries nothing): per walked kind (`$walk`) one
+/// range of its index (`$cond` and `$order` on `q`), at most `$7` in all.
+macro_rules! unhandled {
+    ($walk:literal, $cond:literal, $order:literal) => {
+        concat!(
+            "(SELECT y.\"id\" FROM ",
+            $walk,
+            " CROSS JOIN LATERAL (SELECT q.\"id\" FROM \"zn_job\" AS q ",
+            "WHERE q.\"tenant_id\" = $1::int8 AND q.\"kind\" = ",
+            $walk,
+            ".\"kind\" AND ",
+            $cond,
+            " ORDER BY ",
+            $order,
+            " LIMIT $7::int8 FOR UPDATE SKIP LOCKED) AS y WHERE ",
+            $walk,
+            ".\"kind\" IS NOT NULL AND ",
+            $walk,
+            ".\"kind\" NOT IN (SELECT jsonb_array_elements_text($8::jsonb)) LIMIT $7::int8)"
+        )
+    };
+}
+
 /// A visit's whole lease in one statement (MR-5, docs/decisions.md 2.3): the burial of up to `$7` of
-/// the running jobs whose lease ran out on their last attempt (`x` picks them, oldest lease first and
-/// skipping rows another transaction holds, and `b` buries them; the rows the lease's expired branch
-/// never takes: `attempts >= max_attempts` against `<`; a backlog past `$7` is left to the next
-/// leases, so one lease never locks or writes an unbounded set), up to `$2` plain jobs of the kinds `$4` (`p`) and
-/// up to `$5` effect jobs of the kinds `$6` (`f`), each set with its own limit, so an effect job never
-/// takes a writer slot's place and the per-tenant caps stay those of two leases. The two kind sets
-/// are disjoint by contract ([`Ask`]); should one kind be in both, its job is still leased once, as a
-/// plain one (`f` leaves out what `p` took). The candidates are `MATERIALIZED` CTEs, evaluated exactly
-/// once: as `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR UPDATE SKIP LOCKED)` the planner may run
-/// the subquery again for each row, and a rerun skips the rows the statement itself just updated, so
-/// one lease could take more than its limit. Each lease counts an attempt, sets `lease_until` `$3`
-/// seconds after the transaction's start and a new token.
+/// the running jobs whose lease ran out on their last attempt (`x` picks them over
+/// `zn_job__last_attempt__ix`, oldest lease first and skipping rows another transaction holds, and
+/// `b` buries them; the rows the lease's expired branch never takes: `attempts >= max_attempts`
+/// against `<`; a backlog past `$7` is left to the next leases, so one lease never locks or writes an
+/// unbounded set), the burial of up to `$7` ready and up to `$7` expired jobs (attempts left) of kinds
+/// none of `$8`, due for longer than the grace `$9` (`o` and `ob`, `ZN-J820`, #598: `rk` and `sk` walk
+/// the tenant's distinct ready and running kinds, one descent each and at most `$10`; the ready walk
+/// starts only when the tenant's oldest ready job is past the grace, the running walk only when its
+/// oldest lease ran out, one descent each), up to `$2` plain
+/// jobs of the kinds `$4` (`p`) and up to `$5` effect jobs of the kinds `$6` (`f`), each set with its
+/// own limit, so an effect job never takes a writer slot's place and the per-tenant caps stay those of
+/// two leases. `$8` holds `$4` and `$6` ([`lease_statement`] adds them), so `o` never takes a row `p` or
+/// `f` may lease. The two kind sets are disjoint by contract ([`Ask`]); should one kind be in both,
+/// its job is still leased once, as a plain one (`f` leaves out what `p` took). The candidates are
+/// `MATERIALIZED` CTEs, evaluated exactly once: as `UPDATE ... WHERE id IN (SELECT ... LIMIT n FOR
+/// UPDATE SKIP LOCKED)` the planner may run the subquery again for each row, and a rerun skips the
+/// rows the statement itself just updated, so one lease could take more than its limit. Each lease
+/// counts an attempt, sets `lease_until` `$3` seconds after the transaction's start and a new token.
 ///
 /// Rows: the burial count first on every row, then the leased job, whether it is an effect job and
 /// how long it had been due (microseconds from its `due`, the `run_at` of a ready job or the
-/// `lease_until` of an expired one, to the transaction's start, never negative); plain jobs first, each set in lease order (`run_at`, then `id`). A lease that took nothing
-/// answers one row with the count and no job.
+/// `lease_until` of an expired one, to the transaction's start, never negative), then the count of
+/// jobs buried for having no handler and the first [`UNHANDLED_NAMES`] of their kinds by name (a JSON
+/// array, for the log line), then, for a lease that took nothing, the milliseconds until its first
+/// burial of a job no worker runs ([`Leases::bury_in`], #776: `dk` walks the tenant's distinct ready
+/// kinds with the oldest `run_at` of each, one descent of `zn_job__kind_ready__ix` per kind and at
+/// most `$10`, only when `c` took nothing; NULL when a due one is of a kind of `$8`, when `sk` walked
+/// a kind, or when the walk reached `$10`); plain jobs first, each set in lease order (`run_at`, then
+/// `id`). A lease that took nothing answers one row with the counts and no job.
 /// Public so the plan gate (`tests/queue_plans.rs`) explains exactly this text.
 pub const LEASE: &str = concat!(
-    "WITH x AS MATERIALIZED (SELECT z.\"id\" FROM \"zn_job\" AS z WHERE z.\"tenant_id\" = $1::int8 ",
+    "WITH RECURSIVE x AS MATERIALIZED (SELECT z.\"id\" FROM \"zn_job\" AS z ",
+    "WHERE z.\"tenant_id\" = $1::int8 ",
     "AND z.\"state\" = 'running' AND z.\"lease_until\" < now() ",
     "AND z.\"attempts\" >= z.\"max_attempts\" ORDER BY z.\"lease_until\" LIMIT $7::int8 ",
     "FOR UPDATE SKIP LOCKED), ",
@@ -104,6 +192,37 @@ pub const LEASE: &str = concat!(
     "\"lease_until\" = NULL, \"lease_token\" = NULL, ",
     "\"last_error\" = 'ZN-J704: the lease ran out on the last attempt' ",
     "FROM x WHERE g.\"tenant_id\" = $1::int8 AND g.\"id\" = x.\"id\" RETURNING 1), ",
+    kinds_walk!(
+        "rk",
+        "q.\"state\" = 'ready'",
+        " WHERE (SELECT w.\"run_at\" FROM \"zn_job\" AS w WHERE w.\"tenant_id\" = $1::int8 \
+         AND w.\"state\" = 'ready' ORDER BY w.\"run_at\" LIMIT 1) < now() - \
+         make_interval(secs => $9::float8)"
+    ),
+    ", ",
+    kinds_walk!(
+        "sk",
+        "q.\"state\" = 'running' AND q.\"attempts\" < q.\"max_attempts\"",
+        " WHERE (SELECT w.\"lease_until\" FROM \"zn_job\" AS w WHERE w.\"tenant_id\" = $1::int8 \
+         AND w.\"state\" = 'running' ORDER BY w.\"lease_until\" LIMIT 1) < now()"
+    ),
+    ", o AS MATERIALIZED (",
+    unhandled!(
+        "rk",
+        "q.\"state\" = 'ready' AND q.\"run_at\" < now() - make_interval(secs => $9::float8)",
+        "q.\"run_at\", q.\"id\""
+    ),
+    " UNION ALL ",
+    unhandled!(
+        "sk",
+        "q.\"state\" = 'running' AND q.\"lease_until\" < now() - \
+         make_interval(secs => $9::float8) AND q.\"attempts\" < q.\"max_attempts\"",
+        "q.\"lease_until\""
+    ),
+    "), ob AS (UPDATE \"zn_job\" AS g SET \"state\" = 'dead', \"finished_at\" = now(), ",
+    "\"lease_until\" = NULL, \"lease_token\" = NULL, ",
+    "\"last_error\" = 'ZN-J820: no worker ran this kind within the grace' ",
+    "FROM o WHERE g.\"tenant_id\" = $1::int8 AND g.\"id\" = o.\"id\" RETURNING g.\"kind\"), ",
     "p AS MATERIALIZED (",
     candidates!("$4", "$2"),
     "), f AS MATERIALIZED (",
@@ -111,16 +230,34 @@ pub const LEASE: &str = concat!(
     "), c AS MATERIALIZED (SELECT p.\"id\", p.\"run_at\", p.\"due\", false AS \"effect\" FROM p ",
     "UNION ALL SELECT f.\"id\", f.\"run_at\", f.\"due\", true FROM f ",
     "WHERE f.\"id\" NOT IN (SELECT p.\"id\" FROM p)), ",
+    "dk (\"n\", \"kind\", \"run_at\") AS ((SELECT 1, q.\"kind\", q.\"run_at\" FROM \"zn_job\" AS q ",
+    "WHERE q.\"tenant_id\" = $1::int8 AND q.\"state\" = 'ready' AND $9::float8 IS NOT NULL ",
+    "AND NOT EXISTS (SELECT 1 FROM c) ORDER BY q.\"kind\", q.\"run_at\" LIMIT 1) ",
+    "UNION ALL SELECT r.\"n\" + 1, s.\"kind\", s.\"run_at\" FROM dk AS r CROSS JOIN LATERAL ",
+    "(SELECT q.\"kind\", q.\"run_at\" FROM \"zn_job\" AS q WHERE q.\"tenant_id\" = $1::int8 ",
+    "AND q.\"state\" = 'ready' AND q.\"kind\" > r.\"kind\" ORDER BY q.\"kind\", q.\"run_at\" ",
+    "LIMIT 1) AS s WHERE r.\"n\" < $10::int8), ",
     "u AS (UPDATE \"zn_job\" AS j SET \"state\" = 'running', \"attempts\" = j.\"attempts\" + 1, ",
     "\"lease_until\" = now() + make_interval(secs => $3::float8), ",
     "\"lease_token\" = gen_random_uuid()::text ",
     "FROM c WHERE j.\"tenant_id\" = $1::int8 AND j.\"id\" = c.\"id\" ",
     "RETURNING j.\"id\", j.\"kind\", j.\"payload\", j.\"run_as_user\", j.\"run_as_role\", ",
     "j.\"attempts\", j.\"max_attempts\", j.\"lease_token\"), ",
-    "n AS (SELECT count(*) AS \"buried\" FROM b) ",
+    "n AS (SELECT (SELECT count(*) FROM b) AS \"buried\", ",
+    "(SELECT count(*) FROM ob) AS \"unhandled\", ",
+    "(SELECT coalesce(jsonb_agg(k.\"kind\" ORDER BY k.\"kind\"), '[]'::jsonb) FROM (SELECT DISTINCT ",
+    "ob.\"kind\" FROM ob ORDER BY 1 LIMIT 10) AS k) AS \"kinds\", ",
+    "(SELECT CASE WHEN w.\"stop\" THEN NULL WHEN w.\"secs\" < 0 THEN 0 ",
+    "ELSE ceil(w.\"secs\" * 1000)::int8 END FROM (SELECT count(*) >= $10::int8 ",
+    "OR bool_or(d.\"run_at\" <= now() AND $8::jsonb ? d.\"kind\") ",
+    "OR EXISTS (SELECT 1 FROM sk WHERE sk.\"kind\" IS NOT NULL) AS \"stop\", ",
+    "extract(epoch FROM min(d.\"run_at\") FILTER (WHERE NOT $8::jsonb ? d.\"kind\") ",
+    "+ make_interval(secs => $9::float8) - now()) AS \"secs\" FROM dk AS d) AS w) ",
+    "AS \"bury_in\") ",
     "SELECT n.\"buried\", u.\"id\", u.\"kind\", u.\"payload\", u.\"run_as_user\", u.\"run_as_role\", ",
     "u.\"attempts\", u.\"max_attempts\", u.\"lease_token\", c.\"effect\", ",
-    "greatest(0, extract(epoch FROM now() - c.\"due\") * 1000000)::int8 ",
+    "greatest(0, extract(epoch FROM now() - c.\"due\") * 1000000)::int8, n.\"unhandled\", n.\"kinds\", ",
+    "n.\"bury_in\" ",
     "FROM n LEFT JOIN (u JOIN c ON c.\"id\" = u.\"id\") ON true ",
     "ORDER BY c.\"effect\", c.\"run_at\", c.\"id\""
 );
@@ -200,7 +337,13 @@ const DEFER_UNKNOWN: &str = "WITH d AS MATERIALIZED (SELECT \"name\" FROM \"zn_j
 /// Deletes up to `$4` jobs of tenant `$1` finished (`done`) more than `$2` seconds ago or buried
 /// (`dead`) more than `$3` seconds ago. Each branch names its state as a constant, so the condition
 /// implies the filter of `zn_job__finished__ix` ([`purge_index`]) and the purge reads that index.
-pub const PURGE: &str = "DELETE FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND \"id\" IN \
+/// The outer `DELETE` repeats the state and time conditions (#660): Postgres rechecks only the
+/// target's own conditions on a row another transaction changed while the delete waited for it, so
+/// a row a requeue made `ready` meanwhile ([`requeue_item`]) is kept, never deleted. A page can then
+/// delete fewer than `$4` while due rows remain; the next sweep takes them.
+pub const PURGE: &str = "DELETE FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND ((\"state\" = \
+     'done' AND \"finished_at\" < now() - make_interval(secs => $2::float8)) OR (\"state\" = 'dead' \
+     AND \"finished_at\" < now() - make_interval(secs => $3::float8))) AND \"id\" IN \
      (SELECT \"id\" FROM \"zn_job\" WHERE \"tenant_id\" = $1::int8 AND ((\"state\" = 'done' \
      AND \"finished_at\" < now() - make_interval(secs => $2::float8)) OR (\"state\" = 'dead' \
      AND \"finished_at\" < now() - make_interval(secs => $3::float8))) LIMIT $4::int8)";
@@ -408,16 +551,8 @@ pub async fn bury(tx: &Tx, id: i64, token: &str, error: &str) -> Result<bool, Db
 /// As [`enqueue`].
 pub async fn try_tick(tx: &Tx) -> Result<Option<i64>, DbError> {
     let tenant = tx.tenant();
-    let params = bound(vec![int(i64::from(TICK_LOCK)), int(tenant.0)]);
-    let rows = tx
-        .rows(tenant, Ok(statement(TICK.to_owned(), params)))
-        .await?;
-    let row = decode("tick", rows.first())?;
-    match row.first() {
-        Some(Some(Value::Bool(true))) => Ok(Some(decode("time", cell_int(row, 1))?)),
-        Some(Some(Value::Bool(false))) => Ok(None),
-        _ => Err(DbError::Decode("the tick lock returned no answer".into())),
-    }
+    let rows = tx.rows(tenant, Ok(tick::tick_statement(tenant))).await?;
+    tick::ticked(&rows)
 }
 
 /// Every schedule state of the tenant.
@@ -427,21 +562,9 @@ pub async fn try_tick(tx: &Tx) -> Result<Option<i64>, DbError> {
 pub async fn schedules(tx: &Tx) -> Result<Vec<ScheduleState>, DbError> {
     let tenant = tx.tenant();
     let rows = tx
-        .rows(
-            tenant,
-            Ok(statement(SCHEDULES.to_owned(), bound(vec![int(tenant.0)]))),
-        )
+        .rows(tenant, Ok(tick::schedules_statement(tenant)))
         .await?;
-    rows.iter()
-        .map(|r| {
-            Ok(ScheduleState {
-                name: decode("schedule name", cell_text(r, 0))?,
-                cron: decode("schedule cron", cell_text(r, 1))?,
-                next_at: decode("schedule time", cell_int(r, 2))?,
-                missed: matches!(r.get(3), Some(Some(Value::Bool(true)))),
-            })
-        })
-        .collect()
+    tick::states(&rows)
 }
 
 /// Writes, in one statement, each state of `states`: when its schedule fires next (`next_at`, epoch
@@ -451,27 +574,11 @@ pub async fn schedules(tx: &Tx) -> Result<Vec<ScheduleState>, DbError> {
 /// # Errors
 /// As [`enqueue`].
 pub async fn set_schedules(tx: &Tx, states: &[ScheduleState]) -> Result<(), DbError> {
-    if states.is_empty() {
-        return Ok(());
-    }
-    // An upsert may not touch a row twice: the last entry of a name wins, as row by row.
-    let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    let mut list: Vec<Json> = Vec::with_capacity(states.len());
-    for st in states {
-        let row = serde_json::json!({
-            "name": st.name, "cron": st.cron, "next_at": st.next_at, "missed": st.missed,
-        });
-        if let Some(slot) = at.get(st.name.as_str()).and_then(|&i| list.get_mut(i)) {
-            *slot = row;
-        } else {
-            at.insert(&st.name, list.len());
-            list.push(row);
-        }
-    }
     let tenant = tx.tenant();
-    let params = bound(vec![int(tenant.0), Value::Json(Json::Array(list))]);
-    tx.count(tenant, Ok(statement(SET_SCHEDULES.to_owned(), params)))
-        .await?;
+    let Some(st) = tick::set_schedules_statement(tenant, states) else {
+        return Ok(());
+    };
+    tx.count(tenant, Ok(st)).await?;
     Ok(())
 }
 
@@ -582,22 +689,8 @@ pub async fn enqueue_all(tx: &Tx, jobs: &[Enqueue]) -> Result<Vec<i64>, DbError>
     if jobs.is_empty() {
         return Ok(Vec::new());
     }
-    let list: Vec<Json> = jobs
-        .iter()
-        .map(|job| {
-            serde_json::json!({
-                "kind": job.kind,
-                "payload": job.payload,
-                "run_as_user": job.run_as_user,
-                "run_as_role": job.run_as_role,
-                "max_attempts": job.max_attempts.max(1),
-                "delay": job.delay_secs,
-                "key": job.idempotency_key,
-            })
-        })
-        .collect();
     let tenant = tx.tenant();
-    let params = bound(vec![int(tenant.0), Value::Json(Json::Array(list))]);
+    let params = bound(vec![int(tenant.0), tick::jobs_json(jobs)]);
     let rows = tx
         .rows(tenant, Ok(statement(ENQUEUE_ALL.to_owned(), params)))
         .await?;
@@ -609,16 +702,17 @@ pub async fn enqueue_all(tx: &Tx, jobs: &[Enqueue]) -> Result<Vec<i64>, DbError>
     Ok(ids)
 }
 
-/// An effect job that waits without spending an attempt (`Finish::Later`): `ready` again `$4` seconds
-/// after the transaction's now, its lease's attempt given back (the lease counted it), guarded like
-/// [`complete`]. `last_error` is kept: a wait is not a failure.
+/// A job that waits without spending an attempt (an effect job's `Finish::Later`, a plain handler's
+/// or a claim's `Failure::Later`): `ready` again `$4` seconds after the transaction's now, its
+/// lease's attempt given back (the lease counted it), guarded like [`complete`]. `last_error` is
+/// kept: a wait is not a failure.
 const LATER: &str = "UPDATE \"zn_job\" SET \"state\" = 'ready', \
      \"run_at\" = now() + make_interval(secs => $4::float8), \
      \"attempts\" = greatest(\"attempts\" - 1, 0), \"lease_until\" = NULL, \"lease_token\" = NULL ";
 
 /// Puts the job back, due `delay` after the transaction's now, without counting the attempt its lease
-/// took (an effect job waiting for a rate limit, an open breaker or deferred units); `false` as for
-/// [`complete`]. The caller bounds `delay`.
+/// took (an effect job waiting for a rate limit, an open breaker or deferred units, a plain job
+/// waiting for a spent shared budget); `false` as for [`complete`]. The caller bounds `delay`.
 ///
 /// # Errors
 /// As [`enqueue`].
@@ -656,8 +750,23 @@ pub struct Ask<'a> {
     /// How long each lease lasts from the transaction's start.
     pub lease: std::time::Duration,
     /// The most jobs whose lease ran out on their last attempt the lease buries (1 to [`BURY_MAX`];
-    /// `ZN_JOBS_BURY_PAGE`); the rest are buried by the next leases.
+    /// `ZN_JOBS_BURY_PAGE`), and as many ready and as many expired jobs of a kind no worker ran
+    /// within the grace; the rest are buried by the next leases.
     pub bury: u32,
+    /// The burial of jobs of a kind no worker ran within a grace ([`Unhandled`], `ZN-J820`); `None`
+    /// buries none (a caller that does not know every kind of its worker).
+    pub unhandled: Option<Unhandled<'a>>,
+}
+
+/// Which jobs a lease buries for having no handler (#598): those of a kind outside `known` (the
+/// lease's own kind sets are added) due for longer than `grace`, a ready job since its `run_at`, a
+/// running one with attempts left since its lease ran out. `known` is every kind the worker has a
+/// handler for, whatever the tenant's admission lets run now, so a suspended tenant's module jobs are
+/// never buried as unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unhandled<'a> {
+    pub known: &'a [String],
+    pub grace: std::time::Duration,
 }
 
 /// What one lease did: the jobs it buried (their lease ran out on their last attempt) and the jobs
@@ -665,8 +774,18 @@ pub struct Ask<'a> {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Leases {
     pub expired: u64,
+    /// Jobs buried because no worker ran their kind within the grace (`ZN-J820`).
+    pub unhandled: u64,
+    /// The first [`UNHANDLED_NAMES`] of their kinds by name.
+    pub unhandled_kinds: Vec<String>,
     pub jobs: Vec<Leased>,
     pub effects: Vec<Leased>,
+    /// When the lease took nothing and every due job of the tenant is of a kind outside the
+    /// worker's known ones (no lease ran out either): how long until the first of them is buried
+    /// for having no handler, the earliest such ready job's `run_at` plus the grace (#776). `None`
+    /// when it leased a job, when a due job is of a known kind, when a lease ran out, when the walk
+    /// of the tenant's ready kinds reached its `$10` kinds, or with no grace ([`Ask::unhandled`]).
+    pub bury_in: Option<std::time::Duration>,
 }
 
 /// How a leased job leaves its lease, guarded by its token ([`release_item`]).
@@ -699,6 +818,26 @@ fn lease_statement(tenant: TenantId, ask: &Ask<'_>) -> Statement {
         Value::Json(Json::from(ask.effect_kinds.to_vec())),
         int(bury_page(ask.bury)),
     ]);
+    let (known, grace) = match ask.unhandled {
+        Some(u) => {
+            let mut known: Vec<&str> = u
+                .known
+                .iter()
+                .chain(ask.kinds)
+                .chain(ask.effect_kinds)
+                .map(String::as_str)
+                .collect();
+            known.sort_unstable();
+            known.dedup();
+            (known, Some(Value::Float(u.grace.as_secs_f64())))
+        }
+        None => (Vec::new(), None),
+    };
+    let walk = i64::try_from(known.len())
+        .unwrap_or(i64::MAX)
+        .saturating_add(i64::from(KIND_WALK));
+    let mut params = params;
+    params.extend([Some(Value::Json(Json::from(known))), grace, Some(int(walk))]);
     statement(LEASE.to_owned(), params)
 }
 
@@ -723,6 +862,7 @@ pub fn lease_item(tenant: TenantId, ask: &Ask<'_>) -> Fixed {
         statement: lease_statement(tenant, ask),
         rows: true,
         what: "job lease",
+        audit: None,
     }
 }
 
@@ -742,10 +882,15 @@ fn leases(rows: &[Row]) -> Result<Leases, DbError> {
     let Some(first) = rows.first() else {
         return Err(DbError::Decode("the job lease answered no row".into()));
     };
-    let buried = decode("burial count", cell_int(first, 0))?;
+    let count = |what: &str, i: usize| -> Result<u64, DbError> {
+        u64::try_from(decode(what, cell_int(first, i))?)
+            .map_err(|_| DbError::Decode(format!("the job lease answered a negative {what}")))
+    };
     let mut out = Leases {
-        expired: u64::try_from(buried)
-            .map_err(|_| DbError::Decode("the job lease buried a negative count".into()))?,
+        expired: count("burial count", 0)?,
+        unhandled: count("unhandled count", 11)?,
+        unhandled_kinds: names(first.get(12))?,
+        bury_in: bury_in(first)?,
         ..Leases::default()
     };
     for r in rows {
@@ -808,6 +953,7 @@ pub fn release_item(tenant: TenantId, id: i64, token: &str, how: &Release<'_>) -
         statement: release_statement(tenant, id, token, how),
         rows: false,
         what: "job release",
+        audit: None,
     }
 }
 
@@ -839,6 +985,37 @@ pub fn complete_held(tenant: TenantId, id: i64, token: &str) -> Fixed {
         statement,
         rows: true,
         what: "job completion",
+        audit: None,
+    }
+}
+
+/// The kind names of a lease's answer: a JSON array of at most [`UNHANDLED_NAMES`] texts.
+fn names(cell: Option<&Option<Value>>) -> Result<Vec<String>, DbError> {
+    let bad = || DbError::Decode("the job lease answered malformed kind names".into());
+    let Some(Some(Value::Json(Json::Array(list)))) = cell else {
+        return Err(bad());
+    };
+    if list.len() > UNHANDLED_NAMES {
+        return Err(bad());
+    }
+    list.iter()
+        .map(|k| k.as_str().map(str::to_owned).ok_or_else(bad))
+        .collect()
+}
+
+// ── how long until the first unhandled burial | barren back-off (#776) ──
+
+/// The last column of [`LEASE`]: milliseconds until the first burial of a job no worker runs, or
+/// NULL ([`Leases::bury_in`]).
+fn bury_in(first: &Row) -> Result<Option<std::time::Duration>, DbError> {
+    match first.get(13) {
+        Some(None) => Ok(None),
+        Some(Some(Value::Int(ms))) => u64::try_from(*ms)
+            .map(|ms| Some(std::time::Duration::from_millis(ms)))
+            .map_err(|_| DbError::Decode("the job lease answered a negative burial time".into())),
+        _ => Err(DbError::Decode(
+            "the job lease answered a malformed burial time".into(),
+        )),
     }
 }
 
@@ -859,12 +1036,17 @@ mod tests {
             Some(Value::Text(format!("token-{id}"))),
             Some(Value::Bool(effect)),
             Some(Value::Int(1_500 * id)),
+            Some(Value::Int(0)),
+            Some(Value::Json(serde_json::json!([]))),
+            None,
         ]
     }
 
     fn nothing(buried: i64) -> Row {
-        let mut row = vec![None; 11];
+        let mut row = vec![None; 14];
         row[0] = Some(Value::Int(buried));
+        row[11] = Some(Value::Int(0));
+        row[12] = Some(Value::Json(serde_json::json!([])));
         row
     }
 
@@ -947,6 +1129,7 @@ mod tests {
             effect_kinds: &[],
             lease: std::time::Duration::from_millis(1500),
             bury: BURY_MAX,
+            unhandled: None,
         };
         let st = lease_statement(TenantId(9), &ask);
         assert_eq!(st.sql, LEASE);
@@ -961,6 +1144,13 @@ mod tests {
                 Value::Json(serde_json::json!([])),
                 int(i64::from(BURY_MAX)),
             ])
+            .into_iter()
+            .chain([
+                Some(Value::Json(serde_json::json!([]))),
+                None,
+                Some(int(i64::from(KIND_WALK))),
+            ])
+            .collect::<Vec<_>>()
         );
         let item = lease_item(TenantId(9), &ask);
         assert!(item.rows);
@@ -1077,5 +1267,156 @@ mod tests {
     #[should_panic(expected = "a burial page of 10001 is outside 1 to 10000")]
     fn a_burial_page_over_the_top_fails_a_debug_build() {
         let _ = bury_page(BURY_MAX + 1);
+    }
+
+    // ── the burial of jobs no worker ran | lease kinds (#598) ──
+
+    #[test]
+    fn a_lease_answer_carries_its_unhandled_count_on_every_row() {
+        let mut row = job_row(1, 7, false);
+        row[11] = Some(Value::Int(4));
+        let got = leases(&[row]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((got.expired, got.unhandled, got.jobs.len()), (1, 4, 1));
+        let mut none = nothing(0);
+        none[11] = Some(Value::Int(6));
+        let got = leases(&[none]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            got,
+            Leases {
+                unhandled: 6,
+                ..Leases::default()
+            }
+        );
+        let bad = |rows: &[Row]| leases(rows).err().map(|e| e.code());
+        let mut negative = nothing(0);
+        negative[11] = Some(Value::Int(-1));
+        assert_eq!(bad(&[negative]), Some("ZN-S322"), "a negative count");
+        let mut missing = nothing(0);
+        missing[11] = None;
+        assert_eq!(bad(&[missing]), Some("ZN-S322"), "no unhandled count");
+    }
+
+    #[test]
+    fn a_lease_answer_names_the_kinds_it_buried_as_unhandled() {
+        let mut row = nothing(0);
+        row[11] = Some(Value::Int(3));
+        row[12] = Some(Value::Json(serde_json::json!(["gone:a", "gone:b"])));
+        let got = leases(&[row]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got.unhandled_kinds, ["gone:a", "gone:b"]);
+        let bad = |names: Option<Value>| {
+            let mut row = nothing(0);
+            row[12] = names;
+            leases(&[row]).err().map(|e| e.code())
+        };
+        let eleven: Vec<String> = (0..=UNHANDLED_NAMES).map(|k| format!("k{k}")).collect();
+        for names in [
+            None,
+            Some(Value::Text("gone:a".into())),
+            Some(Value::Json(serde_json::json!({ "kind": "gone:a" }))),
+            Some(Value::Json(serde_json::json!(["gone:a", 1]))),
+            Some(Value::Json(serde_json::json!(eleven))),
+        ] {
+            assert_eq!(bad(names.clone()), Some("ZN-S322"), "{names:?}");
+        }
+        // The statement's own bound is this one.
+        assert!(LEASE.contains(&format!("ORDER BY 1 LIMIT {UNHANDLED_NAMES}) AS k")));
+    }
+
+    #[test]
+    fn the_unhandled_burial_binds_every_known_kind_and_its_grace() {
+        let kinds = ["work".to_owned()];
+        let effects = ["send".to_owned()];
+        // Unsorted, with a duplicate and without the lease's own sets: the statement gets them all,
+        // sorted and once each.
+        let known = ["zz".to_owned(), "aa".to_owned(), "zz".to_owned()];
+        let ask = Ask {
+            limit: 1,
+            kinds: &kinds,
+            effect_limit: 1,
+            effect_kinds: &effects,
+            lease: std::time::Duration::from_secs(30),
+            bury: 10,
+            unhandled: Some(Unhandled {
+                known: &known,
+                grace: std::time::Duration::from_secs(3600),
+            }),
+        };
+        let st = lease_statement(TenantId(9), &ask);
+        assert_eq!(st.sql, LEASE);
+        assert_eq!(
+            st.params[7..],
+            [
+                Some(Value::Json(serde_json::json!(["aa", "send", "work", "zz"]))),
+                Some(Value::Float(3600.0)),
+                Some(int(4 + i64::from(KIND_WALK))),
+            ]
+        );
+        assert_eq!(st.params.len(), 10);
+    }
+
+    #[test]
+    fn the_lease_reads_the_indexes_of_its_branches() {
+        // Each condition the partial indexes of `jobs-0004-lease-kinds` need is written in the text,
+        // so the planner may prove their filters.
+        for part in [
+            "z.\"attempts\" >= z.\"max_attempts\"",
+            "x.\"attempts\" < x.\"max_attempts\" ORDER BY x.\"lease_until\"",
+            "q.\"state\" = 'running' AND q.\"attempts\" < q.\"max_attempts\" ORDER BY q.\"kind\"",
+            "'ZN-J820: no worker ran this kind within the grace'",
+            "n.\"unhandled\", n.\"kinds\", n.\"bury_in\" FROM n",
+            // The running kinds' walk and the expired branch behind it start only when a lease ran
+            // out (rv659).
+            "w.\"state\" = 'running' ORDER BY w.\"lease_until\" LIMIT 1) < now()",
+            // The walk of the ready kinds for the burial time reads `zn_job__kind_ready__ix` in its
+            // order and starts only when nothing was leased (#776).
+            "AND NOT EXISTS (SELECT 1 FROM c) ORDER BY q.\"kind\", q.\"run_at\" LIMIT 1",
+        ] {
+            assert!(LEASE.contains(part), "{part}");
+        }
+        let ops = lease_kind_indexes().unwrap_or_else(|e| panic!("{e}"));
+        let sql: Vec<String> = ops.iter().flat_map(crate::ddl::DdlOp::statements).collect();
+        assert_eq!(
+            sql,
+            [
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"zn_job__kind_lease__ix\" ON \"zn_job\" \
+                 (\"tenant_id\", \"kind\", \"lease_until\") WHERE \"state\" = E'running' AND \
+                 \"attempts\" < \"max_attempts\"",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"zn_job__last_attempt__ix\" ON \"zn_job\" \
+                 (\"tenant_id\", \"lease_until\") WHERE \"state\" = E'running' AND \
+                 \"attempts\" >= \"max_attempts\"",
+            ]
+        );
+    }
+
+    // ── how long until the first unhandled burial | barren back-off (#776) ──
+
+    #[test]
+    fn a_lease_answer_carries_its_burial_time_or_none() {
+        assert_eq!(leases(&[nothing(0)]).map(|l| l.bury_in).ok(), Some(None));
+        let mut row = nothing(0);
+        row[13] = Some(Value::Int(2_941_000));
+        let got = leases(&[row]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(got.bury_in, Some(std::time::Duration::from_secs(2941)));
+        let bad = |cell: Option<Value>| {
+            let mut row = nothing(0);
+            row[13] = cell;
+            leases(&[row]).err().map(|e| e.code())
+        };
+        assert_eq!(
+            bad(Some(Value::Int(-1))),
+            Some("ZN-S322"),
+            "a negative time"
+        );
+        assert_eq!(
+            bad(Some(Value::Text("1".into()))),
+            Some("ZN-S322"),
+            "a text"
+        );
+        let short = nothing(0)[..13].to_vec();
+        assert_eq!(
+            leases(&[short]).err().map(|e| e.code()),
+            Some("ZN-S322"),
+            "no burial time column"
+        );
     }
 }

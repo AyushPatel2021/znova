@@ -45,6 +45,11 @@ test("every committed example manifest and lockfile is what the build produces, 
       if (result.logicPath !== undefined) {
         assert.equal(readFileSync(result.logicPath, "utf8"), readFileSync(committed, "utf8"), `${name}: dist/logic.js is stale; run pnpm build:examples`);
       }
+      const generators = join(SPEC, "examples", name, "dist/generators.json");
+      assert.equal(result.generatorsPath !== undefined, existsSync(generators), `${name}: dist/generators.json is stale; run pnpm build:examples`);
+      if (result.generatorsPath !== undefined) {
+        assert.equal(readFileSync(result.generatorsPath, "utf8"), readFileSync(generators, "utf8"), `${name}: dist/generators.json is stale; run pnpm build:examples`);
+      }
     }
   });
 });

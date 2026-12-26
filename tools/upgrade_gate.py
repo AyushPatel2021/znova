@@ -10,9 +10,9 @@ data, in CI.
 
 `gate` runs the whole upgrade over the release before's binary and checkout (`--old-zn`, `--old-tree`)
 and this one's (`--new-zn`, the repository the tool runs from): the seed through the old record API,
-the framework part of the seed and the held tenant, the snapshot, the new migrate, then the five checks
+the framework part of the seed and the held tenant, the snapshot, the new migrate, then the six checks
 (nothing lost, values kept, both releases serve, a second run changes nothing, the same schema as a
-fresh install). Each failure names its check. It talks to Postgres through `psql` and `pg_dump` (the
+fresh install, new framework tables seeded). Each failure names its check. It talks to Postgres through `psql` and `pg_dump` (the
 catalogue and row reads, with a statement timeout) and to `zn serve` over HTTP on 127.0.0.1 only.
 Passwords, tokens, secret values and file contents are made here at run time, kept in the work folder
 (mode 0700), and never printed. Standard library only.
@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -44,16 +45,27 @@ FIXTURE = Path("spec/upgrade/fixture")
 
 # ── the trigger (decisions 5 "RO2 gate", "The trigger") ──
 
-# A change to any of these runs the gate. `check_repo.py` fails a Rust file outside them that builds
-# framework migration steps, so a new home for migrations cannot slip past the trigger.
-PATHS = (
-    "crates/zn-sql/src/**",
+# The crates whose code an upgrade runs: these and everything they depend on, read from the manifests, since the
+# planner and the install compile in names, parsers and indexes from other crates (#676).
+TRIGGER_ROOTS = ("zn-install", "zn-schema", "zn-sql")
+
+# A change to any of these runs the gate, and so does one to `src/` or `Cargo.toml` of a crate `dependency_closure`
+# finds (a change of features alone does not show in `Cargo.lock`).
+# `check_repo.py` fails a Rust file outside them that builds framework migration steps, so a new home for
+# migrations cannot slip past the trigger.
+FIXED_PATHS = (
     "crates/zn-install/**",
     "crates/zn-schema/**",
     "crates/zn-server/src/migrate.rs",
+    # `migrate.rs` takes the control, app and across roles from here.
+    "crates/zn-server/src/config.rs",
     "crates/zn-auth/src/schema.rs",
-    "crates/zn-jobs/src/lib.rs",
     "crates/zn-cli/src/database.rs",
+    # A crate update or a new toolchain changes what zn is built from without touching any path above.
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    ".cargo/config.toml",
     "modules/*/dist/**",
     "modules/*/schema.lock.json",
     "modules/*/migrations/**",
@@ -62,6 +74,41 @@ PATHS = (
     "tools/upgrade_gate.py",
     ".github/workflows/ci.yml",
 )
+
+
+def dependency_closure(roots: tuple[str, ...], root: Path) -> list[str]:
+    """The folders (relative to `root`) of `roots` (folders of `crates/`) and of every crate they depend on by path,
+    directly or not. Normal and build dependencies, the per-target ones too, and the paths a `workspace = true`
+    entry takes from the root manifest; not dev-dependencies, which no upgrade runs. A manifest that cannot be
+    read, or a path outside the repository, is an error, so the gate runs (CI) rather than being skipped."""
+    root = root.resolve()
+    workspace = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    shared = workspace.get("workspace", {}).get("dependencies", {})
+    found: set[str] = set()
+    todo = [f"crates/{name}" for name in roots]
+    while todo:
+        folder = todo.pop()
+        if folder in found:
+            continue
+        found.add(folder)
+        manifest = tomllib.loads((root / folder / "Cargo.toml").read_text(encoding="utf-8"))
+        for table in [manifest, *manifest.get("target", {}).values()]:
+            for kind in ("dependencies", "build-dependencies"):
+                for key, spec in table.get(kind, {}).items():
+                    base = root / folder
+                    if isinstance(spec, dict) and spec.get("workspace"):
+                        base, spec = root, shared.get(key)
+                    if isinstance(spec, dict) and "path" in spec:
+                        todo.append((base / spec["path"]).resolve().relative_to(root).as_posix())
+    return sorted(found)
+
+
+def trigger_paths(root: Path = ROOT) -> tuple[str, ...]:
+    return FIXED_PATHS + tuple(path for folder in dependency_closure(TRIGGER_ROOTS, root)
+                               for path in (f"{folder}/src/**", f"{folder}/Cargo.toml"))
+
+
+PATHS = trigger_paths()
 
 
 def matches(path: str, pattern: str) -> bool:
@@ -147,6 +194,41 @@ RUN_BOOKKEEPING: dict[str, str] = {
     "zn_tenant_sync.synced_at": "every run that moves a tenant stamps when it finished the tenant's target",
 }
 
+# What the upgrade run may move on any release and a second run does not: {"table.column": reason}. Left out of
+# check 2 only, with no migration to name; check 4 still compares them, so a second run must leave them alone.
+UPGRADE_RUN: dict[str, str] = {
+    "zn_tenant_sync.sync_sha256": "the data half's sync key moves by design whenever a release changes a module's "
+    "manifest or zn-install's SOURCES or SYNC_VERSION, so every tenant runs the data half once more (decisions 5 "
+    "\"Tenants already up to date\")",
+}
+
+# What a run that upgrades a module rewrites by design: {"table.column": reason}. Left out of check 2 only when
+# a module's manifest differs between the release before and this one: zn_module's columns only on the rows of
+# such a module, whose version must then be the head manifest's; the audit head's only for a tenant that
+# moved a module, whose new zn_audit rows must then be exactly the head's step, all module.install. Not in
+# RUN_BOOKKEEPING: a second run upgrades nothing, so check 4 holds these columns still.
+MODULE_UPGRADE: dict[str, str] = {
+    "zn_module.version": "the module's new version",
+    "zn_module.manifest_sha256": "the new manifest's digest",
+    "zn_module.installed": "the new manifest itself",
+    "zn_module.logic_sha256": "the new logic bundle's digest",
+    "zn_module.installed_at": "when the new manifest was installed",
+    "zn_relaxed_mark.release_id": "a run that changes a module marks the newest release",
+    "zn_relaxed_mark.marked_at": "when that run marked it",
+    "zn_audit_head.seq": "each upgrade appends one module.install record per tenant (checked on its own)",
+    "zn_audit_head.hash": "the chain's head moves with that record",
+    "zn_audit_head.last_at": "the time of that record",
+}
+
+# What a run that records a new schema release rewrites by design, a release whose plan changed with no module
+# upgrade included (the first run of a framework that plans more, such as the installed numbered fields'
+# unique indexes, #573): {"table.column": reason}. Left out of check 2 only when the upgrade recorded a
+# zn_schema_release row, and the mark must then name the newest one; check 4 still compares them.
+RELEASE_RECORD: dict[str, str] = {
+    "zn_relaxed_mark.release_id": "a run that records a release marks it as the newest",
+    "zn_relaxed_mark.marked_at": "when that run marked it",
+}
+
 # Framework tables no path of the release before can write: {table: reason}.
 UNSEEDED: dict[str, str] = {
     "zn_blob_trash": "a blob reaches the trash only when its last file is deleted, which the release "
@@ -154,6 +236,12 @@ UNSEEDED: dict[str, str] = {
     "zn_file_derived": "only image uploads get previews; the fixture's file field takes text",
     "zn_module_step": "a data step's progress row lives only while the step runs for a tenant; a finished "
     "step leaves none",
+    "zn_cascade": "only a delete too big for one request starts a delete job, and no route of the release "
+    "before starts one yet",
+    "zn_cascade_work": "a delete job's records, written only by the job no route of the release before starts "
+    "yet",
+    "zn_cascade_value": "a delete job's check pass scratch values, written only while a job no route of the "
+    "release before starts checks its records",
 }
 
 # Framework tables the release before writes only for the held tenant, so they must hold rows there
@@ -183,7 +271,8 @@ def allowlist_problems(framework_ids: set[str] | None = None,
                 out.append(f"{name} {key}: migration {mig!r} is neither a framework id nor module:<name>@<version>")
             elif framework_ids is not None and MIGRATION_ID.match(mig) and mig not in framework_ids:
                 out.append(f"{name} {key}: migration {mig} is in no framework list")
-    for name, entries in (("RUN_BOOKKEEPING", RUN_BOOKKEEPING), ("UNSEEDED", UNSEEDED)):
+    for name, entries in (("RUN_BOOKKEEPING", RUN_BOOKKEEPING), ("UPGRADE_RUN", UPGRADE_RUN), ("UNSEEDED", UNSEEDED),
+                          ("MODULE_UPGRADE", MODULE_UPGRADE), ("RELEASE_RECORD", RELEASE_RECORD)):
         for key, reason in entries.items():
             if not str(reason).strip():
                 out.append(f"{name} {key}: no reason")
@@ -192,7 +281,10 @@ def allowlist_problems(framework_ids: set[str] | None = None,
             ("ROW_DROPS", ROW_DROPS),
             ("VALUE_CHANGES", VALUE_CHANGES),
             ("RUN_BOOKKEEPING", RUN_BOOKKEEPING),
+            ("UPGRADE_RUN", UPGRADE_RUN),
             ("UNSEEDED", UNSEEDED),
+            ("MODULE_UPGRADE", MODULE_UPGRADE),
+            ("RELEASE_RECORD", RELEASE_RECORD),
         ):
             for key in keys:
                 table, _, column = key.partition(".")
@@ -760,14 +852,18 @@ def framework_tables(info: dict[str, dict], models: dict[str, dict]) -> list[str
 
 
 def rows_problems(snap: dict, framework: list[str], tenant_ids: list[str], held_id: str) -> list[str]:
-    """Every framework table holds rows in both framework tenants (the hold tables in the held tenant)."""
+    """Every framework table holds rows in both framework tenants (the hold tables in the held tenant), and an
+    `UNSEEDED` table that does is a stale entry: the seed fills it now, so the gate must check it."""
     out = []
     for t in framework:
-        if t in UNSEEDED:
-            continue
         where = [held_id] if t in HOLD_TABLES else tenant_ids
         have = {tenant_of(r) for r in snap[t]["rows"].values()}
         missing = [w for w in where if w not in have]
+        if t in UNSEEDED:
+            if not missing:
+                out.append(f"rows: UNSEEDED {t} is stale: the release before's seed fills it in tenant(s) "
+                           f"{', '.join(where)}, so drop the entry and let the gate check its rows")
+            continue
         if missing:
             out.append(f"rows: framework table {t} has no row in tenant(s) {', '.join(missing)} before the upgrade "
                        "(seed it, or list it in UNSEEDED with the reason no path of the release before writes it)")
@@ -777,7 +873,7 @@ def rows_problems(snap: dict, framework: list[str], tenant_ids: list[str], held_
 def excluded(table: str) -> set[str]:
     """Columns left out of the value digests of `table` ("*": the whole table)."""
     out = set()
-    for key in [*VALUE_CHANGES, *RUN_BOOKKEEPING]:
+    for key in [*VALUE_CHANGES, *RUN_BOOKKEEPING, *UPGRADE_RUN]:
         t, _, c = key.partition(".")
         if t == table:
             out.add(c or "*")
@@ -802,15 +898,21 @@ def count_problems(before: dict, after: dict) -> list[str]:
     return out
 
 
-def value_problems(before: dict, after: dict, held: dict | None = None) -> list[str]:
+def value_problems(before: dict, after: dict, held: dict | None = None,
+                   upgraded: dict[str, str] | None = None) -> list[str]:
     """Check 2: every row present before has, after, the same value in every column it had, outside the
-    lists; the held tenant's hold row keeps its id and code with a newer `held_at`."""
+    lists; the held tenant's hold row keeps its id and code with a newer `held_at`. `upgraded` (module name
+    to its head version) lets `MODULE_UPGRADE`'s columns move: zn_module's only on those modules' rows, the
+    others only on the rows of a tenant that moved one of them (`module_record_problems` checks those rows)."""
     out = []
+    movers = moved_modules(before, after) if upgraded else {}
+    releases = recorded_releases(before, after)
     for t, b in before.items():
         skip = excluded(t)
         if "*" in skip or t in ROW_DROPS:
             continue
         a_rows = after.get(t, {"rows": {}})["rows"]
+        moved = upgrade_columns(t) if upgraded else set()
         cols = [c for c in b["columns"] if c not in skip]
         for k, row in b["rows"].items():
             if held is not None and t == "zn_tenant_hold" and tenant_of(row) == held["id"]:
@@ -820,7 +922,22 @@ def value_problems(before: dict, after: dict, held: dict | None = None) -> list[
             if new is None:
                 out.append(f"check 2 (values kept): {t} row {k} is gone")
                 continue
-            for c in cols:
+            scope = tenant_of(row)  # "-" on a table of no tenant (the relax mark): it moves when any tenant did
+            row_moved = moved if scope in movers or (scope == "-" and movers) else set()
+            if scope == "-" and releases:
+                row_moved = row_moved | release_columns(t)
+                if "release_id" in release_columns(t) and new.get("release_id") != row.get("release_id") \
+                        and new.get("release_id") != releases[-1]:
+                    out.append(f"check 2 (values kept): {t} row {k} marks release {new.get('release_id')}, not "
+                               f"the newest the upgrade recorded ({releases[-1]})")
+            if t == "zn_module":
+                module = str(row.get("module"))
+                row_moved = moved if upgraded and module in upgraded else set()
+                if row_moved and new.get("manifest_sha256") != row.get("manifest_sha256") \
+                        and new.get("version") != upgraded[module]:
+                    out.append(f"check 2 (values kept): zn_module row {k} has version {new.get('version')!r}, "
+                               f"not the head manifest's {upgraded[module]!r}")
+            for c in [c for c in cols if c not in row_moved]:
                 if row.get(c) != new.get(c):
                     out.append(f"check 2 (values kept): {t} row {k} column {c} changed "
                                "(list it in VALUE_CHANGES with its migration and reason if that is the purpose)")
@@ -1199,13 +1316,24 @@ def gate(args: argparse.Namespace) -> int:
 
     phase("the upgrade: the head's roles and migrate (expand only)")
     up.script(head / "dev/initdb/01-roles.sql")
+    old_indexes = indexes(up)
     out = new2.migrate()
+    for line in path_index_lines(old_indexes, indexes(up), before):
+        log(line)
     if out["held"] != [int(tid[held_key])]:
         failures.append(f"upgrade: the new run held {out['held']}, not only the held tenant {tid[held_key]}")
     after = snapshot(up)
     failures += allowlist_problems(tables={t: v["columns"] for t, v in after.items()})
     failures += count_problems(before, after)
-    failures += value_problems(before, after, held={"id": tid[held_key]})
+    upgraded = upgraded_modules([old_tree / "modules", fixture(old_tree, head, 2)], [head / "modules", head / FIXTURE / "2"])
+    if upgraded:
+        log("modules this release upgrades: " + ", ".join(f"{n} {v}" for n, v in sorted(upgraded.items())))
+    failures += value_problems(before, after, held={"id": tid[held_key]}, upgraded=upgraded)
+    lines, problems = release_rows(before, after)
+    for line in lines:
+        log(line)
+    failures += problems
+    failures += module_record_problems(before, after, upgraded, tid[held_key])
 
     phase("check 3: both releases serve the upgraded database")
     live = [t["key"] for t in seed["tenants"] if not t.get("held")]
@@ -1215,6 +1343,14 @@ def gate(args: argparse.Namespace) -> int:
             hs = state.tenant(held_key)
             failures += refused_as_held(port, hs["host"], hs["admin"], hs["passwords"]["admin"])
 
+    phase("check 6, part 1: this release writes the seed entries the release before could not")
+    head_dirs = [head / "modules", head / FIXTURE / "2"]
+    head_models = manifests(head_dirs)
+    part = deferred_part(load_seed(head), old_models, head_models, live)
+    if part:
+        with new2.serve():
+            seed_deferred(new2, seed, state, part, head_models, Shipped(head_dirs))
+
     phase("the held tenant's fix: release, fixture version 3, read back")
     new3.run("tenant", "release", seed_host(seed, held_key), "--reason", "upgrade gate: the fix is deployed")
     out = new3.migrate()
@@ -1222,6 +1358,14 @@ def gate(args: argparse.Namespace) -> int:
         failures.append(f"fix: tenants still held after fixture version 3: {out['holds']}")
     with new3.serve():
         failures += read_back(port, seed, state, [held_key], "check 2 (values kept), the held tenant after its fix")
+
+    phase("check 6, part 2: new framework tables hold rows (after the held tenant's release, reads only)")
+    framework_now = framework_tables(tables(up), manifests([head / "modules", head / FIXTURE / "3"]))
+    have = {t: tenants_with_rows(up, t) for t in framework_now if t not in before or t in UNSEEDED}
+    six_ids = [tid[k] for k in framework_keys]
+    failures += new_table_problems(set(before), framework_now, have, six_ids, tid[held_key])
+    for t in unseeded_filled(framework_now, have, six_ids, tid[held_key]):
+        log(f"UNSEEDED {t} is filled by this release's seed: drop it from UNSEEDED in the next change")
 
     phase("a fresh install of this release, then its run with nothing to do")
     fresh.script(head / "dev/initdb/01-roles.sql")
@@ -1286,10 +1430,324 @@ def resolve_ids(v, ids):
     return v
 
 
+# ── the indexes the upgrade built (decisions 5 "Indexes for declared paths") ──
+
+# Every index that is not unique, a partitioned table's once, as its parent's: (index, table).
+INDEXES_SQL = """
+SELECT i.relname, t.relname
+FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid
+  JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE n.nspname = 'public' AND NOT x.indisunique AND NOT t.relispartition
+ORDER BY 1
+"""
+# A name too long for Postgres is cut and ends in a hash, so it loses its kind's suffix (zn-engine `physical`).
+CUT_NAME = re.compile(r"(?=.{63}$).*_[0-9a-f]{8}")
+
+
+def indexes(pg: Pg) -> dict[str, str]:
+    return {name: table for name, table in pg.query(INDEXES_SQL)}
+
+
+def path_index_lines(old: dict[str, str], new: dict[str, str], before: dict) -> list[str]:
+    """The log of the path indexes the upgrade's expand built: each with the rows its table held
+    before the upgrade, so a concurrent build over seeded rows shows. A cut name cannot be told from
+    another kind's, so it is listed and marked."""
+    lines = []
+    for name, table in sorted(new.items()):
+        cut = CUT_NAME.fullmatch(name) is not None
+        if name in old or not (name.endswith("__px") or cut):
+            continue
+        rows_before = len(before.get(table, {"rows": {}})["rows"])
+        lines.append(f"  path index built: {name} on {table}, {rows_before} row(s)"
+                     + (" (cut name: may be another kind of index)" if cut else ""))
+    return lines or ["  path index built: none"]
+
+
 # ── the self-test ──
 
 
+# ── module upgrades in check 2 (decisions 5 "RO2 gate") ──
+
+def upgrade_columns(table: str) -> set[str]:
+    """`MODULE_UPGRADE`'s columns of `table`."""
+    return {c for t, _, c in (k.partition(".") for k in MODULE_UPGRADE) if t == table}
+
+
+def module_manifests(module_dirs: list[Path]) -> dict[str, tuple[str, str]]:
+    """Module name to (its version, the SHA-256 of its parsed dist/manifest.json with sorted keys, so a
+    rewrite that changes only spacing or key order is no upgrade), over `module_dirs`."""
+    out = {}
+    for d in module_dirs:
+        for m in sorted(d.glob("*/dist/manifest.json")):
+            # zn hashes its parsed Manifest; a key it ignores would read here as an upgrade zn does not make, which
+            # then fails loudly ("was not upgraded to"), never silently.
+            data = json.loads(m.read_bytes())
+            module = data.get("module", {})
+            canon = json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            out[str(module.get("name"))] = (str(module.get("version")), hashlib.sha256(canon).hexdigest())
+    return out
+
+
+def upgraded_modules(old_dirs: list[Path], new_dirs: list[Path]) -> dict[str, str]:
+    """Module name to its head version, for every module whose manifest differs from the release before's or
+    that is new. A module the head no longer ships is not here: removing one drops its zn_module rows, which
+    check 1 refuses unless `ROW_DROPS` names the removal."""
+    old, new = module_manifests(old_dirs), module_manifests(new_dirs)
+    return {name: version for name, (version, digest) in new.items() if old.get(name, (None, None))[1] != digest}
+
+
+def module_record_problems(before: dict, after: dict, upgraded: dict[str, str], held_id: str) -> list[str]:
+    """Check 2: each tenant gained exactly one module.install record per module whose installed manifest moved,
+    every such module is one whose manifest changed, and the held tenant, not moved, gained none."""
+    label = "check 2 (values kept):"
+    out = []
+    mods_before = {(tenant_of(r), str(r.get("module"))) for r in before.get("zn_module", {"rows": {}})["rows"].values()}
+    moved = moved_modules(before, after)
+    for tenant, names in sorted(moved.items()):
+        for name in sorted(names - set(upgraded)):
+            out.append(f"{label} tenant {tenant}'s module {name} changed its installed manifest, but its manifest "
+                       "is the same in both releases")
+    for tenant, name in sorted(mods_before):
+        if name in upgraded and tenant != held_id and name not in moved.get(tenant, set()):
+            out.append(f"{label} tenant {tenant}'s module {name} was not upgraded to {upgraded[name]}")
+    old_keys = set(before.get("zn_audit", {"rows": {}})["rows"])
+    gained: dict[str, list[str]] = {}
+    for k, r in after.get("zn_audit", {"rows": {}})["rows"].items():
+        if k not in old_keys and r.get("kind") == "module.install":
+            gained.setdefault(tenant_of(r), []).append(str(r.get("subject")))
+    for tenant in sorted(set(moved) | set(gained)):
+        want, got = sorted(moved.get(tenant, set())), sorted(gained.get(tenant, []))
+        if tenant == held_id and (want or got):
+            out.append(f"{label} the held tenant {tenant} was upgraded ({want}) or recorded {got}, but it is held")
+        elif want != got:
+            out.append(f"{label} tenant {tenant} gained module.install records for {got}, not one each for {want}")
+    out.extend(audit_head_problems(before, after, set(moved) - {held_id}))
+    return out
+
+
+def release_columns(table: str) -> set[str]:
+    """`RELEASE_RECORD`'s columns of `table`."""
+    return {c for t, _, c in (k.partition(".") for k in RELEASE_RECORD) if t == table}
+
+
+def recorded_releases(before: dict, after: dict) -> list:
+    """The ids of the zn_schema_release rows the upgrade recorded, in order."""
+    old = set(before.get("zn_schema_release", {"rows": {}})["rows"])
+    return sorted(r.get("id") for k, r in after.get("zn_schema_release", {"rows": {}})["rows"].items() if k not in old)
+
+
+def moved_modules(before: dict, after: dict) -> dict[str, set[str]]:
+    """Tenant to the modules whose installed manifest (zn_module.manifest_sha256) differs after the run, a new
+    module included."""
+    mods_before = {(tenant_of(r), str(r.get("module"))): r.get("manifest_sha256")
+                   for r in before.get("zn_module", {"rows": {}})["rows"].values()}
+    moved: dict[str, set[str]] = {}
+    for r in after.get("zn_module", {"rows": {}})["rows"].values():
+        key = (tenant_of(r), str(r.get("module")))
+        if mods_before.get(key) != r.get("manifest_sha256"):
+            moved.setdefault(key[0], set()).add(key[1])
+    return moved
+
+
+def audit_head_problems(before: dict, after: dict, movers: set[str]) -> list[str]:
+    """Check 2: a tenant that moved a module advanced its audit head by exactly its new zn_audit rows, every one
+    of them a module.install record, chained on the old head (seqs in a row, the first prev_hash the old head's
+    hash) and ending in the new head (its hash and last_at the last row's hash and at)."""
+    label = "check 2 (values kept):"
+    out = []
+    heads_b = {tenant_of(r): r for r in before.get("zn_audit_head", {"rows": {}})["rows"].values()}
+    heads_a = {tenant_of(r): r for r in after.get("zn_audit_head", {"rows": {}})["rows"].values()}
+    old_keys = set(before.get("zn_audit", {"rows": {}})["rows"])
+    new_rows: dict[str, list[dict]] = {}
+    for k, r in after.get("zn_audit", {"rows": {}})["rows"].items():
+        if k not in old_keys:
+            new_rows.setdefault(tenant_of(r), []).append(r)
+    for tenant in sorted(movers):
+        rows = new_rows.get(tenant, [])
+        kinds = sorted({str(r.get("kind")) for r in rows} - {"module.install"})
+        if kinds:
+            out.append(f"{label} tenant {tenant} gained audit records of kind {kinds} in the upgrade run")
+        seq_b = int(heads_b.get(tenant, {}).get("seq") or 0)
+        seq_a = int(heads_a.get(tenant, {}).get("seq") or 0)
+        if seq_a - seq_b != len(rows):
+            out.append(f"{label} tenant {tenant}'s audit head moved from seq {seq_b} to {seq_a}, but it gained "
+                       f"{len(rows)} audit record(s)")
+            continue
+        if not rows:
+            continue
+        rows = sorted(rows, key=lambda r: int(r.get("seq") or 0))
+        head_b, head_a = heads_b.get(tenant, {}), heads_a.get(tenant, {})
+        if [int(r.get("seq") or 0) for r in rows] != list(range(seq_b + 1, seq_a + 1)):
+            out.append(f"{label} tenant {tenant}'s new audit records are not seqs {seq_b + 1} to {seq_a}")
+        elif rows[0].get("prev_hash") != head_b.get("hash"):
+            out.append(f"{label} tenant {tenant}'s first new audit record does not chain on the old head")
+        elif (head_a.get("hash"), head_a.get("last_at")) != (rows[-1].get("hash"), rows[-1].get("at")):
+            out.append(f"{label} tenant {tenant}'s audit head does not end on its last new record")
+    return out
+
+
+# ── new framework tables in check 6 (decisions 5 "RO2 gate") ──
+
+
+def deferred_part(seed: dict, old: dict[str, dict], new: dict[str, dict], tenants: list[str]) -> dict[str, dict]:
+    """Per tenant of `tenants`, the seed entries a release before with models `old` could not write and this
+    release, with models `new`, can: the records of a model the release before lacked ("create", {model:
+    [records]}), and the fields it lacked on a record it wrote ("patch", {model: {key: values}})."""
+    out: dict[str, dict] = {}
+    for t in seed["tenants"]:
+        if t["key"] not in tenants:
+            continue
+        create: dict[str, list[dict]] = {}
+        patch: dict[str, dict[str, dict]] = {}
+        for model, records in t.get("records", {}).items():
+            if model not in new:
+                continue
+            if model not in old:
+                create[model] = records
+                continue
+            known = {f["name"] for f in old[model].get("fields", [])}
+            have = {f["name"] for f in new[model].get("fields", [])}
+            for r in expand(records):
+                later = {n: v for n, v in r["values"].items() if n not in known and n in have}
+                if later:
+                    patch.setdefault(model, {})[r["key"]] = later
+        if create or patch:
+            out[t["key"]] = {"create": create, "patch": patch}
+    return out
+
+
+def seed_deferred(zn: Zn, seed: dict, state: State, part: dict[str, dict], models: dict, shipped: Shipped) -> None:
+    """Writes `part` (`deferred_part`) through this release's record API, as the next run's seed will through
+    this release, so a framework table this release adds and that seed fills holds rows now (check 6)."""
+    targets = ref_targets(models)
+    for t in seed["tenants"]:
+        todo = part.get(t["key"])
+        if todo is None:
+            continue
+        s = state.tenant(t["key"])
+        status, token = session(zn.port, t["host"], s["admin"], s["passwords"]["admin"])
+        if status != 200 or not token:
+            raise Fail(f"check 6 (new tables seeded): the administrator of {t['key']} does not sign in ({status})")
+        c = Client(zn.port, t["host"], token)
+        ids = {"main": s["company"], "admin": s["admin_id"], **{k.partition("/")[2]: v for k, v in s["records"].items()}}
+        for model, records in todo["create"].items():
+            for r in expand(records):
+                values = resolve(r["values"], model, ids, targets, c, shipped)
+                out = c.ok("POST", f"/api/v1/models/{model}/records", {"values": values},
+                           key=f"gate-head-{t['key']}-{model}-{r['key']}")
+                ids[r["key"]] = int(out["record"]["id"])
+                s["records"][f"{model}/{r['key']}"] = ids[r["key"]]
+        for model, records in todo["patch"].items():
+            for key, later in records.items():
+                rid = s["records"][f"{model}/{key}"]
+                rec = c.ok("GET", f"/api/v1/models/{model}/records/{rid}")["record"]
+                c.ok("PATCH", f"/api/v1/models/{model}/records/{rid}",
+                     {"values": resolve(later, model, ids, targets, c, shipped), "version": rec["version"]})
+        state.save()
+
+
+def tenants_with_rows(pg: Pg, table: str) -> set[str]:
+    """The tenants that hold a row of `table`."""
+    return {r[0] for r in pg.query(f"SELECT tenant_id::text FROM {quote(table)} GROUP BY 1", timeout=120)}
+
+
+def unseeded_filled(framework: list[str], have: dict[str, set[str]], tenant_ids: list[str], held_id: str) -> list[str]:
+    """The `UNSEEDED` tables that hold rows (`have`) in every tenant the rows check would ask of them: the seed
+    fills them now, so their entries can go."""
+    return [t for t in framework if t in UNSEEDED
+            and all(w in have.get(t, set()) for w in ([held_id] if t in HOLD_TABLES else tenant_ids))]
+
+
+def new_table_problems(before: set[str], framework: list[str], have: dict[str, set[str]], tenant_ids: list[str],
+                       held_id: str) -> list[str]:
+    """Check 6: every framework table the release before lacked holds rows (`have`: table to its tenants) in both
+    framework tenants, a hold table in the held tenant, once this release wrote the seed entries the release
+    before could not; or it is listed in `UNSEEDED`. So the pull request that adds a table proves that the next
+    run's seed fills it, where the rows check before the upgrade would fail only on the next pull request."""
+    out = []
+    for t in framework:
+        if t in before or t in UNSEEDED:
+            continue
+        where = [held_id] if t in HOLD_TABLES else tenant_ids
+        missing = [w for w in where if w not in have.get(t, set())]
+        if missing:
+            out.append(f"check 6 (new tables seeded): framework table {t} is new in this release and has no row in "
+                       f"tenant(s) {', '.join(missing)} after this release wrote the seed entries the release before "
+                       "could not (seed it through the seed or the fixture module, or list it in UNSEEDED with the "
+                       "reason no path writes it)")
+    return out
+
+
+# ── the schema releases in check 2 (decisions 5 "RO2 gate", 7.17 #573) ──
+
+def release_rows(before: dict, after: dict) -> tuple[list[str], list[str]]:
+    """Check 2's log of the zn_schema_release rows the upgrade recorded, oldest first, and its problems: the
+    newest release after the upgrade (recorded by it, or kept from the release before) holds the installed
+    numbered fields' unique indexes (`numbered_indexes` true), which proves the #573 path in the gate's log."""
+    rows = after.get("zn_schema_release", {"rows": {}})["rows"]
+    old = set(before.get("zn_schema_release", {"rows": {}})["rows"])
+    # Never `state`: it holds the release's whole plan target (tens of kilobytes).
+    shown = ("phase", "numbered_indexes")
+    lines = [f"check 2: the upgrade recorded release {r.get('id')}: "
+             + ", ".join(f"{c} {r.get(c)!r}" for c in shown)
+             for r in sorted((r for k, r in rows.items() if k not in old), key=lambda r: r.get("id"))]
+    if not lines:
+        lines.append("check 2: the upgrade recorded no release")
+    if not rows:
+        return lines, ["check 2 (values kept): zn_schema_release holds no release after the upgrade"]
+    newest = max(rows.values(), key=lambda r: r.get("id"))
+    if newest.get("numbered_indexes") is not True:
+        return lines, [f"check 2 (values kept): the newest release {newest.get('id')} has numbered_indexes "
+                       f"{newest.get('numbered_indexes')!r}, not true: the numbered fields' unique indexes are "
+                       "not recorded as installed (#573)"]
+    return lines, []
+
+
+def closure_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "Cargo.toml").write_text('[workspace.dependencies]\ne = { path = "crates/e" }\nserde = "1"\n')
+
+        def crate(folder: str, text: str) -> None:
+            (root / folder).mkdir(parents=True, exist_ok=True)
+            (root / folder / "Cargo.toml").write_text(f'[package]\nname = "{Path(folder).name}"\n{text}')
+
+        crate("crates/a", '[dependencies]\nb = { path = "../b" }\nserde.workspace = true\n'
+                          '[dev-dependencies]\nd = { path = "../d" }\n')
+        crate("crates/b", '[build-dependencies]\nrenamed = { package = "c", path = "../c" }\n'
+                          '[dependencies]\nout = { path = "../../vendor/out" }\n')
+        crate("crates/c", "[target.'cfg(unix)'.dependencies]\ne.workspace = true\n")
+        crate("crates/d", "")
+        crate("crates/e", '[dependencies]\nb = { path = "../b" }\n')
+        crate("vendor/out", "")
+        got = dependency_closure(("a",), root)
+        assert got == ["crates/a", "crates/b", "crates/c", "crates/e", "vendor/out"], got
+
+        def fails(name: str) -> None:
+            try:
+                dependency_closure((name,), root)
+            except (OSError, ValueError):
+                return
+            raise AssertionError(f"{name}: a manifest that cannot be followed must be an error")
+
+        fails("gone")
+        crate("crates/f", '[dependencies]\nlost = { path = "../lost" }\n')
+        fails("f")
+        crate("crates/g", '[dependencies]\nfar = { path = "../../.." }\n')
+        fails("g")
+
+
 def self_test() -> None:
+    cut = "a" * 54 + "_0123abcd"
+    built = path_index_lines({"old__x__px": "old"},
+                             {"old__x__px": "old", "m_a__state__px": "m_a", "m_a__ref__ix": "m_a",
+                              "m_b__n__px": "m_b", cut: "m_a"},
+                             {"m_a": {"rows": {"[1]": {}, "[2]": {}}}})
+    assert built == [f"  path index built: {cut} on m_a, 2 row(s) (cut name: may be another kind of index)",
+                     "  path index built: m_a__state__px on m_a, 2 row(s)",
+                     "  path index built: m_b__n__px on m_b, 0 row(s)"], built
+    assert path_index_lines({"a__px": "a"}, {"a__px": "a"}, {}) == ["  path index built: none"]
+    closure_self_test()
     assert triggered([]), "an empty list runs the gate"
     assert triggered(["crates/zn-sql/src/ddl.rs"])
     assert triggered(["crates/zn-install/tests/skip.rs"])
@@ -1297,9 +1755,17 @@ def self_test() -> None:
     assert triggered(["modules/base/data/unit.json"])
     assert triggered(["spec/upgrade/fixture/2/upgrade_fixture/data/item.json"])
     assert not triggered(["docs/status.md", "README.md"])
+    for built_with in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml"):
+        assert triggered([built_with]), f"{built_with} alone runs the gate"
+    assert not triggered(["crates/zn-server/Cargo.toml"]), "a member's manifest shows in Cargo.lock"
     assert not triggered(["crates/zn-server/src/records/write.rs"])
     assert not triggered(["modules/base/models/unit.ts"]), "a source change shows in dist/"
     assert not triggered(["crates/zn-sql/tests/x.rs"]), "zn-sql's own tests are not its source"
+    for compiled in ("zn-engine", "zn-logic", "zn-runtime", "zn-jobs"):
+        assert triggered([f"crates/{compiled}/src/x.rs"]), f"{compiled} is compiled into the upgrade"
+    assert triggered(["crates/zn-jobs/src/queue.rs"])
+    assert triggered(["crates/zn-engine/Cargo.toml"]), "features alone do not show in Cargo.lock"
+    assert triggered(["crates/zn-server/src/config.rs"]), "migrate.rs takes its roles from it"
     assert outside_inputs(["packages/sdk/src/model.ts", "docs/error-codes.md", "spec/vectors/x.json"]) == []
     assert outside_inputs(["docs/status.md"]) == ["docs/status.md"]
     assert expand([{"key": "u{n}", "repeat": 2, "values": {"name": "U {n}", "x": 1}}]) == [
@@ -1330,6 +1796,126 @@ def self_test() -> None:
     assert value_problems(before, after) == []
     VALUE_CHANGES.clear()
     VALUE_CHANGES.update(saved)
+    # A module upgrade: its zn_module row, the sync key, the relax mark and the audit head move, with one
+    # module.install record per moved tenant; nothing else, and only for a module whose manifest changed.
+    mb = {
+        "zn_module": {"columns": ["tenant_id", "module", "version", "manifest_sha256", "installed", "logic_sha256", "installed_at"],
+                      "pk": ["tenant_id", "module"], "rows": {
+                          '[1,"base"]': {"tenant_id": 1, "module": "base", "version": "0.2.0", "manifest_sha256": "a",
+                                         "installed": "{}", "logic_sha256": "l", "installed_at": "t0"},
+                          '[1,"shop"]': {"tenant_id": 1, "module": "shop", "version": "1.0.0", "manifest_sha256": "s",
+                                         "installed": "{}", "logic_sha256": "l", "installed_at": "t0"},
+                          '[4,"base"]': {"tenant_id": 4, "module": "base", "version": "0.2.0", "manifest_sha256": "a",
+                                         "installed": "{}", "logic_sha256": "l", "installed_at": "t0"}}},
+        "zn_tenant_sync": {"columns": ["tenant_id", "sync_sha256"], "pk": ["tenant_id"],
+                           "rows": {"[1]": {"tenant_id": 1, "sync_sha256": "k0"}}},
+        "zn_audit_head": {"columns": ["tenant_id", "seq", "hash", "last_at"], "pk": ["tenant_id"],
+                          "rows": {"[1]": {"tenant_id": 1, "seq": 1, "hash": "h1", "last_at": "t0"}}},
+        "zn_audit": {"columns": ["tenant_id", "seq", "at", "kind", "subject", "prev_hash", "hash"], "pk": ["tenant_id", "seq"],
+                     "rows": {"[1,1]": {"tenant_id": 1, "seq": 1, "at": "t0", "kind": "tenant.create", "subject": None,
+                                        "prev_hash": None, "hash": "h1"}}},
+    }
+    ma = json.loads(json.dumps(mb))
+    ma["zn_module"]["rows"]['[1,"base"]'].update(version="0.3.0", manifest_sha256="b", installed='{"x":1}', logic_sha256="m", installed_at="t1")
+    ma["zn_tenant_sync"]["rows"]["[1]"]["sync_sha256"] = "k1"
+    ma["zn_audit_head"]["rows"]["[1]"].update(seq=2, hash="h2", last_at="t1")
+    ma["zn_audit"]["rows"]["[1,2]"] = {"tenant_id": 1, "seq": 2, "at": "t1", "kind": "module.install", "subject": "base",
+                                       "prev_hash": "h1", "hash": "h2"}
+    up = {"base": "0.3.0"}
+    assert value_problems(mb, ma, upgraded=up) == [] and module_record_problems(mb, ma, up, "4") == []
+    assert any("column version changed" in p for p in value_problems(mb, ma)), "without an upgrade nothing moves"
+    assert any("not the head manifest's" in p for p in value_problems(mb, ma, upgraded={"base": "0.4.0"}))
+    shop = json.loads(json.dumps(ma))
+    shop["zn_module"]["rows"]['[1,"shop"]']["installed_at"] = "t1"
+    assert any('[1,"shop"] column installed_at' in p for p in value_problems(mb, shop, upgraded=up)), "only upgraded modules' rows"
+    twice = json.loads(json.dumps(ma))
+    twice["zn_audit"]["rows"]["[1,3]"] = {"tenant_id": 1, "seq": 3, "kind": "module.install", "subject": "base"}
+    assert any("not one each" in p for p in module_record_problems(mb, twice, up, "4"))
+    none = json.loads(json.dumps(ma))
+    del none["zn_audit"]["rows"]["[1,2]"]
+    assert any("not one each" in p for p in module_record_problems(mb, none, up, "4"))
+    assert any("is the same in both releases" in p for p in module_record_problems(mb, ma, {}, "4"))
+    assert any("was not upgraded to 0.3.0" in p for p in module_record_problems(mb, mb, up, "4"))
+    held = json.loads(json.dumps(ma))
+    held["zn_module"]["rows"]['[4,"base"]'].update(version="0.3.0", manifest_sha256="b")
+    assert any("but it is held" in p for p in module_record_problems(mb, held, up, "4"))
+    # The audit head moves only for a tenant that moved a module, by exactly its new module.install records.
+    mb4 = json.loads(json.dumps(mb))
+    mb4["zn_audit_head"]["rows"]["[4]"] = {"tenant_id": 4, "seq": 3, "hash": "g3", "last_at": "t0"}
+    ma4 = json.loads(json.dumps(ma))
+    ma4["zn_audit_head"]["rows"]["[4]"] = {"tenant_id": 4, "seq": 4, "hash": "g4", "last_at": "t1"}
+    assert any("zn_audit_head row [4] column seq" in p for p in value_problems(mb4, ma4, upgraded=up)), "not a mover"
+    skip = json.loads(json.dumps(ma))
+    skip["zn_audit_head"]["rows"]["[1]"]["seq"] = 3
+    assert any("from seq 1 to 3" in p for p in module_record_problems(mb, skip, up, "4"))
+    other = json.loads(json.dumps(ma))
+    other["zn_audit"]["rows"]["[1,3]"] = {"tenant_id": 1, "seq": 3, "kind": "user.create", "subject": None}
+    other["zn_audit_head"]["rows"]["[1]"]["seq"] = 3
+    assert any("of kind ['user.create']" in p for p in module_record_problems(mb, other, up, "4"))
+    stale = json.loads(json.dumps(ma))
+    stale["zn_audit_head"]["rows"]["[1]"].update(hash="h1", last_at="t0")
+    assert any("does not end on its last new record" in p for p in module_record_problems(mb, stale, up, "4"))
+    unchained = json.loads(json.dumps(ma))
+    unchained["zn_audit"]["rows"]["[1,2]"]["prev_hash"] = "hx"
+    assert any("does not chain on the old head" in p for p in module_record_problems(mb, unchained, up, "4"))
+    # The sync key moves on any release (UPGRADE_RUN); the relax mark, of no tenant, only when a tenant moved.
+    sync = json.loads(json.dumps(mb))
+    sync["zn_tenant_sync"]["rows"]["[1]"]["sync_sha256"] = "k9"
+    assert value_problems(mb, sync) == [], "the sync key is no value of check 2"
+    mark_b = {**mb, "zn_relaxed_mark": {"columns": ["name", "release_id", "marked_at"], "pk": ["name"],
+                                        "rows": {'["r"]': {"name": "r", "release_id": 1, "marked_at": "t0"}}}}
+    mark_a = {**ma, "zn_relaxed_mark": {**mark_b["zn_relaxed_mark"],
+                                        "rows": {'["r"]': {"name": "r", "release_id": 2, "marked_at": "t1"}}}}
+    assert value_problems(mark_b, mark_a, upgraded=up) == []
+    assert any("zn_relaxed_mark" in p for p in value_problems({**mark_b, "zn_module": mb["zn_module"]},
+                                                              {**mark_a, "zn_module": mb["zn_module"]}, upgraded=up))
+    # A release recorded with no module upgrade (RELEASE_RECORD): the mark may move, to the newest release only.
+    rel_b = {**mark_b, "zn_module": mb["zn_module"], "zn_schema_release": {"columns": ["id"], "pk": ["id"],
+                                                                          "rows": {"[1]": {"id": 1}}}}
+    rel_a = {**rel_b, "zn_relaxed_mark": mark_a["zn_relaxed_mark"],
+             "zn_schema_release": {"columns": ["id"], "pk": ["id"], "rows": {"[1]": {"id": 1}, "[2]": {"id": 2}}}}
+    assert value_problems(rel_b, rel_a) == [], "a recorded release moves the mark"
+    wrong = json.loads(json.dumps(rel_a))
+    wrong["zn_relaxed_mark"]["rows"]['["r"]']["release_id"] = 1
+    wrong["zn_relaxed_mark"]["rows"]['["r"]']["marked_at"] = "t1"
+    assert value_problems(rel_b, wrong) == [], "a mark kept, its time moved, with a release recorded"
+    elsewhere = json.loads(json.dumps(rel_a))
+    elsewhere["zn_relaxed_mark"]["rows"]['["r"]']["release_id"] = 7
+    assert any("not the newest the upgrade recorded (2)" in p for p in value_problems(rel_b, elsewhere))
+    none = {**rel_a, "zn_schema_release": rel_b["zn_schema_release"]}
+    assert any("zn_relaxed_mark" in p for p in value_problems(rel_b, none)), "no release recorded, no move"
+    # Two releases recorded (listed newest first): the mark names the newest, 3; at 2 it fails.
+    two = json.loads(json.dumps(rel_a))
+    two["zn_schema_release"]["rows"] = {"[1]": {"id": 1}, "[3]": {"id": 3}, "[2]": {"id": 2}}
+    two["zn_relaxed_mark"]["rows"]['["r"]']["release_id"] = 3
+    assert value_problems(rel_b, two) == [], "the mark at the newest of two recorded releases"
+    two["zn_relaxed_mark"]["rows"]['["r"]']["release_id"] = 2
+    assert any("not the newest the upgrade recorded (3)" in p for p in value_problems(rel_b, two)), "the older one"
+    # The releases check 2 logs, and the newest's numbered indexes (#573).
+    sr = {"columns": ["id", "phase", "state", "numbered_indexes"], "pk": ["id"]}
+    r1 = {"id": 1, "phase": "contract", "state": "done", "numbered_indexes": False}
+    r2 = {**r1, "id": 2, "numbered_indexes": True}
+    before_r = {"zn_schema_release": {**sr, "rows": {"[1]": r1}}}
+    lines, got = release_rows(before_r, {"zn_schema_release": {**sr, "rows": {"[2]": r2, "[1]": r1}}})
+    assert got == [] and lines == ["check 2: the upgrade recorded release 2: phase 'contract', "
+                                   "numbered_indexes True"], (lines, got)
+    lines, got = release_rows(before_r, {"zn_schema_release": {**sr, "rows": {"[1]": r1, "[2]": {**r2, "numbered_indexes": False}}}})
+    assert any("newest release 2 has numbered_indexes False" in p for p in got), got
+    lines, got = release_rows(before_r, {"zn_schema_release": {**sr, "rows": {"[1]": r1, "[2]": {"id": 2}}}})
+    assert any("numbered_indexes None" in p for p in got), "a release without the column"
+    kept = {"zn_schema_release": {**sr, "rows": {"[2]": r2}}}
+    assert release_rows(kept, kept) == (["check 2: the upgrade recorded no release"], []), "kept from the release before"
+    assert release_rows(before_r, before_r)[1], "the newest, release 1, has no numbered indexes"
+    assert release_rows({}, {})[1], "no release at all"
+    # A manifest rewritten with other spacing or key order is no upgrade.
+    with tempfile.TemporaryDirectory() as tmp:
+        for side, text in (("a", '{"module": {"name": "m", "version": "1.0.0"}, "x": 1}'),
+                           ("b", '{"x":1,"module":{"version":"1.0.0","name":"m"}}')):
+            (Path(tmp) / side / "m" / "dist").mkdir(parents=True)
+            (Path(tmp) / side / "m" / "dist" / "manifest.json").write_text(text, encoding="utf-8")
+        assert upgraded_modules([Path(tmp) / "a"], [Path(tmp) / "b"]) == {}
+        (Path(tmp) / "b" / "m" / "dist" / "manifest.json").write_text('{"x":2,"module":{"version":"1.1.0","name":"m"}}', encoding="utf-8")
+        assert upgraded_modules([Path(tmp) / "a"], [Path(tmp) / "b"]) == {"m": "1.1.0"}
     # The held tenant's hold: kept, held again, not released.
     hb = {"id": 1, "tenant_id": 4, "code": "ZN-M090", "held_at": "2026-01-01T00:00:00", "released_at": "2026-01-01T00:01:00"}
     ha = {**hb, "held_at": "2026-01-01T00:02:00", "released_at": None}
@@ -1373,6 +1959,51 @@ def self_test() -> None:
     retired_up = up.replace("    b text\n", "    b text,\n    old_col integer\n")
     assert schema_problems(statements(retired_up), statements(fr), set())
     assert schema_problems(statements(retired_up), statements(fr), {("t", "old_col")}) == []
+    # Check 6: the seed entries this release writes, and a framework table new in this release.
+    old_m = {"m:a": {"fields": [{"name": "name"}]}}
+    new_m = {"m:a": {"fields": [{"name": "name"}, {"name": "extra"}]}, "m:b": {"fields": [{"name": "kind"}]}}
+    later_seed = {"tenants": [
+        {"key": "a", "records": {"m:a": [{"key": "x", "values": {"name": "X", "extra": 1, "gone": 2}}],
+                                 "m:b": [{"key": "b{n}", "repeat": 2, "values": {"kind": "k"}}],
+                                 "m:c": [{"key": "c", "values": {}}]}},
+        {"key": "h", "records": {"m:b": [{"key": "hb", "values": {"kind": "k"}}]}},
+        {"key": "z", "records": {"m:a": [{"key": "y", "values": {"name": "Y"}}]}}]}
+    got = deferred_part(later_seed, old_m, new_m, ["a", "z"])
+    assert got == {"a": {"create": {"m:b": later_seed["tenants"][0]["records"]["m:b"]}, "patch": {"m:a": {"x": {"extra": 1}}}}}, got
+    assert deferred_part(later_seed, new_m, new_m, ["a", "h", "z"]) == {}, "nothing is deferred when the release before has it all"
+    saved_u, saved_h = dict(UNSEEDED), dict(HOLD_TABLES)
+    UNSEEDED["t_listed"] = "a test"
+    HOLD_TABLES["t_hold"] = "a test"
+    fw = ["t_old", "t_both", "t_one", "t_listed", "t_hold"]
+    have = {"t_both": {"1", "2"}, "t_one": {"1"}, "t_hold": {"4"}}
+    got = new_table_problems({"t_old"}, fw, have, ["1", "2"], "4")
+    assert len(got) == 1 and "t_one" in got[0] and "tenant(s) 2" in got[0], got
+    assert any("t_hold" in p for p in new_table_problems(set(), ["t_hold"], {"t_hold": {"1", "2"}}, ["1", "2"], "4"))
+    assert new_table_problems({"t_old"}, ["t_old"], {}, ["1", "2"], "4") == [], "a table the release before had is the rows check's"
+    assert unseeded_filled(fw, {**have, "t_listed": {"1", "2"}}, ["1", "2"], "4") == ["t_listed"]
+    assert unseeded_filled(fw, {**have, "t_listed": {"1"}}, ["1", "2"], "4") == [], "one tenant is not filled"
+    del UNSEEDED["t_listed"]
+    assert any("t_listed" in p for p in new_table_problems(set(), ["t_listed"], {}, ["1", "2"], "4"))
+    # The rows check before the upgrade: a table without rows fails, an UNSEEDED one is skipped, and an UNSEEDED one
+    # the seed fills is a stale entry.
+    snap = {"t_ok": {"rows": {"a": {"tenant_id": 1}, "b": {"tenant_id": 2}}}, "t_one": {"rows": {"a": {"tenant_id": 1}}},
+            "t_hold": {"rows": {"a": {"tenant_id": 4}}}, "t_listed": {"rows": {"a": {"tenant_id": 1}}},
+            "t_filled": {"rows": {"a": {"tenant_id": 1}, "b": {"tenant_id": 2}}}}
+    UNSEEDED.update({"t_listed": "a test", "t_filled": "a test"})
+    # A table in both HOLD_TABLES and UNSEEDED is filled when the held tenant holds rows, whatever the others do.
+    HOLD_TABLES["t_hold"] = "a test"
+    UNSEEDED["t_hold"] = "a test"
+    assert any("UNSEEDED t_hold is stale" in p for p in rows_problems(snap, ["t_hold"], ["1", "2"], "4"))
+    assert unseeded_filled(["t_hold"], {"t_hold": {"4"}}, ["1", "2"], "4") == ["t_hold"]
+    assert unseeded_filled(["t_hold"], {"t_hold": {"1", "2"}}, ["1", "2"], "4") == []
+    del UNSEEDED["t_hold"]
+    got = rows_problems(snap, ["t_ok", "t_one", "t_hold", "t_listed", "t_filled"], ["1", "2"], "4")
+    assert len(got) == 2 and any("t_one has no row in tenant(s) 2" in p for p in got) \
+        and any("UNSEEDED t_filled is stale" in p for p in got), got
+    UNSEEDED.clear()
+    UNSEEDED.update(saved_u)
+    HOLD_TABLES.clear()
+    HOLD_TABLES.update(saved_h)
     print("upgrade_gate self-test: ok")
 
 

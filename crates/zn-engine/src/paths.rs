@@ -21,13 +21,15 @@
 //! action `when`, check constraints and compute `depends` declare none: text search brings its own
 //! index, and the others read rows by id.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use crate::filter::{Filter, Op};
 use crate::manifest::{Constraint, Field, FieldKind, Manifest, Model};
 use crate::physical::{FieldKey, ModelKey};
 use crate::registry::{SortColumn, never_null};
+
+mod listed;
 
 /// Longest `string` (in characters) the planner indexes: a B-tree entry holds at most about 2,700
 /// bytes, and 600 characters of four bytes each, with the tenant and id beside them, stay below it.
@@ -88,6 +90,8 @@ pub struct Need {
     pub model: ModelKey,
     pub model_id: String,
     pub leaf: Leaf,
+    /// The condition's operator (`=` for a sort, a login or a reference).
+    pub op: Op,
     pub cover: Cover,
     /// A descending term of a default order whose index holds it `DESC NULLS LAST`: the compiler
     /// sorts it `column DESC NULLS LAST`, which only such an index serves (a backward scan of an
@@ -485,6 +489,7 @@ impl<'a> Index<'a> {
             model: entry.key.clone(),
             model_id: entry.model.id.clone(),
             leaf,
+            op,
             cover,
             desc,
         })
@@ -632,6 +637,8 @@ pub enum Planned {
     Order(Order),
     /// A [`Cover::Derived`] filter path's `(column, id)` (`(id)` for `id` itself).
     Filter(Need),
+    /// An equality condition's column, then its model's default order (`listed`).
+    Listed(Need, Vec<(Leaf, bool)>),
 }
 
 impl Planned {
@@ -640,7 +647,7 @@ impl Planned {
     pub fn model(&self) -> &ModelKey {
         match self {
             Self::Order(o) => &o.model,
-            Self::Filter(n) => &n.model,
+            Self::Filter(n) | Self::Listed(n, _) => &n.model,
         }
     }
 
@@ -649,6 +656,7 @@ impl Planned {
     pub fn terms(&self) -> Vec<(Leaf, bool)> {
         match self {
             Self::Order(o) => o.terms.clone(),
+            Self::Listed(_, key) => key.clone(),
             Self::Filter(n) => {
                 let id = Leaf::System("id");
                 let mut key = vec![(n.leaf.clone(), false)];
@@ -663,17 +671,32 @@ impl Planned {
 
 /// Every index the planner builds from the declared paths of `manifests` (one installation):
 /// the default orders first, so an index an order and a filter share is planned for the order,
-/// then each filter path no other index covers. A sort is served by its order's index. Two entries
-/// may hold the same key; the planner and the registry keep the first.
+/// then each filter path. A sort is served by its order's index. An equality condition of a record
+/// rule that every read of one of its roles carries (`listed::sole_rules`), on a model with a
+/// default order, gets its column then that order (`listed`) in place of its `(column, id)`, since
+/// a list is read in that order. Two entries may hold the same key; the planner and the registry
+/// keep the first.
 #[must_use]
 pub fn planned(manifests: &[Manifest]) -> Vec<Planned> {
-    let mut out: Vec<Planned> = orders(manifests).into_iter().map(Planned::Order).collect();
-    out.extend(
-        needs(manifests)
-            .into_iter()
-            .filter(|n| n.cover == Cover::Derived && n.used != Use::Sort)
-            .map(Planned::Filter),
-    );
+    let orders = orders(manifests);
+    let index = Index::build(manifests);
+    let by_model: BTreeMap<&ModelKey, &Order> = orders.iter().map(|o| (&o.model, o)).collect();
+    let sole = listed::sole_rules(manifests);
+    let mut filters = Vec::new();
+    for need in needs(manifests) {
+        if need.used == Use::Sort {
+            continue;
+        }
+        let key = listed::terms(&index, &by_model, &sole, &need);
+        if need.cover == Cover::Derived && key.is_none() {
+            filters.push(Planned::Filter(need.clone()));
+        }
+        if let Some(key) = key {
+            filters.push(Planned::Listed(need, key));
+        }
+    }
+    let mut out: Vec<Planned> = orders.into_iter().map(Planned::Order).collect();
+    out.extend(filters);
     out
 }
 

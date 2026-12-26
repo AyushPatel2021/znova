@@ -323,7 +323,7 @@ async fn reissues(env: &Env, tenant: TenantId, user: i64, secret: &str) -> Resul
         signs_in(env, &reopened).await?,
         "the re-opened set signs in"
     );
-    password_records(state.db(), tenant, user).await?;
+    account_records(state.db(), tenant, user).await?;
     let refused = Local::with_auth(state.clone(), "nowhere.test", &auth)
         .post("/api/v1/auth/login", &json!({}), None)
         .await?;
@@ -657,11 +657,12 @@ async fn finds_a_login_stored_before_the_sign_in_form(
     Ok(())
 }
 
-/// The password records of `tenant`'s audit log, read as the application role: the operator's
-/// reset at `zn tenant create`, the administrator's own set through the record API, the operator's
+/// The user and password records of `tenant`'s audit log, read as the application role: the
+/// administrator's creation by the operator (`cli:<operator>`, no actor) and the operator's reset at
+/// `zn tenant create`, the administrator's own set through the record API, the operator's
 /// reset at `zn tenant token --reset-password` and the own set it opens again, each about the
 /// administrator's record; the refused own set between them wrote none.
-async fn password_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Result {
+async fn account_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Result {
     let alias = Ident::new("a")?;
     let col = |name: &str| -> Result<zn_sql::query::Col> {
         Ok(zn_sql::query::Col {
@@ -680,6 +681,7 @@ async fn password_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Resul
             filter: zn_sql::query::Cond::In {
                 col: col("kind")?,
                 values: vec![
+                    Value::Text("user.create".to_owned()),
                     Value::Text("password.set".to_owned()),
                     Value::Text("password.reset".to_owned()),
                 ],
@@ -719,6 +721,7 @@ async fn password_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Resul
     assert_eq!(
         kinds,
         [
+            ("user.create", None),
             ("password.reset", None),
             ("password.set", Some(user)),
             ("password.reset", None),
@@ -730,6 +733,9 @@ async fn password_records(db: &zn_sql::Db, tenant: TenantId, user: i64) -> Resul
         assert!(via == "api" || via.starts_with("cli:"), "{via}");
         assert!(subject.ends_with(&format!(":user/{user}")), "{subject}");
     }
-    assert_eq!((seen[1].2.as_str(), seen[3].2.as_str()), ("api", "api"));
+    assert_eq!((seen[2].2.as_str(), seen[4].2.as_str()), ("api", "api"));
+    // The operator who made the administrator is the one who reset their password.
+    assert!(seen[0].2.starts_with("cli:"), "{seen:?}");
+    assert_eq!(seen[0].2, seen[1].2, "{seen:?}");
     Ok(())
 }

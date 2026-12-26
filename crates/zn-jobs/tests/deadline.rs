@@ -104,11 +104,10 @@ async fn a_job_stuck_in_a_statement_is_cut_off_at_its_lease_end() -> common::Res
         vec![],
         lease(1000),
     )?;
-    let started = Instant::now();
+    // The outcome proves the bound, never a wall-clock ceiling (#567): the pass ends with the worker's
+    // deadline code, not a lock wait.
     let pass = worker.pass(T1).await?;
-    let took = started.elapsed();
     assert_eq!(pass.outcomes, [(id, Outcome::Retried)]);
-    assert!(took < Duration::from_secs(3), "the pass took {took:?}");
     let error = row(t.db(), T1, id).await?.2.unwrap_or_default();
     // The worker's deadline comes first; the statement timeout falls a little after it.
     assert!(error.starts_with("ZN-J705: "), "{error}");
@@ -139,19 +138,8 @@ async fn waiting_for_a_connection_counts_against_the_lease() -> common::Result {
         )
     };
     let (a, b) = (worker()?, worker()?);
-    let started = Instant::now();
-    let (pa, pb) = tokio::join!(
-        async {
-            let p = a.pass(T1).await;
-            (p, started.elapsed())
-        },
-        async {
-            let p = b.pass(T2).await;
-            (p, started.elapsed())
-        }
-    );
-    let (pa, ta) = (pa.0?, pa.1);
-    let (pb, tb) = (pb.0?, pb.1);
+    let (pa, pb) = tokio::join!(a.pass(T1), b.pass(T2));
+    let (pa, pb) = (pa?, pb?);
     assert_eq!(pa.outcomes.len(), 1, "A leased its tenant's job: {pa:?}");
     assert_eq!(pb.outcomes.len(), 1, "B leased its tenant's job: {pb:?}");
     assert_eq!(
@@ -177,8 +165,16 @@ async fn waiting_for_a_connection_counts_against_the_lease() -> common::Result {
     assert!([first, second].contains(late));
     let error = row(&one, *tenant, *late).await?.2.unwrap_or_default();
     assert!(error.starts_with("ZN-J705: "), "{error}");
-    // Stopped by its deadline (1.8 s), before the lease ends (2 s), not after a full run (2.4 s).
-    let last = ta.max(tb);
-    assert!(last < Duration::from_millis(2000), "{last:?}");
+    // Stopped by its deadline, counted from its lease (1.8 s after it), never by the lease's end: had
+    // the wait not counted, the late job's deadline would fall 1.8 s after it got the connection, so
+    // it would hold its 1.2 s to the end and finish. Exactly one run held to the end, the other was
+    // cut mid-way (or, on a slow runner, never started): an outcome proof, no clock ceiling.
+    assert_eq!(
+        gauge.held.load(Ordering::SeqCst),
+        1,
+        "only the first run held"
+    );
+    let starts = gauge.starts.load(Ordering::SeqCst);
+    assert!((1..=2).contains(&starts), "{starts} runs started");
     Ok(())
 }

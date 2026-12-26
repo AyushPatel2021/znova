@@ -50,9 +50,9 @@ pub struct Mail {
     /// mail only. Free addressing is the spam vector, so it is a grant of its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra: Vec<String>,
-    /// The subject: text with `{path}` slots, each path in `reads`.
+    /// The subject: a text template with `{path}` slots (docs/decisions.md 7.24 part 3).
     pub subject: String,
-    /// Field paths the subject and the template read, loaded in one read as the caller.
+    /// Field paths `data` reads; the body's and the subject's own paths are derived from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads: Vec<String>,
     /// Exported logic function giving extra template values per record.
@@ -71,6 +71,16 @@ pub struct Mail {
     /// What AI may do with a send of this mail: `confirm` or `never` (`auto` is refused, and campaigns
     /// take `never`).
     pub ai: Ai,
+    /// Roles that may save a tenant's override of it, besides account-wide administrators (7.24).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub customize: Vec<String>,
+    /// The body (`<name>.html`), in the template language.
+    pub html: String,
+    /// The body's stylesheet (`<name>.css`), inlined at send.
+    pub css: String,
+    /// A text part written by hand (`<name>.txt`); without it the text part is derived from the body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 /// How many records one send of a mail covers.
@@ -205,7 +215,7 @@ mod tests {
         json!({"id": "sales:quote_sent", "label": "Quote sent", "help": "Sends the quote",
                "model": "sales:order", "records": "one", "stream": "transactional",
                "to": ["customer.email"], "roles": ["sales:user"], "subject": "Quote {name}",
-               "reads": ["name"], "ai": "confirm"})
+               "reads": ["name"], "ai": "confirm", "html": "<p>Hello</p>", "css": ""})
     }
 
     #[test]

@@ -1,5 +1,7 @@
 import { f, model } from "@znova/sdk";
 
+import { layoutProblem } from "../lib/layout.ts";
+
 // What users change about themselves, kept apart from base:user: a self-service rule on the principal
 // model would let a user give themselves roles (decisions 7.1).
 export const UserPreference = model("base:user_preference", {
@@ -12,7 +14,7 @@ export const UserPreference = model("base:user_preference", {
     dock: f.json("Dock").help("Apps pinned to the dock, in order").pii(false),
     widgets: f.json("Widgets").help("Widgets on the home screen and where they sit").pii(false),
     windows: f.json("Windows").help("Open windows and tabs, with their size and position; tab titles may name records").pii(),
-    panes: f.json("Panes").help("Docked pane layouts per view, which may name the records shown").pii(),
+    panes: f.json("Panes").help("Layout of each screen: list columns with their widths, sort, folded board columns, card rows or table per device; may name the records shown").pii(),
   },
 
   defaults: {
@@ -27,6 +29,12 @@ export const UserPreference = model("base:user_preference", {
 
   checks: {
     user_unique: { unique: ["user"], message: "This user already has preferences" },
+    /**
+     * The layouts keep the layout store contract (`lib/layout.ts`, decisions 4.2 part 8): at most
+     * DEVICES_PER_SCREEN device entries per screen, device keys within their bound, every entry in its
+     * shape. Refused whole (ZN-H422), never cut.
+     */
+    panes_layout: { uses: (p) => [p.panes], test: (p) => layoutProblem(p.panes), field: "panes", message: "The layouts keep the layout store contract" },
   },
 
   access: {

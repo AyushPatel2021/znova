@@ -38,7 +38,8 @@ pub const SYNC_VERSION: u32 = 1;
 /// a tenant's data half writes. A test fails on a file of this crate that is neither here nor in
 /// `tests::OUTSIDE` (with the reason it writes nothing a tenant keeps), so a new file is never
 /// forgotten.
-pub const SOURCES: [(&str, &str); 11] = [
+pub const SOURCES: [(&str, &str); 12] = [
+    ("cascade.rs", include_str!("cascade.rs")),
     ("hold.rs", include_str!("hold.rs")),
     ("lib.rs", include_str!("lib.rs")),
     ("recompute.rs", include_str!("recompute.rs")),

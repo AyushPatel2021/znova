@@ -16,10 +16,11 @@ use std::time::Duration;
 use zn_engine::cron::Cron;
 use zn_sql::query::TenantId;
 use zn_sql::queue;
-use zn_sql::{Db, Opening};
+use zn_sql::{Db, End, Item, Opening, TxId, Wave};
 
 use crate::error::JobsError;
-use crate::job::{NewJob, enqueue_all};
+use crate::handler::Handlers;
+use crate::job::{NewJob, queue_rows};
 use crate::worker::Admit;
 
 /// Something that fires on a timetable: a module schedule (`sales:expire_quotations`) or a framework
@@ -59,7 +60,15 @@ pub fn firing_key(schedule: &str, at: i64) -> String {
 /// # Errors
 /// `ZN-J701`; nothing of the tick is kept.
 pub async fn tick(db: &Db, tenant: TenantId, schedules: &[Schedule]) -> Result<Ticked, JobsError> {
-    tick_spread(db, tenant, schedules, Duration::ZERO, Admit::All).await
+    tick_spread(
+        db,
+        tenant,
+        schedules,
+        Duration::ZERO,
+        Admit::All,
+        &Handlers::new(),
+    )
+    .await
 }
 
 /// The most a firing is spread: a day (`ZN-J719` above it).
@@ -78,10 +87,14 @@ pub const TICK_RETRY: Duration = Duration::from_secs(60);
 /// deferral run, instead of the visit running out with the tick's transaction dropped.
 pub const TICK_LOCK_WAIT: Duration = Duration::from_secs(2);
 
-/// The opening of a tick's transactions: [`TICK_LOCK_WAIT`] for every lock.
+/// The opening of a tick's transactions: [`TICK_LOCK_WAIT`] for every lock. A tick checks no
+/// record (the jobs it adds check theirs when they run), so it takes its transaction id at its first
+/// write and a tick with nothing due uses none (docs/decisions.md 2.2 "Deletes too big for one
+/// request").
 const TICK_OPENING: Opening = Opening {
     statement: None,
     lock: Some(TICK_LOCK_WAIT),
+    id: TxId::OnWrite,
 };
 
 /// The due schedule states of schedules this worker does not run (a newer release's, during a
@@ -127,11 +140,12 @@ fn next_firing(
     Some(at + offset(tenant, &schedule.name, spread))
 }
 
-/// [`tick`] with each firing spread by at most `spread_max` (see [`offset`]). The kinds of the due
-/// firings are checked for pending jobs in one statement (one probe per kind), the firings are
-/// enqueued in one, and the new states written in one: a tick sends the same statements for one
-/// schedule as for fifty. A schedule `admit`
-/// does not let run (a module schedule of a suspended or held tenant) never enqueues: its state moves
+/// [`tick`] with each firing spread by at most `spread_max` (see [`offset`]). Two round trips
+/// (#664): the tick lock and the states with the `BEGIN`, then with the `COMMIT` the firings in one
+/// statement (their kinds checked for pending jobs in the same statement, one probe per kind), the
+/// new states in one and the deferral of unknown schedules: a tick sends the same statements for one
+/// schedule as for fifty. A schedule `admit` does not let run by its kind's registration in
+/// `handlers` (a module or tenant-work schedule of a suspended or held tenant) never enqueues: its state moves
 /// to the next firing, so the tenant leaves the due listing, and is marked `missed`. When the tenant
 /// is admitted again ([`queue::wake_missed`] on a hold's release, or its next firing) the schedule
 /// fires once, however many firings it missed, and the mark is cleared.
@@ -145,16 +159,25 @@ pub async fn tick_spread(
     schedules: &[Schedule],
     spread_max: Duration,
     admit: Admit,
+    handlers: &Handlers,
 ) -> Result<Ticked, JobsError> {
     if spread_max > MAX_SPREAD {
         return Err(JobsError::Spread(spread_max));
     }
-    let tx = db.begin_with(tenant, TICK_OPENING).await?;
-    let Some(now) = queue::try_tick(&tx).await? else {
+    // Two round trips (#664): the lock and the states with the `BEGIN`, then everything the tick
+    // writes with the `COMMIT`.
+    let mut opening = Wave::new();
+    let lock = opening.push(Item::Fixed(queue::tick_item(tenant)));
+    let read = opening.push(Item::Fixed(queue::schedules_item(tenant)));
+    let (tx, answers) = db
+        .open(tenant, TICK_OPENING, opening)
+        .await
+        .map_err(|e| e.error)?;
+    let Some(now) = queue::tick_of(answers.get(lock))? else {
         tx.rollback().await?;
         return Ok(Ticked::default());
     };
-    let states = queue::schedules(&tx).await?;
+    let states = queue::schedules_of(answers.get(read))?;
     // Per schedule: the firing due now, if any (`None` when new or its cron changed: start from now),
     // and whether it had missed one.
     let mut plan: Vec<(&Schedule, Option<i64>, bool)> = Vec::new();
@@ -166,33 +189,24 @@ pub async fn tick_spread(
             _ => plan.push((s, None, state.is_some_and(|st| st.missed))),
         }
     }
-    let mut due_kinds: Vec<String> = plan
-        .iter()
-        .filter(|(s, due, _)| due.is_some() && admit.kind(&s.job.kind))
-        .map(|(s, _, _)| s.job.kind.clone())
-        .collect();
-    due_kinds.sort();
-    due_kinds.dedup();
-    let busy = queue::busy_kinds(&tx, &due_kinds).await?;
-    // The firings and the new states are each written in one statement, whatever the number of
-    // schedules (rule 17).
+    // The firings (their kinds checked for pending jobs in the same statement) and the new states
+    // are each written in one statement, whatever the number of schedules (rule 17).
     let mut firings = Vec::new();
     let mut next_states = Vec::with_capacity(plan.len());
-    let mut skipped = Vec::new();
+    // Per due schedule in order: its name, and the kind it fires (`None`: not admitted, skipped).
+    let mut due_order: Vec<(&str, Option<&str>)> = Vec::new();
     for (s, due, had_missed) in plan {
-        let admitted = admit.kind(&s.job.kind);
+        let admitted = admit.kind(&s.job.kind, handlers);
         // A due firing clears the mark when it may run and sets it when it may not; a state only
         // recomputed keeps it.
         let missed = if due.is_some() { !admitted } else { had_missed };
         if let Some(at) = due {
-            if !admitted {
-                tracing::debug!(schedule = %s.name, "not admitted for this tenant; the firing runs once on admission");
-                skipped.push(s.name.clone());
-            } else if busy.contains(&s.job.kind) {
-                tracing::info!(schedule = %s.name, "a job of this schedule is still pending; skipping the firing");
-                skipped.push(s.name.clone());
-            } else {
+            if admitted {
                 firings.push(s.job.clone().key(firing_key(&s.name, at)));
+                due_order.push((&s.name, Some(&s.job.kind)));
+            } else {
+                tracing::debug!(schedule = %s.name, "not admitted for this tenant; the firing runs once on admission");
+                due_order.push((&s.name, None));
             }
         }
         // A cron with no next firing is parked rather than left due (it would stay overdue).
@@ -203,20 +217,51 @@ pub async fn tick_spread(
             missed,
         });
     }
-    let enqueued = enqueue_all(&tx, &firings).await?;
-    queue::set_schedules(&tx, &next_states).await?;
+    let rows = match queue_rows(&firings) {
+        Ok(rows) => rows,
+        Err(e) => {
+            // Nothing was sent; the tick's lock goes with its transaction.
+            tx.rollback().await?;
+            return Err(e);
+        }
+    };
+    let mut closing = Wave::new();
+    let fired = queue::firings_item(tenant, &rows).map(|item| closing.push(Item::Fixed(item)));
+    if let Some(item) = queue::set_schedules_item(tenant, &next_states) {
+        closing.push(Item::Fixed(item));
+    }
     // States of schedules this worker does not run never stay overdue either.
     let known: Vec<String> = schedules.iter().map(|s| s.name.clone()).collect();
     let unknown = states
         .iter()
         .any(|st| st.next_at <= now && !known.contains(&st.name));
     if unknown {
-        queue::defer_unknown(&tx, &known, secs(UNKNOWN_RETRY)).await?;
+        closing.push(Item::Fixed(queue::defer_unknown_item(
+            tenant,
+            &known,
+            secs(UNKNOWN_RETRY),
+        )));
     }
-    tx.commit().await?;
+    let answers = tx.finish(closing, End::Commit).await.map_err(|e| e.error)?;
+    let fired = match fired {
+        Some(at) => queue::firings_of(answers.get(at))?,
+        None => queue::Firings::default(),
+    };
+    let skipped = due_order
+        .into_iter()
+        .filter(|(name, kind)| match kind {
+            None => true,
+            Some(kind) if fired.busy.iter().any(|b| b == kind) => {
+                tracing::info!(schedule = %name, "a job of this schedule is still pending; skipping the firing");
+                true
+            }
+            Some(_) => false,
+        })
+        .map(|(name, _)| name.to_owned())
+        .collect();
     Ok(Ticked {
         ran: true,
-        enqueued,
+        enqueued: fired.enqueued,
         skipped,
     })
 }
@@ -237,14 +282,17 @@ pub async fn tick_or_defer(
     schedules: &[Schedule],
     spread_max: Duration,
     admit: Admit,
+    handlers: &Handlers,
 ) -> Result<Ticked, JobsError> {
-    let ticked = tick_spread(db, tenant, schedules, spread_max, admit).await;
+    let ticked = tick_spread(db, tenant, schedules, spread_max, admit, handlers).await;
     if ticked.is_err() {
+        // `BEGIN`, the deferral and `COMMIT` in one round trip.
         let deferred = async {
-            let tx = db.begin_with(tenant, TICK_OPENING).await?;
-            let n = queue::defer_due(&tx, secs(TICK_RETRY)).await?;
-            tx.commit().await?;
-            Ok::<u64, zn_sql::DbError>(n)
+            let mut wave = Wave::new();
+            wave.push(Item::Fixed(queue::defer_due_item(tenant, secs(TICK_RETRY))));
+            db.write(tenant, TICK_OPENING, wave, End::Commit)
+                .await
+                .map_err(|e| e.error)
         };
         if let Err(e) = deferred.await {
             tracing::warn!(code = crate::error::code::DATABASE, tenant = tenant.0, error = %e, "a failed tick's schedules could not be deferred");

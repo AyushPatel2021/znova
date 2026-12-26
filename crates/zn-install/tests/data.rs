@@ -448,6 +448,7 @@ async fn set_all_waiting(
     let opening = zn_sql::Opening {
         statement: None,
         lock,
+        ..zn_sql::Opening::default()
     };
     let tx = db.begin_with(T1, opening).await?;
     tx.update(&zn_sql::query::Update {

@@ -1,4 +1,4 @@
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -345,5 +345,36 @@ fn debug_never_shows_key_material() -> Result<(), SecretError> {
         )
     );
     assert!(!shown.contains("65") && !shown.contains("AAAA"), "{shown}");
+    Ok(())
+}
+
+// ── the key file goes through the checked open of secret files ──
+
+#[test]
+fn a_fifo_or_a_link_to_one_is_refused_at_once() -> Result<(), SecretError> {
+    let s = Scratch::new();
+    let user = me()?;
+    let fifo = s.path("fifo");
+    let made = std::process::Command::new("mkfifo")
+        .arg("-m")
+        .arg("600")
+        .arg(&fifo)
+        .status();
+    assert!(made.is_ok_and(|st| st.success()), "mkfifo failed");
+    let link = s.path("to-fifo");
+    assert!(std::os::unix::fs::symlink(&fifo, &link).is_ok());
+    for path in [fifo, link] {
+        // On another thread: a FIFO opened for reading would wait for a writer; the bound only
+        // stops a hung test.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(MasterKey::load_for(&at, v(1), user).err());
+        });
+        let refused = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("{} blocked the load", path.display()));
+        assert_eq!(refused, Some(SecretError::KeyFileKind { path }));
+    }
     Ok(())
 }

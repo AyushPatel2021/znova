@@ -1,5 +1,7 @@
 //! SQL text plus parameters under construction, and the alias scope that columns resolve against.
 
+use std::collections::HashMap;
+
 use crate::error::RenderError;
 use crate::ident::Ident;
 use crate::param::Kind;
@@ -18,11 +20,16 @@ pub(crate) struct Writer {
     scope: Vec<Ident>,
     /// Fenced formula subqueries opened so far (`"zn$e<k>"`, `"zn$f<k>"`, from 1).
     fences: usize,
-    /// While set, [`Writer::value`] binds each distinct value once and writes its placeholder again
-    /// for an equal one: the cursor values of a keyset read as branches (`render::read`).
+    /// While set, [`Writer::value`] and [`Writer::array`] bind each distinct value once and write
+    /// its placeholder again for an equal one: the cursor values of a keyset read as branches and
+    /// every value of a filter read as one branch per arm (`render::read`).
     reuse: bool,
-    /// The values bound while `reuse` was set, with their parameter numbers.
-    reused: Vec<(Value, usize)>,
+    /// The values bound while `reuse` was set, by their cast, whether an array, and the text sent
+    /// for them (every parameter goes out as text, cast in the statement), with their parameter
+    /// numbers. Equal keys are equal binds; two spellings of one value (`1.0` and `1.00` as
+    /// `numeric`) only miss a share. A map, so a lookup stays constant at any filter size (#666:
+    /// the linear scan was arms times values squared at the largest `ZN_FILTER_NODES`).
+    reused: HashMap<(&'static str, bool, String), usize>,
 }
 
 impl Writer {
@@ -33,7 +40,7 @@ impl Writer {
             scope: Vec::new(),
             fences: 0,
             reuse: false,
-            reused: Vec::new(),
+            reused: HashMap::new(),
         }
     }
 
@@ -50,20 +57,40 @@ impl Writer {
     /// Binds `v` and writes `$n::<its type>`; while [`Writer::reuse_values`] is on, an equal value
     /// bound under it before writes that one's placeholder instead.
     pub(crate) fn value(&mut self, v: &Value) {
-        let cast = Kind::of(v).cast();
-        if !self.reuse {
-            self.bound(v.clone(), cast, "");
-            return;
-        }
-        if let Some(&(_, n)) = self.reused.iter().find(|(seen, _)| seen == v) {
-            self.sql.push('$');
-            self.sql.push_str(&n.to_string());
-            self.sql.push_str("::");
-            self.sql.push_str(cast);
-            return;
-        }
-        self.bound(v.clone(), cast, "");
-        self.reused.push((v.clone(), self.params.len()));
+        self.shared(v.clone(), Kind::of(v).cast(), false, "");
+    }
+
+    /// Binds the array literal `v` and writes `$n::<cast>[]<suffix>`, sharing an equal array's
+    /// placeholder like [`Writer::value`] while [`Writer::reuse_values`] is on: an `in` list or a
+    /// row membership's column, which each arm of a page read as branches holds again.
+    pub(crate) fn array(&mut self, v: Value, cast: &'static str, suffix: &str) {
+        self.shared(v, cast, true, suffix);
+    }
+
+    /// [`Writer::value`] and [`Writer::array`]: `$n::<cast>[[]]<suffix>`, `n` an earlier
+    /// parameter's when reuse is on and one was bound equal under the same cast.
+    fn shared(&mut self, v: Value, cast: &'static str, array: bool, suffix: &str) {
+        let brackets = if array { "[]" } else { "" };
+        let n = if self.reuse {
+            let next = self.params.len() + 1;
+            let n = *self
+                .reused
+                .entry((cast, array, crate::param::text(&v)))
+                .or_insert(next);
+            if n == next {
+                self.params.push(Some(v));
+            }
+            n
+        } else {
+            self.params.push(Some(v));
+            self.params.len()
+        };
+        self.sql.push('$');
+        self.sql.push_str(&n.to_string());
+        self.sql.push_str("::");
+        self.sql.push_str(cast);
+        self.sql.push_str(brackets);
+        self.sql.push_str(suffix);
     }
 
     /// Binds `v` and writes `$n::<cast><suffix>`, e.g. an array literal cast to `int8[]`.

@@ -18,6 +18,11 @@
     "schedules": { "description": "From schedules.ts, sorted by name.", "type": "array", "items": { "$ref": "#/$defs/schedule" } },
     "mails": { "description": "From mail/<name>/<name>.ts, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/mail" } },
     "mailboxes": { "description": "From mailboxes.ts, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/mailbox" } },
+    "reports": { "description": "From reports/<name>/<name>.ts and its layout, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/report" } },
+    "partials": { "description": "From partials/<name>.html, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/template_file" } },
+    "patches": { "description": "From patches/<name>.html, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/template_file" } },
+    "views": { "description": "From views/<name>.vue, each root's declaration, sorted by id (decisions 4.2 part 11). Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view" }, "minItems": 1, "maxItems": 512 },
+    "view_patches": { "description": "From views/<name>.vue files whose root is <patch>, sorted by id (decisions 4.4 parts 1 and 6). Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view_patch" }, "minItems": 1, "maxItems": 512 },
     "logic": { "$ref": "#/$defs/logic" }
   },
   "$defs": {
@@ -48,10 +53,10 @@
         "depends": { "type": "array", "items": { "$ref": "#/$defs/snake" } },
         "bridge": { "description": "Installs automatically once every dependency is installed.", "type": "boolean" },
         "disabled": {
-          "description": "Module files switched off for debugging, sorted and unique (order and uniqueness enforced by the build and zn check, ZN-E185): their definitions are not loaded, their tables and data stay. Non-empty means a dev build, never applied to a non-dev database.",
+          "description": "Module files switched off for debugging, sorted and unique (order and uniqueness enforced by the build and zn check, ZN-E185): models/<snake>.ts, logic/<snake>.ts or views/<snake>.vue (a view's name up to 70 bytes here; zn check holds a name that is not a generated view's to 63). Their definitions are not loaded, their tables and data stay. Non-empty means a dev build, never applied to a non-dev database.",
           "type": "array",
           "minItems": 1,
-          "items": { "type": "string", "pattern": "^(models|logic)/[a-z][a-z0-9]*(_[a-z0-9]+)*\\.ts$" }
+          "items": { "type": "string", "pattern": "^((models|logic)/[a-z][a-z0-9]*(_[a-z0-9]+)*\\.ts|views/(?=[a-z0-9_]{1,70}\\.vue$)[a-z][a-z0-9]*(_[a-z0-9]+)*\\.vue)$" }
         }
       }
     },
@@ -303,7 +308,19 @@
         "embed": { "$ref": "#/$defs/names" },
         "files": { "type": "boolean" },
         "analytics": { "type": "boolean" },
-        "immutable_when": { "$ref": "filter-ast.schema.json" }
+        "immutable_when": { "$ref": "filter-ast.schema.json" },
+        "brand": { "$ref": "#/$defs/brand" }
+      }
+    },
+    "brand": {
+      "description": "On the company model: the fields templates take the logo and the colours from (decisions 7.24 part 8).",
+      "type": "object",
+      "required": ["logo", "color", "accent"],
+      "additionalProperties": false,
+      "properties": {
+        "logo": { "description": "A file field.", "$ref": "#/$defs/snake" },
+        "color": { "description": "A string field holding a six-digit hex colour.", "$ref": "#/$defs/snake" },
+        "accent": { "description": "A string field holding a six-digit hex colour.", "$ref": "#/$defs/snake" }
       }
     },
     "constraint": {
@@ -502,9 +519,9 @@
       }
     },
     "mail": {
-      "description": "A mail the module sends: rendered from mail/<name>/<name>.html and .css after commit, as the caller.",
+      "description": "A mail the module sends: rendered from its html and css (the files mail/<name>/<name>.html and .css) after commit, as the caller.",
       "type": "object",
-      "required": ["id", "label", "help", "model", "records", "stream", "to", "roles", "subject", "ai"],
+      "required": ["id", "label", "help", "model", "records", "stream", "to", "roles", "subject", "ai", "html", "css"],
       "additionalProperties": false,
       "properties": {
         "id": { "$ref": "#/$defs/qualified" },
@@ -520,13 +537,170 @@
         "replies": { "description": "A reply token in Reply-To, and whose replies post onto the thread.", "enum": ["anyone", "recipients"] },
         "roles": { "description": "Any one of them may send it.", "type": "array", "items": { "$ref": "#/$defs/qualified" }, "minItems": 1 },
         "extra": { "description": "Roles that may add addresses of their own (transactional only).", "type": "array", "items": { "$ref": "#/$defs/qualified" } },
-        "subject": { "description": "Text with {path} slots, each path in reads.", "$ref": "#/$defs/text" },
+        "subject": { "description": "A text template with {path} slots (decisions 7.24 part 3).", "$ref": "#/$defs/text" },
         "reads": { "$ref": "#/$defs/names" },
         "data": { "$ref": "#/$defs/function" },
         "list": { "description": "Campaign only: the subscription list whose unsubscribes it honours.", "$ref": "#/$defs/snake" },
         "expires_s": { "description": "Seconds after which an undelivered message is given up.", "type": "integer", "minimum": 1, "maximum": 259200 },
         "timeline": { "description": "The sent message is posted on the record's timeline.", "const": true },
-        "ai": { "description": "confirm or never: auto is refused, campaigns take never.", "enum": ["confirm", "never"] }
+        "ai": { "description": "confirm or never: auto is refused, campaigns take never.", "enum": ["confirm", "never"] },
+        "customize": { "description": "Roles that may save a tenant's override, besides account-wide administrators.", "type": "array", "items": { "$ref": "#/$defs/qualified" } },
+        "html": { "description": "The body, <name>.html, in the template language.", "type": "string" },
+        "css": { "description": "The body's stylesheet, <name>.css.", "type": "string" },
+        "text": { "description": "The text part written by hand, <name>.txt.", "type": "string" }
+      }
+    },
+    "report": {
+      "description": "A report the module prints (decisions 7.24 part 3): its layout in the template language, read as the caller.",
+      "type": "object",
+      "required": ["id", "label", "help", "model", "roles", "records", "ai", "layout"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/qualified" },
+        "label": { "$ref": "#/$defs/text" },
+        "help": { "$ref": "#/$defs/text" },
+        "model": { "$ref": "#/$defs/qualified" },
+        "roles": { "description": "Any one of them may print it.", "type": "array", "items": { "$ref": "#/$defs/qualified" }, "minItems": 1 },
+        "records": { "description": "One record per document, or many in one.", "enum": ["one", "many"] },
+        "language": { "description": "Path ending in a string or enum field holding the document's language.", "type": "string", "minLength": 1 },
+        "filename": { "description": "A text template with {path} slots naming the file.", "$ref": "#/$defs/text" },
+        "data": { "$ref": "#/$defs/function" },
+        "reads": { "description": "What data reads; the layout's own paths need no listing.", "$ref": "#/$defs/names" },
+        "customize": { "description": "Roles that may save a tenant's override, besides account-wide administrators.", "type": "array", "items": { "$ref": "#/$defs/qualified" } },
+        "ai": { "description": "never until an AI tool prints (rule 10).", "const": "never" },
+        "layout": { "description": "The layout, <name>.html, in the template language.", "type": "string" },
+        "assets": { "description": "The image file names of assets/, sorted.", "type": "array", "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]*[.](png|jpg|jpeg|svg)$" }, "uniqueItems": true }
+      }
+    },
+    "view": {
+      "description": "A view's root declaration (decisions 4.2 part 11.3): the kind its tag names, its model, and the keys the author wrote. Which kind takes which key is zn check's (ZN-E517).",
+      "type": "object",
+      "required": ["id", "kind", "model"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "description": "<module>:<file name>, the name in snake case up to 70 bytes; zn check holds a name that is not a generated view's (_list, _form, _search) to 63.", "type": "string", "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*:(?=[a-z0-9_]{1,70}$)[a-z][a-z0-9]*(_[a-z0-9]+)*$" },
+        "kind": { "description": "board for <board-view>, mail:timeline for <mail-timeline-view>; any string, so an unknown kind reaches zn check.", "type": "string", "minLength": 1 },
+        "model": { "$ref": "#/$defs/qualified" },
+        "label": { "description": "What the kind switcher shows when a model offers several views of one kind.", "$ref": "#/$defs/text" },
+        "group_by": { "description": "The default grouping as the query model's group_by takes it; a term with axis: columns is a pivot's column term, rows when axis is absent.", "type": "array", "items": { "$ref": "#/$defs/group_term" }, "minItems": 1, "maxItems": 8 },
+        "page": { "$ref": "#/$defs/view_size" },
+        "columns": { "$ref": "#/$defs/view_size" },
+        "lanes": { "$ref": "#/$defs/view_size" },
+        "lane_page": { "$ref": "#/$defs/view_size" },
+        "rows": { "$ref": "#/$defs/view_size" },
+        "start": { "description": "The date or datetime field dating a calendar's or a timeline's records.", "$ref": "#/$defs/snake" },
+        "end": { "description": "The field ending them, of start's kind.", "$ref": "#/$defs/snake" },
+        "template": { "description": "The root's children (decisions 4.4 part 1); left out when the root has none.", "type": "array", "items": { "$ref": "#/$defs/view_node" }, "minItems": 1 }
+      }
+    },
+    "view_line": { "description": "The file line a node, a directive, a patch or an op starts on.", "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "view_node": {
+      "description": "One node of a view's template tree: exactly one of an element, a text or an interpolation (decisions 4.4 part 1).",
+      "oneOf": [
+        { "$ref": "#/$defs/view_element" },
+        {
+          "type": "object",
+          "required": ["text", "line"],
+          "additionalProperties": false,
+          "properties": {
+            "text": { "description": "As Vue's template compile sees it: entities decoded, white space condensed.", "type": "string" },
+            "line": { "$ref": "#/$defs/view_line" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["interpolation", "line"],
+          "additionalProperties": false,
+          "properties": {
+            "interpolation": { "description": "The expression of {{ }}.", "type": "string" },
+            "line": { "$ref": "#/$defs/view_line" }
+          }
+        }
+      ]
+    },
+    "view_element": {
+      "description": "An HTML element, a component or a <template>; what it may be is zn check's (the element policy, ZN-E530).",
+      "type": "object",
+      "required": ["tag", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "tag": { "description": "As written: lowercase HTML, kebab-case components.", "type": "string" },
+        "line": { "$ref": "#/$defs/view_line" },
+        "attributes": { "description": "Static attributes; a bare attribute is the empty string. Left out when empty.", "type": "object", "additionalProperties": { "type": "string" }, "minProperties": 1 },
+        "directives": { "description": "In written order. Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view_directive" }, "minItems": 1 },
+        "children": { "description": "Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view_node" }, "minItems": 1 }
+      }
+    },
+    "view_directive": {
+      "description": "A directive as Vue's parser decided its parts: :x is bind, @x is on, #x is slot; a same-name shorthand carries the expression Vue compiles for it.",
+      "type": "object",
+      "required": ["name", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "description": "Without v-: if, bind, on, slot.", "type": "string" },
+        "argument": { "type": "string" },
+        "modifiers": { "description": "In written order. Left out when empty.", "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "expression": { "type": "string" },
+        "line": { "$ref": "#/$defs/view_line" }
+      }
+    },
+    "view_patch": {
+      "description": "A patch file of a module (decisions 4.4 part 6): the view it patches and its ops in file order.",
+      "type": "object",
+      "required": ["id", "view", "line", "ops"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "description": "<module>:<file name>.", "type": "string" },
+        "view": { "description": "The view it patches, <module>:<name>.", "type": "string" },
+        "line": { "$ref": "#/$defs/view_line" },
+        "ops": { "description": "In file order; at most MAX_PATCH_OPS, an empty patch is zn check's (ZN-E535).", "type": "array", "items": { "$ref": "#/$defs/view_op" }, "maxItems": 256 }
+      }
+    },
+    "view_op": {
+      "description": "One op of a patch. Which keys fit which op is zn check's (ZN-E535): to with move; place with add and move; index with the index place; attributes, directives and unset with set; content with add and swap; with with wrap.",
+      "type": "object",
+      "required": ["op", "target", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "op": { "enum": ["add", "swap", "remove", "set", "move", "wrap"] },
+        "target": { "description": "step ( > step)*, a step id or tag:id.", "type": "string" },
+        "to": { "type": "string" },
+        "place": { "enum": ["above", "below", "start", "end", "index"] },
+        "index": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "attributes": { "type": "object", "additionalProperties": { "type": "string" }, "minProperties": 1 },
+        "directives": { "type": "array", "items": { "$ref": "#/$defs/view_directive" }, "minItems": 1 },
+        "unset": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "content": { "type": "array", "items": { "$ref": "#/$defs/view_node" } },
+        "with": { "$ref": "#/$defs/view_element" },
+        "line": { "$ref": "#/$defs/view_line" }
+      }
+    },
+    "view_size": { "description": "A view's size, 1 to MAX_VIEW_PAGE; a larger live page setting is fitted by the read.", "type": "integer", "minimum": 1, "maximum": 10000 },
+    "group_term": {
+      "description": "A field name for a plain term, else the object with its bucket or its axis (never neither).",
+      "oneOf": [
+        { "$ref": "#/$defs/snake" },
+        {
+          "type": "object",
+          "required": ["field"],
+          "minProperties": 2,
+          "additionalProperties": false,
+          "properties": {
+            "field": { "$ref": "#/$defs/snake" },
+            "bucket": { "enum": ["day", "week", "month", "quarter", "year"] },
+            "axis": { "const": "columns" }
+          }
+        }
+      ]
+    },
+    "template_file": {
+      "description": "A partial or a patch: its id and the text of its file.",
+      "type": "object",
+      "required": ["id", "source"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/qualified" },
+        "source": { "type": "string" }
       }
     },
     "mailbox": {

@@ -14,7 +14,7 @@
 // become spaces, so offsets and lines stay), exactly as Node does when it loads the file: the check
 // reads the JavaScript V8 runs, so a class `extends (...)` or an instantiation `f<T>` is read as the code
 // it is, and no type is skipped by a rule of ours. A file Node cannot strip is refused. The stripped
-// text is parsed by TypeScript's own parser (the native compiler behind `typescript/unstable/async`) as
+// text is parsed by TypeScript's own parser (the native compiler behind `typescript/async`) as
 // an ES module (`.mjs`): JavaScript mode, so a leftover type is a syntax error and `a < b > (c)` is two
 // comparisons, and module mode, so a file with no import or export reads `await /re/` as Node does.
 // Any syntax diagnostic refuses the file.
@@ -60,7 +60,7 @@ import { performance } from "node:perf_hooks";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-import type { ImportDeclaration, Node, SourceFile } from "typescript/unstable/ast";
+import type { ImportDeclaration, Node, SourceFile } from "typescript/ast";
 import {
   isBindingElement,
   isCallExpression,
@@ -81,14 +81,14 @@ import {
   isSetAccessorDeclaration,
   isStringLiteral,
   isVariableDeclaration,
-} from "typescript/unstable/ast/is";
-import { API } from "typescript/unstable/async";
-import { createVirtualFileSystem } from "typescript/unstable/fs";
+} from "typescript/ast/is";
+import { API } from "typescript/async";
 
 import { type ArithmeticHint, arithmeticHints, MAX_HINTS } from "./arithmetic.ts";
 import { type Facts, factsOf, findImpureComputes, isAssigned, note, type ParsedFile, PURITY_CODES, UNPARSED_BUNDLED } from "./purity.ts";
 import { COMPILER_STALLED, MAX_SHADOW_DEPTH, SHADOW_CLOSE_MS, type Shadow, STAGE_MARK } from "./shadow.ts";
 import { CHECK_REQUEST_MS } from "./settings.ts";
+import { sourcesOnly } from "./shadow-host.ts";
 
 /** The SDK functions a recorded lambda may call by name; the recorder always takes them as the SDK's own. */
 const BUILDERS: ReadonlySet<string> = new Set(["today", "always", "never"]);
@@ -176,13 +176,15 @@ async function check(groups: readonly (readonly (readonly [string, string])[])[]
     return answers;
   }
   const listed = groups.map(() => 0);
-  const api = new API({ cwd: VIRTUAL_ROOT, fs: createVirtualFileSystem(Object.fromEntries(texts)), ...(compiler === undefined ? {} : { tsserverPath: compiler }) });
+  // The compiler reads these sources and nothing else, on the disk or anywhere (`shadow-host.ts`).
+  const files = sourcesOnly(texts);
+  const api = new API({ cwd: VIRTUAL_ROOT, fs: files.host, ...(compiler === undefined ? {} : { tsserverPath: compiler }) });
   const total = `${String(virtual.size)} ${virtual.size === 1 ? "file" : "files"}`;
   let read = 0;
   try {
     // The compiler starts with this request, so its deadline covers the start too.
     mark(`started the compiler and asked it for the syntax trees of ${total}`);
-    const snapshot = await answered("the syntax trees", api.updateSnapshot({ openFiles: [...virtual.keys()] }), requestMs * groups.length);
+    const snapshot = await answered("the syntax trees", api.createSnapshot({ openFiles: [...virtual.keys()], fileSystem: files.request }), requestMs * groups.length);
     mark("had the syntax trees");
     for (const [path, { group, name }] of virtual) {
       const answer = answers[group];

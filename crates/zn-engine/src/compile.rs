@@ -39,6 +39,8 @@ mod limits;
 mod order;
 mod refs;
 mod value;
+// Appended: the group route's groupable rule, shared with zn check (docs/decisions.md 4.2 part 11.5).
+pub mod group;
 
 use std::fmt;
 
@@ -47,7 +49,10 @@ use zn_sql::query::Cond;
 
 pub use date::{Date, parse_date};
 pub(crate) use filter::field_names;
-pub(crate) use value::{is_decimal, is_timestamp};
+pub use filter::{sensitive_refused, sensitive_unusable};
+pub(crate) use value::is_decimal;
+// The RFC 3339 instant check, also for the audit read's time range (docs/decisions.md 7.7).
+pub use value::is_timestamp;
 
 use crate::check::code;
 use crate::registry::{ModelRef, Registry, RoleSet};

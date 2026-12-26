@@ -39,5 +39,6 @@ zn-testkit = { path = "../zn-testkit" }
 # migration runner; nothing on a request path does.
 admin = []
 # Counting statements, syncs and round trips per unit of work (`meter`). Only zn-testkit enables it,
-# for the round-trip budget tests; a release build never carries it.
+# for the round-trip budget tests; a release build never carries it. It also carries
+# `Tx::declare_reach_recursive`, which tests compare with the level form of the delete walk.
 meter = []

@@ -32,6 +32,11 @@ mod params;
 mod privacy;
 mod schedules;
 mod sequence;
+mod templates;
+// Appended: record rules writing user records (docs/decisions.md 7.9 "Account administration").
+mod accounts;
+// Appended: views against the registry (docs/decisions.md 4.2 part 11.5).
+mod views;
 
 use serde::Serialize;
 
@@ -216,6 +221,17 @@ pub mod code {
     pub const SEQUENCE_ALSO: &str = "ZN-E437";
     /// A stored compute that reads a numbered field.
     pub const SEQUENCE_COMPUTED: &str = "ZN-E439";
+    // Templates and PDF reports (docs/decisions.md 7.24 part 18); `zn-template` raises the same codes.
+    /// Template markup refused, a template over a contract constant, or mail CSS outside its allowlist.
+    pub const TEMPLATE_MARKUP: &str = "ZN-E495";
+    /// A template expression or path refused.
+    pub const TEMPLATE_EXPR: &str = "ZN-E496";
+    /// A template loop or include refused.
+    pub const TEMPLATE_LOOP: &str = "ZN-E497";
+    /// A template block or patch refused.
+    pub const TEMPLATE_BLOCK: &str = "ZN-E498";
+    /// A report definition, report folder, asset or brand capability refused.
+    pub const REPORT: &str = "ZN-E499";
     // Filters (also returned by the compiler at run time).
     pub const FILTER_SYNTAX: &str = "ZN-F200";
     pub const UNKNOWN_FIELD: &str = "ZN-F201";
@@ -235,6 +251,25 @@ pub mod code {
     pub const LIST_SIZE: &str = "ZN-F215";
     pub const FIELD_NOT_VISIBLE: &str = "ZN-F216";
     pub const INTERNAL: &str = "ZN-F299";
+    /// A caller's filter, sort, group or measure on a sensitive field past what decisions 7.11
+    /// allows (raised by the compiler and the group route, so every channel answers it).
+    pub const SENSITIVE: &str = "ZN-H687";
+    /// A record rule granting create, update or delete on the principal model: the roles it names
+    /// are no account administrators (a warning; docs/decisions.md 7.9 "Account administration").
+    pub const ACCOUNT_RULE: &str = "ZN-E520";
+    /// A `ref` on the principal model with `on_delete: cascade`: deleting its target would delete
+    /// users (docs/decisions.md 7.9 "Account administration").
+    pub const USER_CASCADE: &str = "ZN-E521";
+    // Views (docs/decisions.md 4.2 part 11.5).
+    /// A view's kind or kind keys: an unknown, reserved or module kind, a key the kind does not take
+    /// or one it needs missing, a malformed size, `start` or `end`.
+    pub const VIEW_KIND: &str = "ZN-E517";
+    /// A view's default grouping: too many terms, a term twice, a field that cannot be grouped, or a
+    /// bucket or an axis before the group route takes them.
+    pub const VIEW_GROUP: &str = "ZN-E518";
+    /// The view itself: its file, folder or root (raised by the build), the count, its id, its model,
+    /// or a generated view's name used for another model or kind.
+    pub const VIEW: &str = "ZN-E519";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -331,7 +366,10 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     authoring::check(&registry, &mut findings);
     privacy::check(&registry, &mut findings);
     sequence::check(&registry, &mut findings);
+    templates::check(&registry, &mut findings);
     indexes::check(manifests, &mut findings);
+    accounts::check(&registry, &mut findings);
+    views::check(&registry, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();
     (registry, findings)

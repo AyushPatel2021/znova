@@ -120,6 +120,7 @@ pub fn reserve(content: &Content<'_>, row: &FileRow<'_>) -> Result<Fixed, DbErro
         },
         rows: true,
         what: "file reserve",
+        audit: None,
     })
 }
 
@@ -137,6 +138,7 @@ pub fn stored(blob: i64, row: &FileRow<'_>) -> Fixed {
         },
         rows: true,
         what: "file stored",
+        audit: None,
     }
 }
 

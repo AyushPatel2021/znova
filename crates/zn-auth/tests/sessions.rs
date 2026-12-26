@@ -173,12 +173,15 @@ async fn a_password_change_or_revocation_ends_every_session() -> Result {
     let second = a
         .login(T1, "ada.new@example.org", new_password, ADDRESS)
         .await?;
-    assert!(a.revoke_sessions(T1, 7).await?);
+    assert!(a.revoke_sessions(T1, 7, &common::by()).await?);
     assert_eq!(
         a.authenticate(T1, &second.token).await,
         Err(AuthError::NotSignedIn)
     );
-    assert!(!a.revoke_sessions(T1, 8).await?, "no credential");
+    assert!(
+        !a.revoke_sessions(T1, 8, &common::by()).await?,
+        "no credential"
+    );
     Ok(())
 }
 
@@ -358,7 +361,7 @@ async fn tenants_never_see_each_other() -> Result {
     );
     let r = a.login(T2, LOGIN, PASSWORD, ADDRESS).await;
     assert_eq!(r.err(), Some(AuthError::InvalidCredentials));
-    assert!(!a.revoke_sessions(T2, 8).await?);
+    assert!(!a.revoke_sessions(T2, 8, &common::by()).await?);
     Ok(())
 }
 
@@ -378,7 +381,7 @@ async fn the_epoch_check_never_crosses_tenants() -> Result {
     let s1 = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
     let s2 = a.login(T2, LOGIN, PASSWORD, ADDRESS).await?;
     // Revoking in T1 ends T1's session; T2's credential (user 7, epoch 42) must not keep it alive.
-    assert!(a.revoke_sessions(T1, 7).await?);
+    assert!(a.revoke_sessions(T1, 7, &common::by()).await?);
     assert_eq!(
         a.authenticate(T1, &s1.token).await,
         Err(AuthError::NotSignedIn)
@@ -432,7 +435,7 @@ async fn a_cached_session_ends_with_its_credential_and_survives_unknown_tokens()
         .login(T1, LOGIN, "another-fixture-passphrase", ADDRESS)
         .await?;
     a.authenticate(T1, &second.token).await?;
-    assert!(a.revoke_sessions(T1, 7).await?);
+    assert!(a.revoke_sessions(T1, 7, &common::by()).await?);
     assert_eq!(
         a.authenticate(T1, &second.token).await,
         Err(AuthError::NotSignedIn)
@@ -755,7 +758,7 @@ async fn a_due_touch_refuses_a_session_revoked_elsewhere() -> Result {
     let due = t0 + Duration::from_mins(48);
     a.authenticate_at(T1, &s.token, due - Duration::from_secs(10))
         .await?;
-    assert!(elsewhere.revoke_sessions(T1, 7).await?);
+    assert!(elsewhere.revoke_sessions(T1, 7, &common::by()).await?);
     let (refused, sent) =
         zn_testkit::measure(a.authenticate_at(T1, &s.token, due + Duration::from_secs(10))).await;
     assert_eq!(refused, Err(AuthError::NotSignedIn));
@@ -804,5 +807,63 @@ async fn a_cancelled_refresh_is_taken_over_by_its_waiter() -> Result {
     assert_eq!(tokio::time::timeout(HUNG, second).await??, Ok(7));
     let stats = a.cache_stats();
     assert_eq!((stats.refreshes, stats.shared), (2, 0), "{stats:?}");
+    Ok(())
+}
+
+// ── Ending sessions in the caller's commit | docs/decisions.md 7.7 "Ending sessions" ──
+
+/// Sends the revoke statement of `users` in a write wave of its own; its affected-row count.
+async fn revoke_in_wave(db: &Db, users: &[i64], now: SystemTime) -> Result<u64> {
+    let Some(item) = zn_auth::credential::revoke_item(T1, users, now)? else {
+        return Ok(0);
+    };
+    let mut wave = zn_sql::Wave::new();
+    wave.push(zn_sql::Item::Fixed(item));
+    let answers = db
+        .write(T1, zn_sql::Opening::default(), wave, zn_sql::End::Commit)
+        .await?;
+    match answers.get(0) {
+        Some(zn_sql::Answer::Count(n)) => Ok(*n),
+        other => Err(format!("a bump answers a count, got {other:?}").into()),
+    }
+}
+
+#[tokio::test]
+async fn the_revoke_statement_in_a_callers_wave_ends_every_session_each_time() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    a.set_password(T1, 7, LOGIN, PASSWORD, false, &common::by())
+        .await?;
+    assert!(zn_auth::credential::revoke_item(T1, &[], SystemTime::now())?.is_none());
+    let first = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    let second = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    // A user with no credential matches no row; the user with one, once however often named.
+    assert_eq!(
+        revoke_in_wave(t.db(), &[7, 8, 7], SystemTime::now()).await?,
+        1
+    );
+    a.forget_principals(T1);
+    for s in [&first, &second] {
+        assert_eq!(
+            a.authenticate(T1, &s.token).await,
+            Err(AuthError::NotSignedIn)
+        );
+    }
+    // The password still signs in, and a session minted after the first bump dies on a second,
+    // even with a clock behind the stored epoch (the bump only ever raises it).
+    let third = a.login(T1, LOGIN, PASSWORD, ADDRESS).await?;
+    assert_eq!(
+        a.authenticate(T1, &third.token).await.map(|p| p.user),
+        Ok(7)
+    );
+    assert_eq!(
+        revoke_in_wave(t.db(), &[7], SystemTime::UNIX_EPOCH).await?,
+        1
+    );
+    a.forget_principals(T1);
+    assert_eq!(
+        a.authenticate(T1, &third.token).await,
+        Err(AuthError::NotSignedIn)
+    );
     Ok(())
 }

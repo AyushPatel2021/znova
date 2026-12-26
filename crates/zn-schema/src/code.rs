@@ -36,6 +36,9 @@ pub const SET_NULL_REQUIRED: &str = "ZN-M024";
 pub const UNIQUE_CHANGED: &str = "ZN-M025";
 /// Check constraints need the filter compiler's DDL output, which does not exist yet.
 pub const CHECK_UNSUPPORTED: &str = "ZN-M060";
+/// An installed field's sequence changes its `kind`, `scope`, `reset`, `date` or `assign`, or an
+/// installed field gains or loses its `sequence` (docs/decisions.md 7.17).
+pub const SEQUENCE_CHANGED: &str = "ZN-H818";
 /// Warning: an installed model or extension field is absent because its file is disabled; kept as is.
 pub const DISABLED_KEPT: &str = "ZN-M011";
 /// A module relation would start with a reserved prefix: `zn_` (the framework's tables) or `pg_`

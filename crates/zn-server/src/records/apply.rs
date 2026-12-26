@@ -17,6 +17,7 @@
 //! number, falling back to one op at a time wherever that could answer otherwise.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use axum::http::StatusCode;
@@ -33,13 +34,18 @@ use zn_sql::query::{
 };
 use zn_sql::{Ident, Tx};
 
+use super::attach::Attaching;
 use super::changes::{self, Changes, Links};
+use super::sequence;
+use super::user_audit::UserAudits;
 use super::values::from_json;
 use super::{col, id_in, id_is, ident, related_scope, root, sys};
 use crate::caller::Caller;
 use crate::clock;
 use crate::error::{ApiError, code};
 use crate::state::AppState;
+use crate::writes::Meter;
+use zn_sql::sequence::{self as numbering, Numbering};
 
 pub(crate) fn int(v: Option<&Option<Value>>) -> Option<i64> {
     match v {
@@ -109,6 +115,8 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
         LogicFault::Budget { .. } => {
             ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code::LOGIC, e.to_string())
         }
+        // Names neither the target model nor a record: logic chose the reference, not the caller.
+        LogicFault::Deleting { .. } => being_deleted_computed(),
         LogicFault::Logic {
             module,
             function,
@@ -191,6 +199,24 @@ pub(crate) struct Writer<'a> {
     /// unique rule (`23505`): what [`Writer::collided`] hands to the conflict probe.
     created: Vec<Created>,
     collided: bool,
+    /// The records this write numbers at its commit (docs/decisions.md 7.17).
+    numbering: Numbering,
+    /// The attach guard of the file ids this write sets ([`Writer::attach`]), sent with the next
+    /// create's insert or update's version read.
+    attaching: Option<Attaching>,
+    /// The audit records of what this write does to user records, appended at its commit
+    /// (docs/decisions.md 7.7).
+    audits: UserAudits,
+    /// Every model this write inserted into, updated or deleted from, children included: what
+    /// the principal cache is told after the commit ([`Writer::touched`], docs/decisions.md 7.1).
+    touched: BTreeSet<String>,
+    /// The bill's meter: every statement's rows are reserved before it is sent and replaced by its
+    /// answer's (docs/decisions.md 8 "Writes per principal").
+    meter: &'a Meter,
+    /// The records this write newly points at, by their model's table (a reference set by a create
+    /// or changed by an update, a link added), checked together with its scopes: none may be one a
+    /// delete job is deleting ([`Writer::check_scopes`], docs/decisions.md 2.2).
+    targets: Mutex<Targets>,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -202,15 +228,18 @@ pub(crate) struct Created {
 }
 
 impl<'a> Writer<'a> {
-    pub fn new(state: &'a AppState, tx: &'a Tx, caller: &'a Caller) -> Self {
+    pub fn new(state: &'a AppState, tx: &'a Tx, caller: &'a Caller, meter: &'a Meter) -> Self {
         let params = params(caller, SystemTime::now());
-        let effects = Effects::new(
+        let mut effects = Effects::new(
             tx,
             state.registry(),
             state.plan(),
             state.runtime(),
             params.clone(),
         );
+        effects.reach_page(state.cascade_inline());
+        effects.recompute_page(state.recompute_page());
+        effects.frozen_refs();
         Self {
             state,
             tx,
@@ -220,6 +249,12 @@ impl<'a> Writer<'a> {
             guard: None,
             created: Vec::new(),
             collided: false,
+            numbering: Numbering::default(),
+            attaching: None,
+            audits: UserAudits::new(caller.user).for_operator(caller.operator()),
+            touched: BTreeSet::new(),
+            meter,
+            targets: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -231,7 +266,8 @@ impl<'a> Writer<'a> {
     /// Creates `drafts` of `model` together and returns their ids, in order.
     ///
     /// # Errors
-    /// Write errors mapped onto the values, logic failures.
+    /// `403 ZN-A630` a user record created by a caller who does not administer the account
+    /// ([`account_gate`]), write errors mapped onto the values, logic failures.
     pub async fn create(
         &mut self,
         model: &Model,
@@ -240,28 +276,11 @@ impl<'a> Writer<'a> {
         if drafts.is_empty() {
             return Ok(Vec::new());
         }
-        let mut rows: Vec<NewRow> = Vec::with_capacity(drafts.len());
-        for draft in &drafts {
-            let mut row = NewRow {
-                values: draft.values.clone(),
-                links: draft
-                    .links
-                    .iter()
-                    .map(|(f, t)| (f.name.clone(), t.clone()))
-                    .collect(),
-            };
-            for f in model.fields() {
-                if let (Some(default), None, true) = (&f.default, &f.compute, f.column().is_some())
-                    && !row.values.contains_key(&f.name)
-                {
-                    let value = from_json(f, default, "").map_err(|e| {
-                        ApiError::internal(&format!("default of {}: {e:?}", f.name))
-                    })?;
-                    row.values.insert(f.name.clone(), value);
-                }
-            }
-            rows.push(row);
-        }
+        self.entering(model, None)?;
+        let mut rows = drafts
+            .iter()
+            .map(|d| drafted(model, d))
+            .collect::<Result<Vec<NewRow>, ApiError>>()?;
         let create = Create {
             tx: self.tx,
             registry: self.state.registry(),
@@ -270,6 +289,16 @@ impl<'a> Writer<'a> {
             params: &self.params,
         };
         prepare(&create, model, &mut rows).await.map_err(fault)?;
+        let (numbered, due, fills) = self.numbering_rows(model, &drafts, &mut rows)?;
+        // Only the references the request supplied were read-checked: those are checked with the
+        // scopes and may be named; the ones the create's defaults or computes set are checked inside
+        // the insert ([`own_guards`]), failing as a missing record does.
+        for draft in &drafts {
+            self.point_at_values(
+                model,
+                draft.values.iter().map(|(n, v)| (n.as_str(), v, None)),
+            )?;
+        }
         let names: BTreeSet<&String> = rows.iter().flat_map(|r| r.values.keys()).collect();
         let mut columns = Vec::with_capacity(names.len() + 2);
         for name in &names {
@@ -304,29 +333,42 @@ impl<'a> Writer<'a> {
                     values: r.values.clone(),
                 }));
         }
+        let guards = own_guards(
+            self.state.registry(),
+            model,
+            &names,
+            &rows,
+            &drafts,
+            &columns,
+        );
+        let insert = Insert {
+            tenant: self.caller.tenant(),
+            table: model.table.clone(),
+            alias: model.table.clone(),
+            columns,
+            computed: Vec::new(),
+            rows: values,
+            returning: vec![ident("id")?],
+        };
+        let tx = self.tx;
+        let held = self.meter.reserve(drafts.len());
         let inserted = self
-            .tx
-            .insert(&Insert {
-                tenant: self.caller.tenant(),
-                table: model.table.clone(),
-                alias: model.table.clone(),
-                columns,
-                computed: Vec::new(),
-                rows: values,
-                returning: vec![ident("id")?],
-            })
-            .await
+            .attached(tx.insert_guarded(&insert, &fills, &guards))
+            .await?
             .map_err(|e| {
                 // Only a unique rule's index: another `23505` (a primary key, a link table) is
                 // answered as it is, without the per-row probe.
                 self.collided |= changes::unique_rule(&e, model).is_some();
                 changes::db_error(&e, model, false)
             })?;
+        self.meter.answer(held, wide(inserted.len()));
         // In insert order: `Tx::insert` matches each returned row to its row by number.
         let ids: Vec<i64> = inserted.iter().filter_map(|r| int(r.first())).collect();
         if ids.len() != drafts.len() {
             return Err(ApiError::internal("insert returned another number of ids"));
         }
+        self.note_created(model, numbered, &due, &rows, &ids);
+        self.note_users_created(model, &drafts, &rows, &ids);
         self.create_links(model, &drafts, &ids).await?;
         self.effects
             .note(model.handle(), &ids, &Change::Created)
@@ -339,6 +381,7 @@ impl<'a> Writer<'a> {
     /// bumps it, sets `updated_at` and `updated_by`.
     ///
     /// # Errors
+    /// `403 ZN-A630` a change only an account administrator makes ([`account_gate`]),
     /// `ZN-H406` not in scope, `ZN-H415` version, `ZN-A517` a principal's login taken, write errors.
     pub async fn update(
         &mut self,
@@ -348,25 +391,23 @@ impl<'a> Writer<'a> {
         version: Option<i64>,
         changes: Changes<'_>,
     ) -> Result<(), ApiError> {
-        let rows = self
-            .tx
-            .select(&Select {
-                tenant: self.caller.tenant(),
-                from: root(model)?,
-                columns: vec![sys("version")?],
-                filter: Cond::And(vec![self.guarded(model, scope, id), id_is(id)?]),
-                order: vec![],
-                limit: Some(1),
-                offset: None,
-            })
-            .await?;
-        let Some(current) = rows.first().and_then(|r| int(r.first())) else {
-            let refused = self.refusal(model, scope, id).await?;
+        self.entering(model, Some(&changes))?;
+        let active = self.active_written(model, &changes);
+        let login = self.login_change(model, &changes);
+        let login_column = login.as_ref().and_then(|(c, _)| c.as_ref());
+        let refs = ref_columns(&changes);
+        let Some(was) = self
+            .current(model, scope, id, active.as_ref(), login_column, &refs)
+            .await?
+        else {
+            let refused = self.refusal(model, &scope.rows, id).await?;
             return Err(refused.unwrap_or_else(|| ApiError::no_record(id)));
         };
+        let current = was.version;
         if version.is_some_and(|v| v != current) {
             return Err(conflict(id));
         }
+        self.point_at_changed(model, &refs, &was.refs, &changes.values)?;
         // The server bumps these on every update; computes may read them.
         let mut written = changes.names();
         written.extend(["version", "updated_at", "updated_by"].map(String::from));
@@ -375,54 +416,72 @@ impl<'a> Writer<'a> {
             .note(model.handle(), &[id], &names)
             .await
             .map_err(fault)?;
-        let login = self.login_change(model, &changes);
         let Changes {
             mut columns,
             mut values,
             links: link_sets,
             ..
         } = changes;
-        columns.extend([
-            ident("version")?,
-            ident("updated_at")?,
-            ident("updated_by")?,
-        ]);
-        values.extend([
-            Some(Value::Int(current + 1)),
-            Some(Value::Timestamp(clock::instant(SystemTime::now()))),
-            self.caller.user.map(Value::Int),
-        ]);
+        bumped(&mut columns, &mut values, current, self.caller.user)?;
         let same_version = Cond::Cmp {
             col: sys("version")?,
             op: CmpOp::Eq,
             value: Value::Int(current),
         };
+        // A numbered record keeps its series (`ZN-H812`, in the guard); a write putting a record at
+        // a `when` value makes it due and fills its null series date (docs/decisions.md 7.17).
+        let (guards, due, fills) = sequence::update(model, &columns, &values)?;
+        let series_guarded = !guards.is_empty();
+        let mut filter = vec![self.guarded(model, scope, id), same_version];
+        filter.extend(guards);
+        let held = self.meter.reserve(1);
         let affected = self
             .tx
-            .update(&Update {
-                tenant: self.caller.tenant(),
-                from: root(model)?,
-                columns,
-                computed: Vec::new(),
-                rows: vec![(id, values)],
-                filter: Cond::And(vec![self.guarded(model, scope, id), same_version]),
-                old: Vec::new(),
-            })
+            .update_filling(
+                &Update {
+                    tenant: self.caller.tenant(),
+                    from: root(model)?,
+                    columns,
+                    computed: Vec::new(),
+                    rows: vec![(id, values)],
+                    filter: Cond::And(filter),
+                    old: Vec::new(),
+                },
+                &fills,
+            )
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
+        self.meter.answer(held, affected);
         if affected == 0 {
+            if series_guarded && self.still_at(model, scope, id, current).await? {
+                return Err(sequence::series_moved(id));
+            }
             // Changed since the read above: refused by the guard when it no longer meets its rows.
-            let refused = self.refusal(model, scope, id).await?;
+            let refused = self.refusal(model, &scope.rows, id).await?;
             return Err(refused.unwrap_or_else(|| conflict(id)));
         }
-        self.unguard(model, id);
-        for (field, change) in &link_sets {
-            self.change_links(model, field, id, change).await?;
+        for n in due {
+            self.numbering.add(&model.table, n, &[id], Vec::new());
         }
-        if let Some(login) = login {
-            zn_auth::credential::rename(self.tx, id, &login)
+        self.unguard(model, id);
+        if let Some((_, now)) = active {
+            self.audits.active(&model.id, id, was.active, now);
+        }
+        for (field, change) in &link_sets {
+            if self.change_links(model, field, id, change).await? {
+                if self.is_roles(model, field) {
+                    self.audits.roles(&model.id, id, change);
+                } else if self.is_companies(model, field) {
+                    self.audits.companies(&model.id, id, change);
+                }
+            }
+        }
+        if let Some((_, login)) = login {
+            let renamed = zn_auth::credential::rename(self.tx, id, &login)
                 .await
                 .map_err(|e| auth_error(&e))?;
+            let differs = was.login.as_deref() != Some(login.as_str());
+            self.audits.login(&model.id, id, differs, renamed);
         }
         self.effects
             .note(model.handle(), &[id], &names)
@@ -435,17 +494,24 @@ impl<'a> Writer<'a> {
     /// still in `scope` that no longer matches the guard, before the delete or when the delete finds
     /// it changed, gets the guard's answer instead (an action's `ZN-H427`).
     ///
+    /// A record a delete job is deleting answers `409 ZN-H444` when the caller can read it, else as
+    /// missing.
+    ///
     /// # Errors
-    /// `ZN-H417` still referenced, the guard's answer, database errors.
+    /// `403 ZN-A630` a user record deleted by a caller who does not administer the account
+    /// ([`account_gate`]), `ZN-H417` still referenced, `ZN-H444` being deleted, the guard's answer,
+    /// database errors.
     pub async fn delete(
         &mut self,
         model: &Model,
         scope: &Scope,
         id: i64,
     ) -> Result<bool, ApiError> {
-        let rows = self.guarded(model, scope, id);
+        self.entering(model, None)?;
+        // A record a delete job is deleting is not this delete's (docs/decisions.md 2.2).
+        let rows = Cond::And(vec![self.guarded(model, scope, id), free_row(model)?]);
         if !self.matches(model, rows.clone(), id).await? {
-            return match self.refusal(model, scope, id).await? {
+            return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
                 None => Ok(false),
             };
@@ -454,11 +520,15 @@ impl<'a> Writer<'a> {
             .deleting(model.handle(), &[id])
             .await
             .map_err(fault)?;
-        if self.is_principal(model) {
+        let principal = self.is_principal(model);
+        let credential = if principal {
             zn_auth::credential::remove(self.tx, id)
                 .await
-                .map_err(|e| auth_error(&e))?;
-        }
+                .map_err(|e| auth_error(&e))?
+        } else {
+            false
+        };
+        let held = self.meter.reserve(1);
         let deleted = self
             .tx
             .delete(&Delete {
@@ -469,18 +539,22 @@ impl<'a> Writer<'a> {
             })
             .await
             .map_err(|e| changes::db_error(&e, model, true))?;
+        self.meter.answer(held, deleted);
         if deleted == 0 {
             // Changed between the check above and the delete (it waited for the other request): the
             // guard's answer when it is still in scope, like an update, never "not found". Defence in
             // depth for actions: their batch load (`Loader::locked`) holds the records under `when`, so no
             // other request can change one before this delete; their race is tested end to end in
             // tests/actions.rs (`a_deleting_action_whose_record_changed_is_a_conflict_not_missing`).
-            return match self.refusal(model, scope, id).await? {
+            return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
                 None => Ok(false),
             };
         }
         self.unguard(model, id);
+        if principal {
+            self.audits.deleted(&model.id, id, credential);
+        }
         Ok(true)
     }
 
@@ -504,8 +578,13 @@ impl<'a> Writer<'a> {
             .is_some_and(|p| p.model == model.handle())
     }
 
-    /// The new login when `changes` write the login of a principal record.
-    fn login_change(&self, model: &Model, changes: &Changes<'_>) -> Option<String> {
+    /// The new login, with the login field's column, when `changes` write the login of a principal
+    /// record.
+    fn login_change(
+        &self,
+        model: &Model,
+        changes: &Changes<'_>,
+    ) -> Option<(Option<Ident>, String)> {
         let p = self.state.registry().principal()?;
         if p.model != model.handle() {
             return None;
@@ -515,7 +594,9 @@ impl<'a> Writer<'a> {
             .iter()
             .zip(&changes.values)
             .find_map(|(f, v)| match v {
-                Some(Value::Text(login)) if f.name == p.login => Some(login.clone()),
+                Some(Value::Text(login)) if f.name == p.login => {
+                    Some((f.column().cloned(), login.clone()))
+                }
                 _ => None,
             })
     }
@@ -606,25 +687,30 @@ impl<'a> Writer<'a> {
     /// since the caller never saw them and could not have meant to drop them. Never reads the
     /// source's links into Rust: the removal is one statement under the target's read scope
     /// ([`zn_sql::query::KeepLinks`]), and only the listed targets are looked up, so a record with
-    /// any number of links costs the same at most three statements.
+    /// any number of links costs the same at most three statements. `true` when a link was removed or
+    /// added.
     async fn set_links(
         &self,
         model: &Model,
         field: &Field,
         source: i64,
         targets: &[i64],
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         let mapped = |e: zn_sql::DbError| changes::db_error(&e, model, false);
         let table = link_table(field)?;
         let target = field
             .target
             .ok_or_else(|| ApiError::internal(&format!("{} has no target", field.name)))?;
         // A caller who reads none of the targets sees no link, so removes none.
+        let mut removed = 0;
         if let Some(scope) = related_scope(self.state, self.caller, target, Operation::Read)? {
             let Some(of) = self.state.registry().get(target) else {
                 return Err(ApiError::internal("model handle from another registry"));
             };
-            self.tx
+            // The links it removes are known only from its answer.
+            let held = self.meter.reserve(0);
+            removed = self
+                .tx
                 .keep_links(&KeepLinks {
                     tenant: self.caller.tenant(),
                     table: table.table.clone(),
@@ -637,21 +723,22 @@ impl<'a> Writer<'a> {
                 })
                 .await
                 .map_err(mapped)?;
+            self.meter.answer(held, removed);
         }
-        self.add_links(model, field, source, targets).await
+        Ok(self.add_links(model, field, source, targets).await? || removed > 0)
     }
 
     // ── `ref_many` deltas: links added and removed, the rest kept (no data caps) ──
 
     /// Applies `change` to the links of `source` for `field`: the whole set ([`Writer::set_links`])
-    /// or a delta ([`Writer::delta_links`]).
+    /// or a delta ([`Writer::delta_links`]). `true` when a link was removed or added.
     async fn change_links(
         &self,
         model: &Model,
         field: &Field,
         source: i64,
         change: &Links,
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         match change {
             Links::Set(targets) => self.set_links(model, field, source, targets).await,
             Links::Delta { add, remove } => {
@@ -663,7 +750,8 @@ impl<'a> Writer<'a> {
     /// Removes the links of `source` to `remove` and adds those to `add` it does not hold yet;
     /// every other link stays, so a record keeps any number of links whatever one request lists.
     /// Every id was checked readable before ([`super::links::check`]). At most three statements:
-    /// the delete, the links of `add` already there, the insert of the others.
+    /// the delete, the links of `add` already there, the insert of the others. `true` when a link
+    /// was removed or added.
     async fn delta_links(
         &self,
         model: &Model,
@@ -671,12 +759,15 @@ impl<'a> Writer<'a> {
         source: i64,
         add: &[i64],
         remove: &[i64],
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         let mapped = |e: zn_sql::DbError| changes::db_error(&e, model, false);
         let table = link_table(field)?;
         let (s, t): (Ident, Ident) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
+        let mut removed = 0;
         if !remove.is_empty() {
-            self.tx
+            let held = self.meter.reserve(remove.len());
+            removed = self
+                .tx
                 .delete_links(&DeleteLinks {
                     tenant: self.caller.tenant(),
                     table: table.table.clone(),
@@ -687,21 +778,22 @@ impl<'a> Writer<'a> {
                 })
                 .await
                 .map_err(mapped)?;
+            self.meter.answer(held, removed);
         }
-        self.add_links(model, field, source, add).await
+        Ok(self.add_links(model, field, source, add).await? || removed > 0)
     }
 
     /// Adds the links of `source` to those of `add` it does not hold yet: one look-up of `add`
-    /// among its links (never all of them) and one insert of the rest.
+    /// among its links (never all of them) and one insert of the rest. `true` when it added one.
     async fn add_links(
         &self,
         model: &Model,
         field: &Field,
         source: i64,
         add: &[i64],
-    ) -> Result<(), ApiError> {
+    ) -> Result<bool, ApiError> {
         if add.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let table = link_table(field)?;
         let (s, t): (Ident, Ident) = (ident(LINK_SOURCE)?, ident(LINK_TARGET)?);
@@ -730,7 +822,9 @@ impl<'a> Writer<'a> {
             .filter(|id| !held.contains(id))
             .map(|&id| (source, id))
             .collect();
-        self.insert_links(model, field, new).await
+        let added = !new.is_empty();
+        self.insert_links(model, field, new).await?;
+        Ok(added)
     }
 
     /// Inserts the `(source, target)` links `pairs` of `field` (none held yet: new records', or the
@@ -745,8 +839,13 @@ impl<'a> Writer<'a> {
         if pairs.is_empty() {
             return Ok(());
         }
+        if let Some(target) = field.target {
+            self.point_at(target, pairs.iter().map(|(_, t)| *t))?;
+        }
         let table = link_table(field)?;
-        self.tx
+        let held = self.meter.reserve(pairs.len());
+        let added = self
+            .tx
             .insert_links(&InsertLinks {
                 tenant: self.caller.tenant(),
                 table: table.table,
@@ -756,6 +855,7 @@ impl<'a> Writer<'a> {
             })
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
+        self.meter.answer(held, added);
         Ok(())
     }
 }
@@ -767,6 +867,7 @@ pub(crate) fn auth_error(e: &zn_auth::AuthError) -> ApiError {
         return ApiError::internal(&e.to_string());
     }
     let mut err = ApiError::new(status, e.code(), e.public_message());
+    err.retry_after = e.retry_after();
     if let Some(p) = e.pointer() {
         err = err.at(p);
     }
@@ -851,12 +952,12 @@ impl Writer<'_> {
 
 impl Writer<'_> {
     /// The guard's own answer when record `id` of `model` is a guarded record not yet written that is
-    /// still in `scope` (so it no longer matches the guard's rows); `None` otherwise. One statement,
-    /// only on this refusal path.
+    /// still in `rows`, its scope's (so it no longer matches the guard's rows); `None` otherwise. One
+    /// statement, only on this refusal path.
     async fn refusal(
         &self,
         model: &Model,
-        scope: &Scope,
+        rows: &Cond,
         id: i64,
     ) -> Result<Option<ApiError>, ApiError> {
         let Some(g) = &self.guard else {
@@ -868,7 +969,7 @@ impl Writer<'_> {
         if g.model != model.handle() || !g.pending.contains(&id) {
             return Ok(None);
         }
-        if self.matches(model, scope.rows.clone(), id).await? {
+        if self.matches(model, rows.clone(), id).await? {
             Ok(Some(refused(id)))
         } else {
             Ok(None)
@@ -920,15 +1021,29 @@ impl Writer<'_> {
     /// Fails with `403 ZN-H403` unless every record of `checks` (a model, the caller's scope of the
     /// operation that wrote it, its id) lies inside its scope, seen from inside the transaction: a
     /// caller cannot write a record out of its own reach. One statement per model and scope over
-    /// all its ids (`id = ANY(...)`), whatever the number of records; a record gone by now (deleted
-    /// later in the same write) is out of scope too.
+    /// all its ids (`id = ANY(...)`), whatever the number of records. A record gone by now counts
+    /// as out of scope, so a write set checks a record it deletes before that delete instead, unless
+    /// the scope reads a stored compute (`ops::apply`, #702). The same statement checks that neither
+    /// those records nor any record this write newly points at is being deleted by a delete job;
+    /// when the count falls short, one more statement, on that path only, tells `409 ZN-H444` from
+    /// a scope miss ([`Writer::being_deleted`]).
     ///
     /// # Errors
-    /// `ZN-H403`, database errors.
+    /// `ZN-H403`, `ZN-H444`, database errors.
     pub async fn check_scopes(&self, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
+        let taken = self.take_targets();
+        let targets = free_targets(&taken)?;
+        every_target_checked(checks.len(), &targets)?;
         for ((model, scope), ids) in scope_groups(checks) {
             // The ids are distinct (`scope_groups`), so all are inside when the count matches: one
-            // row back whatever their number.
+            // row back whatever their number. Nothing written or newly pointed at may be a record a
+            // delete job is deleting: the checks ride in the same statement.
+            let filter = Cond::And(vec![
+                scope.rows.clone(),
+                id_in(sys("id")?, &ids),
+                free_row(model)?,
+                targets.clone(),
+            ]);
             let rows = self
                 .tx
                 .aggregate(&Aggregate {
@@ -936,13 +1051,14 @@ impl Writer<'_> {
                     from: root(model)?,
                     group_by: vec![],
                     measures: vec![(Agg::Count, None)],
-                    filter: Cond::And(vec![scope.rows.clone(), id_in(sys("id")?, &ids)]),
+                    filter,
                     limit: None,
                 })
                 .await?;
             let inside = int(rows.first().and_then(|r| r.first()));
             if inside != i64::try_from(ids.len()).ok() {
-                return Err(out_of_scope());
+                let deleting = self.being_deleted(model, &ids, Some(&taken)).await?;
+                return Err(deleting.unwrap_or_else(out_of_scope));
             }
         }
         Ok(())
@@ -1064,6 +1180,9 @@ impl Writer<'_> {
                 model.handle(),
                 &run_names(first),
             )
+            || sequence::numbered(model)?
+                .iter()
+                .any(|(_, n)| numbering::moves_series(n, &first.columns))
         {
             return Ok(None);
         }
@@ -1152,8 +1271,10 @@ impl Writer<'_> {
         let Some((_, first)) = rows.first() else {
             return Ok(Ran::Static);
         };
+        self.touched.insert(model.id.clone());
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        let versions = match self.lock_run(model, &filter, &ids, true).await? {
+        let refs = ref_columns(first);
+        let versions = match self.lock_run(model, &filter, &ids, Some(&refs)).await? {
             Ok(versions) => versions,
             Err(ran) => return Ok(ran),
         };
@@ -1163,18 +1284,32 @@ impl Writer<'_> {
             .note(model.handle(), &ids, &names)
             .await
             .map_err(fault)?;
-        let q = self.run_update(model, filter, rows, |id| versions.get(&id).copied())?;
+        let q = self.run_update(model, filter, rows, |id| versions.get(&id).map(|(v, _)| *v))?;
+        let numbered = sequence::numbered(model)?;
+        let fills = numbering::update_fills(numbered.iter().map(|(_, n)| n), &q.columns);
+        let held = self.meter.reserve(ids.len());
         let affected = self
             .tx
-            .update(&q)
+            .update_filling(&q, &fills)
             .await
             .map_err(|e| changes::db_error(&e, model, false))?;
+        self.meter.answer(held, affected);
         if usize::try_from(affected).ok() != Some(ids.len()) {
             return self.unwrite().await;
         }
+        for (_, n) in numbered {
+            let due: Vec<i64> = rows
+                .iter()
+                .filter(|(_, c)| numbering::update_picks(&n, &c.columns, &c.values))
+                .map(|(id, _)| *id)
+                .collect();
+            self.numbering.add(&model.table, n, &due, Vec::new());
+        }
         self.effects.keep();
-        for id in &ids {
+        for (id, changes) in rows {
             self.unguard(model, *id);
+            let old = versions.get(id).map_or(&[][..], |(_, old)| old.as_slice());
+            self.point_at_changed(model, &refs, old, &changes.values)?;
         }
         self.effects
             .note(model.handle(), &ids, &names)
@@ -1204,14 +1339,16 @@ impl Writer<'_> {
         if ids.len() < 2 || self.is_principal(model) {
             return Ok(Ran::Static);
         }
+        self.touched.insert(model.id.clone());
         let Some(written) = run_deletes(self.state.registry(), model) else {
             return Ok(Ran::Static);
         };
-        let filter = self.run_rows(model, scope, ids)?;
+        // A record a delete job is deleting is left out, so the run goes op by op and that op answers.
+        let filter = Cond::And(vec![self.run_rows(model, scope, ids)?, free_row(model)?]);
         if reads_any(&filter, &written.iter().collect::<Vec<_>>()) {
             return Ok(Ran::Static);
         }
-        if let Err(ran) = self.lock_run(model, &filter, ids, false).await? {
+        if let Err(ran) = self.lock_run(model, &filter, ids, None).await? {
             return Ok(ran);
         }
         self.effects.mark();
@@ -1219,6 +1356,7 @@ impl Writer<'_> {
             .deleting(model.handle(), ids)
             .await
             .map_err(fault)?;
+        let held = self.meter.reserve(ids.len());
         let deleted = self
             .tx
             .delete(&Delete {
@@ -1229,6 +1367,7 @@ impl Writer<'_> {
             })
             .await
             .map_err(|e| changes::db_error(&e, model, true))?;
+        self.meter.answer(held, deleted);
         if usize::try_from(deleted).ok() != Some(ids.len()) {
             return self.unwrite().await;
         }
@@ -1268,9 +1407,10 @@ impl Writer<'_> {
     }
 
     /// Locks the rows of `ids` that match `rows` and that no other transaction holds, lowest id
-    /// first, without waiting, after a savepoint sent with the read: their versions by id
-    /// (`versions`, an update run, locking `FOR NO KEY UPDATE` as its `UPDATE` does), or only their
-    /// ids (a delete run, locking `FOR UPDATE` as its `DELETE` does, so a row a concurrent insert
+    /// first, without waiting, after a savepoint sent with the read: their versions by id, with the
+    /// old values of the reference columns `refs` the run writes, in their order (an update run,
+    /// locking `FOR NO KEY UPDATE` as its `UPDATE` does), or only their ids (`refs` `None`, a delete
+    /// run, locking `FOR UPDATE` as its `DELETE` does, so a row a concurrent insert
     /// points at is skipped, never waited for by the delete). When a row is missing, rolls back to
     /// the savepoint, so the ops that then go one at a time hold no lock the read took (a lock taken
     /// earlier in the transaction stays, as it would op by op), and says why: a row a plain read,
@@ -1282,11 +1422,18 @@ impl Writer<'_> {
         model: &Model,
         rows: &Cond,
         ids: &[i64],
-        versions: bool,
-    ) -> Result<Result<BTreeMap<i64, i64>, Ran>, ApiError> {
+        refs: Option<&[(usize, &Field)]>,
+    ) -> Result<Result<BTreeMap<i64, (i64, Vec<Option<Value>>)>, Ran>, ApiError> {
+        let versions = refs.is_some();
         let mut columns = vec![sys("id")?];
-        if versions {
+        if let Some(refs) = refs {
             columns.push(sys("version")?);
+            for (_, f) in refs {
+                match f.column() {
+                    Some(c) => columns.push(col(c)?),
+                    None => return Err(ApiError::internal(&format!("{} has no column", f.name))),
+                }
+            }
         }
         let mut read = Select {
             tenant: self.caller.tenant(),
@@ -1316,12 +1463,13 @@ impl Writer<'_> {
             return Ok(Err(Ran::Savepoints));
         };
         // A row without its version is left out, so the run falls back to one op at a time.
-        let locked: BTreeMap<i64, i64> = found
+        let locked: BTreeMap<i64, (i64, Vec<Option<Value>>)> = found
             .iter()
             .filter_map(|r| {
                 let id = int(r.first())?;
                 let version = if versions { int(r.get(1))? } else { 0 };
-                Some((id, version))
+                let old = r.get(2..).map_or_default(<[_]>::to_vec);
+                Some((id, (version, old)))
             })
             .collect();
         if locked.len() == ids.len() {
@@ -1457,11 +1605,723 @@ fn run_deletes(registry: &Registry, model: &Model) -> Option<Vec<Ident>> {
     Some(tables)
 }
 
+// ── gapless numbering | docs/decisions.md 7.17 ──
+impl Writer<'_> {
+    /// The numbered fields of `model` for a create of `rows`: the rows due for each one's number,
+    /// and the series dates to fill (each date field written by every row, `None` where not given).
+    /// A number given by a row needs `sequence.manage`.
+    ///
+    /// # Errors
+    /// `403 ZN-H810` for a number given by a caller who does not manage sequences; a broken
+    /// declaration (`500`).
+    #[allow(
+        clippy::type_complexity,
+        reason = "the three parts a create threads through its insert, named at the call"
+    )]
+    fn numbering_rows<'m>(
+        &self,
+        model: &'m Model,
+        drafts: &[Draft<'_>],
+        rows: &mut [NewRow],
+    ) -> Result<
+        (
+            Vec<(&'m Field, zn_sql::sequence::Numbered)>,
+            Vec<Vec<bool>>,
+            Vec<zn_sql::sequence::InsertFill>,
+        ),
+        ApiError,
+    > {
+        let numbered = sequence::numbered(model)?;
+        let mut due = Vec::with_capacity(numbered.len());
+        let mut fills = Vec::new();
+        for (field, n) in &numbered {
+            let given = |r: usize| matches!(rows[r].values.get(&field.name), Some(Some(_)));
+            if let Some(r) = (0..rows.len()).find(|r| given(*r))
+                && !sequence::manages(self.state, self.caller)?
+            {
+                let at = drafts.get(r).map_or("/values", |d| d.at.as_str());
+                return Err(sequence::explicit_refused(model, field, at));
+            }
+            let when = field.sequence_when();
+            let (d, filled) = numbering::create_due(
+                n,
+                rows.len(),
+                |r| when.and_then(|w| rows[r].values.get(w)),
+                given,
+                &mut fills,
+            );
+            if let (true, Some(date)) = (filled, field.sequence_date()) {
+                for row in rows.iter_mut() {
+                    row.values.entry(date.to_owned()).or_insert(None);
+                }
+            }
+            due.push(d);
+        }
+        Ok((numbered, due, fills))
+    }
+
+    /// Notes the created `ids` due for a number, the numbers their rows gave (kept when they match
+    /// the format) and, for the write's `sequence.explicit` record, which rows gave one.
+    fn note_created(
+        &mut self,
+        model: &Model,
+        numbered: Vec<(&Field, zn_sql::sequence::Numbered)>,
+        due: &[Vec<bool>],
+        rows: &[NewRow],
+        ids: &[i64],
+    ) {
+        for ((field, n), due) in numbered.into_iter().zip(due) {
+            let given = |r: usize| {
+                rows.get(r)
+                    .and_then(|r| r.values.get(&field.name)?.as_ref())
+            };
+            let (gave, kept) = self.numbering.created(&model.table, n, (due, ids), given);
+            self.numbering
+                .give(self.caller.user, &model.id, &field.name, &gave, kept);
+        }
+    }
+
+    /// Whether record `id` of `model` is still inside `scope` and the guard at `version`: an update
+    /// it then refused met its series guard (`ZN-H812`).
+    async fn still_at(
+        &self,
+        model: &Model,
+        scope: &Scope,
+        id: i64,
+        version: i64,
+    ) -> Result<bool, ApiError> {
+        let rows = self
+            .tx
+            .select(&Select {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                columns: vec![sys("version")?],
+                filter: Cond::And(vec![
+                    self.guarded(model, scope, id),
+                    id_is(id)?,
+                    Cond::Cmp {
+                        col: sys("version")?,
+                        op: CmpOp::Eq,
+                        value: Value::Int(version),
+                    },
+                ]),
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
+    /// What this write numbers at its commit, taken out of the writer.
+    pub fn numbering(&mut self) -> Numbering {
+        std::mem::take(&mut self.numbering)
+    }
+
+    /// Draws now, and appends the audit records of what the write did to user records (as coming
+    /// through `job`, 7.7) after the bump ending the sessions of the users it turned off (7.7
+    /// "Ending sessions"), in one wave of their own: for a transaction its caller commits (a
+    /// schedule page). Nothing is sent when there is neither.
+    ///
+    /// # Errors
+    /// `409 ZN-H812` a record to number without a series date or keeping a number of another period,
+    /// `409 ZN-S351` a counter at its maximum, `500` an audit record refused (its `ZN-A56x` in the
+    /// log), database errors.
+    pub async fn draw_now(&mut self) -> Result<(), ApiError> {
+        let numbering = self.numbering();
+        let audits = self.audits("job");
+        let tenant = self.caller.tenant();
+        let draw = if numbering.is_empty() {
+            None
+        } else {
+            let item = numbering::draw_item(&numbering.draw(tenant))
+                .map_err(|e| ApiError::internal(&format!("the draw: {e}")))?;
+            Some(item)
+        };
+        let bump = audits.revoke(tenant)?;
+        let appends = audits
+            .appends(tenant, self.state.audit_body())
+            .map_err(|e| ApiError::internal(&e.to_string()))?;
+        let (items, drawn) = now_items(draw, bump, appends);
+        super::key::sent(self.tx, items)
+            .await
+            .map_err(|e| now_failed(&e, drawn))
+    }
+}
+
+// ── The attach guard rides the write's first statement | filestore step 3b ──
+
+impl Writer<'_> {
+    /// The next create or update checks the file ids of `attaching` inside its first statement's
+    /// round trip (docs/decisions.md 7.8 "Attaching a file").
+    pub fn attach(&mut self, attaching: Option<Attaching>) {
+        self.attaching = attaching;
+    }
+
+    /// `write` sent together with the pending attach guard, if any (both awaited at once ride one
+    /// round trip; the guard, sent first, answers first): the guard's refusal (`422 ZN-F246`) wins
+    /// over `write`'s own result, which then only says the transaction failed.
+    async fn attached<T>(
+        &mut self,
+        write: impl Future<Output = Result<T, zn_sql::DbError>>,
+    ) -> Result<Result<T, zn_sql::DbError>, ApiError> {
+        let Some(attaching) = self.attaching.take() else {
+            return Ok(write.await);
+        };
+        let (checked, written) = tokio::join!(self.tx.guard(attaching.guard()), write);
+        match checked {
+            Ok(()) => Ok(written),
+            Err(e) => Err(attaching.answer(&e).unwrap_or_else(|| ApiError::db(&e))),
+        }
+    }
+}
+
+// ── Audit records of writes to user records | docs/decisions.md 7.7 "As built (AUDIT-1, the user writers)" ──
+
+impl Writer<'_> {
+    /// The audit records of what this write did to user records, taken out of the writer, as
+    /// coming through `via` (`api`, `action`, `job`): appended at its commit ([`super::key::commit`]).
+    pub fn audits(&mut self, via: &'static str) -> UserAudits {
+        let fresh = UserAudits::new(self.caller.user).for_operator(self.caller.operator());
+        std::mem::replace(&mut self.audits, fresh).via(via)
+    }
+
+    /// Whether `field` of `model` is the principal's role links.
+    fn is_roles(&self, model: &Model, field: &Field) -> bool {
+        self.state
+            .registry()
+            .principal()
+            .is_some_and(|p| p.model == model.handle() && p.roles == field.name)
+    }
+
+    /// The column of the principal's active marker and its new value, when `changes` write it on a
+    /// record of the principal model (a null value is not active).
+    fn active_written(&self, model: &Model, changes: &Changes<'_>) -> Option<(Ident, bool)> {
+        let p = self.state.registry().principal()?;
+        if p.model != model.handle() {
+            return None;
+        }
+        changes
+            .fields
+            .iter()
+            .zip(&changes.values)
+            .find(|(f, _)| f.name == p.active)
+            .and_then(|(f, v)| {
+                let now = matches!(v, Some(Value::Bool(true)));
+                f.column().map(|c| (c.clone(), now))
+            })
+    }
+
+    /// The version of record `id` of `model` inside `scope` (`None`: not there), read with the old
+    /// value of the user's active marker when the write sets it (`active`, the column and its new
+    /// value) and the old login when it writes that (`login`, its column), in the same statement,
+    /// so their audit records are written only when a value changes; `false` and `None` when not
+    /// read.
+    async fn current(
+        &mut self,
+        model: &Model,
+        scope: &Scope,
+        id: i64,
+        active: Option<&(Ident, bool)>,
+        login: Option<&Ident>,
+        refs: &[(usize, &Field)],
+    ) -> Result<Option<Was>, ApiError> {
+        let mut columns = vec![sys("version")?];
+        if let Some((column, _)) = active {
+            columns.push(col(column)?);
+        }
+        if let Some(column) = login {
+            columns.push(col(column)?);
+        }
+        for (_, f) in refs {
+            match f.column() {
+                Some(c) => columns.push(col(c)?),
+                None => return Err(ApiError::internal(&format!("{} has no column", f.name))),
+            }
+        }
+        let read = Select {
+            tenant: self.caller.tenant(),
+            from: root(model)?,
+            columns,
+            filter: Cond::And(vec![self.guarded(model, scope, id), id_is(id)?]),
+            order: vec![],
+            limit: Some(1),
+            offset: None,
+        };
+        let tx = self.tx;
+        let rows = self.attached(tx.select(&read)).await??;
+        let at_login = 1 + usize::from(active.is_some());
+        let at_refs = at_login + usize::from(login.is_some());
+        Ok(rows.first().and_then(|r| {
+            let active = active.is_some() && matches!(r.get(1), Some(Some(Value::Bool(true))));
+            let login = match (login, r.get(at_login)) {
+                (Some(_), Some(Some(Value::Text(text)))) => Some(text.clone()),
+                _ => None,
+            };
+            int(r.first()).map(|version| Was {
+                version,
+                active,
+                login,
+                refs: r.get(at_refs..).map_or_default(<[_]>::to_vec),
+            })
+        }))
+    }
+
+    /// Notes a `user.create` record for each user record of `model` created as `ids`: whether it may
+    /// sign in (its row's active marker, its default applied) and the roles its draft links.
+    fn note_users_created(
+        &mut self,
+        model: &Model,
+        drafts: &[Draft<'_>],
+        rows: &[NewRow],
+        ids: &[i64],
+    ) {
+        let Some(p) = self.state.registry().principal() else {
+            return;
+        };
+        if p.model != model.handle() {
+            return;
+        }
+        for ((draft, row), &id) in drafts.iter().zip(rows).zip(ids) {
+            let active = matches!(row.values.get(&p.active), Some(Some(Value::Bool(true))));
+            let roles = draft
+                .links
+                .iter()
+                .find(|(f, _)| f.name == p.roles)
+                .map_or(&[][..], |(_, targets)| targets.as_slice());
+            self.audits.created(&model.id, id, active, roles);
+        }
+    }
+}
+
+// ── The wave a schedule page sends before its job commits | docs/decisions.md 7.7 "When" ──
+
+// ── Account administration | docs/decisions.md 7.9 "Account administration" ──
+
+impl Writer<'_> {
+    /// Every model this write inserted into, updated or deleted from, taken out of the writer: the
+    /// commit's caller tells the principal cache ([`crate::state::AppState::principals_changed`]).
+    pub fn touched(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.touched)
+    }
+
+    /// The start of every create, update and delete of `model`: [`account_gate`] for this
+    /// writer's caller, then `model` noted as touched ([`Writer::touched`]).
+    fn entering(&mut self, model: &Model, changes: Option<&Changes<'_>>) -> Result<(), ApiError> {
+        account_gate(self.state, self.caller, model, changes)?;
+        self.touched.insert(model.id.clone());
+        Ok(())
+    }
+}
+
+/// `403 ZN-A630` unless `caller` administers the account
+/// ([`crate::caller::Caller::account_admin`]), when a write to `model` is one only an administrator
+/// makes: a create or a delete of a principal record (`changes` `None`), or an update naming its
+/// roles, companies, active marker or login. Decided before any statement and the same for every
+/// record id, so a missing record and an unreadable one answer alike; any other write, and every
+/// write to another model, passes. The record API calls it before it checks the records a body
+/// names (no statement sent); the writer calls it again for every create, update and delete, so
+/// an action's ops and nested records meet it too.
+///
+/// # Errors
+/// `403 ZN-A630`; the compiler's errors on the principal model's access.
+pub(crate) fn account_gate(
+    state: &AppState,
+    caller: &Caller,
+    model: &Model,
+    changes: Option<&Changes<'_>>,
+) -> Result<(), ApiError> {
+    let Some(p) = state.registry().principal() else {
+        return Ok(());
+    };
+    if p.model != model.handle() {
+        return Ok(());
+    }
+    if let Some(changes) = changes {
+        let names = changes.names();
+        let guarded = [&p.roles, &p.companies, &p.active, &p.login];
+        if !guarded.iter().any(|f| names.contains(f.as_str())) {
+            return Ok(());
+        }
+    }
+    if caller.account_admin(state)? {
+        return Ok(());
+    }
+    tracing::warn!(
+        tenant = caller.tenant().0,
+        actor = caller.user,
+        model = %model.id,
+        code = code::ACCOUNT_ADMIN,
+        "a write only an account administrator makes was refused"
+    );
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        code::ACCOUNT_ADMIN,
+        "only an account administrator creates or deletes users or changes their roles, \
+         companies, active marker or login",
+    )
+    .fix("ask an administrator whose update right on users is not narrowed by a record rule"))
+}
+
+/// The statements of [`Writer::draw_now`]: the draw first when there is one, then the session
+/// bump when the page turned users off, then the audit records in their order (the audit head's
+/// lock last), with the draw's place. None when there is nothing, so nothing is sent; sent in
+/// waves of at most `MAX_WAVE_ITEMS` ([`super::key::waves`]).
+fn now_items(
+    draw: Option<zn_sql::Fixed>,
+    bump: Option<zn_sql::Fixed>,
+    appends: Vec<zn_sql::Fixed>,
+) -> (Vec<zn_sql::Fixed>, Option<usize>) {
+    let drawn = draw.as_ref().map(|_| 0);
+    (draw.into_iter().chain(bump).chain(appends).collect(), drawn)
+}
+
+/// The answer of failed [`now_items`] whose draw sits at `drawn`: the draw's own answer for a
+/// failure there (`409 ZN-H812`, `409 ZN-S351`), an audit record's (`500` for a body or head the log
+/// refuses) for one at another statement, the database's for the wave as a whole.
+fn now_failed(e: &zn_sql::WaveError, drawn: Option<usize>) -> ApiError {
+    match e.at {
+        Some(at) if Some(at) == drawn => sequence::draw_error(&e.error),
+        Some(_) => super::key::audit_failed(&e.error),
+        None => ApiError::db(&e.error),
+    }
+}
+
+// ── Logins and companies of user records | #669 ──
+
+/// What the version read of an update found ([`Writer::current`]): the version, the user's old
+/// active marker (`false` when not read), old login (`None` when not read) and the old values of
+/// the references it writes.
+struct Was {
+    version: i64,
+    active: bool,
+    login: Option<String>,
+    /// The old values of the reference columns the update writes, in their order.
+    refs: Vec<Option<Value>>,
+}
+
+impl Writer<'_> {
+    /// Whether `field` of `model` is the principal's company links.
+    fn is_companies(&self, model: &Model, field: &Field) -> bool {
+        self.state
+            .registry()
+            .principal()
+            .is_some_and(|p| p.model == model.handle() && p.companies == field.name)
+    }
+}
+
+// ── Writes per principal | docs/decisions.md 8 "Writes per principal" ──
+
+/// A row count as the meter counts it.
+fn wide(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+// ── Parts of create and update, kept apart so each stays readable ──
+
+/// The row of `draft` to create in `model`: its values, its links, and the literal default of
+/// every stored field without a compute that it does not give.
+fn drafted(model: &Model, draft: &Draft<'_>) -> Result<NewRow, ApiError> {
+    let mut row = NewRow {
+        values: draft.values.clone(),
+        links: draft
+            .links
+            .iter()
+            .map(|(f, t)| (f.name.clone(), t.clone()))
+            .collect(),
+    };
+    for f in model.fields() {
+        if let (Some(default), None, true) = (&f.default, &f.compute, f.column().is_some())
+            && !row.values.contains_key(&f.name)
+        {
+            let value = from_json(f, default, "")
+                .map_err(|e| ApiError::internal(&format!("default of {}: {e:?}", f.name)))?;
+            row.values.insert(f.name.clone(), value);
+        }
+    }
+    Ok(row)
+}
+
+/// What every update sets besides its changes: the version after `current`, the time, the user.
+fn bumped(
+    columns: &mut Vec<Ident>,
+    values: &mut Vec<Option<Value>>,
+    current: i64,
+    user: Option<i64>,
+) -> Result<(), ApiError> {
+    columns.extend([
+        ident("version")?,
+        ident("updated_at")?,
+        ident("updated_by")?,
+    ]);
+    values.extend([
+        Some(Value::Int(current + 1)),
+        Some(Value::Timestamp(clock::instant(SystemTime::now()))),
+        user.map(Value::Int),
+    ]);
+    Ok(())
+}
+
+// ── Records being deleted | docs/decisions.md 2.2 "Deletes too big for one request" ──
+
+impl Writer<'_> {
+    /// Notes `ids` of `target` as records this write newly points at, for [`Writer::check_scopes`].
+    fn point_at(
+        &self,
+        target: ModelRef,
+        ids: impl IntoIterator<Item = i64>,
+    ) -> Result<(), ApiError> {
+        let Some(m) = self.state.registry().get(target) else {
+            return Err(ApiError::internal("model handle from another registry"));
+        };
+        let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        targets.entry(m.table.clone()).or_default().extend(ids);
+        Ok(())
+    }
+
+    /// Notes the targets of the reference fields among `values` of `model` (a field's name, its new
+    /// value, and its old one when the record existed): only a value that names a record and differs
+    /// from the old one, so an unchanged reference is never checked.
+    fn point_at_values<'v>(
+        &self,
+        model: &Model,
+        values: impl Iterator<Item = (&'v str, &'v Option<Value>, Option<&'v Option<Value>>)>,
+    ) -> Result<(), ApiError> {
+        for (name, new, old) in values {
+            let Some(Value::Int(id)) = new else {
+                continue;
+            };
+            if old.is_some_and(|old| old == new) {
+                continue;
+            }
+            let target = model
+                .field(name)
+                .filter(|f| matches!(f.kind, FieldKind::Ref { .. }))
+                .and_then(|f| f.target);
+            if let Some(target) = target {
+                self.point_at(target, [*id])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes the targets of the reference columns `refs` (each with its place in `new`) whose value in
+    /// `new` differs from their `old` one, in `refs` order.
+    fn point_at_changed(
+        &self,
+        model: &Model,
+        refs: &[(usize, &Field)],
+        old: &[Option<Value>],
+        new: &[Option<Value>],
+    ) -> Result<(), ApiError> {
+        self.point_at_values(
+            model,
+            refs.iter().zip(old).filter_map(|((i, f), old)| {
+                new.get(*i).map(|new| (f.name.as_str(), new, Some(old)))
+            }),
+        )
+    }
+
+    /// The records this write newly pointed at since the last scope check, taken: each scope check
+    /// checks those noted before it, so a write set's check before a delete covers the targets
+    /// noted so far, even of a record that delete then removes from the last check.
+    fn take_targets(&self) -> Targets {
+        std::mem::take(&mut *self.targets.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// `409 ZN-H444` naming the first of `ids` of `model` the caller can read that a delete job is
+    /// deleting, or, with `targets`, whose write newly points at a record one is deleting; `None`
+    /// otherwise, and always for a caller who cannot read the model, so an unreadable record answers
+    /// as before (rule 19). One statement, sent only on a refusal path.
+    async fn being_deleted(
+        &self,
+        model: &Model,
+        ids: &[i64],
+        targets: Option<&Targets>,
+    ) -> Result<Option<ApiError>, ApiError> {
+        let Some(read) = related_scope(self.state, self.caller, model.handle(), Operation::Read)?
+        else {
+            return Ok(None);
+        };
+        let mut frozen = vec![
+            zn_sql::cascade::frozen_row(&model.table, sys("id")?).map_err(|e| name_error(&e))?,
+        ];
+        if let Some(all) = targets {
+            for (table, ids) in all {
+                let ids: Vec<i64> = ids.iter().copied().collect();
+                frozen.push(
+                    zn_sql::cascade::frozen_targets(table, &ids).map_err(|e| name_error(&e))?,
+                );
+            }
+        }
+        let found = self
+            .tx
+            .select(&Select {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                columns: vec![sys("id")?],
+                filter: Cond::And(vec![read.rows, id_in(sys("id")?, ids), Cond::Or(frozen)]),
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await?;
+        Ok(found
+            .first()
+            .and_then(|r| int(r.first()))
+            .map(deleting_answer))
+    }
+
+    /// The answer of a delete that missed record `id` of `model` in `scope`: the guard's when the
+    /// record is still in scope and not being deleted, else `409 ZN-H444` when a delete job is
+    /// deleting it and the caller can read it, else `None` (not found). At most two statements, on
+    /// this path only.
+    async fn delete_refusal(
+        &self,
+        model: &Model,
+        scope: &Scope,
+        id: i64,
+    ) -> Result<Option<ApiError>, ApiError> {
+        let free = Cond::And(vec![scope.rows.clone(), free_row(model)?]);
+        if let Some(refused) = self.refusal(model, &free, id).await? {
+            return Ok(Some(refused));
+        }
+        self.being_deleted(model, &[id], None).await
+    }
+}
+
+/// The insert guards of a create's rows (`rows`, from `drafts`, writing `names` as `columns`): each
+/// reference column a create's own defaults or computed values set in some row, guarded on those
+/// rows ([`zn_sql::cascade::InsertGuard`]). A value the draft supplied is checked with the scopes.
+fn own_guards(
+    registry: &Registry,
+    model: &Model,
+    names: &BTreeSet<&String>,
+    rows: &[NewRow],
+    drafts: &[Draft<'_>],
+    columns: &[Ident],
+) -> Vec<zn_sql::cascade::InsertGuard> {
+    let mut guards = Vec::new();
+    for (name, column) in names.iter().zip(columns) {
+        let Some(target) = model
+            .field(name)
+            .filter(|f| matches!(f.kind, FieldKind::Ref { .. }))
+            .and_then(|f| f.target)
+            .and_then(|t| registry.get(t))
+        else {
+            continue;
+        };
+        let own: Vec<bool> = rows
+            .iter()
+            .zip(drafts)
+            .map(|(row, draft)| {
+                !draft.values.contains_key(*name)
+                    && matches!(row.values.get(*name), Some(Some(Value::Int(_))))
+            })
+            .collect();
+        if own.contains(&true) {
+            guards.push(zn_sql::cascade::InsertGuard {
+                column: column.clone(),
+                target: target.table.clone(),
+                rows: own,
+            });
+        }
+    }
+    guards
+}
+
+/// The records a write newly points at, by the table of their model.
+type Targets = BTreeMap<Ident, BTreeSet<i64>>;
+
+/// That no record of `targets` is being deleted: one condition per target model over all its ids,
+/// `TRUE` when there are none.
+fn free_targets(targets: &Targets) -> Result<Cond, ApiError> {
+    let mut checks = Vec::with_capacity(targets.len());
+    for (table, ids) in targets {
+        let ids: Vec<i64> = ids.iter().copied().collect();
+        checks.push(zn_sql::cascade::free_targets(table, &ids).map_err(|e| name_error(&e))?);
+    }
+    Ok(match checks.len() {
+        0 => Cond::True,
+        _ => Cond::And(checks),
+    })
+}
+
+/// That the root row of `model` is not one a delete job is deleting.
+fn free_row(model: &Model) -> Result<Cond, ApiError> {
+    zn_sql::cascade::free_row(&model.table, sys("id")?).map_err(|e| name_error(&e))
+}
+
+fn name_error(e: &zn_sql::IdentError) -> ApiError {
+    ApiError::internal(&format!("a delete job's name: {e}"))
+}
+
+/// The reference fields among the columns `changes` writes, with their place in its values.
+fn ref_columns<'f>(changes: &Changes<'f>) -> Vec<(usize, &'f Field)> {
+    changes
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.kind, FieldKind::Ref { .. }) && f.column().is_some())
+        .map(|(i, f)| (i, *f))
+        .collect()
+}
+
+/// `409 ZN-H444`: record `id` is being deleted.
+fn deleting_answer(id: i64) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        code::BEING_DELETED,
+        format!("record {id}, or a record this change points at, is being deleted"),
+    )
+    .fix("wait until the delete finishes, or choose another record")
+}
+
+/// `409 ZN-H444` for a computed reference: names neither the record nor its model, since logic, not
+/// the caller, chose it.
+fn being_deleted_computed() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        code::BEING_DELETED,
+        "a value this change computes points at a record that is being deleted",
+    )
+    .fix("wait until the delete finishes, then repeat the change")
+}
+
+/// A `500` when a write noted references it newly points at (`targets`, not `TRUE`) but has no
+/// scope check (`checks` of them) for them to ride in: a write path that forgot its check, never a
+/// caller's doing.
+fn every_target_checked(checks: usize, targets: &Cond) -> Result<(), ApiError> {
+    if checks == 0 && *targets != Cond::True {
+        return Err(ApiError::internal(
+            "a write pointed at records but checked no scope",
+        ));
+    }
+    Ok(())
+}
+
+// ── Settle pages (docs/decisions.md 2.2 "Settle pages") ──
+
+impl Writer<'_> {
+    /// Marks this write as a job's: its settle halvings count under the job lane
+    /// (`zn_settle_halvings_total{lane="job"}`).
+    pub fn in_job(&mut self) {
+        self.effects.halving(zn_logic::Halving::Job);
+    }
+
+    /// The settle pages this write tried again at half their ids so far.
+    #[must_use]
+    pub fn halvings(&self) -> u64 {
+        self.effects.halvings()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::grouped;
+    use super::{now_failed, now_items};
 
     #[test]
     fn checks_group_by_key_in_first_order_with_each_id_once() {
@@ -1746,5 +2606,143 @@ mod tests {
         )));
         // A path no written field triggers.
         assert!(!twice(watch(vec![hop(item, "parent", item)], "price")));
+    }
+
+    /// An audit record of `user` turned off, as a schedule page appends it.
+    fn append(user: i64) -> zn_sql::Fixed {
+        let via = zn_sql::audit::Via::named("job").unwrap_or_else(|e| panic!("{e}"));
+        let body = zn_sql::audit::Body::user_active(None, via, "base:user", user, false)
+            .unwrap_or_else(|e| panic!("{e}"));
+        zn_sql::audit::append(
+            zn_sql::query::TenantId(1),
+            &body,
+            zn_sql::audit::BodyLimit::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn a_schedule_page_sends_its_draw_first_then_its_audits_and_nothing_without_either() {
+        let (items, drawn) = now_items(None, None, Vec::new());
+        assert_eq!((items.len(), drawn), (0, None), "nothing to send");
+        // Audits only: their own wave, no draw.
+        let (items, drawn) = now_items(None, None, vec![append(2), append(3)]);
+        assert_eq!((items.len(), drawn), (2, None));
+        // A draw and audits: one wave, the draw first. (The draw alone: one statement.)
+        let (items, drawn) = now_items(Some(append(4)), None, vec![append(2), append(3)]);
+        assert_eq!((items.len(), drawn), (3, Some(0)));
+        assert_eq!(format!("{:?}", items[0]), format!("{:?}", append(4)));
+        let (items, drawn) = now_items(Some(append(4)), None, Vec::new());
+        assert_eq!((items.len(), drawn), (1, Some(0)));
+        // A page that turned users off: the session bump after the draw, before the records.
+        let bump = zn_auth::credential::revoke_item(
+            zn_sql::query::TenantId(1),
+            &[2],
+            std::time::SystemTime::now(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("a bump"));
+        let (items, drawn) = now_items(Some(append(4)), Some(bump.clone()), vec![append(2)]);
+        let shown: Vec<String> = items.iter().map(|f| format!("{f:?}")).collect();
+        let want = [append(4), bump, append(2)].map(|f| format!("{f:?}"));
+        assert_eq!((shown.as_slice(), drawn), (want.as_slice(), Some(0)));
+        // Sent in one wave below the limit, one more per full wave above it.
+        let many = |n: usize| {
+            (0..n)
+                .map(|i| append(2 + i64::try_from(i).unwrap_or(0)))
+                .collect()
+        };
+        let lens = |n: usize| {
+            super::super::key::waves(now_items(Some(append(4)), None, many(n)).0)
+                .iter()
+                .map(|(from, w)| (*from, w.len()))
+                .collect::<Vec<_>>()
+        };
+        let max = zn_sql::MAX_WAVE_ITEMS;
+        assert_eq!(lens(max - 1), [(0, max)]);
+        assert_eq!(lens(max), [(0, max), (max, 1)]);
+        assert_eq!(lens(2 * max + 5), [(0, max), (max, max), (2 * max, 6)]);
+    }
+
+    #[test]
+    fn a_failed_page_wave_answers_for_the_statement_that_failed() {
+        use axum::http::StatusCode;
+        use zn_sql::{DbError, Outcome, WaveError};
+
+        use crate::error::{ApiError, code};
+
+        let wave = |error: DbError, at: Option<usize>| WaveError {
+            at,
+            error,
+            outcome: Outcome::RolledBack,
+        };
+        let got = |e: &WaveError, drawn: Option<usize>| {
+            let a = now_failed(e, drawn);
+            (a.status, a.code)
+        };
+        let series = || DbError::Series {
+            rule: 0,
+            ids: vec![7],
+        };
+        let no_head = || DbError::Query {
+            sqlstate: Some("ZA561".to_owned()),
+            constraint: None,
+            message: "no audit head".to_owned(),
+        };
+        // The draw's own answers, at the draw's place.
+        assert_eq!(
+            got(&wave(series(), Some(0)), Some(0)),
+            (StatusCode::CONFLICT, code::SEQUENCE_SERIES)
+        );
+        assert_eq!(
+            got(&wave(DbError::CounterMax, Some(0)), Some(0)),
+            (StatusCode::CONFLICT, "ZN-S351")
+        );
+        // An audit record the log refuses, after a draw or with none: 500, never the draw's.
+        for drawn in [Some(0), None] {
+            assert_eq!(
+                got(&wave(no_head(), Some(1)), drawn),
+                (StatusCode::INTERNAL_SERVER_ERROR, code::INTERNAL),
+                "{drawn:?}"
+            );
+        }
+        // The wave as a whole (its start, a lost connection): the database's answer.
+        let lost = wave(no_head(), None);
+        assert_eq!(now_failed(&lost, Some(0)), ApiError::db(&lost.error));
+        // Any other failure of an audit statement is the database's too.
+        let other = DbError::Query {
+            sqlstate: Some("57014".to_owned()),
+            constraint: None,
+            message: "canceling statement due to statement timeout".to_owned(),
+        };
+        let timeout = wave(other.clone(), Some(1));
+        assert_eq!(now_failed(&timeout, Some(0)), ApiError::db(&other));
+    }
+
+    /// Targets without a scope check to ride in are a `500`; no targets, or a check, pass.
+    #[test]
+    fn targets_without_a_scope_check_are_an_internal_error() {
+        use zn_sql::Ident;
+        use zn_sql::query::Cond;
+
+        let noted = std::collections::BTreeMap::from([(
+            Ident::new("demo_group").unwrap_or_else(|e| panic!("{e}")),
+            std::collections::BTreeSet::from([4]),
+        )]);
+        let targets = super::free_targets(&noted).unwrap_or_else(|e| panic!("{}", e.message));
+        assert_ne!(targets, Cond::True);
+        let refused = super::every_target_checked(0, &targets).err();
+        assert_eq!(
+            refused.as_ref().map(|e| (e.status, e.code)),
+            Some((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                crate::error::code::INTERNAL
+            ))
+        );
+        assert!(super::every_target_checked(1, &targets).is_ok());
+        assert!(super::every_target_checked(0, &Cond::True).is_ok());
+        let none = super::free_targets(&std::collections::BTreeMap::new())
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(none, Cond::True);
     }
 }

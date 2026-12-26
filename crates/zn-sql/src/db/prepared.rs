@@ -373,7 +373,7 @@ fn stale(code: &SqlState) -> bool {
 
 /// Awaits both futures together; the client sends both requests on the first poll, so they ride
 /// one round trip.
-async fn both<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+pub(super) async fn both<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
     let mut a = pin!(a);
     let mut b = pin!(b);
     let (mut ra, mut rb) = (None, None);

@@ -9,7 +9,7 @@
 // Keys are the role names within the module (`user` is `sales:user`); `implies` names roles of this
 // module by key and other modules' roles by id.
 
-import { CODES, DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
+import { BLANK, CODES, DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
 import type { Role } from "./security.ts";
 
@@ -30,7 +30,7 @@ export function defineRoles(input: { readonly [name: string]: RoleDef }): Roles 
   for (const [name, def] of Object.entries(defs)) {
     requireSnake("role name", name);
     requireText(`label of role ${name}`, def.label);
-    if (typeof def.help !== "string" || def.help.trim() === "") {
+    if (typeof def.help !== "string" || BLANK.test(def.help)) {
       throw new DefinitionError(`role ${name} has no help`, "say what the role lets its users do", CODES.help);
     }
     for (const implied of def.implies ?? []) {

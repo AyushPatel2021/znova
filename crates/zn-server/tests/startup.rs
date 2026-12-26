@@ -183,8 +183,8 @@ fn refused_for(refusal: Option<&str>, role: &str, why: &str) -> bool {
     refusal.is_some_and(|m| m.starts_with("ZN-H497") && m.contains(role) && m.contains(why))
 }
 
-/// The install and queue tables and the cross-tenant functions, owned by `zn_across`, as the start
-/// applies them.
+/// The install, queue and delete job tables and the cross-tenant functions (all four), owned by
+/// `zn_across`, as the start applies them.
 async fn with_listings(s: &Server) -> Result {
     let app = common::app_role()?;
     let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
@@ -195,6 +195,7 @@ async fn with_listings(s: &Server) -> Result {
             zn_jobs::framework_migrations(&app)?,
             zn_sql::across::framework_migrations(&app, &across)?,
             zn_sql::across::held_migrations(&app, &across)?,
+            zn_sql::cascade::tenant_migrations(&app, &across)?,
         ],
     )
     .await?;
@@ -239,7 +240,7 @@ fn an_across_role_that_could_read_across_tenants_never_serves() -> Result {
                 refused_for(
                     owns_none.as_deref(),
                     &role,
-                    "function \"zn_due_tenants(int8, int8, int8, int4, int4)\""
+                    "function \"zn_cascade_tenants(text[], int8, int4)\""
                 ),
                 "{owns_none:?}"
             );
@@ -345,7 +346,7 @@ fn role_cases(role: &str, other: &str, login: &str, db: &str) -> [(String, Strin
 }
 
 /// Each change to the reviewed functions that the start check refuses, the refusal and its undo.
-fn function_cases(fit: &str, other: &str) -> [(String, String, String); 7] {
+fn function_cases(fit: &str, other: &str) -> [(String, String, String); 11] {
     [
         (
             format!("ALTER FUNCTION zn_queue_depth(int4) OWNER TO \"{other}\""),
@@ -404,6 +405,37 @@ fn function_cases(fit: &str, other: &str) -> [(String, String, String); 7] {
             ),
             "it owns \"public.zn_t_view\"".to_owned(),
             "DROP VIEW zn_t_view".to_owned(),
+        ),
+        // The delete jobs' listing (docs/decisions.md 7.1 "Delete jobs listed across tenants"),
+        // whose `text[]` argument is the one array type of the reviewed signatures.
+        (
+            format!("ALTER FUNCTION zn_cascade_tenants(text[], int8, int4) OWNER TO \"{other}\""),
+            "function \"zn_cascade_tenants(text[], int8, int4)\"".to_owned(),
+            format!("ALTER FUNCTION zn_cascade_tenants(text[], int8, int4) OWNER TO \"{fit}\""),
+        ),
+        (
+            "ALTER FUNCTION zn_cascade_tenants(text[], int8, int4) SECURITY INVOKER".to_owned(),
+            "function \"zn_cascade_tenants(text[], int8, int4)\"".to_owned(),
+            "ALTER FUNCTION zn_cascade_tenants(text[], int8, int4) SECURITY DEFINER".to_owned(),
+        ),
+        (
+            "ALTER FUNCTION zn_cascade_tenants(text[], int8, int4) SET search_path = public"
+                .to_owned(),
+            "function \"zn_cascade_tenants(text[], int8, int4)\"".to_owned(),
+            "ALTER FUNCTION zn_cascade_tenants(text[], int8, int4) \
+             SET search_path = pg_catalog, pg_temp"
+                .to_owned(),
+        ),
+        (
+            owned(
+                fit,
+                "CREATE FUNCTION zn_cascade_tenants(a int8, b int4) RETURNS int8 \
+                 LANGUAGE sql SECURITY DEFINER AS 'SELECT 1::int8'",
+                "FUNCTION zn_cascade_tenants(int8, int4)",
+            ),
+            "\"public.zn_cascade_tenants(bigint, integer)\" is a SECURITY DEFINER function outside"
+                .to_owned(),
+            "DROP FUNCTION zn_cascade_tenants(int8, int4)".to_owned(),
         ),
     ]
 }

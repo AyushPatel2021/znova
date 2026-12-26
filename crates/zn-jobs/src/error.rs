@@ -25,7 +25,7 @@ pub mod code {
     pub const SHARE: &str = "ZN-J708";
     /// A tenant's visit (tick, lease) did not finish within its bound: logged, the worker moves on.
     pub const VISIT_TIMED_OUT: &str = "ZN-J709";
-    /// A job cut at shutdown could not be released: it runs again once its lease ends.
+    /// Jobs cut at shutdown could not be given back in time: they run again once their leases end.
     pub const RELEASE_AT_SHUTDOWN: &str = "ZN-J710";
     /// The listing of tenants with due work failed or timed out: logged, retried next poll.
     pub const DUE_LISTING: &str = "ZN-J718";
@@ -36,8 +36,9 @@ pub mod code {
     pub const SCAN: &str = "ZN-J720";
     /// The due page or the visit bound is outside its range: the worker does not start.
     pub const POLL: &str = "ZN-J721";
-    /// An effect handler or its registration broke the contract (a `Finish::Later` beyond
-    /// `MAX_LATER`, a caller-carrying kind outside `zn.*` or without the host's principal reader).
+    /// A handler or its registration broke the contract (a `Finish::Later` or a `Failure::Later`
+    /// beyond `MAX_LATER`, a caller-carrying kind outside `zn.*` or without the host's principal
+    /// reader).
     pub const EFFECT_MISUSE: &str = "ZN-J713";
     /// An effect job's record transaction failed after its perform: the units it performed run again
     /// (at least once, with the same effect keys).
@@ -52,6 +53,27 @@ pub mod code {
     /// The queue depth read for the metrics did not finish within its deadline: logged and counted
     /// as a failed read, the last counts stay.
     pub const DEPTH_TIMED_OUT: &str = "ZN-J711";
+    /// A job's payload is over `ZN_JOBS_PAYLOAD_BYTES`: it is not enqueued.
+    pub const PAYLOAD: &str = "ZN-J712";
+    /// A job's idempotency key is over `MAX_KEY_CHARS` characters: it is not enqueued.
+    pub const KEY: &str = "ZN-J730";
+    /// Another payload limit is already in force in this process.
+    pub const PAYLOAD_SET: &str = "ZN-J731";
+    /// Logged: a lease buried jobs of a kind no worker ran within the grace
+    /// (`ZN_JOBS_UNHANDLED_GRACE_H`); each carries this code in its `last_error`.
+    pub const UNHANDLED: &str = "ZN-J820";
+    /// A requeue by id found no dead job with that id inside the keep period for this tenant.
+    pub const REQUEUE_MISSING: &str = "ZN-J840";
+    /// A requeue names a kind no handler of this release runs: nothing is requeued.
+    pub const REQUEUE_NO_HANDLER: &str = "ZN-J841";
+    /// A dead job's principal does not fit its kind: it stays dead.
+    pub const REQUEUE_SHAPE: &str = "ZN-J842";
+    /// A requeue page met a lock wait or a deadlock on each try and rolled back whole.
+    pub const REQUEUE_LOCKED: &str = "ZN-J843";
+    /// The requeue page setting is out of range, or its largest record over the body limit.
+    pub const REQUEUE_PAGE: &str = "ZN-J844";
+    /// A requeue page's guarded update changed another number of rows than it locked.
+    pub const REQUEUE_COUNT: &str = "ZN-J845";
 }
 
 /// What can go wrong outside a job's own work.
@@ -97,6 +119,12 @@ pub enum JobsError {
     HostOnly(String),
     /// `ZN-J711`: the queue depth read did not finish within this deadline.
     DepthTimedOut(std::time::Duration),
+    /// `ZN-J712`: the payload's size as compact JSON and the limit; never its text.
+    Payload { bytes: usize, max: usize },
+    /// `ZN-J730`: the idempotency key's length and the limit; never its text.
+    Key { chars: usize, max: usize },
+    /// `ZN-J731`: the limit in force and the other one asked for.
+    PayloadLimit { set: usize, asked: usize },
 }
 
 impl fmt::Display for JobsError {
@@ -159,6 +187,21 @@ impl fmt::Display for JobsError {
                 "{}: kind {kind:?} carries its caller and is enqueued by the host only",
                 code::HOST_ONLY
             ),
+            Self::Payload { bytes, max } => write!(
+                f,
+                "{}: the job's payload is {bytes} bytes, over the limit of {max} (ZN_JOBS_PAYLOAD_BYTES)",
+                code::PAYLOAD
+            ),
+            Self::Key { chars, max } => write!(
+                f,
+                "{}: the job's idempotency key is {chars} characters, over the limit of {max}",
+                code::KEY
+            ),
+            Self::PayloadLimit { set, asked } => write!(
+                f,
+                "{}: a job payload limit of {set} bytes is already in force in this process, so {asked} is refused",
+                code::PAYLOAD_SET
+            ),
             Self::DepthTimedOut(d) => write!(
                 f,
                 "{}: the job queue depth was not read within {} ms; the last counts stay",
@@ -183,7 +226,10 @@ impl std::error::Error for JobsError {
             | Self::Misuse(_)
             | Self::Effects { .. }
             | Self::HostOnly(_)
-            | Self::DepthTimedOut(_) => None,
+            | Self::DepthTimedOut(_)
+            | Self::Payload { .. }
+            | Self::Key { .. }
+            | Self::PayloadLimit { .. } => None,
         }
     }
 }
@@ -204,6 +250,9 @@ impl JobsError {
             Self::Effects { .. } => code::EFFECTS,
             Self::HostOnly(_) => code::HOST_ONLY,
             Self::DepthTimedOut(_) => code::DEPTH_TIMED_OUT,
+            Self::Payload { .. } => code::PAYLOAD,
+            Self::Key { .. } => code::KEY,
+            Self::PayloadLimit { .. } => code::PAYLOAD_SET,
         }
     }
 }

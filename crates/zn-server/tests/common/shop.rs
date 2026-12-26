@@ -5,8 +5,9 @@
 //! - `sales:order.number` is a plain writable field, unique through the test rule `number_unique`, so
 //!   the record API can create orders: the example numbers it by a sequence nothing draws yet and drops
 //!   the rule for the sequence's own index (decisions 7.17); SQ1 moves these tests to that index;
-//! - `sales:user` may read currencies and users, `sales:manager` may update users and read roles (the
-//!   example `base` declares no access);
+//! - `sales:user` may read currencies and users, `sales:manager` may read users and roles, and
+//!   `sales:people` may update and delete users (the example `base` declares no access; a run role
+//!   never manages users, so changing them is not the manager's);
 //! - two test functions are appended to the bundle with their actions: `quick_order` creates an order
 //!   with two lines through `tmp` labels, `rename_role` writes a read-only field of another module,
 //!   `bad_op` returns the write set its `case` argument names (or throws), `set_zone` sets a user's
@@ -25,14 +26,26 @@
 //!   order through `noteOrder`; `expire_and_more` cancels its page and order 1 too (`expireAndMore`);
 //!   `own_expire` runs `expireQuotations` as `sales:user` (rule `salesperson = $ctx user`) and
 //!   `audit_expire` as the test role `sales:auditor` (read and update orders, rule
-//!   `salesperson != $ctx user`); `purge_drafts` deletes its page (`purgePage`).
+//!   `salesperson != $ctx user`); `purge_drafts` deletes its page (`purgePage`);
+//! - the compute function `picked`, the rounded sum of the amounts of a `picks` link to order lines,
+//!   for a test that adds that field (`tests/delete_walk.rs`);
+//! - the compute function `partyOf`, a line's contact read from its order's terms when they are an
+//!   id, for a test that adds that stored computed reference (`tests/cascade.rs`);
+//! - the default functions `hiddenCustomer` (contact 4, which nobody reads) and `missingCustomer`
+//!   (999, no contact), for a test that makes one `sales:order.customer`'s default
+//!   (`tests/cascade.rs`);
+//! - the compute functions `echo` (a line's copy of its order's terms; `slowEcho` spins on more than
+//!   five rows), `seen` (how many lines of a line's order echo its terms) and `balance` (a contact's
+//!   rounded sum of its orders' totals), `jobTerms` (sets order 1's terms) and the constraint
+//!   function `lineFits` (no line breaks it), for the settle page tests that add those fields
+//!   (`tests/common/settle.rs`).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
 //!
-//! Data in tenant `acme.test`: company 1, currency 1, role records `sales:user` (1) and
-//! `sales:manager` (2), users Alice (1, `sales:user`), Bob (2, `sales:user`) and Mia (3,
-//! `sales:manager`, time zone `Asia/Tokyo`), customers Rich (1, credit limit 1000) and Tight (2,
+//! Data in tenant `acme.test`: company 1, currency 1, role records `sales:user` (1),
+//! `sales:manager` (2) and `sales:people` (3), users Alice (1, `sales:user`), Bob (2, `sales:user`)
+//! and Mia (3, `sales:manager` and `sales:people`, time zone `Asia/Tokyo`), customers Rich (1, credit limit 1000) and Tight (2,
 //! credit limit 20), owned by Alice.
 #![allow(dead_code, reason = "each test file uses a different subset")]
 
@@ -58,7 +71,7 @@ use super::{ACME, BETA, Result, Server, app_role, control_role, control_url, ins
 
 pub const ALICE: &str = "1;sales:user";
 pub const BOB: &str = "2;sales:user";
-pub const MIA: &str = "3;sales:manager";
+pub const MIA: &str = "3;sales:manager,sales:people";
 /// A caller holding no sales role.
 pub const STRANGER: &str = "1;contacts:user";
 pub const RICH: i64 = 1;
@@ -66,6 +79,9 @@ pub const TIGHT: i64 = 2;
 pub const CURRENCY: i64 = 1;
 
 const EXTRA_LOGIC: &str = r#"
+export function spinSchedule() {
+  for (;;) {}
+}
 export function quickOrder(batch, params) {
   const a = params.args;
   return { ops: [
@@ -128,6 +144,52 @@ export function handOver(batch, params) {
   const a = params.args;
   return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id),
     values: String(id) === String(a.order) ? { salesperson: String(a.user) } : { terms: "Handed over" } })) };
+}
+const __pickedF = __znRecords.frozenJson("{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"picks\",\"of\":{\"field\":\"amount\"}}],\"scale\":2}");
+const __pickedS = __znRecords.frozenJson("[{\"k\":\"decimal\"},{\"picks\":{\"k\":\"ref_many\",\"s\":{\"amount\":{\"k\":\"decimal\"}}}}]");
+export function picked(batch) {
+  return __znRecords.formula(__pickedF, "picked", __pickedS[0], __pickedS[1], batch, __znDecimal);
+}
+const __partyS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"terms\":{\"k\":\"text\"}}}}");
+export function partyOf(batch) {
+  return __znRecords.compute((r) => {
+    const t = r.order === null ? null : r.order.terms;
+    return typeof t === "string" && /^[0-9]+$/.test(t) ? t : null;
+  }, "party", { k: "ref" }, __partyS, batch);
+}
+export function hiddenCustomer(batch, params) {
+  return __znRecords.defaults(() => 4, "customer", { k: "ref" }, batch, params);
+}
+export function missingCustomer(batch, params) {
+  return __znRecords.defaults(() => 999, "customer", { k: "ref" }, batch, params);
+}
+const __echoS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"terms\":{\"k\":\"text\"}}},\"description\":{\"k\":\"text\"}}");
+export function echo(batch) {
+  return __znRecords.compute((r) => r.order === null ? null : r.order.terms, "echo", { k: "text" }, __echoS, batch);
+}
+export function slowEcho(batch) {
+  if (batch.length > 5) { for (;;) {} }
+  return echo(batch);
+}
+const __seenS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"terms\":{\"k\":\"text\"},\"lines\":{\"k\":\"children\",\"s\":{\"echo\":{\"k\":\"text\"}}}}}}");
+export function seen(batch) {
+  return __znRecords.compute((r) => {
+    if (r.order === null) return null;
+    let n = 0;
+    for (const l of r.order.lines) if (l.echo === r.order.terms) n += 1;
+    return n;
+  }, "seen", { k: "int" }, __seenS, batch);
+}
+const __balanceF = __znRecords.frozenJson("{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"orders\",\"of\":{\"field\":\"total\"}}],\"scale\":2}");
+const __balanceS = __znRecords.frozenJson("[{\"k\":\"decimal\"},{\"orders\":{\"k\":\"children\",\"s\":{\"total\":{\"k\":\"money\"}}}}]");
+export function balance(batch) {
+  return __znRecords.formula(__balanceF, "balance", __balanceS[0], __balanceS[1], batch, __znDecimal);
+}
+export function jobTerms() {
+  return { ops: [{ op: "update", model: "sales:order", id: "1", values: { terms: "By the job" } }] };
+}
+export function lineFits() {
+  return [];
 }
 "#;
 
@@ -273,6 +335,10 @@ async fn shop_pooled(
             id: zn_sql::files::MIGRATION,
             ops: zn_sql::files::tables(&app_role()?)?,
         }],
+        // The sequences' counter table, which a numbered order draws from (decisions 7.17).
+        zn_sql::sequence::framework_migrations(&app_role()?)?,
+        // The delete jobs' tables, which every write checks (docs/decisions.md 2.2).
+        zn_sql::cascade::framework_migrations(&app_role()?)?,
     ];
     zn_server::migrate::run(db.owner_url(), &lists).await?;
     let (manifests, bundle) = manifests_patched(patch)?;
@@ -344,12 +410,12 @@ fn data(t: i64) -> String {
         "INSERT INTO base_company (tenant_id, name) VALUES ({t}, 'Acme Trading'), ({t}, 'Other Trading');
          INSERT INTO base_currency (tenant_id, code) VALUES ({t}, 'EUR');
          INSERT INTO base_role (tenant_id, key, label) VALUES ({t}, 'sales:user', 'Salesperson'),
-           ({t}, 'sales:manager', 'Sales manager');
+           ({t}, 'sales:manager', 'Sales manager'), ({t}, 'sales:people', 'People');
          INSERT INTO base_user (tenant_id, name, login, active, company, tz) VALUES
            ({t}, 'Alice', 'Alice@Example.org', true, 1, NULL),
            ({t}, 'Bob', 'bob@example.org', true, 1, 'Nowhere/Atlantis'),
            ({t}, 'Mia', 'mia@example.org', true, NULL, 'Asia/Tokyo');
-         INSERT INTO base_user__roles (tenant_id, source, target) VALUES ({t}, 1, 1), ({t}, 2, 1), ({t}, 3, 2);
+         INSERT INTO base_user__roles (tenant_id, source, target) VALUES ({t}, 1, 1), ({t}, 2, 1), ({t}, 3, 2), ({t}, 3, 3);
          INSERT INTO base_user__companies (tenant_id, source, target) VALUES ({t}, 1, 1), ({t}, 2, 1), ({t}, 3, 1);
          INSERT INTO contacts_contact (tenant_id, name, owner, credit_limit) VALUES
            ({t}, 'Rich', 1, 1000), ({t}, 'Tight', 1, 20), ({t}, 'Elsewhere', 2, 5);
@@ -472,15 +538,21 @@ fn hand_over_action(order: &mut Json) -> Result {
 }
 
 /// The access the module comment lists: `sales:user` reads currencies and users, `sales:manager`
-/// changes users and reads roles, `sales:auditor` reads and updates orders.
+/// reads users and roles, `sales:people` updates and deletes users, `sales:auditor` reads and updates
+/// orders.
 fn test_access(sales: &mut Json) -> Result {
+    // Changing users is its own role: `sales:manager` runs schedules, and a run role never manages users.
+    sales["roles"].as_array_mut().ok_or("no roles")?.push(json!({
+        "id": "sales:people", "label": "People", "help": "Changes users' records", "implies": [],
+    }));
     sales["access"]
         .as_array_mut()
         .ok_or("no access")?
         .extend([
             json!({ "model": "base:currency", "role": "sales:user", "read": true }),
             json!({ "model": "base:user", "role": "sales:user", "read": true }),
-            json!({ "model": "base:user", "role": "sales:manager", "read": true, "update": true, "delete": true }),
+            json!({ "model": "base:user", "role": "sales:manager", "read": true }),
+            json!({ "model": "base:user", "role": "sales:people", "read": true, "update": true, "delete": true }),
             json!({ "model": "sales:order", "role": "sales:auditor", "read": true, "update": true }),
             json!({ "model": "base:role", "role": "sales:manager", "read": true }),
         ]);
@@ -627,6 +699,21 @@ pub fn sheet(sales: &mut Json) -> Result {
     Ok(())
 }
 
+/// A [`Patch`]: [`sheet`], and the file field `document` on the orders.
+pub fn attachable(sales: &mut Json) -> Result {
+    sheet(sales)?;
+    sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .and_then(|m| m["fields"].as_array_mut())
+        .ok_or("no sales:order")?
+        .push(
+            json!({ "name": "document", "stable_id": 90, "label": "Document",
+                      "help": "A test file", "type": { "kind": "file" }, "pii": false }),
+        );
+    Ok(())
+}
+
 /// [`shop`] signed, with the breached list `file` (docs/decisions.md 7.9): not yet verified, so
 /// the caller decides when [`Auth::verify_breached`] runs.
 pub async fn shop_breached(file: zn_auth::BreachedFile) -> Result<(Server, Auth<Principals>)> {
@@ -663,4 +750,39 @@ fn writable_number(order: &mut Json) -> Result {
         .ok_or("no constraints")?
         .push(rule);
     Ok(())
+}
+
+// ── gapless numbering | docs/decisions.md 7.17 ──
+
+/// A patch numbering the order's `number` as the sales example declares it, for the tests that
+/// number orders; every other test keeps it the plain field [`writable_number`] makes it.
+///
+/// # Errors
+/// The sales manifest has no order.
+pub fn numbered_number(sales: &mut Json) -> Result {
+    let order = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .ok_or("no sales:order")?;
+    for f in order["fields"].as_array_mut().ok_or("no fields")? {
+        if f["name"] == "number" {
+            f["readonly"] = json!(true);
+            f["sequence"] = json!({
+                "kind": "gapless", "format": "ORD-{yy}{month}-{n:4}", "reset": "month",
+                "scope": ["company"], "date": "quoted_on",
+                "assign": { "when": { "state": ["confirmed"] } }, "start": 1,
+            });
+        }
+    }
+    order["constraints"]
+        .as_array_mut()
+        .ok_or("no constraints")?
+        .retain(|c| c["name"] != "number_unique");
+    Ok(())
+}
+
+/// [`shop_with`] with the sales manifest changed by `patch`, too (Ticket #472: a spinning schedule).
+pub async fn shop_logic(config: PoolConfig, patch: Patch<'_>) -> Result<Server> {
+    let (s, _) = shop_pooled(false, config, None, patch, zn_auth::BreachedFile::Off).await?;
+    Ok(s)
 }

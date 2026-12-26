@@ -4,7 +4,7 @@
 use super::{JOB_TABLE, SCHEDULE_TABLE, STATES};
 use crate::IdentError;
 use crate::ddl::{
-    AppRole, Check, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, Identity, Index,
+    AppRole, Check, Column, ColumnType, Compare, CreateTable, DdlOp, DefaultExpr, Identity, Index,
     IndexFilter, Literal, NamedCheck, PartialIndex, PrimaryKey, SqlText, TENANT_COLUMN,
     TableColumn,
 };
@@ -103,6 +103,8 @@ fn job(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
         unique: true,
         desc_nulls_last: Vec::new(),
     };
+    // Released with `jobs-0001-queue`, so built still; `jobs-0009-drop-state-ix` drops it (#595,
+    // [`state_index_drop`]).
     let due = Index {
         name: object(t, "state", "ix")?,
         table: id(t)?,
@@ -224,4 +226,145 @@ pub fn purge_index() -> Result<Vec<DdlOp>, IdentError> {
             values: finished,
         },
     })])
+}
+
+// ── the running jobs by kind and by attempt | lease kinds (#598) ──
+
+/// `state = 'running' AND attempts <compare> max_attempts`.
+fn running(compare: Compare) -> Result<IndexFilter, IdentError> {
+    let running = SqlText::new(STATES[1])
+        .map(Literal::Text)
+        // Only a NUL makes a text unrenderable.
+        .ok_or(IdentError::InvalidChar('\0'))?;
+    Ok(IndexFilter::EqualsAndCompare {
+        column: id("state")?,
+        value: running,
+        left: id("attempts")?,
+        compare,
+        right: id("max_attempts")?,
+    })
+}
+
+/// The ops of `jobs-0004-lease-kinds` (#598), two partial indexes built concurrently that split the
+/// running jobs by their attempts, so no branch of the lease walks rows it never takes:
+/// - `zn_job__kind_lease__ix (tenant_id, kind, lease_until) WHERE state = 'running' AND attempts <
+///   max_attempts`: the lease's expired branch per kind (a backlog of expired jobs of kinds the worker
+///   does not run is never read), the walk of the kinds of running jobs with attempts left, and the
+///   burial of those of a kind no worker ran within the grace;
+/// - `zn_job__last_attempt__ix (tenant_id, lease_until) WHERE state = 'running' AND attempts >=
+///   max_attempts`: the burial of the jobs whose lease ran out on their last attempt, which no longer
+///   walks the running jobs with attempts left before them.
+///
+/// A row enters the second only when it is leased for its last attempt, so a lease writes one index
+/// entry more than before (the first), measured in docs/decisions.md 2.3 "Leases".
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn lease_kind_indexes() -> Result<Vec<DdlOp>, IdentError> {
+    let t = JOB_TABLE;
+    let index = |subject: &str, columns: &[&str]| -> Result<Index, IdentError> {
+        Ok(Index {
+            name: object(t, subject, "ix")?,
+            table: id(t)?,
+            columns: columns.iter().map(|c| id(c)).collect::<Result<_, _>>()?,
+            unique: false,
+            desc_nulls_last: Vec::new(),
+        })
+    };
+    Ok(vec![
+        DdlOp::CreatePartialIndex(PartialIndex {
+            index: index("kind_lease", &[TENANT_COLUMN, "kind", "lease_until"])?,
+            filter: running(Compare::Less)?,
+        }),
+        DdlOp::CreatePartialIndex(PartialIndex {
+            index: index("last_attempt", &[TENANT_COLUMN, "lease_until"])?,
+            filter: running(Compare::AtLeast)?,
+        }),
+    ])
+}
+
+// ── the dead jobs by kind | requeue of a dead job (#660) ──
+
+/// The ops of `jobs-0007-dead-kind` (#660), one partial index built concurrently:
+/// `zn_job__dead_kind__ix (tenant_id, kind, id) WHERE state = 'dead'`, which a requeue by kind reads
+/// in keyset pages by id ([`super::PICK_BY_KIND`]), so a page reads in proportion to the page, never
+/// the kind's other dead rows or another kind's. Without it a page read the purge's index and sorted
+/// the ties of one burial's `finished_at`. A death writes one index entry more.
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn dead_kind_index() -> Result<Vec<DdlOp>, IdentError> {
+    let t = JOB_TABLE;
+    let dead = SqlText::new(STATES[3])
+        .map(Literal::Text)
+        // Only a NUL makes a text unrenderable.
+        .ok_or(IdentError::InvalidChar('\0'))?;
+    Ok(vec![DdlOp::CreatePartialIndex(PartialIndex {
+        index: Index {
+            name: object(t, "dead_kind", "ix")?,
+            table: id(t)?,
+            columns: vec![id(TENANT_COLUMN)?, id("kind")?, id("id")?],
+            unique: false,
+            desc_nulls_last: Vec::new(),
+        },
+        filter: IndexFilter::Equals {
+            column: id("state")?,
+            value: dead,
+        },
+    })])
+}
+
+// ── the running jobs by kind | the busy and firing probes (#717) ──
+
+/// The ops of `jobs-0008-running-kind` (#717), one partial index built concurrently:
+/// `zn_job__running_kind__ix (tenant_id, kind) WHERE state = 'running'`, which the running branch of
+/// the busy check ([`super::BUSY_KINDS`]) and of a tick's firings ([`super::FIRINGS`]) probe with
+/// `LIMIT 1`. Neither `zn_job__kind_lease__ix` (running jobs with attempts left only) nor
+/// `zn_job__running__ix` (by `lease_until`, not kind) answers that probe, so a kind with no running
+/// job walked every running row of the tenant, or the whole table (measured 122 to 161 ms, a
+/// sequential scan of 1.01M rows, beside 90,000 running jobs; 0.7 ms and 2 buffers with this index).
+/// A lease writes one index entry more.
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn running_kind_index() -> Result<Vec<DdlOp>, IdentError> {
+    let t = JOB_TABLE;
+    let running = SqlText::new(STATES[1])
+        .map(Literal::Text)
+        // Only a NUL makes a text unrenderable.
+        .ok_or(IdentError::InvalidChar('\0'))?;
+    Ok(vec![DdlOp::CreatePartialIndex(PartialIndex {
+        index: Index {
+            name: object(t, "running_kind", "ix")?,
+            table: id(t)?,
+            columns: vec![id(TENANT_COLUMN)?, id("kind")?],
+            unique: false,
+            desc_nulls_last: Vec::new(),
+        },
+        filter: IndexFilter::Equals {
+            column: id("state")?,
+            value: running,
+        },
+    })])
+}
+
+// ── the state index leaves | drop the state index (#595) ──
+
+/// The ops of `jobs-0009-drop-state-ix` (#595), the contract that ends `zn_job__state__ix
+/// (tenant_id, state, run_at)` of `jobs-0001-queue`, dropped concurrently (`IF EXISTS`, so a second
+/// run and a fresh install, where `jobs-0001-queue` still builds it on the empty table, end alike).
+/// No statement reads it: each state's readers have their own partial index (the ready ones
+/// `zn_job__kind_ready__ix` and `zn_job__ready__ix`, the running ones `zn_job__running_kind__ix`,
+/// `zn_job__kind_lease__ix`, `zn_job__last_attempt__ix` and `zn_job__running__ix`, the finished ones
+/// `zn_job__finished__ix` and `zn_job__dead_kind__ix`), and the rest probe the primary key
+/// (`tests/queue_plans.rs` proves each plan with the index still in place). It held every row and
+/// every state change wrote an entry into it: 45 to 51 MB at 1M jobs, scanned 10 times against
+/// 10,236 on the running index (the reviews of 2026-12-24 and 2026-12-25b).
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn state_index_drop() -> Result<Vec<DdlOp>, IdentError> {
+    Ok(vec![DdlOp::DropIndex {
+        name: object(JOB_TABLE, "state", "ix")?,
+    }])
 }

@@ -15,6 +15,11 @@ mod principal;
 mod privacy;
 mod schedules;
 mod security;
+mod template;
+// Appended: gapless numbering (docs/decisions.md 7.17).
+mod sequence;
+// Appended: views and what each model offers (docs/decisions.md 4.2 part 11).
+mod views;
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,12 +29,14 @@ use zn_sql::Ident;
 pub(crate) use build::build;
 pub use graph::install_set;
 pub use privacy::{Edge, Erasure, Fate};
+pub use views::{Offer, Offered, View};
 
 use crate::check::Finding;
 use crate::filter::Filter;
 use crate::manifest::{
     Accept, Ai, Capabilities, Compute, Constraint, FieldKind, Logic, MailFrom, MailRecords,
-    Manifest, OrderTerm, Records, Replies, Retention, RuleOps, Sequence, Stream, Subject,
+    Manifest, OrderTerm, Records, Replies, ReportRecords, Retention, RuleOps, Sequence, Stream,
+    Subject,
 };
 use crate::physical::{Catalog, FieldKey, ModelKey};
 
@@ -298,6 +305,12 @@ pub struct Mail {
     pub expires_s: Option<u32>,
     pub timeline: bool,
     pub ai: Ai,
+    /// Roles that may save a tenant's override, besides account-wide administrators.
+    pub customize: Vec<RoleRef>,
+    /// The body, its stylesheet and its hand-written text part (docs/decisions.md 7.24).
+    pub html: String,
+    pub css: String,
+    pub text: Option<String>,
     pub origin: Origin,
 }
 
@@ -319,6 +332,41 @@ pub struct Mailbox {
     pub acknowledge: Option<String>,
     /// The fields of `model` its functions may set.
     pub writes: Vec<String>,
+    pub origin: Origin,
+}
+
+/// A report a module prints (manifest `reports`), its model and roles resolved. Its paths, layout and
+/// file name are checked by `check::templates` (docs/decisions.md 7.24).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// `<module>:<name>`.
+    pub id: String,
+    pub label: String,
+    pub help: String,
+    pub model: ModelRef,
+    /// Any one of them may print it (implied roles count).
+    pub roles: Vec<RoleRef>,
+    pub records: ReportRecords,
+    pub language: Option<String>,
+    pub filename: Option<String>,
+    /// Exported function of the declaring module's logic bundle.
+    pub data: Option<String>,
+    pub reads: Vec<String>,
+    /// Roles that may save a tenant's override, besides account-wide administrators.
+    pub customize: Vec<RoleRef>,
+    pub ai: Ai,
+    pub layout: String,
+    pub assets: Vec<String>,
+    pub origin: Origin,
+}
+
+/// A partial or a patch of templates (manifest `partials`, `patches`): its id and its source, parsed
+/// and checked by `check::templates`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateFile {
+    /// `<module>:<name>`.
+    pub id: String,
+    pub source: String,
     pub origin: Origin,
 }
 
@@ -354,6 +402,15 @@ pub struct Registry {
     mail_index: HashMap<String, usize>,
     mailboxes: Vec<Mailbox>,
     privacy: privacy::Privacy,
+    reports: Vec<Report>,
+    report_index: HashMap<String, usize>,
+    partials: Vec<TemplateFile>,
+    template_patches: Vec<TemplateFile>,
+    views: Vec<View>,
+    view_index: HashMap<String, usize>,
+    view_types: crate::view_types::ViewTypes,
+    /// What each model offers, by [`ModelRef`].
+    offered: Vec<Offered>,
 }
 
 impl Registry {
@@ -444,7 +501,7 @@ impl Registry {
         RoleSet(set)
     }
 
-    /// Warnings found while loading (empty for a registry built by [`build`] inside `zn check`).
+    /// Warnings found while loading (empty for the registry `zn check` builds).
     #[must_use]
     pub fn warnings(&self) -> &[Finding] {
         &self.warnings
@@ -530,6 +587,32 @@ impl Registry {
     #[must_use]
     pub fn anonymisable(&self, model: ModelRef) -> bool {
         self.privacy.anonymisable.contains(&model)
+    }
+
+    // ── Templates (docs/decisions.md 7.24) ──
+
+    /// Every report, in install order of the declaring modules.
+    #[must_use]
+    pub fn reports(&self) -> &[Report] {
+        &self.reports
+    }
+
+    /// The report `<module>:<name>`.
+    #[must_use]
+    pub fn report(&self, id: &str) -> Option<&Report> {
+        self.report_index.get(id).and_then(|&i| self.reports.get(i))
+    }
+
+    /// Every template partial, in install order of the declaring modules.
+    #[must_use]
+    pub fn partials(&self) -> &[TemplateFile] {
+        &self.partials
+    }
+
+    /// Every patch of a template, in install order of the declaring modules (the order they apply).
+    #[must_use]
+    pub fn template_patches(&self) -> &[TemplateFile] {
+        &self.template_patches
     }
 }
 
@@ -648,6 +731,11 @@ impl Model {
     /// The record rules, to break one in a unit test.
     pub(crate) fn rules_mut(&mut self) -> &mut Vec<Rule> {
         &mut self.rules
+    }
+
+    /// The fields, to flag one in a unit test.
+    pub(crate) fn fields_mut(&mut self) -> &mut [Field] {
+        &mut self.fields
     }
 }
 

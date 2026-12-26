@@ -379,8 +379,8 @@ async fn at_shutdown_running_jobs_finish_within_the_grace_then_are_released() ->
         if finished {
             assert_eq!(state, "done", "finished within the grace");
         } else {
-            // Cut after the grace and released at once, not left to its lease (20 s).
-            assert_eq!(state, "ready", "cut and released");
+            // Cut after the grace and given back at once, not left to its lease (20 s).
+            assert_eq!(state, "ready", "cut and given back");
             assert!(
                 began.elapsed() < Duration::from_secs(3),
                 "{:?}",

@@ -21,3 +21,10 @@ __pycache__/
 # Private sibling folders: the research repo and the owner's design work are not part of this repository
 /notes/
 /design/
+
+# Temporary files a stopped zn-build or zn-types left (packages/sdk/src/outputs.ts); the next build removes them
+.manifest.json.*.tmp
+.logic.js.*.tmp
+.generators.json.*.tmp
+.schema.lock.json.*.tmp
+.models.d.ts.*.tmp

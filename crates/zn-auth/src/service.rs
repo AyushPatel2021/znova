@@ -4,6 +4,8 @@
 
 mod login;
 
+pub use login::SignInStats;
+
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -104,6 +106,13 @@ struct Inner<S: PrincipalSource> {
     breached: Breached,
     /// The sign-in lookups' last logged state, so a failing list warns once, not per sign-in.
     sign_in_lookups: LookupState,
+    /// Failed sign-ins answered `ZN-A501` whose count could not be written ([`login`]).
+    uncounted: login::Uncounted,
+    /// Compare-and-swap rounds of a failure count; a test sets 0 to force `ZN-A515`.
+    #[cfg(test)]
+    cas_tries: std::sync::atomic::AtomicUsize,
+    /// Password sets per signed-in user ([`crate::actors`]).
+    actors: crate::actors::Actors,
 }
 
 /// Whose allowance a session lookup spends when it finds no session.
@@ -160,6 +169,8 @@ impl<S: PrincipalSource> Auth<S> {
             },
         });
         let lookups = Lookups::new(config.unknown_per_network, config.unknown_networks);
+        let actors =
+            crate::actors::Actors::new(config.password_sets_per_actor, config.password_set_actors);
         Ok(Self {
             inner: Arc::new(Inner {
                 db,
@@ -172,6 +183,10 @@ impl<S: PrincipalSource> Auth<S> {
                 lookups,
                 breached,
                 sign_in_lookups: LookupState::default(),
+                uncounted: login::Uncounted::default(),
+                #[cfg(test)]
+                cas_tries: std::sync::atomic::AtomicUsize::new(store::CAS_TRIES),
+                actors,
             }),
         })
     }
@@ -304,15 +319,27 @@ impl<S: PrincipalSource> Auth<S> {
             .map(drop)
     }
 
-    /// Ends every session of `user` by bumping the auth epoch; `false` when the user has no
-    /// credential.
+    /// Ends every session of `user` by bumping the auth epoch, with its `session.revoke` audit
+    /// record by `by` in the same commit (decisions 7.7; its detail's `keys` is `false`, as this
+    /// ends sessions only); `false`, with nothing written, when the user has no credential.
+    /// `by.host` is not used.
     ///
     /// # Errors
-    /// `ZN-A512`, `ZN-A514`.
-    pub async fn revoke_sessions(&self, tenant: TenantId, user: i64) -> Result<bool, AuthError> {
+    /// `ZN-A512`, `ZN-A514`; `ZN-A562` a record body refused (a user below 1, a model that is no
+    /// framework name) and `ZN-A563` one over the body limit, both before anything is sent;
+    /// `ZN-A561`, `ZN-A564` the append refused (the transaction rolled back).
+    pub async fn revoke_sessions(
+        &self,
+        tenant: TenantId,
+        user: i64,
+        by: &SetBy<'_>,
+    ) -> Result<bool, AuthError> {
         let i = &*self.inner;
+        let record = Body::session_revoke(by.actor, by.via.clone(), by.model, user, false)
+            .and_then(|body| audit::append(tenant, &body, i.config.audit_body))
+            .map_err(AuthError::Audit)?;
         let now = time::micros(SystemTime::now());
-        let revoked = store::revoke_sessions(&i.db, &i.names, tenant, user, now).await;
+        let revoked = store::revoke_sessions(&i.db, &i.names, tenant, user, now, record).await;
         i.cache.forget_user(tenant, user, now);
         revoked
     }
@@ -781,8 +808,9 @@ impl<S: PrincipalSource> Auth<S> {
         self.set_as(tenant, user, login, password, by, how).await
     }
 
-    /// Every password set: the strength rules with the login and `by.host` as context words, the
-    /// audit records for either way the write can go (a refused one sends nothing), the credential
+    /// Every password set: a signed-in actor's allowance (`ZN-A504` past it, [`crate::actors`]), the
+    /// strength rules with the login and `by.host` as context words, the audit records for either
+    /// way the write can go (a refused one sends nothing), the credential
     /// read (an own set that may not land stops here), the breached list, the hash, then the write
     /// for `how.setter` with its record.
     async fn set_as(
@@ -797,6 +825,12 @@ impl<S: PrincipalSource> Auth<S> {
         let i = &*self.inner;
         if let Some(why) = mismatch(how.setter, by.actor, user) {
             return Err(AuthError::Audit(AuditError::Body(why.to_owned())));
+        }
+        // The actor's sets first, before any check, read or hash, whoever the target is.
+        if let Some(actor) = by.actor {
+            i.actors
+                .take(tenant, actor, std::time::Instant::now())
+                .map_err(|retry_after| AuthError::TooManySets { retry_after })?;
         }
         let login = normalize_login(login)?;
         let context = password::Context {
@@ -839,6 +873,12 @@ impl<S: PrincipalSource> Auth<S> {
             i.cache.forget_user(tenant, user, now);
         }
         set
+    }
+
+    /// Password sets refused past the actor's allowance since start (rule 20, [`crate::actors`]).
+    #[must_use]
+    pub fn password_set_stats(&self) -> crate::PasswordSetStats {
+        self.inner.actors.stats()
     }
 }
 

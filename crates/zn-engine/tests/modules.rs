@@ -16,7 +16,7 @@ use serde_json::Value;
 use zn_engine::check::{Severity, check};
 use zn_engine::manifest::{LOGIC_FILE, Manifest};
 use zn_engine::physical::Catalog;
-use zn_engine::registry::{Operation, Registry};
+use zn_engine::registry::{Operation, Registry, Storage};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -458,4 +458,45 @@ fn a_role_run_tests_every_company_against_the_company_table() {
         )
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(common::show(&locked), "TRUE");
+}
+
+// ── The principal's links are written only through the principal model | decisions 7.9 ──
+
+/// The account gate (decisions 7.9 "Account administration") guards a user's roles and companies
+/// through writes to the principal model. That holds only while no other field shares their link
+/// tables; this fails the day one does, across every module shipped, so the gate is extended first.
+#[test]
+fn only_the_principal_model_writes_the_principals_link_tables() {
+    let reg = Registry::load(&in_dependency_order(&modules()), &Catalog::default())
+        .unwrap_or_else(|f| panic!("{f:#?}"));
+    let principal = reg.principal().unwrap_or_else(|| panic!("no principal"));
+    let user = reg
+        .get(principal.model)
+        .unwrap_or_else(|| panic!("no principal model"));
+    let guarded: Vec<_> = [&principal.roles, &principal.companies]
+        .into_iter()
+        .map(|name| match user.field(name).map(|f| &f.storage) {
+            Some(Storage::Link(table)) => table.clone(),
+            other => panic!("{name} is not a link field: {other:?}"),
+        })
+        .collect();
+    let mut seen = BTreeMap::new();
+    for model in reg.models() {
+        for field in model.fields() {
+            let Storage::Link(table) = &field.storage else {
+                continue;
+            };
+            let at = format!("{}.{}", model.id, field.name);
+            if let Some(first) = seen.insert(table.clone(), at.clone()) {
+                panic!("{first} and {at} share the link table {table}");
+            }
+            if guarded.contains(table) {
+                assert_eq!(
+                    model.handle(),
+                    principal.model,
+                    "{at} writes a principal link table"
+                );
+            }
+        }
+    }
 }

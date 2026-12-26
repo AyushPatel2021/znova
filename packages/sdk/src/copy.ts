@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { CODES, DefinitionError } from "./errors.ts";
+import { isTemporary } from "./outputs.ts";
 import { COPY_BYTES, wholeSetting } from "./settings.ts";
 
 /** Folders that are never definitions: dependencies and build output. */
@@ -21,9 +22,12 @@ export const SKIPPED = new Set(["node_modules", "dist", ".git"]);
  */
 export const SHIPPED_DATA = new Set(["data", "demo"]);
 
-/** Whether `name`, found at `at` ("" is the top of the module folder), is left out of the copy and its hash. */
+/**
+ * Whether `name`, found at `at` ("" is the top of the module folder), is left out of the copy and its hash: a
+ * temporary lockfile a stopped build left at the top (`outputs.ts`) is not a definition either.
+ */
 export function leftOut(name: string, at: string): boolean {
-  return SKIPPED.has(name) || (at === "" && SHIPPED_DATA.has(name));
+  return SKIPPED.has(name) || (at === "" && (SHIPPED_DATA.has(name) || isTemporary(name)));
 }
 
 /**

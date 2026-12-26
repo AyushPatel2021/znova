@@ -108,6 +108,7 @@ fn plan(
         app_role: role,
         path_indexes: Some(&BTreeSet::new()),
         older_files: false,
+        numbered_held: true,
     })?)
 }
 

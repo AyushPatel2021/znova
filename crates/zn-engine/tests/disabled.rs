@@ -211,3 +211,69 @@ fn a_disabled_target_never_loads() {
     let found = Registry::load(&manifests, &Catalog::default()).expect_err("refused");
     assert!(found.iter().any(|f| f.code == code::DISABLED_MODEL));
 }
+
+/// A disabled view (`views/<name>.vue`, docs/decisions.md 4.2 part 11.3) is an entry the build
+/// accepts and writes no view for, so a manifest that still holds the view's id is `ZN-E185` at the
+/// view; a view entry of another form is `ZN-E185` at the entry.
+#[test]
+fn a_disabled_view_is_listed_and_never_in_views() {
+    let entries = |m: Vec<Json>| -> Vec<String> {
+        codes(&run(m))
+            .into_iter()
+            .filter(|(c, _, _)| *c == code::DISABLED_ENTRY)
+            .map(|(_, module, pointer)| format!("{module}{pointer}"))
+            .collect()
+    };
+    let generated = format!("a{}_search", "b".repeat(62));
+    let mut listed = all_json();
+    listed[SALES]["module"]["disabled"] =
+        json!([format!("views/{generated}.vue"), "views/order_board.vue"]);
+    assert_eq!(entries(listed.clone()), Vec::<String>::new());
+    listed[SALES]["views"] = json!([
+        {"id": "sales:order_board", "kind": "board", "model": "sales:order"},
+        {"id": "sales:order_list", "kind": "list", "model": "sales:order"}
+    ]);
+    assert_eq!(entries(listed), ["sales/views/0"]);
+    let mut malformed = all_json();
+    malformed[SALES]["module"]["disabled"] = json!([
+        format!("views/{}.vue", "b".repeat(64)),
+        "views/Board.vue",
+        "views/board.ts",
+        "views/nested/board.vue"
+    ]);
+    assert_eq!(
+        entries(malformed),
+        [
+            "sales/module/disabled/0",
+            "sales/module/disabled/1",
+            "sales/module/disabled/2",
+            "sales/module/disabled/3"
+        ]
+    );
+}
+
+/// A disabled patch file (`views/<name>.vue` whose root is `<patch>`, docs/decisions.md 4.4 part 1)
+/// is listed as a disabled view is and writes no entry, so a manifest that still holds the patch's
+/// id is `ZN-E185` at the patch.
+#[test]
+fn a_disabled_patch_file_is_listed_and_never_in_view_patches() {
+    let entries = |m: Vec<Json>| -> Vec<String> {
+        codes(&run(m))
+            .into_iter()
+            .filter(|(c, _, _)| *c == code::DISABLED_ENTRY)
+            .map(|(_, module, pointer)| format!("{module}{pointer}"))
+            .collect()
+    };
+    let mut listed = all_json();
+    listed[SALES]["module"]["disabled"] = json!(["views/order_form_more.vue"]);
+    assert_eq!(entries(listed.clone()), Vec::<String>::new());
+    let patch = |id: &str| {
+        json!({"id": id, "view": "sales:order_form", "line": 1,
+               "ops": [{"op": "remove", "target": "customer", "line": 2}]})
+    };
+    listed[SALES]["view_patches"] = json!([
+        patch("sales:order_form_less"),
+        patch("sales:order_form_more")
+    ]);
+    assert_eq!(entries(listed), ["sales/view_patches/1"]);
+}

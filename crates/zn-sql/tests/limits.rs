@@ -454,6 +454,7 @@ async fn an_opening_raises_a_bound_for_one_transaction_only() -> Result {
     let raised = Opening {
         statement: Some(Duration::from_secs(2)),
         lock: Some(Duration::from_millis(300)),
+        ..Opening::default()
     };
     let tx = db.begin_with(TenantId(1), raised).await?;
     assert_eq!(tx.select(&half).await?.len(), 1);

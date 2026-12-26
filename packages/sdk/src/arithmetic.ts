@@ -25,8 +25,8 @@
 // MAX_HINT_DEPTH deep. The parser's answer is checked entry by entry (`readHint`): anything malformed is
 // no hint, never a failed build.
 
-import type { Node } from "typescript/unstable/ast";
-import { NodeFlags, SyntaxKind } from "typescript/unstable/ast";
+import type { Node } from "typescript/ast";
+import { NodeFlags, SyntaxKind } from "typescript/ast";
 import {
   isArrayLiteralExpression,
   isArrowFunction,
@@ -46,7 +46,7 @@ import {
   isReturnStatement,
   isStringLiteral,
   isVariableStatement,
-} from "typescript/unstable/ast/is";
+} from "typescript/ast/is";
 
 import { type BuildWarning, CODES, MODEL_ID, SNAKE } from "./errors.ts";
 import { FORMULA_METHODS, type FormulaJson, formulaPaths, MAX_FORMULA_SCALE, recordFormulaSource, ROUNDINGS } from "./formula.ts";

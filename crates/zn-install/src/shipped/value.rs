@@ -1,6 +1,7 @@
-//! Shipped values (`docs/structure.md` section 3): the record API's create encoding read into stored
-//! values, checked like an API write and like `modules/data_check.ts` (decimals as strings, ISO dates,
-//! ISO date-times with an offset, enum keys, safe integers), and `$key` references.
+//! Shipped values (`docs/structure.md` section 3): the record API's create encoding read into
+//! stored values, checked like an API write and like zn-build's data check
+//! (`packages/sdk/src/data-check.ts`; decimals as strings, ISO dates, ISO date-times with an
+//! offset, enum keys, safe integers), and `$key` references.
 
 use serde_json::Value as Json;
 use zn_engine::manifest::FieldKind;

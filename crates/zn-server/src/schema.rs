@@ -221,6 +221,7 @@ mod tests {
                 phase: ReleasePhase::Expanded,
                 plan_sha256: String::new(),
                 state: state.to_json().unwrap_or_else(|e| panic!("{e}")),
+                numbered_indexes: true,
             }]
         });
         SchemaVersion {

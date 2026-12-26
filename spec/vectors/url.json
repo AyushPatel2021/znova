@@ -1,0 +1,143 @@
+{
+  "description": "Static URL cases of a link in both modes of zn_template::url (docs/decisions.md 7.24 part 6 and 4.4 part 5): mail (templates and reports: absolute only, cid allowed) and app (views: relative allowed, no backslash anywhere, https, http, mailto and tel). Each case is ok or refused in each mode. Runners: zn_template::url's tests (the app mode lands with views PR 2), the SDK's copy (PR 3) and later the client's run-time safeUrl.",
+  "cases": [
+    {
+      "value": "https://example.com/a",
+      "mail": "ok",
+      "app": "ok",
+      "why": "an https link"
+    },
+    {
+      "value": "http://example.com",
+      "mail": "ok",
+      "app": "ok",
+      "why": "an http link"
+    },
+    {
+      "value": "mailto:a@example.com",
+      "mail": "ok",
+      "app": "ok",
+      "why": "a mail address"
+    },
+    {
+      "value": "tel:+15550100",
+      "mail": "ok",
+      "app": "ok",
+      "why": "a phone number"
+    },
+    {
+      "value": "cid:logo",
+      "mail": "ok",
+      "app": "refused",
+      "why": "an inline mail part has no meaning in the app"
+    },
+    {
+      "value": "/orders/1",
+      "mail": "refused",
+      "app": "ok",
+      "why": "a relative link: no base address in a mail, the app's own origin in the app"
+    },
+    {
+      "value": "orders?page=2",
+      "mail": "refused",
+      "app": "ok",
+      "why": "a relative path"
+    },
+    {
+      "value": "#top",
+      "mail": "refused",
+      "app": "ok",
+      "why": "a fragment"
+    },
+    {
+      "value": "//evil.example/a",
+      "mail": "refused",
+      "app": "refused",
+      "why": "a protocol-relative link is refused"
+    },
+    {
+      "value": "/\\evil.example",
+      "mail": "refused",
+      "app": "refused",
+      "why": "a backslash is refused anywhere"
+    },
+    {
+      "value": "\\\\evil.example",
+      "mail": "refused",
+      "app": "refused",
+      "why": "a backslash is refused anywhere"
+    },
+    {
+      "value": "javascript:alert(1)",
+      "mail": "refused",
+      "app": "refused",
+      "why": "a script"
+    },
+    {
+      "value": "JaVaScRiPt:alert(1)",
+      "mail": "refused",
+      "app": "refused",
+      "why": "a scheme is compared without case"
+    },
+    {
+      "value": "java\tscript:alert(1)",
+      "mail": "refused",
+      "app": "refused",
+      "why": "a tab inside is removed before the scheme is read"
+    },
+    {
+      "value": "java\nscript:alert(1)",
+      "mail": "refused",
+      "app": "refused",
+      "why": "a line break inside is removed before the scheme is read"
+    },
+    {
+      "value": " \u0001javascript:alert(1)",
+      "mail": "refused",
+      "app": "refused",
+      "why": "leading white space and controls are stripped"
+    },
+    {
+      "value": "data:text/html,<b>x</b>",
+      "mail": "refused",
+      "app": "refused",
+      "why": "data URLs"
+    },
+    {
+      "value": "vbscript:msgbox(1)",
+      "mail": "refused",
+      "app": "refused",
+      "why": "another script scheme"
+    },
+    {
+      "value": "ftp://example.com",
+      "mail": "refused",
+      "app": "refused",
+      "why": "a scheme outside the allowlist"
+    },
+    {
+      "value": "https://exa\u0000mple.com",
+      "mail": "refused",
+      "app": "refused",
+      "why": "a control character left inside"
+    },
+    {
+      "value": "",
+      "mail": "refused",
+      "app": "refused",
+      "why": "an empty link"
+    },
+    {
+      "value": "   ",
+      "mail": "refused",
+      "app": "refused",
+      "why": "a blank link"
+    },
+    {
+      "value": "https:",
+      "mail": "refused",
+      "app": "refused",
+      "why": "nothing after the scheme"
+    }
+  ]
+}

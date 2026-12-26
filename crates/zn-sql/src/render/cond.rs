@@ -117,7 +117,7 @@ fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
             w.push(if *negated { " <> ALL(" } else { " = ANY(" });
             // `fold` turned an empty list into a constant, so a kind exists.
             let cast = kind.map_or("text", |k| k.cast());
-            w.bound(Value::Text(array_text(values)), cast, "[])");
+            w.array(Value::Text(array_text(values)), cast, ")");
         }
         Cond::IsNull { col, negated } => {
             w.col(col)?;
@@ -281,7 +281,7 @@ fn row_in(w: &mut Writer, cols: &[Col], rows: &[Vec<Value>]) -> Result<(), Rende
             w.push(", ");
         }
         let cast = kind.map_or("text", |k| k.cast());
-        w.bound(Value::Text(array_text(column)), cast, "[]");
+        w.array(Value::Text(array_text(column)), cast, "");
     }
     w.push("))");
     Ok(())

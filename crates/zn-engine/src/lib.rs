@@ -10,3 +10,5 @@ pub mod manifest;
 pub mod paths;
 pub mod physical;
 pub mod registry;
+// Appended: the view types registry (docs/decisions.md 4.2 part 11.4).
+pub mod view_types;

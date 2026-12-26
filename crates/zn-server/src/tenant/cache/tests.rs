@@ -850,3 +850,36 @@ fn a_lookup_sent_before_an_expiry_and_stored_after_it_keeps_no_fresh_answer() {
     );
     assert_eq!(cache.peek("new.example", Instant::now()), Peek::Fresh(None));
 }
+
+#[test]
+fn the_host_is_cached_before_the_turn_is_released() {
+    let cache = TenantCache::new(Duration::from_secs(30));
+    let (asked, waiting) = std::sync::mpsc::channel();
+    let (answer, answered) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let cache = &cache;
+        let resolving = scope.spawn(move || {
+            runtime().block_on(cache.resolve("a", None, async move || {
+                let _ = asked.send(());
+                let _ = answered.recv();
+                Ok::<_, ()>(Some(TenantId(1)))
+            }))
+        });
+        assert!(waiting.recv().is_ok());
+        let turn = {
+            let pending = cache.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(turn) = pending.get("a") else {
+                panic!("no turn");
+            };
+            Arc::clone(turn)
+        };
+        // Holds the host's shard, so storing the answer waits.
+        let shard = cache.shard("a");
+        assert!(answer.send(()).is_ok());
+        // Time for the lookup to reach the store; a correct cache holds the turn however long.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(turn.answer.try_lock().is_err(), "released before the store");
+        drop(shard);
+        assert!(matches!(resolving.join(), Ok(Ok(Some(TenantId(1))))));
+    });
+}

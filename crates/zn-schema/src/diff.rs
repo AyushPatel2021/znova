@@ -4,14 +4,17 @@
 use std::collections::BTreeSet;
 use std::mem::discriminant;
 
-use zn_engine::manifest::{Field, FieldKind};
-use zn_engine::physical::{ObjectKind, file_column, is_file_reference, object_name};
+use zn_engine::manifest::{Assign, Field, FieldKind, Sequence};
+use zn_engine::physical::{
+    FieldKey, ModelKey, ObjectKind, file_column, is_file_reference, object_name,
+};
 use zn_sql::Ident;
 use zn_sql::ddl::{Column, ColumnType, CommentOn, DdlOp, DefaultExpr};
 
 use crate::code;
 use crate::column::{Storage, default_literal, storage};
 use crate::field::{Site, column_type};
+use crate::inventory::Inventory;
 use crate::plan::{CatalogChange, Stage};
 use crate::planner::Planner;
 
@@ -24,6 +27,7 @@ impl Planner<'_> {
                 to: new.name.clone(),
             });
         }
+        self.sequence_changed(site, old, new);
         let (was, now) = (storage(old), storage(new));
         let same_target = match (&was, &now) {
             (Storage::Link { target: a }, Storage::Link { target: b }) => self.same_model(a, b),
@@ -342,5 +346,84 @@ impl Planner<'_> {
             };
             self.comment(on, site.table, help, module, pointer, &site.subject);
         }
+    }
+}
+
+// ── gapless numbering | docs/decisions.md 7.17 ──
+impl Planner<'_> {
+    /// `ZN-H818` when an installed field gains or loses its sequence, or its sequence changes the
+    /// series its records draw from: `kind`, `scope`, `reset`, `date` or `assign`, its fields
+    /// compared by their stable keys (its format and `start` may change; a module that needs another
+    /// series retires the field for a new one).
+    fn sequence_changed(&mut self, site: &Site<'_>, old: &Field, new: &Field) {
+        let why = match (&old.sequence, &new.sequence) {
+            (None, None) => return,
+            (Some(_), None) => "removes its sequence",
+            (None, Some(_)) => "adds a sequence",
+            (Some(a), Some(b)) => {
+                // The scope, date and `when` fields by their stable keys: a rename keeps the
+                // series, another field under the old name does not.
+                let model = &site.key.model;
+                if a.kind == b.kind
+                    && a.reset == b.reset
+                    && series_fields(&self.old, model, a) == series_fields(&self.new, model, b)
+                {
+                    return;
+                }
+                "changes the kind, scope, reset, date or assignment of its sequence"
+            }
+        };
+        self.findings.push(code::error(
+            code::SEQUENCE_CHANGED,
+            site.module(),
+            &format!("{}/sequence", site.pointer),
+            format!("installed field {} {why}", site.subject),
+            Some("retire the field and number a new one; its records keep their numbers".into()),
+        ));
+    }
+}
+
+// ── A series' fields by their stable keys | docs/decisions.md 7.17 part 4 ──
+
+/// A field a sequence names, by its key on the model; a name no field of the model has stays its
+/// name (the check's finding), so it equals only the same missing name.
+type Named = Result<FieldKey, String>;
+
+/// The fields a series is made of, each by its key: the scope fields in order, the date field and
+/// the `when` fields (in key order) with their values.
+#[derive(Debug, PartialEq, Eq)]
+struct SeriesFields {
+    scope: Vec<Named>,
+    date: Option<Named>,
+    when: Option<Vec<(Named, Vec<String>)>>,
+}
+
+/// The [`SeriesFields`] of `seq` on `model` in `inventory`.
+fn series_fields(inventory: &Inventory<'_>, model: &ModelKey, seq: &Sequence) -> SeriesFields {
+    let key = |name: &str| -> Named {
+        inventory
+            .fields_of(model)
+            .find(|(_, e)| e.field.name == name)
+            .map_or_else(|| Err(name.to_owned()), |(k, _)| Ok(k.clone()))
+    };
+    let when = match &seq.assign {
+        Assign::Create => None,
+        Assign::When(map) => {
+            let mut fields: Vec<(Named, Vec<String>)> = map
+                .iter()
+                .map(|(name, values)| {
+                    let mut values = values.clone();
+                    values.sort_unstable();
+                    (key(name), values)
+                })
+                .collect();
+            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            Some(fields)
+        }
+    };
+    SeriesFields {
+        scope: seq.scope.iter().map(|n| key(n)).collect(),
+        date: seq.date.as_deref().map(key),
+        when,
     }
 }

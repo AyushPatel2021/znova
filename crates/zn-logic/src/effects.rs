@@ -16,7 +16,7 @@ use zn_engine::manifest::{Constraint, FieldKind, OnDelete};
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Model, ModelRef, Registry, Storage};
 use zn_runtime::{Call, Expect, LogicCode, LogicError, Output};
-use zn_sql::query::{Col, Cond, Select, TableRef, Update, Value};
+use zn_sql::query::{Col, Cond, Reach, ReachEdge, Select, TableRef, Update, Value};
 use zn_sql::{Ident, Tx};
 
 use crate::error::LogicFault;
@@ -27,6 +27,20 @@ use crate::values;
 
 /// Recomputes after which a write gives up: computes that keep changing each other never settle.
 const MAX_ROUNDS: usize = 256;
+
+/// `ZN_CASCADE_INLINE`'s default: the rows a delete's walk reads and notes per page.
+pub const REACH_PAGE: u32 = 10_000;
+
+/// The walks one delete makes before it gives up (`ZN-S333`): each walk after the first means
+/// another transaction attached a row below the delete, or moved one away, while its lock ran
+/// (docs/decisions.md 2.2 "Rows attached during a walk"). The next walk runs at once: every row
+/// the last one locked stays locked, so only a change inside the next lock statement's own
+/// milliseconds can unsettle it, and a pause would hold those locks longer for nothing.
+pub const WALK_TRIES: u32 = 3;
+
+/// `ZN_RECOMPUTE_PAGE`'s default: the due ids one settle page recomputes or checks
+/// (docs/decisions.md 2.2 "Settle pages").
+pub const RECOMPUTE_PAGE: u32 = 1_000;
 
 /// What happened to some rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +74,17 @@ pub struct Effects<'a> {
     /// The caller's params, for logic constraints.
     params: Json,
     dues: Dues<ModelRef>,
+    /// Rows a delete's walk reads and notes per page ([`Effects::reach_page`]).
+    reach_page: u32,
+    /// Whether a recompute's write refuses a computed reference newly pointing at a record a delete
+    /// job is deleting ([`Effects::frozen_refs`]).
+    frozen_refs: bool,
+    /// Due ids per settle page ([`Effects::recompute_page`]).
+    page: u32,
+    /// Which lane a settle page's halving counts under ([`Effects::halving`]).
+    halving: Halving,
+    /// Settle pages this write tried again at half their ids ([`Effects::halvings`]).
+    halvings: u64,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -170,6 +195,11 @@ impl<'a> Effects<'a> {
             runtime,
             params,
             dues: Dues::default(),
+            reach_page: REACH_PAGE,
+            frozen_refs: false,
+            page: RECOMPUTE_PAGE,
+            halving: Halving::Request,
+            halvings: 0,
         }
     }
 
@@ -215,75 +245,131 @@ impl<'a> Effects<'a> {
     /// delete with them (`on_delete: cascade`, recursively) and every reference it will empty
     /// (`set_null`). Call it before the delete: walking back needs the rows.
     ///
+    /// One statement reads every row reached, each once ([`zn_sql::query::Reach`]): a row two
+    /// paths reach is noted once and a cycle in the data ends. It runs behind a cursor of the
+    /// transaction, declared with its first page ([`Effects::reach_page`] rows) in one round trip;
+    /// a walk longer than a page is read and noted page by page, so no more than a page of the
+    /// walk's ids is held at a time and nothing is left out at any size (CLAUDE.md rules 17 and
+    /// 18). The finished walk is parked on the transaction and closed in the round trip of the next
+    /// walk's declare, so a write set of many deletes keeps at most one finished walk open and pays
+    /// no round trip to close it.
+    ///
+    /// The declare's round trip first locks the roots, every row something can hang from and every
+    /// deleted row a `ref_many` link can point at ([`zn_sql::render::lock_reach`]), up to the
+    /// pool's lock cap, so a row or link row another transaction attaches below the delete is
+    /// either in the walk or waits for this transaction (#741); a delete with no edges locks its
+    /// roots alone when a link targets its model. A walk whose tally (count and mark) differs from
+    /// its lock's met a concurrent change while the lock ran, and is walked again (a row noted
+    /// twice is noted once; counted in [`zn_sql::LaneStat::walk_redos`]), at most [`WALK_TRIES`]
+    /// times. A walk past the cap, the first or a redo grown past it by the rows attached
+    /// meanwhile, is locked and checked by no one: read once, as before (the gap handed to deletes
+    /// too big for one request).
+    ///
     /// # Errors
-    /// Database errors.
+    /// Database errors; `ZN-S333` ([`zn_sql::DbError::Unsettled`]) when no walk of [`WALK_TRIES`]
+    /// read what its lock read.
     pub async fn deleting(&mut self, model: ModelRef, ids: &[i64]) -> Result<(), LogicFault> {
-        let mut seen: BTreeSet<(ModelRef, i64)> = BTreeSet::new();
-        let mut todo = vec![(model, ids.to_vec())];
-        while let Some((m, ids)) = todo.pop() {
-            let fresh: Vec<i64> = ids.into_iter().filter(|i| seen.insert((m, *i))).collect();
-            if fresh.is_empty() {
-                continue;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let (edges, meanings) = reach_edges(self.plan, model)?;
+        let tenant = self.tx.tenant();
+        let reach = Reach {
+            tenant,
+            roots: ids.to_vec(),
+            locked: linked_tags(self.plan, &meanings)?,
+            edges,
+            root: model_of(self.registry, model)?.table.clone(),
+        };
+        if reach.edges.is_empty() {
+            // Nothing below the roots; a link row added to one would still go with it unnoted,
+            // so the roots of a model a link targets are locked first (#741). A write set's runs
+            // are cut at the lock cap, so the roots never pass it; past it the lock would take
+            // none of them and say nothing.
+            if self.plan.linked(model) {
+                debug_assert!(
+                    u32::try_from(ids.len()).is_ok_and(|n| n <= self.tx.lock_cap()),
+                    "a delete's roots past the lock cap are locked by no one"
+                );
+                self.tx
+                    .lock_reach(&reach)
+                    .await
+                    .map_err(LogicFault::db("locking a delete"))?;
             }
-            self.note(m, &fresh, &Change::Deleted).await?;
-            let set: BTreeSet<i64> = fresh.iter().copied().collect();
-            for other in self.registry.models() {
-                for f in other.fields() {
-                    let (FieldKind::Ref { on_delete, .. }, Some(column)) = (&f.kind, f.column())
-                    else {
-                        continue;
-                    };
-                    if f.target != Some(m) || *on_delete == OnDelete::Restrict {
-                        continue;
-                    }
-                    let hit: Vec<i64> = self
-                        .pointing(other, column, &set)
-                        .await?
-                        .into_iter()
-                        .collect();
-                    match on_delete {
-                        OnDelete::Cascade => todo.push((other.handle(), hit)),
-                        OnDelete::SetNull => {
-                            let field = BTreeSet::from([f.name.clone()]);
-                            self.note(other.handle(), &hit, &Change::Fields(field))
-                                .await?;
-                        }
-                        OnDelete::Restrict => {}
-                    }
+            return self.note(model, ids, &Change::Deleted).await;
+        }
+        let page = self.reach_page.max(1);
+        for attempt in 1..=WALK_TRIES {
+            let (cursor, mut rows) = self
+                .tx
+                .declare_reach(&reach, page)
+                .await
+                .map_err(LogicFault::db("walking a delete"))?;
+            let mut read = zn_sql::render::Tally::default();
+            loop {
+                read += cursor.counted(&rows);
+                self.noted(model, &meanings, &rows).await?;
+                if rows.len() < page as usize {
+                    break;
+                }
+                rows = self
+                    .tx
+                    .fetch_reach(&cursor, page)
+                    .await
+                    .map_err(LogicFault::db("walking a delete"))?;
+            }
+            let settled = cursor.settled(read);
+            self.tx
+                .park_reach(cursor)
+                .await
+                .map_err(LogicFault::db("walking a delete"))?;
+            if settled {
+                return Ok(());
+            }
+            if attempt < WALK_TRIES {
+                self.tx.walk_redone();
+            }
+        }
+        Err(LogicFault::Db {
+            step: "walking a delete".to_owned(),
+            error: self.tx.walk_refused(WALK_TRIES),
+        })
+    }
+
+    /// Sets the rows a delete's walk reads and notes per page (`ZN_CASCADE_INLINE`, at least 1).
+    pub fn reach_page(&mut self, rows: u32) {
+        self.reach_page = rows.max(1);
+    }
+
+    /// Notes one page of a delete's walk: each model's reached rows as deleted, each emptied
+    /// reference as a change of its field.
+    async fn noted(
+        &mut self,
+        root: ModelRef,
+        meanings: &[Meaning],
+        rows: &[(i64, i64)],
+    ) -> Result<(), LogicFault> {
+        let mut by_tag: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        for (tag, id) in rows {
+            by_tag.entry(*tag).or_default().push(*id);
+        }
+        for (tag, ids) in by_tag {
+            let Some(meaning) = usize::try_from(tag).ok().and_then(|i| meanings.get(i)) else {
+                return Err(LogicFault::Value {
+                    model: model_of(self.registry, root)?.id.clone(),
+                    field: String::new(),
+                    message: format!("a delete's walk answered tag {tag}, which it never asked"),
+                });
+            };
+            match meaning {
+                Meaning::Deleted(m) => self.note(*m, &ids, &Change::Deleted).await?,
+                Meaning::Emptied(m, field) => {
+                    let field = BTreeSet::from([field.clone()]);
+                    self.note(*m, &ids, &Change::Fields(field)).await?;
                 }
             }
         }
         Ok(())
-    }
-
-    /// The rows of `model` whose `column` holds one of `ids`.
-    async fn pointing(
-        &self,
-        model: &Model,
-        column: &Ident,
-        ids: &BTreeSet<i64>,
-    ) -> Result<BTreeSet<i64>, LogicFault> {
-        let rows = self
-            .tx
-            .select(&Select {
-                tenant: self.tx.tenant(),
-                from: TableRef {
-                    table: model.table.clone(),
-                    alias: ident(ROOT_ALIAS)?,
-                },
-                columns: vec![col(&ident("id")?)?],
-                filter: Cond::In {
-                    col: col(column)?,
-                    values: ints(ids),
-                    negated: false,
-                },
-                order: vec![],
-                limit: None,
-                offset: None,
-            })
-            .await
-            .map_err(LogicFault::db(format!("reading {}", model.id)))?;
-        Ok(first_ids(&rows))
     }
 
     /// The owner rows reached from `ids` by walking `watch`'s hops backwards.
@@ -362,7 +448,7 @@ impl<'a> Effects<'a> {
     }
 
     /// The ids among `ids` of rows of `model` that exist.
-    async fn existing(&self, model: &Model, ids: &BTreeSet<i64>) -> Result<Vec<i64>, LogicFault> {
+    async fn existing(&self, model: &Model, ids: &[i64]) -> Result<Vec<i64>, LogicFault> {
         let id = ident("id")?;
         let rows = self
             .tx
@@ -375,7 +461,7 @@ impl<'a> Effects<'a> {
                 columns: vec![col(&id)?],
                 filter: Cond::In {
                     col: col(&id)?,
-                    values: ints(ids),
+                    values: ids.iter().map(|&i| Value::Int(i)).collect(),
                     negated: false,
                 },
                 order: vec![],
@@ -388,7 +474,10 @@ impl<'a> Effects<'a> {
     }
 
     /// Runs every due recompute until nothing changes, then every due logic constraint; returns the
-    /// rows that break one.
+    /// rows that break one. Each group's due ids go in pages of [`Effects::recompute_page`] ids, every
+    /// page of a group before the next group; a page over a size limit is tried again at half its
+    /// ids ([`Effects::halving`]), so no number of due rows is refused for its size alone
+    /// (docs/decisions.md 2.2 "Settle pages").
     ///
     /// # Errors
     /// A logic failure (frames mapped), a returned value that does not fit its field
@@ -421,30 +510,72 @@ impl<'a> Effects<'a> {
                 let Some(group) = self.plan.computes(m).get(g) else {
                     continue;
                 };
-                let ids = self.existing(model, &ids).await?;
-                let changed = self.recompute(model, group, &ids).await?;
-                let fields = group.fields.iter().cloned().collect();
-                self.note(m, &changed, &Change::Fields(fields)).await?;
+                let ids: Vec<i64> = ids.into_iter().collect();
+                let mut pages = Pager::new(&ids, self.page);
+                while let Some(page) = pages.next() {
+                    let live = self.existing(model, page).await?;
+                    match self.recompute(model, group, &live).await {
+                        Ok(changed) => {
+                            pages.done();
+                            let fields = group.fields.iter().cloned().collect();
+                            self.note(m, &changed, &Change::Fields(fields)).await?;
+                        }
+                        Err(fault) => self.halve(&mut pages, live.len(), fault)?,
+                    }
+                }
             }
         }
         let mut broken = Vec::new();
         for ((m, c), ids) in std::mem::take(&mut self.dues.constraints) {
             let model = model_of(self.registry, m)?;
-            let ids = self.existing(model, &ids).await?;
-            broken.extend(self.check(model, c, &ids).await?);
+            let ids: Vec<i64> = ids.into_iter().collect();
+            let mut pages = Pager::new(&ids, self.page);
+            while let Some(page) = pages.next() {
+                let live = self.existing(model, page).await?;
+                match self.check(model, c, &live).await {
+                    Ok(found) => {
+                        pages.done();
+                        broken.extend(found);
+                    }
+                    Err(fault) => {
+                        self.halve(&mut pages, live.len(), PageFault::Unwritten(fault))?;
+                    }
+                }
+            }
         }
         Ok(broken)
     }
 
-    /// Recomputes `group` for `ids` and writes the values that changed; returns those rows.
+    /// Recomputes `group` for `ids` and writes the values that changed; returns those rows. A
+    /// fault names whether it came before the page's `UPDATE` or after it ([`PageFault`]).
     async fn recompute(
         &self,
         model: &Model,
         group: &Group,
         ids: &[i64],
-    ) -> Result<Vec<i64>, LogicFault> {
-        if ids.is_empty() {
+    ) -> Result<Vec<i64>, PageFault> {
+        let (columns, rows, current) = self
+            .computed(model, group, ids)
+            .await
+            .map_err(PageFault::Unwritten)?;
+        if rows.is_empty() {
             return Ok(Vec::new());
+        }
+        self.write(model, columns, rows, &current)
+            .await
+            .map_err(PageFault::Written)
+    }
+
+    /// The values `group` computes for `ids` that differ from the stored ones: the group's
+    /// columns, those rows with their new values, and the stored values. Writes nothing.
+    async fn computed(
+        &self,
+        model: &Model,
+        group: &Group,
+        ids: &[i64],
+    ) -> Result<Computed, LogicFault> {
+        if ids.is_empty() {
+            return Ok((Vec::new(), Vec::new(), HashMap::new()));
         }
         let tree = Tree::of(group.depends.iter().map(String::as_str));
         let batch = self.loader().load(model, ids, &tree, false).await?;
@@ -489,11 +620,22 @@ impl<'a> Effects<'a> {
                 rows.push((id, next));
             }
         }
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
+        Ok((columns, rows, current))
+    }
+
+    /// Writes `rows` (values in `columns` order) over their stored values `current`; returns the
+    /// rows written.
+    async fn write(
+        &self,
+        model: &Model,
+        columns: Vec<Ident>,
+        rows: Vec<(i64, Vec<Option<Value>>)>,
+        current: &HashMap<i64, Vec<Option<Value>>>,
+    ) -> Result<Vec<i64>, LogicFault> {
         let changed: Vec<i64> = rows.iter().map(|r| r.0).collect();
-        self.tx
+        let (filter, targets) = self.free_refs(model, &columns, &rows, current)?;
+        let written = self
+            .tx
             .update(&Update {
                 tenant: self.tx.tenant(),
                 from: TableRef {
@@ -503,11 +645,22 @@ impl<'a> Effects<'a> {
                 columns,
                 computed: Vec::new(),
                 rows,
-                filter: Cond::True,
+                filter: filter.clone(),
                 old: Vec::new(),
             })
             .await
             .map_err(LogicFault::db(format!("writing {}", model.id)))?;
+        // A row left out points at a record being deleted, or was deleted meanwhile by another
+        // transaction (a silent skip, as without the check): one statement, on this path only, tells.
+        if let Some(target) = targets
+            && usize::try_from(written).ok() != Some(changed.len())
+            && self.frozen_now(model, &changed, filter).await?
+        {
+            return Err(LogicFault::Deleting {
+                model: model.id.clone(),
+                target,
+            });
+        }
         Ok(changed)
     }
 
@@ -713,6 +866,368 @@ fn forget<K: Ord>(due: &mut BTreeMap<K, BTreeSet<i64>>, key: &K, id: i64) {
     }
 }
 
+// ── What a delete reaches | docs/decisions.md 2.2 "On the write path, as built" ──
+
+/// What the rows under one tag of a delete's walk are: rows deleted with the roots, or rows whose
+/// reference the delete empties.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Meaning {
+    Deleted(ModelRef),
+    Emptied(ModelRef, String),
+}
+
+/// The edges of a delete of `root` rows, from the plan's incoming references (each read once per
+/// model reached): every `cascade` reference into a model the delete reaches, followed on, and
+/// every `set_null` one, read one level deep. Tag `i` means `meanings[i]`; the root is tag 0
+/// ([`Reach::ROOT`]). `restrict` references are left to the database, which refuses the delete. A
+/// `ref_many` link row goes with either side, and a deleted row's own note already makes due every
+/// owner that reads through a link (its watch walks back over the link table), so the link tables
+/// add nothing to note.
+fn reach_edges(plan: &Plan, root: ModelRef) -> Result<(Vec<ReachEdge>, Vec<Meaning>), LogicFault> {
+    let mut meanings = vec![Meaning::Deleted(root)];
+    let mut tags: HashMap<ModelRef, i64> = HashMap::from([(root, Reach::ROOT)]);
+    let mut edges = Vec::new();
+    let mut i = 0;
+    while let Some(Meaning::Deleted(target)) = meanings.get(i).cloned() {
+        let from = tag_number(i)?;
+        i += 1;
+        for inc in plan.incoming(target) {
+            let tag = match inc.on_delete {
+                OnDelete::Restrict => continue,
+                OnDelete::Cascade => {
+                    if let Some(tag) = tags.get(&inc.from) {
+                        *tag
+                    } else {
+                        meanings.push(Meaning::Deleted(inc.from));
+                        let tag = next_tag(&meanings)?;
+                        tags.insert(inc.from, tag);
+                        tag
+                    }
+                }
+                OnDelete::SetNull => {
+                    meanings.push(Meaning::Emptied(inc.from, inc.field.clone()));
+                    next_tag(&meanings)?
+                }
+            };
+            edges.push(ReachEdge {
+                from,
+                table: inc.table.clone(),
+                column: inc.column.clone(),
+                pick: ident("id")?,
+                tag,
+            });
+        }
+        // Emptied tags are never left from: skip past them to the next model reached.
+        while matches!(meanings.get(i), Some(Meaning::Emptied(..))) {
+            i += 1;
+        }
+    }
+    Ok((edges, meanings))
+}
+
+/// Tag `i` as the walk numbers it.
+fn tag_number(i: usize) -> Result<i64, LogicFault> {
+    i64::try_from(i).map_err(|_| LogicFault::Value {
+        model: String::new(),
+        field: String::new(),
+        message: "more tags than a delete's walk can number".into(),
+    })
+}
+
+/// The tag of the meaning pushed last.
+fn next_tag(meanings: &[Meaning]) -> Result<i64, LogicFault> {
+    tag_number(meanings.len().saturating_sub(1))
+}
+
+/// The tags of a walk's deleted models a `ref_many` link targets, past the roots (which are always
+/// locked): their rows' link rows go with them by the database's cascade, so the walk's lock takes
+/// them too ([`Reach::locked`], #741).
+fn linked_tags(plan: &Plan, meanings: &[Meaning]) -> Result<Vec<i64>, LogicFault> {
+    let mut tags = Vec::new();
+    for (i, meaning) in meanings.iter().enumerate().skip(1) {
+        if let Meaning::Deleted(m) = meaning
+            && plan.linked(*m)
+        {
+            tags.push(tag_number(i)?);
+        }
+    }
+    Ok(tags)
+}
+
+// ── Computed references to records being deleted | docs/decisions.md 2.2 "Deletes too big for one request" ──
+
+impl Effects<'_> {
+    /// From now on a recompute's write refuses a computed reference it newly points at a record a
+    /// delete job is deleting ([`LogicFault::Deleting`]): the check rides in the write's own filter,
+    /// no statement more. The server's writers set it; the install executor's loads do not (they
+    /// read such a record as gone, `zn_install`'s shipped data).
+    pub fn frozen_refs(&mut self) {
+        self.frozen_refs = true;
+    }
+
+    /// The filter of a recompute's write of `rows` (values in `columns` order) over `current`: that
+    /// no reference column it changes points at a record being deleted, with the target model of
+    /// the first such column, or `TRUE` and `None` when there is nothing to check (also while
+    /// [`Effects::frozen_refs`] is off).
+    fn free_refs(
+        &self,
+        model: &Model,
+        columns: &[Ident],
+        rows: &[(i64, Vec<Option<Value>>)],
+        current: &HashMap<i64, Vec<Option<Value>>>,
+    ) -> Result<(Cond, Option<String>), LogicFault> {
+        if !self.frozen_refs {
+            return Ok((Cond::True, None));
+        }
+        ref_checks(self.registry, model, columns, rows, current)
+    }
+}
+
+impl Effects<'_> {
+    /// Whether a recompute's write of rows `ids` of `model`, filtered by `free` (its
+    /// [`Effects::free_refs`]), fell short because a record it points at is being deleted: one of
+    /// the rows still exists and `free` does not hold.
+    async fn frozen_now(&self, model: &Model, ids: &[i64], free: Cond) -> Result<bool, LogicFault> {
+        let found = self
+            .tx
+            .select(&Select {
+                tenant: self.tx.tenant(),
+                from: TableRef {
+                    table: model.table.clone(),
+                    alias: ident(ROOT_ALIAS)?,
+                },
+                columns: vec![col(&ident("id")?)?],
+                filter: Cond::And(vec![
+                    Cond::In {
+                        col: col(&ident("id")?)?,
+                        values: ids.iter().map(|&i| Value::Int(i)).collect(),
+                        negated: false,
+                    },
+                    Cond::Not(Box::new(free)),
+                ]),
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await
+            .map_err(LogicFault::db(format!("reading {}", model.id)))?;
+        Ok(!found.is_empty())
+    }
+}
+
+/// [`Effects::free_refs`] once it is on: one probe per reference column of `model` among `columns`
+/// whose new targets are not empty, over the table of the column's target model.
+fn ref_checks(
+    registry: &Registry,
+    model: &Model,
+    columns: &[Ident],
+    rows: &[(i64, Vec<Option<Value>>)],
+    current: &HashMap<i64, Vec<Option<Value>>>,
+) -> Result<(Cond, Option<String>), LogicFault> {
+    let mut checks = Vec::new();
+    let mut first = None;
+    for (i, column) in columns.iter().enumerate() {
+        let Some(target) = model
+            .fields()
+            .iter()
+            .find(|f| f.column() == Some(column))
+            .filter(|f| matches!(f.kind, FieldKind::Ref { .. }))
+            .and_then(|f| f.target)
+            .and_then(|t| registry.get(t))
+        else {
+            continue;
+        };
+        let ids = new_targets(rows, current, i);
+        if ids.is_empty() {
+            continue;
+        }
+        checks.push(
+            zn_sql::cascade::free_targets(&target.table, &ids).map_err(|e| LogicFault::Value {
+                model: model.id.clone(),
+                field: column.as_str().to_owned(),
+                message: e.to_string(),
+            })?,
+        );
+        first.get_or_insert_with(|| target.id.clone());
+    }
+    Ok(match checks.len() {
+        0 => (Cond::True, None),
+        _ => (Cond::And(checks), first),
+    })
+}
+
+/// The distinct ids column `i` of `rows` newly points at: a value that differs from the row's
+/// `current` one (an unchanged reference is never checked).
+fn new_targets(
+    rows: &[(i64, Vec<Option<Value>>)],
+    current: &HashMap<i64, Vec<Option<Value>>>,
+    i: usize,
+) -> Vec<i64> {
+    let ids: BTreeSet<i64> = rows
+        .iter()
+        .filter_map(|(id, next)| {
+            let Some(Some(Value::Int(t))) = next.get(i) else {
+                return None;
+            };
+            let old = current
+                .get(id)
+                .and_then(|now| now.get(i))
+                .and_then(Option::as_ref);
+            (old != Some(&Value::Int(*t))).then_some(*t)
+        })
+        .collect();
+    ids.into_iter().collect()
+}
+
+// ── Settle pages | docs/decisions.md 2.2 "Settle pages" ──
+
+/// Where a write runs, which its settle halvings count under (rule 20): the server reports the
+/// request and job lanes (`zn_settle_halvings_total`), the install its own report. Which faults
+/// halve does not depend on the lane ([`halves`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Halving {
+    /// A request (the default).
+    #[default]
+    Request,
+    /// A job's write (a schedule's page).
+    Job,
+    /// The install's shipped load.
+    Install,
+}
+
+/// A settle page's fault, by whether the page's `UPDATE` had run.
+#[derive(Debug)]
+enum PageFault {
+    /// Before the write (the load, the call, the read of the stored values, or a check, which
+    /// writes nothing): a smaller page may succeed.
+    Unwritten(LogicFault),
+    /// The write or after it: the page's rows may hold their new values, so a smaller page would
+    /// find them unchanged and never mark what depends on them due. Never halved.
+    Written(LogicFault),
+}
+
+/// Whether a settle page that failed with `fault` is tried again at half its ids, `room` telling
+/// whether the deadline of the request or job the write runs within is still ahead (always on
+/// the install, which runs within none). A fault of size always halves: the logic input limit
+/// (`ZN-L612`), the answer memory (`ZN-S335`) and the engine's memory (`ZN-L602`). The call's
+/// deadline (`ZN-L601`, or `ZN-L609` when the caller's own timer at the same instant answers
+/// first) halves only while there is room: a call cut at the request's own deadline leaves none,
+/// so no smaller page could finish either; one cut at the shorter logic deadline
+/// (`ZN_LOGIC_DEADLINE_MS`) inside a longer request does. Nothing else halves, and nothing after
+/// a page's write.
+fn halves(fault: &PageFault, room: bool) -> bool {
+    let PageFault::Unwritten(fault) = fault else {
+        return false;
+    };
+    match fault {
+        LogicFault::Budget { .. }
+        | LogicFault::Db {
+            error: zn_sql::DbError::AnswerMemory { .. },
+            ..
+        } => true,
+        LogicFault::Logic { error, .. } => match error.code {
+            LogicCode::InputBudget | LogicCode::Memory => true,
+            LogicCode::Timeout | LogicCode::Expired => room,
+            _ => false,
+        },
+        LogicFault::Db { .. } | LogicFault::Value { .. } | LogicFault::Deleting { .. } => false,
+    }
+}
+
+impl PageFault {
+    fn into_fault(self) -> LogicFault {
+        match self {
+            Self::Unwritten(f) | Self::Written(f) => f,
+        }
+    }
+}
+
+/// A group's computed page before its write: the columns, the rows whose values changed (values
+/// in column order) and the stored values of the page.
+type Computed = (
+    Vec<Ident>,
+    Vec<(i64, Vec<Option<Value>>)>,
+    HashMap<i64, Vec<Option<Value>>>,
+);
+
+/// The pages of one group's due ids (sorted): `size` ids at a time, smaller once a page is halved,
+/// and kept that small for the rest of the group.
+struct Pager<'i> {
+    ids: &'i [i64],
+    start: usize,
+    size: usize,
+}
+
+impl<'i> Pager<'i> {
+    fn new(ids: &'i [i64], size: u32) -> Self {
+        Self {
+            ids,
+            start: 0,
+            size: usize::try_from(size.max(1)).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// The page to run now, `None` once every id ran.
+    fn next(&self) -> Option<&'i [i64]> {
+        let ids = self.ids;
+        let rest = ids.get(self.start..).filter(|r| !r.is_empty())?;
+        rest.get(..self.size.min(rest.len()))
+    }
+
+    /// The page from [`Pager::next`] ran: the next one starts after it.
+    fn done(&mut self) {
+        let ran = self.size.min(self.ids.len().saturating_sub(self.start));
+        self.start += ran;
+    }
+
+    /// Halves the pages after a page whose `live` ids (those that still exist) failed: `false`
+    /// when it held one live row or none, which no smaller page can help.
+    fn halve(&mut self, live: usize) -> bool {
+        if live <= 1 {
+            return false;
+        }
+        let ran = self.size.min(self.ids.len().saturating_sub(self.start));
+        self.size = (ran / 2).max(1);
+        true
+    }
+}
+
+impl Effects<'_> {
+    /// Sets the due ids one settle page recomputes or checks (`ZN_RECOMPUTE_PAGE`, at least 1).
+    pub fn recompute_page(&mut self, rows: u32) {
+        self.page = rows.max(1);
+    }
+
+    /// Sets the lane this write's settle halvings count under: where it runs.
+    pub fn halving(&mut self, lane: Halving) {
+        self.halving = lane;
+    }
+
+    /// The settle pages this write tried again at half their ids so far (the install reports them
+    /// per tenant, a job on its line).
+    #[must_use]
+    pub fn halvings(&self) -> u64 {
+        self.halvings
+    }
+
+    /// After a settle page failed with `fault`: `Ok` when the page is tried again at half its ids
+    /// (counted, rule 20), else the fault. Only a fault before the page's `UPDATE` halves
+    /// ([`halves`]), so nothing written is ever tried again.
+    fn halve(
+        &mut self,
+        pages: &mut Pager<'_>,
+        live: usize,
+        fault: PageFault,
+    ) -> Result<(), LogicFault> {
+        if halves(&fault, crate::runtime::deadline_ahead()) && pages.halve(live) {
+            self.runtime.halved(self.halving);
+            self.halvings += 1;
+            return Ok(());
+        }
+        Err(fault.into_fault())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,5 +1317,351 @@ mod tests {
         // After keep, a later undo has nothing to take back.
         dues.undo();
         assert_eq!(dues.computes.len(), 2);
+    }
+
+    // ── What a delete reaches ──
+
+    /// A `ref` of the module `walk` to `target`, with its `on_delete`.
+    fn to(name: &str, target: &str, on_delete: &str) -> Json {
+        json!({"name": name, "label": name, "help": "A reference",
+               "type": {"kind": "ref", "target": format!("walk:{target}"), "on_delete": on_delete}})
+    }
+
+    /// The module `walk`: `head` rows own `line` rows; a `part` hangs from both and from a parent
+    /// part (a diamond and a reference to its own model); a `mark` loses its line when the line
+    /// goes; a `hold` refuses the delete of its head; a `tag` links to heads (`ref_many`); `other`
+    /// is unrelated.
+    fn walk_registry() -> Registry {
+        let model = |i: usize, name: &str, fields: Vec<Json>| {
+            let mut all = vec![json!({"name": "title", "label": "Title", "help": "A title",
+                                      "type": {"kind": "text"}, "pii": false})];
+            all.extend(fields);
+            for (k, f) in all.iter_mut().enumerate() {
+                f["stable_id"] = json!(k + 1);
+            }
+            json!({"id": format!("walk:{name}"), "stable_id": i, "label": name,
+                   "help": "A model of the walk", "fields": all})
+        };
+        let module = json!({"format": 1,
+        "module": {"name": "walk", "version": "0.1.0", "framework": "^0.1", "label": "Walk",
+                   "summary": "Shapes of a delete's walk"},
+        "models": [
+            model(1, "head", vec![]),
+            model(2, "line", vec![to("head", "head", "cascade")]),
+            model(3, "part", vec![to("head", "head", "cascade"), to("line", "line", "cascade"),
+                                  to("parent", "part", "cascade")]),
+            model(4, "mark", vec![to("line", "line", "set_null")]),
+            model(5, "hold", vec![to("head", "head", "restrict")]),
+            model(6, "tag", vec![json!({"name": "heads", "label": "Heads", "help": "Links",
+                                        "type": {"kind": "ref_many", "target": "walk:head"}}),
+                                 json!({"name": "parts", "label": "Parts", "help": "Links",
+                                        "type": {"kind": "ref_many", "target": "walk:part"}})]),
+            model(7, "other", vec![]),
+        ]});
+        let manifest: zn_engine::manifest::Manifest =
+            serde_json::from_value(module).unwrap_or_else(|e| panic!("{e}"));
+        Registry::load(&[manifest], &zn_engine::physical::Catalog::default())
+            .unwrap_or_else(|e| panic!("{e:#?}"))
+    }
+
+    fn walk_model(reg: &Registry, name: &str) -> ModelRef {
+        reg.model(&format!("walk:{name}"))
+            .map_or_else(|| panic!("no {name}"), Model::handle)
+    }
+
+    /// Each edge as (from, model, field, to), the tags read through `meanings`.
+    fn described(reg: &Registry, edges: &[ReachEdge], meanings: &[Meaning]) -> BTreeSet<String> {
+        let id_of = |m: ModelRef| reg.get(m).map_or("?", |m| m.id.as_str());
+        let say = |tag: i64| match usize::try_from(tag).ok().and_then(|i| meanings.get(i)) {
+            Some(Meaning::Deleted(m)) => format!("deleted {}", id_of(*m)),
+            Some(Meaning::Emptied(m, f)) => format!("emptied {}.{f}", id_of(*m)),
+            None => panic!("tag {tag} means nothing"),
+        };
+        edges
+            .iter()
+            .map(|e| {
+                let m = reg
+                    .models()
+                    .iter()
+                    .find(|m| m.table == e.table)
+                    .unwrap_or_else(|| panic!("no model has table {}", e.table));
+                let f = m
+                    .fields()
+                    .iter()
+                    .find(|f| f.column() == Some(&e.column))
+                    .unwrap_or_else(|| panic!("no field has column {}", e.column));
+                assert_eq!(e.pick.as_str(), "id");
+                format!("{} -> {}.{} -> {}", say(e.from), m.id, f.name, say(e.tag))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_delete_walks_every_cascade_down_and_every_set_null_one_level() -> Result<(), LogicFault> {
+        let reg = walk_registry();
+        let (edges, meanings) = reach_edges(&Plan::new(&reg), walk_model(&reg, "head"))?;
+        assert_eq!(
+            meanings.first(),
+            Some(&Meaning::Deleted(walk_model(&reg, "head")))
+        );
+        assert_eq!(
+            described(&reg, &edges, &meanings),
+            BTreeSet::from(
+                [
+                    "deleted walk:head -> walk:line.head -> deleted walk:line",
+                    "deleted walk:head -> walk:part.head -> deleted walk:part",
+                    "deleted walk:line -> walk:part.line -> deleted walk:part",
+                    "deleted walk:part -> walk:part.parent -> deleted walk:part",
+                    "deleted walk:line -> walk:mark.line -> emptied walk:mark.line",
+                ]
+                .map(String::from)
+            ),
+            "restrict, links and unrelated models are not walked"
+        );
+        // Each model reached has one tag, however many paths reach it.
+        let deleted = meanings
+            .iter()
+            .filter(|m| matches!(m, Meaning::Deleted(_)))
+            .count();
+        assert_eq!(deleted, 3);
+        assert_eq!(edges.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn a_delete_of_a_model_nothing_points_at_has_no_edges() -> Result<(), LogicFault> {
+        let reg = walk_registry();
+        for name in ["other", "mark", "hold"] {
+            let (edges, meanings) = reach_edges(&Plan::new(&reg), walk_model(&reg, name))?;
+            assert!(edges.is_empty(), "{name}");
+            assert_eq!(meanings, vec![Meaning::Deleted(walk_model(&reg, name))]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_walk_locks_the_deleted_models_a_link_targets_past_the_roots() -> Result<(), LogicFault> {
+        let reg = walk_registry();
+        let plan = Plan::new(&reg);
+        // Links target heads and parts: a head's delete locks the parts it reaches (the head, the
+        // root, is locked anyway), a line's too; nothing else is linked.
+        for (root, linked) in [
+            ("head", vec!["part"]),
+            ("line", vec!["part"]),
+            ("mark", vec![]),
+        ] {
+            let (_, meanings) = reach_edges(&plan, walk_model(&reg, root))?;
+            let tags = linked_tags(&plan, &meanings)?;
+            let names: Vec<&str> = tags
+                .iter()
+                .map(
+                    |t| match usize::try_from(*t).ok().and_then(|i| meanings.get(i)) {
+                        Some(Meaning::Deleted(m)) => reg.get(*m).map_or("?", |m| m.id.as_str()),
+                        _ => "?",
+                    },
+                )
+                .map(|id| id.trim_start_matches("walk:"))
+                .collect();
+            assert_eq!(names, linked, "{root}");
+        }
+        for (model, linked) in [
+            ("head", true),
+            ("part", true),
+            ("line", false),
+            ("tag", false),
+        ] {
+            assert_eq!(plan.linked(walk_model(&reg, model)), linked, "{model}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_delete_lower_down_walks_only_what_hangs_below() -> Result<(), LogicFault> {
+        let reg = walk_registry();
+        let (edges, meanings) = reach_edges(&Plan::new(&reg), walk_model(&reg, "line"))?;
+        assert_eq!(
+            described(&reg, &edges, &meanings),
+            BTreeSet::from(
+                [
+                    "deleted walk:line -> walk:part.line -> deleted walk:part",
+                    "deleted walk:line -> walk:mark.line -> emptied walk:mark.line",
+                    "deleted walk:part -> walk:part.parent -> deleted walk:part",
+                ]
+                .map(String::from)
+            )
+        );
+        Ok(())
+    }
+
+    // ── Records being deleted ──
+
+    #[test]
+    fn a_recompute_checks_the_reference_columns_it_changes_against_their_target() {
+        let reg = walk_registry();
+        let part = reg.model("walk:part").unwrap_or_else(|| panic!("no part"));
+        let head = reg.model("walk:head").unwrap_or_else(|| panic!("no head"));
+        let line = reg.model("walk:line").unwrap_or_else(|| panic!("no line"));
+        let cols = ["title", "head", "line"].map(|c| ident(c).unwrap_or_else(|e| panic!("{e}")));
+        let int = |i: i64| Some(Value::Int(i));
+        let rows = vec![(1, vec![Some(Value::Text("t".into())), int(10), int(20)])];
+        let checks = |current: &HashMap<i64, Vec<Option<Value>>>| {
+            ref_checks(&reg, part, &cols, &rows, current).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let probe = |table: &Ident, id: i64| {
+            zn_sql::cascade::free_targets(table, &[id]).unwrap_or_else(|e| panic!("{e}"))
+        };
+        // Both references new: both probed, the first target named.
+        assert_eq!(
+            checks(&HashMap::new()),
+            (
+                Cond::And(vec![probe(&head.table, 10), probe(&line.table, 20)]),
+                Some("walk:head".to_owned())
+            )
+        );
+        // The head unchanged: only the line is probed, and named.
+        let kept = HashMap::from([(1, vec![None, int(10), None])]);
+        assert_eq!(
+            checks(&kept),
+            (
+                Cond::And(vec![probe(&line.table, 20)]),
+                Some("walk:line".to_owned())
+            )
+        );
+        // Nothing changed: nothing to check. A text column is never a reference.
+        let same = HashMap::from([(1, vec![None, int(10), int(20)])]);
+        assert_eq!(checks(&same), (Cond::True, None));
+    }
+
+    #[test]
+    fn only_a_reference_a_recompute_changes_is_checked() {
+        let int = |i: i64| Some(Value::Int(i));
+        let rows = vec![
+            (1, vec![int(10), Some(Value::Text("x".into()))]),
+            (2, vec![int(20), None]),
+            (3, vec![int(30), None]),
+            (4, vec![None, None]),
+            (5, vec![int(10), None]),
+        ];
+        let current = HashMap::from([
+            (1, vec![int(11), None]),
+            (2, vec![int(20), None]),
+            (3, vec![None, None]),
+            (4, vec![int(40), None]),
+        ]);
+        // 1 moved, 2 unchanged, 3 newly set, 4 cleared, 5 not read before; 10 counted once.
+        assert_eq!(new_targets(&rows, &current, 0), [10, 30]);
+        // A column holding no ids, and one past the row, give none.
+        assert_eq!(new_targets(&rows, &current, 1), Vec::<i64>::new());
+        assert_eq!(new_targets(&rows, &current, 2), Vec::<i64>::new());
+    }
+
+    /// The pages of a group: `size` ids at a time in order, the last one shorter, and smaller for
+    /// the rest of the group once one is halved.
+    #[test]
+    fn a_group_runs_in_pages_and_halves_down_to_one_row() {
+        let ids: Vec<i64> = (1..=25).collect();
+        let mut pages = Pager::new(&ids, 10);
+        let mut ran = Vec::new();
+        while let Some(page) = pages.next() {
+            ran.push(page.to_vec());
+            pages.done();
+        }
+        assert_eq!(
+            ran.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![10, 10, 5]
+        );
+        assert_eq!(ran.concat(), ids);
+        // A page of 10 halves to 5, then to 2, then to 1, and a page of one live row cannot.
+        let mut pages = Pager::new(&ids, 10);
+        assert!(pages.halve(10));
+        assert_eq!(pages.next().map(<[i64]>::len), Some(5));
+        assert!(pages.halve(5));
+        assert_eq!(pages.next(), Some(&ids[..2]));
+        assert!(pages.halve(2));
+        assert_eq!(pages.next(), Some(&ids[..1]));
+        assert!(!pages.halve(1));
+        assert!(!pages.halve(0));
+        pages.done();
+        // The rest of the group stays at the halved size.
+        assert_eq!(pages.next(), Some(&ids[1..2]));
+        // A page whose ids are mostly gone halves on what it held, not what lived.
+        let mut pages = Pager::new(&ids, 10);
+        pages.done();
+        pages.done();
+        assert_eq!(pages.next().map(<[i64]>::len), Some(5));
+        assert!(pages.halve(3));
+        assert_eq!(pages.next(), Some(&ids[20..22]));
+        // Nothing due, and a size of 0 read as 1.
+        assert_eq!(Pager::new(&[], 10).next(), None);
+        assert_eq!(Pager::new(&ids, 0).next(), Some(&ids[..1]));
+    }
+
+    /// Faults of size halve; the deadline only while the request's or job's own is ahead; nothing
+    /// else halves, and no fault after a page's write (else the rows it wrote would read unchanged
+    /// on the retry and what depends on them would never be due).
+    #[test]
+    fn which_faults_halve() {
+        let logic = |code| LogicFault::Logic {
+            module: "m".into(),
+            function: "f".into(),
+            error: LogicError::new(code, "x"),
+        };
+        let budget = || LogicFault::Budget {
+            model: "m".into(),
+            limit: 1,
+            read: 2,
+        };
+        let memory = || LogicFault::Db {
+            step: "s".into(),
+            error: zn_sql::DbError::AnswerMemory {
+                tenant_share: false,
+                waited_ms: 0,
+            },
+        };
+        for room in [true, false] {
+            for size in [
+                budget(),
+                memory(),
+                logic(LogicCode::InputBudget),
+                logic(LogicCode::Memory),
+            ] {
+                let shown = size.to_string();
+                assert!(halves(&PageFault::Unwritten(size), room), "{shown}");
+            }
+            for deadline in [LogicCode::Timeout, LogicCode::Expired] {
+                assert_eq!(
+                    halves(&PageFault::Unwritten(logic(deadline)), room),
+                    room,
+                    "{deadline:?}"
+                );
+            }
+            for other in [
+                logic(LogicCode::Error),
+                logic(LogicCode::Contract),
+                LogicFault::Db {
+                    step: "s".into(),
+                    error: zn_sql::DbError::Decode("x".into()),
+                },
+                LogicFault::Value {
+                    model: "m".into(),
+                    field: "f".into(),
+                    message: "x".into(),
+                },
+            ] {
+                let shown = other.to_string();
+                assert!(!halves(&PageFault::Unwritten(other), room), "{shown}");
+            }
+            // After the write (the read behind a short write answering `ZN-S335`, say): never.
+            for after in [
+                memory(),
+                budget(),
+                logic(LogicCode::Timeout),
+                logic(LogicCode::Memory),
+            ] {
+                let shown = after.to_string();
+                assert!(!halves(&PageFault::Written(after), room), "{shown}");
+            }
+        }
+        assert_eq!(Halving::default(), Halving::Request);
     }
 }

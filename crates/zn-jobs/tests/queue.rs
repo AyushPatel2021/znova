@@ -2,7 +2,8 @@
 //! lease that runs out lets another worker run the job and the late one rolls back, failures retry
 //! with backoff and end `dead` at the attempt limit, a panic is left to its lease, keys enqueue once,
 //! and tenants stay apart; the purge's index (`jobs-0003-purge`) upgrades a queue of the previous
-//! release; a lease buries at most its bound of expired last attempts and the next lease continues.
+//! release; a lease buries at most its bound of expired last attempts and the next lease continues;
+//! the drop of the state index (`jobs-0009-drop-state-ix`) upgrades a queue of the previous release.
 
 mod common;
 
@@ -305,11 +306,37 @@ async fn finished_jobs_are_purged_after_their_retention() -> common::Result {
             "UPDATE zn_job SET finished_at = now() - interval '8 days' WHERE id = {old}"
         ))
         .await?;
+    // Kept 200 hours, the job finished 192 hours ago stays; kept the default week, it goes.
     let tx = t.db().begin(T1).await?;
-    assert_eq!(zn_jobs::purge(&tx).await?, 1);
+    let longer = zn_jobs::SweepConfig {
+        keep_done: Duration::from_hours(200),
+        ..zn_jobs::SweepConfig::default()
+    };
+    assert_eq!(zn_jobs::purge_page(&tx, &longer).await?, 0);
+    assert_eq!(
+        zn_jobs::purge_page(&tx, &zn_jobs::SweepConfig::default()).await?,
+        1
+    );
     tx.commit().await?;
     assert!(row(t.db(), T1, old).await.is_err());
     assert_eq!(row(t.db(), T1, new).await?.0, "done");
+    // One page at a time: a page and one due jobs leave one for the next page.
+    owner
+        .script(
+            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at, state, finished_at) \
+             SELECT 1, 'work', '{}', 3, now(), 'done', now() - interval '8 days' \
+             FROM generate_series(1, 101)",
+        )
+        .await?;
+    let page = zn_jobs::SweepConfig {
+        page: zn_jobs::MIN_SWEEP_PAGE,
+        ..zn_jobs::SweepConfig::default()
+    };
+    let tx = t.db().begin(T1).await?;
+    assert_eq!(zn_jobs::purge_page(&tx, &page).await?, 100);
+    assert_eq!(zn_jobs::purge_page(&tx, &page).await?, 1);
+    assert_eq!(zn_jobs::purge_page(&tx, &page).await?, 0);
+    tx.commit().await?;
     Ok(())
 }
 
@@ -559,6 +586,7 @@ async fn plain(
         effect_kinds: &[],
         lease,
         bury: zn_jobs::BURY_PAGE,
+        unhandled: None,
     };
     Ok(queue::lease(tx, &ask).await?.jobs)
 }
@@ -584,6 +612,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_kinds: &effect_kinds,
             lease,
             bury: zn_jobs::BURY_PAGE,
+            unhandled: None,
         },
     )
     .await?;
@@ -606,6 +635,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_kinds: &effect_kinds,
             lease,
             bury: zn_jobs::BURY_PAGE,
+            unhandled: None,
         },
     )
     .await?;
@@ -622,6 +652,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             effect_kinds: &effect_kinds,
             lease,
             bury: zn_jobs::BURY_PAGE,
+            unhandled: None,
         },
     )
     .await?;
@@ -656,6 +687,7 @@ async fn the_lease_buries_expired_last_attempts_in_the_same_statement() -> commo
             effect_kinds: &[],
             lease: Duration::from_secs(1),
             bury: zn_jobs::BURY_PAGE,
+            unhandled: None,
         },
     )
     .await?;
@@ -710,16 +742,19 @@ async fn a_completion_with_its_commit_rolls_back_unless_the_lease_is_its_own() -
 
 // ── the purge's index over the previous release | job purge index ──
 
-/// `jobs-0003-purge` over the previous release with data: only the new step is pending, it builds a
-/// valid `zn_job__finished__ix` beside the jobs already there, the purge then deletes the due job
-/// and keeps the rest, and a second run finds nothing to apply.
+/// `jobs-0003-purge` over the release before it with data: only it and the steps after it are
+/// pending, it builds a valid `zn_job__finished__ix` beside the jobs already there, the purge then
+/// deletes the due job and keeps the rest, and a second run finds nothing to apply.
 #[tokio::test]
 async fn the_purge_index_upgrades_a_queue_of_the_previous_release() -> common::Result {
     let t = zn_testkit::TestDb::new("jobs", "SELECT 1").await?;
     let role = zn_sql::ddl::AppRole::new(zn_sql::Ident::new("zn_app")?)?;
     let list = zn_jobs::framework_migrations(&role)?;
-    let (newest, previous) = list.split_last().ok_or("no migrations")?;
-    assert_eq!(newest.id, "jobs-0003-purge");
+    let at = list
+        .iter()
+        .position(|x| x.id == "jobs-0003-purge")
+        .ok_or("no purge migration")?;
+    let (previous, newer) = list.split_at(at);
     let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
     m.lock().await?;
     m.ensure_ledger().await?;
@@ -746,8 +781,8 @@ async fn the_purge_index_upgrades_a_queue_of_the_previous_release() -> common::R
     let now = pending(m.applied().await?);
     assert_eq!(
         now.iter().map(|x| x.id).collect::<Vec<_>>(),
-        [newest.id],
-        "only the new step is pending"
+        newer.iter().map(|x| x.id).collect::<Vec<_>>(),
+        "only the purge step and the ones after it are pending"
     );
     for migration in now {
         m.apply(migration).await?;
@@ -767,7 +802,10 @@ async fn the_purge_index_upgrades_a_queue_of_the_previous_release() -> common::R
         .await?;
 
     let tx = t.db().begin(T1).await?;
-    assert_eq!(zn_jobs::purge(&tx).await?, 1);
+    assert_eq!(
+        zn_jobs::purge_page(&tx, &zn_jobs::SweepConfig::default()).await?,
+        1
+    );
     tx.commit().await?;
     owner
         .script(
@@ -809,6 +847,7 @@ async fn a_lease_buries_at_most_its_bound_and_the_next_lease_continues() -> comm
                 effect_kinds: &[],
                 lease: Duration::from_secs(1),
                 bury: 2,
+                unhandled: None,
             },
         )
         .await?;
@@ -816,5 +855,227 @@ async fn a_lease_buries_at_most_its_bound_and_the_next_lease_continues() -> comm
         buried.push(got.expired);
     }
     assert_eq!(buried, [2, 2, 1, 0]);
+    Ok(())
+}
+
+/// A handler that asks to wait (`Failure::Later`, #703) rolls its work back and puts its job back
+/// `ready` the wait after the database's now with the attempt given back and no error, so a job of
+/// one attempt waits any number of times and still runs; a wait above a week (`MAX_LATER`) is a
+/// handler bug and buries the job with `ZN-J713`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_job_gives_its_attempt_back_and_a_wait_past_a_week_buries_it() -> common::Result {
+    let t = database().await?;
+    let mut once = job("waits");
+    once.max_attempts = 1;
+    let id = add(t.db(), T1, &once).await?;
+    let long = add(t.db(), T1, &job("forever")).await?;
+    let handlers = Handlers::new()
+        .with("waits", Recorder::new(Act::Later(Duration::from_secs(60))))
+        .with(
+            "forever",
+            Recorder::new(Act::Later(zn_jobs::MAX_LATER + Duration::from_secs(1))),
+        );
+    let worker = Worker::new(t.db().clone(), handlers, vec![], quick())?;
+    // An earlier failure's error: a wait keeps it.
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(&format!(
+            "UPDATE zn_job SET last_error = 'ZN-J703: earlier' WHERE id = {id}"
+        ))
+        .await?;
+    let earlier = Some("ZN-J703: earlier".to_owned());
+    assert_eq!(
+        worker.pass(T1).await?.outcomes,
+        [(id, Outcome::Later), (long, Outcome::Buried)]
+    );
+    assert_eq!(
+        row(t.db(), T1, id).await?,
+        ("ready".into(), 0, earlier.clone())
+    );
+    assert!(
+        runs(t.db(), T1).await?.is_empty(),
+        "a wait rolls its work back"
+    );
+    // Due a minute after the release (the database clock): not leased before.
+    owner
+        .script(&format!(
+            "DO $$ BEGIN IF (SELECT run_at FROM zn_job WHERE id = {id}) \
+             NOT BETWEEN now() + interval '30 seconds' AND now() + interval '60 seconds' \
+             THEN RAISE EXCEPTION 'not a minute later'; END IF; END $$"
+        ))
+        .await?;
+    assert!(worker.pass(T1).await?.outcomes.is_empty(), "not due yet");
+    // Five more waits on its only attempt: each gives the attempt back.
+    for _ in 0..5 {
+        owner
+            .script(&format!("UPDATE zn_job SET run_at = now() WHERE id = {id}"))
+            .await?;
+        assert_eq!(worker.pass(T1).await?.outcomes, [(id, Outcome::Later)]);
+        assert_eq!(
+            row(t.db(), T1, id).await?,
+            ("ready".into(), 0, earlier.clone())
+        );
+    }
+    let (state, attempts, error) = row(t.db(), T1, long).await?;
+    assert_eq!((state.as_str(), attempts), ("dead", 1));
+    assert_eq!(
+        error.as_deref(),
+        Some("ZN-J713: the handler asked to wait 604801 s, above the most of 604800 s")
+    );
+    Ok(())
+}
+
+/// A handler that asks to wait after its lease was taken from it (the token changed, as another
+/// worker's lease would): the release matches nothing and changes nothing, for a wait and for a wait
+/// past a week alike.
+struct Stolen {
+    owner_url: String,
+    wait: Duration,
+}
+
+impl zn_jobs::Handler for Stolen {
+    fn run<'a>(&'a self, job: &'a zn_jobs::Job, _tx: &'a zn_sql::Tx) -> zn_jobs::Running<'a> {
+        Box::pin(async move {
+            let owner = Admin::connect(&self.owner_url)
+                .await
+                .map_err(|e| zn_jobs::Failure::Never(e.to_string()))?;
+            owner
+                .script(&format!(
+                    "UPDATE zn_job SET lease_token = 'someone-else' WHERE id = {}",
+                    job.id
+                ))
+                .await
+                .map_err(|e| zn_jobs::Failure::Never(e.to_string()))?;
+            Err(zn_jobs::Failure::Later(self.wait))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_after_the_lease_was_lost_changes_nothing() -> common::Result {
+    let t = database().await?;
+    let waits = add(t.db(), T1, &job("waits")).await?;
+    let forever = add(t.db(), T1, &job("forever")).await?;
+    let stolen = |wait| Stolen {
+        owner_url: t.owner_url().to_owned(),
+        wait,
+    };
+    let handlers = Handlers::new()
+        .with("waits", stolen(Duration::from_secs(60)))
+        .with(
+            "forever",
+            stolen(zn_jobs::MAX_LATER + Duration::from_secs(1)),
+        );
+    let worker = Worker::new(t.db().clone(), handlers, vec![], quick())?;
+    assert_eq!(
+        worker.pass(T1).await?.outcomes,
+        [(waits, Outcome::LeaseLost), (forever, Outcome::LeaseLost)]
+    );
+    let owner = Admin::connect(t.owner_url()).await?;
+    for id in [waits, forever] {
+        assert_eq!(row(t.db(), T1, id).await?, ("running".into(), 1, None));
+        owner
+            .script(&format!(
+                "DO $$ BEGIN IF (SELECT lease_token FROM zn_job WHERE id = {id}) \
+                 IS DISTINCT FROM 'someone-else' THEN RAISE EXCEPTION 'released'; END IF; END $$"
+            ))
+            .await?;
+    }
+    Ok(())
+}
+
+// ── the state index leaves over the previous release | drop the state index (#595) ──
+
+/// Fails unless `zn_job__state__ix` is in the catalog exactly when `present` says so.
+async fn state_index(owner: &Admin, present: bool) -> common::Result {
+    let (wanted, why) = if present {
+        ("", "the release before has no state index")
+    } else {
+        ("NOT ", "the drop left the state index")
+    };
+    owner
+        .script(&format!(
+            "DO $$ BEGIN IF {wanted}EXISTS (SELECT 1 FROM pg_indexes \
+             WHERE indexname = 'zn_job__state__ix') THEN NULL; ELSE RAISE EXCEPTION '{why}'; \
+             END IF; END $$"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// `jobs-0009-drop-state-ix` over the release before it with data: only it is pending, it drops
+/// `zn_job__state__ix` and keeps every job, a worker then runs the ready job as before, and a second
+/// run finds nothing to apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_index_drop_upgrades_a_queue_of_the_previous_release() -> common::Result {
+    let t = zn_testkit::TestDb::new("jobs", common::SETUP).await?;
+    let role = zn_sql::ddl::AppRole::new(zn_sql::Ident::new("zn_app")?)?;
+    let list = zn_jobs::framework_migrations(&role)?;
+    let at = list
+        .iter()
+        .position(|x| x.id == "jobs-0009-drop-state-ix")
+        .ok_or("no jobs-0009-drop-state-ix")?;
+    let (previous, newer) = list.split_at(at);
+    let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    for migration in previous {
+        m.apply(migration).await?;
+    }
+    for migration in zn_sql::wave::framework_migrations(&role)? {
+        m.apply(&migration).await?;
+    }
+    // A queue as the previous release left it: a ready job, a running one, a finished one.
+    let owner = Admin::connect(t.owner_url()).await?;
+    state_index(&owner, true).await?;
+    owner
+        .script(
+            "INSERT INTO zn_job (tenant_id, kind, payload, run_as_role, max_attempts, attempts, \
+             state, lease_until, lease_token, finished_at) VALUES \
+             (1, 'work', '{}', 'test:worker', 3, 0, 'ready', NULL, NULL, NULL), \
+             (1, 'busy', '{}', 'test:worker', 3, 1, 'running', now() + interval '1 hour', 'live', \
+             NULL), \
+             (1, 'work', '{}', 'test:worker', 3, 1, 'done', NULL, NULL, now())",
+        )
+        .await?;
+
+    let pending = |applied: Vec<String>| {
+        list.iter()
+            .filter(|x| !applied.iter().any(|a| a == x.id))
+            .collect::<Vec<_>>()
+    };
+    let now = pending(m.applied().await?);
+    assert_eq!(
+        now.iter().map(|x| x.id).collect::<Vec<_>>(),
+        newer.iter().map(|x| x.id).collect::<Vec<_>>(),
+        "only the drop is pending"
+    );
+    for migration in now {
+        m.apply(migration).await?;
+    }
+    assert!(
+        pending(m.applied().await?).is_empty(),
+        "a second run finds nothing to apply"
+    );
+    m.unlock().await?;
+    state_index(&owner, false).await?;
+    owner
+        .script(
+            "DO $$ BEGIN IF (SELECT count(*) FROM zn_job) <> 3 THEN \
+             RAISE EXCEPTION 'the drop lost a job'; END IF; END $$",
+        )
+        .await?;
+
+    let recorder = Recorder::new(Act::Succeed);
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", recorder.clone()),
+        vec![],
+        quick(),
+    )?;
+    let pass = worker.pass(T1).await?;
+    assert_eq!(pass.outcomes.len(), 1, "{:?}", pass.outcomes);
+    assert_eq!(pass.outcomes[0].1, Outcome::Done);
+    assert_eq!(runs(t.db(), T1).await?.len(), 1);
     Ok(())
 }

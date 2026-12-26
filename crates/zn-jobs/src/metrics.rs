@@ -1,7 +1,9 @@
 //! What the worker's jobs did, per kind (CLAUDE.md rule 20; docs/decisions.md section 8 "Job and
 //! sandbox metrics"): how each leased job ended, its retries, its run time, its wait from due to
 //! lease, the module logic time (engine run and queue wait) of the jobs that called logic, the
-//! running jobs buried for a lease that ran out, and the queue's depth as last read.
+//! running jobs buried for a lease that ran out, the jobs buried for a kind no worker ran within the
+//! grace, the listed tenants skipped after a visit that found nothing, and the queue's depth as last
+//! read.
 //!
 //! The label `kind` is a closed set fixed when the worker is built: the kinds it has handlers for
 //! (the framework's `zn.*` kinds first, then the rest by name), at most [`crate::Config::metric_kinds`]
@@ -50,6 +52,15 @@ const CUT: usize = 6;
 /// The queue counts of [`QueueDepth`] (the label `state`).
 const STATES: &[&str] = &["ready", "running", "tenants_ready"];
 const DEPTH_READS: &[&str] = &["ok", "failed"];
+/// The label values of [`Failure`], in its order.
+const FAILURES: &[&str] = &[
+    "visit_timed_out",
+    "due_listing",
+    "tick",
+    "release_at_shutdown",
+    "record",
+    "visit_failed",
+];
 
 /// Bounds of a job's run time, in seconds (a lease is five minutes by default).
 const RUN_SECONDS: &[f64] = &[
@@ -70,7 +81,7 @@ const JOBS: Family = Family {
            backoff; buried: failed for good or could not run, dead; lease_lost: the lease was no \
            longer this worker's, its work rolled back; abandoned: a panic or a queue write that \
            failed, left to its lease; later: an effect job waiting without spending an attempt; \
-           cut: stopped at shutdown after the grace and released).",
+           cut: stopped at shutdown after the grace and given back).",
 };
 const RETRIES: Family = Family {
     name: "zn_job_retries_total",
@@ -114,6 +125,49 @@ const DEPTH_READ: Family = Family {
     name: "zn_job_queue_reads_total",
     help: "Reads of the queue depth, by outcome.",
 };
+const UNHANDLED: Family = Family {
+    name: "zn_jobs_unhandled_total",
+    help: "Jobs buried by a visit because no worker ran their kind within the grace \
+           (ZN_JOBS_UNHANDLED_GRACE_H, ZN-J820).",
+};
+const SKIPPED: Family = Family {
+    name: "zn_jobs_visits_skipped_total",
+    help: "Listed tenants the worker did not visit because their last visits found nothing it \
+           could lease, bury or tick (jobs of kinds it does not run, or rows other workers hold): \
+           skipped a poll, doubled per such visit up to ZN_JOBS_BARREN_MAX_MS, or to the first \
+           burial of jobs no worker here runs (#776).",
+};
+const BARREN: Family = Family {
+    name: "zn_jobs_barren_tenants",
+    help: "Tenants the worker keeps a skip for (listed tenants whose visits found nothing it runs), \
+           as last set.",
+};
+const BACKED_OFF: Family = Family {
+    name: "zn_jobs_barren_backed_off",
+    help: "Of zn_jobs_barren_tenants, those whose skip had not ended at the last walk of the skips \
+           (at most once a poll).",
+};
+const RELISTS: Family = Family {
+    name: "zn_jobs_relists_total",
+    help: "Due listings made at once after a full page of skipped tenants (ZN_JOBS_RELIST_MAX).",
+};
+const FAILED: Family = Family {
+    name: "zn_jobs_failures_total",
+    help: "Failures the worker logs and goes on past, by kind: a visit step past the visit bound \
+           (ZN-J709), a due listing that failed or timed out (ZN-J718), a schedule tick that failed, \
+           jobs cut at shutdown not given back (ZN-J710), an effect job's outcomes not recorded \
+           (ZN-J714).",
+};
+const OWED: Family = Family {
+    name: "zn_jobs_owed_ticks",
+    help: "Tenants owed a schedule tick (listed with a due schedule while at their share), as last \
+           set after a round.",
+};
+const RELIST_CAPPED: Family = Family {
+    name: "zn_jobs_relist_capped_total",
+    help: "Full pages of skipped tenants not listed again because ZN_JOBS_RELIST_MAX was spent for \
+           the poll: when it grows, the cap is low for the tenants skipped.",
+};
 
 /// The label sets of one list of kinds, made once per process and kept (label values are
 /// `&'static str`): as many as there are different kind lists, once in a serving process.
@@ -133,6 +187,10 @@ const STATE: Label = Label {
 const READ: Label = Label {
     name: "outcome",
     values: DEPTH_READS,
+};
+const FAILURE: Label = Label {
+    name: "failure",
+    values: FAILURES,
 };
 
 /// The labels of `values`, made the first time this process sees that list.
@@ -213,6 +271,31 @@ pub(crate) struct Metrics {
     depth_capped: Option<Gauge>,
     depth_cap: Option<Gauge>,
     depth_reads: Option<Counter>,
+    unhandled: Option<Counter>,
+    skipped: Option<Counter>,
+    barren: Option<Gauge>,
+    backed_off: Option<Gauge>,
+    relists: Option<Counter>,
+    relist_capped: Option<Counter>,
+    failures: Option<Counter>,
+    owed: Option<Gauge>,
+}
+
+/// A failure the worker logs and goes on past (#665), the label of `zn_jobs_failures_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// `ZN-J709`: a visit step (a lease, a writer slot) passed the visit bound.
+    VisitTimedOut,
+    /// `ZN-J718`: the due listing failed or timed out.
+    DueListing,
+    /// A schedule tick failed or timed out, at a visit or when owed.
+    Tick,
+    /// `ZN-J710`: jobs cut at shutdown were not given back.
+    ReleaseAtShutdown,
+    /// `ZN-J714`: an effect job's outcomes could not be recorded.
+    Record,
+    /// A visit's lease or its commit failed (a database error, "job visit failed"; #772).
+    VisitFailed,
 }
 
 impl Metrics {
@@ -242,6 +325,14 @@ impl Metrics {
             depth_capped: kept(registry.gauge(DEPTH_CAPPED, &[STATE])),
             depth_cap: kept(registry.gauge(DEPTH_CAP, &[])),
             depth_reads: kept(registry.counter(DEPTH_READ, &[READ])),
+            unhandled: kept(registry.counter(UNHANDLED, &[])),
+            skipped: kept(registry.counter(SKIPPED, &[])),
+            barren: kept(registry.gauge(BARREN, &[])),
+            backed_off: kept(registry.gauge(BACKED_OFF, &[])),
+            relists: kept(registry.counter(RELISTS, &[])),
+            relist_capped: kept(registry.counter(RELIST_CAPPED, &[])),
+            failures: kept(registry.counter(FAILED, &[FAILURE])),
+            owed: kept(registry.gauge(OWED, &[])),
             registry,
             index,
             other,
@@ -316,6 +407,70 @@ impl Metrics {
             if let Some(g) = &self.depth_capped {
                 g.set(&[i], i64::from(counted.capped));
             }
+        }
+    }
+
+    // ── jobs no worker ran and skipped visits | lease kinds (#598) ──
+
+    /// A visit buried `n` jobs of a kind no worker ran within the grace.
+    pub(crate) fn unhandled(&self, n: u64) {
+        if n > 0
+            && let Some(c) = &self.unhandled
+        {
+            c.add(&[], n);
+        }
+    }
+
+    /// The loop skipped a listed tenant whose last visit found nothing.
+    pub(crate) fn skipped(&self) {
+        if let Some(c) = &self.skipped {
+            c.add(&[], 1);
+        }
+    }
+
+    // ── the barren skips and the relist | #733 ──
+
+    /// The worker keeps `n` skips.
+    pub(crate) fn barren(&self, n: usize) {
+        if let Some(g) = &self.barren {
+            g.set(&[], i64::try_from(n).unwrap_or(i64::MAX));
+        }
+    }
+
+    /// `n` skips had not ended at the last walk of the skips.
+    pub(crate) fn backed_off(&self, n: usize) {
+        if let Some(g) = &self.backed_off {
+            g.set(&[], i64::try_from(n).unwrap_or(i64::MAX));
+        }
+    }
+
+    /// The loop listed again at once after a full page of skipped tenants.
+    pub(crate) fn relisted(&self) {
+        if let Some(c) = &self.relists {
+            c.add(&[], 1);
+        }
+    }
+
+    /// A full page of skipped tenants was not listed again: the poll's relist budget was spent.
+    pub(crate) fn relist_capped(&self) {
+        if let Some(c) = &self.relist_capped {
+            c.add(&[], 1);
+        }
+    }
+
+    // ── failures logged and gone past, owed ticks | #665 ──
+
+    /// The worker logged `failure` and went on.
+    pub(crate) fn failed(&self, failure: Failure) {
+        if let Some(c) = &self.failures {
+            c.add(&[failure as usize], 1);
+        }
+    }
+
+    /// `n` tenants are owed a tick.
+    pub(crate) fn owed(&self, n: usize) {
+        if let Some(g) = &self.owed {
+            g.set(&[], i64::try_from(n).unwrap_or(i64::MAX));
         }
     }
 }
@@ -430,6 +585,26 @@ mod tests {
         m.cut(m.kind("a:b"));
         m.expired(0);
         m.expired(3);
+        m.unhandled(0);
+        m.unhandled(2);
+        m.skipped();
+        m.barren(250);
+        m.backed_off(7);
+        m.relisted();
+        m.relisted();
+        m.relist_capped();
+        for f in [
+            Failure::VisitTimedOut,
+            Failure::DueListing,
+            Failure::DueListing,
+            Failure::Tick,
+            Failure::ReleaseAtShutdown,
+            Failure::Record,
+            Failure::VisitFailed,
+        ] {
+            m.failed(f);
+        }
+        m.owed(3);
         m.leased(m.kind("unknown:kind"), Duration::from_secs(4), true);
         let text = rendered(&m);
         for line in [
@@ -442,6 +617,19 @@ mod tests {
             "zn_jobs_total{kind=\"a:b\",outcome=\"cut\"} 1\n",
             "zn_jobs_total{kind=\"zn.sweep\",outcome=\"done\"} 1\n",
             "zn_jobs_expired_total 3\n",
+            "zn_jobs_unhandled_total 2\n",
+            "zn_jobs_visits_skipped_total 1\n",
+            "zn_jobs_barren_tenants 250\n",
+            "zn_jobs_barren_backed_off 7\n",
+            "zn_jobs_relists_total 2\n",
+            "zn_jobs_relist_capped_total 1\n",
+            "zn_jobs_failures_total{failure=\"visit_timed_out\"} 1\n",
+            "zn_jobs_failures_total{failure=\"due_listing\"} 2\n",
+            "zn_jobs_failures_total{failure=\"tick\"} 1\n",
+            "zn_jobs_failures_total{failure=\"release_at_shutdown\"} 1\n",
+            "zn_jobs_failures_total{failure=\"record\"} 1\n",
+            "zn_jobs_failures_total{failure=\"visit_failed\"} 1\n",
+            "zn_jobs_owed_ticks 3\n",
             "zn_job_retries_total{kind=\"other\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"5\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"2.5\"} 0\n",

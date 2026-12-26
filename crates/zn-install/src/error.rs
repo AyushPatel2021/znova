@@ -1,6 +1,6 @@
-//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`,
-//! `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160`, `ZN-M162`, `ZN-M163` or `ZN-M166` code
-//! (`docs/error-codes.md`).
+//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M102`,
+//! `ZN-M110`, `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160`, `ZN-M162`, `ZN-M163`, `ZN-M166` or
+//! `ZN-H819` code (`docs/error-codes.md`).
 
 use std::fmt;
 
@@ -8,6 +8,9 @@ use zn_engine::check::Finding;
 use zn_runtime::LogicError;
 use zn_schema::{PlanError, Risk};
 use zn_sql::DbError;
+
+/// The tenant ids a `ZN-M096` names before it counts the others.
+const DELETE_JOBS_NAMED: usize = 10;
 
 /// Why an install or upgrade did not happen, or stopped. Every variant names what to fix; an upgrade
 /// that stopped part way is resumed by running it again.
@@ -155,6 +158,55 @@ pub enum InstallError {
     /// could not be written, so the action rolled back with it (docs/decisions.md 7.7 "No action
     /// without its record"); the code is the audit error's.
     Audit(zn_sql::audit::AuditError),
+    /// `ZN-H819`: the unique index of the numbered field `field` (`model.field`) cannot be built:
+    /// its rows hold `count` numbers more than once (`None` when counting them failed too), which
+    /// a field installed numbered before the planner built that index can (docs/decisions.md 7.17
+    /// part 4, #573). The run dropped the index the failed build left; `tenants` are the tenants
+    /// whose rows repeat with their counts, by id (empty when counting failed), which the executor
+    /// holds ([`InstallError::NumbersHeld`]) before it finishes the release without the index, and
+    /// stops with this error only when it knows none. Never a value, nor a tenant, in the text.
+    NumberedDuplicates {
+        field: String,
+        count: Option<u64>,
+        tenants: Vec<(i64, u64)>,
+    },
+    /// `ZN-H819`, a tenant's hold: its rows hold `count` numbers of the numbered field `field` more
+    /// than once, so the field's unique index cannot be built; the tenant stays held until its
+    /// numbers are its own and a run builds the index (docs/decisions.md 7.17 part 4). Never a value
+    /// in the text.
+    NumbersHeld { field: String, count: u64 },
+    /// `ZN-M096`: delete jobs too big for one request still run past `ZN_INSTALL_CASCADE_WAIT_MS`
+    /// (docs/decisions.md 5 "The install waits for delete jobs"), or cannot end at all: `tenants`
+    /// are the tenants with such a job, by id; `stuck`, those of them held with a job past its
+    /// point of no return (`deleting` or `blocked`), which cannot move until the tenant does.
+    /// `steps` are the foreign keys the schema half would add (constraint names; empty: the data
+    /// half, before a tenant's data step), `in_part` whether the phase ran in part. Tenant ids and
+    /// constraint names only, never a value.
+    DeleteJobs {
+        tenants: Vec<i64>,
+        stuck: Vec<i64>,
+        steps: Vec<String>,
+        in_part: bool,
+    },
+    /// `ZN-M102`: the install's wait for delete jobs (`ZN_INSTALL_CASCADE_WAIT_MS`, `zn migrate
+    /// --cascade-wait-ms`) is not a whole number of milliseconds from [`crate::CascadeWait::MIN_MS`]
+    /// to [`crate::CascadeWait::MAX_MS`]; `given` is the value as written.
+    CascadeWaitMs { given: String },
+    /// `ZN-M091`: a run asked to contract (`zn migrate --contract`) while `tenants` of the run, by
+    /// id, have a delete job checking or deleting their records: the walk would pass them over, so
+    /// they would not finish the data steps of the release the contract closes (docs/decisions.md 5
+    /// "The install waits for delete jobs"). `release: None`: refused before the schema half, nothing
+    /// changed. `Some`: refused right before that release's contract, under the contract lock (the
+    /// tenants with such a job read again), or past `ZN_INSTALL_CASCADE_WAIT_MS` while a job's move
+    /// into `checking` holds the lock (no tenant named); its contract steps did not run.
+    /// `new_target`: the contract was the pending release's, which a new target runs first, with
+    /// or without `--contract`; the new release's expand needs it, so the whole run is refused,
+    /// nothing changed, and the pending release stays expanded and serves.
+    ContractJobs {
+        release: Option<i64>,
+        tenants: Vec<i64>,
+        new_target: bool,
+    },
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -225,7 +277,7 @@ impl InstallError {
             Self::Data(_) => "ZN-M088",
             Self::DataBroken { .. } => "ZN-M089",
             Self::DataRefused { .. } => "ZN-M090",
-            Self::ContractHeld { .. } => "ZN-M091",
+            Self::ContractHeld { .. } | Self::ContractJobs { .. } => "ZN-M091",
             Self::PageRows { .. } => "ZN-M110",
             Self::PageLock { .. } => "ZN-M112",
             Self::PageLimit(_) => "ZN-M130",
@@ -240,6 +292,9 @@ impl InstallError {
             Self::RelaxClock { .. } => "ZN-M163",
             Self::LockNotHeld => "ZN-M166",
             Self::Audit(e) => e.code(),
+            Self::NumberedDuplicates { .. } | Self::NumbersHeld { .. } => "ZN-H819",
+            Self::DeleteJobs { .. } => "ZN-M096",
+            Self::CascadeWaitMs { .. } => "ZN-M102",
         }
     }
 
@@ -278,6 +333,8 @@ impl From<zn_logic::LogicFault> for InstallError {
                 function: "reading its records".to_owned(),
                 error: zn_logic::error::over_input(limit, read),
             },
+            // The executor's loads never ask for the check (`Effects::frozen_refs`): a bug.
+            e @ zn_logic::LogicFault::Deleting { .. } => Self::Record(e.to_string()),
         }
     }
 }
@@ -345,28 +402,15 @@ impl fmt::Display for InstallError {
                 field,
                 message,
             } => write!(f, "recomputed {model}.{field}: {message}"),
-            Self::Removed { modules } => write!(
-                f,
-                "the target no longer holds the installed module(s) {}; put them back on the \
-                 module path, or remove them explicitly (zn migrate --downgrade)",
-                modules.join(", ")
-            ),
-            Self::Downgrade { modules } => write!(
-                f,
-                "the target lowers the version of {} while raising others; deploy one release, \
-                 or downgrade explicitly (zn migrate --downgrade)",
-                modules.join(", ")
-            ),
-            Self::Unfinished { release } => write!(
-                f,
-                "release {release} stopped part way toward other modules; run the install of \
-                 those modules again to finish it first"
-            ),
+            Self::Removed { .. } | Self::Downgrade { .. } | Self::Unfinished { .. } => {
+                self.fmt_target(f)
+            }
             Self::DataRole(m) => write!(
                 f,
                 "the data steps must run as a role row-level security filters: {m}"
             ),
             Self::Partitions(_) | Self::Audit(_) => self.fmt_coded(f),
+            Self::NumberedDuplicates { .. } | Self::NumbersHeld { .. } => self.fmt_numbered(f),
             Self::RelaxBeforeView { .. } | Self::RelaxClock { .. } | Self::LockNotHeld => {
                 self.fmt_relax(f)
             }
@@ -377,12 +421,19 @@ impl fmt::Display for InstallError {
             Self::PageRows { .. }
             | Self::PageLock { .. }
             | Self::ComputeMs { .. }
+            | Self::CascadeWaitMs { .. }
             | Self::PageBudget { .. } => self.fmt_setting(f),
             Self::PageLimit(page) => page.fmt(f),
             Self::ContractHeld { .. }
             | Self::NotHeld { .. }
             | Self::ReleaseText { .. }
             | Self::ReleaseNotNow { .. } => self.fmt_hold(f),
+            Self::DeleteJobs { .. } => self.fmt_delete_jobs(f),
+            Self::ContractJobs {
+                release,
+                tenants,
+                new_target,
+            } => Self::fmt_contract_jobs(f, *release, tenants, *new_target),
         }
     }
 }
@@ -460,6 +511,14 @@ impl InstallError {
                 crate::ComputeDeadline::MIN_MS,
                 crate::ComputeDeadline::MAX_MS,
                 crate::ComputeDeadline::VAR
+            ),
+            Self::CascadeWaitMs { given } => write!(
+                f,
+                "{given:?} ms for the install's wait for delete jobs: give a whole number from {} \
+                 to {} ({}, zn migrate --cascade-wait-ms)",
+                crate::CascadeWait::MIN_MS,
+                crate::CascadeWait::MAX_MS,
+                crate::CascadeWait::VAR
             ),
             Self::PageBudget { given } => write!(
                 f,
@@ -584,6 +643,133 @@ impl InstallError {
             ),
         }
     }
+
+    /// The text of delete jobs the install waits for (`ZN-M096`): at most the first ten tenant ids
+    /// and the number of the others, the held ones whose job cannot move, the foreign keys of the
+    /// schema half and whether its phase ran in part, and the remedy.
+    fn fmt_delete_jobs(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::DeleteJobs {
+            tenants,
+            stuck,
+            steps,
+            in_part,
+        } = self
+        else {
+            return Ok(());
+        };
+        let first = |ids: &[i64]| {
+            let named = ids
+                .iter()
+                .take(DELETE_JOBS_NAMED)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            match ids.len().checked_sub(DELETE_JOBS_NAMED) {
+                Some(more) if more > 0 => format!("{named} and {more} more"),
+                _ => named,
+            }
+        };
+        if steps.is_empty() {
+            write!(
+                f,
+                "tenant(s) {} have delete jobs checking or deleting their records, so their data \
+                 step cannot run now; nothing of theirs was changed (the other tenants moved)",
+                first(tenants)
+            )?;
+        } else {
+            write!(
+                f,
+                "tenant(s) {} have live delete jobs on tables the foreign key(s) {} point at",
+                first(tenants),
+                steps.join(", ")
+            )?;
+            f.write_str(if *in_part {
+                "; the schema phase ran in part, and the next run resumes it"
+            } else {
+                "; nothing of the release was applied"
+            })?;
+        }
+        if !stuck.is_empty() {
+            write!(
+                f,
+                "; held tenant(s) {} have a job past its point of no return, which cannot move \
+                 while they are held",
+                first(stuck)
+            )?;
+        }
+        f.write_str(
+            ". Run zn migrate again once their delete jobs end (GET /api/v1/jobs/{id}); a job \
+             blocked (ZN-J732) needs its referrer removed, and a held tenant's job past its point \
+             of no return needs a release without this change that moves the tenant first",
+        )
+    }
+
+    /// The text of a contract refused for delete jobs (`ZN-M091`): the first tenants by id, then
+    /// how many more; for the pending release's contract a new target runs first (`new_target`),
+    /// what the new target waits for.
+    fn fmt_contract_jobs(
+        f: &mut fmt::Formatter<'_>,
+        release: Option<i64>,
+        tenants: &[i64],
+        new_target: bool,
+    ) -> fmt::Result {
+        let named = tenants
+            .iter()
+            .take(DELETE_JOBS_NAMED)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = tenants.len().saturating_sub(DELETE_JOBS_NAMED);
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        match release {
+            Some(release) if new_target => {
+                let jobs = if tenants.is_empty() {
+                    "a delete job moves into its checking phase (the contract lock stayed held \
+                     past ZN_INSTALL_CASCADE_WAIT_MS)"
+                        .to_owned()
+                } else {
+                    format!(
+                        "tenant(s) {named}{more} have delete jobs checking or deleting their \
+                         records (their data steps of that release would be passed over)"
+                    )
+                };
+                return write!(
+                    f,
+                    "a new target first runs the contract of release {release}, which cannot run \
+                     while {jobs}; nothing was changed and release {release} stays expanded and \
+                     serves. Run zn migrate again once their delete jobs end (GET \
+                     /api/v1/jobs/{{id}})"
+                );
+            }
+            None => write!(
+                f,
+                "the contract cannot run while tenant(s) {named}{more} have delete jobs checking \
+                 or deleting their records (their data steps would be passed over); nothing was \
+                 changed"
+            )?,
+            Some(release) if tenants.is_empty() => write!(
+                f,
+                "the contract of release {release} cannot run while a delete job moves into its \
+                 checking phase (the contract lock stayed held past \
+                 ZN_INSTALL_CASCADE_WAIT_MS); its contract steps did not run"
+            )?,
+            Some(release) => write!(
+                f,
+                "the contract of release {release} cannot run while tenant(s) {named}{more} have \
+                 delete jobs checking or deleting their records (their data steps would be \
+                 passed over); its contract steps did not run"
+            )?,
+        }
+        f.write_str(
+            ". Run zn migrate --contract again once their delete jobs end (GET \
+             /api/v1/jobs/{id}), or run without --contract: the tenants then move once their \
+             jobs end and the contract runs on a later run",
+        )
+    }
 }
 
 impl std::error::Error for InstallError {}
@@ -659,6 +845,60 @@ fn partition_text(
     let text = e.to_string();
     let code = format!("{}: ", e.code());
     f.write_str(text.strip_prefix(&code).unwrap_or(&text))
+}
+
+// ── a numbered field's unique index | docs/decisions.md 7.17 part 4, #573 ──
+
+impl InstallError {
+    /// The text of a target the installed release refuses (`ZN-M084`-`ZN-M086`); moved out of
+    /// `fmt` to keep it within the line limit when `ZN-H819` joined it.
+    fn fmt_target(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Removed { modules } => write!(
+                f,
+                "the target no longer holds the installed module(s) {}; put them back on the \
+                 module path, or remove them explicitly (zn migrate --downgrade)",
+                modules.join(", ")
+            ),
+            Self::Downgrade { modules } => write!(
+                f,
+                "the target lowers the version of {} while raising others; deploy one release, \
+                 or downgrade explicitly (zn migrate --downgrade)",
+                modules.join(", ")
+            ),
+            Self::Unfinished { release } => write!(
+                f,
+                "release {release} stopped part way toward other modules; run the install of \
+                 those modules again to finish it first"
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The text of a numbered field whose numbers repeat (`ZN-H819`).
+    fn fmt_numbered(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::NumbersHeld { field, count } = self {
+            return write!(
+                f,
+                "this tenant's records hold {count} number(s) of the numbered field {field} more \
+                 than once, so its unique index cannot be built; the tenant is held until they have \
+                 numbers of their own and a run builds the index"
+            );
+        }
+        let Self::NumberedDuplicates { field, count, .. } = self else {
+            return Ok(());
+        };
+        let held = match count {
+            Some(n) => format!("{n} number(s) more than once"),
+            None => "a number more than once (counting them failed)".to_owned(),
+        };
+        write!(
+            f,
+            "the numbered field {field} holds {held}, so its unique index cannot be built; the \
+             run dropped the index it left and stopped. Give those records numbers of their own, \
+             or retire the field and number a new one, then run again"
+        )
+    }
 }
 
 #[cfg(test)]
@@ -739,8 +979,6 @@ mod tests {
                 release: 4,
                 tenants: vec![1, 2],
             },
-            InstallError::PageRows { given: "0".into() },
-            InstallError::PageLock { given: "0".into() },
             InstallError::PageLimit(Box::new(PastLimit {
                 model: "m:x".into(),
                 module: "m".into(),
@@ -750,8 +988,6 @@ mod tests {
                 last: 7,
                 error: LogicError::new(LogicCode::Timeout, "x"),
             })),
-            InstallError::ComputeMs { given: "0".into() },
-            InstallError::PageBudget { given: "0".into() },
             InstallError::ComputeRefused(Box::new(Refused {
                 model: "m".into(),
                 rows: Some((1, 2)),
@@ -761,6 +997,7 @@ mod tests {
         .into_iter()
         .chain(release_errors())
         .chain(relax_errors())
+        .chain(setting_and_wait_errors())
         .collect::<Vec<_>>();
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
         for e in &all {
@@ -929,6 +1166,146 @@ mod tests {
         assert!(
             text.ends_with("directly or through a pooler in session mode"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn repeated_numbers_name_the_field_and_the_count_or_that_counting_failed() {
+        let counted = InstallError::NumberedDuplicates {
+            field: "demo:item.number".to_owned(),
+            count: Some(4),
+            tenants: vec![(1, 3), (2, 1)],
+        }
+        .to_string();
+        assert!(
+            counted.starts_with(
+                "ZN-H819: the numbered field demo:item.number holds 4 number(s) more than once"
+            ),
+            "{counted}"
+        );
+        let failed = InstallError::NumberedDuplicates {
+            field: "demo:item.number".to_owned(),
+            count: None,
+            tenants: vec![],
+        }
+        .to_string();
+        assert!(
+            failed.starts_with(
+                "ZN-H819: the numbered field demo:item.number holds a number more than once \
+                 (counting them failed), so its unique index cannot be built"
+            ),
+            "{failed}"
+        );
+        assert!(failed.ends_with("then run again"), "{failed}");
+        assert!(
+            !counted.contains("(1, 3)"),
+            "no tenant in the text: {counted}"
+        );
+    }
+
+    #[test]
+    fn a_tenant_held_for_repeated_numbers_names_the_field_and_its_count() {
+        let held = InstallError::NumbersHeld {
+            field: "demo:item.number".to_owned(),
+            count: 2,
+        };
+        assert_eq!(held.code(), "ZN-H819");
+        let text = held.to_string();
+        assert!(
+            text.starts_with(
+                "ZN-H819: this tenant's records hold 2 number(s) of the numbered field \
+                 demo:item.number more than once"
+            ),
+            "{text}"
+        );
+        assert!(text.ends_with("a run builds the index"), "{text}");
+    }
+
+    /// The settings' errors, and the install's wait for delete jobs (`ZN-M096`).
+    fn setting_and_wait_errors() -> Vec<InstallError> {
+        vec![
+            InstallError::PageRows { given: "0".into() },
+            InstallError::PageLock { given: "0".into() },
+            InstallError::ComputeMs { given: "0".into() },
+            InstallError::PageBudget { given: "0".into() },
+            InstallError::DeleteJobs {
+                tenants: vec![1],
+                stuck: vec![],
+                steps: vec![],
+                in_part: false,
+            },
+            InstallError::CascadeWaitMs { given: "x".into() },
+        ]
+    }
+
+    #[test]
+    fn a_contract_refused_for_delete_jobs_names_the_first_tenants() {
+        let text = |n: i64| {
+            InstallError::ContractJobs {
+                release: None,
+                tenants: (1..=n).collect(),
+                new_target: false,
+            }
+            .to_string()
+        };
+        let one = text(1);
+        assert!(
+            one.starts_with("ZN-M091: the contract cannot run while tenant(s) 1 have"),
+            "{one}"
+        );
+        assert!(one.contains("nothing was changed"), "{one}");
+        let many = text(12);
+        assert!(
+            many.contains("tenant(s) 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 2 more have"),
+            "{many}"
+        );
+    }
+
+    #[test]
+    fn a_contract_refused_under_the_lock_names_the_release_and_what_to_run() {
+        let text = |tenants: Vec<i64>, new_target: bool| {
+            InstallError::ContractJobs {
+                release: Some(7),
+                tenants,
+                new_target,
+            }
+            .to_string()
+        };
+        // Asked for: the release's contract steps did not run; --contract again or without it.
+        let asked = text(vec![3], false);
+        assert!(
+            asked.starts_with(
+                "ZN-M091: the contract of release 7 cannot run while tenant(s) 3 have"
+            ),
+            "{asked}"
+        );
+        assert!(asked.contains("its contract steps did not run"), "{asked}");
+        assert!(asked.contains("or run without --contract"), "{asked}");
+        let deadline = text(vec![], false);
+        assert!(
+            deadline.contains("release 7 cannot run while a delete job moves into its checking"),
+            "{deadline}"
+        );
+        // A new target: nothing changed, the pending release serves, and running without
+        // --contract is no way out (it runs the same contract first).
+        let first = text(vec![3, 4], true);
+        assert!(
+            first.starts_with(
+                "ZN-M091: a new target first runs the contract of release 7, which cannot run \
+                 while tenant(s) 3, 4 have"
+            ),
+            "{first}"
+        );
+        assert!(
+            first.contains("nothing was changed and release 7 stays expanded and serves"),
+            "{first}"
+        );
+        assert!(first.ends_with("GET /api/v1/jobs/{id})"), "{first}");
+        assert!(!first.contains("--contract"), "{first}");
+        let in_flight = text(vec![], true);
+        assert!(
+            in_flight.contains("which cannot run while a delete job moves into its checking phase"),
+            "{in_flight}"
         );
     }
 }

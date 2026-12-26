@@ -19,7 +19,9 @@ use zn_sql::Ident;
 use zn_sql::query::{Col, Dir, OrderBy};
 
 use super::filter::hidden;
-use super::filter::{Segment, caller_field_names, caller_names, field_names, segment};
+use super::filter::{
+    Segment, caller_field_names, caller_names, field_names, segment, sensitive_unusable,
+};
 use super::{CompileError, Compiler, Reader, Scope};
 use crate::check::code;
 use crate::manifest::{FieldKind, OrderTerm};
@@ -170,6 +172,14 @@ impl Compiler<'_> {
             && !caller_names(self.reg, f, roles, true)
         {
             self.unknown_sort_field(m, name, at, reader);
+            return None;
+        }
+        // A sealed value has no order (decisions 7.11): a caller's term is refused, a term of the
+        // default order (`zn check` refuses one, `ZN-E262`) is left out like an unreadable ref.
+        if let (Reader::Roles(_), Err(e)) = (reader, sensitive_unusable(f, "sort on", at)) {
+            if !default {
+                self.errors.push(e);
+            }
             return None;
         }
         if matches!(
@@ -543,6 +553,61 @@ mod tests {
         assert_eq!(
             compiled(&[]),
             want(&[("ordered_on", true, false), ("id", true, false)])
+        );
+    }
+
+    #[test]
+    fn a_default_order_term_on_a_sensitive_field_is_left_out() {
+        // A state `zn check` refuses (ZN-E262), so only an older manifest could hold it.
+        let mut reg = registry();
+        let Some(contact) = reg.model("contacts:contact").map(Model::handle) else {
+            panic!("fixtures");
+        };
+        if let Some(m) = reg.model_mut(contact) {
+            m.order = ["birthday", "name"]
+                .into_iter()
+                .map(|f| OrderTerm {
+                    field: f.to_owned(),
+                    desc: false,
+                })
+                .collect();
+            for f in m.fields_mut().iter_mut().filter(|f| f.name == "birthday") {
+                f.sensitive = true;
+            }
+        }
+        let ctx = Ctx {
+            user: Some(7),
+            company: Some(3),
+            companies: crate::compile::Companies::Listed(vec![3, 4]),
+            tenant: 1,
+            today: Date::UNIX_EPOCH,
+            utc_offset_minutes: 0,
+            inline_companies: crate::compile::INLINE_COMPANIES,
+            filter_limits: crate::compile::FilterLimits::DEFAULT,
+        };
+        let roles = reg.role_set(["contacts:manager"]);
+        let mut c = Compiler::new(&reg, &ctx);
+        let Ok(Access::Allow(scope)) = c.scope(contact, &roles, Operation::Read, None) else {
+            panic!("the manager reads contacts");
+        };
+        let columns = |o: Vec<OrderBy>| -> Vec<String> {
+            o.iter().map(|t| t.col.column.as_str().to_owned()).collect()
+        };
+        assert_eq!(
+            c.order(&scope, &[]).map(columns).map_err(|e| e.len()),
+            Ok(vec!["name".to_owned(), "id".to_owned()])
+        );
+        // Asked for, it is refused.
+        let asked = [OrderTerm {
+            field: "birthday".to_owned(),
+            desc: false,
+        }];
+        assert_eq!(
+            c.order(&scope, &asked).err().map(|e| e
+                .iter()
+                .map(|e| (e.code, e.pointer.clone()))
+                .collect::<Vec<_>>()),
+            Some(vec![("ZN-H687", "/0/field".to_owned())])
         );
     }
 }

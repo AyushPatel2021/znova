@@ -13,7 +13,10 @@
 //! The password passes the length and strength rules (`422 ZN-A509`, `ZN-A621`, pointer
 //! `/password`; the request's host is a context word) and the breached list (`422 ZN-A620`; `503
 //! ZN-A622` while no verified list answers, `503 ZN-A626` past `ZN_BREACHED_TIMEOUT_MS`: never set
-//! unchecked; docs/decisions.md 7.9). The check sends no statement.
+//! unchecked; docs/decisions.md 7.9). The check sends no statement. A signed-in caller sets at most
+//! `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` passwords, whoever the target (`429 ZN-A504` with
+//! `Retry-After`, the code a sign-in past its limit answers; docs/decisions.md 7.9 "Password sets
+//! per user").
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -50,6 +53,9 @@ pub async fn set(
     bytes: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     let model = model(&state, &model_id)?;
+    // Access before anything about the model's kind: one the caller may not update answers like a
+    // missing one, principal or not.
+    let scope = scope(&state, &caller, model, Operation::Update, None)?;
     let id = path_id(&id)?;
     let (Some(p), Some(passwords)) = (state.registry().principal(), state.passwords()) else {
         return Err(no_password(&model.id));
@@ -62,7 +68,6 @@ pub async fn set(
     let Some(password) = b.get("password").and_then(Json::as_str) else {
         return Err(ApiError::shape("/password", "password must be a string"));
     };
-    let scope = scope(&state, &caller, model, Operation::Update, None)?;
     admin_gate(&scope.rows).inspect_err(|e| refused(&caller, id, e.code))?;
     let Some(login) = model.field(&p.login).and_then(|f| f.column()) else {
         return Err(ApiError::internal("the principal login has no column"));
@@ -106,6 +111,11 @@ pub async fn set(
             .await
             .map(|()| true)
     };
+    // A user past their password sets (`429 ZN-A504`, before any check, read or hash) is logged
+    // like every refusal.
+    if let Err(e @ zn_auth::AuthError::TooManySets { .. }) = &set {
+        refused(&caller, id, e.code());
+    }
     if !set.map_err(|e| password_error(&e))? {
         let e = own_refused();
         refused(&caller, id, e.code);
@@ -160,7 +170,7 @@ fn password_error(e: &zn_auth::AuthError) -> ApiError {
 /// from the compiler's scope: [`Cond::True`] only for an account-wide administrator). It reads no
 /// database and does not depend on the record, so nothing tells an existing user from a missing one.
 fn admin_gate(rows: &Cond) -> Result<(), ApiError> {
-    if *rows != Cond::True {
+    if !crate::caller::administers(Some(rows)) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             code::PASSWORD_ADMIN,
@@ -196,6 +206,19 @@ fn refused(caller: &Caller, target: i64, code: &'static str) {
 mod tests {
     use super::*;
     use zn_sql::query::CmpOp;
+
+    #[test]
+    fn too_many_sets_answers_429_with_retry_after() {
+        let e = password_error(&zn_auth::AuthError::TooManySets {
+            retry_after: std::time::Duration::from_millis(2500),
+        });
+        assert_eq!(
+            (e.status, e.code),
+            (StatusCode::TOO_MANY_REQUESTS, "ZN-A504")
+        );
+        assert_eq!(e.retry_after, Some(std::time::Duration::from_secs(3)));
+        assert!(e.message.contains("password changes"), "{}", e.message);
+    }
 
     #[test]
     fn an_account_wide_administrator_passes() {

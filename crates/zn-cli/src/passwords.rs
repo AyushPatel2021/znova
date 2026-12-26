@@ -104,7 +104,10 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, CliError> {
     match tokio::task::spawn_blocking(work).await {
         Ok(result) => result.map_err(CliError::from),
-        Err(e) => Err(CliError::Spawn(format!("the passwords task stopped: {e}"))),
+        Err(e) => Err(CliError::Spawn(format!(
+            "the passwords task stopped: {}",
+            zn_sql::task::stopped(&e)
+        ))),
     }
 }
 

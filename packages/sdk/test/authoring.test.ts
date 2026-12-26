@@ -297,26 +297,43 @@ test("the typed registry lists every model's fields with their kinds", () => {
 /** A manifest with what the contract changes on purpose taken out. */
 /** Actions the contract's examples added (`<model> <action>`): new behaviour, not a changed one. */
 const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen", "sales:order send_quote"]);
-/** Fields the privacy contract's examples added (`<model> <field>`): a sensitive field with lookup; and the sequences contract's order company, the number's scope. */
-const NEW_FIELDS: ReadonlySet<string> = new Set(["contacts:contact tax_number", "sales:order company"]);
-/** Keys the privacy contract added (decisions 7.11), `ai` only as a field's `true`, never an action's mode; and the sequences contract's `sequence` (decisions 7.17). */
-const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention", "sequence"]);
+/** Fields the privacy contract's examples added (`<model> <field>`): a sensitive field with lookup; the sequences contract's order company, the number's scope; and the brand fields of base's company (decisions 7.24, #554). */
+const NEW_FIELDS: ReadonlySet<string> = new Set(["contacts:contact tax_number", "sales:order company", "base:company logo", "base:company color", "base:company accent"]);
+/** Constraints added since (`<model> <constraint>`): the hex form of base's brand colours (#554), and the layout store contract of base's preferences (#607). */
+const NEW_CONSTRAINTS: ReadonlySet<string> = new Set(["base:company color_format", "base:company accent_format", "base:user_preference panes_layout"]);
+/** Keys the privacy contract added (decisions 7.11), `ai` only as a field's `true`, never an action's mode; the sequences contract's `sequence` (decisions 7.17); and the templates contract's `capabilities.brand` (decisions 7.24), on base's company since #554. */
+const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention", "sequence", "brand"]);
+
+/** Versions raised since (`<module>` to `[before, now]`): the sales example gained its views (decisions 4.2 part 11.3). */
+const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = { sales: ["0.2.0", "0.2.1"], base: ["0.5.0", "0.5.1"] };
 
 function comparable(m: ManifestJson): unknown {
   const json = JSON.parse(JSON.stringify(m)) as Record<string, unknown> & {
     access?: { model: string; role: string }[];
     rules?: { model: string; name: string }[];
-    models?: { id: string; actions?: { name: string }[]; fields: { name: string }[] }[];
+    models?: { id: string; actions?: { name: string }[]; constraints?: { name: string }[]; fields: { name: string }[] }[];
   };
   delete json["logic"];
   // Mail definitions are new in the mail contract; `timeline: true` now reads back as `{}`.
   delete json["mails"];
   delete json["mailboxes"];
+  // Reports, partials and patches are new in the templates contract (decisions 7.24).
+  delete json["reports"];
+  delete json["partials"];
+  delete json["patches"];
+  // Views are new in the views contract (decisions 4.2 part 11), and a module that gains them raises its version.
+  delete json["views"];
+  const raised = RAISED_VERSIONS[m.module.name];
+  if (raised !== undefined && m.module.version === raised[1]) json["module"] = { ...m.module, version: raised[0] };
   json.access?.sort((a, b) => `${a.model} ${a.role}`.localeCompare(`${b.model} ${b.role}`));
   json.rules?.sort((a, b) => `${a.model} ${a.name}`.localeCompare(`${b.model} ${b.name}`));
   for (const model of json.models ?? []) {
     if (model.actions !== undefined) model.actions = model.actions.filter((a) => !NEW_ACTIONS.has(`${model.id} ${a.name}`));
     model.fields = model.fields.filter((f) => !NEW_FIELDS.has(`${model.id} ${f.name}`));
+    if (model.constraints?.some((c) => NEW_CONSTRAINTS.has(`${model.id} ${c.name}`)) === true) {
+      model.constraints = model.constraints.filter((c) => !NEW_CONSTRAINTS.has(`${model.id} ${c.name}`));
+      if (model.constraints.length === 0) Reflect.deleteProperty(model, "constraints");
+    }
   }
   const strip = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(strip);
@@ -812,4 +829,136 @@ test("a record's id that is not an id is refused by remove and by the child list
   const once = { get id(): unknown { reads += 1; return reads === 1 ? 7n : "x"; } };
   assert.deepEqual(run((_o, ctx) => ctx.delete(once)), { ops: [{ op: "delete", model: "t:order", id: "7" }] });
   assert.equal(reads, 1);
+});
+
+// ── The user's companies above the inline bound | #325 ──
+
+/** The params of a user in `count` companies (ids 1 to `count`) as the host gives them at `inline` (docs/decisions.md 3). */
+function companyParams(count: number, inline: number, token?: string): Params {
+  const all = Array.from({ length: count }, (_, i) => String(i + 1));
+  if (token === undefined) return { ...PARAMS, companies: count <= inline ? all : null, companiesCount: count, companiesNext: count <= inline ? null : "0" };
+  // A page: at most max(inline, 1) ids above the token, keyset on id; its last id is the next token while more follow.
+  const page = all.filter((id) => BigInt(id) > BigInt(token)).slice(0, Math.max(inline, 1));
+  const last = page.at(-1);
+  return { ...PARAMS, companies: page, companiesCount: count, companiesNext: last !== undefined && last !== all.at(-1) ? last : null };
+}
+
+/** Runs `body` as an action over two records the way the host does: again with the next page for as long as it echoes the token. */
+function paged(body: (o: Record<string, unknown>, ctx: ActionCtxLike) => void, count: number, inline: number): { readonly calls: number; readonly sets: readonly unknown[] } {
+  const sets: unknown[] = [];
+  let params = companyParams(count, inline);
+  for (;;) {
+    const set = records.action((o: unknown, ctx: unknown) => body(o as Record<string, unknown>, ctx as ActionCtxLike), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft", "draft"]), params) as { companiesNext?: string };
+    sets.push(set);
+    if (set.companiesNext === undefined) return { calls: sets.length, sets };
+    assert.equal(set.companiesNext, params.companiesNext, "the write set echoes the token it was given");
+    params = companyParams(count, inline, set.companiesNext);
+  }
+}
+
+interface ActionCtxLike {
+  readonly companies: readonly string[] | null;
+  readonly companiesCount: number;
+  readonly companiesNext: string | null;
+  moreCompanies(): void;
+  message(text: string): void;
+}
+
+test("the companies of a user above ZN_COMPANIES_INLINE are null with their count, never a cut list, and an action that does not ask runs once", () => {
+  const seen: unknown[] = [];
+  const plain = paged((o, ctx) => {
+    seen.push([ctx.companies, ctx.companiesCount, ctx.companiesNext]);
+    o["state"] = "done";
+  }, 5001, 1000);
+  assert.equal(plain.calls, 1, "a module that ignores the companies never pages, so it never writes twice");
+  assert.deepEqual(seen[0], [null, 5001, "0"]);
+  assert.deepEqual(plain.sets[0], { ops: [{ op: "update", model: "t:order", id: "1", values: { state: "done" } }, { op: "update", model: "t:order", id: "2", values: { state: "done" } }] });
+  // At the bound the list is whole, with no next page; one more and it is null.
+  for (const [count, list] of [[1000, 1000], [1001, null], [0, 0]] as const) {
+    const at: unknown[] = [];
+    assert.equal(paged((_o, ctx) => at.push(ctx.companies?.length ?? null, ctx.companiesNext), count, 1000).calls, 1);
+    assert.deepEqual(at.slice(0, 2), [list, count === 1001 ? "0" : null], String(count));
+  }
+  // ZN_COMPANIES_INLINE=0: any company makes the list null.
+  assert.equal(paged((_o, ctx) => assert.equal(ctx.companies, null), 1, 0).calls, 1);
+});
+
+/** The ids an action that pages to the end sees, and its calls, for `count` companies at `inline`. */
+function pagedIds(count: number, inline: number): { readonly calls: number; readonly ids: readonly string[] } {
+  const ids: string[] = [];
+  const { calls } = paged((o, ctx) => {
+    // Each page counted once, at the batch's first record.
+    if (o["number"] === "N1" && ctx.companies !== null) ids.push(...ctx.companies);
+    if (ctx.companiesNext !== null) ctx.moreCompanies();
+  }, count, inline);
+  return { calls, ids };
+}
+
+test("paging reaches every company exactly once at ZN_COMPANIES_INLINE=0 (pages of one) and ends on a full last page", () => {
+  const all = (n: number): string[] => Array.from({ length: n }, (_, i) => String(i + 1));
+  // At 0 the list is always null and a page holds max(0, 1) = 1 id: 1 + 5 calls, never a page of none.
+  assert.deepEqual(pagedIds(5, 0), { calls: 6, ids: all(5) });
+  // A count that is a multiple of the page: 2,000 at 1,000 ends on the second full page, no trailing empty one.
+  assert.deepEqual(pagedIds(2000, 1000), { calls: 3, ids: all(2000) });
+  assert.deepEqual(pagedIds(1000, 1000), { calls: 1, ids: all(1000) }, "a whole list pages nothing");
+});
+
+test("a default or a check sees null, the count and the token above the bound, and has no moreCompanies", () => {
+  const params = companyParams(5001, 1000);
+  const seen: unknown[] = [];
+  records.defaults((ctx: unknown) => {
+    const c = ctx as Record<string, unknown>;
+    seen.push([c["companies"], c["companiesCount"], c["companiesNext"], "moreCompanies" in c]);
+    return "x";
+  }, "terms", { k: "text" }, { length: 1, cols: {}, valid: {} } as unknown as Batch, params);
+  records.check((_row: unknown, ctx: unknown) => {
+    const c = ctx as Record<string, unknown>;
+    seen.push([c["companies"], c["companiesCount"], c["companiesNext"], "moreCompanies" in c]);
+    return true;
+  }, "m", undefined, ORDER_READS, orders(["draft"]), params);
+  assert.deepEqual(seen, [
+    [null, 5001, "0", false],
+    [null, 5001, "0", false],
+  ]);
+});
+
+test("an action pages through 5,001 companies by echoing companiesNext: 7 calls, each id once and in order, and the writes of every call", () => {
+  const ids: string[] = [];
+  const { calls, sets } = paged((_o, ctx) => {
+    if (ctx.companies !== null && ctx.companiesNext !== "0") {
+      // Both records of the batch see the page; it is counted once.
+      if (ids.at(-1) !== ctx.companies.at(-1)) {
+        ids.push(...ctx.companies);
+        ctx.message(`${ctx.companies.length} of ${ctx.companiesCount}`);
+      }
+    }
+    if (ctx.companiesNext !== null) ctx.moreCompanies();
+  }, 5001, 1000);
+  assert.equal(calls, 7, "the first call, five pages of 1,000 and one of 1: at most 1 + ceil(5001 / 1000)");
+  assert.deepEqual(ids, Array.from({ length: 5001 }, (_, i) => String(i + 1)));
+  assert.deepEqual(sets.map((s) => (s as { messages?: string[] }).messages ?? []).flat(), [...Array.from({ length: 5 }, () => "1000 of 5001"), "1 of 5001"]);
+  // Asking twice in one call asks once; the token is the one the call was given.
+  assert.deepEqual(records.action((_o: unknown, ctx: unknown) => ((ctx as ActionCtxLike).moreCompanies(), (ctx as ActionCtxLike).moreCompanies()), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft", "draft"]), companyParams(5001, 1000, "1000")), { ops: [], companiesNext: "2000" });
+});
+
+test("ctx.moreCompanies() with no next page is ZN-L620, and a host sending only the whole list reads as its length with no next page", () => {
+  const run = (params: Params): unknown => records.action((_o: unknown, ctx: unknown) => (ctx as ActionCtxLike).moreCompanies(), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), params);
+  assert.throws(() => run(companyParams(3, 1000)), /ZN-L620: ctx\.moreCompanies\(\) asks for a next page of companies, and none follows/);
+  assert.throws(() => run(companyParams(5001, 1000, "5000")), /ZN-L620/);
+  const seen: unknown[] = [];
+  records.action((_o: unknown, ctx: unknown) => seen.push((ctx as ActionCtxLike).companiesCount, (ctx as ActionCtxLike).companiesNext), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  assert.deepEqual(seen, [1, null], "PARAMS lists one company and nothing more");
+  // Params with none of the three keys (zn-runtime's conformance suite sends only `now`) read as before: no
+  // companies, a count of 0 and no next page, never a throw; for a default and a check too.
+  const bare: unknown[] = [];
+  const none = { now: 1_700_000_000_000 } as unknown as Params;
+  const look = (ctx: unknown): number => bare.push([(ctx as ActionCtxLike).companies, (ctx as ActionCtxLike).companiesCount, (ctx as ActionCtxLike).companiesNext]);
+  records.action((_o: unknown, ctx: unknown) => look(ctx), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), none);
+  records.defaults((ctx: unknown) => (look(ctx), "x"), "terms", { k: "text" }, { length: 1, cols: {}, valid: {} } as unknown as Batch, none);
+  records.check((_row: unknown, ctx: unknown) => (look(ctx), true), "m", undefined, ORDER_READS, orders(["draft"]), none);
+  assert.deepEqual(bare, [
+    [[], 0, null],
+    [[], 0, null],
+    [[], 0, null],
+  ]);
 });

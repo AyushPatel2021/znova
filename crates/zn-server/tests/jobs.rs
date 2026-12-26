@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::jobs::{EXPIRE, add, job, quotation, record, setup};
+use common::jobs::{EXPIRE, add, job, quick, quotation, record, setup, worker_of};
 use common::shop::MIA;
 use common::{ACME, Result};
 use serde_json::{Value as Json, json};
@@ -113,7 +113,34 @@ fn a_schedule_job_runs_only_as_its_own_role() -> Result {
             &NewJob::new(EXPIRE, json!({}), RunAs::Role("sales:user".into())),
         )
         .await?;
-        let as_alice = add(&s, &NewJob::new(EXPIRE, json!({}), RunAs::User(1))).await?;
+        // A module kind never runs as a user (only a kind that loads its user again does): the
+        // queue refuses it, and a row written past that check is buried.
+        let refused = add(&s, &NewJob::new(EXPIRE, json!({}), RunAs::User(1))).await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().starts_with("ZN-J707: ")),
+            "{refused:?}"
+        );
+        let as_alice = {
+            let tx = s.db.db().begin(s.acme).await?;
+            let id = zn_sql::queue::enqueue(
+                &tx,
+                &zn_sql::queue::Enqueue {
+                    kind: EXPIRE.into(),
+                    payload: json!({}),
+                    run_as_user: Some(1),
+                    run_as_role: None,
+                    max_attempts: 5,
+                    delay_secs: 0,
+                    idempotency_key: None,
+                },
+            )
+            .await?
+            .ok_or("not enqueued")?;
+            tx.commit().await?;
+            id
+        };
         let bad_page = add(
             &s,
             &NewJob::new(
@@ -141,6 +168,11 @@ fn a_schedule_job_runs_only_as_its_own_role() -> Result {
             error
                 .as_deref()
                 .is_some_and(|e| e.starts_with("ZN-J703: ") && e.contains("sales:manager")),
+            "{error:?}"
+        );
+        let (_, error) = job(&s, as_alice).await?;
+        assert!(
+            error.as_deref().is_some_and(|e| e.starts_with("ZN-J707: ")),
             "{error:?}"
         );
         assert_eq!(
@@ -214,7 +246,7 @@ fn the_key_sweep_commits_one_batch_per_job_and_follows_up_while_full() -> Result
                IF (SELECT count(*) FROM zn_request_key WHERE tenant_id = {t}) <> 1 THEN \
                  RAISE EXCEPTION 'expired keys left or the live key swept'; END IF; \
                IF (SELECT count(*) FROM zn_job WHERE tenant_id = {t} AND kind = 'zn.sweep' \
-                   AND payload = '{{\"keys\": true}}'::jsonb) <> 2 THEN \
+                   AND payload = '{{\"parts\": [\"keys\"]}}'::jsonb) <> 2 THEN \
                  RAISE EXCEPTION 'not two follow-ups'; END IF; \
              END $$"
         ))
@@ -314,7 +346,11 @@ const EFFECT_BUDGETS: &[(&str, Budget)] = &[];
 fn every_effect_kind_of_the_server_has_a_statement_budget() -> Result {
     zn_sql::block_on(async {
         let (s, _worker) = setup().await?;
-        let handlers = zn_server::jobs::handlers(&s.state, zn_auth::AuthConfig::default());
+        let handlers = zn_server::jobs::handlers(
+            &s.state,
+            zn_auth::AuthConfig::default(),
+            zn_jobs::SweepConfig::default(),
+        );
         for kind in handlers.effect_kinds() {
             assert!(
                 EFFECT_BUDGETS.iter().any(|(k, _)| *k == kind),
@@ -345,8 +381,12 @@ fn a_caller_carrying_job_runs_as_its_reloaded_user_and_an_inactive_one_is_buried
     zn_sql::block_on(async {
         let (s, worker) = setup().await?;
         let seen = WhoAmI::default();
-        let handlers = zn_server::jobs::handlers(&s.state, zn_auth::AuthConfig::default())
-            .with_caller("zn.test.whoami", seen.clone());
+        let handlers = zn_server::jobs::handlers(
+            &s.state,
+            zn_auth::AuthConfig::default(),
+            zn_jobs::SweepConfig::default(),
+        )
+        .with_caller("zn.test.whoami", seen.clone());
         let caller_worker =
             zn_jobs::Worker::new(worker.db().clone(), handlers, vec![], common::jobs::quick())?;
         // Bob can no longer sign in.
@@ -406,9 +446,13 @@ fn reloading_a_callers_user_keeps_its_statement_budget() -> Result {
     zn_sql::block_on(async {
         let (s, worker) = setup().await?;
         let seen = WhoAmI::default();
-        let handlers = zn_server::jobs::handlers(&s.state, zn_auth::AuthConfig::default())
-            .with_caller("zn.test.whoami", seen.clone())
-            .with("test:plain", seen.clone());
+        let handlers = zn_server::jobs::handlers(
+            &s.state,
+            zn_auth::AuthConfig::default(),
+            zn_jobs::SweepConfig::default(),
+        )
+        .with_caller("zn.test.whoami", seen.clone())
+        .with("test:plain", seen.clone());
         let w = zn_jobs::Worker::new(worker.db().clone(), handlers, vec![], common::jobs::quick())?;
         let run = async |kind: &str| -> Result<zn_testkit::Counts> {
             let tx = s.db.db().begin(s.acme).await?;
@@ -554,5 +598,259 @@ fn a_stale_held_view_runs_framework_work_only_for_every_tenant() -> Result {
             [(s.acme, zn_jobs::Admit::All)]
         );
         Ok(())
+    })?
+}
+
+// ── The framework sweep, bounded (decisions 2.3 "The session sweep", #561) ──
+
+/// What one job adds to a visit beside its handler's statements: BEGIN with the tenant and the
+/// opening, then the completion with COMMIT (zn-jobs `tests/budget.rs`, `PER_JOB` less its one write).
+const JOB: u32 = 4;
+
+/// Rule 17: a sweep job sends one page per part: the sessions and the failed sign-ins a select each
+/// and a delete when it found rows, the jobs' purge one statement, the request keys one, and the
+/// follow-up one when a page came back full. With nothing to sweep 4; with every page but the keys'
+/// full 7, and the follow-up then runs only the full parts, one more page each, until none is full.
+/// Each count is asserted with its round trips: two fewer than the job's statements.
+#[test]
+fn a_sweep_job_sends_one_page_per_part_and_follows_up_for_the_full_ones() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker, idle) = smallest_pages().await?;
+        let t = s.acme.0;
+        let cost = |sent: zn_testkit::Counts| added(idle, sent);
+        let sweep = |payload: Json| NewJob::new(SWEEP_KIND, payload, RunAs::Framework);
+
+        add(&s, &sweep(json!({}))).await?;
+        let (pass, sent) = measure(worker.pass(s.acme)).await;
+        assert_eq!(pass?.outcomes.len(), 1);
+        assert_eq!(cost(sent), (JOB + 4, JOB + 2), "nothing to sweep");
+
+        // A page and one of each: a full page leaves one of each for the follow-up.
+        s.owner(&format!(
+            "INSERT INTO zn_credential (tenant_id, \"user\", login, password_hash, auth_epoch) \
+             VALUES ({t}, 1, 'swept', 'h', 5); \
+             INSERT INTO zn_session (tenant_id, token_sha256, \"user\", last_seen, expires_at, auth_epoch) \
+             SELECT c.tenant_id, 'old' || g, c.\"user\", now(), now() - interval '1 hour', c.auth_epoch \
+             FROM (SELECT * FROM zn_credential WHERE tenant_id = {t} LIMIT 1) c, generate_series(1, 101) g; \
+             INSERT INTO zn_login_failure (tenant_id, \"user\", prefix, failed_count, window_start, locked_until) \
+             SELECT c.tenant_id, c.\"user\", 'p' || g, 3, now() - interval '1 day', NULL \
+             FROM (SELECT * FROM zn_credential WHERE tenant_id = {t} LIMIT 1) c, generate_series(1, 101) g; \
+             DELETE FROM zn_job WHERE tenant_id = {t} AND state = 'done'; \
+             INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at, state, finished_at) \
+             SELECT {t}, 'probe', '{{}}', 3, now(), 'done', now() - interval '8 days' \
+             FROM generate_series(1, 101)"
+        ))
+        .await?;
+        let first = add(&s, &sweep(json!({}))).await?;
+        let (pass, sent) = measure(worker.pass(s.acme)).await;
+        assert_eq!(pass?.outcomes, [(first, Outcome::Done)]);
+        assert_eq!(
+            cost(sent),
+            (JOB + 7, JOB + 5),
+            "every page but the keys' full"
+        );
+        let left = |n: u32| {
+            format!(
+                "(SELECT count(*) FROM zn_session WHERE tenant_id = {t}) = {n} \
+                 AND (SELECT count(*) FROM zn_login_failure WHERE tenant_id = {t}) = {n} \
+                 AND (SELECT count(*) FROM zn_job WHERE tenant_id = {t} AND state = 'done' \
+                      AND finished_at < now() - interval '7 days') = {n}"
+            )
+        };
+        holds(&s, &left(1), "one of each left after a full page").await?;
+        holds(
+            &s,
+            &format!(
+                "(SELECT count(*) FROM zn_job WHERE tenant_id = {t} \
+                  AND idempotency_key = 'zn.sweep:more:{first}' AND state = 'ready' \
+                  AND payload = '{{\"parts\": [\"sessions\", \"failures\", \"jobs\"]}}'::jsonb) = 1"
+            ),
+            "one follow-up for the three full parts",
+        )
+        .await?;
+        // The follow-up: the three full parts, one row each left, no page full, no further job.
+        let (pass, sent) = measure(worker.pass(s.acme)).await;
+        assert_eq!(pass?.outcomes.len(), 1);
+        assert_eq!(
+            cost(sent),
+            (JOB + 5, JOB + 3),
+            "two selects and deletes and the purge"
+        );
+        holds(&s, &left(0), "nothing left to sweep").await?;
+        let after = worker.pass(s.acme).await?;
+        assert_eq!(after.outcomes, [], "nothing more is due");
+        Ok(())
+    })?
+}
+
+/// Exactly two pages of sessions: both jobs that read a full page follow up, the third finds nothing
+/// and no job follows it.
+#[test]
+fn a_backlog_of_whole_pages_ends_with_a_job_that_finds_nothing() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker, idle) = smallest_pages().await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO zn_credential (tenant_id, \"user\", login, password_hash, auth_epoch) \
+             VALUES ({t}, 1, 'swept', 'h', 5); \
+             INSERT INTO zn_session (tenant_id, token_sha256, \"user\", last_seen, expires_at, auth_epoch) \
+             SELECT {t}, 'two' || g, 1, now(), now() - interval '1 hour', 5 FROM generate_series(1, 200) g"
+        ))
+        .await?;
+        add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+        for (statements, why) in [
+            (
+                JOB + 6,
+                "a full page of sessions: select, delete, follow-up",
+            ),
+            (JOB + 3, "the follow-up: a full page again"),
+            (JOB + 1, "the last follow-up finds nothing"),
+        ] {
+            let (pass, sent) = measure(worker.pass(s.acme)).await;
+            assert_eq!(pass?.outcomes.len(), 1, "{why}");
+            assert_eq!(added(idle, sent), (statements, statements - 2), "{why}");
+        }
+        let after = worker.pass(s.acme).await?;
+        assert_eq!(after.outcomes, [], "no further follow-up");
+        holds(
+            &s,
+            &format!("(SELECT count(*) FROM zn_session WHERE tenant_id = {t}) = 0"),
+            "both pages swept",
+        )
+        .await
+    })?
+}
+
+/// A server whose worker sweeps at the smallest page, warmed, and what an idle visit of it costs.
+async fn smallest_pages() -> Result<(common::Server, zn_jobs::Worker, zn_testkit::Counts)> {
+    let (s, worker) = setup().await?;
+    let small = zn_jobs::Config {
+        sweep: zn_jobs::SweepConfig {
+            page: zn_jobs::MIN_SWEEP_PAGE,
+            ..zn_jobs::SweepConfig::default()
+        },
+        ..quick()
+    };
+    let worker = zn_server::jobs::worker(
+        &s.state,
+        worker.db().clone(),
+        zn_auth::AuthConfig::default(),
+        small,
+    )?;
+    // The first passes tick every schedule and warm the statement caches.
+    worker.pass(s.acme).await?;
+    add(&s, &NewJob::new(SWEEP_KIND, json!({}), RunAs::Framework)).await?;
+    worker.pass(s.acme).await?;
+    let (idle, idle_sent) = measure(worker.pass(s.acme)).await;
+    assert_eq!(idle?.outcomes, []);
+    Ok((s, worker, idle_sent))
+}
+
+/// (statements, round trips) a visit with one job adds to an idle one.
+fn added(idle: zn_testkit::Counts, sent: zn_testkit::Counts) -> (u32, u32) {
+    (
+        sent.statements - idle.statements,
+        sent.round_trips - idle.round_trips,
+    )
+}
+
+/// Fails with `why` unless `condition` (SQL, run as the owner) holds.
+async fn holds(s: &common::Server, condition: &str, why: &str) -> Result {
+    s.owner(&format!(
+        "DO $$ BEGIN IF NOT ({condition}) THEN RAISE EXCEPTION '{why}'; END IF; END $$"
+    ))
+    .await
+}
+
+// ── Logic calls keep the job's deadline (decisions 2.3, #472) ──
+
+/// A schedule whose logic never returns, with a call limit of ten minutes: its call ends with the
+/// job's deadline, so the engine's one thread is free again instead of spinning on.
+#[test]
+fn a_schedules_logic_call_ends_at_its_jobs_deadline() -> Result {
+    zn_sql::block_on(async {
+        let long = Duration::from_secs(600);
+        let config = zn_runtime::PoolConfig {
+            threads: 1,
+            call_deadline: long,
+            limits: zn_runtime::Limits {
+                cpu: long,
+                max_cpu: long,
+                ..zn_runtime::Limits::default()
+            },
+            ..zn_runtime::PoolConfig::default()
+        };
+        let s = common::shop::shop_logic(config, &|sales| {
+            sales["schedules"]
+                .as_array_mut()
+                .and_then(|a| a.iter_mut().find(|s| s["name"] == "expire_quotations"))
+                .ok_or("no expire_quotations")?["function"] = json!("spinSchedule");
+            let exports = sales["logic"]["exports"]
+                .as_array_mut()
+                .ok_or("no exports")?;
+            exports.push(json!("spinSchedule"));
+            exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            Ok(())
+        })
+        .await?;
+        let lease = zn_jobs::Config {
+            lease: Duration::from_secs(3),
+            ..quick()
+        };
+        let worker = worker_of(&s, lease).await?;
+        quotation(&s, "Q1", 40).await?;
+        let id = add(
+            &s,
+            &NewJob::new(
+                "sales:expire_quotations",
+                json!({}),
+                RunAs::Role("sales:manager".into()),
+            ),
+        )
+        .await?;
+        let pass = worker.pass(s.acme).await?;
+        assert_eq!(pass.outcomes, [(id, Outcome::Retried)]);
+        // The next call for the one engine thread runs at once. Without the job's deadline it would
+        // wait behind the spin for ten minutes, past this bound (generous for a slow runner).
+        tokio::time::timeout(Duration::from_secs(120), quotation(&s, "Q2", 1)).await??;
+        Ok(())
+    })?
+}
+
+/// The host's path for a caller-carrying job is bounded like every enqueue: one byte over the
+/// default payload limit is refused and writes no row, at the limit it is queued.
+#[test]
+fn enqueue_for_bounds_its_payload() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = setup().await?;
+        // A JSON string of n characters is n + 2 bytes.
+        let payload = |bytes: usize| json!("x".repeat(bytes - 2));
+        let tx = s.db.db().begin(s.acme).await?;
+        let over = zn_server::jobs::enqueue_for(
+            &tx,
+            "zn.mail.send",
+            payload(zn_jobs::PAYLOAD_BYTES + 1),
+            1,
+            None,
+        )
+        .await;
+        assert_eq!(over.map_err(|e| e.code()), Err("ZN-J712"));
+        let at = zn_server::jobs::enqueue_for(
+            &tx,
+            "zn.mail.send",
+            payload(zn_jobs::PAYLOAD_BYTES),
+            1,
+            None,
+        )
+        .await?;
+        assert!(at.is_some());
+        tx.commit().await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "DO $$ BEGIN IF (SELECT count(*) FROM zn_job WHERE tenant_id = {t} \
+             AND kind = 'zn.mail.send') <> 1 THEN \
+             RAISE EXCEPTION 'only the job at the limit is queued'; END IF; END $$"
+        ))
+        .await
     })?
 }

@@ -27,7 +27,11 @@
 //! left ([`Pacer`]). A page of more than one row runs its statements under a `statement_timeout`
 //! below the request writers' lock wait ([`statement_ceiling`]); a statement cancelled by it
 //! (`57014`) rolls the page back and halves the rows like an overrun, and a page of one row keeps
-//! the install pool's own bound, so every row is still recomputed. Framework writes leave
+//! the install pool's own bound, so every row is still recomputed. A compute call refused because
+//! the tenant's last build of the module's runtime failed (`ZN-L608` carrying the rest of its
+//! window) is waited out once, at most `ZN_LOGIC_LOAD_BACKOFF_MS` ([`Runtime::load_backoff`]), and
+//! the same page is tried again; refused again, the step fails and the next run resumes from its
+//! cursor (docs/decisions.md section 5 "Recompute pages"). Framework writes leave
 //! `version`, `updated_at` and `updated_by` alone: no user changed the record.
 //!
 //! A new logic constraint does not check existing rows; it holds from the next write of each.
@@ -400,7 +404,13 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
             Err(e) if rows.get() > 1 && cancelled(&e) => {
                 halved_after_cancel(job, &step, &e, &mut pacer, paging);
             }
-            Err(e) => return Err(e),
+            Err(e) => match refused_build(&e, job.runtime.load_backoff()) {
+                Some(wait) if !here.waited => {
+                    wait_out_build(job, &step, &e, wait).await;
+                    here.waited = true;
+                }
+                _ => return Err(e),
+            },
         }
     }
 }
@@ -419,6 +429,8 @@ struct Tried {
     halved: bool,
     /// Its one more try at one row was used.
     again: bool,
+    /// A refused build of its compute call was waited out once ([`refused_build`]).
+    waited: bool,
 }
 
 /// After a page try past the deadline or the memory limit.
@@ -535,6 +547,7 @@ async fn one_page(
     let opening = Opening {
         statement: (rows.get() > 1).then_some(job.page_statement),
         lock: Some(job.page_lock),
+        ..Opening::default()
     };
     let tx = job
         .db
@@ -566,7 +579,11 @@ async fn one_page(
         }
     };
     let computing = Instant::now();
-    let result = match compute(job, p.group, p.specs, batch).await {
+    let computed = match meter.refused(p.group) {
+        Some(refused) => Err(refused),
+        None => compute(job, p.group, p.specs, batch).await,
+    };
+    let result = match computed {
         Ok(result) => result,
         Err(e) => {
             // Ended here rather than dropped, so the connection stays open for the next try.
@@ -889,9 +906,10 @@ fn halved_after_cancel(
 }
 
 /// The `statement_timeout` of a recompute page of more than one row: the page lock wait plus the
-/// page budget, so a statement that waited out the lock wait still has the budget to finish, but
-/// at most the request writers' lock wait `writers` less 1 ms, so no single statement of a page
-/// holds a user's edit as long as that edit waits, and never under 1 ms.
+/// page budget, so a statement that waited out the lock wait still has the budget to finish (less,
+/// when the cap below leaves under the budget over the lock wait; with no room a held row cancels it
+/// and the page is halved), but at most the request writers' lock wait `writers` less 1 ms, so no
+/// single statement of a page holds a user's edit as long as that edit waits, and never under 1 ms.
 #[must_use]
 pub fn statement_ceiling(page_lock: Duration, budget: Duration, writers: Duration) -> Duration {
     let floor = Duration::from_millis(1);
@@ -909,6 +927,10 @@ pub(crate) enum Clock {
     Wall,
     #[cfg(feature = "test-clock")]
     Holds(Arc<[Duration]>),
+    /// The wall clock, and compute calls answered in turn by a script of refused builds
+    /// ([`crate::PageClock::Refused`]).
+    #[cfg(feature = "test-clock")]
+    Refused(Arc<[Option<Duration>]>),
 }
 
 impl Clock {
@@ -922,6 +944,10 @@ impl Clock {
         if let crate::PageClock::Holds(holds) = &options.page_clock {
             return Self::Holds(holds.as_slice().into());
         }
+        #[cfg(feature = "test-clock")]
+        if let crate::PageClock::Refused(script) = &options.page_clock {
+            return Self::Refused(script.as_slice().into());
+        }
         Self::Wall
     }
 }
@@ -932,6 +958,9 @@ struct Meter<'a> {
     /// How many holds a scripted clock has given.
     #[cfg(feature = "test-clock")]
     given: AtomicUsize,
+    /// How many compute calls a script of refused builds has answered or let through.
+    #[cfg(feature = "test-clock")]
+    calls: AtomicUsize,
 }
 
 impl<'a> Meter<'a> {
@@ -940,6 +969,8 @@ impl<'a> Meter<'a> {
             clock,
             #[cfg(feature = "test-clock")]
             given: AtomicUsize::new(0),
+            #[cfg(feature = "test-clock")]
+            calls: AtomicUsize::new(0),
         }
     }
 
@@ -948,6 +979,8 @@ impl<'a> Meter<'a> {
     fn held(&self, since: Instant) -> Duration {
         match self.clock {
             Clock::Wall => since.elapsed(),
+            #[cfg(feature = "test-clock")]
+            Clock::Refused(_) => since.elapsed(),
             #[cfg(feature = "test-clock")]
             Clock::Holds(holds) => {
                 let n = self.given.fetch_add(1, Ordering::Relaxed);
@@ -958,6 +991,37 @@ impl<'a> Meter<'a> {
                     .unwrap_or_default()
             }
         }
+    }
+
+    /// The answer a script of refused builds gives the pass's next compute call
+    /// ([`crate::PageClock::Refused`]): a refused build of `group`'s module, carrying the rest of
+    /// its window as the engine pool's refusal does; `None`: make the call.
+    #[cfg_attr(
+        not(feature = "test-clock"),
+        expect(
+            unused_variables,
+            clippy::unused_self,
+            reason = "only a scripted clock refuses a call"
+        )
+    )]
+    fn refused(&self, group: &Group) -> Option<InstallError> {
+        #[cfg(feature = "test-clock")]
+        if let Clock::Refused(script) = self.clock {
+            let n = self.calls.fetch_add(1, Ordering::Relaxed);
+            if let Some(Some(wait)) = script.get(n) {
+                let error = zn_runtime::LogicError::new(
+                    LogicCode::Unavailable,
+                    "a scripted refused build of the module's runtime",
+                )
+                .retry_in(*wait);
+                return Some(InstallError::Logic {
+                    module: group.module.clone(),
+                    function: group.function.clone(),
+                    error,
+                });
+            }
+        }
+        None
     }
 }
 
@@ -1018,3 +1082,33 @@ fn refused(model: &Model, page: &Page) -> impl FnOnce(DbError) -> InstallError {
 
 #[cfg(test)]
 mod tests;
+
+// ── A refused build waited out once (#559) ──
+
+/// How long to wait before trying a page again whose compute call was refused because the
+/// tenant's last build of the module's runtime failed (`logic.unavailable` carrying the rest of
+/// its window, docs/decisions.md 2.1 "Failed builds back off"): that rest, at most `cap`
+/// ([`Runtime::load_backoff`], `ZN_LOGIC_LOAD_BACKOFF_MS`). `None` for every other error, a busy
+/// pool's `logic.unavailable` included: it carries no window.
+fn refused_build(e: &InstallError, cap: Duration) -> Option<Duration> {
+    match e {
+        InstallError::Logic { error, .. } if error.code == LogicCode::Unavailable => {
+            error.retry_after().map(|wait| wait.min(cap))
+        }
+        _ => None,
+    }
+}
+
+/// Waits out a refused build once before the same page is tried again (its transaction already
+/// rolled back, so it holds nothing while it waits): a loaded host that failed one build usually
+/// builds the next, and the wait is bounded by the backoff cap.
+async fn wait_out_build(job: &Job<'_>, step: &str, e: &InstallError, wait: Duration) {
+    tracing::warn!(
+        tenant = job.tenant.0,
+        step,
+        wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+        error = %e,
+        "a recompute page's compute call met a refused build; waiting it out once"
+    );
+    tokio::time::sleep(wait).await;
+}

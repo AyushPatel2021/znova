@@ -21,10 +21,11 @@ use serde_json::{Map, Value as Json, json};
 use zn_engine::manifest::Constraint;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Storage};
-use zn_logic::{Broken, Change, Create, Effects, LogicFault, NewRow, prepare, values};
+use zn_logic::{Broken, Change, Create, Effects, Halving, LogicFault, NewRow, prepare, values};
 use zn_sql::query::{
     CmpOp, Col, Cond, DeleteLinks, Insert, Select, TableRef, TenantId, Update, Value,
 };
+use zn_sql::sequence::{self, InsertFill, Numbered, Numbering};
 use zn_sql::{DbError, Ident, Tx};
 
 use super::store::{self, New, Row};
@@ -147,17 +148,34 @@ fn by_stable(model: &Model, raw: &BTreeMap<String, Json>) -> Map<String, Json> {
         .collect()
 }
 
-/// Column fields to write with their values, and `ref_many` fields with their current and wanted
-/// targets.
-type Writes<'f> = (
+/// Column fields to write with their values, `ref_many` fields with their current and wanted
+/// targets, and the fields that wait for a delete job (by stable id).
+type Decided<'f> = (
     Vec<(&'f Field, Option<Value>)>,
     Vec<(&'f Field, Vec<i64>, Vec<i64>)>,
+    Vec<String>,
 );
+
+/// The rows to insert and, for each, its record and the fields that wait for a delete job.
+type Drafts<'r> = (Vec<NewRow>, Vec<(&'r Record, Vec<String>)>);
+
+/// What a shipped reference names.
+enum Resolved {
+    /// A record the tenant has.
+    Found(i64),
+    /// A record a delete job holds: still there, read as gone.
+    Held,
+    /// No record: never shipped, or the tenant deleted it.
+    Gone,
+}
 
 /// A field's new value, references resolved.
 enum Next {
     Column(Option<Value>),
     Links(Vec<i64>),
+    /// A reference names a record a delete job holds (still there, read as gone): the field waits,
+    /// neither written nor recorded as shipped, so the next run decides it once the job ends.
+    Held,
 }
 
 /// The loading of one module's files in one transaction.
@@ -170,15 +188,25 @@ struct Load<'a> {
     index: HashMap<Key, Entry>,
     /// Ids of records that exist, per model, read on first need.
     alive: HashMap<ModelRef, HashSet<i64>>,
+    /// Records read as gone that a delete job holds (`true`) or that are gone (`false`), each read
+    /// once ([`Load::held`]).
+    held: HashMap<(ModelRef, i64), bool>,
     seen: HashSet<Key>,
     effects: Effects<'a>,
     params: Json,
     report: Loaded,
+    /// The records the load numbers before its commit (docs/decisions.md 7.17).
+    numbering: Numbering,
 }
 
 impl<'a> Load<'a> {
     fn new(c: &'a Context<'a>, tx: &'a Tx, module: &'a str, rows: Vec<Row>) -> Self {
         let params = params();
+        // Settle pages as large as the install's recompute pages, halved past any limit
+        // (docs/decisions.md 2.2 "Settle pages").
+        let mut effects = Effects::new(tx, c.registry, c.plan, c.runtime, params.clone());
+        effects.recompute_page(c.rows.get());
+        effects.halving(Halving::Install);
         let mut visible = vec![module];
         if let Some(m) = c.registry.module(module) {
             visible.extend(m.depends.iter().map(String::as_str));
@@ -205,10 +233,12 @@ impl<'a> Load<'a> {
             visible,
             index,
             alive: HashMap::new(),
+            held: HashMap::new(),
             seen: HashSet::new(),
-            effects: Effects::new(tx, c.registry, c.plan, c.runtime, params.clone()),
+            effects,
             params,
             report: Loaded::default(),
+            numbering: Numbering::default(),
         }
     }
 
@@ -217,7 +247,10 @@ impl<'a> Load<'a> {
         Ok(self.alive(model).await?.contains(&id))
     }
 
-    /// The ids of `model`'s shipped records that exist, read once per model and kept current.
+    /// The ids of `model`'s shipped records that exist, read once per model and kept current. A record
+    /// a delete job is deleting reads as gone, so the load neither writes it nor points a new
+    /// reference at it (docs/decisions.md 2.2 "Deletes too big for one request"): the check rides
+    /// in this read, after the transaction's opening took its id.
     async fn alive(&mut self, model: &Model) -> Result<&mut HashSet<i64>, InstallError> {
         if !self.alive.contains_key(&model.handle()) {
             let known: Vec<Value> = self
@@ -232,11 +265,15 @@ impl<'a> Load<'a> {
                     tenant: self.tx.tenant(),
                     from: root(model)?,
                     columns: vec![col("id")?],
-                    filter: Cond::In {
-                        col: col("id")?,
-                        values: known,
-                        negated: false,
-                    },
+                    filter: Cond::And(vec![
+                        Cond::In {
+                            col: col("id")?,
+                            values: known,
+                            negated: false,
+                        },
+                        zn_sql::cascade::free_row(&model.table, col("id")?)
+                            .map_err(|e| InstallError::Record(e.to_string()))?,
+                    ]),
                     order: vec![],
                     limit: None,
                     offset: None,
@@ -249,13 +286,33 @@ impl<'a> Load<'a> {
         Ok(self.alive.entry(model.handle()).or_default())
     }
 
-    /// The record `r` names on `target`, if the tenant still has it.
-    async fn resolve(&mut self, target: &Model, r: &KeyRef) -> Result<Option<i64>, InstallError> {
+    /// The record `r` names on `target`: `Found` if the tenant still has it, `Held` if a delete job
+    /// holds it, else `Gone`.
+    async fn resolve(&mut self, target: &Model, r: &KeyRef) -> Result<Resolved, InstallError> {
         let key = (r.module.clone(), target.key.stable_id, r.key.clone());
         let Some(record) = self.index.get(&key).map(|e| e.record) else {
-            return Ok(None);
+            return Ok(Resolved::Gone);
         };
-        Ok(self.exists(target, record).await?.then_some(record))
+        if self.exists(target, record).await? {
+            return Ok(Resolved::Found(record));
+        }
+        Ok(if self.held(target, record).await? {
+            Resolved::Held
+        } else {
+            Resolved::Gone
+        })
+    }
+
+    /// Whether record `id` of `target`, read as gone, is still there (a delete job holds it); one
+    /// statement per record, only for a reference to a record that reads as gone.
+    async fn held(&mut self, target: &Model, id: i64) -> Result<bool, InstallError> {
+        let at = (target.handle(), id);
+        if let Some(&held) = self.held.get(&at) {
+            return Ok(held);
+        }
+        let held = self.still_there(target, id).await?;
+        self.held.insert(at, held);
+        Ok(held)
     }
 
     fn target(&self, field: &Field) -> Result<&'a Model, InstallError> {
@@ -275,16 +332,21 @@ impl<'a> Load<'a> {
             Shipped::Ref(Some(r)) => {
                 let target = self.target(field)?;
                 match self.resolve(target, r).await? {
-                    Some(id) => Next::Column(Some(Value::Int(id))),
-                    None if field.required => return Ok(None),
-                    None => Next::Column(None),
+                    Resolved::Found(id) => Next::Column(Some(Value::Int(id))),
+                    Resolved::Held => Next::Held,
+                    Resolved::Gone if field.required => return Ok(None),
+                    Resolved::Gone => Next::Column(None),
                 }
             }
             Shipped::Links(rs) => {
                 let target = self.target(field)?;
                 let mut ids = Vec::with_capacity(rs.len());
                 for r in rs {
-                    ids.extend(self.resolve(target, r).await?);
+                    match self.resolve(target, r).await? {
+                        Resolved::Found(id) => ids.push(id),
+                        Resolved::Held => return Ok(Some(Next::Held)),
+                        Resolved::Gone => {}
+                    }
                 }
                 Next::Links(ids)
             }
@@ -332,20 +394,23 @@ impl<'a> Load<'a> {
         self.create(model, file, &pending).await
     }
 
-    /// The rows to insert for `records`, with their static defaults, and the records they are for;
-    /// a record whose required reference names a deleted record is skipped.
+    /// The rows to insert for `records`, with their static defaults, the records they are for and,
+    /// for each, the fields that wait for a delete job (by stable id: left empty and not recorded
+    /// as shipped); a record whose required reference names a deleted record, or one a delete job
+    /// holds, is skipped.
     async fn drafts<'r>(
         &mut self,
         model: &Model,
         records: &[&'r Record],
-    ) -> Result<(Vec<NewRow>, Vec<&'r Record>), InstallError> {
+    ) -> Result<Drafts<'r>, InstallError> {
         let mut rows: Vec<NewRow> = Vec::with_capacity(records.len());
-        let mut created: Vec<&Record> = Vec::with_capacity(records.len());
+        let mut created: Vec<(&Record, Vec<String>)> = Vec::with_capacity(records.len());
         'record: for &record in records {
             let mut row = NewRow {
                 values: BTreeMap::new(),
                 links: BTreeMap::new(),
             };
+            let mut waits = Vec::new();
             for (name, shipped) in &record.values {
                 let Some(field) = model.field(name) else {
                     continue;
@@ -356,6 +421,20 @@ impl<'a> Load<'a> {
                     }
                     Some(Next::Links(ids)) => {
                         row.links.insert(name.clone(), ids);
+                    }
+                    Some(Next::Held) if field.required => {
+                        tracing::info!(model = %model.id, key = %record.key, field = %name,
+                            "a required reference names a record a delete job holds; not created yet");
+                        self.report.skipped += 1;
+                        self.report.waiting += 1;
+                        continue 'record;
+                    }
+                    Some(Next::Held) => {
+                        if field.column().is_some() {
+                            row.values.insert(name.clone(), None);
+                        }
+                        waits.push(field.key.stable_id.to_string());
+                        self.report.waiting += 1;
                     }
                     None => {
                         tracing::warn!(model = %model.id, key = %record.key, field = %name,
@@ -376,7 +455,7 @@ impl<'a> Load<'a> {
                 }
             }
             rows.push(row);
-            created.push(record);
+            created.push((record, waits));
         }
         Ok((rows, created))
     }
@@ -402,6 +481,7 @@ impl<'a> Load<'a> {
         prepare(&create, model, &mut rows)
             .await
             .map_err(limited(self.module))?;
+        let (numbered, due, fills) = numbering_rows(model, &mut rows)?;
         let names: BTreeSet<&String> = rows.iter().flat_map(|r| r.values.keys()).collect();
         let mut columns = Vec::with_capacity(names.len());
         for name in &names {
@@ -419,19 +499,22 @@ impl<'a> Load<'a> {
                     .collect()
             })
             .collect();
-        let keys: Vec<String> = created.iter().map(|r| r.key.clone()).collect();
+        let keys: Vec<String> = created.iter().map(|(r, _)| r.key.clone()).collect();
         let step = format!("creating the shipped {} records", model.id);
         let inserted = self
             .tx
-            .insert(&Insert {
-                tenant: self.tx.tenant(),
-                table: model.table.clone(),
-                alias: model.table.clone(),
-                columns,
-                computed: Vec::new(),
-                rows: values,
-                returning: vec![ident("id")?],
-            })
+            .insert_filling(
+                &Insert {
+                    tenant: self.tx.tenant(),
+                    table: model.table.clone(),
+                    alias: model.table.clone(),
+                    columns,
+                    computed: Vec::new(),
+                    rows: values,
+                    returning: vec![ident("id")?],
+                },
+                &fills,
+            )
             .await
             .map_err(refused(model, keys.clone(), &step))?;
         // In insert order: `Tx::insert` matches each returned row to its row by number.
@@ -441,6 +524,7 @@ impl<'a> Load<'a> {
                 "the insert returned another number of ids".into(),
             ));
         }
+        note_created(&mut self.numbering, model, numbered, &due, &rows, &ids);
         for (row, &id) in rows.iter().zip(&ids) {
             for (name, targets) in &row.links {
                 let Some(field) = model.field(name) else {
@@ -450,9 +534,29 @@ impl<'a> Load<'a> {
             }
         }
         self.alive(model).await?.extend(ids.iter().copied());
+        self.record_created(model, file, &created, &ids).await?;
+        self.effects
+            .note(model.handle(), &ids, &Change::Created)
+            .await?;
+        self.report.created += ids.len() as u64;
+        Ok(())
+    }
+
+    /// Records the shipments of the `created` records, inserted as `ids`, but for the fields that
+    /// wait for a delete job.
+    async fn record_created(
+        &mut self,
+        model: &Model,
+        file: &File,
+        created: &[(&Record, Vec<String>)],
+        ids: &[i64],
+    ) -> Result<(), InstallError> {
         let mut new = Vec::with_capacity(ids.len());
-        for (record, &id) in created.iter().zip(&ids) {
-            let shipped = by_stable(model, &record.raw);
+        for ((record, waits), &id) in created.iter().zip(ids) {
+            let mut shipped = by_stable(model, &record.raw);
+            for w in waits {
+                shipped.remove(w);
+            }
             new.push(New {
                 module: self.module.to_owned(),
                 model: model.key.stable_id,
@@ -478,10 +582,6 @@ impl<'a> Load<'a> {
                 },
             );
         }
-        self.effects
-            .note(model.handle(), &ids, &Change::Created)
-            .await?;
-        self.report.created += ids.len() as u64;
         Ok(())
     }
 
@@ -600,9 +700,22 @@ impl<'a> Load<'a> {
         if !self.exists(model, entry.record).await? {
             if !changed.is_empty() {
                 self.report.skipped += 1;
+                // Still there, so a delete job holds it: the shipment stays unrecorded, so the next
+                // run applies it if the job lets the record go.
+                if self.still_there(model, entry.record).await? {
+                    self.report.waiting += 1;
+                    return Ok(());
+                }
             }
         } else if !changed.is_empty() {
-            self.update(model, record, &entry, &changed).await?;
+            // A field that waits for a delete job keeps its last recorded shipment, so the next run
+            // sees it changed again.
+            for w in self.update(model, record, &entry, &changed).await? {
+                match entry.shipped.get(&w) {
+                    Some(v) => shipped.insert(w, v.clone()),
+                    None => shipped.remove(&w),
+                };
+            }
         }
         store::shipped_again(self.tx, entry.row, file.kind, shipped.clone()).await?;
         if let Some(e) = self.index.get_mut(key) {
@@ -613,28 +726,47 @@ impl<'a> Load<'a> {
         Ok(())
     }
 
+    /// Whether record `id` of `model` still exists although [`Load::alive`] left it out (a delete
+    /// job holds it). One statement, only for a shipped change to a record that reads as gone.
+    async fn still_there(&self, model: &Model, id: i64) -> Result<bool, InstallError> {
+        let found = self
+            .tx
+            .select(&Select {
+                tenant: self.tx.tenant(),
+                from: root(model)?,
+                columns: vec![col("id")?],
+                filter: Cond::In {
+                    col: col("id")?,
+                    values: vec![Value::Int(id)],
+                    negated: false,
+                },
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await
+            .map_err(InstallError::db(format!("reading {}", model.id)))?;
+        Ok(!found.is_empty())
+    }
+
+    /// Writes the `changed` fields of `entry`'s record that the tenant left as last shipped; returns
+    /// the fields that wait for a delete job (by stable id).
     async fn update(
         &mut self,
         model: &Model,
         record: &Record,
         entry: &Entry,
         changed: &[&Field],
-    ) -> Result<(), InstallError> {
+    ) -> Result<Vec<String>, InstallError> {
         let id = entry.record;
         let columns: Vec<&Field> = changed
             .iter()
             .copied()
             .filter(|f| f.column().is_some())
             .collect();
-        let mut select = vec![col("version")?];
-        for f in &columns {
-            if let Some(c) = f.column() {
-                select.push(Col {
-                    alias: ident("r")?,
-                    column: c.clone(),
-                });
-            }
-        }
+        // The numbers of the series this update would move, read in the same statement.
+        let moved = series_moved(model, &columns)?;
+        let select = current_columns(&columns, &moved)?;
         let found = self
             .tx
             .select(&Select {
@@ -653,17 +785,19 @@ impl<'a> Load<'a> {
             .await
             .map_err(InstallError::db(format!("reading {}", model.id)))?;
         let Some(current) = found.into_iter().next() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let version = match current.first() {
             Some(Some(Value::Int(v))) => *v,
             _ => return Err(InstallError::Record(format!("{} has no version", model.id))),
         };
-        let (writes, links) = self
+        let (mut writes, links, waits) = self
             .decide(record, entry, changed, &columns, &current)
             .await?;
+        let numbers = current.get(1 + columns.len()..).unwrap_or_default();
+        self.report.kept += keep_series(&mut writes, &moved, numbers);
         if writes.is_empty() && links.is_empty() {
-            return Ok(());
+            return Ok(waits);
         }
         let mut names: BTreeSet<String> = writes.iter().map(|(f, _)| f.name.clone()).collect();
         names.extend(links.iter().map(|(f, _, _)| f.name.clone()));
@@ -693,16 +827,20 @@ impl<'a> Load<'a> {
         ]);
         let keys = vec![record.key.clone()];
         let step = format!("updating the shipped {} records", model.id);
+        let fills = note_updated(&mut self.numbering, model, id, (&cols, &vals))?;
         self.tx
-            .update(&Update {
-                tenant: self.tx.tenant(),
-                from: root(model)?,
-                columns: cols,
-                computed: Vec::new(),
-                rows: vec![(id, vals)],
-                filter: Cond::True,
-                old: Vec::new(),
-            })
+            .update_filling(
+                &Update {
+                    tenant: self.tx.tenant(),
+                    from: root(model)?,
+                    columns: cols,
+                    computed: Vec::new(),
+                    rows: vec![(id, vals)],
+                    filter: Cond::True,
+                    old: Vec::new(),
+                },
+                &fills,
+            )
             .await
             .map_err(refused(model, keys.clone(), &step))?;
         for (field, now, next) in &links {
@@ -713,11 +851,13 @@ impl<'a> Load<'a> {
             .await
             .map_err(limited(self.module))?;
         self.report.updated += 1;
-        Ok(())
+        Ok(waits)
     }
 
     /// Which `changed` fields to write: those whose record still holds the value last shipped
-    /// (`current` holds `version` and then the `columns`). The others count as kept.
+    /// (`current` holds `version` and then the `columns`). The others count as kept, but for those
+    /// whose last or new shipment names a record a delete job holds: they wait (neither written nor
+    /// counted) until the job ends.
     async fn decide<'f>(
         &mut self,
         record: &Record,
@@ -725,10 +865,11 @@ impl<'a> Load<'a> {
         changed: &[&'f Field],
         columns: &[&Field],
         current: &[Option<Value>],
-    ) -> Result<Writes<'f>, InstallError> {
+    ) -> Result<Decided<'f>, InstallError> {
         let id = entry.record;
         let mut writes: Vec<(&Field, Option<Value>)> = Vec::new();
         let mut links: Vec<(&Field, Vec<i64>, Vec<i64>)> = Vec::new();
+        let mut waits: Vec<String> = Vec::new();
         for &field in changed {
             let id_text = field.key.stable_id.to_string();
             let baseline = entry
@@ -748,10 +889,15 @@ impl<'a> Load<'a> {
                 self.next(field, &baseline).await?,
                 self.next(field, new).await?,
             ) {
+                (Some(Next::Held), _) | (_, Some(Next::Held)) => {
+                    self.report.waiting += 1;
+                    waits.push(id_text);
+                }
                 (Some(Next::Column(was)), Some(Next::Column(next))) => {
                     let at = columns.iter().position(|f| f.name == field.name);
                     let now = at.and_then(|i| current.get(i + 1)).cloned().flatten();
-                    if values::same(now.as_ref(), was.as_ref()) {
+                    // A number never changes (docs/decisions.md 7.17): the record keeps it.
+                    if values::same(now.as_ref(), was.as_ref()) && field.sequence.is_none() {
                         writes.push((field, next));
                     } else {
                         self.report.kept += 1;
@@ -770,7 +916,7 @@ impl<'a> Load<'a> {
                 _ => self.report.kept += 1,
             }
         }
-        Ok((writes, links))
+        Ok((writes, links, waits))
     }
 
     /// Retires the keys of `kinds` this module loaded before that left its files.
@@ -858,8 +1004,16 @@ async fn load_module(
             broken: lines,
         });
     }
-    let report = load.report;
+    let mut report = load.report;
+    report.halvings = load.effects.halvings();
+    let numbering = std::mem::take(&mut load.numbering);
     drop(load);
+    // The draw goes last, after every lock the load took, and commits with it.
+    if !numbering.is_empty() {
+        tx.draw(&numbering.draw(tenant))
+            .await
+            .map_err(InstallError::db(step))?;
+    }
     tx.commit().await.map_err(InstallError::db(step))?;
     Ok(report)
 }
@@ -901,4 +1055,132 @@ fn settled(fault: LogicFault) -> InstallError {
         }
         other => other.into(),
     }
+}
+
+// ── gapless numbering | docs/decisions.md 7.17 ──
+
+/// The numbered fields of `model` for a create of `rows`: the rows due for each one's number (a
+/// shipped number is kept, never drawn), and the series dates to fill on them.
+#[allow(
+    clippy::type_complexity,
+    reason = "the three parts a create threads through its insert, named at the call"
+)]
+fn numbering_rows<'m>(
+    model: &'m Model,
+    rows: &mut [NewRow],
+) -> Result<(Vec<(&'m Field, Numbered)>, Vec<Vec<bool>>, Vec<InsertFill>), InstallError> {
+    let numbered = model.numbered().map_err(InstallError::Record)?;
+    let mut due = Vec::with_capacity(numbered.len());
+    let mut fills = Vec::new();
+    for (field, n) in &numbered {
+        let when = field.sequence_when();
+        let (d, filled) = sequence::create_due(
+            n,
+            rows.len(),
+            |r| when.and_then(|w| rows[r].values.get(w)),
+            |r| matches!(rows[r].values.get(&field.name), Some(Some(_))),
+            &mut fills,
+        );
+        if let (true, Some(date)) = (filled, field.sequence_date()) {
+            for row in rows.iter_mut() {
+                row.values.entry(date.to_owned()).or_insert(None);
+            }
+        }
+        due.push(d);
+    }
+    Ok((numbered, due, fills))
+}
+
+/// Notes the created `ids` due for a number and the shipped numbers their rows keep.
+fn note_created(
+    numbering: &mut Numbering,
+    model: &Model,
+    numbered: Vec<(&Field, Numbered)>,
+    due: &[Vec<bool>],
+    rows: &[NewRow],
+    ids: &[i64],
+) {
+    // A shipped number is trusted (the install is): kept, and no `sequence.explicit` record.
+    for ((field, n), due) in numbered.into_iter().zip(due) {
+        let given = |r: usize| {
+            rows.get(r)
+                .and_then(|r| r.values.get(&field.name)?.as_ref())
+        };
+        numbering.created(&model.table, n, (due, ids), given);
+    }
+}
+
+/// Notes record `id` of `model` when an update writing `cols` to `vals` puts it at a `when` value,
+/// and returns the fills of the series dates the update may make due.
+fn note_updated(
+    numbering: &mut Numbering,
+    model: &Model,
+    id: i64,
+    (cols, vals): (&[Ident], &[Option<Value>]),
+) -> Result<Vec<sequence::UpdateFill>, InstallError> {
+    let numbered = model.numbered().map_err(InstallError::Record)?;
+    for (_, n) in &numbered {
+        if sequence::update_picks(n, cols, vals) {
+            numbering.add(&model.table, n.clone(), &[id], Vec::new());
+        }
+    }
+    Ok(sequence::update_fills(
+        numbered.iter().map(|(_, n)| n),
+        cols,
+    ))
+}
+
+/// The numbered fields of `model` whose series an update of `columns` would move (it writes a scope
+/// field or the series date).
+fn series_moved(model: &Model, columns: &[&Field]) -> Result<Vec<Numbered>, InstallError> {
+    let written: Vec<Ident> = columns.iter().filter_map(|f| f.column().cloned()).collect();
+    Ok(model
+        .numbered()
+        .map_err(InstallError::Record)?
+        .into_iter()
+        .map(|(_, n)| n)
+        .filter(|n| sequence::moves_series(n, &written))
+        .collect())
+}
+
+/// Drops from `writes` every scope or series date write of a record already numbered in that
+/// series (`numbers`: the record's value of each of `moved`, in order): a release never moves a
+/// numbered record into another series (docs/decisions.md 7.17 part 4), so the tenant's value is
+/// kept, as a value the tenant changed is. Answers how many writes it dropped.
+fn keep_series(
+    writes: &mut Vec<(&Field, Option<Value>)>,
+    moved: &[Numbered],
+    numbers: &[Option<Value>],
+) -> u64 {
+    let numbered: Vec<&Numbered> = moved
+        .iter()
+        .zip(numbers)
+        .filter(|(_, number)| number.is_some())
+        .map(|(n, _)| n)
+        .collect();
+    let mut dropped = 0;
+    writes.retain(|(f, _)| {
+        let shifts = f.column().is_some_and(|c| {
+            numbered
+                .iter()
+                .any(|n| n.scope.contains(c) || n.date.as_ref() == Some(c))
+        });
+        dropped += u64::from(shifts);
+        !shifts
+    });
+    dropped
+}
+
+/// What a shipped update reads of its record: `version`, the `columns` it may write, then the
+/// numbers of the `moved` series.
+fn current_columns(columns: &[&Field], moved: &[Numbered]) -> Result<Vec<Col>, InstallError> {
+    let mut select = vec![col("version")?];
+    let written = columns.iter().filter_map(|f| f.column());
+    for column in written.chain(moved.iter().map(|n| &n.column)) {
+        select.push(Col {
+            alias: ident("r")?,
+            column: column.clone(),
+        });
+    }
+    Ok(select)
 }

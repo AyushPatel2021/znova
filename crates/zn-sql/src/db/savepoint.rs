@@ -28,11 +28,14 @@ pub const SAVEPOINTS: usize = 64;
 impl Tx {
     /// Rolls back to savepoint `name`: what the transaction did since, its row locks included, is
     /// undone; what it did before stays, its locks too. The savepoint stays set.
+    /// A finished walk parked to be closed later ([`Tx::park_reach`]) is forgotten: the rollback
+    /// closed it if it was declared after the savepoint.
     ///
     /// # Errors
     /// `ZN-S321` (no such savepoint, the connection lost); the transaction is then aborted.
     pub async fn rollback_to_savepoint(&self, name: &Ident) -> Result<(), DbError> {
         let client = self.client(self.tenant)?;
+        self.forget_parked();
         let sql = format!("ROLLBACK TO SAVEPOINT {name}");
         let guard = Pending::arm(&self.failed);
         let r = match simple(client, &sql, 1).await {
@@ -105,6 +108,7 @@ impl Tx {
     ) -> Result<Vec<Row>, DbError> {
         let client = self.client(q.tenant)?;
         let st = render::select(q)?;
+        self.forget_parked();
         let back = format!("ROLLBACK TO SAVEPOINT {name}");
         let guard = Pending::arm(&self.failed);
         let mut replies = together(

@@ -55,6 +55,7 @@ use crate::caller::Caller;
 use crate::error::{ApiError, code, json as respond};
 use crate::harden::json_body;
 use crate::state::AppState;
+use crate::writes::MeterRef;
 
 fn no_action(model: &str, name: &str) -> ApiError {
     ApiError::new(
@@ -190,6 +191,7 @@ pub async fn run(
     caller: Caller,
     Path((model_id, name)): Path<(String, String)>,
     headers: HeaderMap,
+    meter: MeterRef,
     bytes: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     let keyed = Keyed::read(
@@ -215,7 +217,7 @@ pub async fn run(
         }
     };
     let (model, action) = (a.model, a.action);
-    let mut w = Writer::new(&state, &tx, &caller);
+    let mut w = Writer::new(&state, &tx, &caller, &meter);
     if let Some(when) = &a.when {
         // Carried by the first write of each record too, inside this transaction.
         let name = action.name.clone();
@@ -224,11 +226,30 @@ pub async fn run(
     }
     let done = execute(&mut w, model, action, &a.ids, a.args, a.when.as_ref()).await;
     let created = w.collided();
+    let numbering = w.numbering();
+    let audits = w.audits("action");
+    let touched = w.touched();
     drop(w);
     match done {
-        Ok(answer) => {
-            key::commit(&state, tx, claim.as_ref(), StatusCode::OK, &answer).await?;
-            state.principals_changed(caller.tenant(), written(&answer));
+        Ok(mut answer) => {
+            let changed = state.touches_principals(touched.iter().map(String::as_str));
+            key::flag_principals(&mut answer, changed);
+            let committed = key::commit(
+                &state,
+                tx,
+                claim.as_ref(),
+                (StatusCode::OK, &answer),
+                &numbering,
+                &audits,
+            )
+            .await;
+            // Forgotten whatever the commit answered: an unknown outcome (`503 ZN-H455`) may have
+            // committed, and a needless forget costs one re-read.
+            if changed {
+                state.forget_principals(caller.tenant());
+            }
+            committed?;
+            key::unflag_principals(&mut answer);
             Ok(respond(StatusCode::OK, &answer))
         }
         Err(e) => {
@@ -239,10 +260,17 @@ pub async fn run(
 }
 
 /// An action repeated with its key: the answer it gave (ids and messages, never field values),
-/// and the principal cache told again about the models it wrote.
+/// and the principal cache told again when the first attempt told it (an answer stored by an
+/// earlier release: about the models it updated or deleted).
 fn acted_again(state: &AppState, caller: &Caller, stored: &Stored) -> Response {
-    state.principals_changed(caller.tenant(), written(&stored.answer));
-    key::replayed(respond(StatusCode::OK, &stored.answer))
+    if !key::principals_flagged(&stored.answer) {
+        state.principals_changed(caller.tenant(), written(&stored.answer));
+        return key::replayed(respond(StatusCode::OK, &stored.answer));
+    }
+    state.forget_principals(caller.tenant());
+    let mut answer = stored.answer.clone();
+    key::unflag_principals(&mut answer);
+    key::replayed(respond(StatusCode::OK, &answer))
 }
 
 async fn execute(

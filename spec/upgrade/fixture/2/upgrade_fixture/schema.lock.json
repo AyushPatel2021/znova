@@ -9,6 +9,15 @@
         "attachment": 3
       },
       "retired_fields": []
+    },
+    "upgrade_fixture:entry": {
+      "id": 2,
+      "fields": {
+        "number": 1,
+        "kind": 2,
+        "dated_on": 3
+      },
+      "retired_fields": []
     }
   },
   "retired_models": [],

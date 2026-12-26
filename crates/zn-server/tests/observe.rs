@@ -507,6 +507,7 @@ fn no_secret_header_path_query_or_value_is_written() -> Result {
             "zn_auth_live_held{unit=\"entries\"}",
             "zn_auth_lookup_total{outcome=\"refused\"}",
             "zn_auth_lookup_networks",
+            "zn_auth_password_set_refusals_total",
         ] {
             assert!(text.contains(series), "{series}: {text}");
         }
@@ -591,13 +592,16 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
         // Every answer written within what zn-sql counted for it.
         assert!(text.contains("zn_answer_undercounted_total 0"), "{text}");
         write_runs_scraped(&text);
+        settle_scraped(&text);
+        walks_scraped(&text);
+        audit_writes_scraped(&text);
         // Module logic: its series exactly when a module has logic.
         assert_eq!(
             text.contains("zn_logic_calls_total{outcome=\"ran\"}"),
             s.state.runtime().stats().is_some(),
             "{text}"
         );
-        for kind in ["trial", "expired"] {
+        for kind in ["trial", "expired", "build_refused"] {
             assert_eq!(
                 text.contains(&format!("zn_logic_loads_total{{kind=\"{kind}\"}}")),
                 s.state.runtime().stats().is_some(),
@@ -928,7 +932,12 @@ fn a_known_job_run_moves_its_kinds_series_and_no_tenant_is_a_label() -> Result {
         };
         let before = jobs_scrape();
         // The label set: the worker's kinds (the sweep and the shop's schedules), then `other`.
-        let handled = zn_server::jobs::handlers(&s.state, zn_auth::AuthConfig::default()).kinds();
+        let handled = zn_server::jobs::handlers(
+            &s.state,
+            zn_auth::AuthConfig::default(),
+            zn_jobs::SweepConfig::default(),
+        )
+        .kinds();
         let mut labelled = zn_jobs::labelled(handled, zn_jobs::DEFAULT_METRIC_KINDS);
         labelled.sort();
         assert_eq!(job_kinds(&before), labelled);
@@ -1005,4 +1014,40 @@ fn a_known_job_run_moves_its_kinds_series_and_no_tenant_is_a_label() -> Result {
         }
         Ok(())
     })?
+}
+
+// ── The audit records written | #618 ──
+
+/// The audit records committed: every kind, always, so a kind never seen still has its series.
+fn audit_writes_scraped(text: &str) {
+    for kind in zn_sql::audit::KINDS {
+        assert!(
+            text.contains(&format!("zn_audit_writes_total{{kind=\"{kind}\"}} ")),
+            "{kind}: {text}"
+        );
+    }
+}
+
+/// The settle pages halved, by lane, whether or not a module has logic (decisions 2.2 "Settle
+/// pages"): none yet. The install's are in its own report, never a server series.
+fn settle_scraped(text: &str) {
+    for lane in ["request", "job"] {
+        let series = format!("zn_settle_halvings_total{{lane=\"{lane}\"}} 0");
+        assert!(text.contains(&series), "{series}: {text}");
+    }
+    assert!(
+        !text.contains("zn_settle_halvings_total{lane=\"install\"}"),
+        "{text}"
+    );
+}
+
+/// A delete's walk run again and a delete refused for a walk that never settled (#772): both
+/// series on every lane of the request pool, at 0 with no delete.
+fn walks_scraped(text: &str) {
+    for family in ["zn_db_walk_redos_total", "zn_db_walk_refusals_total"] {
+        for lane in ["point", "write"] {
+            let series = format!("{family}{{pool=\"requests\",lane=\"{lane}\"}} 0");
+            assert!(text.contains(&series), "{series}: {text}");
+        }
+    }
 }

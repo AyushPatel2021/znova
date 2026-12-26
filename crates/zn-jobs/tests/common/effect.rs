@@ -18,6 +18,21 @@ use zn_sql::{Db, Ident, Tx};
 
 use super::Result;
 
+/// The effect keys' keyed digest the server hands the worker: HMAC-SHA256 under the effect keys'
+/// key derived from the master key. One fixed test key, as a restarted server reads the same key
+/// file: a worker started after a crash hands the same keys.
+pub fn keyer() -> impl zn_jobs::EffectKeyer {
+    let keyed = zn_secret::Version::new(1)
+        .ok_or_else(|| "version 1".to_owned())
+        .and_then(|v| zn_secret::MasterKey::from_bytes([0x5a; 32], v).map_err(|e| e.to_string()))
+        .and_then(|m| {
+            m.keyed(zn_secret::Purpose::EffectKeys)
+                .map_err(|e| e.to_string())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    move |m: &[u8]| keyed.digest(m)
+}
+
 /// The units of effect jobs, as a mail send's deliveries.
 pub const UNITS: &str = "CREATE TABLE effect_unit (tenant_id bigint NOT NULL, id bigint NOT NULL, \
      job bigint NOT NULL, token text, done boolean NOT NULL DEFAULT false, \
@@ -186,6 +201,10 @@ pub struct Plan {
     pub wait: Option<Duration>,
     /// The first this many record calls panic.
     pub panicking_records: usize,
+    /// The claim takes its units, then asks to wait this long (`Failure::Later`, #703).
+    pub claim_later: Option<Duration>,
+    /// Every record asks to wait (`Failure::Later`), which counts as a retry after a perform.
+    pub record_later: bool,
 }
 
 /// The fake effect handler.
@@ -345,6 +364,9 @@ impl EffectHandler for Units {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(job.caller::<i64>().copied());
             let claimed = self.claim_units(job, tx).await?;
+            if let Some(wait) = self.plan.claim_later {
+                return Err(Failure::Later(wait));
+            }
             self.phase.send_replace(Phase::Claiming);
             tokio::time::sleep(self.plan.claim_hold).await;
             Ok(claimed)
@@ -413,6 +435,9 @@ impl EffectHandler for Units {
                 && let Some(gate) = &self.plan.record_gate
             {
                 gate.notified().await;
+            }
+            if self.plan.record_later {
+                return Err(Failure::Later(Duration::ZERO));
             }
             if self.plan.failing_record == Some(job.attempt) {
                 return Err(Failure::Retry(format!(

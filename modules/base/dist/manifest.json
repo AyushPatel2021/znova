@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.2.0",
+    "version": "0.5.1",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, roles, companies, currencies, countries, languages and units of measure"
@@ -57,6 +57,38 @@
             "target": "base:company",
             "on_delete": "set_null"
           }
+        },
+        {
+          "name": "logo",
+          "stable_id": 5,
+          "label": "Logo",
+          "help": "Logo printed on the company's documents and mail",
+          "type": {
+            "kind": "file"
+          },
+          "pii": false
+        },
+        {
+          "name": "color",
+          "stable_id": 6,
+          "label": "Brand colour",
+          "help": "Main colour of the company's documents and mail, as a hex colour such as #1f4e79",
+          "type": {
+            "kind": "string",
+            "max": 7
+          },
+          "pii": false
+        },
+        {
+          "name": "accent",
+          "stable_id": 7,
+          "label": "Accent colour",
+          "help": "Second colour of the company's documents and mail, as a hex colour such as #c55a11",
+          "type": {
+            "kind": "string",
+            "max": 7
+          },
+          "pii": false
         }
       ],
       "order": [
@@ -68,8 +100,33 @@
       "capabilities": {
         "search": [
           "name"
-        ]
-      }
+        ],
+        "brand": {
+          "logo": "logo",
+          "color": "color",
+          "accent": "accent"
+        }
+      },
+      "constraints": [
+        {
+          "kind": "logic",
+          "name": "color_format",
+          "function": "base$company$check$color_format",
+          "depends": [
+            "color"
+          ],
+          "message": "The brand colour is a hex colour such as #1f4e79"
+        },
+        {
+          "kind": "logic",
+          "name": "accent_format",
+          "function": "base$company$check$accent_format",
+          "depends": [
+            "accent"
+          ],
+          "message": "The accent colour is a hex colour such as #c55a11"
+        }
+      ]
     },
     {
       "id": "base:country",
@@ -781,7 +838,7 @@
           "name": "panes",
           "stable_id": 6,
           "label": "Panes",
-          "help": "Docked pane layouts per view, which may name the records shown",
+          "help": "Layout of each screen: list columns with their widths, sort, folded board columns, card rows or table per device; may name the records shown",
           "type": {
             "kind": "json"
           },
@@ -796,6 +853,15 @@
             "user"
           ],
           "message": "This user already has preferences"
+        },
+        {
+          "kind": "logic",
+          "name": "panes_layout",
+          "function": "base$user_preference$check$panes_layout",
+          "depends": [
+            "panes"
+          ],
+          "message": "The layouts keep the layout store contract"
         }
       ]
     }
@@ -1009,10 +1075,22 @@
     "companies": "companies",
     "tz": "tz"
   },
+  "partials": [
+    {
+      "id": "base:address",
+      "source": "<z-partial of=\"base:company\" public=\"true\">\n  <z-block name=\"company_name\"><p><z-field path=\"name\"/></p></z-block>\n  <z-block name=\"company_country\"><p z-if=\"not empty(country)\"><z-field path=\"country.name\"/></p></z-block>\n</z-partial>\n"
+    },
+    {
+      "id": "base:signature",
+      "source": "<z-partial of=\"base:user\" public=\"true\">\n  <z-block name=\"signature_name\"><p><z-field path=\"name\"/></p></z-block>\n  <z-block name=\"signature_company\"><p z-if=\"not empty(company)\"><z-field path=\"company.name\"/></p></z-block>\n</z-partial>\n"
+    }
+  ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "2e64b93d8a53ba18c077bdd5abf84d7882964a02d92f23942c49caea90168150",
+    "sha256": "7a83a5acaa2db22f05a458d3a48b659264e939b0f3697f92fa12ebc66ed66fef",
     "exports": [
+      "base$company$check$accent_format",
+      "base$company$check$color_format",
       "base$country$check$code_format",
       "base$currency$check$code_format",
       "base$currency$check$decimals_range",
@@ -1022,9 +1100,14 @@
       "base$unit$compute$base_of",
       "base$user$check$company_allowed",
       "base$user$check$login_sign_in_form",
+      "base$user_preference$check$panes_layout",
       "base$user_preference$default$user",
+      "cleanLayouts",
+      "dayNumber",
       "decimalsInRange",
+      "layoutProblem",
       "loginInSignInForm",
+      "pruneLayouts",
       "signInForm"
     ],
     "files": [
@@ -1046,47 +1129,51 @@
       },
       {
         "path": "lib/checks.ts",
-        "line": 1891
+        "line": 1910
+      },
+      {
+        "path": "lib/layout.ts",
+        "line": 1958
       },
       {
         "path": "models/company.ts",
-        "line": 1939
+        "line": 2237
       },
       {
         "path": "models/country.ts",
-        "line": 1968
+        "line": 2288
       },
       {
         "path": "models/currency.ts",
-        "line": 2001
+        "line": 2321
       },
       {
         "path": "models/language.ts",
-        "line": 2040
+        "line": 2360
       },
       {
         "path": "models/role.ts",
-        "line": 2079
+        "line": 2399
       },
       {
         "path": "models/unit.ts",
-        "line": 2102
+        "line": 2422
       },
       {
         "path": "models/unit_category.ts",
-        "line": 2163
+        "line": 2483
       },
       {
         "path": "models/user.ts",
-        "line": 2183
+        "line": 2503
       },
       {
         "path": "models/user_preference.ts",
-        "line": 2243
+        "line": 2563
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 2282
+        "line": 2610
       }
     ]
   }

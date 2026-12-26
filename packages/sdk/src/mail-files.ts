@@ -1,6 +1,7 @@
 // The `mail/` folder of a module (decisions 4 "Mail definitions"): one folder per mail definition,
 // named after it, holding exactly `<name>.ts` (the `mail(...)` definition), `<name>.html` (the body) and
-// `<name>.css` (its styles), plus an optional `<name>.test.ts`. Read by the sandbox to know which files
+// `<name>.css` (its styles), plus an optional `<name>.txt` (a text part written by hand, decisions 7.24) and
+// an optional `<name>.test.ts`. Read by the sandbox to know which files
 // to load and again by the build, which trusts neither the sandbox's list nor its definitions.
 
 import { existsSync, lstatSync, readdirSync } from "node:fs";
@@ -8,13 +9,13 @@ import { join } from "node:path";
 
 import { CODES, DefinitionError, SNAKE } from "./errors.ts";
 
-const LAYOUT_FIX = "keep one folder per mail in mail/, named after it, with <name>.ts, <name>.html and <name>.css";
+const LAYOUT_FIX = "keep one folder per mail in mail/, named after it, with <name>.ts, <name>.html and <name>.css, an optional <name>.txt and an optional <name>.test.ts";
 
 function layout(why: string): DefinitionError {
   return new DefinitionError(why, LAYOUT_FIX, CODES.mailFiles);
 }
 
-/** The mail folders of the module folder `dir`, sorted; each checked to hold exactly its three files. */
+/** The mail folders of the module folder `dir`, sorted; each checked to hold exactly its three files and the optional ones. */
 export function mailFolders(dir: string): string[] {
   const root = join(dir, "mail");
   if (!existsSync(root)) return [];
@@ -26,9 +27,10 @@ export function mailFolders(dir: string): string[] {
     const wanted = [`${name}.css`, `${name}.html`, `${name}.ts`];
     const missing = wanted.filter((f) => !files.includes(f));
     if (missing.length > 0) throw layout(`mail/${name} has no ${missing.join(", ")}`);
-    const extra = files.filter((f) => !wanted.includes(f) && f !== `${name}.test.ts`);
+    const optional = [`${name}.test.ts`, `${name}.txt`];
+    const extra = files.filter((f) => !wanted.includes(f) && !optional.includes(f));
     if (extra.length > 0) throw layout(`mail/${name} holds ${extra.join(", ")}, which a mail folder does not have`);
-    for (const f of wanted) if (!lstatSync(join(root, name, f)).isFile()) throw layout(`mail/${name}/${f} is not a file`);
+    for (const f of [...wanted, ...optional.filter((f) => files.includes(f))]) if (!lstatSync(join(root, name, f)).isFile()) throw layout(`mail/${name}/${f} is not a file`);
     names.push(name);
   }
   return names;

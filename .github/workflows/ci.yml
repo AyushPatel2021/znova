@@ -150,7 +150,6 @@ jobs:
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
-    # Median about 7 minutes, worst about 8.5 over the last 60 runs and 12 in older ones (review of 2026-12-18):
     # 26: 20 for the steps (room for a cold cache, a hung Postgres freed sooner than 30) and 6 for two checkouts.
     timeout-minutes: 26
     permissions:
@@ -191,13 +190,23 @@ jobs:
           done
           [ -n "$pulled" ] || { echo "neither mirror.gcr.io nor docker.io served $ref in 3 rounds"; exit 1; }
           echo "pulled $pulled"
-          docker run -d --name zn-postgres -p 54318:5432 -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
-            -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled" \
-            postgres -c max_connections=300 -c shared_preload_libraries=pg_stat_statements \
-            -c log_min_duration_statement=250ms -c log_parameter_max_length=0 -c log_lock_waits=on \
-            -c compute_query_id=on -c track_io_timing=on
-          timeout 120 sh -c 'until pg_isready -q -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
-            || { docker logs zn-postgres; echo "Postgres was not ready within 120 s"; exit 1; }
+          # Two servers, one for each group of test binaries ("run the tests"): they run at once, and tests
+          # that touch server-wide state (roles, connections, locks) must not meet the other group's.
+          start() {
+            docker run -d --name "$1" -p "$2:5432" -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
+              -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled" \
+              postgres -c max_connections=300 -c shared_preload_libraries=pg_stat_statements \
+              -c log_min_duration_statement=250ms -c log_parameter_max_length=0 -c log_lock_waits=on \
+              -c compute_query_id=on -c track_io_timing=on
+          }
+          for server in zn-postgres:54318 zn-postgres-2:54319; do
+            name="${server%:*}"; port="${server#*:}"
+            # Docker sometimes fails to bind the port ("failed programming external connectivity"): one more
+            # try, without the container the failed one left behind.
+            start "$name" "$port" || { docker rm -f "$name" || true; sleep 5; start "$name" "$port"; }
+            timeout 120 sh -c "until pg_isready -q -h 127.0.0.1 -p $port -U znova; do sleep 1; done" \
+              || { docker logs "$name"; echo "$name was not ready within 120 s"; exit 1; }
+          done
       # The build, the test databases and Postgres's temp files of the million-row plan tests share the runner
       # disk, and one run hit "No space left on device" (53100) when the hosted runner started with about 14 GB
       # free. It now starts with about 85 GB free of 145 GB (measured 2026-12-17), and removing the unused
@@ -233,23 +242,21 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           # A pull request may start from an older entry of the same toolchain; main restores an exact hit
           # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).
-          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-rust-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
-      - name: application role (no superuser, so row-level security applies)
-        run: psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
-      # Every test database holds 7 connections (zn-testkit: 1 reader, 3 scanners, 3 writers) and the
-      # server tests open request pools of their own beside it, with tests running in parallel: the
-      # default 100 is too tight (docs/decisions.md section 8, "Connections per process").
-      - name: room for the test pools (max_connections 300, as dev/compose.yaml)
+          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-rust-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
+      # max_connections 300 (on the command line above, as dev/compose.yaml, and checked here: #44): every test
+      # database holds 7 connections (zn-testkit: 1 reader, 3 scanners, 3 writers) and the server tests open
+      # request pools of their own beside it, with tests running in parallel, so the default 100 is too tight
+      # (docs/decisions.md section 8, "Connections per process").
+      - name: application role (no superuser, so row-level security applies), both servers
         run: |
-          psql -h 127.0.0.1 -p 54318 -U znova -d znova -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET max_connections = 300"
-          docker restart zn-postgres
-          timeout 60 sh -c 'until pg_isready -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
-            || { echo "Postgres did not come back within 60 s after the restart"; exit 1; }
-          max=$(psql -h 127.0.0.1 -p 54318 -U znova -d znova -At -c "SHOW max_connections")
-          [ "$max" = 300 ] || { echo "max_connections is $max after the restart, not 300"; exit 1; }
+          for port in 54318 54319; do
+            psql -h 127.0.0.1 -p "$port" -U znova -d znova -v ON_ERROR_STOP=1 -f dev/initdb/01-roles.sql
+            max=$(psql -h 127.0.0.1 -p "$port" -U znova -d znova -At -c "SHOW max_connections")
+            [ "$max" = 300 ] || { echo "max_connections on port $port is $max, not 300"; exit 1; }
+          done
       # zn build, zn check and zn test (crates/zn-cli) run the pinned Node.js and the SDK.
       # actions/setup-node v7.2.0, pinned by commit SHA
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -278,67 +285,70 @@ jobs:
         run: pnpm install --frozen-lockfile
       - run: cargo fmt --all --check
       - run: cargo fetch --locked
-      - run: cargo clippy --frozen --all-targets -- -D warnings
-      # Features unify across the workspace build, so a member whose library leans on a feature only another
-      # member turns on builds above and fails on its own (#71 used tokio::join! with `macros` only in
-      # dev-dependencies). Each member's library is checked alone (measured in CI: 55 s).
-      # The list is its own assignment so a failed `cargo metadata` fails the step instead of running no check.
-      - name: each member builds alone
-        run: |
-          set -euo pipefail
-          members=$(cargo metadata --no-deps --frozen --format-version 1 | python3 -c 'import json, sys; print(" ".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"] if any("lib" in t["kind"] for t in p["targets"]))))')
-          test -n "$members" || { echo "no member with a library found" >&2; exit 1; }
-          for p in $members; do
-            cargo check --frozen -p "$p" --lib
-          done
       # The tests compile first, then run under their own bound, so a hung test is cut at 14 minutes with the
       # step named, not at the job's 26, and a compile that slows shows in its own step's time (review
-      # 2026-12-21).
+      # 2026-12-21). One build of the whole workspace; its JSON messages name the test binaries.
       - name: build the tests
-        run: cargo test --frozen --no-run
+        run: cargo test --frozen --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/tests.json"
+      # #563: the binaries run in two groups at once, zn-server and zn-cli against the rest, each group one
+      # binary at a time against its own Postgres, as `cargo test` runs them: from the package's folder, with
+      # CARGO_MANIFEST_DIR. Run from the built binaries because `cargo test -p` would unify features over
+      # the chosen packages only and build them again. Clippy runs as a third group beside them, off the job's
+      # critical path (the binaries need no cargo lock, so it never waits), and stays in this required check.
+      # Doc tests are not binaries, so cargo runs them after.
       - name: run the tests
         timeout-minutes: 14
-        run: cargo test --frozen
-      # RO2: the `zn` the tests built, stripped, for the upgrade gate of this run (an artifact of one day) and,
-      # on main, for the gates of later changes (the cache, keyed by the hash of what the binary is built from:
-      # docs/decisions.md 5 "RO2 gate", "Two binaries without twice the build").
-      - name: the zn binary for the upgrade gate (stripped)
-        id: zn-bin
-        if: needs.changes.outputs.upgrade != 'false' || github.ref == 'refs/heads/main'
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/zn-bin"
-          strip -o "$RUNNER_TEMP/zn-bin/zn" target/debug/zn
-          inputs=$(python3 tools/upgrade_gate.py inputs HEAD)
-          echo "$inputs $GITHUB_SHA" > "$RUNNER_TEMP/zn-bin/stamp"
-          ls -l "$RUNNER_TEMP/zn-bin"
-          echo "key=zn-bin-$inputs" >> "$GITHUB_OUTPUT"
-      # actions/upload-artifact v7.0.2, pinned by commit SHA
-      - name: upload the zn binary for this run's upgrade gate
-        if: needs.changes.outputs.upgrade != 'false'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: zn-bin
-          path: ${{ runner.temp }}/zn-bin
-          retention-days: 1
-          if-no-files-found: error
-      - name: is the zn binary of these inputs cached already (main only)
-        id: zn-bin-cached
-        if: github.ref == 'refs/heads/main'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
-        with:
-          path: ${{ runner.temp }}/zn-bin
-          key: ${{ steps.zn-bin.outputs.key }}
-          lookup-only: true
-      - name: cache the zn binary for later upgrade gates (main only)
-        if: github.ref == 'refs/heads/main' && steps.zn-bin-cached.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
-        with:
-          path: ${{ runner.temp }}/zn-bin
-          key: ${{ steps.zn-bin.outputs.key }}
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
+            | [.manifest_path, .executable] | @tsv' "$RUNNER_TEMP/tests.json" | sort > "$RUNNER_TEMP/bins.tsv"
+          # grep fails on no match, so a group that lost every binary fails the step.
+          first='/crates/zn-(server|cli)/Cargo\.toml'
+          grep -E "$first" "$RUNNER_TEMP/bins.tsv" > "$RUNNER_TEMP/bins-server.tsv"
+          grep -vE "$first" "$RUNNER_TEMP/bins.tsv" > "$RUNNER_TEMP/bins-rest.tsv"
+          # The list against cargo's own: every target `cargo test` runs as a binary is in exactly one group.
+          want=$(cargo metadata --no-deps --frozen --format-version 1 | jq '[.packages[].targets[] | select(.test)] | length')
+          server_count=$(wc -l < "$RUNNER_TEMP/bins-server.tsv")
+          rest_count=$(wc -l < "$RUNNER_TEMP/bins-rest.tsv")
+          echo "test binaries: $server_count server+cli, $rest_count rest, $want test targets in cargo metadata"
+          [ "$want" -gt 0 ] && [ $((server_count + rest_count)) = "$want" ] \
+            || { echo "the groups do not hold cargo's test binaries"; exit 1; }
+          # Every binary of the group runs; the group fails if any did.
+          run_group() {
+            local list="$1" failed=0 manifest exe dir
+            while IFS=$'\t' read -r manifest exe; do
+              dir="${manifest%/Cargo.toml}"
+              echo "Running ${exe##*/} (${dir##*/})"
+              (cd "$dir" && CARGO_MANIFEST_DIR="$dir" "$exe") < /dev/null \
+                || { echo "FAILED: ${exe##*/} (${dir##*/})"; failed=1; }
+            done < "$list"
+            return "$failed"
+          }
+          # Each line carries its group; the subshell's status is the group's (pipefail). Only the first group
+          # names a port: the other keeps ZN_TEST_PG_PORT unset, so the default port is tested (zn-testkit).
+          (export ZN_TEST_PG_PORT=54319; run_group "$RUNNER_TEMP/bins-server.tsv" 2>&1 | sed -u 's/^/[server+cli] /') &
+          server=$!
+          (run_group "$RUNNER_TEMP/bins-rest.tsv" 2>&1 | sed -u 's/^/[rest] /') &
+          rest=$!
+          (cargo clippy --frozen --all-targets -- -D warnings 2>&1 | sed -u 's/^/[clippy] /') &
+          clippy=$!
+          failed=0
+          wait "$server" || failed=1
+          wait "$rest" || failed=1
+          wait "$clippy" || { echo "FAILED: clippy"; failed=1; }
+          [ "$failed" = 0 ] || { echo "a test binary or clippy failed: search this log for FAILED:"; exit 1; }
+          cargo test --frozen --doc
       # Only a push to main saves, so a pull request can never write the cache that main and later pull
       # requests restore. Saved before the disk report so a failing test run still leaves no half entry:
       # the step runs only after every build and test step passed.
+      # The workspace members' own artifacts are most of target/ (18 of 30 GB in a local one) and a restored copy
+      # is never reused: a checkout's sources are newer than them, so cargo rebuilds every member. Removed before
+      # the save, on every run, so a pull request proves the command and shows the sizes (#532).
+      - name: trim the workspace's own artifacts from target/
+        run: |
+          du -sh target
+          cargo clean --workspace --frozen
+          du -sh target
       - name: cargo cache save (main only)
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
@@ -348,10 +358,70 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
       - name: disk after the tests
         if: always()
         run: df -h /
+
+  # Its own job beside `rust`, not one of its steps: it took about 56 s on that job's critical path (measured
+  # review of 2026-12-24). It needs no Postgres, Node or pnpm, and it restores the rust job's cargo cache
+  # (the same paths and key) and never saves it. Not a required check yet.
+  # `rquickjs-sys` builds twice here: `cc`'s `parallel` feature is on across the workspace, not for zn-runtime alone.
+  members:
+    name: each member builds alone
+    needs: [changes, repo]
+    # As `rust`: fails safe on a failed or cancelled `changes`.
+    if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-24.04
+    # 10 for the steps (room for a cold cache) and 6 for two checkouts.
+    timeout-minutes: 16
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      # One more try when the checkout failed or hung (3 minutes each; the job timeout holds both): a single
+      # network error once turned main red.
+      # Duplicated on purpose (a step cannot retry itself); keep both copies identical.
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: toolchain (the pinned channel, no extra components)
+        run: |
+          ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$ch" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      # The older entry is allowed on `main` too: nothing is saved here, so no leftovers can pile up, and on a
+      # push that changes Cargo.lock the exact entry does not exist yet while `rust` is still building it.
+      - name: cargo cache (the rust job's, restore only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - run: cargo fetch --locked
+      # Features unify across the workspace build, so a member whose library leans on a feature only another
+      # member turns on builds in the workspace and fails on its own (#71 used tokio::join! with `macros` only in
+      # dev-dependencies). Each member's library is checked alone.
+      # The list is its own assignment so a failed `cargo metadata` fails the step instead of running no check.
+      - name: each member builds alone
+        run: |
+          set -euo pipefail
+          members=$(cargo metadata --no-deps --frozen --format-version 1 | python3 -c 'import json, sys; print(" ".join(sorted(p["name"] for p in json.load(sys.stdin)["packages"] if any("lib" in t["kind"] for t in p["targets"]))))')
+          test -n "$members" || { echo "no member with a library found" >&2; exit 1; }
+          for p in $members; do
+            cargo check --frozen -p "$p" --lib
+          done
 
   typescript:
     name: typescript typecheck and tests
@@ -399,8 +469,10 @@ jobs:
             pnpm-${{ runner.os }}-
       # The tests also write Node's own JUnit report (`TEST_FLAGS`, read by the root `test` script), so the
       # next step can print each test file's time, slowest first.
+      # A missing lockfile fails this required check instead of skipping every step below green (#689).
+      - name: lockfile present
+        run: test -f pnpm-lock.yaml
       - name: typescript workspace
-        if: hashFiles('pnpm-lock.yaml') != ''
         env:
           TEST_FLAGS: --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=${{ runner.temp }}/typescript-tests.xml
         run: |
@@ -410,21 +482,26 @@ jobs:
           pnpm test
       # Each test file's time, slowest first (tools/test_timings.py), also after a failed run.
       - name: test timings per file
-        if: ${{ !cancelled() && hashFiles('pnpm-lock.yaml') != '' }}
+        if: ${{ !cancelled() }}
         env:
           REPORT: ${{ runner.temp }}/typescript-tests.xml
         run: python3 tools/test_timings.py "$REPORT"
+      # Every test a file declares is in the report (tools/test_timings.py --counts, #756): a test whose report
+      # never reached the runner fails here even when nothing failed.
+      - name: every declared test reported
+        if: ${{ !cancelled() }}
+        env:
+          REPORT: ${{ runner.temp }}/typescript-tests.xml
+        run: python3 tools/test_timings.py --counts "$REPORT"
       # Every module in modules/ builds without changing its lockfile, and the committed dist/ is what
       # the build writes (zn check runs on it in the rust job: crates/zn-engine/tests/modules.rs).
       - name: modules build frozen
-        if: hashFiles('pnpm-lock.yaml') != ''
         run: |
           pnpm build:modules --frozen
           git status --porcelain -- modules
           test -z "$(git status --porcelain -- modules)"
       # The upgrade gate's fixture (three versions of one module, one build each) is committed as built too.
       - name: upgrade gate fixture build frozen
-        if: hashFiles('pnpm-lock.yaml') != ''
         run: |
           pnpm build:upgrade --frozen
           git status --porcelain -- spec/upgrade
@@ -487,9 +564,9 @@ jobs:
     # Fails safe: a failed or cancelled `changes` leaves the output empty and everything runs.
     if: ${{ !cancelled() && needs.repo.result == 'success' && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
-    # Median about 6 minutes, but 16 in an older run: 25 for the steps until a cold-cache run is measured, plus
-    # 6 for two checkouts; a hung valgrind run still frees the runner soon. A timeout on a cache-miss run is re-run, never shortened.
-    timeout-minutes: 31
+    # 35: 29 for the steps (room for a cold cache and three valgrind install tries) and 6 for two checkouts; a
+    # hung valgrind run still frees the runner soon. A timeout on a cache-miss run is re-run, never shortened.
+    timeout-minutes: 35
     permissions:
       contents: read
     steps:
@@ -521,11 +598,15 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-perf-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          # The key names the bench profile ("nolto"): rename it when [profile.bench] changes (decisions 8).
+          key: cargo-perf-nolto-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           # A pull request may start from an older entry of the same toolchain; main restores an exact hit
           # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).
-          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-perf-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
+          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-perf-nolto-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
       - name: valgrind (Ubuntu package, a CI tool never linked or shipped)
+        # Usually 18 s, once 536 s on a slow mirror (#532): each apt call is bounded and the pair is tried three
+        # times with a longer wait each time (it has hung once, exit 124). The same step is in bench-measure.yml.
+        timeout-minutes: 12
         # CI-7: the exact version, since the instruction counts of the bench gate depend on it. This is the
         # version in noble's release pocket, which never changes for the life of ubuntu-24.04; moving to
         # another runner image or valgrind is a deliberate change that re-measures tools/bench-baselines.json.
@@ -539,7 +620,17 @@ jobs:
           stale=$(grep -l -r --include='*.list' --include='*.sources' 'packages.microsoft.com' /etc/apt/sources.list.d || true)
           if [ -n "$stale" ]; then echo "dropping: $stale"; echo "$stale" | xargs sudo rm -f; fi
           if [ -f /etc/apt/sources.list ]; then sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list; fi
-          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends valgrind=1:3.22.0-0ubuntu3
+          install_valgrind() {
+            sudo timeout 90 apt-get update -q && sudo timeout 120 apt-get install -y -q --no-install-recommends valgrind=1:3.22.0-0ubuntu3
+          }
+          for try in 1 2 3; do
+            if install_valgrind; then break; fi
+            if [ "$try" = 3 ]; then echo "valgrind: three tries failed or hung"; exit 1; fi
+            echo "valgrind: try $try failed or hung, one more after a wait"
+            sleep $((try * 20))
+            # A call stopped half way leaves dpkg to be finished first.
+            sudo dpkg --configure -a
+          done
       - run: python3 tools/bench.py --self-test
       - run: cargo fetch --locked
       - run: python3 tools/bench.py check
@@ -547,6 +638,15 @@ jobs:
           ZN_BENCH_JOBS: 4
       # Only a push to main saves, so a pull request can never write the cache that main and later pull
       # requests restore (a saved entry is immutable under its key).
+      # The workspace members' own artifacts are most of target/ (18 of 30 GB in a local one) and a restored copy
+      # is never reused: a checkout's sources are newer than them, so cargo rebuilds every member. Removed before
+      # the save, on every run, so a pull request proves the command and shows the sizes (#532).
+      - name: trim the workspace's own artifacts from target/
+        run: |
+          du -sh target
+          # The benches build in the bench profile, which `cargo clean` leaves alone unless named.
+          cargo clean --workspace --profile bench --frozen
+          du -sh target
       - name: cargo cache save (main only)
         if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
@@ -556,7 +656,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-perf-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-perf-nolto-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
 
   # RO2, the upgrade test (docs/decisions.md 5 "RO2 gate"): the release before (the first parent of the commit
   # checked out: on a pull request the merge commit GitHub builds, so main's tip) migrated and seeded with its own
@@ -564,9 +664,11 @@ jobs:
   # the owner adds it; the merge flow watches it by name meanwhile (CLAUDE.md, the merge-branch skill).
   upgrade:
     name: upgrade test (RO2)
-    needs: [changes, rust]
-    # Fails safe: a failed or cancelled `changes` leaves the output empty and the gate runs.
-    if: ${{ !cancelled() && needs.rust.result == 'success' && needs.changes.outputs.upgrade != 'false' }}
+    needs: [changes, zn-bin]
+    # Fails safe: a failed or cancelled `changes` leaves the output empty and the gate runs. Not gated on zn-bin's
+    # result: a zn-bin that failed or was skipped turns this check red in its first step, never "skipped" (which the
+    # merge flow reads as "the change touched none of the gate's paths").
+    if: ${{ !cancelled() && needs.changes.outputs.upgrade != 'false' }}
     runs-on: ubuntu-24.04
     # Measured in the pull request that added it: see docs/decisions.md 5 "RO2 gate", "Budget". 22: a cache hit
     # runs in a few minutes, a miss adds the old binary's build, and two checkouts take up to 6.
@@ -574,6 +676,13 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: this run's zn binary was built
+        if: needs.zn-bin.result != 'success'
+        env:
+          RESULT: ${{ needs.zn-bin.result }}
+        run: |
+          echo "the zn-bin job did not succeed ($RESULT): no binary to upgrade with"
+          exit 1
       # actions/checkout v7.0.1, pinned by commit SHA
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         id: checkout
@@ -603,7 +712,7 @@ jobs:
           echo "sha=$before" >> "$GITHUB_OUTPUT"
           echo "inputs=$inputs" >> "$GITHUB_OUTPUT"
       # actions/download-artifact v8.0.2, pinned by commit SHA
-      - name: this run's zn binary (from the rust job)
+      - name: this run's zn binary (from the zn-bin job)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         timeout-minutes: 3
         with:
@@ -656,8 +765,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-rust-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ format('cargo-rust-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) }}
+          key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ format('cargo-rust-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) }}
       # Its own target directory, never this checkout's: one target directory across two trees mixes their
       # workspace crates.
       - name: build the release before's zn binary (only zn-cli's binary, its own target directory)
@@ -691,11 +800,16 @@ jobs:
           done
           [ -n "$pulled" ] || { echo "neither mirror.gcr.io nor docker.io served $ref in 3 rounds"; exit 1; }
           echo "pulled $pulled"
-          docker run -d --name zn-postgres -p 54318:5432 -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
-            -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled" \
-            postgres -c max_connections=300 -c shared_preload_libraries=pg_stat_statements \
-            -c log_min_duration_statement=250ms -c log_parameter_max_length=0 -c log_lock_waits=on \
-            -c compute_query_id=on -c track_io_timing=on
+          start() {
+            docker run -d --name zn-postgres -p 54318:5432 -e POSTGRES_USER=znova -e POSTGRES_DB=znova \
+              -e POSTGRES_HOST_AUTH_METHOD=trust "$pulled" \
+              postgres -c max_connections=300 -c shared_preload_libraries=pg_stat_statements \
+              -c log_min_duration_statement=250ms -c log_parameter_max_length=0 -c log_lock_waits=on \
+              -c compute_query_id=on -c track_io_timing=on
+          }
+          # Docker sometimes fails to bind the port ("failed programming external connectivity"): one more try,
+          # without the container the failed one left behind.
+          start || { docker rm -f zn-postgres || true; sleep 5; start; }
           timeout 120 sh -c 'until pg_isready -q -h 127.0.0.1 -p 54318 -U znova; do sleep 1; done' \
             || { docker logs zn-postgres; echo "Postgres was not ready within 120 s"; exit 1; }
       - name: the upgrade gate
@@ -708,3 +822,92 @@ jobs:
       - name: the servers' logs (after a failed gate)
         if: failure()
         run: tail -n 60 "$RUNNER_TEMP"/gate/serve-*.log 2>/dev/null || true
+
+  # RO2: this run's `zn`, stripped, for the upgrade gate (an artifact of one day) and, on main, for the gates of
+  # later changes (the cache, keyed by the hash of what the binary is built from: docs/decisions.md 5 "RO2 gate",
+  # "Two binaries without twice the build"). Its own job, so `upgrade` waits for this build only, not for the rust
+  # job's tests too (#563).
+  zn-bin:
+    name: zn binary for the upgrade test
+    needs: [changes, repo]
+    # Fails safe: a failed or cancelled `changes` leaves the output empty and the binary is built.
+    # On main it runs for every push that changes code, to fill the cache, even when that commit's tests fail: the
+    # release before is main's commit whatever its tests said.
+    if: ${{ !cancelled() && needs.repo.result == 'success' && (needs.changes.outputs.upgrade != 'false' || (github.ref == 'refs/heads/main' && needs.changes.outputs.code != 'false')) }}
+    runs-on: ubuntu-24.04
+    # Measured in the pull request that added it (#580): 46 s in all, the build 18 s on the rust job's cargo cache.
+    # 14 for the build leaves room for a cold cache (the release before's binary builds in under that in `upgrade`),
+    # and 6 for two checkouts.
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      # actions/checkout v7.0.1, pinned by commit SHA
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      # One more try when the checkout failed or hung (3 minutes each; the job timeout holds both): a single
+      # network error once turned main red.
+      # Duplicated on purpose (a step cannot retry itself); keep both copies identical.
+      - if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - name: toolchain (the pinned channel, minimal)
+        run: |
+          ch=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$ch" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      # The rust job's entry, restored only: this job never saves the cargo cache.
+      - name: cargo cache (restore only, the rust job's entry)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-rust-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ format('cargo-rust-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) }}
+      - run: cargo fetch --locked
+      - name: build zn (only zn-cli's binary)
+        timeout-minutes: 14
+        run: cargo build --frozen -p zn-cli --bin zn
+      - name: the zn binary for the upgrade gate (stripped)
+        id: zn-bin
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/zn-bin"
+          strip -o "$RUNNER_TEMP/zn-bin/zn" target/debug/zn
+          inputs=$(python3 tools/upgrade_gate.py inputs HEAD)
+          echo "$inputs $GITHUB_SHA" > "$RUNNER_TEMP/zn-bin/stamp"
+          ls -l "$RUNNER_TEMP/zn-bin"
+          echo "key=zn-bin-$inputs" >> "$GITHUB_OUTPUT"
+      # actions/upload-artifact v7.0.2, pinned by commit SHA
+      - name: upload the zn binary for this run's upgrade gate
+        if: needs.changes.outputs.upgrade != 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: zn-bin
+          path: ${{ runner.temp }}/zn-bin
+          retention-days: 1
+          if-no-files-found: error
+      - name: is the zn binary of these inputs cached already (main only)
+        id: zn-bin-cached
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: ${{ runner.temp }}/zn-bin
+          key: ${{ steps.zn-bin.outputs.key }}
+          lookup-only: true
+      # Only a push to main saves, so a pull request never writes what later gates restore.
+      - name: cache the zn binary for later upgrade gates (main only)
+        if: github.ref == 'refs/heads/main' && steps.zn-bin-cached.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: ${{ runner.temp }}/zn-bin
+          key: ${{ steps.zn-bin.outputs.key }}

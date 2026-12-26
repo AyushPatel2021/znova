@@ -8,8 +8,9 @@
 //! most [`Config::per_tenant`] of them, so a tenant at its share never holds up another and a leased
 //! job never waits for a connection behind its own tenant (the share is at most the pool's share
 //! per tenant). A visit holds its slots before its first statement, so the tick and the lease never
-//! wait for a connection either. The continuous loop is [`Worker::serve`] (`serve.rs`);
-//! [`Worker::pass`] is one visit that waits for its jobs, for tests and simple callers.
+//! wait for a connection either. The continuous loop is [`Worker::serve`] (`serve.rs`), which runs a
+//! tenant only as the host's admission lets it; `Worker::pass` is one visit that waits for its jobs,
+//! for tests only (the `test-pass` feature, never in a server build).
 //!
 //! A job never runs past its lease: its deadline is the lease length after an instant taken before
 //! the leasing transaction starts (the database's lease end counts from that start), less a
@@ -34,11 +35,11 @@ use zn_fair::{Fair, FairStats, Share};
 use zn_sql::query::TenantId;
 use zn_sql::query::Verdict;
 use zn_sql::queue::{self, Leased, Release};
-use zn_sql::{Db, DbError, End, Item, Opening, Tx, Waits, Wave, WaveError};
+use zn_sql::{Db, DbError, End, Item, Opening, Tx, TxId, Waits, Wave, WaveError};
 
 use crate::error::{JobsError, code};
 use crate::handler::{Entry, Failure, Handlers, Runs};
-use crate::job::{FRAMEWORK_KINDS, Job, RunAs, refused};
+use crate::job::{FRAMEWORK_KINDS, Job, RunAs};
 use crate::metrics::{Metrics, check_kinds};
 use crate::schedule::{MAX_SPREAD, Schedule, Ticked, tick_or_defer};
 
@@ -88,6 +89,23 @@ pub struct Config {
     /// The most jobs whose lease ran out on their last attempt one lease buries (`ZN_JOBS_BURY_PAGE`,
     /// [`BURY_PAGE`] by default, 1 to `zn_sql::queue::BURY_MAX`, `ZN-J721`); later leases bury the rest.
     pub bury_page: u32,
+    /// The framework sweep's keep periods and page (`ZN_JOBS_KEEP_DONE_H`, `ZN_JOBS_KEEP_DEAD_H`,
+    /// `ZN_JOBS_SWEEP_PAGE`, `ZN-J721`); the host's sweep handler reads them.
+    pub sweep: crate::SweepConfig,
+    /// How long a job of a kind this worker has no handler for may stay due before a lease buries it
+    /// (`ZN-J820`, `ZN_JOBS_UNHANDLED_GRACE_H`, [`UNHANDLED_GRACE`] by default, 1 to 720 hours,
+    /// `ZN-J721`): longer than any time two releases with different kinds serve side by side.
+    pub unhandled_grace: Duration,
+    /// The longest skip of a listed tenant whose visits find nothing this worker runs
+    /// (`ZN_JOBS_BARREN_MAX_MS`, [`BARREN_SKIP`] by default, 1 ms to [`MAX_BARREN_SKIP`], `ZN-J721`):
+    /// one poll after the first such visit, doubled on each next one up to this (#718), or up to the
+    /// first burial when every due job it saw is of a kind outside the worker's own and that comes
+    /// later (#776); below the poll, one poll each time.
+    pub barren_max: Duration,
+    /// Extra due listings per poll after a page of skipped tenants (`ZN_JOBS_RELIST_MAX`,
+    /// [`RELIST_MAX`] by default, 0 to [`MAX_RELIST`], `ZN-J721`; 0: none): a full page whose every
+    /// tenant was skipped lists again at once, up to one wrap of the walk (#733).
+    pub relist_max: u32,
 }
 
 impl Default for Config {
@@ -107,6 +125,10 @@ impl Default for Config {
             effects_per_tenant: None,
             metric_kinds: crate::DEFAULT_METRIC_KINDS,
             bury_page: BURY_PAGE,
+            sweep: crate::SweepConfig::default(),
+            unhandled_grace: UNHANDLED_GRACE,
+            barren_max: BARREN_SKIP,
+            relist_max: RELIST_MAX,
         }
     }
 }
@@ -151,8 +173,8 @@ pub enum Outcome {
     /// The handler panicked, or the queue could not be written: the lease runs out and the job is
     /// leased again (or buried on its last attempt).
     Abandoned,
-    /// An effect job recorded its outcomes and waits ([`crate::Finish::Later`]): `ready` again
-    /// later, the attempt not counted.
+    /// An effect job recorded its outcomes and waits ([`crate::Finish::Later`]), or a handler asked
+    /// to wait ([`Failure::Later`]): `ready` again later, the attempt not counted.
     Later,
 }
 
@@ -166,6 +188,8 @@ pub struct Pass {
     pub expired: u64,
     /// Every leased job and what became of it, in lease order.
     pub outcomes: Vec<(i64, Outcome)>,
+    /// Jobs made `dead` because no worker ran their kind within the grace (`ZN-J820`).
+    pub unhandled: u64,
 }
 
 /// What a worker runs for a tenant (docs/decisions.md 2.3).
@@ -173,14 +197,20 @@ pub struct Pass {
 pub enum Admit {
     /// Every schedule and kind: an active tenant.
     All,
-    /// Framework schedules and kinds (`zn.*`) only: a suspended tenant keeps its sweep, and no
-    /// module work runs for it.
+    /// Framework upkeep only: a suspended tenant keeps its sweep, and no tenant work runs for it.
+    /// Upkeep is a `zn.*` kind registered plain and run as the framework, not marked tenant work
+    /// ([`Handlers::with_tenant_work`]); no effect, caller-carrying or module kind.
     FrameworkOnly,
 }
 
 impl Admit {
-    pub(crate) fn kind(self, kind: &str) -> bool {
-        self == Self::All || kind.starts_with(FRAMEWORK_KINDS)
+    /// Whether `kind` runs under this admission, by its registration in `handlers`: every kind for
+    /// [`Admit::All`], framework upkeep only for [`Admit::FrameworkOnly`] (a kind with no handler is
+    /// not upkeep).
+    pub(crate) fn kind(self, kind: &str, handlers: &Handlers) -> bool {
+        self == Self::All
+            || (kind.starts_with(FRAMEWORK_KINDS)
+                && handlers.entry(kind).is_some_and(Entry::upkeep))
     }
 }
 
@@ -211,7 +241,7 @@ impl Tenants for zn_sql::control::Control {
 
 pub(crate) struct Inner {
     pub(crate) db: Db,
-    handlers: Handlers,
+    pub(crate) handlers: Handlers,
     schedules: Vec<Schedule>,
     pub(crate) config: Config,
     /// Jobs one tenant runs at once.
@@ -235,6 +265,16 @@ pub(crate) struct Inner {
     pub(crate) cut: tokio::sync::watch::Sender<bool>,
     /// What the jobs did, per kind (rule 20).
     pub(crate) metrics: Metrics,
+    /// Every kind with a handler, sorted: a lease buries jobs of other kinds once due for longer than
+    /// [`Config::unhandled_grace`] (#598).
+    pub(crate) known: Vec<String>,
+    /// Tenants whose last visit leased, buried and ticked nothing although listed with due jobs (jobs
+    /// of kinds this worker does not run, or rows other workers hold), and their skips: a poll after
+    /// the first such visit, doubled on each next one up to [`Config::barren_max`] ([`crate::serve`],
+    /// #718), or up to the first burial of their jobs (#776). An entry is dropped `barren_max` after
+    /// its skip ends, so it holds at most the tenants marked within the last two `barren_max` and
+    /// those still skipped to a burial.
+    pub(crate) barren: std::sync::Mutex<crate::serve::Barren>,
 }
 
 /// Runs jobs of every tenant it is given. Cheap to clone; clones share one wake signal and the slots.
@@ -292,6 +332,16 @@ pub(crate) struct Visit {
     /// Effect jobs, each with its effect slot.
     pub(crate) effects: Vec<(Leased, Share<TenantId>)>,
     pub(crate) deadline: Instant,
+    /// Jobs buried because no worker ran their kind within the grace.
+    pub(crate) unhandled: u64,
+    /// It got fewer effect slots than it wanted (the tenant at its effect share, or the pool full):
+    /// an empty lease then says nothing about the tenant's jobs, so the loop never skips it. Also
+    /// set when the lease did not finish in time.
+    pub(crate) starved: bool,
+    /// When every due job it saw is of a kind outside the worker's own: how long until the first
+    /// of them is buried for having no handler (`zn_sql::queue::Leases::bury_in`, #776), so a skip
+    /// may back off up to that time.
+    pub(crate) bury_in: Option<Duration>,
 }
 
 impl Worker {
@@ -299,7 +349,8 @@ impl Worker {
     /// with one slot per writer connection of `db`.
     ///
     /// # Errors
-    /// `ZN-J713` when a caller-carrying kind is no framework kind or has no principal reader;
+    /// `ZN-J713` when a caller-carrying kind is no framework kind or has no principal reader, or an
+    /// effect kind has no key source;
     /// `ZN-J715` when the effects or their share per tenant is outside its range ([`check_effects`]);
     /// `ZN-J708` when `config.per_tenant` is 0 or above the pool's share per tenant; `ZN-J719` when
     /// `config.spread` is above [`MAX_SPREAD`]; `ZN-J720` when the due listing's window cannot cover
@@ -337,6 +388,7 @@ impl Worker {
         let count = u32::try_from(schedules.len()).unwrap_or(u32::MAX);
         let due_scan = due_scan(writers, count, config.due_scan_max)?;
         let metrics = Metrics::new(handlers.kinds(), config.metric_kinds);
+        let known = handlers.kinds();
         Ok(Self {
             inner: Arc::new(Inner {
                 db,
@@ -353,6 +405,8 @@ impl Worker {
                 effects_per_tenant,
                 cut: tokio::sync::watch::Sender::new(false),
                 metrics,
+                known,
+                barren: std::sync::Mutex::new(crate::serve::Barren::default()),
             }),
         })
     }
@@ -370,20 +424,23 @@ impl Worker {
 
     /// One pass for `tenant`: tick, bury expired last attempts, lease, run, and wait for the jobs.
     /// A failed tick is logged and reported in [`Pass::tick_error`]; it never holds back the
-    /// tenant's due jobs.
+    /// tenant's due jobs. It names its own admission and skips the host's admission check, so it
+    /// exists only in test builds (the `test-pass` feature); a server runs [`Worker::serve`].
     ///
     /// # Errors
     /// `ZN-J701` when the queue cannot be read; jobs already leased are left to their leases.
+    #[cfg(any(test, feature = "test-pass"))]
     pub async fn pass(&self, tenant: TenantId) -> Result<Pass, JobsError> {
         self.pass_admitted(tenant, Admit::All).await
     }
 
     /// [`Worker::pass`] limited to what `admit` lets run: with [`Admit::FrameworkOnly`] only the
-    /// framework's schedules tick and only its kinds are leased. It leases at most the tenant's free
-    /// slots, and nothing once the worker is stopping.
+    /// schedules and kinds of framework upkeep ([`Admit::kind`]). It leases at most the tenant's free
+    /// slots, and nothing once the worker is stopping. Test builds only, as [`Worker::pass`].
     ///
     /// # Errors
     /// As [`Worker::pass`].
+    #[cfg(any(test, feature = "test-pass"))]
     pub async fn pass_admitted(&self, tenant: TenantId, admit: Admit) -> Result<Pass, JobsError> {
         let slots = self.take_slots(tenant, self.inner.per_tenant);
         let visit = self
@@ -417,6 +474,7 @@ impl Worker {
             tick_error: visit.tick_error,
             expired: visit.expired,
             outcomes,
+            unhandled: visit.unhandled,
         })
     }
 
@@ -447,28 +505,7 @@ impl Worker {
     ) -> Result<Visit, JobsError> {
         let config = self.inner.config;
         let (ticked, tick_error) = if tick {
-            let ticked = tick_or_defer(
-                &self.inner.db,
-                tenant,
-                &self.inner.schedules,
-                config.spread,
-                admit,
-            );
-            let ticked = match tokio::time::timeout(config.visit, ticked).await {
-                Ok(ticked) => ticked,
-                Err(_) => Err(JobsError::TimedOut(config.visit)),
-            };
-            match ticked {
-                Ok(ticked) => {
-                    // A tick owed to this tenant is paid.
-                    self.owed().remove(&tenant);
-                    (ticked, None)
-                }
-                Err(e) => {
-                    tracing::warn!(code = e.code(), tenant = tenant.0, error = %e, "the schedule tick failed; running due jobs anyway");
-                    (Ticked::default(), Some(e))
-                }
-            }
+            self.visit_tick(tenant, admit).await
         } else {
             (Ticked::default(), None)
         };
@@ -478,6 +515,7 @@ impl Worker {
             .saturating_add(fired)
             .min(self.inner.effects_per_tenant);
         let mut effect_slots = self.take_effects(tenant, admit, wanted);
+        let short = effect_slots.len() < usize::try_from(wanted).unwrap_or(usize::MAX);
         // Before the transaction starts: the database counts the lease from that start.
         let started = Instant::now();
         let (kinds, effect_kinds) = self.leased_kinds(admit);
@@ -497,6 +535,7 @@ impl Worker {
             effect_kinds: &effect_kinds,
             lease: config.lease,
             bury: config.bury_page,
+            unhandled: Some(self.unhandled()),
         };
         let mut wave = Wave::new();
         let at = wave.push(Item::Fixed(queue::lease_item(tenant, &ask)));
@@ -507,36 +546,36 @@ impl Worker {
             let (tx, answers) = self
                 .inner
                 .db
-                .open(tenant, Opening::default(), wave)
+                .open(tenant, LEASE_OPENING, wave)
                 .await
                 .map_err(|e| e.error)?;
             let leases = queue::leases_of(answers.get(at))?;
             Ok::<_, DbError>((tx, leases))
         };
         let Ok(found) = tokio::time::timeout(config.visit, lease).await else {
+            self.inner
+                .metrics
+                .failed(crate::metrics::Failure::VisitTimedOut);
             tracing::warn!(
                 code = code::VISIT_TIMED_OUT,
                 tenant = tenant.0,
                 bound_ms = u64::try_from(config.visit.as_millis()).unwrap_or(u64::MAX),
                 "a tenant's lease did not finish in time; moving on"
             );
-            return Ok(Visit {
-                ticked,
-                tick_error,
-                expired: 0,
-                jobs: Vec::new(),
-                effects: Vec::new(),
-                deadline: started,
-            });
+            return Ok(Visit::timed_out(ticked, tick_error, started));
         };
         let (tx, leased) = found?;
-        tx.commit().await?;
+        self.settle_lease(tenant, tx.commit().await, &leased)
+            .await?;
         let queue::Leases {
             expired,
+            unhandled,
+            unhandled_kinds,
             jobs: leased,
             effects,
+            bury_in,
         } = leased;
-        self.inner.metrics.expired(expired);
+        self.buried(tenant, expired, unhandled, &unhandled_kinds);
         slots.truncate(leased.len());
         effect_slots.truncate(effects.len());
         Ok(Visit {
@@ -546,6 +585,9 @@ impl Worker {
             jobs: leased.into_iter().zip(slots).collect(),
             effects: effects.into_iter().zip(effect_slots).collect(),
             deadline: started + config.lease.saturating_sub(config.margin()),
+            unhandled,
+            starved: short && !effect_kinds.is_empty(),
+            bury_in,
         })
     }
 
@@ -566,10 +608,12 @@ impl Worker {
         // module logic time is the job's (rule 20).
         let begin = zn_obs::Begin::new(zn_obs::Channel::Job).tenant(Some(tenant.0));
         let (outcome, done) = zn_obs::scope(begin, async {
-            let run = std::pin::pin!(self.run(tenant, row, deadline));
+            // Boxed: the run holds the job's whole transaction and handler (`large_futures`), one
+            // allocation per job.
+            let mut run = Box::pin(self.run(tenant, row, deadline));
             // A panicking handler is caught here, so the owed tick is settled and the slot given
             // back whatever the job did; its lease runs out and it is leased again.
-            caught(run).await.unwrap_or_else(|| {
+            caught(run.as_mut()).await.unwrap_or_else(|| {
                 tracing::error!(code = code::PANICKED, job = id, "a job handler panicked");
                 (id, Outcome::Abandoned)
             })
@@ -607,17 +651,18 @@ impl Worker {
         if let Some(Entry {
             runs: Runs::Effect(effect),
             caller,
+            ..
         }) = &entry
         {
             return crate::effect::run(self, tenant, row, deadline, effect.as_ref(), *caller).await;
         }
         let caller = entry.is_some_and(|e| e.caller);
         let never = |why: String| Failure::Never(why);
-        let Some(job) = Job::of(tenant, row) else {
+        let Some(job) = Job::of(tenant, row, deadline) else {
             let why = format!("{}: the job names both a user and a role", code::NO_HANDLER);
             return self.release(tenant, row, &never(why)).await;
         };
-        if let Some(why) = refused(&job.kind, &job.run_as, caller) {
+        if let Err(why) = self.inner.handlers.fits(&job.kind, &job.run_as) {
             let why = format!("{}: {why}", code::PRINCIPAL);
             return self.release(tenant, row, &never(why)).await;
         }
@@ -654,6 +699,7 @@ impl Worker {
         let opening = Opening {
             statement: Some(left + self.inner.config.margin() / 2),
             lock: None,
+            ..Opening::default()
         };
         // Waiting for a connection counts against the lease too.
         let until = tokio::time::Instant::from_std(deadline);
@@ -708,7 +754,8 @@ impl Worker {
     }
 
     /// Releases a failed job in a new transaction: retried while attempts remain and the failure
-    /// allows it, else buried. The log line carries the error's code and digest, never its text
+    /// allows it, else buried; a handler that asked to wait ([`Failure::Later`]) is released by
+    /// [`Worker::release_later`]. The log line carries the error's code and digest, never its text
     /// (module text may hold anything the logic wrote).
     pub(crate) async fn release(
         &self,
@@ -716,9 +763,14 @@ impl Worker {
         row: &Leased,
         failure: &Failure,
     ) -> Result<Outcome, DbError> {
-        let message = match failure {
-            Failure::Retry(m) | Failure::Never(m) if m.starts_with("ZN-J") => clipped(m),
-            Failure::Retry(m) | Failure::Never(m) => clipped(&format!("{}: {m}", code::FAILED)),
+        let cause = match failure {
+            Failure::Retry(m) | Failure::Never(m) => m.as_str(),
+            Failure::Later(wait) => return self.release_later(tenant, row, *wait).await,
+        };
+        let message = if cause.starts_with("ZN-J") {
+            clipped(cause)
+        } else {
+            clipped(&format!("{}: {cause}", code::FAILED))
         };
         let retry = matches!(failure, Failure::Retry(_)) && row.attempts < row.max_attempts;
         let how = if retry {
@@ -731,9 +783,6 @@ impl Worker {
             Release::Bury { error: &message }
         };
         let released = self.release_write(tenant, row, &how).await?;
-        let cause = match failure {
-            Failure::Retry(m) | Failure::Never(m) => m.as_str(),
-        };
         tracing::info!(
             job = row.id,
             kind = %row.kind,
@@ -749,38 +798,65 @@ impl Worker {
         })
     }
 
-    /// Releases a job cut at shutdown, in a fresh transaction with no wait: `ready` again at once
-    /// while attempts remain, else `dead` (as if its lease had run out). Its lease token makes this
-    /// safe even if the job's own transaction is still ending. A failure is logged (`ZN-J710`) and
-    /// the job runs again once its lease ends.
-    pub(crate) async fn release_cut(&self, tenant: TenantId, row: &Leased) {
+    /// Gives back the jobs cut at shutdown, each `ready` again at once with the attempt its lease
+    /// counted not counted, whatever attempt it was on (#663: a cut is no failure, so a job longer
+    /// than the grace never dies of rolling deploys; a crash never comes here, so a job that crashes
+    /// its worker still spends its attempts). One write per tenant over its jobs' ids and lease
+    /// tokens, the tenants' writes side by side in this task under one visit bound, so the stop is
+    /// bounded however slow the database is. The tokens make it safe even if a job's own transaction
+    /// is still ending. A write that fails or does not answer in time is logged (`ZN-J710`), and its
+    /// jobs run again once their leases end. Answers how many jobs were not given back, and why.
+    pub(crate) async fn release_cuts(&self, cut: Vec<(TenantId, Leased)>) -> CutsLeft {
+        let metrics = &self.inner.metrics;
+        let mut by_tenant: HashMap<TenantId, Vec<Leased>> = HashMap::new();
+        for (tenant, row) in cut {
+            metrics.cut(metrics.kind(&row.kind));
+            by_tenant.entry(tenant).or_default().push(row);
+        }
         let message = format!(
-            "{}: the job was stopped at shutdown and released",
+            "{}: the job was stopped at shutdown and given back",
             code::TIMED_OUT
         );
-        let how = if row.attempts < row.max_attempts {
-            Release::Retry {
-                delay_secs: 0,
-                error: &message,
-            }
-        } else {
-            Release::Bury { error: &message }
-        };
-        let metrics = &self.inner.metrics;
-        metrics.cut(metrics.kind(&row.kind));
-        let released = self.release_write(tenant, row, &how);
-        match tokio::time::timeout(self.inner.config.visit, released).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                tracing::warn!(code = code::RELEASE_AT_SHUTDOWN, job = row.id, error = %e, "a job cut at shutdown runs again when its lease ends");
-            }
-            Err(_) => {
-                tracing::warn!(
-                    code = code::RELEASE_AT_SHUTDOWN,
-                    job = row.id,
-                    "releasing a job cut at shutdown timed out; it runs again when its lease ends"
-                );
-            }
+        let total: usize = by_tenant.values().map(Vec::len).sum();
+        let settled = std::sync::atomic::AtomicUsize::new(0);
+        let given = std::sync::atomic::AtomicUsize::new(0);
+        let writes: Vec<GiveBack<'_>> = by_tenant
+            .iter()
+            .map(|(&tenant, rows)| {
+                let (message, settled, given) = (&message, &settled, &given);
+                Box::pin(async move {
+                    match self.give_back(tenant, rows, Some(message)).await {
+                        Ok(_) => {
+                            given.fetch_add(rows.len(), Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            self.inner.metrics.failed(crate::metrics::Failure::ReleaseAtShutdown);
+                            tracing::warn!(code = code::RELEASE_AT_SHUTDOWN, tenant = tenant.0, jobs = rows.len(), error = %e, "jobs cut at shutdown run again when their leases end");
+                        }
+                    }
+                    settled.fetch_add(rows.len(), Ordering::Relaxed);
+                }) as GiveBack<'_>
+            })
+            .collect();
+        let bound = self.inner.config.visit;
+        if tokio::time::timeout(bound, side_by_side(writes))
+            .await
+            .is_err()
+        {
+            self.inner
+                .metrics
+                .failed(crate::metrics::Failure::ReleaseAtShutdown);
+            tracing::warn!(
+                code = code::RELEASE_AT_SHUTDOWN,
+                jobs = total.saturating_sub(settled.load(Ordering::Relaxed)),
+                bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+                "giving back jobs cut at shutdown timed out; they run again when their leases end"
+            );
+        }
+        let (settled, given) = (settled.into_inner(), given.into_inner());
+        CutsLeft {
+            failed: settled.saturating_sub(given),
+            late: total.saturating_sub(settled),
         }
     }
 
@@ -812,13 +888,16 @@ impl Worker {
             &self.inner.schedules,
             self.inner.config.spread,
             admit,
+            &self.inner.handlers,
         );
         match tokio::time::timeout(self.inner.config.visit, ticked).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
+                self.inner.metrics.failed(crate::metrics::Failure::Tick);
                 tracing::warn!(code = code::DATABASE, tenant = tenant.0, error = %e, "the owed schedule tick failed");
             }
             Err(_) => {
+                self.inner.metrics.failed(crate::metrics::Failure::Tick);
                 tracing::warn!(
                     code = code::VISIT_TIMED_OUT,
                     tenant = tenant.0,
@@ -883,8 +962,8 @@ impl Worker {
     }
 
     /// What a visit leases under `admit`: the plain kinds and the effect kinds. A tenant admitted
-    /// for framework work only (held or suspended) gets the plain framework kinds that run as the
-    /// framework: no effect and no caller-carrying kind (rule 19).
+    /// for framework work only (held or suspended) gets framework upkeep only ([`Admit::kind`]): no
+    /// effect, caller-carrying, tenant-work or module kind (rule 19).
     pub(crate) fn leased_kinds(&self, admit: Admit) -> (Vec<String>, Vec<String>) {
         let handlers = &self.inner.handlers;
         let mut plain = Vec::new();
@@ -896,7 +975,7 @@ impl Worker {
             let all = admit == Admit::All;
             match entry.runs {
                 Runs::Effect(_) if all => effects.push(kind),
-                Runs::Plain(_) if admit.kind(&kind) && (all || !entry.caller) => plain.push(kind),
+                Runs::Plain(_) if admit.kind(&kind, handlers) => plain.push(kind),
                 Runs::Effect(_) | Runs::Plain(_) => {}
             }
         }
@@ -961,6 +1040,9 @@ impl Worker {
         let wait = self.inner.config.visit;
         let slot = self.inner.slots.acquire(&tenant, 1, wait).await.ok();
         if slot.is_none() {
+            self.inner
+                .metrics
+                .failed(crate::metrics::Failure::VisitTimedOut);
             tracing::warn!(
                 code = code::VISIT_TIMED_OUT,
                 tenant = tenant.0,
@@ -1036,6 +1118,54 @@ impl Worker {
         self.inner.metrics.depth(read.as_ref().ok(), cap);
         read
     }
+
+    // ── a handler's wait | #703 ──
+
+    /// Releases a job whose handler asked to wait ([`Failure::Later`]; its transaction is rolled
+    /// back) in a new transaction, one round trip as a retry's: `ready` again `wait` after the
+    /// database's now, at least [`crate::MIN_LATER`], the attempt its lease took given back and its
+    /// last error kept (`zn_sql::queue::later`). A wait above [`crate::MAX_LATER`] is a handler bug:
+    /// `ZN-J713`, and the job is buried. A lease no longer the job's changes nothing.
+    async fn release_later(
+        &self,
+        tenant: TenantId,
+        row: &Leased,
+        wait: Duration,
+    ) -> Result<Outcome, DbError> {
+        let delay = match crate::effect::later_delay(wait) {
+            Ok(delay) => delay,
+            Err(why) => {
+                tracing::warn!(
+                code = code::EFFECT_MISUSE,
+                job = row.id,
+                kind = %row.kind,
+                "a job handler asked for too long a wait; the job is buried"
+                );
+                let released = self
+                    .release_write(tenant, row, &Release::Bury { error: &why })
+                    .await?;
+                return Ok(if released {
+                    Outcome::Buried
+                } else {
+                    Outcome::LeaseLost
+                });
+            }
+        };
+        let released = self
+            .release_write(tenant, row, &Release::Later { delay })
+            .await?;
+        tracing::info!(
+            job = row.id,
+            kind = %row.kind,
+            wait_s = delay.as_secs_f64(),
+            "job waits"
+        );
+        Ok(if released {
+            Outcome::Later
+        } else {
+            Outcome::LeaseLost
+        })
+    }
 }
 
 /// The fewest rows the due listing reads (its window of the oldest due schedule rows).
@@ -1082,11 +1212,13 @@ pub(crate) async fn caught<F: Future>(mut fut: Pin<&mut F>) -> Option<F::Output>
 }
 
 /// A job of a pass, run in the pass's own task.
+#[cfg(any(test, feature = "test-pass"))]
 type PassJob = Pin<Box<dyn Future<Output = (i64, Outcome)> + Send>>;
 
 /// Runs `jobs` concurrently in the calling task, so whatever measures the caller's statements (the
 /// round-trip budget tests) counts theirs too; the outcomes of those that finish. A job that panics
 /// is dropped (its transaction with it) and left to its lease, as a spawned one would be.
+#[cfg(any(test, feature = "test-pass"))]
 async fn inline(jobs: Vec<PassJob>) -> Vec<(i64, Outcome)> {
     let mut running: Vec<Option<PassJob>> = jobs.into_iter().map(Some).collect();
     let mut done = Vec::with_capacity(running.len());
@@ -1125,9 +1257,18 @@ pub const MAX_VISIT: Duration = Duration::from_mins(5);
 /// a few milliseconds of one lease statement; a larger backlog is buried over the next visits.
 pub const BURY_PAGE: u32 = 1_000;
 
+/// How long a job of a kind no handler of this worker runs may stay due by default before a lease
+/// buries it (`ZN_JOBS_UNHANDLED_GRACE_H`, #598): far longer than a rolling deploy, in which a newer
+/// release's kinds are unknown to the older workers for a few minutes.
+pub const UNHANDLED_GRACE: Duration = Duration::from_hours(1);
+/// The longest grace (`ZN_JOBS_UNHANDLED_GRACE_H`): 30 days, the dead letter list's default keep.
+pub const MAX_UNHANDLED_GRACE: Duration = Duration::from_hours(720);
+
 /// `ZN-J721` unless the due page is 1 to `zn_sql::across::MAX_DUE_LIMIT` tenants, the visit bound
 /// 1 ms to [`MAX_VISIT`] (five minutes, the default lease: a bound above it no longer bounds a visit
-/// in any useful sense) and the burial page 1 to `zn_sql::queue::BURY_MAX` jobs.
+/// in any useful sense), the burial page 1 to `zn_sql::queue::BURY_MAX` jobs, the unhandled grace 1
+/// to 720 hours, the longest barren skip 1 ms to [`MAX_BARREN_SKIP`], the relist cap 0 to
+/// [`MAX_RELIST`] and the sweep's settings in their ranges (`crate::sweep::check_sweep`).
 ///
 /// # Errors
 /// `ZN-J721` naming the setting, its value and its range.
@@ -1164,7 +1305,37 @@ pub(crate) fn check_poll(config: &Config) -> Result<(), JobsError> {
             max: max_bury,
         });
     }
-    Ok(())
+    let hours = config.unhandled_grace.as_secs() / 3600;
+    let max_hours = MAX_UNHANDLED_GRACE.as_secs() / 3600;
+    if config.unhandled_grace < Duration::from_hours(1)
+        || config.unhandled_grace > MAX_UNHANDLED_GRACE
+    {
+        return Err(JobsError::Poll {
+            setting: "ZN_JOBS_UNHANDLED_GRACE_H",
+            value: hours,
+            min: 1,
+            max: max_hours,
+        });
+    }
+    let (barren, max_barren) = (millis(config.barren_max), millis(MAX_BARREN_SKIP));
+    if !(1..=max_barren).contains(&barren) {
+        return Err(JobsError::Poll {
+            setting: "ZN_JOBS_BARREN_MAX_MS",
+            value: barren,
+            min: 1,
+            max: max_barren,
+        });
+    }
+    let (relist, max_relist) = (u64::from(config.relist_max), u64::from(MAX_RELIST));
+    if relist > max_relist {
+        return Err(JobsError::Poll {
+            setting: "ZN_JOBS_RELIST_MAX",
+            value: relist,
+            min: 0,
+            max: max_relist,
+        });
+    }
+    crate::sweep::check_sweep(&config.sweep)
 }
 
 /// Effect jobs performing at once by default (`ZN_JOBS_EFFECTS`).
@@ -1220,6 +1391,64 @@ fn lost_lease(e: &WaveError, at: usize) -> bool {
             }
         )
 }
+
+// ── the burials of a lease | lease kinds (#598) ──
+
+impl Worker {
+    /// The burial of jobs of a kind this worker has no handler for, due for longer than the grace:
+    /// every kind it knows, whatever a tenant's admission lets run now.
+    fn unhandled(&self) -> queue::Unhandled<'_> {
+        queue::Unhandled {
+            known: &self.inner.known,
+            grace: self.inner.config.unhandled_grace,
+        }
+    }
+
+    /// Counts what a lease of `tenant` buried: `expired` last attempts whose lease ran out, and
+    /// `unhandled` jobs of a kind no worker ran within the grace, logged with `ZN-J820` and the
+    /// first [`queue::UNHANDLED_NAMES`] of their kinds (`kinds`, by name; module-declared names,
+    /// never user data).
+    fn buried(&self, tenant: TenantId, expired: u64, unhandled: u64, kinds: &[String]) {
+        self.inner.metrics.expired(expired);
+        self.inner.metrics.unhandled(unhandled);
+        if unhandled > 0 {
+            tracing::warn!(
+                code = code::UNHANDLED,
+                tenant = tenant.0,
+                jobs = unhandled,
+                kinds = %kinds.join(", "),
+                "jobs of a kind no worker ran within the grace were buried"
+            );
+        }
+    }
+}
+
+impl Visit {
+    /// A visit whose lease did not finish in time: nothing leased or buried, and never a reason to
+    /// skip the tenant ([`Visit::starved`]).
+    fn timed_out(ticked: Ticked, tick_error: Option<JobsError>, started: Instant) -> Self {
+        Self {
+            ticked,
+            tick_error,
+            expired: 0,
+            jobs: Vec::new(),
+            effects: Vec::new(),
+            deadline: started,
+            unhandled: 0,
+            starved: true,
+            bury_in: None,
+        }
+    }
+}
+
+/// The opening of a visit's lease: the lease checks no record, so it takes its transaction id at
+/// its first write and a visit that leases nothing uses no id (docs/decisions.md 2.2 "Deletes too
+/// big for one request").
+const LEASE_OPENING: Opening = Opening {
+    statement: None,
+    lock: None,
+    id: TxId::OnWrite,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1418,5 +1647,231 @@ mod tests {
         assert!(!lost_lease(&failed(None, Verdict::Missing), 2));
         // Another verdict at the completion's place is not a lost lease either.
         assert!(!lost_lease(&failed(Some(2), Verdict::Version), 2));
+    }
+}
+
+// ── leased jobs given back by their tokens | shutdown and lost commits (#663) ──
+
+/// The jobs cut at shutdown that [`Worker::release_cuts`] could not give back: they run again once
+/// their leases end.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CutsLeft {
+    /// Those whose tenant's write failed.
+    pub(crate) failed: usize,
+    /// Those whose tenant's write did not answer within the visit bound.
+    pub(crate) late: usize,
+}
+
+/// One tenant's give-back write, polled in the caller's task ([`side_by_side`]).
+type GiveBack<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+/// Runs `writes` concurrently in the calling task, so whatever measures the caller's statements
+/// counts theirs too, and a bound around this call drops every write still waiting.
+async fn side_by_side(writes: Vec<GiveBack<'_>>) {
+    let mut running: Vec<Option<GiveBack<'_>>> = writes.into_iter().map(Some).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for slot in &mut running {
+            if let Some(write) = slot {
+                if write.as_mut().poll(cx).is_ready() {
+                    *slot = None;
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+}
+
+impl Worker {
+    /// Gives `rows` of `tenant` back by their lease tokens in one transaction of its own (`BEGIN`,
+    /// the statement and `COMMIT` in one round trip, [`Db::write`]): `ready` now, the attempt their
+    /// lease counted not counted, `last_error` set to `error` or kept. How many were still held by
+    /// their tokens (a lease that ran out and was taken again, or never committed, matches nothing).
+    pub(crate) async fn give_back(
+        &self,
+        tenant: TenantId,
+        rows: &[Leased],
+        error: Option<&str>,
+    ) -> Result<u64, DbError> {
+        let jobs: Vec<(i64, &str)> = rows.iter().map(|r| (r.id, r.token.as_str())).collect();
+        let mut wave = Wave::new();
+        let at = wave.push(Item::Fixed(queue::give_back_item(tenant, &jobs, error)));
+        let answers = self
+            .inner
+            .db
+            .write(tenant, Opening::default(), wave, End::Commit)
+            .await
+            .map_err(|e| e.error)?;
+        queue::given_back(answers.get(at))
+    }
+
+    /// After a lease's `COMMIT` answered `committed`: on an error, which leaves unknown whether the
+    /// lease was kept (its answer lost after it landed, or rolled back), every job it took is given
+    /// back by its token in a fresh write bounded by the visit bound, so a job it leased is never
+    /// left unstarted until its lease runs out, spending an attempt (and buried with `ZN-J704` on its
+    /// last) without running. A rolled-back lease's tokens match nothing. The commit's error is
+    /// returned either way; a give-back that fails is logged.
+    pub(crate) async fn settle_lease(
+        &self,
+        tenant: TenantId,
+        committed: Result<(), DbError>,
+        leased: &queue::Leases,
+    ) -> Result<(), DbError> {
+        let Err(e) = committed else {
+            return Ok(());
+        };
+        let rows: Vec<Leased> = leased.jobs.iter().chain(&leased.effects).cloned().collect();
+        if rows.is_empty() {
+            return Err(e);
+        }
+        let given =
+            tokio::time::timeout(self.inner.config.visit, self.give_back(tenant, &rows, None));
+        match given.await {
+            Ok(Ok(n)) => {
+                tracing::warn!(code = e.code(), tenant = tenant.0, leased = rows.len(), given_back = n, error = %e, "a lease's commit failed; its jobs were given back");
+            }
+            Ok(Err(back)) => {
+                tracing::warn!(code = code::DATABASE, tenant = tenant.0, leased = rows.len(), error = %back, "a lease whose commit failed could not be given back; its jobs run again when their leases end");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    code = code::DATABASE,
+                    tenant = tenant.0,
+                    leased = rows.len(),
+                    "giving back a lease whose commit failed timed out; its jobs run again when their leases end"
+                );
+            }
+        }
+        Err(e)
+    }
+}
+
+#[cfg(test)]
+mod give_back_tests;
+
+// ── the longest skip of a barren tenant | back-off (#718) ──
+
+/// The longest skip of a listed tenant whose visits find nothing this worker runs, by default
+/// (`ZN_JOBS_BARREN_MAX_MS`): such a tenant costs about one lease a minute once backed off, and a
+/// job enqueued for it that its due count cannot show waits at most this long. A tenant whose due
+/// jobs are all of kinds no worker here runs is skipped past it to their first burial (#776): there
+/// a listing with fewer due jobs cuts the skip back to this, so such a job waits longer only when
+/// one of its jobs left and one came in between two listings and no drop is seen after, and then
+/// at most until the burial (docs/decisions.md 2.3 "To the burial").
+pub const BARREN_SKIP: Duration = Duration::from_mins(1);
+/// The longest `ZN_JOBS_BARREN_MAX_MS`: one hour, the shortest unhandled grace, so the burial past
+/// the grace is never later than one more grace.
+pub const MAX_BARREN_SKIP: Duration = Duration::from_hours(1);
+
+#[cfg(test)]
+mod barren_tests {
+    use std::time::Duration;
+
+    use super::{BARREN_SKIP, Config, MAX_BARREN_SKIP, check_poll};
+
+    #[test]
+    fn the_longest_barren_skip_is_checked_at_its_limits() {
+        let with = |ms: u64| {
+            check_poll(&Config {
+                barren_max: Duration::from_millis(ms),
+                ..Config::default()
+            })
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(Config::default().barren_max, BARREN_SKIP);
+        assert_eq!(BARREN_SKIP, Duration::from_mins(1));
+        let top = u64::try_from(MAX_BARREN_SKIP.as_millis()).unwrap_or(u64::MAX);
+        assert_eq!(top, 3_600_000);
+        assert_eq!((with(1), with(top)), (Ok(()), Ok(())));
+        for ms in [0, top + 1] {
+            let refused = with(ms);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-J721: ZN_JOBS_BARREN_MAX_MS ")
+                        && e.contains("3600000")),
+                "{ms}: {refused:?}"
+            );
+        }
+    }
+}
+
+// ── a page of skipped tenants lists again at once | relist (#733) ──
+
+/// Extra due listings per poll after a page of skipped tenants, by default (`ZN_JOBS_RELIST_MAX`):
+/// with the default page of 100, the first listing and 10 more walk 1,100 skipped tenants a poll.
+pub const RELIST_MAX: u32 = 10;
+/// The most extra due listings per poll (`ZN_JOBS_RELIST_MAX`).
+pub const MAX_RELIST: u32 = 1_000;
+
+#[cfg(test)]
+mod relist_tests {
+    use super::{Config, MAX_RELIST, RELIST_MAX, check_poll};
+
+    #[test]
+    fn the_relist_cap_is_checked_at_its_limits() {
+        let with = |n: u32| {
+            check_poll(&Config {
+                relist_max: n,
+                ..Config::default()
+            })
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(Config::default().relist_max, RELIST_MAX);
+        assert_eq!((RELIST_MAX, MAX_RELIST), (10, 1_000));
+        assert_eq!((with(0), with(MAX_RELIST)), (Ok(()), Ok(())));
+        let refused = with(MAX_RELIST + 1);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.starts_with("ZN-J721: ZN_JOBS_RELIST_MAX ") && e.contains("1000")),
+            "{refused:?}"
+        );
+    }
+}
+
+// ── failures logged and gone past | #665 ──
+
+impl Worker {
+    /// Counts `failure` in `zn_jobs_failures_total` (for the paths outside this module).
+    pub(crate) fn failed(&self, failure: crate::metrics::Failure) {
+        self.inner.metrics.failed(failure);
+    }
+
+    /// A visit's tick, bounded by the visit bound: what it did, or its failure, logged and counted
+    /// (moved out of [`Worker::visit`] to keep it short).
+    async fn visit_tick(&self, tenant: TenantId, admit: Admit) -> (Ticked, Option<JobsError>) {
+        let config = self.inner.config;
+        let ticked = tick_or_defer(
+            &self.inner.db,
+            tenant,
+            &self.inner.schedules,
+            config.spread,
+            admit,
+            &self.inner.handlers,
+        );
+        let ticked = match tokio::time::timeout(config.visit, ticked).await {
+            Ok(ticked) => ticked,
+            Err(_) => Err(JobsError::TimedOut(config.visit)),
+        };
+        match ticked {
+            Ok(ticked) => {
+                // A tick owed to this tenant is paid.
+                self.owed().remove(&tenant);
+                (ticked, None)
+            }
+            Err(e) => {
+                self.inner.metrics.failed(crate::metrics::Failure::Tick);
+                tracing::warn!(code = e.code(), tenant = tenant.0, error = %e, "the schedule tick failed; running due jobs anyway");
+                (Ticked::default(), Some(e))
+            }
+        }
     }
 }

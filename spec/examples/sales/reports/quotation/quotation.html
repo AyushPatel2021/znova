@@ -1,0 +1,23 @@
+<z-page size="a4">
+  <z-header>
+    <z-include partial="base:address" of="company"/>
+  </z-header>
+  <z-block name="title">
+    <p class="title">Quotation</p>
+    <p class="muted">Dated <z-field path="quoted_on"/>, for <z-field path="customer.name"/></p>
+  </z-block>
+  <z-block name="lines">
+    <table>
+      <tr><th class="label">Description</th><th class="label right">Quantity</th><th class="label right">Amount</th></tr>
+      <tr z-for="line in lines">
+        <td><z-field path="line.description"/></td>
+        <td class="number"><z-field path="line.quantity"/></td>
+        <td class="amount"><z-field path="line.amount"/></td>
+      </tr>
+      <z-empty><tr><td>No lines yet.</td></tr></z-empty>
+    </table>
+  </z-block>
+  <z-block name="total"><p class="total">Total: <z-field path="total"/></p></z-block>
+  <z-block name="terms"><p class="note" z-if="not empty(terms)"><z-field path="terms"/></p></z-block>
+  <z-footer><p class="small center">Page <z-page-number/></p></z-footer>
+</z-page>

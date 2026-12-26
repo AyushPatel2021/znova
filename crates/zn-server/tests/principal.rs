@@ -85,7 +85,7 @@ fn an_example_user_signs_in_and_reads_records() -> Result {
         let (_, _, me) = call(&s, Method::GET, ME, Some(&mia), None).await?;
         assert_eq!(
             me,
-            json!({ "tenant": s.acme.0, "user": 3, "roles": ["sales:manager"], "company": 1,
+            json!({ "tenant": s.acme.0, "user": 3, "roles": ["sales:manager", "sales:people"], "company": 1,
                     "companies": [1], "companies_count": 1, "companies_more": false,
                     "companies_after": null,
                     "tz": "Asia/Tokyo", "password_breached": false })
@@ -280,6 +280,26 @@ fn the_password_route_checks_the_model_and_the_password() -> Result {
         assert_eq!(
             (other.0, &other.2["code"]),
             (StatusCode::NOT_FOUND, &json!("ZN-H425"))
+        );
+        // A model she may not update answers like one that does not exist, whatever its kind.
+        let at = |model: &str| format!("/api/v1/models/{model}/records/1/password");
+        let body = json!({ "password": secret("x") });
+        let locked = call(
+            &s,
+            Method::POST,
+            &at("base:currency"),
+            Some(&mia),
+            Some(&body),
+        )
+        .await?;
+        let unknown = call(&s, Method::POST, &at("sales:nope"), Some(&mia), Some(&body)).await?;
+        assert_eq!(
+            (locked.0, &locked.2["code"]),
+            (StatusCode::NOT_FOUND, &json!("ZN-H405"))
+        );
+        assert_eq!(
+            (locked.0, &locked.2["code"]),
+            (unknown.0, &unknown.2["code"])
         );
         Ok(())
     })?
@@ -597,7 +617,7 @@ fn the_joined_read_refuses_ended_expired_and_foreign_sessions() -> Result {
             .await?
             .map_err(|e| e.to_string())?;
         assert_eq!(me(&mia).await?.0, StatusCode::OK);
-        assert!(auth.revoke_sessions(s.acme, 3).await?);
+        assert!(auth.revoke_sessions(s.acme, 3, &common::by()?).await?);
         let (status, body) = me(&mia).await?;
         assert_eq!((status, body["code"].clone()), refused, "revoked: {body}");
         let mia = sign_in(&s, "mia@example.org", "mia")

@@ -220,7 +220,9 @@ async fn an_upgrade_writes_only_what_the_tenant_left_as_shipped() -> Result {
             updated: 1,
             kept: 1,
             skipped: 0,
-            retired: 1
+            retired: 1,
+            waiting: 0,
+            halvings: 0
         }
     );
     let chf = currency(t.db(), &outcome, "chf").await?;
@@ -925,5 +927,444 @@ fn shipped_data_never_follows_a_link_out_of_the_module() -> Result {
         );
     }
     std::fs::remove_dir_all(&outside)?;
+    Ok(())
+}
+
+// ── Shipped data numbers its records | docs/decisions.md 7.17 parts 4 and 5 ──
+
+/// Module `ledger`: an entry numbered gaplessly on create, `E{year}-{n:3}` per year of `booked_on`.
+fn ledger() -> Json {
+    json!({"format": 1,
+        "module": {"name": "ledger", "version": "1.0.0", "framework": "^0.1", "label": "Ledger",
+                   "summary": "Numbered entries"},
+        "models": [
+            {"id": "ledger:entry", "stable_id": 1, "label": "Entry", "help": "An entry",
+             "fields": [
+                {"name": "name", "stable_id": 1, "label": "Name", "help": "Its name",
+                 "type": {"kind": "string", "max": 40}, "required": true, "pii": false},
+                {"name": "number", "stable_id": 2, "label": "Number", "help": "Its number",
+                 "type": {"kind": "string", "max": 40}, "readonly": true, "pii": false,
+                 "sequence": {"kind": "gapless", "format": "E{year}-{n:3}", "reset": "year",
+                              "scope": [], "date": "booked_on", "assign": "create", "start": 1}},
+                {"name": "booked_on", "stable_id": 3, "label": "Booked on", "help": "Its day",
+                 "type": {"kind": "date"}, "pii": false}]}]})
+}
+
+/// Writes ledger with `entries` and loads it.
+fn ledger_path(path: &common::ModulePath, entries: &Json) -> Result<Vec<Module>> {
+    let dir = path.write(&ledger(), None, Some(&empty_lock()))?;
+    std::fs::create_dir_all(dir.join("data"))?;
+    let body = json!({"format": 1, "model": "ledger:entry", "records": entries});
+    std::fs::write(dir.join("data/entry.json"), body.to_string())?;
+    path.load()
+}
+
+#[tokio::test]
+async fn shipped_records_draw_before_the_commit_and_a_release_never_moves_a_number() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    // A shipped number is kept and raises its series past it; the other entry draws after it.
+    let modules = ledger_path(
+        &path,
+        &json!([
+            {"key": "a", "values": {"name": "A", "booked_on": "2026-03-01"}},
+            {"key": "b", "values": {"name": "B", "booked_on": "2026-05-01", "number": "E2026-010"}},
+        ]),
+    )?;
+    let outcome = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert_eq!(outcome.tenants[0].data.created, 2);
+    let entries = table(&outcome, "ledger:entry")?;
+    let date = |d: &str| Value::Date(d.to_owned());
+    let read = || rows(t.db(), T1, &entries, &["name", "number", "booked_on"]);
+    assert_eq!(
+        read().await?,
+        [
+            vec![
+                Some(txt("A")),
+                Some(txt("E2026-011")),
+                Some(date("2026-03-01"))
+            ],
+            vec![
+                Some(txt("B")),
+                Some(txt("E2026-010")),
+                Some(date("2026-05-01"))
+            ],
+        ]
+    );
+    // The next release changes a's number and moves b into another year: both kept (a number
+    // never changes, a numbered record never leaves its series); a's name follows; c draws on.
+    let modules = ledger_path(
+        &path,
+        &json!([
+            {"key": "a", "values": {"name": "A2", "booked_on": "2026-03-01", "number": "E2026-099"}},
+            {"key": "b", "values": {"name": "B", "booked_on": "2027-01-01", "number": "E2026-010"}},
+            {"key": "c", "values": {"name": "C", "booked_on": "2026-07-01"}},
+        ]),
+    )?;
+    let report = executor
+        .run(&modules, &[T1], &Options::default())
+        .await?
+        .tenants[0]
+        .data;
+    assert_eq!(
+        report,
+        Loaded {
+            created: 1,
+            updated: 1,
+            kept: 2,
+            skipped: 0,
+            retired: 0,
+            waiting: 0,
+            halvings: 0
+        }
+    );
+    assert_eq!(
+        read().await?,
+        [
+            vec![
+                Some(txt("A2")),
+                Some(txt("E2026-011")),
+                Some(date("2026-03-01"))
+            ],
+            vec![
+                Some(txt("B")),
+                Some(txt("E2026-010")),
+                Some(date("2026-05-01"))
+            ],
+            vec![
+                Some(txt("C")),
+                Some(txt("E2026-012")),
+                Some(date("2026-07-01"))
+            ],
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_record_being_deleted_reads_as_gone_to_a_shipped_load() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let outcome = executor
+        .run(
+            &atlas_path(&path, &money("Pound", None))?,
+            &[T1],
+            &Options::default(),
+        )
+        .await?;
+    let money_table = table(&outcome, "atlas:currency")?;
+    let gbp = currency(t.db(), &outcome, "gbp").await?;
+    // A delete job holds `gbp` (as the job will: a job row and a work row).
+    hold_in_job(&t, &money_table, gbp).await?;
+    // The next release renames it: the load skips it as gone, writes nothing to it and leaves the
+    // change waiting.
+    let modules = atlas_path(&path, &money("Pound sterling", None))?;
+    let report = executor
+        .run(&modules, &[T1], &Options::default())
+        .await?
+        .tenants[0]
+        .data;
+    assert_eq!(
+        report,
+        Loaded {
+            skipped: 1,
+            waiting: 1,
+            ..Loaded::default()
+        }
+    );
+    let found = rows(t.db(), T1, &money_table, &["id", "name"]).await?;
+    assert!(
+        found.contains(&vec![Some(int(gbp)), Some(txt("Pound"))]),
+        "{found:?}"
+    );
+    // A new shipped record pointing at it: created, its reference left empty and its shipment of
+    // that reference unrecorded, so a later run sets it if the job lets the record go.
+    let dir = path.path().join("atlas");
+    write(
+        &dir,
+        "data",
+        "country",
+        &json!([{"key": "be", "values": {"name": "Belgium", "currency": {"$key": "atlas.eur"}}},
+                {"key": "us", "values": {"name": "United States", "currency": {"$key": "atlas.usd"}}},
+                {"key": "uk", "values": {"name": "United Kingdom", "currency": {"$key": "atlas.gbp"}}}]),
+    )?;
+    let report = executor
+        .run(&path.load()?, &[T1], &Options::default())
+        .await?
+        .tenants[0]
+        .data;
+    // `gbp`'s change is skipped again: it was never recorded as shipped while the job held it.
+    assert_eq!(
+        report,
+        Loaded {
+            created: 1,
+            skipped: 1,
+            waiting: 2,
+            ..Loaded::default()
+        }
+    );
+    let countries = table(&outcome, "atlas:country")?;
+    let found = rows(t.db(), T1, &countries, &["name", "currency"]).await?;
+    assert!(
+        found.contains(&vec![Some(txt("United Kingdom")), None]),
+        "{found:?}"
+    );
+    // The job lets it go (refused): the next release applies its change, as the skipped one was
+    // never recorded as shipped, and sets the reference "uk" waited with.
+    zn_sql::admin::Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{tenant}', false);
+             DELETE FROM zn_cascade WHERE tenant_id = {tenant};",
+            tenant = T1.0
+        ))
+        .await?;
+    write(&dir, "data", "currency", &money("Sterling", None))?;
+    let report = executor
+        .run(&path.load()?, &[T1], &Options::default())
+        .await?;
+    assert_eq!(
+        report.tenants.first().map(|t| &t.data),
+        Some(&Loaded {
+            updated: 2,
+            ..Loaded::default()
+        })
+    );
+    let found = rows(t.db(), T1, &money_table, &["id", "name"]).await?;
+    assert!(
+        found.contains(&vec![Some(int(gbp)), Some(txt("Sterling"))]),
+        "{found:?}"
+    );
+    let found = rows(t.db(), T1, &countries, &["name", "currency"]).await?;
+    assert!(
+        found.contains(&vec![Some(txt("United Kingdom")), Some(int(gbp))]),
+        "{found:?}"
+    );
+    Ok(())
+}
+
+// ── A shipped reference to a record being deleted | docs/decisions.md 2.2 ──
+
+/// Puts record `id` of `table` into a live delete job of T1; returns the job's id.
+async fn hold_in_job(t: &zn_testkit::TestDb, table: &str, id: i64) -> Result<i64> {
+    let admin = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    admin
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{tenant}', false);
+             WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges)
+                          VALUES ({tenant}, '{table}', 'fencing', '\\x{zero}'::bytea)
+                          RETURNING id)
+             INSERT INTO zn_cascade_work (tenant_id, model, id, job)
+               SELECT {tenant}, '{table}', {id}, id FROM job;",
+            tenant = T1.0,
+            zero = "00".repeat(32),
+        ))
+        .await?;
+    let found = rows(t.db(), T1, "zn_cascade", &["id"]).await?;
+    match found.last().and_then(|r| r.first()) {
+        Some(Some(Value::Int(job))) => Ok(*job),
+        other => Err(format!("no job: {other:?}").into()),
+    }
+}
+
+/// The recorded shipment of country `key`'s field `stable` (its stable id), if any.
+async fn shipped_field(t: &zn_testkit::TestDb, key: &str, stable: &str) -> Result<Option<Json>> {
+    let tx = t.db().begin(T1).await?;
+    let loaded = zn_install::shipped::store::read(&tx).await?;
+    tx.rollback().await?;
+    Ok(loaded
+        .into_iter()
+        .find(|r| r.module == "atlas" && r.key == key)
+        .and_then(|r| r.shipped.get(stable).cloned()))
+}
+
+#[tokio::test]
+async fn shipped_ref_to_record_being_deleted_stays_unrecorded() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let outcome = executor
+        .run(
+            &atlas_path(&path, &money("Pound", None))?,
+            &[T1],
+            &Options::default(),
+        )
+        .await?;
+    let money_table = table(&outcome, "atlas:currency")?;
+    let countries = table(&outcome, "atlas:country")?;
+    let (gbp, usd) = (
+        currency(t.db(), &outcome, "gbp").await?,
+        currency(t.db(), &outcome, "usd").await?,
+    );
+    // Delete jobs hold `gbp` (refused later) and `usd` (deleted later).
+    let gbp_job = hold_in_job(&t, &money_table, gbp).await?;
+    let usd_job = hold_in_job(&t, &money_table, usd).await?;
+    // A new country names `gbp`; Belgium's currency moves to `usd`.
+    let dir = path.path().join("atlas");
+    let shipped_countries = json!([
+        {"key": "be", "values": {"name": "Belgium", "currency": {"$key": "atlas.usd"}}},
+        {"key": "us", "values": {"name": "United States", "currency": {"$key": "atlas.usd"}}},
+        {"key": "uk", "values": {"name": "United Kingdom", "currency": {"$key": "atlas.gbp"}}}]);
+    write(&dir, "data", "country", &shipped_countries)?;
+    let modules = path.load()?;
+    let report = executor.run(&modules, &[T1], &Options::default()).await?;
+    // "uk" is created with no currency and Belgium keeps `eur`; neither reference is recorded as
+    // shipped, and the tenant is not recorded as up to date.
+    assert_eq!(
+        report.tenants[0].data,
+        Loaded {
+            created: 1,
+            waiting: 2,
+            ..Loaded::default()
+        }
+    );
+    let eur = currency(t.db(), &outcome, "eur").await?;
+    let found = rows(t.db(), T1, &countries, &["name", "currency"]).await?;
+    assert!(
+        found.contains(&vec![Some(txt("United Kingdom")), None]),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&vec![Some(txt("Belgium")), Some(int(eur))]),
+        "{found:?}"
+    );
+    assert_eq!(shipped_field(&t, "uk", "2").await?, None);
+    assert_eq!(
+        shipped_field(&t, "be", "2").await?,
+        Some(json!({"$key": "atlas.eur"}))
+    );
+    // While the jobs live, the next run (nothing changed) moves the tenant again and waits again.
+    let again = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert_eq!((again.skipped, again.tenants.len()), (0, 1));
+    assert_eq!(again.tenants[0].data.waiting, 2);
+    // `gbp`'s job is refused (its rows go) and `usd`'s ends done (the record is gone).
+    zn_sql::admin::Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{tenant}', false);
+             DELETE FROM zn_cascade WHERE tenant_id = {tenant} AND id IN ({gbp_job}, {usd_job});
+             UPDATE {countries} SET currency = NULL WHERE tenant_id = {tenant} AND currency = {usd};
+             DELETE FROM {money_table} WHERE tenant_id = {tenant} AND id = {usd};",
+            tenant = T1.0
+        ))
+        .await?;
+    // The next run sets "uk" to `gbp` and records it; Belgium's reference names a record now gone,
+    // so the rule for an optional reference to a deleted record applies: it is emptied, and the
+    // shipment is recorded.
+    let report = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert_eq!(
+        report.tenants[0].data,
+        Loaded {
+            updated: 2,
+            ..Loaded::default()
+        }
+    );
+    let found = rows(t.db(), T1, &countries, &["name", "currency"]).await?;
+    assert!(
+        found.contains(&vec![Some(txt("United Kingdom")), Some(int(gbp))]),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&vec![Some(txt("Belgium")), None]),
+        "{found:?}"
+    );
+    assert_eq!(
+        shipped_field(&t, "uk", "2").await?,
+        Some(json!({"$key": "atlas.gbp"}))
+    );
+    assert_eq!(
+        shipped_field(&t, "be", "2").await?,
+        Some(json!({"$key": "atlas.usd"}))
+    );
+    // Now the tenant is up to date: a run with nothing changed skips it.
+    let last = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert_eq!((last.skipped, last.tenants.len()), (1, 0));
+    Ok(())
+}
+
+// ── Settle pages | docs/decisions.md 2.2 "Settle pages" ──
+
+/// Writes `people` and `shop` (V1) with `orders` shipped orders, each with one shipped line of
+/// amount `n` (its number), and loads them; no data files when `orders` is 0.
+fn shop_shipping(path: &common::ModulePath, orders: u32) -> Result<Vec<Module>> {
+    path.write(&people(), None, Some(&empty_lock()))?;
+    let dir = path.write(
+        &common::shop(common::Shop::V1),
+        Some(common::LOGIC),
+        Some(&common::shop_lock(common::Shop::V1)),
+    )?;
+    if orders == 0 {
+        return path.load();
+    }
+    std::fs::create_dir_all(dir.join("data"))?;
+    let order: Vec<Json> = (1..=orders)
+        .map(|n| json!({"key": format!("o{n}"), "values": {"number": format!("O{n}")}}))
+        .collect();
+    let line: Vec<Json> = (1..=orders)
+        .map(|n| {
+            json!({"key": format!("l{n}"),
+                   "values": {"order": {"$key": format!("shop.o{n}")}, "amount": format!("{n}")}})
+        })
+        .collect();
+    for (entity, records) in [("order", order), ("line", line)] {
+        let body = json!({"format": 1, "model": format!("shop:{entity}"), "records": records});
+        std::fs::write(dir.join(format!("data/{entity}.json")), body.to_string())?;
+    }
+    path.load()
+}
+
+#[tokio::test]
+async fn shipped_load_settle_pages() -> Result {
+    // 25 shipped lines make 25 orders' totals due: three settle pages of 10 (the install's
+    // `ZN_INSTALL_PAGE_ROWS`), two more than one page of 1,000. Each further page sends the read
+    // of what exists, the load (two statements: the orders, their lines), the read of the
+    // current values and the `UPDATE`. The modules are installed first without data, so the
+    // measured run loads the data alone: a fresh install's recompute of `total` pages too.
+    let paged = |rows: u64| -> Result<Options> {
+        Ok(Options {
+            page_rows: zn_install::PageRows::new(rows)?,
+            ..Options::default()
+        })
+    };
+    let path = common::ModulePath::new()?;
+    let bare = shop_shipping(&path, 0)?;
+    let (t, executor) = database().await?;
+    let (_t2, other) = database().await?;
+    for (install, rows) in [(&executor, 10), (&other, 1_000)] {
+        let first = install.run(&bare, &[T1], &paged(rows)?).await?;
+        assert_eq!(first.tenants[0].data, Loaded::default());
+    }
+    let modules = shop_shipping(&path, 25)?;
+    let (outcome, in_pages) =
+        zn_testkit::measure(Box::pin(executor.run(&modules, &[T1], &paged(10)?))).await;
+    let outcome = outcome?;
+    assert_eq!(outcome.tenants[0].data.created, 50);
+    assert_eq!(outcome.tenants[0].recomputed, 0, "{:?}", outcome.tenants);
+    let (one, one_page) =
+        zn_testkit::measure(Box::pin(other.run(&modules, &[T1], &paged(1_000)?))).await;
+    assert_eq!(one?.tenants[0].data.created, 50);
+    assert_eq!(
+        in_pages.statements,
+        one_page.statements + 2 * 5,
+        "three settle pages of the 25 orders"
+    );
+    let mut totals: Vec<Option<Value>> = rows(t.db(), T1, "shop_order", &["total"])
+        .await?
+        .into_iter()
+        .map(|mut r| r.remove(0))
+        .collect();
+    totals.sort_by_key(|v| format!("{v:?}"));
+    let mut expected: Vec<Option<Value>> = (1..=25)
+        .map(|n| Some(common::dec(&format!("{n}.00"))))
+        .collect();
+    expected.sort_by_key(|v| format!("{v:?}"));
+    assert_eq!(totals, expected, "every total recomputed");
+    // A second run changes nothing: the tenant is up to date.
+    let again = executor.run(&modules, &[T1], &paged(10)?).await?;
+    assert_eq!(
+        (again.tenants.len(), again.skipped),
+        (0, 1),
+        "{:?}",
+        again.tenants
+    );
     Ok(())
 }

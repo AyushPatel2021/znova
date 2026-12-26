@@ -1,0 +1,4 @@
+<z-partial of="base:user" public="true">
+  <z-block name="signature_name"><p><z-field path="name"/></p></z-block>
+  <z-block name="signature_company"><p z-if="not empty(company)"><z-field path="company.name"/></p></z-block>
+</z-partial>

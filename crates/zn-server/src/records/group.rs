@@ -27,6 +27,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::Value as Json;
 use zn_engine::compile::Compiler;
+use zn_engine::compile::group::{self, Ungroupable};
 use zn_engine::manifest::FieldKind;
 use zn_engine::registry::{Field, Model, Operation};
 use zn_sql::keyset;
@@ -112,6 +113,7 @@ fn measure<'a>(model: &'a Model, json: &Json, at: &str) -> Result<Measure<'a>, A
     };
     let pointer = format!("{at}/field");
     let f = column_field(model, field, &pointer)?;
+    sensitive(f, "measure", &pointer)?;
     if !applies(agg, &f.kind) {
         return Err(
             unusable(pointer, format!("{:?} cannot be measured that way", f.name))
@@ -177,10 +179,7 @@ pub async fn group(
     let mut group_by = Vec::new();
     for (i, g) in list(b, "group_by", true, max)?.iter().enumerate() {
         let at = format!("/group_by/{i}");
-        let f = column_field(model, g, &at)?;
-        if matches!(f.kind, FieldKind::Json | FieldKind::File { .. }) {
-            return Err(unusable(at, format!("cannot group by {:?}", f.name)));
-        }
+        let f = group_field(model, g, &at)?;
         sees_all(f, &at, "group by")?;
         if let Some(c) = f.column() {
             group_by.push(col(c)?);
@@ -300,6 +299,40 @@ fn page_of(asked: u32, terms: usize, max: u64) -> u32 {
     u32::try_from(max / per)
         .unwrap_or(asked)
         .clamp(1, asked.max(1))
+}
+
+/// `400 ZN-H687` for grouping or measuring a sensitive field (decisions 7.11): a sealed value has
+/// no groups and no measures, a count of one included.
+fn sensitive(f: &Field, verb: &str, pointer: &str) -> Result<(), ApiError> {
+    zn_engine::compile::sensitive_unusable(f, verb, pointer)
+        .map_err(|e| ApiError::compile(&[e], ""))
+}
+
+/// A field of `model` a grouping may use, by the rule `zn check` applies to a view's default
+/// grouping too (`zn_engine::compile::group::term`, docs/decisions.md 4.2 part 11.5): unknown, secret
+/// or without a column is `ZN-H407`, sensitive is `ZN-H687`, `json` and `file` are `ZN-H407`
+/// too.
+fn group_field<'a>(model: &'a Model, json: &Json, pointer: &str) -> Result<&'a Field, ApiError> {
+    let Some(name) = json.as_str() else {
+        return Err(ApiError::shape(pointer, "expected a field name"));
+    };
+    match group::term(model, name) {
+        Ok(f) => Ok(f),
+        Err(Ungroupable::Unreadable) => Err(unusable(
+            pointer.to_owned(),
+            format!("{:?} has no readable stored field {name:?}", model.id),
+        )),
+        Err(Ungroupable::Sensitive(f)) => Err(ApiError::compile(
+            &[zn_engine::compile::sensitive_refused(
+                f, "group by", pointer,
+            )],
+            "",
+        )),
+        Err(Ungroupable::Kind(f)) => Err(unusable(
+            pointer.to_owned(),
+            format!("cannot group by {:?}", f.name),
+        )),
+    }
 }
 
 #[cfg(test)]

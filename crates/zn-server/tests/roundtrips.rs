@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Request};
 use axum::http::{Method, StatusCode, header};
-use common::shop::{ALICE, MIA, RICH, order, sheet, shop};
+use common::shop::{ALICE, MIA, RICH, attachable, order, sheet, shop};
 use common::{ACME, Result, Server};
 use serde_json::{Value as Json, json};
 use zn_sql::query::MAX_ANSWER_CELLS;
@@ -45,6 +45,8 @@ const LOGIN: &str = "POST /auth/login";
 const LIVE: &str = "GET /health/live";
 const READY: &str = "GET /health/ready";
 const UPLOAD: &str = "POST /files";
+const AUDIT_SEARCH: &str = "POST /audit/search";
+const AUDIT_COUNT: &str = "POST /audit/count";
 
 /// One measured call.
 struct Case {
@@ -157,16 +159,74 @@ fn every_record_endpoint_stays_within_its_budget() -> Result {
             .and_then(|b| b["record"]["id"].as_i64())
             .ok_or("no id")?;
         run(&s, &[delete_case(new)], false).await?;
+        run(&s, &user_cases(), false).await?;
         run(&s, &health_cases(), false).await.map(drop)
     })?
 }
 
-/// Deleting the order created by the cases before it.
+/// Writes of a user record (docs/decisions.md 7.7 "As built (AUDIT-1, the user writers)"): the
+/// version read carries the old active marker, so a save of the value it holds costs what any
+/// one-field update costs, and turning it off adds its `user.disable` record, its `session.revoke`
+/// record and the bump ending the user's sessions to the commit wave (7.7 "Ending sessions"):
+/// three statements more, no round trip more. A login change and a delete each add their record
+/// to the commit wave (#669): one statement more than before (8 and 7), no round trip more; the
+/// old login rides the version read.
+fn user_cases() -> Vec<Case> {
+    let user = |what, budget, version: i64, values: Json| Case {
+        what,
+        route: PATCH,
+        budget,
+        method: Method::PATCH,
+        path: api("/models/base:user/records/2"),
+        user: MIA.to_owned(),
+        body: Some(json!({ "version": version, "values": values })),
+        want: StatusCode::OK,
+    };
+    vec![
+        user(
+            "save a user's active marker unchanged",
+            budget(7, 6),
+            1,
+            json!({ "active": true }),
+        ),
+        user(
+            "disable a user: its records and the session bump ride the commit wave",
+            budget(10, 6),
+            2,
+            json!({ "active": false }),
+        ),
+        user(
+            "change a user's login: the old one rides the version read, the credential's read, \
+             and its record rides the commit wave",
+            budget(9, 7),
+            3,
+            json!({ "login": "bob.b@example.org" }),
+        ),
+        Case {
+            what: "delete a user: the credential's read, and its record rides the commit wave (its \
+                   walk a cursor declared with its first page behind the lock of what it reaches, \
+                   two statements more than the capped read before, in the same round trip; #741)",
+            route: DELETE,
+            budget: budget(10, 6),
+            method: Method::DELETE,
+            path: api("/models/base:user/records/2"),
+            user: MIA.to_owned(),
+            body: None,
+            want: StatusCode::NO_CONTENT,
+        },
+    ]
+}
+
+/// Deleting the order created by the cases before it. Its walk of what the delete reaches is a
+/// cursor declared with its first page behind the walk's lock (the roots, the rows something hangs
+/// from and the rows a link targets), three statements in one round trip (docs/decisions.md 2.2
+/// "On the write path, as built" and "Rows attached during a walk", #741): 9 before the lock, 8
+/// before the walk was a cursor (a capped read).
 fn delete_case(id: i64) -> Case {
     Case {
         what: "delete an order",
         route: DELETE,
-        budget: budget(8, 7),
+        budget: budget(10, 7),
         method: Method::DELETE,
         path: api(&format!("/models/sales:order/records/{id}")),
         user: MIA.to_owned(),
@@ -653,7 +713,8 @@ fn every_route_has_a_budget() -> Result {
         .chain(paging_cases(1, &json!("x"), &json!("x"), &json!("x")))
         .chain(health_cases())
         .chain(signed_cases("cookie"))
-        .chain(upload_cases());
+        .chain(upload_cases())
+        .chain(audit_cases());
     let cases: Vec<Case> = cases.collect();
     if let Some(c) = cases.iter().find(|c| !exercises(c)) {
         let (what, route) = (c.what, c.route);
@@ -788,6 +849,13 @@ const CELLS: &[(&str, Cells, &str)] = &[
         Cells::At(6),
         "the file: id, name, previews (none yet), size, state and type",
     ),
+    (
+        AUDIT_SEARCH,
+        Cells::At(70_003),
+        "limit (<= ZN_PAGE_MAX, at most 10,000) x 7 (seq, at, kind, actor, via, subject, detail) \
+         + count, capped and more, the page also cut where its bytes pass ZN_ANSWER_BYTES",
+    ),
+    (AUDIT_COUNT, Cells::At(2), "the count and capped"),
 ];
 
 /// Whether `case` sends what its `route` names: the same method, and a path (under `/api/v1` unless
@@ -906,7 +974,8 @@ fn keyed_writes_stay_within_their_budget() -> Result {
         };
         let deletes = [
             (
-                delete("delete an order with a key", budget(10, 7)),
+                // 11 before the walk's lock (#741).
+                delete("delete an order with a key", budget(12, 7)),
                 "key-delete-0001",
             ),
             (
@@ -1128,11 +1197,14 @@ fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
         // trips for 100: the run's savepoint sent with its locking read, and one update (decisions
         // 2.3 "Writes in runs"); 206 at 100 before, two statements per order, and 305 before the
         // scope checks became one statement.
-        // A purge of quotations sends 8 for one (the record's check, the records its delete reaches
-        // and the delete) and 9 in 7 round trips for 100: the savepoint with the locking read, one
-        // walk and one delete; 305 at 100 before, three statements per record.
-        let one = [creates[0], creates[1], budget(8, 7), budget(8, 7)];
-        let hundred = [creates[0], creates[1], budget(9, 7), budget(9, 7)];
+        // A purge of quotations sends 10 for one (the record's check, the records its delete
+        // reaches as a cursor declared with its first page behind their lock, three statements of
+        // one round trip, and the delete) and 11 in 7 round trips for 100: the savepoint with the
+        // locking read, one walk and one delete; 305 at 100 before, three statements per record,
+        // one fewer before the walk's lock (#741) and two fewer before the walk was a cursor
+        // (decisions 2.2 "On the write path, as built", "Rows attached during a walk").
+        let one = [creates[0], creates[1], budget(8, 7), budget(10, 7)];
+        let hundred = [creates[0], creates[1], budget(9, 7), budget(11, 7)];
         let mut off = Vec::new();
         if let Err(e) = run(&s, &many_cases(1, 2, 103, one), false).await {
             off.push(e.to_string());
@@ -1588,5 +1660,230 @@ fn the_password_route_stays_within_its_budget() -> Result {
             ),
         ];
         run(&s, &cases, true).await.map(drop)
+    })?
+}
+
+// ── gapless numbering | docs/decisions.md 7.17 ──
+
+/// The order's create, update and confirm with its `number` numbered as the example declares it
+/// send what they send on the fixture's plain field (`create an order with two lines`, `update one
+/// field nothing depends on`), except the confirm that numbers the order, which sends the draw first
+/// in the wave of its `COMMIT`: one statement more than `confirm one order` and no round trip more.
+/// A create giving a number (Mia, an administrator) sends the draw that keeps it and its
+/// `sequence.explicit` audit record in the same wave: two statements more than the plain create, no
+/// round trip more (decisions 7.17 "As built", SQ1).
+#[test]
+fn a_numbered_order_costs_its_draw_and_record_only_in_the_commit_wave() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(10_000, &common::shop::numbered_number).await?;
+        let lines = [("Pen", "2", "1.50"), ("Ink", "1", "4")];
+        let mut values = order("", RICH, &lines);
+        values.as_object_mut().ok_or("no values")?.remove("number");
+        // Also the warm-up: fills the host and time-zone caches.
+        s.create(ACME, ALICE, "sales:order", &values).await?;
+        let id = s.create(ACME, ALICE, "sales:order", &values).await?;
+        let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
+        let version = read["record"]["version"].clone();
+        let mut given = values.clone();
+        given["number"] = json!("ORD-2612-0040");
+        given["quoted_on"] = json!("2026-12-03");
+        let cases = [
+            Case {
+                what: "create a numbered order with two lines",
+                route: CREATE,
+                budget: budget(21, 20),
+                method: Method::POST,
+                path: api(&format!("{ORDERS}/records")),
+                user: ALICE.to_owned(),
+                body: Some(json!({ "values": values })),
+                want: StatusCode::CREATED,
+            },
+            Case {
+                what: "update one field of a numbered order",
+                route: PATCH,
+                budget: budget(7, 6),
+                method: Method::PATCH,
+                path: api(&format!("{ORDERS}/records/{id}")),
+                user: ALICE.to_owned(),
+                body: Some(json!({ "version": version, "values": { "terms": "Net 30" } })),
+                want: StatusCode::OK,
+            },
+            post(
+                "confirm one order that numbers it",
+                ACTION,
+                budget(9, 7),
+                "actions/confirm",
+                json!({ "ids": [id] }),
+            ),
+            Case {
+                what: "create an order giving its number",
+                route: CREATE,
+                budget: budget(23, 20),
+                method: Method::POST,
+                path: api(&format!("{ORDERS}/records")),
+                user: MIA.to_owned(),
+                body: Some(json!({ "values": given })),
+                want: StatusCode::CREATED,
+            },
+        ];
+        run(&s, &cases, false).await?;
+        let (_, read) = s.get(ACME, ALICE, "sales:order", id).await?;
+        assert!(read["record"]["number"].is_string(), "{read}");
+        Ok(())
+    })?
+}
+
+// ── The attach guard rides the write's first statement | filestore step 3b ──
+
+/// An upload of Alice's for `model`.`field`; the file's id.
+async fn alices_file(s: &Server, model: &str, field: &str) -> Result<i64> {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(api(&format!(
+            "/files?model={model}&field={field}&name=a.png"
+        )))
+        .header(header::HOST, ACME)
+        .header("x-test-user", ALICE)
+        .body(Body::from(photo_bytes()))?;
+    let (status, _, body) = s.send(req).await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"]
+        .as_i64()
+        .ok_or_else(|| format!("no id in {body}").into())
+}
+
+/// A write that sets files sends one statement more than the same write without one (the attach
+/// guard, one for every model and field it names) and no round trip more.
+#[test]
+fn a_write_that_attaches_a_file_costs_one_statement_and_no_round_trip() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &attachable).await?;
+        let root =
+            std::env::temp_dir().join(format!("zn-roundtrips-attach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let settings = zn_files::Settings {
+            store: Some(zn_files::StoreKind::Local {
+                dir: root.join("files"),
+            }),
+            spool_dir: root.join("spool"),
+            ..zn_files::Settings::default()
+        };
+        s.state
+            .set_files(zn_files::Files::open(settings)?.ok_or("no store")?);
+        let lines = [("Pen", "2", "1.50")];
+        // The warm-up: fills the host and time-zone caches.
+        s.create(ACME, ALICE, "sales:order", &order("W1", RICH, &lines))
+            .await?;
+        let document = alices_file(&s, "sales:order", "document").await?;
+        let sheet = alices_file(&s, "sales:order_line", "sheet").await?;
+        let next = alices_file(&s, "sales:order", "document").await?;
+        let create = |what, statements, number: &str, files: bool| {
+            let mut values = order(number, RICH, &lines);
+            if files {
+                values["document"] = json!(document);
+                values["lines"][0]["sheet"] = json!(sheet);
+            }
+            Case {
+                what,
+                route: CREATE,
+                budget: budget(statements, 20),
+                method: Method::POST,
+                path: api("/models/sales:order/records"),
+                user: ALICE.to_owned(),
+                body: Some(json!({ "values": values })),
+                want: StatusCode::CREATED,
+            }
+        };
+        let made = run(
+            &s,
+            &[
+                create("create an order", 21, "A1", false),
+                create("create an order with two files", 22, "A2", true),
+            ],
+            false,
+        )
+        .await?;
+        let record = &made[1]["record"];
+        let id = record["id"].as_i64().ok_or("no id")?;
+        let update = |what, statements, version: &Json, values: Json| Case {
+            what,
+            route: PATCH,
+            budget: budget(statements, 6),
+            method: Method::PATCH,
+            path: api(&format!("/models/sales:order/records/{id}")),
+            user: ALICE.to_owned(),
+            body: Some(json!({ "version": version, "values": values })),
+            want: StatusCode::OK,
+        };
+        let version = record["version"].clone();
+        let terms = update("change terms", 7, &version, json!({ "terms": "Net 30" }));
+        let changed = run(&s, &[terms], false).await?;
+        let version = changed[0]["record"]["version"].clone();
+        let file = update(
+            "replace a document",
+            8,
+            &version,
+            json!({ "document": next }),
+        );
+        run(&s, &[file], false).await?;
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    })?
+}
+
+// ── the audit log's read model (docs/decisions.md 7.7 "Reading") ──
+
+/// A search with its capped count and a count, as the account-wide administrator Mia: one
+/// statement each; as Alice, who lacks `audit.read`: refused before any database work.
+fn audit_cases() -> Vec<Case> {
+    let case = |what, route, budget, path: &str, user: &str, body: Json, want| Case {
+        what,
+        route,
+        budget,
+        method: Method::POST,
+        path: api(path),
+        user: user.to_owned(),
+        body: Some(body),
+        want,
+    };
+    vec![
+        case(
+            "an audit page with its count",
+            AUDIT_SEARCH,
+            budget(1, 1),
+            "/audit/search",
+            MIA,
+            json!({ "kind": "password.reset", "count": true }),
+            StatusCode::OK,
+        ),
+        case(
+            "an exact audit count",
+            AUDIT_COUNT,
+            budget(1, 1),
+            "/audit/count",
+            MIA,
+            json!({ "exact": true }),
+            StatusCode::OK,
+        ),
+        case(
+            "an audit page without audit.read",
+            AUDIT_SEARCH,
+            budget(0, 0),
+            "/audit/search",
+            ALICE,
+            json!({}),
+            StatusCode::NOT_FOUND,
+        ),
+    ]
+}
+
+#[test]
+fn the_audit_read_stays_within_its_budget() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        // The warm-up: fills the host and time-zone caches.
+        s.get(ACME, ALICE, "contacts:contact", 1).await?;
+        run(&s, &audit_cases(), false).await?;
+        Ok(())
     })?
 }

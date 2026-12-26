@@ -6,6 +6,7 @@ import { extend, model } from "../src/index.ts";
 import type { Batch, Params } from "../src/logic-types.ts";
 import { MAX_FIELD_NAME_BYTES, PG_SYSTEM_COLUMNS, RECORD_MEMBERS, SYSTEM_COLUMNS } from "../src/model.ts";
 import * as records from "../src/records.ts";
+import { BLANK } from "../src/errors.ts";
 
 test("field builders write the manifest type and only the options that were set", () => {
   assert.deepEqual(f.string({ help: "Name", pii: true, max: 80, required: true }), {
@@ -31,9 +32,19 @@ test("field builders write the manifest type and only the options that were set"
   });
 });
 
+test("blank text is Unicode White_Space, as zn check reads it", () => {
+  for (const text of ["", " ", "\t\n", "\u0085", "\u00A0", "\u2028", "\u3000"]) assert.ok(BLANK.test(text), JSON.stringify(text));
+  // Not White_Space, so text on both sides: U+FEFF (which JavaScript's trim() strips) and U+200B.
+  for (const text of ["x", "\uFEFF", "\u200B", " x "]) assert.ok(!BLANK.test(text), JSON.stringify(text));
+  assert.equal(f.string({ help: "\uFEFF", pii: false }).help, "\uFEFF");
+});
+
 test("field builders reject what the engine would refuse", () => {
   const cases: readonly [() => unknown, RegExp][] = [
     [() => f.string({ help: " ", pii: false }), /field help must be a non-empty string/],
+    // Blank is Unicode White_Space, the set zn check's ZN-E119 trims: U+0085 and U+2028 are blank too.
+    [() => f.string({ help: "\u0085", pii: false }), /field help must be a non-empty string/],
+    [() => f.string({ help: " \u2028\u3000", pii: false }), /field help must be a non-empty string/],
     [() => f.string({ help: "x", pii: false, max: 0 }), /string max must be a whole number/],
     [() => f.decimal({ help: "x", precision: 10, scale: 11 }), /decimal scale must be from 0 to the precision/],
     [() => f.decimal({ help: "x", precision: 10, scale: 2, default: "1,5" }), /does not fit a field of kind decimal/],

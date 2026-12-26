@@ -19,10 +19,13 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 import type { HintList } from "./arithmetic.ts";
+import type { Violation } from "./logic-types.ts";
 import { type Bundle, bundleLogic } from "./bundle.ts";
 import { copyDefinitions, removeCopy } from "./copy.ts";
 import { disabledNames, disabledOf } from "./disabled.ts";
 import { type Code, CODES, DefinitionError } from "./errors.ts";
+import type { LogicAnswer, LogicCall, LogicResult, LogicRunner } from "./data-check.ts";
+import type { WireCall, WireColumn } from "./data-logic.ts";
 import type { SandboxError } from "./evaluate.ts";
 import { type CheckedFiles, checkFolders } from "./shadow.ts";
 import { DEFINITION_LIMITS, type DefinitionLimits, MAX_DEFINITION_LIMITS } from "./snapshot.ts";
@@ -111,11 +114,15 @@ export function prlimitPath(): string {
   return found;
 }
 
-/** What the sandbox reported, unchecked: the manifest template, the behaviour and the evaluated logic bundle, if any. */
+/**
+ * What the sandbox reported, unchecked: the manifest template, the behaviour, the evaluated logic bundle, if any,
+ * and the generator definitions, if any (read back by `generator.ts` `readGenerators`).
+ */
 export interface SandboxResult {
   readonly template: unknown;
   readonly behaviour: unknown;
   readonly logic: unknown;
+  readonly generators: unknown;
 }
 
 /** The sandbox's report plus the bundle this process built from the same private copy. */
@@ -171,50 +178,103 @@ export function authenticated(result: string, key: string): string | undefined {
 }
 
 function run(prlimit: string, copy: string, original: string, checked: CheckedFiles, limits: DefinitionLimits, caps: Caps, stopped?: AbortSignal): Promise<SandboxResult> {
+  const shownPaths = (text: string): string => text.replaceAll(copy, original);
+  return runChild<SandboxResult>(prlimit, {
+    argv: [...sandboxFlags(copy, caps.heapMb), ...compileCacheFlags(caps.compile), EVALUATE, caps.compile ?? ""],
+    cwd: copy,
+    caps,
+    what: `evaluating ${original}`,
+    shownPaths,
+    ...(stopped === undefined ? {} : { stopped }),
+    input: (key) => JSON.stringify({ dir: copy, hashes: Object.fromEntries(checked.hashes), unreadable: Object.fromEntries(checked.unreadable), key, limits }),
+    accept: (code, parsed) => {
+      if (code === 0 && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "template")) {
+        const { template, behaviour, logic, generators } = parsed as { template: unknown; behaviour?: unknown; logic?: unknown; generators?: unknown };
+        return { ok: { template, behaviour, logic, generators } };
+      }
+      if (code === 1 && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "error")) {
+        return { error: rebuild((parsed as { error: SandboxError }).error, shownPaths) };
+      }
+      return undefined;
+    },
+  });
+}
+
+/** One sandbox process: its Node flags, script and arguments, where it runs, its caps and what it reads and answers. */
+interface ChildRun<T> {
+  /** Node's flags, the script and its arguments. */
+  readonly argv: readonly string[];
+  readonly cwd: string;
+  readonly caps: Pick<Caps, "timeoutMs" | "heapMb" | "resultBytes">;
+  /** How a failure names the run: `evaluating modules/crm`. */
+  readonly what: string;
+  /** The child's paths as the author knows them, in its output and errors. */
+  readonly shownPaths: (text: string) => string;
+  readonly stopped?: AbortSignal;
+  /** The request on stdin, given the run's key. */
+  readonly input: (key: string) => string;
+  /** The answer from the exit code and the authenticated JSON, an error to throw, or undefined for a malformed result. */
+  readonly accept: (code: number | null, parsed: unknown) => { readonly ok: T } | { readonly error: DefinitionError } | undefined;
+}
+
+/**
+ * Runs one sandbox process under `prlimit` and the caps of `child`, with an empty environment, and resolves
+ * with what `child.accept` makes of its authenticated result: a fresh key per run, which only this process and
+ * the child's result path know; caps on stdout, stderr and the result channel; a wall-clock timeout; a result
+ * counted only from a child that exited by itself with an HMAC this process checks (`authenticated`).
+ */
+function runChild<T>(prlimit: string, child: ChildRun<T>): Promise<T> {
+  const { caps, shownPaths, stopped } = child;
   // A fresh key per run: only this process and the sandbox's result path know it.
   const key = randomBytes(32).toString("hex");
-  const args = [`--as=${addressSpace(caps.heapMb)}`, "--", process.execPath, ...sandboxFlags(copy, caps.heapMb), ...compileCacheFlags(caps.compile), EVALUATE, caps.compile ?? ""];
-  const child = spawn(prlimit, args, { cwd: copy, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
-  const resultPipe = child.stdio[3];
+  const args = [`--as=${addressSpace(caps.heapMb)}`, "--", process.execPath, ...child.argv];
+  const proc = spawn(prlimit, args, { cwd: child.cwd, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+  const resultPipe = proc.stdio[3];
   let stdout = "";
   let stderr = "";
   let result = "";
   let overflow: string | undefined;
+  // A request the child never took: a write to a child that is gone fails on the stream (EPIPE). It is this run's
+  // failure, never an unhandled error of the build (#766): named at the close when it came first, and otherwise the
+  // run fails anyway, as a child that never read its key cannot authenticate a result.
+  let unsent: string | undefined;
+  proc.stdin.on("error", (error) => {
+    unsent ??= error.message;
+  });
   const collect = (which: string, cap: number, append: (chunk: string) => number) => (chunk: string) => {
     if (overflow !== undefined) return;
     if (append(chunk) > cap) {
       overflow = `printed more than ${cap / 1024 / 1024} MB on ${which}`;
-      child.kill("SIGKILL");
+      proc.kill("SIGKILL");
     }
   };
-  for (const stream of [child.stdout, child.stderr, resultPipe]) stream?.setEncoding("utf8");
-  child.stdout.on("data", collect("stdout", OUTPUT_CAP_BYTES, (c) => (stdout += c).length));
-  child.stderr.on("data", collect("stderr", OUTPUT_CAP_BYTES, (c) => (stderr += c).length));
+  for (const stream of [proc.stdout, proc.stderr, resultPipe]) stream?.setEncoding("utf8");
+  proc.stdout.on("data", collect("stdout", OUTPUT_CAP_BYTES, (c) => (stdout += c).length));
+  proc.stderr.on("data", collect("stderr", OUTPUT_CAP_BYTES, (c) => (stderr += c).length));
   resultPipe?.on("data", collect("its result channel", caps.resultBytes, (c) => (result += c).length));
-  const shownPaths = (text: string): string => text.replaceAll(copy, original);
   const failed = (why: string): DefinitionError => {
     const tail = stderr.trim() === "" ? "" : `:\n${shownPaths(stderr.trim().slice(-2000))}`;
     const memory = /heap out of memory|Array buffer allocation failed/i.test(stderr) ? ` (out of memory at ZN_BUILD_SANDBOX_HEAP_MB=${caps.heapMb} MiB; raise it)` : "";
-    return new DefinitionError(`evaluating ${original} ${why}${memory}${tail}`, undefined, CODES.evaluation);
+    return new DefinitionError(`${child.what} ${why}${memory}${tail}`, undefined, CODES.evaluation);
   };
   // Another folder of the build failed: this sandbox is stopped at once (its result is never read).
   const stop = (): void => {
     overflow ??= "was not needed: another module folder of the build failed";
-    child.kill("SIGKILL");
+    proc.kill("SIGKILL");
   };
   if (stopped?.aborted === true) stop();
   else stopped?.addEventListener("abort", stop, { once: true });
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       overflow ??= `ran over ${caps.timeoutMs / 1000} s (ZN_BUILD_SANDBOX_MS)`;
-      child.kill("SIGKILL");
+      proc.kill("SIGKILL");
     }, caps.timeoutMs);
-    child.on("error", (error) => {
+    proc.on("error", (error) => {
       clearTimeout(timer);
       stopped?.removeEventListener("abort", stop);
       reject(failed(`could not start: ${error.message}`));
     });
-    child.on("close", (code, signal) => {
+    proc.on("close", (code, signal) => {
       clearTimeout(timer);
       stopped?.removeEventListener("abort", stop);
       const own = `${stdout}${stderr}`.trim();
@@ -225,6 +285,7 @@ function run(prlimit: string, copy: string, original: string, checked: CheckedFi
       if (overflow !== undefined) return reject(failed(`was stopped: it ${overflow}`));
       // A result counts only from a child that exited by itself; a killed one may have written anything.
       if (signal !== null) return reject(failed(`was stopped by ${signal}`));
+      if (unsent !== undefined) return reject(failed(`exited with code ${String(code)} before it took its request (${unsent})`));
       const text = authenticated(result, key);
       if (text === undefined) return reject(failed(`exited with code ${String(code)} and no authenticated result (it was missing, forged or had other bytes beside it)`));
       let parsed: unknown;
@@ -233,16 +294,13 @@ function run(prlimit: string, copy: string, original: string, checked: CheckedFi
       } catch {
         return reject(failed(`exited with code ${String(code)} and no readable result`));
       }
-      if (code === 0 && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "template")) {
-        const { template, behaviour, logic } = parsed as { template: unknown; behaviour?: unknown; logic?: unknown };
-        return resolve({ template, behaviour, logic });
-      }
-      if (code === 1 && typeof parsed === "object" && parsed !== null && Object.hasOwn(parsed, "error")) {
-        return reject(rebuild((parsed as { error: SandboxError }).error, shownPaths));
-      }
-      return reject(failed(`exited with code ${String(code)} and a malformed result`));
+      const answer = child.accept(code, parsed);
+      if (answer === undefined) return reject(failed(`exited with code ${String(code)} and a malformed result`));
+      return "ok" in answer ? resolve(answer.ok) : reject(answer.error);
     });
-    child.stdin.end(JSON.stringify({ dir: copy, hashes: Object.fromEntries(checked.hashes), unreadable: Object.fromEntries(checked.unreadable), key, limits }));
+    // A run stopped before this point (an aborted signal) is killed already: its request is never written.
+    if (overflow === undefined) proc.stdin.end(child.input(key));
+    else proc.stdin.destroy();
   });
 }
 
@@ -314,6 +372,9 @@ export function probeSandbox(flags: readonly string[], options: ProbeOptions = {
   const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
   const args = [`--as=${ADDRESS_SPACE_BYTES}`, "--", process.execPath, ...flags, options.probe ?? PROBE];
   const child = spawn(prlimitPath(), args, { cwd: SDK_SRC, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+  // The probe reads no input: a probe gone before its empty stdin closes (EPIPE) is judged by its exit and report,
+  // never an unhandled error of the build (#766).
+  child.stdin.on("error", () => undefined);
   child.stdin.end("");
   let stdout = "";
   let stderr = "";
@@ -582,4 +643,91 @@ export function warmCompileCache(folder: string, heapMb: number, signal?: AbortS
  */
 export function compileCacheFlags(folder: string | undefined): string[] {
   return folder === undefined ? [] : [`--allow-fs-read=${folder}/`];
+}
+
+// ── The data sandbox (#312) ──
+
+/**
+ * The runner of zn-build's data check (`data-check.ts`): each bounded request of a module's logic constraints runs
+ * in one data sandbox process (`data-logic.ts`, through `sandbox-main.ts`) under the build sandbox's flags and
+ * `caps`, on the bundle text the check read and hashed, reading the compile cache when `caps.compile` names one.
+ * The result is authenticated like an evaluation's and its shape checked here (`logicAnswer`). A sandbox that
+ * fails (a timeout, a crash, a cap) throws, and one whose `stopped` signal aborts is killed at once.
+ */
+export function logicInSandbox(caps: Pick<Caps, "timeoutMs" | "heapMb" | "resultBytes"> & { readonly compile?: string | undefined }): LogicRunner {
+  return async (module, bundle, calls, params, stopped) => {
+    await requireSandboxedNode();
+    const prlimit = prlimitPath();
+    const lengths = calls.map((call) => call.batch.length);
+    return runChild<LogicAnswer>(prlimit, {
+      argv: [...sandboxFlags(SDK_SRC, caps.heapMb), ...compileCacheFlags(caps.compile), EVALUATE, caps.compile ?? "", "data"],
+      cwd: SDK_SRC,
+      caps,
+      what: `running the logic constraints of ${module}`,
+      shownPaths: (text) => text,
+      ...(stopped === undefined ? {} : { stopped }),
+      input: (key) => JSON.stringify({ key, bundle, calls: calls.map(wireCall), params }),
+      accept: (code, parsed) => {
+        const answer = logicAnswer(code, parsed, lengths);
+        return answer === undefined ? undefined : { ok: answer };
+      },
+    });
+  };
+}
+
+/**
+ * The data sandbox's authenticated answer to calls over batches of `lengths` rows, checked, or undefined when it is
+ * malformed: exit code 1 with a text `error`, or exit code 0 with one result per call (`logicResult`). The child
+ * builds the same shapes itself, so these checks only ever refuse a sandbox gone wrong.
+ */
+export function logicAnswer(code: number | null, parsed: unknown, lengths: readonly number[]): LogicAnswer | undefined {
+  if (typeof parsed !== "object" || parsed === null) return undefined;
+  if (code === 1 && Object.hasOwn(parsed, "error")) {
+    const error = (parsed as { error: unknown }).error;
+    return typeof error === "string" ? { error } : undefined;
+  }
+  if (code !== 0 || !Object.hasOwn(parsed, "results")) return undefined;
+  const results = (parsed as { results: unknown }).results;
+  if (!Array.isArray(results) || results.length !== lengths.length) return undefined;
+  const checked: LogicResult[] = [];
+  for (const [index, result] of (results as unknown[]).entries()) {
+    const one = logicResult(result, lengths[index] ?? 0);
+    if (one === undefined) return undefined;
+    checked.push(one);
+  }
+  return { results: checked };
+}
+
+/** A call as the data sandbox reads it: BigInt columns as decimal strings, bit sets as numbers. */
+function wireCall(call: LogicCall): WireCall {
+  const cols: Record<string, WireColumn> = {};
+  for (const [name, col] of Object.entries(call.batch.cols)) {
+    if (col instanceof BigInt64Array) cols[name] = { int: Array.from(col, String) };
+    else if (col instanceof Uint8Array) cols[name] = { bool: Array.from(col) };
+    else if (Array.isArray(col)) cols[name] = { text: col as readonly (string | null)[] };
+    else throw new DefinitionError(`the data check built a column ${name} of a kind the data sandbox does not take`, undefined, CODES.evaluation);
+  }
+  const valid: Record<string, number[]> = {};
+  for (const [name, bits] of Object.entries(call.batch.valid ?? {})) valid[name] = Array.from(bits);
+  return { function: call.function, length: call.batch.length, cols, valid };
+}
+
+/** One answer of the data sandbox, checked: `missing`, `threw` with a text, or violations inside the batch's `length` rows. */
+export function logicResult(result: unknown, length: number): LogicResult | undefined {
+  if (result === "missing") return result;
+  if (typeof result !== "object" || result === null) return undefined;
+  if (Object.hasOwn(result, "threw")) {
+    const threw = (result as { threw: unknown }).threw;
+    return typeof threw === "string" ? { threw } : undefined;
+  }
+  const violations = (result as { violations?: unknown }).violations;
+  if (!Array.isArray(violations)) return undefined;
+  const checked: Violation[] = [];
+  for (const violation of violations as unknown[]) {
+    if (typeof violation !== "object" || violation === null) return undefined;
+    const { row, message } = violation as { row?: unknown; message?: unknown };
+    if (typeof row !== "number" || !Number.isInteger(row) || row < 0 || row >= length || typeof message !== "string") return undefined;
+    checked.push({ row, message });
+  }
+  return checked;
 }

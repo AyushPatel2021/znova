@@ -8,16 +8,19 @@
 //!   an own set past the setup one stops at the read and writes no record (rule 17);
 //! - a refused record leaves the password as it was: a tenant without its audit head (`ZN-A561`)
 //!   gets no credential and keeps its old password, and a record refused before anything is sent
-//!   (`ZN-A562`) changes nothing.
+//!   (`ZN-A562`) changes nothing;
+//! - ending a user's sessions commits its `session.revoke` record in the same wave (the read and one
+//!   round trip), a user with no credential gets none, a refused record leaves the sessions live,
+//!   and each committed record counts once in `zn_audit_writes_total{kind}` (#618).
 
 mod common;
 
 use common::audit_log::TENANTS;
 use common::{ADDRESS, PASSWORD, T1, auth, config, credential_value, database};
-use zn_auth::SetBy;
+use zn_auth::{AuthError, SetBy};
 use zn_sql::Ident;
 use zn_sql::admin::Admin;
-use zn_sql::audit::{self, Via};
+use zn_sql::audit::{self, Kind, Via};
 use zn_sql::query::{Col, Cond, Dir, OrderBy, Select, TableRef, TenantId, Value};
 use zn_testkit::{Budget, measure};
 
@@ -268,5 +271,81 @@ async fn a_set_whose_kind_does_not_match_its_actor_is_refused() -> Result {
         Some(Value::Bool(true))
     );
     assert_eq!(records(db, T1).await?.len(), 1);
+    Ok(())
+}
+
+// ── Sessions ended with their record | #618 ──
+
+/// Ending a user's sessions commits its `session.revoke` record in the same wave: the credential
+/// read and one round trip, the epoch update, its guard, the record and `COMMIT` (before, the read,
+/// `BEGIN`, the update and `COMMIT` went in four round trips, five statements, with no record). A
+/// user with no credential stops at the read with no record; a record the log refuses leaves every
+/// session live; each committed record counts once in `zn_audit_writes_total{kind}`, a refused one
+/// never.
+#[tokio::test]
+async fn ending_sessions_commits_with_its_record() -> Result {
+    let t = database().await?;
+    let a = auth(&t, config())?;
+    let db = t.db();
+    let login = "ada@example.org";
+    let admin = by(Some(2), Via::named("api")?);
+    a.set_password(T1, 7, login, PASSWORD, false, &by(None, Via::cli("ops")?))
+        .await?;
+    let first = a.login(T1, login, PASSWORD, ADDRESS).await?;
+
+    let (revoked, sent) = measure(a.revoke_sessions(T1, 7, &admin)).await;
+    assert_eq!(revoked, Ok(true));
+    Budget {
+        statements: 7,
+        round_trips: 2,
+    }
+    .check("ending a user's sessions", sent)?;
+    assert_eq!(
+        a.authenticate(T1, &first.token).await.err(),
+        Some(AuthError::NotSignedIn)
+    );
+    let (none, sent) = measure(a.revoke_sessions(T1, 8, &admin)).await;
+    assert_eq!(none, Ok(false));
+    Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check("a user with no credential", sent)?;
+    assert_eq!(
+        records(db, T1).await?,
+        [
+            record("password.reset", None, "cli:ops", "people:user/7"),
+            record("session.revoke", Some(2), "api", "people:user/7"),
+        ]
+    );
+    let counted = db.audit_writes();
+    assert_eq!(
+        counted.iter().filter(|(_, n)| *n > 0).collect::<Vec<_>>(),
+        [(Kind::PasswordReset, 1), (Kind::SessionRevoke, 1)]
+    );
+
+    // A record refused before anything is sent: a model no record names.
+    let bad = SetBy {
+        model: "People",
+        ..by(Some(2), Via::named("api")?)
+    };
+    let (refused, sent) = measure(a.revoke_sessions(T1, 7, &bad)).await;
+    assert_eq!(refused.map_err(|e| e.code()), Err("ZN-A562"));
+    Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check("a refused body", sent)?;
+
+    // The log refuses the record (no audit head): the epoch stays, so the session stays live.
+    let live = a.login(T1, login, PASSWORD, ADDRESS).await?;
+    Admin::connect(t.owner_url())
+        .await?
+        .script("DELETE FROM zn_audit_head WHERE tenant_id = 1")
+        .await?;
+    let refused = a.revoke_sessions(T1, 7, &admin).await;
+    assert_eq!(refused.map_err(|e| e.code()), Err("ZN-A561"));
+    a.authenticate(T1, &live.token).await?;
+    assert_eq!(db.audit_writes(), counted);
     Ok(())
 }

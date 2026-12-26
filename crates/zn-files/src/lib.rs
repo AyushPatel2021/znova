@@ -22,6 +22,7 @@ mod rates;
 pub mod settings;
 pub mod sniff;
 mod spool;
+pub mod steps;
 pub mod store;
 pub mod types;
 mod upload;
@@ -37,6 +38,7 @@ pub use error::FilesError;
 pub use pace::Pace;
 pub use settings::{Settings, StoreKind};
 pub use spool::Spool;
+pub use steps::Steps;
 pub use store::{BlobId, Store};
 pub use upload::{Slot, Spooled, Upload};
 
@@ -64,6 +66,8 @@ pub struct FilesStats {
     pub uploads: FairStats,
     /// The spool, in 1 MiB permits (`ZN_FILES_SPOOL_BYTES`, `ZN_FILES_SPOOL_TENANT_BYTES`).
     pub spool: FairStats,
+    /// The blocking file steps (`ZN_FILES_STORE_STEPS`, `ZN_FILES_STORE_STEPS_PER_TENANT`).
+    pub steps: FairStats,
     /// Uploads whose blob the tenant held already (1 round trip, nothing stored).
     pub hits: u64,
     /// Uploads that stored a new blob (2 round trips and the store write).
@@ -83,6 +87,8 @@ pub struct Files {
     pub(crate) spool: Spool,
     slots: Fair<TenantId>,
     spool_share: Fair<TenantId>,
+    /// The blocking file steps, shared with the store.
+    pub(crate) steps: Steps,
     pub(crate) rates: rates::Rates,
     pub(crate) counters: Counters,
 }
@@ -98,19 +104,24 @@ impl Files {
             return Ok(None);
         };
         settings.consistent()?;
-        let spool = Spool::open(&settings.spool_dir)?;
-        let store = match kind {
-            StoreKind::Local { dir } => match store::Local::open(&dir, spool.dir()) {
-                Ok(local) => Store::Local(local),
-                Err(e) => {
-                    spool.close();
-                    return Err(e);
-                }
-            },
-        };
         let setting = |var: &'static str, e: zn_fair::FairError| FilesError::Setting {
             var,
             reason: e.to_string(),
+        };
+        let steps = Fair::new(settings.store_steps, settings.store_steps_per_tenant)
+            .map_err(|e| setting("ZN_FILES_STORE_STEPS_PER_TENANT", e))?;
+        let steps = Steps::new(steps, Steps::wait_for(settings.store_timeout));
+        let spool = Spool::open(&settings.spool_dir)?;
+        let store = match kind {
+            StoreKind::Local { dir } => {
+                match store::Local::open(&dir, spool.dir(), steps.clone()) {
+                    Ok(local) => Store::Local(local),
+                    Err(e) => {
+                        spool.close();
+                        return Err(e);
+                    }
+                }
+            }
         };
         let slots = Fair::new(settings.uploads, settings.uploads_per_tenant)
             .map_err(|e| setting("ZN_FILES_UPLOADS_PER_TENANT", e))?;
@@ -127,6 +138,7 @@ impl Files {
             spool,
             slots,
             spool_share,
+            steps,
             rates,
             counters: Counters::default(),
         }))
@@ -176,7 +188,7 @@ impl Files {
             slot,
             limit,
             spool,
-            file: tokio::fs::File::from_std(file),
+            file: std::sync::Arc::new(file),
             removal,
             hasher: aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256),
             len: 0,
@@ -190,6 +202,7 @@ impl Files {
         FilesStats {
             uploads: self.slots.stats(),
             spool: self.spool_share.stats(),
+            steps: self.steps.stats(),
             hits: c.hits.load(Ordering::Relaxed),
             misses: c.misses.load(Ordering::Relaxed),
             bytes: c.bytes.load(Ordering::Relaxed),

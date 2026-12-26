@@ -30,10 +30,11 @@ pub const FLAG_TABLE: &str = "zn_flag";
 /// The flag of a dev database.
 pub const DEV: &str = "dev";
 
-const LATEST: &str = "SELECT \"id\", \"phase\", \"plan_sha256\", \"state\" \
+const LATEST: &str = "SELECT \"id\", \"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\" \
      FROM \"zn_schema_release\" ORDER BY \"id\" DESC LIMIT $1::int8";
-const INSERT: &str = "INSERT INTO \"zn_schema_release\" (\"phase\", \"plan_sha256\", \"state\") \
-     VALUES ($1::text, $2::text, $3::jsonb) RETURNING \"id\"";
+const INSERT: &str = "INSERT INTO \"zn_schema_release\" \
+     (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\") \
+     VALUES ($1::text, $2::text, $3::jsonb, true) RETURNING \"id\"";
 const SET_PHASE: &str =
     "UPDATE \"zn_schema_release\" SET \"phase\" = $2::text WHERE \"id\" = $1::int8";
 const HAS_FLAG: &str = "SELECT EXISTS (SELECT 1 FROM \"zn_flag\" WHERE \"name\" = $1::text)";
@@ -80,6 +81,12 @@ pub struct Release {
     pub plan_sha256: String,
     /// The install executor's state, opaque here.
     pub state: serde_json::Value,
+    /// Recorded by a framework whose plans build the unique index of every installed numbered
+    /// field that lacks it (docs/decisions.md 7.17 part 4, #573): `true` for every release this
+    /// crate records, `false` for one an older framework recorded (the column's default, which its
+    /// inserts leave). A column, not a key of `state`, so an older framework still reads the state
+    /// (`install-0008-numbered`).
+    pub numbered_indexes: bool,
 }
 
 /// The ops creating `zn_schema_release` and `zn_flag`, owner only. The install executor's framework
@@ -241,8 +248,8 @@ impl Migrator {
     }
 }
 
-/// A release of its row's `id`, `phase`, `plan_sha256` and `state` (also read beside the relaxed
-/// mark, `relaxed.rs`).
+/// A release of its row's `id`, `phase`, `plan_sha256`, `state` and `numbered_indexes` (also read
+/// beside the relaxed mark, `relaxed.rs`).
 pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
     match row {
         [
@@ -250,12 +257,14 @@ pub(super) fn release_of(row: &[Option<Value>]) -> Result<Release, DbError> {
             Some(Value::Text(phase)),
             Some(Value::Text(sha)),
             Some(Value::Json(state)),
+            Some(Value::Bool(numbered)),
         ] => Ok(Release {
             id: *id,
             phase: ReleasePhase::parse(phase)
                 .ok_or_else(|| DbError::Decode(format!("release phase {phase:?}")))?,
             plan_sha256: sha.clone(),
             state: state.clone(),
+            numbered_indexes: *numbered,
         }),
         _ => Err(DbError::Decode(
             "a release row has another shape".to_owned(),
@@ -278,7 +287,8 @@ impl Migrator {
         due: &super::Due,
     ) -> Result<(Vec<Release>, bool, bool), DbError> {
         let sql = format!(
-            "SELECT \"r\".\"id\", \"r\".\"phase\", \"r\".\"plan_sha256\", \"r\".\"state\", {}, {} \
+            "SELECT \"r\".\"id\", \"r\".\"phase\", \"r\".\"plan_sha256\", \"r\".\"state\", \
+             \"r\".\"numbered_indexes\", {}, {} \
              FROM (SELECT 1) AS \"one\" LEFT JOIN LATERAL ({LATEST}) AS \"r\" ON true \
              ORDER BY \"r\".\"id\" DESC",
             super::instances::holds_lock(2),
@@ -294,7 +304,7 @@ impl Migrator {
         let mut releases = Vec::with_capacity(rows.len());
         for row in rows {
             let Some((release, [Some(Value::Bool(h)), Some(Value::Bool(d))])) =
-                row.split_at_checked(4)
+                row.split_at_checked(5)
             else {
                 return Err(DbError::Decode(
                     "a release row beside the lock has another shape".to_owned(),
@@ -309,6 +319,72 @@ impl Migrator {
         let (held, due) =
             seen.ok_or_else(|| DbError::Decode("no row came back beside the lock".to_owned()))?;
         Ok((releases, held, due))
+    }
+}
+
+// ── which framework recorded a release | docs/decisions.md 7.17 part 4, #573 ──
+
+/// The column [`Release::numbered_indexes`] reads.
+pub const NUMBERED_COLUMN: &str = "numbered_indexes";
+
+/// The op adding [`NUMBERED_COLUMN`] to `zn_schema_release`: `boolean NOT NULL DEFAULT false`, a
+/// constant default, so the add is metadata only (no rewrite) and every release recorded before it
+/// reads as one an older framework recorded. The install executor's framework migration list holds
+/// it (`install-0008-numbered`).
+///
+/// # Errors
+/// Never in practice: the names are fixed and valid.
+pub fn release_numbered_column() -> Result<Vec<DdlOp>, IdentError> {
+    Ok(vec![DdlOp::AddColumn {
+        table: Ident::new(RELEASE_TABLE)?,
+        column: ddl::Column {
+            name: Ident::new(NUMBERED_COLUMN)?,
+            ty: ColumnType::Boolean,
+            not_null: true,
+            default: Some(DefaultExpr::Value(ddl::Literal::Bool(false))),
+        },
+    }])
+}
+
+// ── a release whose numbered builds were refused | docs/decisions.md 7.17 part 4 ──
+
+/// Marks an expanding release as an older framework's: its numbered indexes not built, its plan the
+/// one without those builds. Guarded, so only the expanding release that recorded them changes; a
+/// release already marked with the same hash is only read, so the mark taken again (a run that
+/// stopped right after it) writes nothing and still answers true. One statement: the update, and
+/// the read on the snapshot before it.
+const MARK_OLDER: &str = "WITH \"m\" AS (UPDATE \"zn_schema_release\" SET \"numbered_indexes\" = false, \
+     \"plan_sha256\" = $2::text WHERE \"id\" = $1::int8 AND \"phase\" = 'expanding' \
+     AND \"numbered_indexes\" RETURNING 1) \
+     SELECT EXISTS (SELECT 1 FROM \"m\") OR EXISTS (SELECT 1 FROM \"zn_schema_release\" \
+     WHERE \"id\" = $1::int8 AND \"phase\" = 'expanding' AND NOT \"numbered_indexes\" \
+     AND \"plan_sha256\" = $2::text)";
+
+impl Migrator {
+    /// Records the expanding release `id` as one that does not build its installed numbered fields'
+    /// indexes, with `plan_sha256`, the hash of its plan without them, so the run finishes it and a
+    /// contract plans again to that hash, as for a release an older framework left (the rows of
+    /// one tenant refused a build; docs/decisions.md 7.17 part 4). Returns whether the release is
+    /// so marked: true when this call marked it, and also when it already was with this same hash
+    /// (nothing is written then, so the mark is idempotent); false, with nothing changed, when `id`
+    /// is no expanding release or one already marked with another hash. One statement.
+    ///
+    /// # Errors
+    /// `ZN-S321`; `ZN-S322` when the answer is not one boolean.
+    pub async fn mark_release_older(&self, id: i64, plan_sha256: &str) -> Result<bool, DbError> {
+        let params = vec![Value::Int(id), Value::Text(plan_sha256.to_owned())];
+        let rows = run(&self.client, &stmt(MARK_OLDER, params)).await?;
+        match rows.as_slice() {
+            [row] => match row.as_slice() {
+                [Some(Value::Bool(marked))] => Ok(*marked),
+                _ => Err(DbError::Decode(
+                    "the release mark answered another shape".to_owned(),
+                )),
+            },
+            _ => Err(DbError::Decode(
+                "the release mark answered another shape".to_owned(),
+            )),
+        }
     }
 }
 

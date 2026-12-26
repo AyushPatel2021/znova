@@ -6,8 +6,8 @@
 //!    the writer refuses a body that is not printable ASCII JSON of the record's shape (`ZA562`);
 //! 2. the application role cannot insert, update or delete a record, write the head or reach a
 //!    partition (`42501`); it reads only its own tenant's records;
-//! 3. 100 appends of one tenant at once give `seq` 1 to 100 with no gap or fork, and verification
-//!    holds while appends run beside it;
+//! 3. 100 appends of one tenant, ten at once, give `seq` 1 to 100 with no gap or fork, and
+//!    verification holds while appends run beside it; no caller waits for a connection (#750);
 //! 4. verification finds an edited body, an edited column, an edited `prev_hash`, a removed row, a
 //!    reordered pair, a forged body whose hash was recomputed, a row past the head, an edited head
 //!    and a record from the future, each at the right `seq` and with its code, also across pages;
@@ -18,7 +18,9 @@
 //! 7. the migration copies every released hold into its tenant's chain, characters past ASCII
 //!    escaped, and makes every tenant's head; a second head run changes nothing;
 //! 8. an append rides its action's wave (one statement more, no round trip more) and a
-//!    verification of one page and of three pages sends a pinned count.
+//!    verification of one page and of three pages sends a pinned count;
+//! 9. a record counts in `Db::audit_writes` once its transaction committed, never rolled back,
+//!    dropped or failed (#618).
 //!
 //! Each test makes its own audit role, named after its database (roles are cluster-wide), and drops
 //! it at the end.
@@ -124,15 +126,7 @@ impl Log {
 
     /// One action's wave: the record pushed last, committed. Answers its `seq`.
     async fn append(&self, tenant: TenantId, body: &Body) -> Result<i64> {
-        let tx = self.t.db().begin(tenant).await?;
-        let mut wave = Wave::new();
-        let at = wave.push(Item::Fixed(audit::append(
-            tenant,
-            body,
-            BodyLimit::default(),
-        )?));
-        let answers = tx.finish(wave, End::Commit).await?;
-        Ok(audit::appended(answers.get(at))?)
+        append_on(self.t.db(), tenant, body).await
     }
 
     async fn appends(&self, tenant: TenantId, n: u32) -> Result {
@@ -152,15 +146,7 @@ impl Log {
         page: VerifyPage,
         anchor: Option<&Anchor>,
     ) -> Result<Verified> {
-        Ok(audit::verify(
-            self.t.db(),
-            tenant,
-            page,
-            VerifyStatement::default(),
-            audit::KEEP.from_vars(|_| None)?,
-            anchor,
-        )
-        .await?)
+        verify_on(self.t.db(), tenant, page, anchor).await
     }
 
     /// The owner's own connection (a superuser: row-level security does not apply), for the
@@ -387,23 +373,46 @@ async fn the_application_role_cannot_write_the_log_or_reach_a_partition() -> Res
 #[tokio::test]
 async fn a_hundred_appends_at_once_number_without_a_gap() -> Result {
     with_log("", async |log| {
+        // A pool of its own whose tenant share holds every caller at once: a round of `AT_ONCE`
+        // appends and the verification beside them. No caller waits for a connection, so the
+        // outcome never depends on the pool's wait (1 s) and a slow runner (#750); the lane's
+        // counters prove it below. The wait is not gone: it moved onto the row lock, the appends of
+        // a round queueing on the tenant's `zn_audit_head` row (`FOR UPDATE`), each bounded by the
+        // writers' `lock_timeout` (`WRITE_LOCK`, 2 s); four at once keep that queue short.
+        const AT_ONCE: usize = 4;
+        let mut config = zn_sql::DbConfig::requests(log.t.app_url());
+        config.readers = 1;
+        config.scanners = 0;
+        config.writers = AT_ONCE + 2;
+        config.waits.per_tenant = AT_ONCE + 1;
+        let db = zn_sql::Db::connect(&config).await?;
         let body = record("ops")?;
-        let appends = (0..100).map(|_| log.append(ONE, &body));
+        let appends = async {
+            let mut seqs = Vec::with_capacity(100);
+            for _ in 0..100 / AT_ONCE {
+                seqs.extend(join_all((0..AT_ONCE).map(|_| append_on(&db, ONE, &body))).await?);
+            }
+            Ok::<Vec<i64>, Box<dyn Error>>(seqs)
+        };
         let verify = async {
             // Verifications beside the appends see a consistent snapshot: never a false break.
             for _ in 0..5 {
-                let v = log.verify_paged(ONE, VerifyPage::new(100)?, None).await?;
+                let v = verify_on(&db, ONE, VerifyPage::new(100)?, None).await?;
                 assert_eq!(v.broken, None, "{v:?}");
                 tokio::task::yield_now().await;
             }
             Ok::<(), Box<dyn Error>>(())
         };
-        let (seqs, verified) = tokio::join!(join_all(appends), verify);
+        let (seqs, verified) = tokio::join!(appends, verify);
         verified?;
         let mut seqs = seqs?;
         seqs.sort_unstable();
         assert_eq!(seqs, (1..=100).collect::<Vec<i64>>());
         assert_holds(&log.verify(ONE, None).await?, 100, 100);
+        // Every lease found a connection of its tenant's share at once: none waited, none was
+        // refused.
+        let write = db.lanes().write;
+        assert_eq!((write.waits, write.busy), (0, 0), "{write:?}");
         Ok(())
     })
     .await
@@ -1033,9 +1042,10 @@ async fn exists(log: &Log, name: &str) -> Result<bool> {
 
 /// The drop records of a month send a pinned count (rule 17): per page of tenants the ids and their
 /// last records, two round trips with four statements a tenant, and the appends, a third with four
-/// a tenant, only when a tenant of the page has records there. Paged by 2 over three tenants, the
-/// second page holding one without records; a second run finds every record written and sends no
-/// append (docs/decisions.md 7.7 "Drop records").
+/// a tenant, only when a tenant of the page has records there. The last-record read is prepared
+/// once per run, in the first page's round trip, whatever the pages and tenants. Paged by 2 over
+/// three tenants, the second page holding one without records; a second run finds every record
+/// written and sends no append (docs/decisions.md 7.7 "Drop records").
 #[tokio::test]
 async fn drop_records_send_a_pinned_count_per_page() -> Result {
     with_log("", async |log| {
@@ -1065,6 +1075,7 @@ async fn drop_records_send_a_pinned_count_per_page() -> Result {
             round_trips: 3 + 2,
         }
         .check("drop records, two pages of 2", sent)?;
+        assert_eq!(sent.prepares, 1, "one prepare for two pages of tenants");
         assert_eq!(
             (drop_records(log, ONE).await?, drop_records(log, TWO).await?),
             (1, 1)
@@ -1079,6 +1090,7 @@ async fn drop_records_send_a_pinned_count_per_page() -> Result {
             round_trips: 2 + 2,
         }
         .check("drop records again, two pages of 2", sent)?;
+        assert_eq!(sent.prepares, 1, "one prepare for two pages of tenants");
         // A full last page is followed by an empty one that ends the walk.
         let (written, sent) = measure(m.audit_drop_records(&partition, old.plus(1), 3)).await;
         assert_eq!(written?, 0);
@@ -1087,6 +1099,10 @@ async fn drop_records_send_a_pinned_count_per_page() -> Result {
             round_trips: 2 + 1,
         }
         .check("drop records again, one full page of 3", sent)?;
+        assert_eq!(
+            sent.prepares, 1,
+            "one prepare for one page and the empty one"
+        );
         // The month is still there: the chains hold with their drop records at the end.
         assert_holds(&log.verify(ONE, None).await?, 3, 3);
         assert_holds(&log.verify(TWO, None).await?, 2, 2);
@@ -1270,4 +1286,564 @@ async fn only_the_owner_writes_a_drop_record_and_its_before_binds() -> Result {
         Ok(())
     })
     .await
+}
+
+// ── A failed last-record read | #538 review ──
+
+/// A last-record read that fails (another session holds another month of the log, which the read's
+/// check for an earlier drop record must also read, past the run's lock wait) fails the drop after
+/// the read was prepared: it answers an error, writes no drop record, and leaves the migrator's
+/// connection idle, outside any transaction, so the tenant setting each read set locally to its
+/// transaction is gone with it. Once the month is free, a rerun on the same connection writes every
+/// tenant's record.
+#[tokio::test]
+async fn a_failed_last_record_read_writes_nothing_and_leaves_the_session_clean() -> Result {
+    with_log("", async |log| {
+        let now = Month::now();
+        let old = now.minus(2);
+        log.owner
+            .script(&audit::TABLE.partition(old, &app_role()?)?.unit())
+            .await?;
+        log.owner
+            .script("INSERT INTO zn_tenant (name) VALUES ('three')")
+            .await?;
+        let app = "zn_t_drop_read_fails";
+        // The test database's connection string is key=value pairs.
+        let url = format!("{} application_name={app}", log.t.owner_url());
+        // The run's lock wait, 300 ms, set by `lock`.
+        let m = Migrator::connect(&url, 300).await?;
+        m.lock().await?;
+        m.audit_heads(&[TenantId(3)]).await?;
+        for tenant in [ONE, TWO, TenantId(3)] {
+            log.appends(tenant, 1).await?;
+            backdate(log, tenant, 1, old).await?;
+        }
+        let name = audit::TABLE.partition_name(old);
+        let partition = zn_sql::Ident::new(&name)?;
+        let current = audit::TABLE.partition_name(now);
+        assert!(exists(log, &current).await?, "{current}");
+        let holder = log.superuser().await?;
+        holder
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE {current} IN ACCESS EXCLUSIVE MODE"
+            ))
+            .await?;
+
+        let (failed, sent) = measure(m.audit_drop_records(&partition, old.plus(1), 3)).await;
+        assert!(failed.is_err(), "{failed:?}");
+        // The ids with the prepare, every tenant's four statements (the reads were sent, so the
+        // prepare was not what failed), then the `ROLLBACK` that ends whatever the failure left.
+        Budget {
+            statements: 1 + 3 * 4 + 1,
+            round_trips: 3,
+        }
+        .check("a failed page of reads", sent)?;
+        assert_eq!(sent.prepares, 1);
+        holder.batch_execute("ROLLBACK").await?;
+        for tenant in [ONE, TWO, TenantId(3)] {
+            assert_eq!(drop_records(log, tenant).await?, 0, "{tenant:?}");
+        }
+        let su = log.superuser().await?;
+        let session = su
+            .query_one(
+                "SELECT state, backend_xid IS NULL FROM pg_stat_activity \
+                 WHERE application_name = $1",
+                &[&app],
+            )
+            .await?;
+        let (state, no_xid): (String, bool) = (session.get(0), session.get(1));
+        assert_eq!(
+            state, "idle",
+            "the migrator is left outside any transaction"
+        );
+        assert!(no_xid, "and holds no transaction id");
+
+        assert_eq!(m.audit_drop_records(&partition, old.plus(1), 3).await?, 3);
+        for tenant in [ONE, TWO, TenantId(3)] {
+            assert_eq!(drop_records(log, tenant).await?, 1, "{tenant:?}");
+        }
+        m.unlock().await?;
+        Ok(())
+    })
+    .await
+}
+
+// ── The read model (docs/decisions.md 7.7 "Reading") ──
+
+/// A record of `kind` by `actor` about `subject`, with `detail` `{"n": n}`, through `api`.
+fn made(kind: Kind, actor: Option<i64>, subject: Option<&str>, n: i64) -> Result<Body> {
+    let mut detail = serde_json::Map::new();
+    detail.insert("n".to_owned(), serde_json::Value::from(n));
+    Ok(Body::new(kind, actor, Via::named("api")?, subject, detail)?)
+}
+
+/// Tenant 1: twelve records, every third a `user.roles` by user 3 about `users:user/9`, the rest
+/// `user.disable` by user 4 with no subject (`n` is the `seq`); tenant 2: two records.
+async fn seeded(log: &Log) -> Result {
+    for n in 1..=12 {
+        let body = if n % 3 == 0 {
+            made(Kind::UserRoles, Some(3), Some("users:user/9"), n)?
+        } else {
+            made(Kind::UserDisable, Some(4), None, n)?
+        };
+        log.append(ONE, &body).await?;
+    }
+    for n in 1..=2 {
+        log.append(
+            TWO,
+            &made(Kind::UserRoles, Some(3), Some("users:user/9"), n)?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Every record `filter` matches, paged by `limit`: their `seq`s in the order read, and the pages.
+async fn walk_pages(
+    db: &zn_sql::Db,
+    tenant: TenantId,
+    filter: &audit::Filter,
+    limit: u32,
+) -> Result<(Vec<i64>, usize)> {
+    let mut seqs = Vec::new();
+    let mut after = None;
+    let mut pages = 0;
+    loop {
+        let page = db.audit_page(tenant, filter, after, limit, None).await?;
+        pages += 1;
+        seqs.extend(page.records.iter().map(|r| r.seq));
+        if !page.more {
+            return Ok((seqs, pages));
+        }
+        after = Some(page.records.last().ok_or("more without a record")?.after);
+        if pages > 100 {
+            return Err("the pages did not end".into());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_read_pages_newest_first_through_every_record_of_its_tenant_only() -> Result {
+    with_log("", async |log| {
+        seeded(log).await?;
+        let db = log.t.db();
+        let all = audit::Filter::default();
+        let (seqs, pages) = walk_pages(db, ONE, &all, 5).await?;
+        assert_eq!(seqs, (1..=12).rev().collect::<Vec<_>>());
+        assert_eq!(pages, 3);
+        // An exact page has nothing after it.
+        let (seqs, pages) = walk_pages(db, ONE, &all, 12).await?;
+        assert_eq!((seqs.len(), pages), (12, 1));
+        let (seqs, _) = walk_pages(db, TWO, &all, 5).await?;
+        assert_eq!(seqs, vec![2, 1]);
+        // A record's columns and detail.
+        let page = db.audit_page(ONE, &all, None, 1, None).await?;
+        let r = page.records.first().ok_or("no record")?;
+        assert_eq!(
+            (
+                r.seq,
+                r.kind.as_str(),
+                r.actor,
+                r.via.as_str(),
+                r.subject.as_deref()
+            ),
+            (12, "user.roles", Some(3), "api", Some("users:user/9"))
+        );
+        assert_eq!(r.detail, Some(serde_json::json!({"n": 12})));
+        assert!(r.at.ends_with('Z'), "{}", r.at);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn each_filter_narrows_the_read_and_its_count() -> Result {
+    with_log("", async |log| {
+        seeded(log).await?;
+        let db = log.t.db();
+        let roles = audit::Filter {
+            kind: Some(Kind::UserRoles),
+            ..audit::Filter::default()
+        };
+        let (seqs, _) = walk_pages(db, ONE, &roles, 2).await?;
+        assert_eq!(seqs, vec![12, 9, 6, 3]);
+        let by4 = audit::Filter {
+            actor: Some(4),
+            ..audit::Filter::default()
+        };
+        assert_eq!(walk_pages(db, ONE, &by4, 100).await?.0.len(), 8);
+        let about = audit::Filter {
+            subject: Some("users:user/9".to_owned()),
+            actor: Some(3),
+            ..audit::Filter::default()
+        };
+        assert_eq!(walk_pages(db, ONE, &about, 3).await?.0, vec![12, 9, 6, 3]);
+        let nobody = audit::Filter {
+            actor: Some(99),
+            ..audit::Filter::default()
+        };
+        let empty = db.audit_page(ONE, &nobody, None, 5, Some(10)).await?;
+        assert!(empty.records.is_empty() && !empty.more);
+        assert_eq!(empty.count.map(|c| (c.n, c.capped)), Some((0, false)));
+        // The time range: from the sixth record's time on, before the tenth's.
+        let page = db
+            .audit_page(ONE, &audit::Filter::default(), None, 12, None)
+            .await?;
+        let at = |seq: i64| {
+            page.records
+                .iter()
+                .find(|r| r.seq == seq)
+                .map(|r| r.at.clone())
+                .ok_or("no such record")
+        };
+        let range = audit::Filter {
+            from: Some(at(6)?),
+            to: Some(at(10)?),
+            ..audit::Filter::default()
+        };
+        assert_eq!(walk_pages(db, ONE, &range, 2).await?.0, vec![9, 8, 7, 6]);
+        // Counts: capped one past the cap, or exact.
+        let counted = db.audit_page(ONE, &roles, None, 1, Some(3)).await?;
+        assert_eq!(counted.count.map(|c| (c.n, c.capped)), Some((3, true)));
+        let c = db.audit_count(ONE, &roles, Some(4)).await?;
+        assert_eq!((c.n, c.capped), (4, false));
+        let c = db.audit_count(ONE, &audit::Filter::default(), None).await?;
+        assert_eq!((c.n, c.capped), (12, false));
+        let c = db
+            .audit_count(TWO, &audit::Filter::default(), Some(1))
+            .await?;
+        assert_eq!((c.n, c.capped), (1, true));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_page_and_a_count_are_one_statement_each() -> Result {
+    with_log("", async |log| {
+        seeded(log).await?;
+        let db = log.t.db();
+        let filter = audit::Filter {
+            kind: Some(Kind::UserDisable),
+            actor: Some(4),
+            ..audit::Filter::default()
+        };
+        let first = db.audit_page(ONE, &filter, None, 3, Some(100)).await?;
+        let after = first.records.last().map(|r| r.after);
+        let (page, sent) = measure(db.audit_page(ONE, &filter, after, 3, Some(100))).await;
+        assert_eq!(page?.records.len(), 3);
+        Budget {
+            statements: 1,
+            round_trips: 1,
+        }
+        .check("an audit page after a cursor, with its count", sent)?;
+        let (count, sent) = measure(db.audit_count(ONE, &filter, None)).await;
+        assert_eq!(count?.n, 8);
+        Budget {
+            statements: 1,
+            round_trips: 1,
+        }
+        .check("an exact audit count", sent)?;
+        // A bound out of range sends nothing.
+        let (refused, sent) = measure(db.audit_page(ONE, &filter, None, 0, None)).await;
+        assert_eq!(refused.err().map(|e| e.code()), Some("ZN-S390"));
+        Budget {
+            statements: 0,
+            round_trips: 0,
+        }
+        .check("a refused audit page", sent)?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_page_ends_where_its_bytes_pass_the_answer_budget() -> Result {
+    with_log("", async |log| {
+        // Ten records of about 10 KB each against the smallest answer budget (64 KiB).
+        for n in 1..=10 {
+            let mut detail = serde_json::Map::new();
+            detail.insert(
+                "pad".to_owned(),
+                serde_json::Value::from("p".repeat(10_000)),
+            );
+            detail.insert("n".to_owned(), serde_json::Value::from(n));
+            let body = Body::new(Kind::UserCreate, Some(2), Via::named("api")?, None, detail)?;
+            log.append(ONE, &body).await?;
+        }
+        let mut config = zn_sql::DbConfig::new(log.t.app_url().to_owned());
+        config.readers = 1;
+        config.writers = 1;
+        config.answer_bytes = zn_sql::db::MIN_ANSWER_BYTES;
+        let small = zn_sql::Db::connect(&config).await?;
+        let page = small
+            .audit_page(ONE, &audit::Filter::default(), None, 10, None)
+            .await?;
+        assert!(page.more, "ten records of 10 KB do not fit 64 KiB");
+        assert!(
+            (1..10).contains(&page.records.len()),
+            "{} records",
+            page.records.len()
+        );
+        let (seqs, pages) = walk_pages(&small, ONE, &audit::Filter::default(), 10).await?;
+        assert_eq!(seqs, (1..=10).rev().collect::<Vec<_>>());
+        assert!(pages > 1);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_damaged_body_reads_as_no_detail_and_the_page_still_answers() -> Result {
+    with_log("", async |log| {
+        seeded(log).await?;
+        let su = log.superuser().await?;
+        su.batch_execute(
+            "UPDATE zn_audit SET body = convert_to('{\"broken', 'UTF8') WHERE tenant_id = 1 \
+             AND seq = 12; UPDATE zn_audit SET body = decode('7b00', 'hex') WHERE tenant_id = 1 \
+             AND seq = 11; UPDATE zn_audit SET body = decode('7be9', 'hex') WHERE tenant_id = 1 \
+             AND seq = 10",
+        )
+        .await?;
+        let page = log
+            .t
+            .db()
+            .audit_page(ONE, &audit::Filter::default(), None, 4, None)
+            .await?;
+        let details: Vec<_> = page.records.iter().map(|r| r.detail.clone()).collect();
+        assert_eq!(
+            details,
+            vec![None, None, None, Some(serde_json::json!({"n": 9}))]
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Polls `f` once: a read has then taken its lease and sent its statement, and waits for the answer
+/// (the driver's connection task has not run yet).
+async fn poll_once<F: std::future::Future + Unpin>(f: &mut F) -> std::task::Poll<F::Output> {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *f).poll(cx))).await
+}
+
+#[tokio::test]
+async fn a_page_and_a_count_run_on_the_scanners_and_a_page_holds_answer_memory() -> Result {
+    with_log("", async |log| {
+        seeded(log).await?;
+        let db = log.t.db();
+        let all = audit::Filter::default();
+        let nobody = audit::Filter {
+            actor: Some(99),
+            ..audit::Filter::default()
+        };
+        // In flight, a page and an exact count each hold a scanner under the tenant's share and
+        // nothing on the point readers, which other tenants' form reads share.
+        let mut page = Box::pin(db.audit_page(ONE, &all, None, 5, Some(100)));
+        assert_eq!(until_leased(&mut page, db).await, (1, 0));
+        let page = page.await?;
+        let mut count = Box::pin(db.audit_count(ONE, &nobody, None));
+        assert_eq!(until_leased(&mut count, db).await, (1, 0));
+        assert_eq!(count.await?.n, 0);
+        // Dropped in flight (a request past its deadline), the read gives its scanner back.
+        let mut dropped = Box::pin(db.audit_count(ONE, &all, None));
+        assert_eq!(until_leased(&mut dropped, db).await, (1, 0));
+        drop(dropped);
+        assert_eq!(db.lanes().range.in_use, 0);
+        // The page holds answer memory until it is dropped, and counted its JSON.
+        assert_eq!(page.records.len(), 5);
+        assert!(page.memory.bytes() > 0);
+        assert!(db.answers().in_use > 0);
+        assert!(page.bytes > 128 + 5 * 64, "{}", page.bytes);
+        drop(page);
+        assert_eq!(db.answers().in_use, 0);
+        Ok(())
+    })
+    .await
+}
+
+/// Polls `f`, pending each time, until a scanner is leased to it or 500 polls a millisecond apart
+/// have passed, and gives the range and point lanes in use then: a cold scanner may still be
+/// connecting after the first poll.
+async fn until_leased<F: std::future::Future + Unpin>(
+    f: &mut F,
+    db: &zn_sql::Db,
+) -> (usize, usize) {
+    for _ in 0..500 {
+        assert!(poll_once(f).await.is_pending());
+        if db.lanes().range.in_use == 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let lanes = db.lanes();
+    (lanes.range.in_use, lanes.point.in_use)
+}
+
+// ── The plans of the audit read | #594 ──
+
+/// A page with its capped count counts once, never once per row of the page: the count's
+/// aggregate runs one loop (measured on a million records: a count run per row took 379 ms, the
+/// count run once 6.4 ms).
+#[tokio::test]
+async fn a_page_with_its_count_counts_once_not_once_per_row() -> Result {
+    with_log("", async |log| {
+        seeded(log).await?;
+        let st =
+            audit::page_statement(ONE, &audit::Filter::default(), None, 11, 1 << 20, Some(100));
+        let plan = common::executed_plan(log.t.app_url(), None, &st).await?;
+        let shown = plan.join("\n");
+        let loops: Vec<u64> = plan
+            .iter()
+            .filter(|l| {
+                l.trim_start()
+                    .trim_start_matches("->")
+                    .trim_start()
+                    .starts_with("Aggregate")
+            })
+            .filter_map(|l| l.split("loops=").nth(1))
+            .filter_map(|l| l.trim_end_matches(')').parse().ok())
+            .collect();
+        assert!(!loops.is_empty(), "no count in the plan:\n{shown}");
+        assert!(loops.iter().all(|n| *n == 1), "{loops:?}\n{shown}");
+        // The answer is the same: twelve records, the count beside each row.
+        let page = log
+            .t
+            .db()
+            .audit_page(ONE, &audit::Filter::default(), None, 10, Some(100))
+            .await?;
+        assert_eq!(page.count.map(|c| (c.n, c.capped)), Some((12, false)));
+        Ok(())
+    })
+    .await
+}
+
+// ── Records counted once committed | #618 ──
+
+/// `Db::audit_writes` (`zn_audit_writes_total{kind}`) counts a record once its transaction
+/// committed: in one wave with its `COMMIT`, or sent with `Tx::send` and committed by
+/// `Tx::commit` or `Tx::finish`. A record rolled back (`Tx::rollback`, `End::Rollback`, a dropped
+/// transaction), in a failed wave, or in a transaction a later wave failed never counts.
+#[tokio::test]
+async fn a_record_counts_once_its_transaction_commits() -> Result {
+    with_log("", async |log| {
+        let db = log.t.db();
+        let body = record("ops")?;
+        let one = |tenant: TenantId| -> Result<Wave<'static>> {
+            let mut wave = Wave::new();
+            wave.push(Item::Fixed(audit::append(
+                tenant,
+                &body,
+                BodyLimit::default(),
+            )?));
+            Ok(wave)
+        };
+        let count = || db.audit_writes().get(Kind::SessionRevoke);
+        let opening = zn_sql::Opening::default;
+        assert_eq!(count(), 0);
+
+        db.write(ONE, opening(), one(ONE)?, End::Commit).await?;
+        assert_eq!(count(), 1, "one wave with its COMMIT");
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        tx.send(one(ONE)?).await?;
+        assert_eq!(count(), 1, "nothing before the COMMIT");
+        tx.commit().await?;
+        assert_eq!(count(), 3, "sent, then Tx::commit");
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        tx.finish(one(ONE)?, End::Commit).await?;
+        assert_eq!(count(), 5, "sent, then Tx::finish with one more");
+
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        tx.rollback().await?;
+        db.write(ONE, opening(), one(ONE)?, End::Rollback).await?;
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        tx.finish(Wave::new(), End::Rollback).await?;
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        drop(tx);
+        assert_eq!(count(), 5, "rolled back or dropped");
+
+        // A later wave fails (a table that does not exist): the transaction is aborted and its
+        // kept record never counts, whichever way it ends.
+        let missing = || -> Result<Wave<'static>> {
+            let t = id("zn_no_such_table");
+            let mut wave = Wave::new();
+            wave.push(Item::Select(zn_sql::query::Select {
+                tenant: ONE,
+                from: zn_sql::query::TableRef {
+                    table: t.clone(),
+                    alias: t.clone(),
+                },
+                columns: vec![zn_sql::query::Col {
+                    alias: t,
+                    column: id("seq"),
+                }],
+                filter: zn_sql::query::Cond::True,
+                order: Vec::new(),
+                limit: Some(1),
+                offset: None,
+            }));
+            Ok(wave)
+        };
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        assert!(tx.send(missing()?).await.is_err());
+        assert!(tx.commit().await.is_err());
+        let (tx, _) = db.open(ONE, opening(), one(ONE)?).await?;
+        assert!(tx.finish(missing()?, End::Commit).await.is_err());
+        // A failed wave of its own: tenant 2 without its head refuses the append.
+        log.superuser()
+            .await?
+            .execute("DELETE FROM zn_audit_head WHERE tenant_id = 2", &[])
+            .await?;
+        assert!(
+            db.write(TWO, opening(), one(TWO)?, End::Commit)
+                .await
+                .is_err()
+        );
+        assert_eq!(count(), 5, "failed");
+        assert_eq!(
+            db.audit_writes().iter().map(|(_, n)| n).sum::<u64>(),
+            5,
+            "no other kind"
+        );
+        let n: i64 = log
+            .superuser()
+            .await?
+            .query_one("SELECT count(*) FROM zn_audit", &[])
+            .await?
+            .get(0);
+        assert_eq!(n, 5, "the counts are the committed rows");
+        Ok(())
+    })
+    .await
+}
+
+/// One action's wave on `db`, the record pushed last, committed. Answers its
+/// `seq`.
+async fn append_on(db: &zn_sql::Db, tenant: TenantId, body: &Body) -> Result<i64> {
+    let tx = db.begin(tenant).await?;
+    let mut wave = Wave::new();
+    let at = wave.push(Item::Fixed(audit::append(
+        tenant,
+        body,
+        BodyLimit::default(),
+    )?));
+    let answers = tx.finish(wave, End::Commit).await?;
+    Ok(audit::appended(answers.get(at))?)
+}
+
+/// The chains of `tenant` verified on `db` in pages of `page`, through `anchor` when given.
+async fn verify_on(
+    db: &zn_sql::Db,
+    tenant: TenantId,
+    page: VerifyPage,
+    anchor: Option<&Anchor>,
+) -> Result<Verified> {
+    Ok(audit::verify(
+        db,
+        tenant,
+        page,
+        VerifyStatement::default(),
+        audit::KEEP.from_vars(|_| None)?,
+        anchor,
+    )
+    .await?)
 }

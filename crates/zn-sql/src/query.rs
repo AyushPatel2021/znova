@@ -287,6 +287,15 @@ pub struct Read {
     /// as branches (`Keyset`); `None` on a first page and wherever the keyset sits in the filter.
     /// Boxed: most reads have none, and a [`Read`] travels inside a write wave's items.
     pub keyset: Option<Box<Keyset>>,
+    /// The conditions of an `OR` among `root.filter`'s conjuncts, each served in the page's order by
+    /// an index of its own (`docs/decisions.md` section 5 "Indexes for declared paths", *One branch
+    /// per rule*): two or more, on a page cut first without an offset and ordered last by `id`, the
+    /// page reads one ordered, limited branch per arm, `root.filter` with that `OR` replaced by the
+    /// arm, and keeps the first rows of their union once each. The renderer finds the `OR` itself and
+    /// reads the filter whole when it holds none whose conditions are exactly these, in order, so a
+    /// branch never reads a row the filter would not. Empty (or one) reads the filter whole, as does
+    /// the count.
+    pub arms: Vec<Cond>,
 }
 
 /// `LEFT JOIN <from> ON <from>.tenant_id = $1 AND <from>.tenant_id = <parent>.tenant_id AND
@@ -851,4 +860,70 @@ pub struct FileJoin {
     pub file: Ident,
     /// The alias of its blob row.
     pub blob: Ident,
+}
+
+// ── Counter bumps (docs/decisions.md 7.7 "Ending sessions") ──
+
+/// Raises an `int8` counter column of the rows of `from` whose `key` column is in `keys`, in SQL,
+/// under each row's lock: `UPDATE <table> AS <alias> SET <column> = GREATEST(<alias>.<column> + 1,
+/// $floor::int8), <set>... WHERE <alias>.tenant_id = $1 AND <alias>.<key> = ANY($keys::int8[])`.
+/// The new value is above every value a committed write left, read or not, so it is never one the
+/// column held before. No read comes first, so it joins a wave as one statement. A user's auth
+/// epoch moved when the user is disabled (every session of the user ends) is the use. Answers the
+/// rows changed. An `int8` overflow (`22003`) would fail the statement, and with it the wave; with a
+/// floor in microseconds since the epoch the column stays below 2^63 for about 290,000 years.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bump {
+    pub tenant: TenantId,
+    pub from: TableRef,
+    /// The counter column (`int8`).
+    pub column: Ident,
+    /// The least new value (the current time in microseconds for an epoch).
+    pub floor: i64,
+    /// More columns set to fixed values in the same statement (an `updated_at`).
+    pub set: Vec<(Ident, Value)>,
+    /// The column the rows are picked by, and its values (one array parameter whatever their
+    /// number).
+    pub key: Ident,
+    pub keys: Vec<i64>,
+}
+
+// ── What a delete reaches (docs/decisions.md 2.2 "On the write path, as built") ──
+
+/// The rows a delete of `roots` reaches over `edges`, each once, read by one statement: a CTE per
+/// tag, each joined on the tags it is reached from, when no tag reaches itself, else `WITH
+/// RECURSIVE` with `UNION` (`render::declare_reach`); a row reached twice (a diamond) comes once
+/// and a cycle in the data ends. Answers `(tag, id)` rows: the roots under [`Reach::ROOT`] and every
+/// row an edge reached under that edge's `tag`. An edge whose `tag` is some edge's `from` is followed on
+/// (a cascade); one whose `tag` no edge leaves from is read one level deep (an emptied reference).
+/// Every table is read with its tenant filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reach {
+    pub tenant: TenantId,
+    pub roots: Vec<i64>,
+    pub edges: Vec<ReachEdge>,
+    /// The roots' table, whose rows `roots` the walk's lock takes `FOR UPDATE` by `id`, with the
+    /// rows below them it reaches (`render::lock_reach`, #741).
+    pub root: Ident,
+    /// More tags the walk's lock takes besides the roots and every tag an edge leaves from: the
+    /// rows of a tag another transaction can still attach a row to that the delete removes
+    /// unwalked (a deleted model a `ref_many` link targets, whose link rows the database's cascade
+    /// removes). Each is an edge's `tag` (`render::lock_reach`, #741).
+    pub locked: Vec<i64>,
+}
+
+impl Reach {
+    /// The tag of the roots.
+    pub const ROOT: i64 = 0;
+}
+
+/// One edge of a [`Reach`]: the rows of `table` whose `column` holds the id of a row found under
+/// tag `from`, answered as their `pick` column under tag `tag`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReachEdge {
+    pub from: i64,
+    pub table: Ident,
+    pub column: Ident,
+    pub pick: Ident,
+    pub tag: i64,
 }

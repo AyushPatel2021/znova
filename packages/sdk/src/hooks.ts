@@ -3,7 +3,7 @@
 // run, so they touch nothing it could change: every URL they compare against is a string computed
 // before module code runs (`ImportScope`), they work on strings with the frozen intrinsics only, resolve
 // a relative specifier with the `URL` and hash with the SHA-256 captured at load (`primordials.ts`), and
-// the globals they could reach are frozen too (`load.ts` `sealGlobals`).
+// the globals they could reach are frozen too (`seal.ts` `sealGlobals`).
 //
 // They fail closed on the importing module: a file of the module folder may import only `@znova/sdk`,
 // its libraries and `.ts` files of the folder that are not tests; the SDK's own sources and the

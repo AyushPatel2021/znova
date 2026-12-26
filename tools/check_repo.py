@@ -9,14 +9,19 @@
 Standard library only. Reads file contents from the git index, so it checks what is being committed.
 """
 
+import ast
+import datetime
 import functools
 import json
+import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 
 CODE = re.compile(r"\bZN-[A-Z]\d{3}\b")
@@ -42,10 +47,13 @@ UNSAFE_CRATE_LINTS = {"rust": {"unsafe_code": "deny"}, "clippy": {"undocumented_
 EGRESS_DIR = "crates/zn-egress/"
 # Test-only switches of zn-sql: the owner-side `admin` module and the round-trip `meter`; of zn-install: the
 # scripted page clock `test-clock`, which can turn the recompute page budget off (decisions 5 "Page budget";
-# only zn-install's own dev-dependency on itself sets it). Only zn-testkit turns them on in a normal
-# dependency, and zn-testkit itself is only ever a dev-dependency, so no build of a server, CLI or job runner
-# carries any of them.
-TEST_ONLY_FEATURES = {"zn-sql": {"admin", "meter"}, "zn-install": {"test-clock"}}
+# only zn-install's own dev-dependency on itself sets it); of zn-jobs: `test-pass`, the one-visit
+# `Worker::pass` that runs a tenant's jobs without the host's admission check (decisions 2.3); of zn-server:
+# `test-clock`, the hand-moved clock of the write allowances (decisions 8 "Writes per principal"). Only
+# zn-testkit turns them on in a normal dependency, and zn-testkit itself is only ever a dev-dependency, so no
+# build of a server, CLI or job runner carries any of them.
+TEST_ONLY_FEATURES = {"zn-sql": {"admin", "meter"}, "zn-install": {"test-clock"}, "zn-jobs": {"test-pass"},
+                      "zn-server": {"test-clock"}}
 TESTKIT = "zn-testkit"
 EGRESS_CODE = re.compile(r"\bTcpStream\s*::\s*connect\w*|\blookup_host\b|\bto_socket_addrs\b|\bTcpSocket\b"
                          r"|\bUdpSocket\b|\bhyper_util\s*::\s*client\b|\bhyper\s*::\s*client\b|\breqwest\b")
@@ -256,6 +264,10 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
     # so `read` gives it exactly as before.
     INDEX_TEXT[cwd] = {p: t for p, t in read_many(files, cwd).items() if t and "\ufffd" not in t}
     try:
+        # The checks below parse the manifests: a broken one is named here instead of ending in a traceback.
+        broken = check_manifests(files, cwd)
+        if broken:
+            return broken
         return (check_config(files, cwd) + check_docs(files, cwd, staged, base) + check_unsafe(files, cwd)
                 + check_egress(files, cwd) + check_test_only(files, cwd) + check_limits(files, cwd)
                 + check_vectors(files, cwd) + check_stats(files, cwd) + check_semaphores(files, cwd)
@@ -264,7 +276,15 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_status_rows(files, cwd, base) + check_key_check_store(files, cwd)
                 + check_unraised_codes(files, cwd) + check_status_numbers(files, cwd)
                 + check_build_scripts(files, cwd) + check_module_imports(files, cwd) + check_version_labels(files, cwd)
-                + check_ts_whitespace(files, cwd) + check_upgrade_paths(files, cwd))
+                + check_ts_whitespace(files, cwd) + check_upgrade_paths(files, cwd)
+                + check_test_util(files, cwd) + check_lock_members(files, cwd) + check_code_rows(files, cwd)
+                + check_password_literals(files, cwd, base=base) + check_unchecked_pipes(files, cwd)
+                + check_backend_signals(files, cwd) + check_bench_baselines(files, cwd)
+                + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd)
+                + check_decimal_context(files, cwd) + check_review_section(files, cwd)
+                + check_code_settings(files, cwd) + check_bench_measure(files, cwd) + check_vue_imports(files, cwd)
+                + check_dependency_exceptions(files, cwd) + check_test_stdout(files, cwd)
+                + check_note_dates(files, cwd, staged, base))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -274,10 +294,11 @@ def self_test() -> None:
         ".cargo/config.toml": '[registry]\nglobal-min-publish-age = "7 days"\n',
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
         ".nvmrc": "26.13.1\n",
+        "tools/bench-baselines.json": "{}\n",
         "docs/error-codes.md": "| ZN-E101 | x |\n",
         "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n"
-                             "packages/\n  sdk/\n",
-        "DEPENDENCIES.md": "| serde | crates.io |\n",
+                             "packages/\n  sdk/\n\n### Server and build settings\n\n```\n```\n",
+        "DEPENDENCIES.md": "| Name | Ecosystem | Verdict |\n|---|---|---|\n| serde | crates.io | adopt |\n",
         "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t/"]\n\n'
                       '[workspace.dependencies]\nserde = "1"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
                       '\n[workspace.lints.clippy]\npedantic = { level = "warn", priority = -1 }\n',
@@ -328,10 +349,15 @@ def self_test() -> None:
         "crates/zn-server/src/metrics.rs": "//! Fair::new: crates/zn-a/src/fair.rs -> pool \"a\".\n",
         # The build script and rule 5 gates fail closed on a repository without these (issue #339).
         "deny.toml": "[bans.build]\nallow-build-scripts = [{ name = \"libc\" }]\n",
-        "Cargo.lock": "version = 4\n\n[[package]]\nname = \"libc\"\n",
+        "Cargo.lock": "version = 4\n\n[[package]]\nname = \"libc\"\n"
+                      + "".join(f'[[package]]\nname = "{name}"\ndependencies = {deps}\n' for name, deps in (
+                          ("zn-a", '["zn-install", "zn-sql", "zn-testkit"]'), ("zn-testkit", '["zn-sql"]'),
+                          ("zn-egress", "[]"), ("zn-runtime", "[]"), ("zn-sql", "[]"), ("zn-t", "[]"))),
         "modules/base/module.ts": "export default {};\n",
         "packages/sdk/package.json": "{\"name\": \"@znova/sdk\"}\n",
         "packages/sdk/src/index.ts": "export {};\n",
+        # The Vue import gate: its one wrapper (VUE_IMPORT_ALLOWED), or the entry fails as stale.
+        "packages/sdk/src/view-parse.ts": "import type * as Vue from \"@vue/compiler-dom\";\n",
     }
     bad = {
         ".cargo/config.toml": "",
@@ -368,9 +394,12 @@ def self_test() -> None:
         "crates/zn-c/Cargo.toml": '[package]\nname = "zn-c"\n\n[lints]\nworkspace = true\n\n[dependencies]\n'
                                   'zn-testkit = { path = "../zn-testkit" }\n'
                                   'db = { path = "../zn-sql", package = "zn-sql", features = ["meter"] }\n\n'
-                                  'zn-install = { path = "../zn-install", features = ["test-clock"] }\n\n'
+                                  'zn-install = { path = "../zn-install", features = ["test-clock"] }\n'
+                                  'zn-jobs = { path = "../zn-jobs", features = ["test-pass"] }\n\n'
                                   "[target.'cfg(unix)'.build-dependencies]\n"
-                                  'zn-sql = { path = "../zn-sql", features = ["admin"] }\n',
+                                  'zn-sql = { path = "../zn-sql", features = ["admin"] }\n\n'
+                                  '[dev-dependencies]\ntokio = { version = "1", features = ["test-util"] }\n',
+        "docs/error-codes.md": "| `ZN-E101` | x |\n| `ZN-E101` | y |\n",
         "crates/zn-a/src/pools.rs": "fn a() { Db::connect(&DbConfig::new(u)) }\nfn b() { Control::connect(u) }\n"
                                     "fn c() { zn_sql::admin::Admin\n    ::connect(u) }\n#[cfg(test)]\nfn d() { DbConfig::new(u) }\n",
         "crates/zn-a/src/early.rs": "#[cfg(test)]\nmod early {\n    fn t() { DbConfig::new(u); }\n}\n"
@@ -413,7 +442,7 @@ def self_test() -> None:
         assert run(root, staged=True), "new crate files without docs/status.md must fail when staged"
         # The same rule over a pull request's commits (CI): files added since the base without status.md.
         commit = ("-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m")
-        (root / "docs/status.md").write_text("# Status\n")
+        (root / "docs/status.md").write_text("# Status\n\n## System reviews\n")
         git("add", "docs/status.md", cwd=root)
         git(*commit, "base", cwd=root)
         assert run(root, staged=False, base="HEAD") == [], run(root, staged=False, base="HEAD")
@@ -435,7 +464,8 @@ def self_test() -> None:
             (root / other).unlink()
         stage(bad)
         found = "\n".join(run(root, staged=False))
-        for expected in ("global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
+        for expected in ("zn-c/Cargo.toml: tokio's test-util", "zn-c/Cargo.toml: Cargo.lock has no package",
+                         "error-codes.md:2: ZN-E101 already has a row", "global-min-publish-age", "exact version", "ZN-E999", "'rand'", "full commit SHA",
                          "pinned by digest", "ci.yml:4: images must be pinned", "ci.yml:7: images must be pinned",
                          "ci.yml:8: images must be pinned", "image redis is pinned to 2 digests", "crates/zn-b",
                          "sneaky.rs:1: unsafe", "sneaky.rs:2: unsafe",
@@ -465,6 +495,7 @@ def self_test() -> None:
                          "zn-c/Cargo.toml: zn-sql feature 'meter' only in dev-dependencies",
                          "zn-c/Cargo.toml: zn-sql feature 'admin' only in dev-dependencies",
                          "zn-c/Cargo.toml: zn-install feature 'test-clock' only in dev-dependencies",
+                         "zn-c/Cargo.toml: zn-jobs feature 'test-pass' only in dev-dependencies",
                          "Cargo.toml: [workspace.dependencies] zn-sql feature 'meter' reaches normal builds",
                          "pools.rs:1: a database pool without explicit limits (DbConfig::new)",
                          "pools.rs:2: a database pool without explicit limits (Control::connect)",
@@ -500,32 +531,43 @@ def self_test() -> None:
         for expected in ("crates/zn-a/src/fair.rs: a stale", "crates/zn-a/src/gone.rs: a stale"):
             assert expected in stale, f"self-test: no error mentioning {expected!r} in:\n{stale}"
         assert "lane.rs" not in stale, stale
+    for generator_path, vector_path in VECTOR_PAIRS.items():
+        with tempfile.TemporaryDirectory() as tmp:
+            # Each pair of vectors: the generator's output passes, one hand-edited vector fails.
+            root = Path(tmp)
+            git("init", "-q", cwd=root)
+            generator = (Path(__file__).resolve().parent.parent / generator_path).read_text()
+            vectors = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True,
+                                     text=True, check=True).stdout
+            (root / "tools").mkdir()
+            (root / "spec" / "vectors").mkdir(parents=True)
+            (root / generator_path).write_text(generator)
+            (root / vector_path).write_text(vectors)
+            git("add", generator_path, vector_path, cwd=root)
+            assert check_vectors(git("ls-files", cwd=root).splitlines(), root) == []
+            edited = vectors.replace('"description": "', '"description": "1', 1)
+            assert edited != vectors
+            (root / vector_path).write_text(edited)
+            git("add", vector_path, cwd=root)
+            found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
+            assert found and vector_path in found[0], found
+            git("rm", "-q", "--cached", vector_path, cwd=root)
+            assert check_vectors(git("ls-files", cwd=root).splitlines(), root), "a missing vector file must fail"
+            (root / vector_path).write_text(vectors)
+            git("add", vector_path, cwd=root)
+            git("mv", generator_path, "tools/renamed.py", cwd=root)
+            found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
+            assert found and generator_path in found[0], "vectors without their generator must fail"
     with tempfile.TemporaryDirectory() as tmp:
-        # The formula vectors: the generator's output passes, one hand-edited vector fails.
+        # A tracked tools/*_vectors.py that is not a key of VECTOR_PAIRS fails; another tools file does not.
         root = Path(tmp)
         git("init", "-q", cwd=root)
-        generator = (Path(__file__).resolve().parent / "formula_vectors.py").read_text()
-        vectors = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True,
-                                 text=True, check=True).stdout
         (root / "tools").mkdir()
-        (root / "spec" / "vectors").mkdir(parents=True)
-        (root / VECTOR_GENERATOR).write_text(generator)
-        (root / VECTOR_FILE).write_text(vectors)
-        git("add", VECTOR_GENERATOR, VECTOR_FILE, cwd=root)
-        assert check_vectors(git("ls-files", cwd=root).splitlines(), root) == []
-        edited = vectors.replace('"expect": "', '"expect": "1', 1)
-        assert edited != vectors
-        (root / VECTOR_FILE).write_text(edited)
-        git("add", VECTOR_FILE, cwd=root)
+        (root / "tools" / "other_vectors.py").write_text("print()\n")
+        (root / "tools" / "vectors_helper.py").write_text("print()\n")
+        git("add", "tools/other_vectors.py", "tools/vectors_helper.py", cwd=root)
         found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
-        assert found and VECTOR_FILE in found[0], found
-        git("rm", "-q", "--cached", VECTOR_FILE, cwd=root)
-        assert check_vectors(git("ls-files", cwd=root).splitlines(), root), "a missing vector file must fail"
-        (root / VECTOR_FILE).write_text(vectors)
-        git("add", VECTOR_FILE, cwd=root)
-        git("mv", VECTOR_GENERATOR, "tools/renamed.py", cwd=root)
-        found = check_vectors(git("ls-files", cwd=root).splitlines(), root)
-        assert found and VECTOR_GENERATOR in found[0], "vectors without their generator must fail"
+        assert len(found) == 1 and "tools/other_vectors.py" in found[0] and "VECTOR_PAIRS" in found[0], found
     stats_self_test()
     private_paths_self_test()
     ts_whitespace_self_test()
@@ -540,7 +582,104 @@ def self_test() -> None:
     build_scripts_self_test()
     module_imports_self_test()
     version_labels_self_test()
+    test_util_self_test()
+    lock_members_self_test()
+    code_rows_self_test()
+    clock_bounds_self_test()
+    password_literals_self_test()
+    unchecked_pipes_self_test()
+    backend_signals_self_test()
+    bench_baselines_self_test()
+    test_files_self_test()
+    decimal_context_self_test()
+    review_section_self_test()
+    code_settings_self_test()
+    bench_measure_self_test()
+    vue_imports_self_test()
+    dependency_exceptions_self_test()
+    ts_clock_bounds_self_test()
+    fixture_versions_self_test()
+    test_stdout_self_test()
+    note_dates_self_test()
+    test_only_forward_self_test()
     print("check_repo self-test passed")
+
+
+# ── Manual bench measurement | #688 #707 ──
+
+# A baseline measured by .github/workflows/bench-measure.yml is only good when that workflow builds and measures
+# as ci.yml's perf job does, so the parts that move a count are the same lines in both.
+BENCH_SETTINGS = re.compile(r"^\s*(runs-on|CARGO_INCREMENTAL|CARGO_PROFILE_\w+|CARGO_BUILD_\w+|CARGO_ENCODED_RUSTFLAGS"
+                            r"|RUSTFLAGS|RUSTC_WRAPPER|ZN_BUILD_CACHE|ZN_BENCH_JOBS):")
+
+
+def bench_parts(job: str, workflow: str) -> dict[str, list[str]]:
+    """The toolchain and valgrind steps, the cargo cache's paths and key, and the build settings of a job and
+    its workflow, comments left out."""
+    lines = [line.rstrip() for line in job.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    steps: list[list[str]] = [[]]
+    for line in lines:
+        if line.startswith("      - "):
+            steps.append([])
+        steps[-1].append(line)
+    parts = {}
+    for part, start in (("toolchain step", "      - name: toolchain"), ("valgrind step", "      - name: valgrind"),
+                        ("cargo cache step", "      - name: cargo cache (restore")):
+        found = next((s for s in steps if s and s[0].startswith(start)), [])
+        if part == "cargo cache step":
+            found = [line for line in found[1:] if not line.lstrip().startswith("restore-keys:")]
+        parts[part] = found
+    top = workflow.split("\njobs:", 1)[0]
+    parts["build settings"] = sorted(line.strip() for line in [*top.splitlines(), *lines]
+                                     if BENCH_SETTINGS.match(line))
+    return parts
+
+
+def check_bench_measure(files: list[str], cwd: Path) -> list[str]:
+    measure_path, ci_path = ".github/workflows/bench-measure.yml", ".github/workflows/ci.yml"
+    if measure_path not in files:
+        return []
+    ci, measure = read(ci_path, cwd) or "", read(measure_path, cwd) or ""
+
+    def job(text: str, name: str) -> str:
+        found = re.search(rf"^  {name}:\n((?:(?:    .*|  #.*)?\n)*)", text + "\n", re.M)
+        return found[1] if found else ""
+
+    ours, theirs = bench_parts(job(measure, "measure"), measure), bench_parts(job(ci, "perf"), ci)
+    return [f"{measure_path}: the {part} differs from the perf job's in {ci_path} (or is missing); "
+            "the two are kept the same, so the measured numbers are the ones the gate compares"
+            for part in ours if not ours[part] or ours[part] != theirs[part]]
+
+
+def bench_measure_self_test() -> None:
+    steps = ("    runs-on: ubuntu-24.04\n    steps:\n      - name: toolchain (pinned)\n        run: rustup\n"
+             "      - name: cargo cache (restore only)\n        with:\n          key: k\n          restore-keys: a\n"
+             "      # a comment\n      - name: valgrind (package)\n        run: apt\n"
+             "      - run: bench\n        env:\n          ZN_BENCH_JOBS: 4\n")
+    ci = 'env:\n  CARGO_INCREMENTAL: "0"\njobs:\n  perf:\n' + steps + "\n  # next\n  upgrade:\n    runs-on: x\n"
+    good = 'env:\n  CARGO_INCREMENTAL: "0"\njobs:\n  measure:\n' + steps.replace("restore-keys: a", "restore-keys: b")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / ".github/workflows").mkdir(parents=True)
+
+        def found(measure: str) -> list[str]:
+            (root / ".github/workflows/ci.yml").write_text(ci)
+            (root / ".github/workflows/bench-measure.yml").write_text(measure)
+            git("add", ".github", cwd=root)
+            return check_bench_measure(git("ls-files", cwd=root).splitlines(), root)
+
+        assert found(good) == [], found(good)
+        for old, new, part in (("run: rustup", "run: rustup nightly", "toolchain step"),
+                               ("run: apt", "run: apt other", "valgrind step"), ("key: k", "key: j", "cargo cache step"),
+                               ("ZN_BENCH_JOBS: 4", "ZN_BENCH_JOBS: 2", "build settings"),
+                               ('CARGO_INCREMENTAL: "0"', 'CARGO_INCREMENTAL: "1"', "build settings"),
+                               ("- name: valgrind", "- name: other", "valgrind step"),
+                               *(('CARGO_INCREMENTAL: "0"', f'CARGO_INCREMENTAL: "0"\n  {name}: x', "build settings")
+                                 for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+                                              "RUSTC_WRAPPER"))):
+            errors = found(good.replace(old, new))
+            assert len(errors) == 1 and part in errors[0], (old, errors)
 
 
 LIMIT = "a database pool without explicit limits"
@@ -580,9 +719,13 @@ def egress_hidden(code: str) -> list[tuple[int, str]]:
 
 
 def check_test_only(files: list[str], cwd: Path) -> list[str]:
-    """zn-testkit only as a dev-dependency, and zn-sql's test-only features only in dev-dependencies (or in
-    zn-testkit's own dependencies)."""
+    """zn-testkit only as a dev-dependency, and the test-only features (`TEST_ONLY_FEATURES`, and every feature of a
+    workspace crate that forwards one, `forwarded_test_only`) only in dev-dependencies (or in zn-testkit's own
+    dependencies), never in a crate's `default`."""
     crates, _ = rust_crates(files, cwd)
+    test_only = forwarded_test_only(crates, cwd)
+    # An entry inherited from [workspace.dependencies] (`workspace = true`) takes that entry's `package`.
+    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
     errors = []
     for d in sorted(crates):
         data = tomllib.loads(read(f"{d}/Cargo.toml", cwd) or "")
@@ -592,23 +735,26 @@ def check_test_only(files: list[str], cwd: Path) -> list[str]:
             tables += [target.get("dependencies", {}), target.get("build-dependencies", {})]
         for table in tables:
             for key, spec in table.items():
-                name = spec.get("package", key) if isinstance(spec, dict) else key
+                name = real_name(key, spec, shared)
                 if name == TESTKIT:
                     errors.append(f"{d}/Cargo.toml: {TESTKIT} only as a dev-dependency")
                 features = set(spec.get("features", [])) if isinstance(spec, dict) else set()
-                for feature in sorted(features & TEST_ONLY_FEATURES.get(name, set())):
+                for feature in sorted(features & set(test_only.get(name, {}))):
                     if own != TESTKIT:
                         errors.append(f"{d}/Cargo.toml: {name} feature {feature!r} only in dev-dependencies "
-                                      f"(or through {TESTKIT})")
+                                      f"(or through {TESTKIT}){forwards(name, feature, test_only)}")
+        # `default` is on in every build that does not opt out, so it never forwards a test-only feature.
+        if own != TESTKIT and "default" in test_only.get(own, {}):
+            errors.append(f"{d}/Cargo.toml: [features] default turns on {test_only[own]['default']}, a test-only "
+                          "feature, in every normal build; forward it from a feature only dev-dependencies turn on")
     # A feature set in [workspace.dependencies] reaches every member that inherits the entry, normal
     # dependencies included, so the test-only ones are never set there.
-    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
     for key, spec in shared.items():
         name = spec.get("package", key) if isinstance(spec, dict) else key
         features = set(spec.get("features", [])) if isinstance(spec, dict) else set()
-        for feature in sorted(features & TEST_ONLY_FEATURES.get(name, set())):
+        for feature in sorted(features & set(test_only.get(name, {}))):
             errors.append(f"Cargo.toml: [workspace.dependencies] {name} feature {feature!r} reaches normal "
-                          "builds; set it only in a crate's dev-dependencies")
+                          f"builds; set it only in a crate's dev-dependencies{forwards(name, feature, test_only)}")
     return errors
 
 
@@ -706,6 +852,353 @@ def check_limits(files: list[str], cwd: Path) -> list[str]:
     return errors
 
 
+# Upper wall-clock bounds in tests (#348, RO6): an assertion that a measured duration stays under a bound
+# flakes on a slow runner (#61, #531, #571). Test code is a member's tests/, an inline `#[cfg(test)] mod` or a
+# file of one. Refused: an `assert!`/`debug_assert!` whose condition has a measured duration on the smaller side
+# of `<`, `<=`, `>`, `>=`, or inside a `(..bound).contains(&..)`. Measured: `.elapsed()`, `Instant::now() - x`,
+# `duration_since` (not since UNIX_EPOCH, which is a date), or a name a `let` or `=` of the same function took
+# from one. A lower bound (a wait happened) and a `while`/`if` that gives up are not assertions of speed. Read
+# from rustfmt's layout: a comparison has a space on each side, a generic's angle bracket never does. Every
+# `*.test.ts` is read too, with the same lists ("Clock bounds in TypeScript tests" at the end of this file).
+CLOCK_BOUND = ("a test asserts a measured duration stays under a bound, which flakes on a slow runner: prove the "
+               "outcome, order or a count instead (a hang guard goes in CLOCK_BOUND_ALLOWED)")
+# "path::function" of matches that are not speed asserts: how many the function holds, and the reason. One more
+# assert in the function is refused, one fewer makes the entry stale.
+CLOCK_BOUND_ALLOWED = {
+    "crates/zn-auth/src/breached/tests.rs::until":
+        (1, "hang guard: the poll loop gives up at HUNG (a minute) instead of hanging"),
+    "crates/zn-auth/src/service/login.rs::until":
+        (1, "hang guard: the poll loop gives up at HUNG (a minute) instead of hanging"),
+    "crates/zn-engine/tests/findings.rs::a_doubling_chain_of_forty_formulas_is_refused_fast_where_it_passes_the_limit":
+        (1, "hang guard: 5 s for milliseconds of work; walking the doubled chain would never end"),
+    "crates/zn-obs/src/queue.rs::flush_is_bounded_and_close_ends_the_thread":
+        (1, "hang guard: 2 s for a 50 ms flush that would otherwise wait for a drain that never comes"),
+    "crates/zn-runtime/tests/conformance/hostile.rs::times_out":
+        (1, "hang guard: 5 s for a 50 ms limit on logic that never returns"),
+    "crates/zn-runtime/tests/conformance/hostile.rs::hostile_getters":
+        (1, "hang guard: 5 s for a short limit on a load that never returns"),
+    "crates/zn-runtime/tests/conformance/hostile.rs::odd_results":
+        (1, "hang guard: 5 s for results that could loop for ever"),
+    "crates/zn-server/tests/actions.rs::a_record_changed_while_the_action_waits_is_refused":
+        (1, "hang guard: the poll loop gives up at 20 s instead of hanging"),
+    "crates/zn-server/tests/actions.rs::raced": (1, "hang guard: the poll loop gives up at 20 s instead of hanging"),
+    "crates/zn-server/tests/role_runs.rs::race": (1, "hang guard: the poll loop gives up at 20 s instead of hanging"),
+    "crates/zn-sql/tests/wave.rs::the_version_race_gives_znv02":
+        (1, "hang guard: the poll loop gives up at 5 s instead of hanging"),
+    "crates/zn-sql/tests/wave.rs::a_lost_commit_is_unknown_and_a_dead_idle_writer_is_replaced":
+        (1, "hang guard: the poll loop gives up at 5 s instead of hanging"),
+}
+# Upper bounds that were there before the gate, to be replaced (#612). "timeout proof": shows a timeout fired, so
+# assert the outcome and code, with at most a generous hang ceiling. "speed assert": shows something is fast, so
+# count, or move it to the bench gate.
+# This list only shrinks (--base compares it with the base commit's): nothing is added to it, and an entry whose assert is gone fails as stale.
+CLOCK_BOUND_OPEN = {
+    "crates/zn-egress/src/resolve.rs::a_lookup_holds_its_slot_past_the_callers_wait_until_its_hold":
+        (1, "timeout proof: assert the timed out error and the held slot, #612"),
+    "crates/zn-egress/tests/budgets.rs::a_sleeping_resolver_holds_at_most_its_slots_and_the_excess_fails_fast":
+        (1, "speed assert: count the refusals, no time per refusal or for the run, #612"),
+    "crates/zn-egress/tests/budgets.rs::one_tenant_at_its_resolver_share_does_not_delay_another":
+        (2, "speed assert: assert both answers, in order, #612"),
+    "crates/zn-egress/tests/budgets.rs::the_breaker_opens_after_five_failures_and_closes_after_a_good_trial":
+        (1, "speed assert: assert no connection was tried, #612"),
+    "crates/zn-jobs/tests/effects.rs::a_hard_stop_records_every_unit_that_finished":
+        (1, "timeout proof: assert the units recorded and waiting, #612"),
+    "crates/zn-jobs/tests/effects.rs::a_tenant_at_its_effects_share_does_not_delay_another":
+        (1, "speed assert: assert the order of starts and ends, #612"),
+    "crates/zn-jobs/tests/schedules.rs::at_shutdown_running_jobs_finish_within_the_grace_then_are_released":
+        (1, "timeout proof: assert the released state, #612"),
+    "crates/zn-jobs/tests/schedules.rs::a_held_schedule_row_fails_the_tick_fast_and_the_next_tenant_goes_on":
+        (1, "timeout proof: assert the lock wait's error, #612"),
+    "crates/zn-runtime/tests/conformance/faults.rs::timeout_loop":
+        (1, "timeout proof: assert the timeout code, a generous ceiling, #612"),
+    "crates/zn-server/tests/actions.rs::an_action_waits_for_a_held_record_only_up_to_the_lock_bound":
+        (1, "timeout proof: the code proves the bound, #612"),
+    "crates/zn-server/tests/idempotency.rs::a_key_held_past_the_claim_wait_answers_409_quickly":
+        (1, "timeout proof: the code proves the claim wait, #612"),
+    "crates/zn-server/tests/limits.rs::a_held_up_search_never_delays_a_form_read":
+        (1, "speed assert: assert the read answers while searches wait, #612"),
+    "crates/zn-server/tests/limits.rs::a_statement_past_its_bound_answers_503_with_retry_after":
+        (1, "timeout proof: the code and timeout count prove it, #612"),
+    "crates/zn-server/tests/limits.rs::a_deadline_during_commit_answers_outcome_unknown_and_the_commit_finishes":
+        (1, "timeout proof: the code proves it, #612"),
+    "crates/zn-server/tests/migrate.rs::an_entry_that_loses_a_deadlock_is_tried_again":
+        (2, "timeout proof: assert the deadlock's outcome, not 30 s against the lock timeout, #612"),
+    "crates/zn-sql/src/db/lane.rs::every_permit_leased_refuses_after_the_wait":
+        (1, "timeout proof: assert the code, keep the lower bound, #612"),
+    "crates/zn-sql/tests/limits.rs::a_slow_point_read_ends_at_its_bound_and_the_reader_answers_right_after":
+        (2, "timeout proof: assert SQLSTATE and order, #612"),
+    "crates/zn-sql/tests/limits.rs::a_held_row_lock_fails_a_write_within_the_lock_bound":
+        (1, "timeout proof: assert SQLSTATE, keep the lower bound, #612"),
+    "crates/zn-sql/tests/limits.rs::every_writer_leased_refuses_after_the_wait":
+        (1, "timeout proof: assert the code, keep the lower bound, #612"),
+    "crates/zn-sql/tests/limits.rs::a_tenant_at_its_share_waits_while_another_gets_the_last_writer":
+        (1, "speed assert: assert tenant 1 still waits, #612"),
+    "crates/zn-sql/tests/limits.rs::range_reads_share_the_scanners_and_leave_the_readers_free":
+        (2, "speed assert: assert the reads answer while one waits, #612"),
+    "crates/zn-sql/tests/limits.rs::a_dead_idle_writer_on_a_full_lane_is_replaced_at_begin":
+        (1, "speed assert: assert the replacement in the lane's counts, #612"),
+    "crates/zn-sql/tests/request_key.rs::a_claim_in_flight_is_waited_for_within_the_lock_bound":
+        (1, "timeout proof: assert SQLSTATE, keep the lower bound, #612"),
+    "crates/zn-sql/tests/request_key.rs::the_claim_waits_with_the_openings_bound_and_the_write_after_it_with_the_lanes":
+        (2, "timeout proof: assert which bound by outcome, #612"),
+    "crates/zn-sql/tests/tls.rs::times_out": (1, "timeout proof: assert the code, the 10 s hang ceiling stays, #612"),
+    "crates/zn-sql/tests/wave.rs::a_dropped_write_leaves_no_backend_behind":
+        (1, "speed assert: assert the backend ends while the lock is held, #612"),
+}
+MEASURED = re.compile(r"\.\s*elapsed\s*\(\s*\)|\bInstant\s*::\s*now\s*\(\s*\)\s*-"
+                      r"|\b\w*duration_since\s*\((?![^()]*UNIX_EPOCH)")
+RUST_FN = re.compile(r"\bfn\s+(\w+)")
+ASSERT_CALL = re.compile(r"\b(?:debug_)?assert\s*!\s*[(\[{]")
+BINDING = re.compile(r"\b((?:(?:if|while)\s+)?let)\b([^=;{}]*(?:\{[^={}]*\}[^=;{}]*)?)=(?![=>])"
+                     r"|^[ \t]*([a-z_]\w*)\s*=(?![=>])", re.M)
+BOUND_OP = re.compile(r"\s(<=|<|>=|>)\s")
+CLOCK_CONDITION = re.compile(r"\b(?:while|if)\b(?!\s+let\b)[^{};]*\{")
+
+
+def split_top(code: str, at: str) -> list[str]:
+    """`code` split at each `at` outside every bracket."""
+    parts, depth, last = [], 0, 0
+    for k, c in enumerate(code):
+        depth += c in "([{"
+        depth -= c in ")]}"
+        if c == at and depth == 0:
+            parts.append(code[last:k])
+            last = k + 1
+    return parts + [code[last:]]
+
+
+def top_end(code: str, start: int, stops: str) -> int:
+    """The offset of the first of `stops` from `start` outside every bracket, or of the bracket that closes the
+    one holding `start`, or the end of `code`."""
+    depth = 0
+    for k in range(start, len(code)):
+        c = code[k]
+        if depth == 0 and (c in stops or c in ")]}"):
+            return k
+        depth += c in "([{"
+        depth -= c in ")]}"
+    return len(code)
+
+
+def measured(expr: str, names: set[str]) -> bool:
+    # A condition of a `while` or `if` inside the value reads the clock but is not what the value holds.
+    expr = CLOCK_CONDITION.sub(" {", expr)
+    return bool(MEASURED.search(expr)) or any(re.search(rf"(?<![\w.]){n}\b(?!\s*(?:\(|::|:[^:]))", expr)
+                                              for n in names)
+
+
+def measured_names(body: str) -> set[str]:
+    """Every name a `let` or an assignment of this function takes from a measured duration (position by position
+    for a tuple taken from a tuple), and every name taken from one of those."""
+    names: set[str] = set()
+    for m in BINDING.finditer(body):
+        stops = "{;" if m.group(1) and m.group(1) != "let" else ";"
+        expr = body[m.end():top_end(body, m.end(), stops)].strip()
+        pattern = (m.group(3) or split_top(m.group(2), ":")[0]).strip()
+        pairs = [(pattern, expr)]
+        if pattern[:1] == "(" and expr[:1] == "(":
+            left, right = split_top(pattern[1:-1], ","), split_top(expr[1:-1], ",")
+            if len(left) == len(right):
+                pairs = list(zip(left, right))
+        for pattern, value in pairs:
+            if measured(value, names):
+                names |= set(re.findall(r"\b(?!mut\b|ref\b)[a-z_]\w*\b(?!\s*(?:\(|::|\{))", pattern)) - {"_"}
+    return names
+
+
+def upper_bound(condition: str, names: set[str], is_measured: Callable[[str, set[str]], bool] = measured) -> bool:
+    """Whether `condition` holds a measured duration (`is_measured`, Rust's by default) on a bound's smaller side."""
+    for part in re.split(r"&&|\|\|", condition):
+        ranged = re.search(r"\.\.=?\s*[^.\s)][^)]*\)\s*\.\s*contains\s*\((.*)", part, re.S)
+        if ranged and is_measured(ranged.group(1), names):
+            return True
+        for op in BOUND_OP.finditer(part):
+            smaller = part[:op.start()] if op.group(1)[0] == "<" else part[op.end():]
+            if is_measured(smaller, names):
+                return True
+    return False
+
+
+def clock_bounds(code: str) -> list[tuple[int, str]]:
+    """(offset, function) of each assertion of an upper bound in blanked `code` (see CLOCK_BOUND)."""
+    found: dict[int, str] = {}
+    for f in RUST_FN.finditer(code):
+        # past the parameter list: the body's brace, or `;` for a signature without one
+        open_at = top_end(code, closing(code, top_end(code, f.end(), "(")) + 1, "{;")
+        if open_at >= len(code) or code[open_at] != "{":
+            continue
+        body = code[open_at:closing(code, open_at) + 1]
+        names = measured_names(body[1:-1])
+        for a in ASSERT_CALL.finditer(body):
+            condition = body[a.end():top_end(body, a.end(), ",")]
+            if upper_bound(condition, names):
+                found[open_at + a.start()] = f.group(1)
+    return sorted(found.items())
+
+
+def check_clock_bounds(files: list[str], cwd: Path, allowed: dict[str, tuple[int, str]] | None = None,
+                       base: str | None = None) -> list[str]:
+    # The lists name files of this repository: another tree (the gate's own fixtures) has none of them stale.
+    if allowed is None:
+        allowed, listed = CLOCK_BOUND_ALLOWED | CLOCK_BOUND_OPEN, "tools/check_repo.py" in files
+    else:
+        listed = True
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/{t}/") for d in crates
+                                                             for t in ("src", "tests"))]
+    blank = {f: blank_rust(code) for f, code in read_many(sources, cwd).items()}
+    test_mods = []  # `#[cfg(test)] mod name;`: name.rs and everything under name/ beside the declaring file
+    for f, code in blank.items():
+        stem = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_mods += [f"{stem}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    errors = clock_open_grown(files, cwd, base) if base else []
+    matches: dict[str, list[str]] = {}
+    kinds: dict[str, str] = {}  # how a finding names its unit: `fn` (Rust, a TypeScript function) or `test`
+    for f, code in blank.items():
+        whole = any(f.startswith(f"{d}/tests/") for d in crates) \
+            or any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods)
+        if not whole:
+            # Only the test modules: what without_test_mods keeps is blanked away (braces that never close
+            # keep the whole file).
+            outside, open_at = without_test_mods(code)
+            if open_at is None:
+                code = "".join(c if c == "\n" or c != o else " " for c, o in zip(code, outside))
+        for at, function in clock_bounds(code):
+            matches.setdefault(f"{f}::{function}", []).append(f"{f}:{code.count(chr(10), 0, at) + 1}")
+    # TypeScript tests (#745): every `*.test.ts`, read whole.
+    for f, original in read_many([f for f in files if f.endswith(TEST_FILE_SUFFIX)], cwd).items():
+        code = blank_ts(original)
+        for at, unit, kind in ts_clock_bounds(code, original):
+            matches.setdefault(f"{f}::{unit}", []).append(f"{f}:{code.count(chr(10), 0, at) + 1}")
+            kinds[f"{f}::{unit}"] = kind
+    for key, lines in matches.items():
+        count = allowed[key][0] if key in allowed else 0
+        if len(lines) > count:
+            function = key.split("::")[1]
+            also = f"; its entry covers {count} of the {len(lines)} in this function" if count else ""
+            errors += [f"{line}: {CLOCK_BOUND}{also} ({kinds.get(key, 'fn')} {function})" for line in lines]
+    for key, (count, _) in sorted(allowed.items()) if listed else []:
+        if len(matches.get(key, [])) < count:
+            errors.append(f"{key}: a stale CLOCK_BOUND_ALLOWED or CLOCK_BOUND_OPEN entry in tools/check_repo.py: it "
+                          f"lists {count} upper bounds and the function asserts {len(matches.get(key, []))}; lower "
+                          "the count or remove the entry")
+    return errors
+
+
+def allowlist_entries(source: str, name: str) -> dict[str, tuple[int, str]] | None:
+    """The allowlist `name` as written in a version of this file, or None when that version has none."""
+    for node in ast.parse(source).body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            if getattr(target, "id", "") == name:
+                return ast.literal_eval(node.value)
+    return None
+
+
+def allowlist_grown(files: list[str], cwd: Path, base: str, name: str, instead: str) -> list[str]:
+    """Entries of the `(count, reason)` allowlist `name` that are new, or count more, than where HEAD left `base`."""
+    own = "tools/check_repo.py"
+    now = allowlist_entries(read(own, cwd) or "", name) if own in files else None
+    if now is None:
+        return []
+    commits = status_line(cwd, base)
+    if commits is None:
+        return [f"{own}: cannot find where HEAD left {base}, so {name} cannot be checked"]
+    before: dict[str, int] = {}
+    known = False
+    for commit in commits:
+        try:
+            old = allowlist_entries(git("show", f"{commit}:{own}", cwd=cwd), name)
+        except subprocess.CalledProcessError:
+            old = None
+        if old is not None:
+            known = True
+            for key, (count, _) in old.items():
+                before[key] = max(count, before.get(key, 0))
+    # A base from before the list has nothing to compare with.
+    return [f"{own}: {name} only shrinks, and {key} is new or counts more than on {base}; {instead}"
+            for key, (count, _) in now.items() if known and count > before.get(key, 0)]
+
+
+def clock_open_grown(files: list[str], cwd: Path, base: str) -> list[str]:
+    return allowlist_grown(files, cwd, base, "CLOCK_BOUND_OPEN", "prove the outcome, order or a count instead")
+
+
+def clock_bounds_self_test() -> None:
+    bad = ("fn a() { let s = Instant::now(); assert!(s.elapsed() < D); }\n"
+           "fn b() { let ms = s.elapsed().as_millis();\n    assert!(ms <= 2000, \"slow\"); }\n"
+           "fn c() { let (r, took) = (call(), s.elapsed());\n    assert!(took >= LOW && took < HIGH); }\n"
+           "fn d() { assert!(\n    Instant::now() - start\n        < LIMIT,\n); }\n"
+           "fn e() { assert!(LIMIT > s.elapsed()); }\n"
+           "fn f() { let gap = b.duration_since(a); let last = gap.as_secs(); debug_assert!(last < 2); }\n"
+           "fn g() { assert!((LOW..HIGH).contains(&s.elapsed())); }\n"
+           "fn h() { let took;\n    took = s.elapsed();\n    assert!(took < D); }\n")
+    good = ("fn a() { assert!(s.elapsed() >= D); assert!(D <= s.elapsed()); assert!(s.elapsed() > D, \"a < b\"); }\n"
+            "// assert!(s.elapsed() < D);\nconst T: &str = \"assert!(s.elapsed() < D)\";\n"
+            "fn b() { while s.elapsed() < D { poll(); } if s.elapsed() > D { panic!(\"hung\") } }\n"
+            "fn c() { let watch = async { while s.elapsed() < D {} polls };\n"
+            "    let (polls, ()) = join!(watch, serve()); assert!(polls <= 2); }\n"
+            "fn d() { let took = s.elapsed(); assert!(took >= D, \"{took:?} < {D:?}\"); assert!(rows.len() < 2); }\n"
+            "fn e() { assert!(took < D); assert!(ms < 2000); assert!(x.took < D); }\n"
+            "fn f() { let now = t.duration_since(UNIX_EPOCH).as_secs(); assert!(now < later); }\n"
+            "fn g() { let v: Vec<Duration> = Vec::<Duration>::new(); assert!(f::<u8>(s.elapsed())); }\n"
+            "fn h() { let (r, took) = (call(), s.elapsed()); assert!(r.len() < 2); assert!(took >= D); }\n")
+    test_mod = "fn run() { assert!(s.elapsed() < D); }\n#[cfg(test)]\nmod t {\n    fn t() { assert!(s.elapsed() < D); }\n}\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
+        (root / "crates/zn-a/src").mkdir(parents=True)
+        (root / "crates/zn-a/tests").mkdir()
+        (root / "crates/zn-a/Cargo.toml").write_text('[package]\nname = "zn-a"\n')
+        (root / "crates/zn-a/tests/bad.rs").write_text(bad)
+        (root / "crates/zn-a/tests/good.rs").write_text(good)
+        (root / "crates/zn-a/src/lib.rs").write_text("mod run;\n#[cfg(test)]\nmod tests;\n")
+        (root / "crates/zn-a/src/tests.rs").write_text("fn t() { assert!(s.elapsed() < D); }\n")
+        (root / "crates/zn-a/src/run.rs").write_text(test_mod)
+        git("add", "Cargo.toml", "crates", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_clock_bounds(files, root, {})
+        at = sorted((e.split(":")[0], int(e.split(":")[1])) for e in found)
+        assert at == [("crates/zn-a/src/run.rs", 4), ("crates/zn-a/src/tests.rs", 1)] + [
+            ("crates/zn-a/tests/bad.rs", n) for n in (1, 3, 5, 6, 10, 11, 12, 15)], f"self-test: clock bounds {found}"
+        # An entry silences its function alone, and one that matches nothing is stale.
+        listed = check_clock_bounds(files, root, {"crates/zn-a/tests/bad.rs::a": (1, "hang guard"),
+                                                  "crates/zn-a/tests/good.rs::b": (1, "r")})
+        assert len(listed) == len(found) and not any("bad.rs:1:" in e for e in listed), listed
+        assert any(e.startswith("crates/zn-a/tests/good.rs::b: a stale CLOCK_BOUND") for e in listed), listed
+        # A second bound in a listed function is not covered, and a count above what is there is stale.
+        (root / "crates/zn-a/tests/two.rs").write_text("fn w() { assert!(s.elapsed() < HUNG);\n"
+                                                       "    assert!(s.elapsed() < FAST); }\n")
+        git("add", "crates", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        two = "crates/zn-a/tests/two.rs::w"
+        over = [e for e in check_clock_bounds(files, root, {two: (1, "r")}) if "two.rs" in e]
+        assert len(over) == 2 and "covers 1 of the 2" in over[0], over
+        assert not any("two.rs" in e for e in check_clock_bounds(files, root, {two: (2, "r")})), two
+        assert any(e.startswith(f"{two}: a stale") for e in check_clock_bounds(files, root, {two: (3, "r")})), two
+        # The open list only shrinks: against the base commit a new key or a higher count fails.
+        def commit(entries: str) -> None:
+            (root / "tools").mkdir(exist_ok=True)
+            (root / "tools/check_repo.py").write_text(f"CLOCK_BOUND_OPEN = {{{entries}}}\n")
+            git("add", "tools", cwd=root)
+            git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "t", cwd=root)
+
+        def grown() -> list[str]:
+            return clock_open_grown(git("ls-files", cwd=root).splitlines(), root, "base")
+
+        commit('"a::f": (2, "r"), "b::g": (1, "r")')
+        git("branch", "base", cwd=root)
+        commit('"a::f": (1, "r")')
+        assert grown() == [], grown()
+        commit('"a::f": (3, "r"), "c::h": (1, "r")')
+        assert [e.split(", and ")[1].split()[0] for e in grown()] == ["a::f", "c::h"], grown()
+        assert any("only shrinks" in e for e in run(root, staged=False, base="base")), "self-test: run skips it"
+        assert clock_open_grown(git("ls-files", cwd=root).splitlines(), root, "nowhere"), "self-test: no base"
+        # The whole run reaches the gate.
+        assert any("bad.rs:1: " + CLOCK_BOUND in e for e in run(root, staged=False)), "self-test: run skips the gate"
+
+
 # Git's variables that pick a repository, an index or settings; `.githooks/pre-commit` clears the same list.
 GIT_REPO_VARS = ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                  "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
@@ -755,28 +1248,40 @@ def blank_rust(code: str) -> str:
     return "".join(out)
 
 
-# The formula vectors (docs/decisions.md 4 "Module authoring"): spec/vectors/formula.json is exactly what
-# tools/formula_vectors.py writes. Both are read from the index and the generator runs isolated on stdin, so what
-# is committed is what is checked.
-VECTOR_GENERATOR = "tools/formula_vectors.py"
-VECTOR_FILE = "spec/vectors/formula.json"
+# The shared vectors, each exactly what its generator writes: spec/vectors/formula.json (docs/decisions.md 4 "Module
+# authoring") from tools/formula_vectors.py, spec/vectors/generate.json (decisions 7.26 part 5) from
+# tools/generate_vectors.py. Both files of a pair are read from the index and the generator runs isolated on stdin,
+# so what is committed is what is checked.
+VECTOR_PAIRS = {
+    "tools/formula_vectors.py": "spec/vectors/formula.json",
+    "tools/generate_vectors.py": "spec/vectors/generate.json",
+}
+
+
+# A vector generator outside VECTOR_PAIRS would never be compared with its file: every tools/*_vectors.py is a key.
+VECTOR_TOOL = re.compile(r"^tools/[^/]+_vectors\.py$")
 
 
 def check_vectors(files: list[str], cwd: Path) -> list[str]:
-    if VECTOR_GENERATOR not in files:
-        # Renaming or removing the generator must not switch the gate off while the vectors stay.
-        return [f"{VECTOR_FILE} is tracked but {VECTOR_GENERATOR} is not: the vectors need their generator"] \
-            if VECTOR_FILE in files else []
-    generator = read(VECTOR_GENERATOR, cwd) or ""
-    run_it = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True, text=True,
-                            cwd=cwd, timeout=60)
-    if run_it.returncode != 0:
-        return [f"{VECTOR_GENERATOR} failed: {run_it.stderr.strip().splitlines()[-1:] or ['no output']}"]
-    committed = read(VECTOR_FILE, cwd) if VECTOR_FILE in files else None
-    if committed != run_it.stdout:
-        return [f"{VECTOR_FILE} is not what {VECTOR_GENERATOR} writes: run python3 {VECTOR_GENERATOR} and commit "
-                "the result (never edit the vectors by hand)"]
-    return []
+    errors = [f"{f} is a vector generator missing from VECTOR_PAIRS in tools/check_repo.py: add it with its vector file"
+              for f in files if VECTOR_TOOL.match(f) and f not in VECTOR_PAIRS]
+    for generator_path, vector_path in VECTOR_PAIRS.items():
+        if generator_path not in files:
+            # Renaming or removing the generator must not switch the gate off while the vectors stay.
+            if vector_path in files:
+                errors.append(f"{vector_path} is tracked but {generator_path} is not: the vectors need their generator")
+            continue
+        generator = read(generator_path, cwd) or ""
+        run_it = subprocess.run([sys.executable, "-I", "-", "--stdout"], input=generator, capture_output=True,
+                                text=True, cwd=cwd, timeout=60)
+        if run_it.returncode != 0:
+            errors.append(f"{generator_path} failed: {run_it.stderr.strip().splitlines()[-1:] or ['no output']}")
+            continue
+        committed = read(vector_path, cwd) if vector_path in files else None
+        if committed != run_it.stdout:
+            errors.append(f"{vector_path} is not what {generator_path} writes: run python3 {generator_path} and "
+                          "commit the result (never edit the vectors by hand)")
+    return errors
 
 
 # Rule 20 and audit2 K (docs/decisions.md section 8 "Observability"): every method that reports a pool, cache or
@@ -932,9 +1437,9 @@ def stats_self_test() -> None:
 # no semaphore any more is stale and fails.
 SEMAPHORE = "a plain semaphore: use zn_fair::Fair (a total and a share per tenant)"
 SEMAPHORE_ALLOWED = {
-    # C3's writer and scanner share per tenant, built before zn-fair; it moves onto zn-fair in its own PR
-    # (the contract brief, private research notes).
-    "crates/zn-sql/src/db/lane.rs": "the request lanes' share per tenant, until it moves onto zn-fair",
+    # C3's writer and scanner share per tenant, built before zn-fair (decisions 8 "Lanes"); it moves onto
+    # zn-fair in #570 (filed 2026-12-24).
+    "crates/zn-sql/src/db/lane.rs": "the request lanes' share per tenant, until it moves onto zn-fair (#570)",
 }
 FAIR_DIR = "crates/zn-fair/"
 
@@ -1698,6 +2203,7 @@ DEBUG_SECRET_ALLOWED = {
     "crates/zn-secret/src/error.rs:SecretError": "wrapped is the master key version a data key is wrapped under, a number",
     "crates/zn-server/src/config.rs:ObserveConfig": "metrics_token_file is the path of the token file, never its text",
     "crates/zn-egress/src/client.rs:EgressStats": "secrets is SecretStats, counts of opens and refusals, never a value",
+    "crates/zn-template/src/types.rs:FieldType": "secret is the declared flag that a field is secret, not a value",
 }
 DERIVE_DEBUG = re.compile(r"#\s*\[\s*derive\s*\(([^)]*)\)\s*\]")
 ITEM_HEAD = re.compile(r"\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(struct|enum)\s+(?:r#)?(\w+)")
@@ -1936,10 +2442,12 @@ TOOL_TEST_STEP = re.compile(r"^\s*(?:-\s+)?run:\s+(?:(?:python3|node|bash|sh)\s+
 PRE_COMMIT = ".githooks/pre-commit"
 PRE_COMMIT_TOOLS = re.compile(r"^for tool in ((?:[^;\n]|\\\n)*); do$", re.M)
 TOOL_TEST_REASONS = {
-    "tools/base_data.py": "a generator run by hand on a downloaded, hash-pinned data set; modules/data.test.ts checks "
-                          "every file it writes",
+    "tools/base_data.py": "a generator run by hand on a downloaded, hash-pinned data set; zn-build's data check "
+                          "checks every file it writes on every build of modules/",
     "tools/formula_vectors.py": "a generator: check_vectors runs it and compares spec/vectors/formula.json byte for "
                                 "byte, and packages/sdk/test/formula-vectors.test.ts runs every vector",
+    "tools/generate_vectors.py": "a generator: check_vectors runs it and compares spec/vectors/generate.json byte "
+                                 "for byte, and packages/sdk/test/generate-vectors.test.ts runs every vector",
 }
 
 
@@ -2831,7 +3339,7 @@ def module_imports_self_test() -> None:
                 'fn c() -> &\'static str { r#"modules/base"# }\n'
                 'const D: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../modules/base/dist/logic.js"));\n'
                 'const E: &str = "x/../modules/y";\n')
-    rust_good = ('//! Checked like `modules/data_check.ts` does.\n'
+    rust_good = ('//! Checked like `modules/base/module.ts` says.\n'
                  '// include_str!("../../modules/base/dist/logic.js")\n'
                  'const S: &str = "node_modules/@znova/sdk/src/cli";\n'
                  'const T: &str = "spec/examples/modules/x";\n'
@@ -2845,7 +3353,7 @@ def module_imports_self_test() -> None:
               'const r = require("@znova/base/roles");\n'
               'const p = join(root, "../../modules/base");\n')
     ts_good = ('// import x from "../../../modules/base/module.ts";\n'
-               '/* the bundle path for checkers outside the SDK (modules/data_check.ts) */\n'
+               '/* a helper beside the modules (modules/data.test.ts) */\n'
                'import { defineModule } from "./define.ts";\n'
                'import ts from "typescript";\n'
                'const dir = "node_modules/typescript";\n'
@@ -2877,7 +3385,7 @@ def module_imports_self_test() -> None:
         for module in ("base", "sales"):
             (root / f"modules/{module}").mkdir(parents=True)
             (root / f"modules/{module}/module.ts").write_text("export default {};\n")
-        (root / "modules/data_check.ts").write_text("\n")
+        (root / "modules/data.test.ts").write_text("\n")
         git("add", ".", cwd=root)
         files = git("ls-files", cwd=root).splitlines()
         found = check_module_imports(files, root)
@@ -3025,7 +3533,7 @@ def check_upgrade_paths(files: list[str], cwd: Path) -> list[str]:
         if m:
             n = code.count("\n", 0, m.start()) + 1
             errors.append(f"{f}:{n}: builds framework migration steps outside the upgrade gate's paths; add the "
-                          "file to PATHS in tools/upgrade_gate.py (docs/decisions.md 5 \"RO2 gate\")")
+                          "file to FIXED_PATHS in tools/upgrade_gate.py (docs/decisions.md 5 \"RO2 gate\")")
     return errors
 
 
@@ -3049,6 +3557,2047 @@ def self_test_upgrade_paths() -> None:
         found = check_upgrade_paths(sorted(files), root)
         assert [e.split(":")[0] for e in found] == ["crates/zn-a/src/list.rs", "crates/zn-a/src/new_home.rs",
                                                    "crates/zn-a/src/tests_util.rs"], found
+        assert all("add the file to FIXED_PATHS in tools/upgrade_gate.py" in e for e in found), found
+
+
+# Routine RO6, lessons that became gates.
+
+# A dev-dependency's features unify into every bench binary of a workspace build, and tokio's `test-util` brings a
+# pausable clock that changes the timers the benches measure (it once turned the perf gate red). No manifest turns
+# it on: not a dependency entry of any table, not [workspace.dependencies], not a `[features]` list.
+TEST_UTIL = ("tokio's test-util is on: features unify into every bench binary, so time timer tests for real "
+             "(docs/structure.md section 8)")
+
+
+def dependency_tables(manifest: dict) -> list[dict]:
+    """Every dependency table of a manifest: plain, dev and build, per target too."""
+    scopes = [manifest, *manifest.get("target", {}).values()]
+    return [s.get(k, {}) for s in scopes for k in ("dependencies", "dev-dependencies", "build-dependencies")]
+
+
+def real_name(key: str, spec: object, shared: dict) -> str:
+    """The crate a dependency entry names: its `package`, else the inherited workspace entry's, else its key."""
+    spec = spec if isinstance(spec, dict) else {}
+    base = shared.get(key) if spec.get("workspace") else None
+    return spec.get("package") or (base.get("package") if isinstance(base, dict) else None) or key
+
+
+def check_manifests(files: list[str], cwd: Path) -> list[str]:
+    errors: list[str] = []
+    for f in ["Cargo.toml", *(f for f in files if f.endswith("/Cargo.toml"))]:
+        parsed_toml(f, cwd, "manifest", errors)
+    return errors
+
+
+def check_test_util(files: list[str], cwd: Path) -> list[str]:
+    errors: list[str] = []
+    root = parsed_toml("Cargo.toml", cwd, "test-util", errors)
+    if root is None:
+        return errors
+    shared = root.get("workspace", {}).get("dependencies", {})
+    crates, _ = rust_crates(files, cwd)
+    for path in ["Cargo.toml", *(f"{d}/Cargo.toml" for d in sorted(crates))]:
+        manifest = root if path == "Cargo.toml" else parsed_toml(path, cwd, "test-util", errors)
+        if manifest is None:
+            continue
+        names = {"tokio"}
+        on = False
+        for table in [*dependency_tables(manifest), manifest.get("workspace", {}).get("dependencies", {})]:
+            for key, spec in table.items():
+                if real_name(key, spec, shared) == "tokio":
+                    names.add(key)
+                    on = on or (isinstance(spec, dict) and "test-util" in spec.get("features", []))
+        wanted = {f"{name}{mark}/test-util" for name in names for mark in ("", "?")}
+        on = on or any(wanted & set(values) for values in manifest.get("features", {}).values())
+        if on:
+            errors.append(f"{path}: {TEST_UTIL}")
+    return errors
+
+
+def test_util_self_test() -> None:
+    bad = {"a": '[dev-dependencies]\ntokio = { version = "1", features = ["test-util"] }\n',
+           "b": '[target.x.dependencies]\nrt = { package = "tokio", version = "1", features = ["test-util"] }\n',
+           "c": '[features]\nfast = ["tokio?/test-util"]\n',
+           "d": '[build-dependencies.tokio]\nworkspace = true\nfeatures = ["test-util"]\n',
+           "da": '[dev-dependencies]\nrt = { workspace = true, features = ["test-util"] }\n'}
+    good = {"e": '[dev-dependencies]\ntokio = { workspace = true, features = ["macros"] }\n'
+                 '# never test-util\nother = { version = "1", features = ["test-util"] }\n'}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\n'
+                                         'rt = { package = "tokio", version = "1" }\n')
+        for name, body in {**bad, **good}.items():
+            (root / f"crates/{name}").mkdir(parents=True)
+            (root / f"crates/{name}/Cargo.toml").write_text(body)
+        git("add", ".", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_test_util(files, root)
+        assert found == [f"crates/{name}/Cargo.toml: {TEST_UTIL}" for name in bad], found
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/e"]\n\n[workspace.dependencies]\n'
+                                         'tokio = { version = "1", features = ["test-util"] }\n')
+        git("add", "Cargo.toml", cwd=root)
+        assert f"Cargo.toml: {TEST_UTIL}" in check_test_util(files, root)
+        # A broken or missing manifest is a named error, never clean and never a traceback.
+        for path in ("crates/e/Cargo.toml", "Cargo.toml"):
+            (root / path).write_text("[broken\n")
+            git("add", path, cwd=root)
+            found = check_test_util(files, root)
+            assert any(e.startswith(f"{path}: does not parse as TOML") for e in found), found
+            found = run(root, staged=False)
+            assert any(e.startswith(f"{path}: does not parse as TOML") for e in found), found
+        git("rm", "-q", "-f", "--cached", "Cargo.toml", cwd=root)
+        found = check_test_util(files, root)
+        assert found and found[0].startswith("Cargo.toml: missing from the index"), found
+
+
+# A manifest's dependency change staged without its Cargo.lock change leaves the pull request with a lock that no
+# longer matches (CI builds with the committed one). So each workspace member's `dependencies` in the index's
+# Cargo.lock names exactly the crates its manifest declares (an optional one may be absent). A change of version or
+# features alone is not seen here.
+def workspace_members(files: list[str], cwd: Path, workspace: dict) -> list[str]:
+    """The directories `[workspace]` members names, less the excluded ones (a literal member beats an exclude, as
+    in Cargo)."""
+    manifests = [f.rsplit("/", 1)[0] for f in files if f.endswith("/Cargo.toml")]
+    members = [m.rstrip("/") for m in workspace.get("members", [])]
+    patterns = [re.escape(m).replace(r"\*", "[^/]*").replace(r"\?", "[^/]") for m in members]
+
+    def under(path: str, entries: list[str]) -> bool:
+        return any(path == e or path.startswith(f"{e}/") for e in entries)
+
+    excluded = [e.rstrip("/") for e in workspace.get("exclude", [])]
+    return sorted(d for d in manifests if any(re.fullmatch(p, d) for p in patterns)
+                  and (under(d, members) or not under(d, excluded)))
+
+
+def check_lock_members(files: list[str], cwd: Path) -> list[str]:
+    errors: list[str] = []
+    root = parsed_toml("Cargo.toml", cwd, "lock", errors)
+    lock = parsed_toml("Cargo.lock", cwd, "lock", errors)
+    if root is None or lock is None:
+        return errors
+    locked = {p.get("name"): {d.split()[0] for d in p.get("dependencies", [])}
+              for p in lock.get("package", []) if "source" not in p}
+    workspace = root.get("workspace", {})
+    shared = workspace.get("dependencies", {})
+    for d in workspace_members(files, cwd, workspace):
+        path = f"{d}/Cargo.toml"
+        manifest = parsed_toml(path, cwd, "lock", errors)
+        if manifest is None:
+            continue
+        name = manifest.get("package", {}).get("name")
+        if name not in locked:
+            errors.append(f"{path}: Cargo.lock has no package {name!r}: stage Cargo.lock with the manifest")
+            continue
+        required, optional = set(), set()
+        for table in dependency_tables(manifest):
+            for key, spec in table.items():
+                is_optional = isinstance(spec, dict) and spec.get("optional")
+                (optional if is_optional else required).add(real_name(key, spec, shared))
+        for dep in sorted(required - locked[name]):
+            errors.append(f"{path}: {dep} is not in {name}'s Cargo.lock dependencies: stage Cargo.lock with "
+                          "the manifest")
+        for dep in sorted(locked[name] - required - optional):
+            errors.append(f"{path}: Cargo.lock still lists {dep} for {name}: stage Cargo.lock with the manifest")
+    return errors
+
+
+def lock_members_self_test() -> None:
+    lock = ('version = 4\n[[package]]\nname = "a"\ndependencies = ["gone", "serde 1.0.0", "zn-sql"]\n'
+            '[[package]]\nname = "serde"\nversion = "1.0.0"\nsource = "registry+x"\n')
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\n'
+                                         'sql = { path = "x", package = "zn-sql" }\n')
+        for name in ("a", "b"):
+            (root / f"crates/{name}").mkdir(parents=True)
+        (root / "crates/a/Cargo.toml").write_text(
+            '[package]\nname = "a"\n[dependencies]\nserde = "1"\nextra = { version = "1", optional = true }\n'
+            '[target.x.dev-dependencies]\nsql = { workspace = true }\nadded = "1"\n')
+        (root / "crates/b/Cargo.toml").write_text('[package]\nname = "b"\n')
+        (root / "Cargo.lock").write_text(lock)
+        git("add", ".", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_lock_members(files, root)
+        assert [e.split(": stage")[0] for e in found] == [
+            "crates/a/Cargo.toml: added is not in a's Cargo.lock dependencies",
+            "crates/a/Cargo.toml: Cargo.lock still lists gone for a",
+            "crates/b/Cargo.toml: Cargo.lock has no package 'b'"], found
+        # The index is read: a lock fixed on disk but not staged still fails.
+        fixed = lock.replace('"gone", ', '"added", ') + '[[package]]\nname = "b"\n'
+        (root / "Cargo.lock").write_text(fixed)
+        assert check_lock_members(files, root) == found
+        git("add", "Cargo.lock", cwd=root)
+        assert check_lock_members(files, root) == []
+        # Only workspace members: an excluded crate the lock does not know is ignored, unless named literally.
+        (root / "crates/x").mkdir()
+        (root / "crates/x/Cargo.toml").write_text('[package]\nname = "x"\n')
+        manifest = (root / "Cargo.toml").read_text()
+        (root / "Cargo.toml").write_text(manifest.replace('["crates/*"]', '["crates/*"]\nexclude = ["crates/x"]'))
+        git("add", ".", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        assert check_lock_members(files, root) == [], check_lock_members(files, root)
+        (root / "Cargo.toml").write_text(manifest.replace('["crates/*"]',
+                                                          '["crates/*", "crates/x"]\nexclude = ["crates/x"]'))
+        git("add", "Cargo.toml", cwd=root)
+        assert any("no package 'x'" in e for e in check_lock_members(files, root))
+        (root / "Cargo.toml").write_text(manifest)
+        git("rm", "-q", "-r", "-f", "crates/x", cwd=root)
+        git("add", "Cargo.toml", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        # Fails closed: a broken member or root manifest, a missing Cargo.lock.
+        for path in ("crates/b/Cargo.toml", "Cargo.toml"):
+            (root / path).write_text("[broken\n")
+            git("add", path, cwd=root)
+            found = check_lock_members(files, root)
+            assert any(e.startswith(f"{path}: does not parse as TOML") for e in found), found
+        git("rm", "-q", "-f", "--cached", "Cargo.lock", cwd=root)
+        found = check_lock_members(files, root)
+        assert any(e.startswith("Cargo.lock: missing from the index") for e in found), found
+
+
+# Parallel branches each take "the next free" error code from the same main, so two can register one code; when the
+# rows merge without a text conflict the code means two things. One code, one row of docs/error-codes.md.
+def check_code_rows(files: list[str], cwd: Path) -> list[str]:
+    text = read("docs/error-codes.md", cwd)
+    if text is None:
+        return ["docs/error-codes.md: missing from the index, so the error code gate cannot run"]
+    first: dict[str, int] = {}
+    errors = []
+    for m in UNRAISED_ROW.finditer(text):
+        n = text.count("\n", 0, m.start(1)) + 1
+        if m.group(1) in first:
+            errors.append(f"docs/error-codes.md:{n}: {m.group(1)} already has a row on line {first[m.group(1)]}: "
+                          "take a free code")
+        first.setdefault(m.group(1), n)
+    return errors
+
+
+def code_rows_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs").mkdir()
+        (root / "docs/error-codes.md").write_text(
+            "| `ZN-E101` | a, see `ZN-E102` |\n\n| `ZN-E102` | b |\n\n| `ZN-E101` | c |\n")
+        git("add", ".", cwd=root)
+        found = check_code_rows([], root)
+        assert found == ["docs/error-codes.md:5: ZN-E101 already has a row on line 1: take a free code"], found
+        git("rm", "-q", "-f", "--cached", "docs/error-codes.md", cwd=root)
+        found = check_code_rows([], root)
+        assert found == ["docs/error-codes.md: missing from the index, so the error code gate cannot run"], found
+
+
+# A secret scanner that reads every commit of a pull request flags a password-like name next to a string literal,
+# and the system's account files, whatever the value means. A later commit does not clear it: the fix is a new
+# branch and a new pull request, three times so far. Name a constant for what it means, or build the value
+# (`["fixture", who].join("-")`, `"x".repeat(9)`). PASSWORD_ALLOWED holds the lines older than the rule, as a
+# count per file, which only shrinks: a count above or below what the file holds fails.
+PASSWORD_LITERAL = re.compile(
+    r"""(?i)\w*pass(?:word|wd)\w*\\?["']?\s*(?::\s*(?:&\s*(?:'static\s+)?str|String|string)\s*=|[:=])\s*"""
+    r"""\\?(["'`])(?!\$|\{)(?:(?!\1)[^\n]){3,}\1""")
+# Configuration and shell files write a value without quotes.
+UNQUOTED_PASSWORD = re.compile(r"""(?i)\w*pass(?:word|wd)\w*(?:=|:[ \t]+)(?![$"'`\[{<|>&*#])[^\s"'`;|&)]{3,}""")
+ACCOUNT_FILE = re.compile(r"/etc/(?:passwd|shadow)\b")
+PASSWORD_ALLOWED: dict[str, tuple[int, str]] = {
+    "crates/zn-auth/tests/common/mod.rs": (1, "the fixture passphrase, older than the rule (#617)"),
+    "crates/zn-auth/tests/http.rs": (1, "a wrong-passphrase request body, older than the rule (#617)"),
+    "crates/zn-auth/tests/sessions.rs": (1, "a second fixture passphrase, older than the rule (#617)"),
+    "crates/zn-server/src/error.rs": (2, "error code constants named for what they refuse (#617)"),
+    "crates/zn-server/src/logging.rs": (2, "canary values the redaction tests look for (#617)"),
+    "crates/zn-server/tests/roundtrips.rs": (3, "a route name and two fixture request bodies (#617)"),
+    "crates/zn-sql/src/db/redact.rs": (2, "the redaction's own examples (#617)"),
+}
+
+
+def check_password_literals(files: list[str], cwd: Path, allowed: dict[str, tuple[int, str]] | None = None,
+                            base: str | None = None) -> list[str]:
+    # The list names files of this repository: another tree (the gate's own fixtures) has none of them stale.
+    if allowed is None:
+        allowed, listed = PASSWORD_ALLOWED, "tools/check_repo.py" in files
+    else:
+        listed = True
+    errors = allowlist_grown(files, cwd, base, "PASSWORD_ALLOWED", "rename it or build the value") if base else []
+    found = set()
+    for f, text in read_many(files, cwd).items():
+        name = f.rsplit("/", 1)[-1]
+        unquoted = f.endswith((".yml", ".yaml", ".sh", ".env")) or name.startswith(".env") or f.startswith(".githooks/")
+        hits = [n for n, line in enumerate(text.split("\n"), 1)
+                if PASSWORD_LITERAL.search(line) or ACCOUNT_FILE.search(line)
+                or (unquoted and UNQUOTED_PASSWORD.search(line))]
+        count, reason = allowed.get(f, (0, ""))
+        if f in allowed:
+            found.add(f)
+            if not reason:
+                errors.append(f"{f}: its PASSWORD_ALLOWED entry needs a reason")
+            if len(hits) < count:
+                errors.append(f"{f}: PASSWORD_ALLOWED says {count} lines and it holds {len(hits)}: lower the entry")
+        if len(hits) > count:
+            errors.append(f"{f}:{','.join(map(str, hits))}: a password-like name next to a string literal, or a system "
+                          f"account file path ({len(hits)} lines, {count} allowed): a secret scanner fails the pull "
+                          "request for good, so rename it or build the value")
+    errors += [f"{f}: stale PASSWORD_ALLOWED entry, no such file" for f in sorted(set(allowed) - found) if listed]
+    return errors
+
+
+def password_literals_self_test() -> None:
+    word, etc = "pass" + "word", "/et" + "c/"
+    bad = [f'const NO_{word.upper()}: &str = "ZN-H425";', f"let new_{word} = 'quiet owls';",
+           f'{{ "{word}": "fixture-value" }}', f'"{{\\"{word}\\": \\"fixture\\"}}"', f"{word}: `abc`,",
+           f'PG{"PASS" + "WD"}="hunter"', f'open("file://{etc}{"pass" + "wd"}")', f"{etc}shadow"]
+    good = [f"let {word} = make();", f'if {word} == "abc" {{', f'{word}: "${{VALUE}}"', f'{word}: "",',
+            f"host=h {word}=***", f'fn check_{word}(value: &str) {{}}', 'let secret_word = "abc";']
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def found(text: str, allowed: dict[str, tuple[int, str]]) -> list[str]:
+            (root / "a.rs").write_text(text)
+            git("add", "a.rs", cwd=root)
+            return check_password_literals(["a.rs"], root, allowed)
+
+        for line in bad:
+            assert found(f"{line}\n", {}), line
+        for line in good:
+            assert not found(f"{line}\n", {}), line
+        plain = [f'PG{word.upper()}=hunter2 psql', f'  POSTGRES_{word.upper()}: zn-dev-value']
+        fine = [f'PG{word.upper()}="$PW" psql', f'{word.upper()}=$(cat f)', f'  {word}: ${{{{ secrets.X }}}}',
+                f"--{word}-file=x", f"{word}:"]
+        for name in ("a.yml", "a.yaml", "a.sh", "a.env", ".env.local", ".githooks/pre-push"):
+            (root / name).parent.mkdir(exist_ok=True)
+            for lines, wanted in ((plain, True), (fine, False)):
+                for line in lines:
+                    (root / name).write_text(f"{line}\n")
+                    git("add", "-f", name, cwd=root)
+                    assert bool(check_password_literals([name], root, {})) == wanted, (name, line)
+        for line in plain:
+            assert not found(f"{line}\n", {}), line
+        two = f"{bad[0]}\n{bad[1]}\n"
+        assert found(two, {"a.rs": (2, "old")}) == []
+        assert "a.rs:1,2: a password-like name" in found(two, {"a.rs": (1, "old")})[0]
+        assert "lower the entry" in found(two, {"a.rs": (3, "old")})[0]
+        assert "needs a reason" in found(two, {"a.rs": (2, "")})[0]
+        assert "stale" in found("x\n", {"gone.rs": (1, "old")})[0]
+        # The list only shrinks: against the base commit a new key or a higher count fails.
+        (root / "tools").mkdir(exist_ok=True)
+
+        def commit(entries: str) -> None:
+            (root / "tools/check_repo.py").write_text(f"PASSWORD_ALLOWED: dict = {{{entries}}}\n")
+            git("add", "tools/check_repo.py", cwd=root)
+
+        def grown(base: str) -> list[str]:
+            listed = git("ls-files", cwd=root).splitlines()
+            return [e for e in check_password_literals(listed, root, {}, base) if "PASSWORD_ALLOWED" in e]
+
+        commit('"a.rs": (2, "old")')
+        git("-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m",
+            "base", cwd=root)
+        git("branch", "base", cwd=root)
+        for entries in ('"a.rs": (2, "old")', '"a.rs": (1, "old")', ""):
+            commit(entries)
+            assert grown("base") == [], (entries, grown("base"))
+        for entries, key in (('"a.rs": (3, "old")', "a.rs"), ('"a.rs": (2, "old"), "b.rs": (1, "new")', "b.rs")):
+            commit(entries)
+            assert len(grown("base")) == 1 and f"and {key} is new or counts more" in grown("base")[0], grown("base")
+        assert "cannot find where HEAD left" in grown("nowhere")[0], grown("nowhere")
+
+
+# A pipeline exits with its last command's status, so `cargo test | tee log` reads green when the tests fail.
+# Agents and scripts have been fooled four times. In a workflow's `run:` script and in a tracked shell script or
+# hook, a check command (cargo, pnpm, node, python, zn, a repository tool) or git, whose output a gate tests, is
+# piped only after `set -o pipefail` in the same script.
+CHECK_COMMAND = re.compile(r"""^\s*(?:\w+=\S*\s+)*(?:(?:env|time|nice|timeout\s+\S+|flock\s+\S+)\s+)*"""
+                           r"""(?:(?:ba)?sh\s+(?:-\w+\s+)*)?"""
+                           r"""(?:(?:cargo|git|pnpm|node|python3?|zn)(?=\s|$)|["']?[\w$.{}/-]*tools/[\w./-]+)""")
+PIPEFAIL = re.compile(r"(?:^|;|&&)\s*set\s[^;&|\n]*?([-+])\w*o\s+pipefail\b")
+
+
+def shell_scripts(files: list[str], cwd: Path) -> list[tuple[str, list[tuple[int, str]]]]:
+    """Each shell script as (file, numbered lines): a tracked `.sh` or hook whole, and every `run:` of a workflow."""
+    scripts = []
+    for f in files:
+        workflow = f.startswith(".github/workflows/") and f.endswith((".yml", ".yaml"))
+        if not (workflow or f.endswith(".sh") or f.startswith(".githooks/")):
+            continue
+        lines = list(enumerate((read(f, cwd) or "").split("\n"), 1))
+        if not workflow:
+            scripts.append((f, lines))
+            continue
+        at = 0
+        while at < len(lines):
+            m = re.match(r"^(\s*(?:-\s+)?)run:\s*(.*)$", lines[at][1])
+            at += 1
+            if not m:
+                continue
+            if not re.fullmatch(r"[|>][+-]?\d*\s*", m.group(2)):
+                scripts.append((f, [(at, m.group(2))]))
+                continue
+            block = []
+            while at < len(lines) and (not lines[at][1].strip()
+                                       or len(lines[at][1]) - len(lines[at][1].lstrip()) > len(m.group(1))):
+                block.append(lines[at])
+                at += 1
+            scripts.append((f, block))
+    return scripts
+
+
+def check_unchecked_pipes(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    for f, lines in shell_scripts(files, cwd):
+        safe = False
+        pending, start = "", 0
+        for n, raw in lines:
+            if raw.lstrip().startswith("#"):
+                continue
+            start = start if pending else n
+            line = pending + raw
+            if line.rstrip().endswith("\\"):
+                pending = line.rstrip().removesuffix("\\") + " "
+                continue
+            pending = ""
+            # Quoted text holds no pipe of this script, except a quoted command substitution or tool path.
+            code = re.sub(r"""'[^']*'|"(?:\\.|[^"\\])*\"""",
+                          lambda q: q.group(0) if "$(" in q.group(0) or "tools/" in q.group(0) else "Q", line)
+            code = re.sub(r"(^|\s)#.*$", "", code)
+            for m in PIPEFAIL.finditer(code):
+                safe = m.group(1) == "-"
+            if safe:
+                continue
+            for left in re.split(r"(?<![|>])\|(?!\|)&?", code)[:-1]:
+                command = re.split(r"&&|\|\||;|\$\(|\(|\{\s|\b(?:if|then|do|else|while)\s|!\s", left)[-1]
+                if CHECK_COMMAND.match(command):
+                    errors.append(f"{f}:{start}: a check command is piped without `set -o pipefail`, so its failure "
+                                  "reads as success")
+                    break
+    return errors
+
+
+def unchecked_pipes_self_test() -> None:
+    flow = ".github/workflows/ci.yml"
+    bad = {
+        flow: "steps:\n  - run: cargo test | tee log\n  - run: |\n      set -eu\n      pnpm test 2>&1 |\n"
+              "        tail -5\n  - name: x\n    run: |\n      set -o pipefail\n      set +o pipefail\n"
+              "      X=1 timeout 5 node a.mjs | grep y\n",
+        "a.sh": 'python3 gen.py \\\n  | sort\nif ! "$root/tools/guard.sh" 2>&1 | grep -q x; then :; fi\n'
+                'out="$(cargo metadata | wc -l)"\n',
+        ".githooks/pre-push": "tools/push_crates.py |& head -1\nbash tools/guard.sh | tail\nsh -e tools/x | cat\n"
+                              "if git diff --cached --name-only | grep -q x; then :; fi\n",
+    }
+    good = {
+        flow: "steps:\n  - run: df / | tail -1\n  - run: |\n      set -euo pipefail\n      cargo test | tee log\n"
+              "  - run: cargo test || echo no\n",
+        "a.sh": "# cargo test | head\nset -o pipefail\ncargo test | grep x\n",
+        ".githooks/pre-push": 'echo git | tail -1\necho "cargo test | head"\necho "a; cargo test | head"\ncase x in a|b) cargo test ;; esac\n'
+                              "cargo build >| log\n",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / ".github/workflows").mkdir(parents=True)
+        (root / ".githooks").mkdir()
+
+        def found(tree: dict[str, str]) -> list[str]:
+            for path, text in tree.items():
+                (root / path).write_text(text)
+            git("add", ".", cwd=root)
+            return check_unchecked_pipes(sorted(tree), root)
+
+        at = [e.split(": ")[0] for e in found(bad)]
+        assert at == [".githooks/pre-push:1", ".githooks/pre-push:2", ".githooks/pre-push:3", ".githooks/pre-push:4", f"{flow}:2", f"{flow}:5", f"{flow}:11", "a.sh:1", "a.sh:3", "a.sh:4"], at
+        assert found(good) == [], found(good)
+
+
+# SQL fixes no order inside one condition, so a function that ends or cancels a session beside a filter may run
+# before the filter does, on every session of the server: one test wait ended its own database's sessions. Pick
+# the pids in a MATERIALIZED CTE first and call the function over that.
+BACKEND_SIGNAL = re.compile(r"(?i)\b(?:where|and|or)(?=[\s\\(])[\s\\(]*(?:not(?=[\s\\(])[\s\\(]*)?(?:pg_catalog\.)?"
+                            r"pg_(?:terminate|cancel)_backend\s*\(")
+
+
+def check_backend_signals(files: list[str], cwd: Path) -> list[str]:
+    scanned = [f for f in files if f.endswith((".rs", ".sql", ".py", ".sh", ".ts", ".yml", ".yaml"))]
+    errors = []
+    for f, text in read_many(scanned, cwd).items():
+        for m in BACKEND_SIGNAL.finditer(text):
+            errors.append(f"{f}:{text.count(chr(10), 0, m.start()) + 1}: a session is ended or cancelled inside a "
+                          "condition, so it may run before the filters; pick the pids in a MATERIALIZED CTE first")
+    return errors
+
+
+def backend_signals_self_test() -> None:
+    end, cancel = "pg_term" + "inate_backend", "pg_can" + "cel_backend"
+    bad = [f"SELECT 1 FROM pg_stat_activity WHERE {end}(pid)", f"WHERE a = 'x' AND NOT {end}(pid, 5000)",
+           f"where x or \\\n             pg_catalog.{cancel} (pid)", f"WHERE\n  {cancel}(pid)", f"WHERE ({end}(pid))",
+           f"AND(NOT ({end}(pid)))"]
+    good = [f"SELECT {end}(pid, 5000) FROM pg_stat_activity WHERE application_name = $1",
+            f"PERFORM {end}(pid) FROM picked;", f"never a filter beside `{end}` in one WHERE"]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def found(text: str) -> list[str]:
+            (root / "a.rs").write_text(text)
+            git("add", "a.rs", cwd=root)
+            return check_backend_signals(["a.rs"], root)
+
+        for sql in bad:
+            assert found(sql), sql
+        for sql in good:
+            assert not found(sql), sql
+
+
+# A baseline pushed as null "for CI to fill" is a red perf run by design: tools/bench.py refuses it only there,
+# after a build and a measurement. Get the numbers before the push that adds the bench.
+def check_bench_baselines(files: list[str], cwd: Path) -> list[str]:
+    path = "tools/bench-baselines.json"
+    text = read(path, cwd)
+    if text is None:
+        return [f"{path}: missing from the index, so the baseline gate cannot run"]
+    try:
+        baselines = json.loads(text)
+        entries = list(baselines.items())
+    except (ValueError, AttributeError):
+        return [f"{path}: does not parse as a JSON object"]
+    errors = []
+    for name, entry in entries:
+        for key in ("ir", "blocks"):
+            value = entry.get(key) if isinstance(entry, dict) else None
+            # json.loads also reads NaN and Infinity; a bench runs some instructions, and may allocate nothing.
+            if type(value) not in (int, float) or not math.isfinite(value) or (key == "ir" and value <= 0):
+                errors.append(f"{path}: {name} has no number for `{key}`: measure it before the push")
+    return errors
+
+
+def bench_baselines_self_test() -> None:
+    path = "tools/bench-baselines.json"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "tools").mkdir()
+
+        def found(text: str) -> list[str]:
+            (root / path).write_text(text)
+            git("add", path, cwd=root)
+            return check_bench_baselines([path], root)
+
+        assert found('{"a": {"ir": 1.5, "blocks": 0}}') == []
+        for entry, keys in (('{"ir": null, "blocks": 1}', ["ir"]), ('{"ir": 1, "blocks": null}', ["blocks"]),
+                            ('{"ir": "1", "blocks": true}', ["ir", "blocks"]), ("{}", ["ir", "blocks"]),
+                            ('{"ir": NaN, "blocks": Infinity}', ["ir", "blocks"]), ('{"ir": 0, "blocks": 0}', ["ir"]),
+                            ("null", ["ir", "blocks"])):
+            errors = found(f'{{"a": {entry}}}')
+            assert [e.split("`")[1] for e in errors] == keys, (entry, errors)
+        for broken in ("[", "[]"):
+            assert "does not parse" in found(broken)[0], broken
+        git("rm", "-q", "-f", path, cwd=root)
+        assert "missing from the index" in check_bench_baselines([], root)[0]
+
+
+# A test file that no runner reads passes by never running (#630). `pnpm test` runs the globs written in
+# package.json's "test" script, read from there so the two cannot drift; `zn test` reads the direct files of a
+# module's lib/, models/ and logic/ (packages/sdk/src/tests.ts), all within those globs, so they are the one list.
+# Structure 6.6: a module's lib file, logic file and model file with functions have their test beside them.
+TEST_FILE_SUFFIX = ".test.ts"
+MODULE_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+\.ts$")
+MODULE_MODEL = re.compile(r"modules/[^/]+/models/[^/]+\.ts$")
+# lib/ and logic/ are flat: no runner reads a test in a folder under them, so a nested file is refused.
+NESTED_LIB = re.compile(r"modules/[^/]+/(lib|logic)/[^/]+/.+\.ts$")
+# A `get`, `test`, `run`, `batch` or `compute` member (method, property, shorthand or quoted key) on a line that is not
+# a comment: the functions of `computes`, `defaults`, `checks` and `actions`. A field of one of those names
+# (`run: f.string(...)`) is none. It errs towards asking for a test.
+FUNCTION_KEY = r"(?:get|test|run|batch|compute)"
+MODEL_FUNCTION = re.compile(r"^(?![ \t]*(?://|/?\*)).*?(?:^|[{,])[ \t]*(?:async[ \t]+)?"
+                            rf"(?:{FUNCTION_KEY}[ \t]*(?:\(|:(?![ \t]*f\.)|[,}}]|$)"
+                            rf"""|(["']){FUNCTION_KEY}\1[ \t]*:(?![ \t]*f\.))""", re.M)
+
+
+def test_globs(package_json: str) -> list[re.Pattern]:
+    """The file arguments of the "test" script, each as a pattern: `*` and `?` stay within one path segment and
+    skip a leading dot, as in Node's globs. Empty when there is none, or one uses syntax this does not read: among
+    them an unquoted `**`, which sh expands as `*` before Node sees it."""
+    try:
+        script = json.loads(package_json)["scripts"]["test"]
+        # posix=False keeps a word's quotes, which say whether sh leaves it to Node. It also cuts a partly quoted word
+        # in pieces (`"y"*.test.ts`), and a piece read alone is a wider glob than sh runs: each `.ts` word must read the
+        # same once quotes are gone. (Whole word counts differ already on the script's `$(node -p "...")`.)
+        raw = [(w, w[:1] in "\"'" and w[-1:] == w[:1]) for w in shlex.split(script, posix=False)]
+        words = [(w[1:-1] if quoted else w, quoted) for w, quoted in raw]
+        if [w for w, _ in words if ".ts" in w] != [w for w in shlex.split(script) if ".ts" in w]:
+            return []
+        words = [(w, quoted) for w, quoted in words if w.endswith(".ts")]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return []
+    if any(any(c in w for c in "{[(") or ("**" in w and not quoted) for w, quoted in words):
+        return []
+    wild = {"*": "[^/]*", "?": "[^/]"}
+    patterns = []
+    for word, _ in words:
+        parts = []
+        for segment in word.removeprefix("./").split("/"):
+            if segment == "**":
+                parts.append(r"(?:(?!\.)[^/]+/)*")
+                continue
+            hidden = r"(?!\.)" if segment[:1] in wild else ""
+            parts.append(hidden + "".join(wild.get(c, re.escape(c)) for c in segment) + "/")
+        patterns.append(re.compile("".join(parts).removesuffix("/")))
+    return patterns
+
+
+def check_test_files(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    tests = [f for f in files if f.endswith(TEST_FILE_SUFFIX)]
+    if tests:
+        globs = test_globs(read("package.json", cwd) or "")
+        if not globs:
+            errors.append('package.json: cannot read the test globs from scripts.test (plain paths with `*`, a quoted '
+                          '`**` or `?`), so the test file gate cannot run')
+        else:
+            errors += [f"{f}: `pnpm test` never runs it: no glob in package.json's test script matches; move it or add "
+                       "the glob" for f in tests if not any(g.fullmatch(f) for g in globs)]
+    tracked = set(files)
+    for f in files:
+        if f.endswith((TEST_FILE_SUFFIX, ".d.ts")):
+            continue
+        beside = f.removesuffix(".ts") + TEST_FILE_SUFFIX
+        if nested := NESTED_LIB.match(f):
+            errors.append(f"{f}: a module's {nested[1]}/ holds its files directly; move this one up")
+        elif flat := MODULE_LIB.match(f):
+            if beside not in tracked:
+                errors.append(f"{f}: a module's {flat[1]} file needs its test beside it, {beside}")
+        elif MODULE_MODEL.match(f) and beside not in tracked and MODEL_FUNCTION.search(read(f, cwd) or ""):
+            errors.append(f"{f}: a model file with functions needs its test beside it, {beside}")
+    return errors
+
+
+def test_files_self_test() -> None:
+    script = ('node --test --x=$(node -p "Math.max(2, 1)") $TEST_FLAGS "packages/sdk/test/*.test.ts" '
+              '"modules/*.test.ts" "modules/*/lib/*.test.ts"')
+    good = {
+        "package.json": json.dumps({"scripts": {"test": script}}),
+        "packages/sdk/test/a.test.ts": "",
+        "modules/data.test.ts": "",
+        "modules/m/lib/a.ts": "",
+        "modules/m/lib/a.test.ts": "",
+        "modules/m/lib/b.server.ts": "",
+        "modules/m/lib/b.server.test.ts": "",
+        "modules/m/lib/types.d.ts": "",
+        "modules/m/models/order.ts": "",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+
+        def found(extra: dict[str, str]) -> list[str]:
+            for path, text in {**good, **extra}.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            git("add", "-A", cwd=root)
+            errors = check_test_files(git("ls-files", cwd=root).splitlines(), root)
+            for path in extra:
+                git("rm", "-qf", path, cwd=root) if path not in good else (root / path).write_text(good[path])
+            git("add", "-A", cwd=root)
+            return errors
+
+        assert found({}) == [], found({})
+        # Outside the globs: another folder, a deeper one, a hidden file.
+        for path in ("spec/x.test.ts", "packages/sdk/test/deep/a.test.ts", "modules/m/models/a.test.ts",
+                     "modules/m/lib/.a.test.ts"):
+            errors = found({path: ""})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: `pnpm test` never runs it"), errors
+        for path in ("modules/m/lib/c.ts", "modules/m/lib/c.server.ts"):
+            errors = found({path: ""})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's lib file needs"), errors
+        for folder in ("lib", "logic"):
+            path = f"modules/m/{folder}/deep/d.ts"
+            errors = found({path: ""})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's {folder}/ holds"), errors
+        # With the globs of logic and model tests, so only the beside-test gate speaks.
+        globs = ' "modules/*/logic/*.test.ts" "modules/*/models/*.test.ts"'
+        wide = {"package.json": json.dumps({"scripts": {"test": script + globs}})}
+        path = "modules/m/logic/e.ts"
+        errors = found({path: ""})
+        assert len(errors) == 1 and errors[0].startswith(f"{path}: a module's logic file needs"), errors
+        assert found({**wide, path: "", "modules/m/logic/e.test.ts": ""}) == []
+        # A model file needs a test only when it defines functions.
+        path = "modules/m/models/line.ts"
+        for text in ("  get: (o) => o.a,\n", "      test(order) {\n", "  run: confirm,\n",
+                     "  total: { uses: (o) => [o.a], compute: sum },\n", "    async run(order, ctx) {\n",
+                     "    batch(orders, ctx) {\n", "  batch: confirmAll,\n", "  total: { uses, get },\n",
+                     "  named: { test, message },\n", "    get\n", '  "run": confirm,\n', "  'batch': all,\n"):
+            errors = found({path: text})
+            assert len(errors) == 1 and errors[0].startswith(f"{path}: a model file with functions"), (text, errors)
+            assert found({**wide, path: text, "modules/m/models/line.test.ts": ""}) == [], text
+        for text in ('  run: f.string("Run"),\n', "  // test: none\n", "   * get: the value\n",
+                     "  ok: HEX.test(value),\n", '  label: "Run the test",\n',
+                     "  // a, test: x\n", "   * of { get } and more\n", '  writes: ["run", "test"],\n',
+                     "  uses: (o) => [o.a, o.run],\n"):
+            assert found({path: text}) == [], text
+        # A quoted `**` reaches Node; an unquoted one is sh's to expand, as `*`.
+        deep = {"package.json": json.dumps({"scripts": {"test": script + ' "spec/**/*.test.ts"'}}), "spec/a/b.test.ts": ""}
+        assert found(deep) == [], "self-test: a quoted ** is not read"
+        # A script that cannot be read fails closed.
+        for text in ("", "{}", json.dumps({"scripts": {"test": "node --test"}}),
+                     json.dumps({"scripts": {"test": 'node --test "packages/{sdk}/test/*.test.ts"'}}),
+                     json.dumps({"scripts": {"test": script + " spec/**/*.test.ts"}}),
+                     # Partly quoted words: cut in two, a quote inside one word, and a quote closing before the end.
+                     json.dumps({"scripts": {"test": script + ' "y".test.ts"z"'}}),
+                     json.dumps({"scripts": {"test": script + ' "y"*.test.ts'}}),
+                     json.dumps({"scripts": {"test": script + ' x"y"*.test.ts'}})):
+            errors = found({"package.json": text})
+            assert len(errors) == 1 and errors[0].startswith("package.json: cannot read"), (text, errors)
+        # The whole run reaches the gate.
+        (root / "modules/m/lib/c.ts").write_text("")
+        (root / "Cargo.toml").write_text("[workspace]\n")
+        git("add", "-A", cwd=root)
+        assert any("modules/m/lib/c.ts: a module's lib" in e for e in run(root, staged=False)), "self-test: run skips it"
+
+
+# Routine RO6: Python's `decimal` keeps 28 digits by default and rounds without a word, which once rounded every wide
+# quotient of a vector generator. A tracked Python file that imports it must install a context that traps both Inexact
+# and Rounded: `setcontext(X)`, `with localcontext(X)` or `with localcontext(ctx=X)` where X is such a `Context(...)`
+# (inline or assigned to a plain name), `with localcontext(traps=[...])`, or `getcontext().traps[...] = True` for
+# both. Nothing may drop them again: a `traps[...] = False`, a `clear_traps()`, or any other `setcontext` or
+# `localcontext` whose context does not trap both (a bare `localcontext()` too: what it copies is not known here) is
+# refused at its own line. An install inside a function counts only when something in the file calls that name.
+# Reachability by name is an approximation, and nothing here proves every computation runs under the context: a
+# generator's `Fraction` check stays the backstop.
+DECIMAL_CONTEXT = ("imports `decimal` but installs no context that traps Inexact and Rounded, so it rounds to 28 "
+                   "digits silently: setcontext(Context(prec=..., traps=[InvalidOperation, Inexact, Rounded])) "
+                   "before computing, or list the file in tools/check_repo.py DECIMAL_CONTEXT_ALLOWED with the reason")
+DECIMAL_CONTEXT_ALLOWED = {
+    "tools/upgrade_gate.py": "only builds Decimals from text and compares them, both exact in any context",
+}
+DECIMAL_TRAPS = {"Inexact", "Rounded"}
+DECIMAL_UNTRAPPED = ("turns off or leaves out the Inexact or Rounded trap, so `decimal` can round without a word: "
+                     "use a context that traps both")
+
+
+def last_name(node: ast.AST) -> str:
+    return node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+
+
+def trapping_call(node: ast.AST, name: str) -> bool:
+    """Whether `node` calls `name` with a literal `traps=` holding both."""
+    return isinstance(node, ast.Call) and last_name(node.func) == name and any(
+        k.arg == "traps" and isinstance(k.value, (ast.List, ast.Tuple, ast.Set))
+        and DECIMAL_TRAPS <= {last_name(e) for e in k.value.elts} for k in node.keywords)
+
+
+def trapping_names(nodes: list[ast.AST]) -> set[str]:
+    """The plain names assigned a `Context` that traps both."""
+    return {t.id for n in nodes if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None
+            and trapping_call(n.value, "Context")
+            for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)}
+
+
+def trapping_context(args: list[ast.expr], named: set[str]) -> bool:
+    return bool(args) and (trapping_call(args[0], "Context")
+                           or (isinstance(args[0], ast.Name) and args[0].id in named))
+
+
+def local_args(call: ast.Call) -> list[ast.expr]:
+    return call.args or [k.value for k in call.keywords if k.arg == "ctx"]
+
+
+def sets_decimal_traps(tree: ast.Module) -> bool:
+    nodes = list(ast.walk(tree))
+    named = trapping_names(nodes)
+    called = {last_name(n.func) for n in nodes if isinstance(n, ast.Call)}
+
+    def reached(node: ast.AST):
+        """Every node under `node` outside the functions nothing calls by name."""
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name not in called:
+                continue
+            yield child
+            yield from reached(child)
+
+    flags = set()
+    for n in reached(tree):
+        if isinstance(n, ast.Call) and last_name(n.func) == "setcontext" and trapping_context(n.args, named):
+            return True
+        if isinstance(n, (ast.With, ast.AsyncWith)):
+            for item in n.items:
+                e = item.context_expr
+                if isinstance(e, ast.Call) and last_name(e.func) == "localcontext" and (
+                        trapping_context(local_args(e), named) or trapping_call(e, "localcontext")):
+                    return True
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and n.value.value is True:
+            for t in n.targets:
+                if (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Attribute) and t.value.attr == "traps"
+                        and isinstance(t.value.value, ast.Call) and last_name(t.value.value.func) == "getcontext"):
+                    flags.add(last_name(t.slice))
+    return DECIMAL_TRAPS <= flags
+
+
+def untraps_decimal(tree: ast.Module) -> list[int]:
+    """The lines that drop or leave out one of the two traps, whether or not anything calls them."""
+    nodes = list(ast.walk(tree))
+    named = trapping_names(nodes)
+
+    def drops(n: ast.AST) -> bool:
+        if isinstance(n, ast.Assign):
+            return isinstance(n.value, ast.Constant) and not n.value.value and any(
+                isinstance(t, ast.Subscript) and last_name(t.value) == "traps" and last_name(t.slice) in DECIMAL_TRAPS
+                for t in n.targets)
+        if not isinstance(n, ast.Call):
+            return False
+        called = last_name(n.func)
+        if called == "setcontext":
+            return not trapping_context(n.args, named)
+        if called == "localcontext":
+            # A `traps=` here replaces the context's own.
+            if any(k.arg == "traps" for k in n.keywords):
+                return not trapping_call(n, "localcontext")
+            return not trapping_context(local_args(n), named)
+        return called == "clear_traps"
+
+    return sorted(n.lineno for n in nodes if drops(n))
+
+
+def check_decimal_context(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    # The repository's own list is stale only in a tree that holds this file (not in the self-tests' fixtures).
+    if allowed is None:
+        allowed = DECIMAL_CONTEXT_ALLOWED if "tools/check_repo.py" in files else {}
+    errors, used = [], set()
+    for f in files:
+        if not f.endswith(".py"):
+            continue
+        source = read(f, cwd)
+        if source is None:
+            errors.append(f"{f}: cannot read it from the index, so the decimal context gate cannot check it")
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError as e:
+            errors.append(f"{f}:{e.lineno}: does not parse, so the decimal context gate cannot check it")
+            continue
+        lines = [n.lineno for n in ast.walk(tree)
+                 if (isinstance(n, ast.Import) and any(a.name == "decimal" for a in n.names))
+                 or (isinstance(n, ast.ImportFrom) and n.module == "decimal" and n.level == 0)]
+        if not lines:
+            continue
+        off = untraps_decimal(tree)
+        if sets_decimal_traps(tree) and not off:
+            continue
+        if f in allowed:
+            used.add(f)
+            continue
+        errors += [f"{f}:{n}: {DECIMAL_UNTRAPPED}" for n in off] or [f"{f}:{min(lines)}: {DECIMAL_CONTEXT}"]
+    for f in sorted(set(allowed) - used):
+        errors.append(f"{f}: a stale DECIMAL_CONTEXT_ALLOWED entry in tools/check_repo.py: the file is gone, imports "
+                      "no decimal or traps already; remove the entry")
+    return errors
+
+
+def decimal_context_self_test() -> None:
+    head = "from decimal import Context, Decimal, Inexact, Rounded, localcontext, setcontext\n"
+    good = {
+        "named.py": head + "EXACT = Context(prec=99, traps=[Inexact, Rounded])\ndef f():\n    setcontext(EXACT)\n"
+                    "f()\n",
+        "keyword.py": head + "EXACT = Context(traps=[Inexact, Rounded])\nwith localcontext(ctx=EXACT):\n    pass\n",
+        "inline.py": "import decimal\ndecimal.setcontext(decimal.Context(traps=[decimal.Inexact, decimal.Rounded]))\n",
+        "local.py": head + "with localcontext(traps=[Inexact, Rounded]):\n    pass\n",
+        "current.py": "from decimal import Inexact, Rounded, getcontext\ngetcontext().traps[Inexact] = True\n"
+                      "getcontext().traps[Rounded] = True\n",
+        "none.py": "from fractions import Fraction\nimport json\n",
+    }
+    bad = {
+        "bare.py": "from decimal import Decimal\nDecimal(1) / 3\n",
+        "nested.py": "def f():\n    import decimal as d\n    return d.Decimal(1)\n",
+        "unused.py": head + "EXACT = Context(prec=99, traps=[Inexact, Rounded])\n",
+        "partial.py": head + "setcontext(Context(prec=99, traps=[Inexact]))\n",
+        "other.py": head + "EXACT = Context(traps=[Inexact, Rounded])\nsetcontext(Context(prec=4000))\n",
+        "unentered.py": head + "localcontext(traps=[Inexact, Rounded])\n",
+        "half.py": "from decimal import Inexact, getcontext\ngetcontext().traps[Inexact] = True\n",
+        "broken.py": "def (\n",
+        "uncalled.py": head + "def f():\n    setcontext(Context(traps=[Inexact, Rounded]))\n",
+        "outer.py": head + "def f():\n    def g():\n        setcontext(Context(traps=[Inexact, Rounded]))\n    g()\n",
+        "attribute.py": head + "class A:\n    def f(self):\n        ctx = Context(traps=[Inexact, Rounded])\n"
+                        "        setcontext(self.ctx)\nA().f()\n",
+        "stored.py": head + "class A:\n    def f(self):\n        self.ctx = Context(traps=[Inexact, Rounded])\n"
+                     "        setcontext(ctx)\nA().f()\n",
+        "off.py": head + "EXACT = Context(traps=[Inexact, Rounded])\nsetcontext(EXACT)\nEXACT.traps[Inexact] = False\n",
+        "offcurrent.py": head + "from decimal import getcontext\nsetcontext(Context(traps=[Inexact, Rounded]))\n"
+                         "getcontext().traps[Rounded] = False\n",
+        # Each installs a trapping context on line 3, then drops it on line 4.
+        **{f"drop_{name}.py": head + "EXACT = Context(traps=[Inexact, Rounded])\nsetcontext(EXACT)\n" + last
+           for name, last in (("set", "setcontext(Context(prec=9))\n"),
+                              ("local", "with localcontext() as c:\n    pass\n"),
+                              ("override", "with localcontext(EXACT, traps=[Inexact]):\n    pass\n"),
+                              ("clear", "EXACT.clear_traps()\n"),
+                              ("uncalled", "def f(): setcontext(Context())\n"))},
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        for name, body in (good | bad).items():
+            (root / name).write_text(body)
+        git("add", *good, *bad, cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_decimal_context(files, root, {})
+        assert {e.partition(":")[0] for e in found} == set(bad), found
+        for name in ("drop_set.py", "drop_local.py", "drop_override.py", "drop_clear.py", "drop_uncalled.py"):
+            assert [e for e in found if e.startswith(name)] == [f"{name}:4: {DECIMAL_UNTRAPPED}"], (name, found)
+        assert any(e.startswith("nested.py:2: ") for e in found), found
+        assert f"off.py:4: {DECIMAL_UNTRAPPED}" in found and f"offcurrent.py:4: {DECIMAL_UNTRAPPED}" in found, found
+        ghost = check_decimal_context([*files, "ghost.py"], root, {})
+        assert any(e.startswith("ghost.py: cannot read") for e in ghost), ghost
+        assert not [e for e in check_decimal_context(files, root, {"bare.py": "r"}) if e.startswith("bare.py")]
+        for entry in ("named.py", "none.py", "gone.py"):
+            stale = check_decimal_context(files, root, {entry: "r"})
+            assert any(e.startswith(f"{entry}: a stale DECIMAL_CONTEXT_ALLOWED") for e in stale), stale
+
+
+# "System reviews" in docs/status.md is the review log: its intro, the table and the "Next review" paragraph. Notes of
+# finished work drifted into it twice (the 2026-12-24b and 2026-12-25g reviews); they belong in docs/status-history.md.
+REVIEW_SECTION = "a paragraph under \"System reviews\" that is neither its intro, a table row nor the \"Next review\" " \
+                 "paragraph: move notes of finished work to docs/status-history.md"
+
+
+def review_section_errors(text: str, name: str = "docs/status.md") -> list[str]:
+    """Known limit: a note glued to the end of the "Next review" paragraph reads as its continuation."""
+    lines = [line.rstrip() for line in text.splitlines()]
+    try:
+        start = lines.index("## System reviews")
+    except ValueError:
+        # A renamed or missing heading would turn the gate off without a word.
+        return [f"{name}: no \"## System reviews\" heading, so the review log gate cannot find its section"]
+    errors, table_seen, previous_blank = [], False, True
+    for n, line in enumerate(lines[start + 1:], start + 2):
+        if line.startswith("## "):
+            break
+        if not line.strip():
+            previous_blank = True
+            continue
+        if line.startswith("|"):
+            table_seen, previous_blank = True, False
+            continue
+        if previous_blank or (table_seen and lines[n - 2].startswith("|")):
+            # A new paragraph: before the table it is the intro, after it only "Next review" may stand.
+            if table_seen and not line.startswith("Next review:"):
+                errors.append(f"{name}:{n}: {REVIEW_SECTION}")
+        previous_blank = False
+    return errors
+
+
+def check_review_section(files: list[str], cwd: Path) -> list[str]:
+    if "docs/status.md" not in files:
+        return []
+    text = read("docs/status.md", cwd)
+    if text is None:
+        return ["docs/status.md: cannot read it from the index, so the review section gate cannot check it"]
+    return review_section_errors(text)
+
+
+def review_section_self_test() -> None:
+    head = "# Status\n\n## System reviews\n\nIntro line.\nMore intro.\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n"
+    tail = "\n## Routines\n\nAnything here.\n\nMore.\n"
+    good = head + "Next review: due soon,\nsecond line.\n" + tail
+    assert review_section_errors(good) == [], review_section_errors(good)
+    bad = head + "Next review: due soon.\n\nHardening, a pass: notes.\nmore notes.\n" + tail
+    assert review_section_errors(bad) == [f"docs/status.md:14: {REVIEW_SECTION}"], review_section_errors(bad)
+    glued = head + "Next review: due soon.\n\nA note.\nB note.\n\nC note.\n" + tail
+    assert len(review_section_errors(glued)) == 2, review_section_errors(glued)
+    assert review_section_errors("# Status\n") == ["docs/status.md: no \"## System reviews\" heading, so the review "
+                                                     "log gate cannot find its section"]
+    assert review_section_errors(good.replace("## System reviews", "## System reviews  ")) == []
+    glued_row = head.replace("| 1 | 2 |\n\n", "| 1 | 2 |\nHardening note.\n\n") + "Next review: x.\n" + tail
+    assert review_section_errors(glued_row) == [f"docs/status.md:11: {REVIEW_SECTION}"], review_section_errors(glued_row)
+    # Through the gate itself, as run() calls it: a stray paragraph and an unreadable file both fail.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs").mkdir()
+        (root / "docs/status.md").write_text(bad)
+        git("add", "docs/status.md", cwd=root)
+        assert check_review_section(["docs/status.md"], root) == [f"docs/status.md:14: {REVIEW_SECTION}"]
+        # run() needs a whole repository; that it calls this gate is read from its source.
+        import inspect
+
+        assert "check_review_section(files, cwd)" in inspect.getsource(run), "run() must call check_review_section"
+        git("rm", "-q", "--cached", "docs/status.md", cwd=root)
+        assert check_review_section(["docs/status.md"], root) == [
+            "docs/status.md: cannot read it from the index, so the review section gate cannot check it"]
+    # A paragraph between table rows is refused too, and the next section's paragraphs are not this gate's.
+    split = head.replace("| 1 | 2 |\n", "| 1 | 2 |\n\nStray.\n\n| 3 | 4 |\n") + "Next review: x.\n" + tail
+    assert len(review_section_errors(split)) == 1, review_section_errors(split)
+
+
+# Every setting the code reads is documented (#690): a `ZN_*` name in a string literal of a source file under
+# `crates/`, `packages/` or `tools/zn-t/` must be named in docs/structure.md's settings subsection or CLAUDE.md's
+# Commands, the other direction of check_guide_settings. Comments and markdown are not read: only quoted literals.
+# Known limit: a name built at run time (concat!("ZN_", ...), a JS template literal) is not seen; none exists.
+CODE_SETTING = re.compile(r"[\"'](ZN_[A-Z0-9_]*[A-Z0-9])[\"']")
+CODE_SETTING_ROOTS = ("crates/", "packages/", "tools/zn-t/")
+CODE_SETTING_SUFFIXES = (".rs", ".ts")
+
+
+def code_settings_errors(sources: dict[str, str], known: str) -> list[str]:
+    names = set(re.findall(r"\bZN_[A-Z0-9_]*[A-Z0-9]\b", known))
+    errors = []
+    for path, text in sorted(sources.items()):
+        for n, line in enumerate(text.splitlines(), 1):
+            for m in CODE_SETTING.finditer(line):
+                if m.group(1) not in names:
+                    errors.append(f"{path}:{n}: {m.group(1)} is read by the code but named in neither docs/structure.md's "
+                                  "settings nor CLAUDE.md's Commands; document it (a test or bench setting goes in the "
+                                  "\"Test and bench settings\" block)")
+    return errors
+
+
+def check_code_settings(files: list[str], cwd: Path) -> list[str]:
+    sources = [f for f in files if f.startswith(CODE_SETTING_ROOTS) and f.endswith(CODE_SETTING_SUFFIXES)]
+    if not sources:
+        return []
+    settings = settings_section(read("docs/structure.md", cwd) or "")
+    if settings is None:
+        return ["docs/structure.md: no `### Server and build settings` subsection to check the code's settings against"]
+    known = settings + "\n" + (commands_section(read("CLAUDE.md", cwd) or "") or "")
+    texts = {f: read(f, cwd) for f in sources}
+    return [f"{f}: cannot read it from the index, so the code settings gate cannot check it"
+            for f, text in texts.items() if text is None] \
+        + code_settings_errors({f: text for f, text in texts.items() if text is not None}, known)
+
+
+def code_settings_self_test() -> None:
+    known = "ZN_LISTEN 1, ZN_FILTER_NODES 200\n"
+    sources = {"a.rs": 'let x = var("ZN_LISTEN");\n// a comment naming `ZN_GONE` is not read\n',
+               "b.ts": "const y = env['ZN_FILTER_NODES'];\nconst z = env[\"ZN_UNDOCUMENTED\"];\n",
+               "c.rs": 'msg.starts_with("ZN-M152: ZN_NOT_A_LITERAL must be")\n'}
+    found = code_settings_errors(sources, known)
+    assert [e.split(" is ")[0] for e in found] == ["b.ts:2: ZN_UNDOCUMENTED"], found
+    assert code_settings_errors({"d.rs": 'var("ZN_FILTER_NODE")\n'}, known), "a prefix of a known name is not known"
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "crates/zn-a/src").mkdir(parents=True)
+        (root / "docs").mkdir()
+        (root / "CLAUDE.md").write_text("# x\n## Commands\n```\nZN_FROM_COMMANDS 1\n```\n## Working\n")
+        (root / "docs/structure.md").write_text("# s\n### Server and build settings\n```\nZN_FROM_STRUCTURE 1\n```\n"
+                                                "## 8. Next\nZN_AFTER_SECTION\n")
+        (root / "crates/zn-a/src/lib.rs").write_text('a("ZN_FROM_COMMANDS"); b("ZN_FROM_STRUCTURE");\n'
+                                                     'c("ZN_AFTER_SECTION");\n')
+        (root / "docs/note.rs").write_text('d("ZN_OUTSIDE_ROOTS");\n')
+        git("add", "CLAUDE.md", "docs", "crates", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        found = check_code_settings(files, root)
+        assert [e.split(" is ")[0] for e in found] == ["crates/zn-a/src/lib.rs:2: ZN_AFTER_SECTION"], found
+        assert check_code_settings([*files, "crates/zn-a/src/ghost.rs"], root)[0].startswith(
+            "crates/zn-a/src/ghost.rs: cannot read"), "an unreadable source fails"
+        (root / "docs/structure.md").write_text("# s\n")
+        git("add", "docs/structure.md", cwd=root)
+        assert check_code_settings(files, root)[0].startswith("docs/structure.md: no `### Server and build"), \
+            "a missing settings subsection fails"
+    # run() needs a whole repository; that it calls this gate is read from its source.
+    import inspect
+
+    assert "check_code_settings(files, cwd)" in inspect.getsource(run), "run() must call check_code_settings"
+
+
+# Vue's compiler is read through one wrapper (decisions 4.2 part 11.1; decisions 10's wrapper rule, for TypeScript): no
+# tracked source file but those of VUE_IMPORT_ALLOWED imports, re-exports or requires `vue`, `vue/...` or `@vue/...`
+# (the `vue` package re-exports the compilers). Comments are removed first; the import forms are `from`, `import`,
+# a dynamic `import()`, `require()`, the call of a call's result (`createRequire(url)("vue")`) and any call whose one
+# argument is the name (`const load = createRequire(url); load("vue")`). A package name as other data (the tool hash's
+# `packageFolder(root, "@vue/compiler-dom")`, a test's fixture) is not an import. A name built at run time
+# (`"v" + "ue"`) is not seen: the gate reads text, and review catches the rest.
+# Each allowlist entry needs its reason, and an entry whose file no longer imports Vue fails as stale. The client and
+# the Vite plugin add their entries when they land.
+VUE_IMPORT_ALLOWED = {
+    "packages/sdk/src/view-parse.ts": "the view parser's wrapper: zn-build reads views/ with Vue's template parser, and "
+                                      "the file exports our own types only",
+}
+VUE_SOURCE = (".ts", ".mts", ".cts", ".js", ".mjs", ".cjs", ".vue")
+VUE_CALL = re.compile(r"\)\s*\(\s*([\"'`])(@vue/[\w./-]*|vue(?:/[\w./-]*)?)\1"
+                      r"|[\w$\]]\s*\(\s*([\"'`])(@vue/[\w./-]*|vue(?:/[\w./-]*)?)\3\s*\)")
+VUE_IMPORT = "Vue is read only through its wrapper, packages/sdk/src/view-parse.ts (decisions 4.2 part 11.1)"
+
+
+def vue_import_errors(sources: dict[str, str], allowed: dict[str, str]) -> list[str]:
+    errors, importers = [], set()
+    for path, text in sorted(sources.items()):
+        code = without_c_comments(text)
+        # Keyed by the specifier's opening quote, so an import form and its literal are one hit.
+        hits = {m.start(1): m.group(2) for m in MODULE_SPECIFIER.finditer(code)
+                if m.group(2) == "vue" or m.group(2).startswith(("vue/", "@vue/"))}
+        hits.update({m.start(1) if m.group(1) else m.start(3): m.group(2) or m.group(4) for m in VUE_CALL.finditer(code)})
+        if hits:
+            importers.add(path)
+        if path in allowed:
+            continue
+        for at, spec in sorted(hits.items()):
+            errors.append(f"{path}:{code.count(chr(10), 0, at) + 1}: names {spec!r}: {VUE_IMPORT}; a new reader of Vue "
+                          "goes in tools/check_repo.py VUE_IMPORT_ALLOWED with its reason")
+    for path, reason in sorted(allowed.items()):
+        if not reason.strip():
+            errors.append(f"VUE_IMPORT_ALLOWED: {path} has no reason")
+        if path not in importers:
+            errors.append(f"VUE_IMPORT_ALLOWED: {path} is stale (not a tracked source that imports Vue); drop the entry")
+    return errors
+
+
+def check_vue_imports(files: list[str], cwd: Path) -> list[str]:
+    sources = [f for f in files if f.endswith(VUE_SOURCE)]
+    return vue_import_errors({f: t for f, t in read_many(sources, cwd).items() if t is not None}, VUE_IMPORT_ALLOWED)
+
+
+def vue_imports_self_test() -> None:
+    allowed = {"w.ts": "the wrapper"}
+    sources = {
+        "w.ts": 'import type * as Vue from "@vue/compiler-dom";\nconst v = createRequire(u)("@vue/compiler-dom");\n',
+        "a.ts": 'import { parse } from "@vue/compiler-dom";\n',
+        "b.ts": 'export { ref } from "vue";\n',
+        "c.js": 'const x = require("vue/compiler-sfc");\n',
+        "d.ts": 'const y = await import(\n  "@vue/compiler-core");\n',
+        "e.ts": "const z = createRequire(import.meta.url)('@vue/shared');\n",
+        "f.vue": '<script setup lang="ts">\nimport { computed } from "vue";\n</script>\n',
+        "h.ts": 'const load = createRequire(u);\nconst k = load("vue");\nconst m = load( `@vue/compiler-sfc` );\n',
+        "g.ts": '// import { parse } from "@vue/compiler-dom";\n/* require("vue") */\nconst ext = ".vue";\n'
+                'const lib = "vuex"; const p = "my-vue/x"; const q = "@vuepress/x";\n'
+                'const at = packageFolder(root, "@vue/compiler-dom"); pkg("dom", "vue", "1.0.0");\n'
+                'ok(list.includes("@vue/compiler-core missing")); pkg("vue", "3.6.0");\n',
+    }
+    found = vue_import_errors(sources, allowed)
+    assert [e.split(": names")[0] for e in found] == ["a.ts:1", "b.ts:1", "c.js:1", "d.ts:2", "e.ts:1", "f.vue:2", "h.ts:2", "h.ts:3"], found
+    assert vue_import_errors({"w.ts": "const a = 1;\n"}, allowed) == [
+        "VUE_IMPORT_ALLOWED: w.ts is stale (not a tracked source that imports Vue); drop the entry"]
+    assert "VUE_IMPORT_ALLOWED: w.ts has no reason" in vue_import_errors(sources, {"w.ts": " "})
+    assert vue_import_errors({}, {}) == []
+    import inspect
+
+    assert "check_vue_imports(files, cwd)" in inspect.getsource(run), "run() must call check_vue_imports"
+
+
+
+# ── Dated dependency exceptions | #731 ──
+
+# An exception in DEPENDENCIES.md is dated (its header: "exception (dated, with expiry)"; decisions 10): a row of a
+# table with a Verdict column whose verdict starts with `exception` (EXCEPTION_VERDICT: in any case, after any
+# punctuation, so `Exception (...)` and `**exception**` count too, #745) names its last day as "at most YYYY-MM-DD"
+# in that cell, and fails from the next day (UTC), so every commit and CI run is red until the pin moves or the row is
+# re-decided with a new date. An exception with no such date, or with a date that is not a day, fails at once: an
+# exception without an end would never be looked at again. Dates elsewhere in a row (its purpose) are not read.
+# Under EXCEPTION_WARN_DAYS before its last day, an exception prints a warning (never a failure), so a person renews
+# or drops it before main turns red.
+EXCEPTION_DATE = re.compile(r"\bat most (\d{4}-\d{2}-\d{2})\b")
+EXCEPTION_VERDICT = re.compile(r"[\W_]*exception", re.I)
+EXCEPTION_WARN_DAYS = 14
+
+
+def table_cells(line: str) -> list[str]:
+    """The cells of a markdown table row, split at each `|` not escaped as `\\|`."""
+    return [c.strip() for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+
+
+def dependency_exceptions(text: str, today: datetime.date, name: str = "DEPENDENCIES.md") -> tuple[list[str], list[str]]:
+    """The errors and the warnings of the register `text` on `today`."""
+    errors, warnings, verdict, tables = [], [], None, 0
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.startswith("|"):
+            verdict = None
+            continue
+        cells = table_cells(line)
+        if verdict is None:
+            # A table's first row is its header; one without a Verdict column is not this gate's.
+            verdict = cells.index("Verdict") if "Verdict" in cells else -1
+            tables += verdict >= 0
+            continue
+        if verdict < 0 or set(line) <= set("|-: ") or verdict >= len(cells) \
+                or not EXCEPTION_VERDICT.match(cells[verdict]):
+            continue
+        row = f"{name}:{n}: the exception for {cells[0]!r}"
+        dates = EXCEPTION_DATE.findall(cells[verdict])
+        if len(dates) != 1:
+            errors.append(f"{row} names {len(dates)} last days in its verdict; write exactly one, \"at most YYYY-MM-DD\"")
+            continue
+        try:
+            last = datetime.date.fromisoformat(dates[0])
+        except ValueError:
+            errors.append(f"{row} ends on {dates[0]}, which is not a day")
+            continue
+        left = (last - today).days
+        if left < 0:
+            errors.append(f"{row} ended on {last.isoformat()}: move the pin as its row says, or re-decide it with a new "
+                          "date in decisions 10 and this row")
+        elif left < EXCEPTION_WARN_DAYS:
+            warnings.append(f"{row} ends on {last.isoformat()}, in {left} days: move the pin or re-decide it before "
+                            "then, or every commit and CI run fails from the next day")
+    if tables == 0:
+        errors.append(f"{name}: no table with a Verdict column, so the dated exception gate cannot check it")
+    return errors, warnings
+
+
+def dependency_exception_errors(text: str, today: datetime.date) -> list[str]:
+    return dependency_exceptions(text, today)[0]
+
+
+def check_dependency_exceptions(files: list[str], cwd: Path, today: datetime.date | None = None) -> list[str]:
+    if "DEPENDENCIES.md" not in files:
+        return []
+    text = read("DEPENDENCIES.md", cwd)
+    if text is None:
+        return ["DEPENDENCIES.md: cannot read it from the index, so the dated exception gate cannot check it"]
+    errors, warnings = dependency_exceptions(text, today or datetime.datetime.now(datetime.UTC).date())
+    for w in warnings:
+        print(f"check_repo: warning: {w}", file=sys.stderr)
+    return errors
+
+
+def dependency_exceptions_self_test() -> None:
+    head = "# D\n\n| Name | Ecosystem | Purpose | Verdict | Wrapper |\n|---|---|---|---|---|\n"
+    rows = ("| a | npm 1 | used until at most 2020-01-01 \\| still | exception (until 2.0, at most 2027-03-31) | none |\n"
+            "| b | npm 2 | at most 2000-01-01 here is purpose | adopt | none |\n")
+    good = head + rows + "\n## Tools\n\n| Name | Verdict |\n|---|---|\n| c | exception (at most 2027-06-30) |\n"
+    day = datetime.date.fromisoformat
+    assert dependency_exception_errors(good, day("2027-03-31")) == [], "the last day itself passes"
+    late = dependency_exception_errors(good, day("2027-04-01"))
+    assert late == ["DEPENDENCIES.md:5: the exception for 'a' ended on 2027-03-31: move the pin as its row says, or "
+                    "re-decide it with a new date in decisions 10 and this row"], late
+    assert len(dependency_exception_errors(good, day("2027-07-01"))) == 2, "the second table is read too"
+    undated = dependency_exception_errors(head + "| a | npm | p | exception (until 2.0) | none |\n", day("2026-01-01"))
+    assert undated == ["DEPENDENCIES.md:5: the exception for 'a' names 0 last days in its verdict; write exactly one, "
+                       "\"at most YYYY-MM-DD\""], undated
+    twice = head + "| a | npm | p | exception (at most 2027-01-01, at most 2028-01-01) | none |\n"
+    assert "names 2 last days" in dependency_exception_errors(twice, day("2026-01-01"))[0]
+    bad = dependency_exception_errors(head + "| a | npm | p | exception (at most 2027-02-30) | none |\n", day("2026-01-01"))
+    # The verdict is matched in any case after any punctuation: none of these escapes the gate, undated or late.
+    for verdict in ("Exception (until 2.0)", "**exception** (until 2.0)", "_EXCEPTION_", "`exception`", "(exception)",
+                    "> Exception"):
+        undated = head + f"| a | npm | p | {verdict} | none |\n"
+        assert "names 0 last days" in "".join(dependency_exception_errors(undated, day("2026-01-01"))), verdict
+        late = head + f"| a | npm | p | {verdict} at most 2026-01-01 | none |\n"
+        assert "ended on 2026-01-01" in "".join(dependency_exception_errors(late, day("2026-01-02"))), verdict
+    assert dependency_exception_errors(head + "| a | npm | p | adopt, no exception | none |\n", day("2026-01-01")) == []
+    assert bad == ["DEPENDENCIES.md:5: the exception for 'a' ends on 2027-02-30, which is not a day"], bad
+    # Under 14 days before the last day a warning, never an error; 14 days before or more, nothing.
+    assert dependency_exceptions(good, day("2027-03-17")) == ([], []), "14 days before: quiet"
+    soon = dependency_exceptions(good, day("2027-03-18"))
+    assert soon == ([], ["DEPENDENCIES.md:5: the exception for 'a' ends on 2027-03-31, in 13 days: move the pin or "
+                         "re-decide it before then, or every commit and CI run fails from the next day"]), soon
+    assert dependency_exceptions(good, day("2027-03-31"))[1][0].endswith("in 0 days: move the pin or re-decide it "
+                                                                         "before then, or every commit and CI run "
+                                                                         "fails from the next day")
+    assert len(dependency_exceptions(good, day("2027-04-01"))[1]) == 0, "past its day: an error, no warning"
+    assert len(dependency_exceptions(good, day("2027-06-20"))[1]) == 1, "the second table warns too"
+    other = "| Name | Kind |\n|---|---|\n| a | exception (at most 2000-01-01) |\n"
+    assert dependency_exception_errors(other, day("2026-01-01")) == [
+        "DEPENDENCIES.md: no table with a Verdict column, so the dated exception gate cannot check it"]
+    # Through the gate itself, as run() calls it: past the date it fails, and an unreadable file fails.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "DEPENDENCIES.md").write_text(good)
+        git("add", "DEPENDENCIES.md", cwd=root)
+        import contextlib
+        import io
+
+        printed = io.StringIO()
+        with contextlib.redirect_stderr(printed):
+            assert check_dependency_exceptions(["DEPENDENCIES.md"], root, day("2027-03-31")) == []
+        assert printed.getvalue().startswith("check_repo: warning: DEPENDENCIES.md:5: the exception for 'a' ends on "
+                                             "2027-03-31, in 0 days"), printed.getvalue()
+        assert len(check_dependency_exceptions(["DEPENDENCIES.md"], root, day("2027-04-01"))) == 1
+        assert check_dependency_exceptions([], root, day("2099-01-01")) == []
+        git("rm", "-q", "--cached", "DEPENDENCIES.md", cwd=root)
+        assert check_dependency_exceptions(["DEPENDENCIES.md"], root) == [
+            "DEPENDENCIES.md: cannot read it from the index, so the dated exception gate cannot check it"]
+    import inspect
+
+    assert "check_dependency_exceptions(files, cwd)" in inspect.getsource(run), \
+        "run() must call check_dependency_exceptions"
+
+
+
+# ── Clock bounds in TypeScript tests | #745 ──
+
+# The clock-bound gate (CLOCK_BOUND) reads every tracked `*.test.ts` too, with the same two allowlists (keys
+# "path::unit"). A unit is a `test(` or `it(` call, named by its title, or a `function` declaration, by its name; an
+# assertion is `assert(`, `assert.ok(`, or an `assert.equal`, `strictEqual`, `deepEqual` or `deepStrictEqual(` whose
+# first argument holds the comparison, with a measured duration on the smaller side of `<`, `<=`, `>`, `>=`.
+# Measured: `performance.now() -` or `hrtime.bigint() -` (a monotonic clock, never a date), `process.hrtime(x)`, a
+# subtraction of a start (a name a `const`, `let`, `var` or `=` of the unit took from a clock read), or a name taken
+# from a measured value. `Date.now() - KEEP_MS` is a date, not a duration, and a clock read compared with a deadline
+# (`Date.now() < deadline`) is a hang guard, as in Rust. Comments, strings, template literals and regular expression
+# literals are blanked first; read from the formatter's layout: a comparison has a space on each side.
+TS_CLOCK_READ = re.compile(r"\b(?:performance\s*\.\s*now|Date\s*\.\s*now|hrtime\s*\.\s*bigint)\s*\(\s*\)"
+                           r"|\bprocess\s*\.\s*hrtime\s*\(\s*\)")
+TS_MEASURED = re.compile(r"\b(?:performance\s*\.\s*now|hrtime\s*\.\s*bigint)\s*\(\s*\)\s*-(?![-=])"
+                         r"|\bprocess\s*\.\s*hrtime\s*\(\s*[^)\s]")
+TS_ASSERT = re.compile(r"(?<![\w$.])assert(?:\s*\.\s*(?:ok|equal|strictEqual|deepEqual|deepStrictEqual))?\s*\(")
+TS_UNIT = re.compile(r"(?<![\w$.])(?:(?:test|it)\s*(?:\.\s*(?:only|skip|todo)\s*)?\("
+                     r"|function\b\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>(]*>)?\s*\()")
+TS_BINDING = re.compile(r"(?<![\w$.])(?:const|let|var)\s+([\w$\s,\[\]{}:<>|?.]+?)\s*(?<![=!<>])=(?![=>])"
+                        r"|^[ \t]*([A-Za-z_$][\w$]*)\s*=(?![=>])", re.M)
+TS_NAME = re.compile(r"(?<![\w$.])[A-Za-z_$][\w$]*")
+# After one of these (or at the start), a `/` opens a regular expression literal; after an operand it divides.
+TS_REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^")
+TS_REGEX_WORDS = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "instanceof",
+                  "yield", "await"}
+
+
+def blank_ts(code: str, comments: list[tuple[int, int]] | None = None) -> str:
+    """TypeScript with comments and string, template (their `${}` code too) and regular expression literals each
+    turned into spaces, newlines kept, so offsets and line numbers stay true. An unterminated one runs to the end.
+    `comments`, when given, gets each comment's (start, end): a reader that needs real comments only (not text
+    inside a string or a template that looks like one) takes them from there (#761)."""
+    out, n = list(code), len(code)
+
+    def blank(a: int, b: int) -> None:
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    def template(i: int) -> int:
+        """From just after an opening backtick to just after its closing one."""
+        while i < n:
+            if code[i] == "\\":
+                i += 2
+            elif code[i] == "`":
+                return i + 1
+            elif code.startswith("${", i):
+                i = scan(i + 2, True)
+            else:
+                i += 1
+        return n
+
+    def regex_end(i: int) -> int | None:
+        """Just after the regular expression literal opening at `i`, or None when its line ends first."""
+        j, in_class = i + 1, False
+        while j < n and code[j] != "\n":
+            c = code[j]
+            if c == "\\":
+                j += 2
+                continue
+            if in_class:
+                in_class = c != "]"
+            elif c == "[":
+                in_class = True
+            elif c == "/":
+                j += 1
+                while j < n and (code[j].isalnum() or code[j] == "_"):
+                    j += 1
+                return j
+            j += 1
+        return None
+
+    def scan(i: int, to_brace: bool) -> int:
+        """Code from `i` to the end, or to just after the `}` that closes a template's `${` when `to_brace`."""
+        depth, last = 0, ""
+        while i < n:
+            c = code[i]
+            if c in "'\"":
+                j = i + 1
+                while j < n and code[j] != c and code[j] != "\n":
+                    j += 2 if code[j] == "\\" else 1
+                blank(i, j + 1)
+                i, last = j + 1, '"'
+            elif c == "`":
+                j = template(i + 1)
+                blank(i, j)
+                i, last = j, '"'
+            elif code.startswith("//", i):
+                j = code.find("\n", i)
+                j = n if j < 0 else j
+                blank(i, j)
+                if comments is not None:
+                    comments.append((i, j))
+                i = j
+            elif code.startswith("/*", i):
+                j = code.find("*/", i + 2)
+                j = n if j < 0 else j + 2
+                blank(i, j)
+                if comments is not None:
+                    comments.append((i, j))
+                i = j
+            elif c == "/" and (last == "" or last in TS_REGEX_AFTER or last in TS_REGEX_WORDS) \
+                    and (j := regex_end(i)) is not None:
+                blank(i, j)
+                i, last = j, '"'
+            else:
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    if depth == 0 and to_brace:
+                        return i + 1
+                    depth -= 1
+                if c.isalnum() or c in "_$":
+                    j = i
+                    while j < n and (code[j].isalnum() or code[j] in "_$"):
+                        j += 1
+                    word = code[i:j]
+                    last = word if word in TS_REGEX_WORDS else "a"
+                    i = j
+                    continue
+                if not c.isspace():
+                    last = c
+                i += 1
+        return n
+
+    scan(0, False)
+    return "".join(out)
+
+
+def ts_measured(expr: str, names: set[str], starts: set[str]) -> bool:
+    expr = CLOCK_CONDITION.sub(" {", expr)
+    if TS_MEASURED.search(expr):
+        return True
+    near = r"(?<![\w$.])"
+    return any(re.search(rf"(?<![-+])-(?![-=])\s*{re.escape(s)}(?![\w$]|\s*\()", expr) for s in starts) \
+        or any(re.search(rf"{near}{re.escape(m)}(?![\w$]|\s*\()", expr) for m in names)
+
+
+def ts_measured_names(body: str) -> tuple[set[str], set[str]]:
+    """The names of a unit taken from a measured duration, and its starts: names taken from a clock read."""
+    names: set[str] = set()
+    starts: set[str] = set()
+    for m in TS_BINDING.finditer(body):
+        expr = body[m.end():top_end(body, m.end(), ";")].strip()
+        pattern = m.group(2) or split_top(m.group(1), ":")[0].strip()
+        pairs = [(pattern, expr)]
+        if pattern[:1] == "[" and expr[:1] == "[":
+            left, right = split_top(pattern[1:-1], ","), split_top(expr[1:-1], ",")
+            if len(left) == len(right):
+                pairs = list(zip(left, right))
+        for pattern, value in pairs:
+            bound = set(TS_NAME.findall(split_top(pattern, ":")[0] if pattern[:1] not in "[{" else pattern))
+            if ts_measured(value, names, starts):
+                names |= bound
+            elif TS_CLOCK_READ.search(value):
+                starts |= bound
+    return names, starts
+
+
+def ts_clock_bounds(code: str, original: str) -> list[tuple[int, str, str]]:
+    """(offset, unit, kind) of each assertion of an upper bound in blanked `code` of a test file whose text is
+    `original`: kind `test` for a `test(` or `it(` unit (its title), `fn` for a function or the top level."""
+    units: list[tuple[int, int, str, str]] = []
+    for u in TS_UNIT.finditer(code):
+        open_at = u.end() - 1
+        if u.group(1):
+            body_at = top_end(code, closing(code, open_at) + 1, "{;")
+            if body_at >= len(code) or code[body_at] != "{":
+                continue
+            units.append((body_at, closing(code, body_at), u.group(1), "fn"))
+        else:
+            title = re.match(r"\s*([\"'`])((?:\\.|(?!\1).)*)\1", original[open_at + 1:])
+            name = title.group(2) if title else f"test at line {code.count(chr(10), 0, open_at) + 1}"
+            units.append((open_at, closing(code, open_at), name, "test"))
+    found: dict[int, tuple[str, str]] = {}
+    seen: dict[tuple[int, int], tuple[set[str], set[str]]] = {}
+    for a in TS_ASSERT.finditer(code):
+        inside = [u for u in units if u[0] < a.start() <= u[1]]
+        start, end, unit, kind = max(inside) if inside else (0, len(code), "(top level)", "fn")
+        if (start, end) not in seen:
+            seen[(start, end)] = ts_measured_names(code[start:end + 1])
+        names, starts = seen[(start, end)]
+        condition = code[a.end():top_end(code, a.end(), ",")]
+        if upper_bound(condition, names, lambda e, m: ts_measured(e, m, starts)):
+            found[a.start()] = (unit, kind)
+    return [(at, unit, kind) for at, (unit, kind) in sorted(found.items())]
+
+
+def ts_clock_bounds_self_test() -> None:
+    bad = ('test("a", () => { const t0 = performance.now(); run(); assert.ok(performance.now() - t0 < 100); });\n'
+           'test("b", () => {\n  const start = Date.now();\n  const took = Date.now() - start;\n'
+           '  assert.ok(took <= 2000, "slow");\n});\n'
+           "test('c', () => { const [r, took] = [call(), performance.now() - s];\n"
+           "  assert(took >= LOW && took < HIGH); });\n"
+           'test("d", () => { assert.equal(LIMIT > process.hrtime.bigint() - begin, true); });\n'
+           "function e(): void { const gap = process.hrtime(t); assert.ok(gap[0] < 2); }\n"
+           'test("f", async () => {\n  let took;\n  took = performance.now() - s;\n'
+           '  assert.strictEqual(took < D, true);\n});\n'
+           'it("g", () => { const deadline = Date.now() + 5000; assert.ok(Date.now() - deadline < 0); });\n'
+           'test(`h`, () => { const t0 = Date.now(); work(); const end = Date.now(); assert.ok(end - t0 < D); });\n')
+    good = ('test("a", () => { assert.ok(performance.now() - t0 >= D); assert.ok(D <= performance.now() - t0); '
+            'assert.ok(took > D, "a < b"); });\n'
+            "// assert.ok(performance.now() - t0 < D);\n"
+            'const T = "assert.ok(performance.now() - t0 < D)";\n'
+            "const R = /assert.ok(performance.now() - t0 < D)[/'\\]]/u;\n"
+            'const M = `${"`"} assert.ok(performance.now() - t0 < D) ${`${1}`}`;\n'
+            'test("b", () => { while (performance.now() - t0 < D) { poll(); }\n'
+            '  if (performance.now() - t0 > D) { fail(); } });\n'
+            'test("c", () => { assert.ok(lstatSync(f).mtimeMs > Date.now() - KEEP_MS); '
+            "const past = Date.now() - KEEP_MS; assert.ok(m > past); });\n"
+            'test("d", () => { const took = performance.now() - t0; assert.ok(took >= D, `${took} < ${D}`); '
+            "assert.ok(rows.length < 2); });\n"
+            'test("e", () => { assert.ok(took < D); assert.ok(ms < 2000); assert.ok(x.took < D); '
+            "const v: Array<number> = []; assert.ok(f<number>(performance.now() - t0)); });\n"
+            'test("f", () => { const deadline = Date.now() + GONE_MS; assert.ok(Date.now() < deadline); '
+            "const n = 10 / 2; const k = n / 5; assert.ok(n < 6); });\n")
+    blank = blank_ts(good)
+    assert len(blank) == len(good) and blank.count("\n") == good.count("\n"), "self-test: blank_ts keeps offsets"
+    # Each real comment's span, line and block, never a string or template that looks like one (#761).
+    spans: list[tuple[int, int]] = []
+    sample = 'a(); // one\nconst s = "// no"; /* two */ const t = `/* no */`;\n'
+    blank_ts(sample, spans)
+    assert [sample[a:b] for a, b in spans] == ["// one", "/* two */"], spans
+    assert "10 / 2" in blank and "n / 5" in blank and "assert.ok(performance" not in blank.split("\n", 2)[1], blank
+    found = [(code_line(bad, at), unit, kind) for at, unit, kind in ts_clock_bounds(blank_ts(bad), bad)]
+    assert found == [(1, "a", "test"), (5, "b", "test"), (8, "c", "test"), (9, "d", "test"), (10, "e", "fn"),
+                     (14, "f", "test"), (16, "g", "test"), (17, "h", "test")], found
+    assert ts_clock_bounds(blank, good) == [], ts_clock_bounds(blank, good)
+    # Through the gate, as run() calls it: a test file's bound is refused, keyed by its title, and an entry covers it.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "packages/a/test").mkdir(parents=True)
+        (root / "packages/a/test/bad.test.ts").write_text(bad)
+        (root / "packages/a/test/good.test.ts").write_text(good)
+        (root / "packages/a/test/helper.ts").write_text(bad)
+        (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
+        git("add", "Cargo.toml", "packages", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        errors = check_clock_bounds(files, root, {})
+        assert len(errors) == 8 and all(e.startswith("packages/a/test/bad.test.ts:") for e in errors), errors
+        assert errors[0] == f"packages/a/test/bad.test.ts:1: {CLOCK_BOUND} (test a)", errors[0]
+        assert f"packages/a/test/bad.test.ts:10: {CLOCK_BOUND} (fn e)" in errors, errors
+        listed = check_clock_bounds(files, root, {"packages/a/test/bad.test.ts::b": (1, "hang guard"),
+                                                  "packages/a/test/good.test.ts::a": (1, "r")})
+        assert not any(":5:" in e for e in listed) and len(listed) == 8, listed
+        assert any(e.startswith("packages/a/test/good.test.ts::a: a stale") for e in listed), listed
+        assert any("bad.test.ts:17: " + CLOCK_BOUND in e for e in run(root, staged=False)), "self-test: run skips it"
+
+
+def code_line(code: str, at: int) -> int:
+    return code.count("\n", 0, at) + 1
+
+
+
+# ── The upgrade fixture's versions | #745 ──
+
+# `.githooks/pre-commit` and `pnpm build:upgrade` (CI's frozen build) build the upgrade fixture one version folder
+# at a time: a folder that is gone, cannot be listed or holds no version must fail them, never build nothing and pass.
+# Both are run here as written: the hook's `fixture_versions` function, and the script with a stand-in `node` that
+# records what it was asked to build.
+def fixture_versions_self_test() -> None:
+    repo = Path(__file__).resolve().parent.parent
+    hook = (repo / ".githooks/pre-commit").read_text()
+    function = re.search(r"^fixture_versions\(\) \{\n.*?^\}\n", hook, re.S | re.M)
+    assert function, "self-test: .githooks/pre-commit has no fixture_versions function"
+    assert re.search(r'^\s*versions="\$\(fixture_versions "\$root/spec/upgrade/fixture"\)" \|\| exit 1$', hook, re.M) \
+        and re.search(r"for v in \$versions; do", hook) and "$(ls" not in hook.replace(function.group(0), ""), \
+        "self-test: the hook builds the fixture's versions from fixture_versions, and lists nothing else with ls"
+    script = shlex.split(json.loads((repo / "package.json").read_text())["scripts"]["build:upgrade"])
+    assert script[:2] == ["sh", "-c"] and len(script) == 4, script
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        folder = root / "spec/upgrade/fixture"
+        (root / "bin").mkdir()
+        (root / "bin/node").write_text('#!/bin/sh\necho "$@" >> "$NODE_LOG"\n')
+        (root / "bin/node").chmod(0o755)
+        env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ.get('PATH', '')}", "NODE_LOG": str(root / "log")}
+
+        def versions() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["bash", "-c", f'set -euo pipefail\n{function.group(0)}fixture_versions "$1"', "t",
+                                  str(folder)], capture_output=True, text=True, check=False)
+
+        def build() -> subprocess.CompletedProcess[str]:
+            (root / "log").write_text("")
+            return subprocess.run([*script, "--frozen"], cwd=root, env=env, capture_output=True, text=True, check=False)
+
+        gone, gone_build = versions(), build()
+        assert gone.returncode != 0 and "cannot list" in gone.stderr, gone
+        assert gone_build.returncode != 0 and "holds no version folder" in gone_build.stderr, gone_build
+        folder.mkdir(parents=True)
+        empty, empty_build = versions(), build()
+        assert empty.returncode != 0 and "holds no version folder" in empty.stderr, empty
+        assert empty_build.returncode != 0 and (root / "log").read_text() == "", empty_build
+        for v in ("10", "2", "1"):
+            (folder / v / "m").mkdir(parents=True)
+        listed, built = versions(), build()
+        assert listed.returncode == 0 and listed.stdout == "1\n2\n10\n", listed
+        assert built.returncode == 0, built
+        assert (root / "log").read_text().splitlines() == [
+            f"packages/sdk/src/cli/zn-build.ts --frozen spec/upgrade/fixture/{v}/m/" for v in ("1", "2", "10")], \
+            (root / "log").read_text()
+
+
+# ── Test files keep their stdout | #756 ──
+
+# Under `node --test` each test file runs in its own process and reports every test to the runner over that
+# process's stdout. A test that replaces `process.stdout.write` (or `process.stderr.write`) to capture a command's
+# output swallows any report still buffered, so the runner never counts that test, pass or fail: stamp.test.ts
+# declared 14 tests and reported 13. Since a stream reaches a test under many names (an alias, a destructured
+# binding, a cast, `process["stdout"]`), a `*.test.ts` may not assign to any member named `write`, `_write` or
+# `_writev`: through `.name` (also `||=`, `&&=`, `??=`), a quoted computed key, or inside a destructuring or
+# parenthesized target (`[s.write] = [f]`, `(s.write) = f`). Nor may it call `Reflect.set`, `Reflect.defineProperty`, `Object.defineProperty`,
+# `defineProperties`, `mock.method` or `spyOn` with arguments that name `stdout` or `stderr` or a quoted writer name,
+# or hand `stdout` or `stderr` to `Object.assign`, nor pass `Object.assign`, `Object.defineProperties`,
+# `Object.defineProperty`, `Object.setPrototypeOf` or `Reflect.setPrototypeOf` (or a bare `assign`, taken from Object
+# by destructuring; never another object's `.assign`) an object literal holding a writer key at its own top level or in
+# a `...{ }` spread there: unquoted (`write:`, the shorthand `{ write }`, a method, accessor, async or generator
+# method), quoted or computed (`["write"]`), so an alias handed over with the key is caught too (#761). A call whose
+# target (first argument) is fresh (`{`, `[`, `new ...`) replaces nothing and passes, and so does a writer key nested
+# in a value or a writer name as a value (#764); `Object.assign(config, { write: false })` is refused, since the
+# gate cannot tell a config from a stream. Read on blanked code (comments, strings and templates are spaces), so a
+# child script's text that writes to its own stdout passes. Blind spots: an object built first and handed over
+# (`const o = { write }; Object.assign(s, o)`), `Object["assign"]`, an aliased `Object.assign`, a key held in a
+# variable (`{ [k]: f }`), a target reached through a literal (`[process.stdout][0]`, `{ s: process.stdout }.s`),
+# `new Proxy(...)`, `Object?.assign`, a parenthesised or conditional argument (`(c ? s : t)`, `({ write })`); the
+# exact-count CI step ("every declared test reported") backs them up. No allowlist:
+# capture through a writer the command takes, or run it in a child process.
+TEST_STDOUT = ("a test replaces a stream's writer (process.stdout.write, stderr.write, a write, _write or _writev "
+               "member), which swallows the test runner's own reports over the file's stdout: pass the command a "
+               "writer or run it in a child process (#756)")
+TEST_WRITER = r"(?:write|_write|_writev)(?![\w$])"
+TEST_STDOUT_ASSIGN = re.compile(rf"\.\s*{TEST_WRITER}\s*(?:\?\?|\|\||&&)?=(?![=>])")
+TEST_STDOUT_MEMBER = re.compile(rf"\.\s*{TEST_WRITER}(?!\s*\()")
+TEST_STDOUT_KEY = re.compile(r"\[(\s*)\]\s*(?:\?\?|\|\||&&)?=(?![=>])")
+TEST_STDOUT_QUOTED = re.compile(rf"^\s*([\"'`]){TEST_WRITER}\1\s*$")
+TEST_STDOUT_DEFINE = re.compile(r"(?<![\w$])(?:Reflect\s*\.\s*(?:set|defineProperty)|defineProperty|defineProperties"
+                                r"|method|spyOn)\s*\(")
+TEST_STDOUT_NAMED = re.compile(rf"(?<![\w$])(?:stdout|stderr)(?![\w$])|([\"'`]){TEST_WRITER}\1")
+# `Object.assign`, `Object.defineProperties`, `Object.defineProperty`, `Object.setPrototypeOf` or
+# `Reflect.setPrototypeOf`, or a bare `assign` (taken from Object by destructuring); never another object's `.assign`.
+TEST_STDOUT_OBJECT = re.compile(r"(?<![\w$])(?:(?:Object|Reflect)\s*\.\s*(?:assign|defineProperties|defineProperty"
+                                r"|setPrototypeOf)|assign)\s*\(")
+# A writer key at the start of an object literal's entry, read on the original text: a method (generic ones too),
+# accessor, async or generator method, plain, shorthand, quoted or computed (`["write"]`) key. TEST_WRITER's own
+# `(?![\w$])` keeps a longer name (`writer`) out, so nothing after the key is read.
+TEST_STDOUT_ENTRY = re.compile(r"\s*(?:(?:get|set|async)\b\s*)?(?:\*\s*)?(\[\s*)?([\"'`]?)"
+                               rf"{TEST_WRITER}\2(?(1)\s*\])")
+TEST_STDOUT_HAND = re.compile(r"(?<![\w$])assign\s*\(\s*(?:(?<![\w$])process\s*\.\s*)?(?:stdout|stderr)(?![\w$])"
+                              r"(?!\s*[.\[(])")
+
+
+def top_level_parts(code: str, open_at: int, close_at: int) -> list[tuple[int, int]]:
+    """The (start, end) of each comma-separated part between the bracket at `open_at` and its closing one at
+    `close_at`, split only at the commas outside every inner bracket (`code` blanked, so every bracket counts)."""
+    parts, depth, start = [], 0, open_at + 1
+    for k in range(open_at + 1, close_at):
+        c = code[k]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            parts.append((start, k))
+            start = k + 1
+    parts.append((start, close_at))
+    return parts
+
+
+def literal_writer_key(text: str, code: str, open_at: int) -> bool:
+    """Whether the object literal opening at `open_at` holds a writer key at its own top level, or in a `...{ }`
+    spread there (one spread deep each): never a key of an object nested in a value. `code` is blanked; `text` is
+    the original with only its comments blanked, so a quoted key reads as written and a comment hides nothing."""
+    for a, b in top_level_parts(code, open_at, closing(code, open_at)):
+        lead = len(code[a:b]) - len(code[a:b].lstrip())
+        spread = re.match(r"\.\.\.\s*\{", code[a + lead:b])
+        if spread and literal_writer_key(text, code, a + lead + spread.end() - 1):
+            return True
+        # A part starts after a `{` or `,` of code, so its first token is code or a string in key position.
+        if TEST_STDOUT_ENTRY.match(text[a:b]):
+            return True
+    return False
+
+
+def test_stdout_hits(original: str) -> list[int]:
+    """The offsets in a test file's text where it replaces a stream's writer (see TEST_STDOUT)."""
+    comments: list[tuple[int, int]] = []
+    code = blank_ts(original, comments)
+    text = list(original)
+    for a, b in comments:
+        for k in range(a, b):
+            if text[k] != "\n":
+                text[k] = " "
+    uncommented = "".join(text)
+    hits = {m.start() for p in (TEST_STDOUT_ASSIGN, TEST_STDOUT_HAND) for m in p.finditer(code)}
+    hits |= {m.start() for m in TEST_STDOUT_KEY.finditer(code)
+             if TEST_STDOUT_QUOTED.match(original[m.start(1):m.end(1)])}
+    hits |= {m.start() for m in TEST_STDOUT_DEFINE.finditer(code)
+             if TEST_STDOUT_NAMED.search(original[m.end():closing(code, m.end() - 1)])}
+    for m in TEST_STDOUT_OBJECT.finditer(code):
+        before = code[:m.start()].rstrip()
+        if not m.group(0).startswith(("Object", "Reflect")) and before.endswith("."):
+            continue  # another object's own `.assign(`
+        args = top_level_parts(code, m.end() - 1, closing(code, m.end() - 1))
+        target = code[args[0][0]:args[0][1]].strip()
+        # A fresh target (`{`, `[` or `new ...`) cannot be a stream that exists: nothing is replaced.
+        if not target or target[0] in "{[" or re.match(r"new(?![\w$])", target):
+            continue
+        for a, b in args[1:]:
+            lead = len(code[a:b]) - len(code[a:b].lstrip())
+            if code[a + lead:a + lead + 1] == "{" and literal_writer_key(uncommented, code, a + lead):
+                hits.add(m.start())
+    # A destructuring or parenthesized target: an enclosing bracket that an `=` follows (`[s.write] = [f]`).
+    groups, stack = [], []
+    for k, c in enumerate(code):
+        if c in "([{":
+            stack.append(k)
+        elif c in ")]}" and stack:
+            groups.append((stack.pop(), k))
+    for m in TEST_STDOUT_MEMBER.finditer(code):
+        if any(a < m.start() < b and re.match(r"\s*=(?![=>])", code[b + 1:b + 8])
+               for a, b in groups):
+            hits.add(m.start())
+    return sorted(hits)
+
+
+def check_test_stdout(files: list[str], cwd: Path) -> list[str]:
+    errors = []
+    for f, original in read_many([f for f in files if f.endswith(TEST_FILE_SUFFIX)], cwd).items():
+        # One finding per line, however many forms on it match.
+        lines = sorted({code_line(original, at) for at in test_stdout_hits(original)})
+        errors += [f"{f}:{line}: {TEST_STDOUT}" for line in lines]
+    return errors
+
+
+def test_stdout_self_test() -> None:
+    import inspect
+    bad = ("process.stdout.write = ((c: string) => true) as typeof process.stdout.write;\n"
+           "  process.stderr.write = fake;\n"
+           "globalThis.process.stdout.write=fake;\n"
+           "const { stdout } = process; stdout.write = fake;\n"
+           'process.stderr["write"] = fake;\n'
+           "process . stdout . write ||= fake;\n"
+           't.mock.method(process.stdout, "write", () => true);\n'
+           "Object.defineProperty(process.stderr, 'write', { value: fake });\n"
+           "Object.assign(stdout, { write: fake });\n"
+           "spyOn( process.stdout , 'write');\n"
+           "(process.stdout as any).write = fake;\n"
+           "process.stdout!.write = fake;\n"
+           "const s = process.stdout; s.write = fake;\n"
+           "const { stdout: o } = process; o.write = fake;\n"
+           'process["stdout"].write = fake;\n'
+           'Reflect.set(process.stdout, "write", fake);\n'
+           'Object.defineProperty(process, "stdout", { value: fakeStream });\n'
+           "process.stdout._write = fake;\n"
+           "[process.stdout.write] = [fake];\n"
+           "child.stdout.write = fake;\n"
+           "s._writev &&= fake;\n"
+           "s[`_write`] = fake;\n"
+           "({ a: o.write } = parts);\n"
+           "Reflect.defineProperty(s, '_writev', { value: fake });\n"
+           'mock.method(s, "write");\n'
+           "(s.write) = fake;\n"
+           "const t = process.stdout; Object.assign(t, { write: fake });\n"
+           "Object.defineProperties(s, { write: { value: fake } });\n"
+           "Object.assign(s, { write });\n"
+           "Object.assign(s, { a: 1, _writev(c) { return true; } });\n"
+           "Object.assign(s, { get _write() { return fake; } });\n"
+           'Object.assign(s, { "write": fake });\n'
+           # A generator method, setPrototypeOf, a bare assign taken from Object, a spread, a computed key, a
+           # commented key, an async method, a later source, and an ambiguous `write: false` (#764).
+           "Object.assign(s, { *write(c) {} });\n"
+           "Object.setPrototypeOf(s, { write: fake });\n"
+           "Reflect.setPrototypeOf(s, { _writev: fake });\n"
+           "const { assign } = Object; assign(s, { write: fake });\n"
+           "Object.assign(s, { a: 1, ...{ write: fake } });\n"
+           'Object.assign(s, { ["write"]: fake });\n'
+           "Object.assign(s, { /* c */ write: fake });\n"
+           "Object.assign(s, { async _write(c) {} });\n"
+           "Object.assign(s, {}, { write: fake });\n"
+           "Object.assign(config, { write: false });\n"
+           "Object.assign(s, { write<T>(c: T) { return true; } });\n")
+    good = ("process.stdout.write(text);\n"
+            "if (process.stdout.write === real) {}\n"
+            "const write = process.stdout.write.bind(process.stdout);\n"
+            "const out = { write: (t: string) => lines.push(t) };\n"
+            "await main(argv, { out: (t) => o.push(t), err: (t) => e.push(t) });\n"
+            "// process.stdout.write = fake;\n"
+            'const script = "process.stdout.write = fake;";\n'
+            "const code = `process.stderr.write = ${x};`;\n"
+            "Object.assign(stdoutLines, { a: 1 });\n"
+            "const stdout = spawnSync(cmd).stdout;\n"
+            'rows["name"] = 1; rows["writer"] = 2;\n'
+            "const [w] = [s.write];\n"
+            "const writer = (t: string) => { lines.push(t); };\n"
+            'Object.defineProperty(target, "name", { value: 1 });\n'
+            "mock.method(clock, 'now');\n"
+            "if (x.write == y) {}\n"
+            "rewrite = 1; obj.writes = 2;\n"
+            "Object.assign(opts, { writer: 1, rewrite: 2, writes });\n"
+            "Object.defineProperties(o, { name: { value: 1 } });\n"
+            "Object.assign(target, { out: (t) => write(t), err: write });\n"
+            "Object.defineProperty(o, 'name', { value: 'overwrite' });\n"
+            # Ordinary code the widened gate refused (#764): a quoted writer name as a value, a writer key deeper
+            # than the literal's own top level, a fresh target, another object's `.assign`, a commented key.
+            "Object.assign(target, { mode: 'write' });\n"
+            "Object.assign(target, { run: () => { write(t); } });\n"
+            "Object.assign(target, f(a, write(t)));\n"
+            "Object.defineProperty(o, 'x', { value: () => { lines.push(1), write(2); } });\n"
+            "Object.assign(out, { stream: new Writable({ write(chunk, enc, cb) { cb(); } }) });\n"
+            "Object.defineProperty(s, 'x', { value: { write: fake } });\n"
+            "Object.assign({}, base, { write: true });\n"
+            "Object.assign([], { write: 1 });\n"
+            "Object.assign(new Writable(), { write: fake });\n"
+            "form.assign({ write: true });\n"
+            "form . assign(s, { write: true });\n"
+            'Object.assign(t, { label: "write", n: `_write` });\n'
+            "Object.assign(t, { /* write: */ a: 1 });\n"
+            "Object.assign(t, { writer, rewrite: 1, [key]: 2 });\n")
+    every = list(range(1, len(bad.splitlines()) + 1))
+    found = sorted({code_line(bad, at) for at in test_stdout_hits(bad)})
+    assert found == every, found
+    assert test_stdout_hits(good) == [], [code_line(good, at) for at in test_stdout_hits(good)]
+    for line in bad.splitlines():
+        assert test_stdout_hits(line + "\n"), f"self-test: missed alone: {line}"
+    # Through the gate, as run() calls it: only `*.test.ts` files are read, each finding names its line.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "packages/a/test").mkdir(parents=True)
+        (root / "packages/a/test/bad.test.ts").write_text(bad)
+        (root / "packages/a/test/good.test.ts").write_text(good)
+        (root / "packages/a/test/child.ts").write_text(bad)
+        (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
+        git("add", "Cargo.toml", "packages", cwd=root)
+        errors = check_test_stdout(git("ls-files", cwd=root).splitlines(), root)
+        assert errors == [f"packages/a/test/bad.test.ts:{n}: {TEST_STDOUT}" for n in every], errors
+        assert any(e == f"packages/a/test/bad.test.ts:4: {TEST_STDOUT}" for e in run(root, staged=False)), \
+            "self-test: run skips the gate"
+    assert "check_test_stdout(files, cwd)" in inspect.getsource(run), "run() must call check_test_stdout"
+
+
+# A note dated tomorrow: an agent wrote "As built (lead under autopilot, 2026-12-27" on 2026-12-26, in two pull
+# requests in a row (#774, #781). An added line of a tracked document (a `.md` file at the top or under docs/,
+# not docs/generated/) dates a note at most on the day it is committed. A note's date is the first thing in its
+# parentheses, or follows `owner` or `lead` and a comma there: "(owner, 2026-12-15)", "(2026-12-24, #561", also
+# when the line wraps right after the opening ("(lead under autopilot," and the date first on the next line).
+# --staged reads today's local day; --base the latest committer day of base..HEAD (an amend or a rebase keeps the
+# author day but not this one), each in the commit's own time zone. A due date ("by 2027-01-09", "(until 2027-01-01)", "at most 2027-03-31") is no note's date and is not read.
+NOTE_DATE = re.compile(r"\((?:(?:owner|lead)\b[^(),\n]{0,40}, )?(\d{4}-\d{2}-\d{2})\b")
+# The opening of a note at the end of a line, so the next line's first date is its date.
+NOTE_OPEN = re.compile(r"\((?:(?:owner|lead)\b[^(),\n]{0,40},)?\s*$")
+
+
+def note_doc(path: str) -> bool:
+    return path.endswith(".md") and ("/" not in path or path.startswith("docs/")) and not path.startswith(
+        "docs/generated/")
+
+
+def future_note_dates(added: list[tuple[str, str]], day: datetime.date) -> list[str]:
+    """Every note date in `added` (file, line) later than `day`."""
+    errors = []
+    for f, line in added:
+        for m in NOTE_DATE.finditer(line):
+            try:
+                dated = datetime.date.fromisoformat(m.group(1))
+            except ValueError:
+                continue
+            if dated > day:
+                errors.append(f"{f}: an added line dates a note {dated}, after {day}, the day it is committed: "
+                              "date a note by `date +%F` on the day it is written")
+    return errors
+
+
+def added_doc_lines(diff: str) -> list[tuple[str, str]]:
+    """The added lines of the tracked documents in a `git diff -U1` output, as (file, line). A line that follows a
+    note's opening at the end of the line before it (context or added) comes with that opening in front."""
+    added, at, before = [], None, None
+    for line in diff.split("\n"):
+        if line.startswith("+++ "):
+            path = line[4:]
+            at, before = (path[2:] if path.startswith("b/") and note_doc(path[2:]) else None), None
+        elif line.startswith(("@@", "diff ", "--- ")):
+            before = None
+        elif at and line.startswith(("+", " ")):
+            opening = NOTE_OPEN.search(before) if before is not None else None
+            if line.startswith("+"):
+                if opening:
+                    head = opening.group(0).rstrip()
+                    added.append((at, f"{head}{'' if head == '(' else ' '}{line[1:].lstrip()}"))
+                else:
+                    added.append((at, line[1:]))
+            before = line[1:]
+    return added
+
+
+def check_note_dates(files: list[str], cwd: Path, staged: bool, base: str | None = None,
+                     today: datetime.date | None = None) -> list[str]:
+    del files  # the added lines come from the diff, not from the tree
+    if not (staged or base):
+        return []
+    today = today or datetime.date.today()
+    try:
+        # Fixed prefixes and no external differ: `diff.noprefix` or `diff.mnemonicPrefix` would hide every file.
+        diff = git("diff", "--cached" if staged else f"{base}...HEAD", "-U1", "--no-renames", "--no-color",
+                   "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", cwd=cwd)
+        days = [] if staged else git("log", "--format=%cd", "--date=format:%Y-%m-%d", f"{base}..HEAD",
+                                     cwd=cwd).split()
+    except subprocess.CalledProcessError:
+        what = "the index" if staged else f"--base {base}"
+        return [f"{what}: cannot diff it, so the note dates cannot be checked"]
+    day = max((datetime.date.fromisoformat(d) for d in days), default=today)
+    return future_note_dates(added_doc_lines(diff), day)
+
+
+def note_dates_self_test() -> None:
+    day = datetime.date(2026, 12, 26)
+    flagged = ["As built (lead under autopilot, 2026-12-27, each choice", "(owner, 2026-12-27)", "(2026-12-27, #561",
+               "(lead decision, 2027-01-02)", "(owner, 2026-12-15) and (lead, 2026-12-27)"]
+    passed = ["(lead under autopilot, 2026-12-26, a choice", "(owner, 2026-12-15)", "due by 2027-01-09",
+              "(until 2027-01-01)", "(until Vue 3.6.0 is released, at most 2027-03-31)",
+              '(decisions 10, "Vue 3.6": ends 2027-03-31)', "| 2026-12-27 | a table cell |", "(2026-13-45)",
+              "(owner, 2026-12-26, Q4)", "(lead under autopilot, 2026-12-26 and 2027-01-09 due)"]
+    for line in flagged:
+        assert len(future_note_dates([("docs/a.md", line)], day)) == 1, line
+    for line in passed:
+        assert future_note_dates([("docs/a.md", line)], day) == [], line
+    diff = ("+++ b/docs/decisions.md\n@@ -1 +1 @@\n-(owner, 2026-12-28)\n+(owner, 2026-12-27)\n"
+            "+++ b/docs/generated/code-map.md\n+(2026-12-27)\n+++ b/crates/a/x.rs\n+(2026-12-27)\n"
+            "+++ /dev/null\n+(2026-12-27)\n+++ b/CLAUDE.md\n+(lead, 2026-12-27)\n+++ b/a/README.md\n+(2026-12-27)\n")
+    assert added_doc_lines(diff) == [("docs/decisions.md", "(owner, 2026-12-27)"), ("CLAUDE.md", "(lead, 2026-12-27)")]
+    # A wrapped note: the opening on the line before (context or added), the date first on the added line.
+    wrapped = ("+++ b/docs/a.md\n@@ -1,2 +1,3 @@\n As built (lead under autopilot,\n+  2026-12-27, a choice\n"
+               "+text (\n+2026-12-27, #561\n-(lead,\n+  2026-12-27 is not after a removed line\n"
+               "@@ -9 +9 @@\n+2026-12-27 after a new hunk\n")
+    lines = added_doc_lines(wrapped)
+    assert lines[:2] == [("docs/a.md", "(lead under autopilot, 2026-12-27, a choice"), ("docs/a.md", "text (")], lines
+    assert [len(future_note_dates([line], day)) for line in lines] == [1, 0, 1, 0, 0], lines
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs").mkdir()
+
+        def commit(text: str, when: str, authored: str | None = None) -> None:
+            (root / "docs/a.md").write_text(text)
+            git("add", "docs/a.md", cwd=root)
+            dates = {"GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": authored or when}
+            subprocess.run(["git", "-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                            "commit", "-q", "-m", "c"], cwd=root, check=True, capture_output=True,
+                           env={**os.environ, **dates})
+
+        commit("start\n", "2026-12-20T10:00:00+05:30")
+        git("branch", "base", cwd=root)
+        # Staged: today's day decides.
+        (root / "docs/a.md").write_text("start\n(lead, 2026-12-27)\n")
+        git("add", "docs/a.md", cwd=root)
+        assert len(check_note_dates([], root, True, today=day)) == 1
+        assert check_note_dates([], root, True, today=datetime.date(2026, 12, 27)) == []
+        assert check_note_dates([], root, False, today=day) == [], "no diff to read without --staged or --base"
+        # Base: the latest author day of the branch in the commit's own zone. 00:30 on the 27th at +05:30 is the
+        # 26th in UTC, and it is read as the 27th, the day the writer saw.
+        commit("start\n(lead, 2026-12-27)\n", "2026-12-26T23:30:00+05:30")
+        assert len(check_note_dates([], root, False, "base", today=datetime.date(2027, 1, 5))) == 1
+        commit("start\n(lead, 2026-12-27)\nmore\n", "2026-12-27T00:30:00+05:30")
+        assert check_note_dates([], root, False, "base", today=day) == []
+        assert "cannot diff it" in check_note_dates([], root, False, "nowhere", today=day)[0]
+        # An amend keeps the author day: the committer day decides.
+        commit("start\n(lead, 2026-12-28)\n", "2026-12-28T09:00:00+05:30", authored="2026-12-20T10:00:00+05:30")
+        assert check_note_dates([], root, False, "base", today=day) == []
+        # A user's diff settings change nothing.
+        git("config", "diff.noprefix", "true", cwd=root)
+        commit("start\n(lead, 2026-12-29)\n", "2026-12-28T09:00:00+05:30")
+        assert len(check_note_dates([], root, False, "base", today=day)) == 1
+        git("config", "diff.noprefix", "false", cwd=root)
+        git("config", "diff.mnemonicPrefix", "true", cwd=root)
+        assert len(check_note_dates([], root, False, "base", today=day)) == 1
+    import inspect
+
+    assert "check_note_dates(files, cwd, staged, base)" in inspect.getsource(run), "run() must call check_note_dates"
+
+
+
+# ── Test-only features forwarded through [features] | #675 ──
+
+def forwarded_test_only(crates: set[str], cwd: Path) -> dict[str, dict[str, str]]:
+    """`TEST_ONLY_FEATURES` grown by every feature of a workspace crate whose `[features]` list turns one on: another
+    crate's through a dependency key (`zn-jobs/test-pass`, `jobs?/test-pass`, a renamed or inherited entry), or one
+    of its own (`deep = ["pass"]`), to a fixed point. Each crate's features map to the test-only feature they reach,
+    as `<crate>/<feature>`, so a normal build that turns the forwarding feature on is refused like the feature."""
+    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
+    found = {name: {f: f"{name}/{f}" for f in sorted(features)} for name, features in TEST_ONLY_FEATURES.items()}
+    manifests = []
+    for d in sorted(crates):
+        data = tomllib.loads(read(f"{d}/Cargo.toml", cwd) or "")
+        names = {key: real_name(key, spec, shared) for table in dependency_tables(data) for key, spec in table.items()}
+        own = data.get("package", {}).get("name", "")
+        features = {k: v for k, v in data.get("features", {}).items() if isinstance(v, list)}
+        manifests.append((own, names, features))
+    grown = True
+    while grown:
+        grown = False
+        for own, names, features in manifests:
+            mine = found.setdefault(own, {})
+            for feature, values in features.items():
+                if feature in mine:
+                    continue
+                for value in values:
+                    if not isinstance(value, str):
+                        continue
+                    dep, slash, wanted = value.partition("/")
+                    reached = found.get(names.get(dep.rstrip("?"), ""), {}).get(wanted) if slash else mine.get(dep)
+                    if reached is not None:
+                        mine[feature] = reached
+                        grown = True
+                        break
+    return found
+
+
+def forwards(name: str, feature: str, test_only: dict[str, dict[str, str]]) -> str:
+    """`, which turns on <crate>/<feature>` when `feature` of `name` is test-only by forwarding one, else nothing."""
+    reached = test_only.get(name, {}).get(feature, f"{name}/{feature}")
+    return "" if reached == f"{name}/{feature}" else f", which turns on {reached}"
+
+
+def test_only_forward_self_test() -> None:
+    manifests = {
+        # Forwards through an optional, a renamed and an inherited renamed key, and through its own feature.
+        "zn-f": '[package]\nname = "zn-f"\n\n[dependencies]\nzn-jobs = { path = "../zn-jobs", optional = true }\n'
+                'db = { path = "../zn-sql", package = "zn-sql" }\nsrv = { workspace = true }\n\n'
+                '[features]\npass = ["zn-jobs?/test-pass"]\ndeep = ["pass"]\nmeter = ["db/meter"]\n'
+                'clock = ["srv/test-clock"]\nplain = ["dep:zn-jobs", "zn-jobs/other"]\n',
+        # Turns zn-f's forwards on in a normal dependency (refused), and in dev-dependencies (allowed).
+        "zn-g": '[package]\nname = "zn-g"\n\n[dependencies]\nzn-f = { path = "../zn-f", features = ["deep", "plain"] }\n'
+                "[target.'cfg(unix)'.dependencies]\nzn-f = { path = \"../zn-f\", features = [\"meter\"] }\n\n"
+                '[dev-dependencies]\nzn-f = { path = "../zn-f", features = ["pass", "clock"] }\n\n'
+                '[features]\ntwo = ["zn-f/clock"]\n',
+        # Read before zn-g, whose feature it forwards: found on a later pass.
+        "zn-e": '[package]\nname = "zn-e"\n\n[dependencies]\nzn-g = { path = "../zn-g" }\n\n'
+                '[features]\nfar = ["zn-g/two"]\n',
+        # A default that forwards a test-only feature is on in every normal build.
+        "zn-h": '[package]\nname = "zn-h"\n\n[dependencies]\nzn-e = { path = "../zn-e" }\n\n'
+                '[features]\ndefault = ["zn-e/far"]\n',
+        # Inherited renamed entries: a forward, the switch itself and zn-testkit, each refused in a normal build.
+        "zn-i": '[package]\nname = "zn-i"\n\n[dependencies]\nff = { workspace = true, features = ["pass"] }\n'
+                'srv = { workspace = true, features = ["test-clock"] }\nkit = { workspace = true }\n',
+        # zn-testkit is only ever a dev-dependency: what it turns on reaches no normal build.
+        TESTKIT: f'[package]\nname = "{TESTKIT}"\n\n[dependencies]\nzn-f = {{ path = "../zn-f", features = ["deep"] }}\n\n'
+                 '[features]\ndefault = ["zn-f/pass"]\n',
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n\n[workspace.dependencies]\n'
+                                         'srv = { path = "crates/zn-server", package = "zn-server" }\n'
+                                         'zn-f = { path = "crates/zn-f", features = ["meter"] }\n'
+                                         'ff = { path = "crates/zn-f", package = "zn-f" }\n'
+                                         'kit = { path = "crates/zn-testkit", package = "zn-testkit" }\n')
+        for name, body in manifests.items():
+            (root / f"crates/{name}").mkdir(parents=True)
+            (root / f"crates/{name}/Cargo.toml").write_text(body)
+        git("add", ".", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        crates, _ = rust_crates(files, root)
+        test_only = forwarded_test_only(crates, root)
+        assert test_only["zn-f"] == {"pass": "zn-jobs/test-pass", "deep": "zn-jobs/test-pass", "meter": "zn-sql/meter",
+                                     "clock": "zn-server/test-clock"}, test_only["zn-f"]
+        assert test_only["zn-g"] == {"two": "zn-server/test-clock"}, test_only["zn-g"]
+        assert test_only["zn-e"] == {"far": "zn-server/test-clock"}, test_only["zn-e"]
+        assert test_only["zn-h"] == {"default": "zn-server/test-clock"}, test_only["zn-h"]
+        found = check_test_only(files, root)
+        assert found == [
+            "crates/zn-g/Cargo.toml: zn-f feature 'deep' only in dev-dependencies (or through zn-testkit), which turns "
+            "on zn-jobs/test-pass",
+            "crates/zn-g/Cargo.toml: zn-f feature 'meter' only in dev-dependencies (or through zn-testkit), which turns "
+            "on zn-sql/meter",
+            "crates/zn-h/Cargo.toml: [features] default turns on zn-server/test-clock, a test-only feature, in every "
+            "normal build; forward it from a feature only dev-dependencies turn on",
+            "crates/zn-i/Cargo.toml: zn-f feature 'pass' only in dev-dependencies (or through zn-testkit), which turns "
+            "on zn-jobs/test-pass",
+            "crates/zn-i/Cargo.toml: zn-server feature 'test-clock' only in dev-dependencies (or through zn-testkit)",
+            "crates/zn-i/Cargo.toml: zn-testkit only as a dev-dependency",
+            "Cargo.toml: [workspace.dependencies] zn-f feature 'meter' reaches normal builds; set it only in a crate's "
+            "dev-dependencies, which turns on zn-sql/meter",
+        ], found
 
 
 if __name__ == "__main__":

@@ -18,7 +18,8 @@ Database
   plan [--json]                       what migrate would change, with risk levels and the plan SHA-256
   migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
           [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N]
-          [--json]                    framework migrations, then install or upgrade the modules
+          [--cascade-wait-ms N] [--json]
+                                      framework migrations, then install or upgrade the modules
   tenant create <name> --host <host> --admin <login>
                                       a tenant, its host, its modules and its first administrator
   tenant token <host> --admin <login> --reset-password
@@ -47,6 +48,10 @@ Passwords
   passwords build --from <dir|file> --out <file> [--min-count N] [--shard-entries N]
                                       build the breached-password list (ZN_BREACHED_FILE)
   passwords check <file>              verify a breached-password list and print its count and age
+
+Jobs
+  jobs requeue <host> (--id N | --kind K [--after N]) [--dry-run] [--json]
+                                      make dead jobs of the tenant ready again (audited per page)
 
 Run `zn <command> --help` for the options of one command.
 Database commands read ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, and the
@@ -107,7 +112,17 @@ demo/ are not copied or counted), ZN_BUILD_SANDBOX_MS (default 60000, 1000 to 36
 ZN_BUILD_SANDBOX_HEAP_MB (default 256, 64 to 4096), ZN_BUILD_RESULT_BYTES (default 16777216,
 1048576 to 268435456), ZN_BUILD_CHECK_MS (the parser's time per folder, default 30000, 1000 to
 3600000), ZN_BUILD_CHECK_REQUEST_MS (its wait for each compiler answer, default 10000, 100 to
-3600000) and ZN_BUILD_CACHE (a value out of range is ZN-M122). Exits with zn-build's status.
+3600000), ZN_BUILD_VIEW_MS (Vue's parse of one view file, default 10000, 100 to 3600000),
+ZN_BUILD_VIEW_HEAP_MB (that parse's heap, default 256, 64 to 4096), ZN_BUILD_DATA_ROWS (rows per
+request of the data check's logic constraints, default 10000, 1 to 10000000), ZN_BUILD_DATA_BYTES
+(bytes of values per such request, default 8388608, 1 to 268435456) and ZN_BUILD_CACHE (a value out
+of range is ZN-M122). Exits with zn-build's status.
+
+After the build, zn-build checks the shipped records of each folder (data/*.json, demo/*.json)
+against its manifest without a database: file layout, fields and values, keys and references,
+unique and logic constraints (the logic ones in sandboxes, a module's rows over as many requests as
+they take). Each finding is one \"zn-build: <file>: <problem>\" line on stderr, and any finding
+makes the exit status 1. Install checks the same again (ZN-M088).
 
 zn-build's output passes through: its warnings (ZN-M111, a get compute that is only decimal
 arithmetic and could be a formula that runs in SQL) on stderr; they change neither the manifest
@@ -163,7 +178,8 @@ installed release over ZN_DATABASE_URL. Writes nothing.
 
 pub const MIGRATE: &str = "\
 zn migrate [--confirm-risk <plan sha256>] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
-           [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N] [--json]
+           [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N]
+           [--cascade-wait-ms N] [--json]
 
 The production runner (a Kubernetes Job before the rollout): applies the framework migrations, then
 installs or upgrades the modules on ZN_MODULE_PATH for every tenant through the install executor.
@@ -175,7 +191,9 @@ this ran. Needs ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it):
                       statement and round trip of the whole run (the upgrade gate compares them)
   --confirm-risk SHA  approve exactly the plan with this SHA-256 (from zn plan) when its risk is
                       above R1
-  --contract          also run the contract steps now (no older release is still serving)
+  --contract          also run the contract steps now (no older release is still serving);
+                      refused with ZN-M091, nothing changed, while a tenant of the run has a
+                      delete job checking or deleting its records
   --downgrade         accept a target that removes installed modules or lowers their version
   --mark-dev          flag the database as a dev database first, the only kind a dev build (files
                       switched off in module.ts) is applied to; never do this in production
@@ -194,6 +212,19 @@ this ran. Needs ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it):
                       1000 to 86400000 ms (default ZN_MIGRATION_LOCK_WAIT_MS, else 600000; out of
                       range is ZN-S396, and the variable is checked even when this overrides it):
                       past it the run stops with ZN-S395 instead of waiting on
+  --cascade-wait-ms N how long to wait for delete jobs too big for one request, per wait point, 0 to
+                      86400000 ms (default ZN_INSTALL_CASCADE_WAIT_MS, else 900000; 0 refuses at
+                      once; out of range is ZN-M102, and the variable is checked even when this
+                      overrides it):
+                      a plan adding a foreign key into a table a live delete job may delete from
+                      waits for the job, refusing new ones meanwhile, and a tenant's data steps
+                      wait for its jobs checking or deleting records; past it the run stops with
+                      ZN-M096, naming the tenants (a held tenant's job that deleted nothing yet is
+                      refused instead, and one past that point stops the run at once); a tenant
+                      whose jobs are checking or deleting is passed over and tried again after the
+                      others, in one wait for the run; every contract waits for a job moving into
+                      its checking phase, then stops with ZN-M091; the time waited and the jobs
+                      refused are printed, and in --json as cascade_waited_ms and cascade_refused
   --compute-ms N      how long one recompute page's compute call may run for this run, 1 to 30000
                       ms (default ZN_INSTALL_COMPUTE_MS, else 1000; out of range is ZN-M131, and
                       the variable is checked even when this overrides it): a page past it is
@@ -214,13 +245,15 @@ Prints the release recorded, the steps run and what each tenant's data steps did
 pages: how many, the longest page and compute call, the lock retries, the halvings of a page whose
 compute ran past the logic deadline or memory limit, the second tries of a page of one row, the
 pages over the page budget, the times the rows grew back and the pages cancelled by their statement
-bound), each
+bound, and the settle pages of its shipped data tried again at half their ids), each
 tenant held (its shipped data failed, ZN-M089/ZN-M090, the database refused its computed values,
 ZN-M160, or one row alone ran a compute past that
 deadline or memory limit, ZN-M130) with the install error, and how many tenants were already up to
 date and skipped (their last finished target is this one). While a tenant is held, a new target that
 would first contract the pending release is refused (ZN-M091); when only that target fixes the
-tenant, release its hold first with zn tenant release.
+tenant, release its hold first with zn tenant release. So is such a target, with or without
+--contract, while a tenant of the run has a delete job checking or deleting its records: nothing
+changed, the pending release stays expanded and serves; run again once the job ends.
 A step that cannot run in a transaction (a concurrent index build or drop, a concurrent detach)
 waits for its locks up to ZN_INSTALL_CONCURRENT_LOCK_MS (600000, 1000 to 86400000, ZN-S397), not
 the 3000 ms of the other DDL steps: it waits for every older transaction, a long read included,
@@ -458,6 +491,43 @@ ZN_BREACHED_MAX_BYTES (68719476736, 1024 to 1099511627776) and ZN_BREACHED_MAX_S
 fails is ZN-A622 with the reason, as the server would refuse it. Build monthly from a fresh download and check before renaming in.
 ";
 
+pub const JOBS: &str = "\
+zn jobs requeue <host> (--id <job id> | --kind <kind> [--after <job id>]) [--dry-run] [--json]
+
+requeue: makes dead jobs of the tenant of that host ready again, in place: attempts restart at 0,
+the job runs as soon as a worker polls, and its id, payload, principal and idempotency key stay (so
+an enqueue of the same key still adds nothing, and an effect job's effect keys are the same on the
+rerun). Only a dead job buried inside the keep period (ZN_JOBS_KEEP_DEAD_H) is taken; older ones
+are the purge's.
+  --id      that one job (ZN-J840 when the tenant has no such dead job inside the keep period:
+            missing, another tenant's, not dead or past the keep period all answer alike).
+  --kind    every dead job of that kind, in pages of ZN_JOBS_REQUEUE_PAGE (500 by default, 1 to
+            1000) by id, page after page until a page comes back short; --after starts after
+            that id, so a stopped run resumes with the cursor its last page printed.
+Refused before any page: a kind no handler of this release runs (ZN-J841), a page whose largest
+audit record would be over ZN_AUDIT_BODY_BYTES or a page setting out of range (ZN-J844), a held or
+suspended tenant (the admission's code), and a ZN_MODULE_PATH that is not the installed release
+(ZN-C708). A job whose principal does not fit its kind stays dead (ZN-J842: by --id refused, by
+--kind listed under its page while the rest is taken). A page that meets a lock wait or a deadlock
+is rolled back whole and tried again 3 times with jitter, then ZN-J843 names the --after to resume
+from; the pages before it stay done.
+
+Each page is one transaction of the tenant, as the application role under row-level security, on
+the request writers' bounds (ZN_DB_STATEMENT_TIMEOUT_MS, ZN_DB_LOCK_TIMEOUT_MS), with one
+job.requeue audit record naming its ids ($USER on this machine as the operator). One line per page:
+  page N: requeued C (ids A..B), left L, next --after B, audit record S
+each left job under it with its code and why, then the totals. A job's payload, key and last error
+are never printed.
+
+Options
+  --dry-run   pick and report what would be taken and left, change nothing, write no record
+  --json      each page as one JSON line (taken, left, next, more, record, kind, retries), then
+              the totals
+Needs ZN_DATABASE_URL, ZN_CONTROL_DATABASE_URL and ZN_MODULE_PATH, never ZN_ADMIN_DATABASE_URL: the
+installed release is read on the control role as zn serve reads it, and the pages run as the
+application role.
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,12 +552,13 @@ mod tests {
             "secret list",
             "secret delete",
             "audit verify",
+            "jobs requeue",
         ] {
             assert!(MAIN.contains(&format!("  {command}")), "{command}");
         }
         for text in [
             NEW, BUILD, CHECK, TEST, PLAN, MIGRATE, SERVE, TENANT, MAINTAIN, SECRET, AUDIT,
-            PASSWORDS,
+            PASSWORDS, JOBS,
         ] {
             assert!(text.starts_with("zn "), "{text}");
             assert!(text.ends_with('\n'));

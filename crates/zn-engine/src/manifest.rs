@@ -8,6 +8,8 @@ mod logic;
 mod mail;
 mod privacy;
 mod sequence;
+mod template;
+mod view;
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +26,17 @@ pub use privacy::{MAX_RETENTION_DAYS, PLACEHOLDER_MAX_CHARS, Retention, Retentio
 pub use sequence::{
     Assign, COUNTER_MAX, Date, FORMAT_MAX_CHARS, Format, FormatError, Part, Reset, SCOPE_MAX,
     Sequence, SequenceKind, WHEN_MAX, WIDTH_MAX,
+};
+pub use template::{Brand, Partial, Report, ReportRecords, TemplatePatch};
+pub use view::grammar::{Grammar, GrammarError};
+pub use view::patch::{Op, OpKind, Place, ViewPatch};
+pub use view::policy::{Arity, DirectivePolicy, Grammars, ViewPolicy, view_policy};
+pub use view::template::{Directive, Element, Node};
+pub use view::{
+    Axis, Bucket, GroupTerm, MAX_GROUP_DEFAULT_TERMS, MAX_MERGED_VIEW_DEPTH, MAX_MERGED_VIEW_NODES,
+    MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, MAX_VIEW_BYTES,
+    MAX_VIEW_DEPTH, MAX_VIEW_ID_BYTES, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEW_PATCHES, MAX_VIEWS,
+    View,
 };
 
 use crate::filter::Filter;
@@ -70,6 +83,28 @@ pub struct Manifest {
     /// Inbound handlers the module offers (`mailboxes.ts`), sorted by id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mailboxes: Vec<Mailbox>,
+    /// Reports the module prints (`reports/<name>/<name>.ts`), sorted by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reports: Vec<Report>,
+    /// Template partials (`partials/<name>.html`), sorted by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub partials: Vec<Partial>,
+    /// Patches of templates by block name (`patches/<name>.html`), sorted by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<TemplatePatch>,
+    /// Views (`views/<name>.vue`): each root's declaration, sorted by id (docs/decisions.md 4.2 part
+    /// 11). Serialized before `logic`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub views: Vec<View>,
+    /// View patches (`views/<name>.vue` whose root is `<patch>`), sorted by id (docs/decisions.md
+    /// 4.4 parts 1 and 6). Serialized after `views` and before `logic`; left out when empty and
+    /// refused when written empty, so a module without them writes a byte-identical manifest.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "view::template::non_empty_list"
+    )]
+    pub view_patches: Vec<ViewPatch>,
     /// The module's logic bundle, written by the build when the module has `logic/*.ts` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logic: Option<Logic>,
@@ -334,6 +369,9 @@ pub struct Capabilities {
     /// compiles through `Compiler::denying_filter`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub immutable_when: Option<Filter>,
+    /// The company model's logo and colours for templates (docs/decisions.md 7.24 part 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brand: Option<Brand>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -454,6 +492,9 @@ impl OnDelete {
 
 /// Folders whose files `disabled` may name: the folders the build loads definitions and logic from.
 pub const DISABLED_FOLDERS: [&str; 2] = ["models", "logic"];
+/// The folder of views `disabled` may name as `views/<name>.vue` (docs/decisions.md 4.2 part 11.3):
+/// the build parses no disabled view and writes no entry for it.
+pub const DISABLED_VIEWS: &str = "views";
 
 impl Manifest {
     /// A dev build: the module has files switched off. Installing it on a non-dev database is refused.

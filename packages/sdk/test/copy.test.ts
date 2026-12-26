@@ -62,8 +62,8 @@ test("a module whose data/ is larger than the old 32 MB copy limit builds", asyn
     const built = await build({ dir: root });
     assert.equal(existsSync(built.manifestPath), true);
     const small = writeModule(join(dir, "s"), { "module.ts": MODULE_TS("crm"), "models/lead.ts": lead });
-    big(join(small, "models", "filler.txt"), 2 * MB);
-    await assert.rejects(() => build({ dir: small, copyBytes: 1 * MB }), /ZN-M037: models\/filler\.txt takes the module folder over 1048576 bytes/);
+    big(join(small, "filler.txt"), 2 * MB);
+    await assert.rejects(() => build({ dir: small, copyBytes: 1 * MB }), /ZN-M037: filler\.txt takes the module folder over 1048576 bytes/);
     assert.equal(existsSync((await build({ dir: small, copyBytes: 4 * MB })).manifestPath), true);
   });
 });

@@ -7,7 +7,10 @@
         "name": 1,
         "currency": 2,
         "country": 3,
-        "parent": 4
+        "parent": 4,
+        "logo": 5,
+        "color": 6,
+        "accent": 7
       },
       "retired_fields": []
     },

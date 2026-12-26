@@ -19,7 +19,8 @@ project with its own rules; these rules do not apply there and nothing from ther
    `docs/status-history.md`.
 4. Decisions, plans and progress live in these files and in the GitHub issues they cite, never only in the
    conversation.
-5. Before any UI or design work, read `docs/design.md` (the owner's direction for the client).
+5. Before any UI or design work, read `docs/design.md` (the client's direction and what the framework must provide
+   for it).
 6. For an overview of every file (purpose, public items, crate dependencies) grep
    `docs/generated/code-map.md`, never read it whole; it is regenerated at session start and after compaction
    (`tools/code_map.py`; rerun it after adding or renaming files). Use it to find the right file, then read that
@@ -85,11 +86,12 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
   follow the same rule.
 - **Every branch lands through a pull request:** push the branch, open a PR, the `reviewer` agent finds
   no must-fix, CI is green, then it is squash-merged into `main`, one at a time. Nothing merges on a red
-  or pending check; a broken `main` is fixed before anything else. The `upgrade` check (the upgrade test, RO2)
+  or pending check; a broken `main` is fixed before anything else. The check "upgrade test (RO2)" (job id `upgrade`)
   is not yet a required check: when it runs, watch it by name too and merge nothing while it is red or pending.
+  Nor is "each member builds alone" (job id `members`): it must be green or skipped before a merge.
   Use the `merge-branch` and `run-builders` skills.
-- At most three Rust builders at once (8 GB machine: compile memory) plus one TypeScript builder, so a
-  batch fits in memory and finishes inside one usage window. Design-heavy work runs
+- One compiling Rust builder at a time with a TypeScript builder beside it; on the VM up to two Rust builders
+  (owner, 2026-12-22; `docs/status.md`), so a batch fits in memory and finishes inside one usage window. Design-heavy work runs
   on the `rust-builder` / `ts-builder` agents (Opus); mechanical work (docs sync, renames, test fill-in)
   on `docs-sync` or a Sonnet agent. Reviews use the read-only `reviewer` agent.
 - **Whole-system reviews, on a schedule** (owner, 2026-12-14). Building without looking back piles up blind
@@ -193,37 +195,59 @@ tool that inspects or tests it in the same change, so no tool lags behind what i
 
 Enforced now. How each gate checks, its exact triggers and allowlists: `docs/structure.md` section 8 "Gates in
 detail" (read the matching bullet before changing a gate or when one fails).
-- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` checks every commit message on HEAD): rules 1, 3 (file
-  types), no embedded repositories, no leftover temporary debug mark in a comment, and rule 11 (secret-shaped
-  strings in every indexed file and commit message, reported as file and line only, never the text). A check whose
+- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` checks every commit message after `HISTORY_FROM`, the
+  last commit before three words were banned, up to HEAD): rules 1, 3 (file
+  types and `.vue` attributes and bindings: no binding of an `on*` key anywhere, no argument-less or dynamic
+  `v-bind`, `^` attribute or `v-pre` in module views; decisions 4.2 part 11.1), no embedded repositories, no leftover temporary debug mark in a comment, and rule 11 (secret-shaped
+  strings in every indexed file and commit message, reported as file and line only, never the text), and no
+  co-author trailer line in a commit message (`--msg`, `--history`; #564). A check whose
   grep cannot run fails the guard, never reads as clean. Banned list: `config/banned-terms.b64`, never decoded
   into a tracked file.
   `tools/guard.sh --text FILE` checks a body before it is posted on GitHub (issue, PR, comment): run it on every one.
 - `tools/check_repo.py` (pre-commit, CI): pinned config (cooldown, toolchain, Node, pnpm, action SHAs, image digests,
   no npx), docs sync (error codes, dependencies, crates and packages, `docs/status.md` touched when files are added or
-  removed), workflow safety for a public repository, and rules 7, 11, 12, 13, 17 to 20 as code scans: SQL and
-  Postgres clients only in zn-sql, outbound sockets only in `zn-egress`, `unsafe` only in `zn-runtime`'s
-  `quickjs/raw.rs`, pools from `DbConfig::requests|jobs|install`, every `Semaphore::new` through `zn-fair` or
-  `SEMAPHORE_ALLOWED`, secrets in `Debug` (write `Debug` by hand like zn-auth's `Token`), private paths, guide
-  settings, tool self-tests, status rows and numbers, and raised codes (a code row of `docs/error-codes.md` must be
-  raised in code or say reserved).
+  removed), workflow safety for a public repository, and rules 7, 11, 12, 13, 17 to 20 as code scans: SQL and Postgres
+  clients only in zn-sql, outbound sockets only in `zn-egress`, `unsafe` only in `zn-runtime`'s `quickjs/raw.rs`,
+  pools from `DbConfig::requests|jobs|install`, every `Semaphore::new` through `zn-fair` or `SEMAPHORE_ALLOWED`,
+  secrets in `Debug` (write `Debug` by hand like zn-auth's `Token`), private paths, password-like literals and account
+  file paths, check commands and `git` piped without `pipefail`, session-ending calls in a condition, null bench
+  baselines, guide and code settings, tool self-tests, status rows and numbers, the review log section, and raised
+  codes (a code row of `docs/error-codes.md` must be raised in code or say reserved), test-only crate features (also
+  forwarded through another crate's `[features]`) only in dev-dependencies, and no tokio `test-util` in any
+  manifest, `Cargo.lock` naming the dependencies of each member's manifest, one row per error code and no upper
+  wall-clock bound asserted in a Rust or TypeScript test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN`
+  the older ones (#612) and only shrinks), and a tracked Python file that imports `decimal` installs a context trapping
+  Inexact and Rounded, and a dated exception row of `DEPENDENCIES.md` ("at most YYYY-MM-DD"; the verdict read in any
+  case after any punctuation) warns 14 days before its day and fails once it has passed.
   Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
-  `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`) entry needs its reason, and a stale entry fails. Also: build
-  scripts only from an allowlist (a workspace crate with one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s
-  `[bans.build] allow-build-scripts`, whose every name is in `Cargo.lock`), rule 5 (no non-test framework code
-  under `crates/` or `packages/sdk/src` reads or imports a path into `modules/` or depends on a module) and rule 2
-  (no version label for znova in any tracked text).
-- CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` for markdown and `docs/`
-  only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five required
-  checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
+  `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`, `DECIMAL_CONTEXT_ALLOWED`,
+  `VUE_IMPORT_ALLOWED`)
+  entry needs its reason, and a stale entry fails. Also: build scripts only from an allowlist (a workspace crate with
+  one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s `[bans.build] allow-build-scripts`, whose every name is in
+  `Cargo.lock`), rule 5 (no non-test framework code under `crates/` or `packages/sdk/src` reads or imports a path into
+  `modules/` or depends on a module) and rule 2 (no version label for znova in any tracked text). Every `*.test.ts` is
+  one `pnpm test` runs, and every module lib file, logic file and model file with functions has its test beside it.
+  Vue (`vue`, `vue/*`, `@vue/*`) is imported only by the files of `VUE_IMPORT_ALLOWED` (today the view parser's
+  wrapper, `packages/sdk/src/view-parse.ts`; decisions 4.2 part 11.1).
+  No `*.test.ts` assigns to a `write`, `_write` or `_writev` member or redefines or mocks `stdout` or `stderr`: it
+  would swallow the test runner's own reports (#756); CI also fails a test file whose JUnit report holds another
+  count of top-level tests than it declares (`tools/test_timings.py --counts`; a `// tests: N` line states it).
+  An added line of a tracked document never dates a note ("(owner, D)", "(lead, D)", a date first in its
+  parentheses) after the day it is committed (`--staged`, `--base`).
+- CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
+  `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
+  required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
   that does not apply is tolerated only through `audit.ignore` with a reason and a DEPENDENCIES.md line).
 - Modules (CI): every module builds with `zn-build --frozen` and matches its committed `dist/`; `zn check` and
-  `zn test` pass over all of them; shipped data is checked by `modules/data.test.ts`.
+  `zn test` pass over all of them; shipped data is checked by `zn-build`'s data check in the same build.
 - TypeScript (CI, pre-commit): `pnpm lint` (oxlint with type-aware promise rules, warnings fail) and
   `check_repo.py`'s whitespace check (decisions 9).
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans, the build-script allowlist, sources, advisories; CI also runs fmt, clippy with
-  warnings as errors, each member's library alone and tests against Postgres 18.
-- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
+  warnings as errors and tests against Postgres 18 (two groups of test binaries and clippy at once,
+  `docs/structure.md` section 8), and, in its own job (`members`, not a required check), checks each member's
+  library alone.
+- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` (and every
+  shortened form git accepts), force, mirror and deleting pushes, another config file for git, `git
   stash` without `-m`, `git checkout -- <file>`, `checkout -f`, `git restore` without `--staged`, `npx`/`pnpm dlx`,
   cooldown bypass and destructive git commands, also through git options, `bash -c`, `eval` and `core.hooksPath`
   set to anything but `.githooks`; a `gh` issue, PR or comment with an inline body, or a body file that
@@ -237,21 +261,25 @@ detail" (read the matching bullet before changing a gate or when one fails).
   `metrics.rs` does not read; `crates/zn-server/tests/observe.rs` proves nothing secret reaches the request lines,
   series or errors; a declared route missing from `observe::ROUTES` fails a test.
 - The upgrade test (RO2, CI job `upgrade`; `tools/upgrade_gate.py`, `spec/upgrade/`): when a change touches the
-  gate's paths, the release before (the first parent of the commit) is migrated and seeded, upgraded by this one and
-  checked: nothing lost, values kept, both releases serve, a second run changes nothing, same schema as a fresh
-  install. A value or row a migration changes on purpose goes in `VALUE_CHANGES` or `ROW_DROPS` with its migration
-  and reason. `check_repo.py` fails a Rust file outside the paths that builds framework migration steps. Not a
-  required check yet: the merge flow watches it by name.
+  gate's paths (fixed ones, and the sources and manifests of `zn-install`, `zn-schema`, `zn-sql` and their
+  dependencies), the release before (the first parent of the commit) is migrated and seeded, upgraded by this one
+  and checked: nothing lost, values kept, both releases serve, a second run changes nothing, same schema as a fresh
+  install, and a framework table this release adds holds seeded rows or is in `UNSEEDED` (check 6), whose entry
+  fails as stale once the seed fills its table. A value or row a migration changes on purpose goes in
+  `VALUE_CHANGES` or `ROW_DROPS` with its migration and reason. `check_repo.py` fails a Rust file outside the paths
+  that builds framework migration steps. Not a required check yet: the merge flow watches it by name.
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src` is in
   `zn_install::sync::SOURCES` or in `sync/tests.rs` `OUTSIDE` with a reason; a change in another crate that changes
   what the data half writes raises `SYNC_VERSION` (decisions 5).
 - `.githooks/pre-push`: `cargo clippy --all-targets -- -D warnings` over the members the pushed commits change and
   their direct dependents (`tools/push_crates.py`). It takes `/tmp/zn-cargo.lock` itself, so `git push` runs bare:
   never inside `flock /tmp/zn-cargo.lock` (refused at once); any other wait stops after `ZN_PUSH_LOCK_WAIT_S`.
+  When the push holds HEAD it first runs `tools/check_repo.py --base origin/main` (#564).
 - `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, the
   self-test of every staged repository tool (`--staged` never runs a self-test), and, when a file under
-  `packages/sdk/src/`, `modules/` or `spec/examples/` is staged, a rebuild of both sets of dists with
-  `zn-build --frozen` that fails when a dist file changed, went missing or is new but not staged. The self-tests run
+  `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged, a rebuild of every set of dists with
+  `zn-build --frozen` that fails when a dist file changed, went missing or is new but not staged, or when the upgrade
+  fixture's versions cannot be listed or there are none (`pnpm build:upgrade` too). The self-tests run
   without git's repository variables (`GIT_REPO_VARS`).
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
@@ -271,12 +299,14 @@ docker compose -f dev/compose.yaml up -d --wait  Postgres 18 :54318, Valkey :637
 docker compose -f dev/compose.yaml down          stop (add -v to delete data)
 nvm use && pnpm install --frozen-lockfile        TypeScript workspace (Node from .nvmrc)
 pnpm lint                                        TypeScript lint (after a typecheck, for the types)
-pnpm typecheck && pnpm test                      SDK type checks and tests (TEST_FLAGS: more node --test
-                                                 flags; CI adds a JUnit report, and tools/test_timings.py
-                                                 prints each file's time from it, slowest first)
+pnpm typecheck && pnpm test                      SDK type checks (each upgrade fixture version too) and
+                                                 tests (TEST_FLAGS: more node --test flags; CI adds a
+                                                 JUnit report, and tools/test_timings.py prints each
+                                                 file's time from it, slowest first; --counts fails a
+                                                 file reporting other than the tests it declares)
 pnpm build:examples [--frozen]                   rebuild spec/examples manifests
 pnpm build:upgrade [--frozen]                    rebuild the upgrade gate's fixture module
-                                                 (spec/upgrade/fixture, one build per version)
+                                                 (spec/upgrade/fixture, builds every version folder)
 tools/upgrade_gate.py paths --base R --head R    whether a change runs the upgrade gate (RO2)
 tools/upgrade_gate.py inputs REV                 the cache key of zn's build inputs at REV
 tools/upgrade_gate.py seed-check                 the upgrade seed, cache inputs and allowlists
@@ -292,10 +322,15 @@ ZN_BREACHED_FILE=off cargo run -p zn-server      HTTP server; settings: docs/str
                                                  unset refuses the start, ZN-A623)
 python3 tools/code_map.py                        regenerate docs/generated/code-map.md
 python3 tools/formula_vectors.py                 regenerate spec/vectors/formula.json (--stdout: print)
+python3 tools/generate_vectors.py                regenerate spec/vectors/generate.json (--stdout: print)
 python3 tools/bench.py check|update|measure      instructions and heap blocks per bench iteration under
                                                  valgrind vs tools/bench-baselines.json (CI perf job;
                                                  valgrind is not needed locally; ZN_BENCH_JOBS: cargo
                                                  build jobs for the bench binaries, default 2, CI 4)
+gh workflow run bench-measure.yml --ref <branch> measure a branch in CI, comparing nothing (never red on a
+                                                 count; for new or moved baselines); then gh run list
+                                                 --workflow bench-measure.yml and gh run download <id> -n
+                                                 bench-measured
 cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, test, plan, migrate,
                                                  tenant create|token|release, secret
                                                  keygen|set|list|delete, serve, maintain
@@ -305,7 +340,8 @@ cargo run -p zn-cli -- <command>                 the zn CLI: new, build, check, 
                                                  (the audit log's hash chains, optionally
                                                  through an anchor or a file of them),
                                                  passwords build|check (the breached
-                                                 password list) (zn help;
+                                                 password list), jobs requeue (dead
+                                                 jobs ready again) (zn help;
                                                  docs/structure.md section 7)
 ```
 

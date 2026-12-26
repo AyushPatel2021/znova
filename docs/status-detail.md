@@ -89,6 +89,14 @@ a finished item moves to `docs/status-history.md`.
    order at a required single-column unique term, then the duplicate order indexes (currency `code`, role
    `key`, unit category `name`) are dropped in a contract; the nullable split scan and extended statistics
    with `order-index`.
+   List indexes (#383): an `=` condition of a record rule every read of one of its roles carries, on a
+   model with a default order, gets `(tenant_id, column, <default order>, id)` (`zn_engine::paths`,
+   `listed`), since an own-orders rule walked the order index (1.1 s at 1M orders, 1.1 ms with it); not
+   for schedules, whose list index measured a doubled write cost (decisions 5 *Measured cost*).
+   Several sole rules (#652): a principal holding two roles, each with its own sole rule, lists through
+   the `or` of the rules as one ordered, limited branch per rule on its list index, merged and kept once
+   (`Model::arms`, `Read::arms`; 1.0 to 1.4 s at 1M orders before, 0.3 to 0.8 ms after; decisions 5 *One
+   branch per rule*); `zn-sql/tests/arms.rs` walks it page by page and checks each branch's plan.
 
 ## Next 9: R4: the per-request compile of filters, order and access rules
 
@@ -156,7 +164,7 @@ a finished item moves to `docs/status-history.md`.
     check_repo allowlist of crates and files that may use `zn_egress`, which must list zn-secret's `attach.rs`
     and zn-server's `metrics.rs`); (4) the `zn.call` and `zn.call_as` kinds
     (role-carrying framework kinds, `Handlers::with_role_effect`), the `zn_call` table, the `for_user` column
-    (framework migration `jobs-0003-call-user`, `Check::NullUnless`) with `Ctx::role_run_for`, the claim's role
+    (framework migration `jobs-0005-call-user`, `Check::NullUnless`) with `Ctx::role_run_for`, the claim's role
     check, the paged halving write-back (`Finish::Page(pages)`, the page's statement bound) and the
     `EffectHandler::buried` hook (only `queued` units end `failed`; `sending` ones go to `zn.call_settle`, then
     `unknown`; the effect bury in its own bounded transaction; `ZN-J724`, `ZN-J725`), with the budget
@@ -281,7 +289,8 @@ a finished item moves to `docs/status-history.md`.
       `order` and `ZN_GROUP_TERMS` (8, was a fixed 8) `group_by` and `measures`, refused with `400 ZN-H412`.
       Then the row comparison (SQL-13, merged #118, below): one index condition for an order
       of one direction without nulls.
-    - Action ops one record at a time (MR-4; item 17's second bullet): waits for the owner (Waiting on the owner).
+    - Action ops one record at a time (MR-4; item 17's second bullet): not an owner question; #263, started in a
+      quieter batch.
     - The serving process holds the database owner's URL (`ZN_ADMIN_DATABASE_URL`) for its whole life, so a
       sandbox escape would reach owner rights (FORCE RLS off). Fixed (merged #56; decisions 5 "Migrations run outside server startup"): by default (`ZN_MIGRATE_ON_START=off`) the
       server needs no owner URL and never migrates; it reads the installed schema version in one statement on
@@ -419,7 +428,7 @@ a finished item moves to `docs/status-history.md`.
       `tests/maintain.rs`; the rev71 fixes: months ahead first and failures per step, the partition mark,
       the parent index's short lock wait and no expiry after a failed index step, `ZN_PARTITION_STATEMENT_MS`, the
       no-op run in 4 statements and 2 round trips, install failing only on a missing
-      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2's first pull request merged (#477): retention with drop records (`audit.drop`, written by the owner only, idempotent per partition; verification binds the first kept record to one; `HELD` gone), then the remaining writers (in progress on `feat/audit-writers`, #528: `zn secret set` and `delete`, the install run's `module.install` records, the password writers and one operator format for every command) and the read model in their own pull requests;
+      month, the operations guide's "Partition maintenance"); slice 2 (AUDIT-1, #166): part 1 merged (#393): the table, the writer, the hold-release record, `zn audit verify` and the anchors of `zn maintain` (zn-sql `audit`, zn-cli `audit.rs`, tests in zn-sql's, zn-cli's and zn-server's `tests/audit.rs`, the last the upgrade from the release before), part 2's first pull request merged (#477): retention with drop records (`audit.drop`, written by the owner only, idempotent per partition; verification binds the first kept record to one; `HELD` gone), then the remaining writers merged (#528: `zn secret set` and `delete`, the install run's `module.install` records, the password writers and one operator format for every command), the read model (#576) and the user writers (#582, #616); `session.revoke` and the audit writes metric are #618;
     - SDK-4: comments blanked in library text (#270), merged (#444; decisions 4 "Comments blanked in library
       text"): base `logic.js` 106,242 B to 78,145 B raw (-26.4 %), 27,725 B to 18,531 B gzip (-33.2 %), every
       line kept; tests in `packages/sdk/test/comments.test.ts`;
@@ -835,6 +844,11 @@ a finished item moves to `docs/status-history.md`.
       body, one answer for every unwritable target, held and suspended tenants) and the two budgets in
       `roundtrips.rs`. Not in it: the check job (step 6) and the attach guard (step 3b, issue #496, its own pull
       request). Merged (#435).
+    - Step 3b, the attach guard (issue #496; decisions 7.8 "As built, step 3b"; branch
+      `feat/files-attach-guard`): a record create or update may set a `file` field to a file id the caller
+      uploaded for that model and field within `ZN_FILES_UNUSED_GRACE_S`, or keep the one the record holds;
+      anything else is `422 ZN-F246` at the field. One `zn_guard` statement (`Tx::guard`) sent together with the
+      write's first statement: one statement more, no round trip more. Merged (#550).
 
 ## Next 29: API keys, session control and password rules
 
@@ -861,7 +875,7 @@ a finished item moves to `docs/status-history.md`.
        end-sessions`, with audit records.
     6. After 4 and 5: API keys (table, create, list, rotate, revoke, the key start of the principal read, the
        cache's key space, the per-key limiter, the credential-route refusal, the guard's key shape, the key
-       carried on enqueued jobs and reloaded at the claim, `jobs-0004-run-as-key`, announced as a shared
+       carried on enqueued jobs and reloaded at the claim, `jobs-0006-run-as-key`, announced as a shared
        contract).
 
 ## Next 30: Tenant lifecycle and feature flags
@@ -1064,7 +1078,7 @@ a finished item moves to `docs/status-history.md`.
       review before merge); PV2 erasure; PV3 the import and export copies (item 32); PV4 retention; PV5 backups and
       the operations guide. The AI mask lands with the AI path.
 
-## Next 35: Chatter capabilities and mail
+## Next 35: Discussion capabilities and mail
 
 35. Design of the owner's brief of 2026-12-22 (decisions 7.12): the framework gives field tracking into history,
     mail transport in and out with deliverability, notification delivery, mentions resolution and the `followable`
@@ -1101,7 +1115,7 @@ a finished item moves to `docs/status-history.md`.
 36. **Screen parts, load priority and speed items** (owner approved 2026-12-21, confirmed 2026-12-22; speed items
     2026-12-22; design merged 2026-12-22 (#159), decisions 4.1). Nothing built yet.
     - Screen parts: a view type per part kind (`<insights-view>`, `<preview-view>`, `<assistant-view>`, module part
-      kinds such as the chatter capability's `timeline` and `activities`), patchable, access on the server; the main
+      kinds such as the discussion capability's `mail:timeline` and `mail:activities`, decisions 4.2 part 11.4), patchable, access on the server; the main
       view's `<parts>` names what opens; each user's layout on top in `base:user_preference.panes` through a layout
       store contract; a phone opens the main view only.
     - Load priority: the main view's read and chunk start together from the screen index; every part loads only
@@ -1124,7 +1138,7 @@ a finished item moves to `docs/status-history.md`.
 
 37. **Automations** (owner's backend milestone, 2026-12-20; designed 2026-12-22 by the lead under autopilot, decisions
     7.14; design merged (#157)). Core runs triggers through the one access path; rules hold no-code automations; a developer marks a method
-    with one declaration. Numbered 37 to leave 35 and 36 to chatter (#154) and data protection (7.13), written at the same time.
+    with one declaration. Numbered 37 to leave 35 and 36 to discussion (#154) and data protection (7.13), written at the same time.
     - Triggers: create, update of named fields, delete, action, schedule (rules), manual (rules), and `target` (a
       module method offered to rules). Module triggers choose `commit` (in the write's transaction, two-round-trip
       shape, depth `ZN_AUTOMATION_COMMIT_DEPTH`) or `after` (the default); rules always run after the commit.
@@ -1279,6 +1293,11 @@ a finished item moves to `docs/status-history.md`.
       only), the SDK builder, `sequenceOf` in `@znova/sdk/testing`, `spec/vectors/sequence.json` and the sales
       order's numbered `number` (scoped by its new `company`; the quotation mail reads no number); nothing stored
       or enforced yet (decisions 7.17 "As built").
+    - SQ1 in progress (issue #452, branch `feat/seq-gapless`): the counter table `zn_sequence_counter`
+      (`sql-0010-sequence-counter`), the key builder, the SQL renderer and the draw in `zn_sql::sequence`, proved
+      against Postgres in `crates/zn-sql/tests/sequence.rs`; the write path (`zn-server` `records/sequence.rs`,
+      the draw pipelined with `COMMIT`, `ZN-H810`-`ZN-H812`), shipped data, the planner's unique index and
+      `ZN-H818`; `Model::numbered` in the registry (decisions 7.17 "As built", SQ1).
 
 ## Next 42: Incoming webhooks
 
@@ -1527,6 +1546,17 @@ a finished item moves to `docs/status-history.md`.
       dependency rows, numbers); TP2 the renderer (after 7.20's MO5 for formats); TP3 mail and print (after 7.12's
       send path); TP4 report runs (after 7.8's upload path); TP5 tenant overrides; TP6 PDF/A-3 with attached XML
       (after section 11's spike). Issues: TP0 #478, TP1 #479, TP2 #480, TP3 #481, TP4 #482, TP5 #483, TP6 #484.
+    - TP0 merged (#552, issue #478): `zn-template` (reader, expression parser, allowlist checker, mail CSS, slots,
+      patches, typed checks, the installation-wide check) behind `zn check` with `ZN-E495`-`ZN-E499`; the
+      manifest's `reports`, `partials`, `patches`, the mail's `html`, `css`, `text` and `customize`, and
+      `capabilities.brand`; the SDK's `report()` and the template files read by zn-build; the example report
+      `sales:quotation`; one release later (the upgrade gate's old reader), #554: base 0.3.0 with its public partials
+      `base:address` and `base:signature` and the company's brand fields (a colour that is not six hex digits is
+      refused on save) and `capabilities.brand`;
+      the shared vectors `spec/vectors/template.json`. After review: merged trees bounded (`MAX_MERGED_DEPTH`,
+      `MAX_MERGED_NODES`), at most `MAX_TEMPLATE_FILES` partials and patches per module, a root named like a field
+      refused, and the patch operations renamed to our own words (`z-add place`, `z-swap`, `z-remove`; decisions
+      7.24 "As built").
 
 ## Next 49: Usage metering
 
@@ -1589,14 +1619,47 @@ a finished item moves to `docs/status-history.md`.
       (the later job form); migrations: the control column and its writer, the host change trigger,
       `zn_generate_run` and its id runs `zn_generate_ids`.
     - Build: DD0 the mark and the demo checks; DD1 demo pages and `zn tenant demo load` (on #476, merged); DD2 `zn tenant demo remove`;
-      DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check`; DD5 `zn
+      DD3 the bulk insert in `zn-sql` with its measurement; DD4 recipes in the SDK, `zn-build` and `zn check` (the SDK half first: `generator`, `extendGenerator`, `recipe` typed by the field's kind,
+      the fake catalogue, the counter-based generator and `spec/vectors/generate.json` from `tools/generate_vectors.py`;
+      then `zn-build`'s `dist/generators.json`, the codes `ZN-E505` and `ZN-E509` in the SDK and recipes for the spec
+      examples; left for the Rust half: `zn check`'s `ZN-E505`-`ZN-E509` against the registry and the Rust value
+      function on the same vectors; `dist/generators.js` comes with DD5); DD5 `zn
       generate` with scenarios, resume and the golden digest. Issues: DD0 #521, DD1 #522, DD2 #523, DD3 #524, DD4
       #525, DD5 #526.
+
+## Next 51: The views pipeline
+
+51. **The views pipeline** (issue #710; designed 2026-12-26 by the lead under autopilot, decisions 4.4). After VK1
+    (#600): each view's template tree in the manifest (`template`), module patches (`view_patches`) merged by
+    zn-engine over the module set, the element and URL policy, the components registry and the tree checks.
+    - Codes `ZN-E530`-`ZN-E539` reserved in 4.4 part 8; their rows land with PRs 2 and 3 (not with the docs fold,
+      since an `error-codes.md` change compiles most crates on push).
+    - PR 1, contract and reader (Rust builder, alone): the manifest types, schema, `manifest.ts`, `view-limits.ts`,
+      `packages/sdk/src/view-policy.json` and its Rust reader, `spec/vectors/views.json` and `url.json`, `ZN-E185`
+      for a disabled patch, the reserved paragraph in `docs/error-codes.md`. Building (branch
+      `feat/views-contract-710`): the grammars a regular expression subset both sides run (Rust: a Thompson
+      automaton in `manifest/view/grammar.rs`), optional lists and maps left out and refused when written empty, an
+      op one flat set of keys whose fit to its op is `zn check`'s (`ZN-E535`); `views.json` holds each file's source
+      and entry with the expected finding (its format in its description).
+    - PR 2, Rust half: ids, policy, the merge (stand-ins, the gone map, slots, the perspective), the components
+      registry, the app mode of `zn_template::url`, the tree and patch checks,
+      `locate.rs`, the `views_merge` bench; merged before PR 3.
+    - PR 3, TypeScript half, beside PR 2 on disjoint files: the full parse, `view-tree.ts`, `view-patch.ts`,
+      `view-files.ts` (`ZN-M053` lifted), the examples (full templates, a patch in `sales_invoicing`), the upgrade
+      fixture's template in `/2` and `/3`, the rule 20 measurements of 4.4 part 9.
+    - Frontend phase (Background 8), with the design that settles the open item "Compiled client per module set":
+      PR 4 JSON patch files (`views/<name>.patch.json`); PR 5 and 6 the script and style join (reader, then writer);
+      PR 7 the client compile (set key, export, canonical text re-parsed equal, transforms, cache, `ZN-E539`, the CSP
+      of 4.4 part 5).
+    - 7.16's `client` row now counts a written view's `template`; its derive and the `needs.client` declarations of
+      the examples and the upgrade fixture are SM0's (#407), not this item's.
+    - Follow-up (P3, engine, #738): template patches (7.24) adopt 4.4 part 6's refusal of a remove or swap over another
+      unseen module's additions.
 
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
-- `modules/data_check.ts` (measured review 2026-12-20, item 27 P2): linear lookups (one key index per module and model for references, load order and the stand-in ids of logic batches; a test counts the `key` reads of 60,000 records), a 32 MiB byte limit per file read (`ZN-M095`), bad manifest JSON and a `logic.file` outside `dist/` reported as findings (`ZN-M076`): done, merged (#131).
+- `modules/data_check.ts` (measured review 2026-12-20, item 27 P2): linear lookups (one key index per module and model for references, load order and the stand-in ids of logic batches; a test counts the `key` reads of 60,000 records), a 32 MiB byte limit per file read (`ZN-M095`), bad manifest JSON and a `logic.file` outside `dist/` reported as findings (`ZN-M076`): done, merged (#131); the checker is `packages/sdk/src/data-check.ts` since #312.
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
   code point through the Rust format-character check (or a Unicode version bump chore); the `E308` and `E309`
   constants in numeric order in `check.rs`.
@@ -1613,6 +1676,30 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
 - SDK build fixed cost (issue #341): a Node compile cache under `ZN_BUILD_CACHE/compile/<checkout>`, filled by a warm-up
   child that imports SDK sources only and by the parser child; the sandbox only reads it (decisions 4 "The compile
   cache"; tests in `packages/sdk/test/compile-cache.test.ts`): merged (#382).
+- Deletes too big for one request (decisions 2.2 "Deletes too big for one request"): the walk in one evaluation
+  merged (#713, #721). Part 2 merged (#730): the tables `zn_cascade` and `zn_cascade_work`
+  (`sql-0011-cascade`), the transaction id in every writing transaction's opening statement, the checks for
+  records being deleted composed into statements already sent, and `409 ZN-H444` (tests in
+  `crates/zn-server/tests/cascade.rs`). Part 3a, branch `feat/cascade-3a` (the install hold): a shipped
+  reference to a record being deleted waits unrecorded; `sql-0012-cascade-tenants` (the cross-tenant listing
+  `zn_cascade_tenants`, the check pass's scratch table `zn_cascade_value`, `zn_cascade.ahead` and `queue_job`);
+  the edge key, the phase key and the foreign key action read on the migrator (tests in
+  `crates/zn-sql/tests/across.rs`); the install's wait in both halves (`crates/zn-install/src/cascade.rs`,
+  `ZN-M096`, `ZN_INSTALL_CASCADE_WAIT_MS`, `ZN-M102`, `zn migrate --cascade-wait-ms`; tests in
+  `crates/zn-install/tests/cascade_hold.rs`). Left: the start (its edge guard and the comparison of a job's
+  edges with `pg_constraint`), the job, the overlay and the jobs route (part 3b), the request switch and the
+  answer's contract change (part 3c, which also closes the two unlocked walks #741 left: one past
+  `ZN_LOCK_CAP`, and a redo grown past it; decisions 2.2 "Left for part 3"), the trash and purge on the same walk (part 4). Prerequisite of part 3b:
+  no job starts until the install executor's recompute pages and a shipped load's own recomputes check
+  computed references against records being deleted (decisions 2.2).
+  Follow-up (P2, with part 3b): a retired reference keeps its foreign key until the next release's contract,
+  so a delete too big for one request through its table will answer `ZN-H445` for a release cycle; the remedy
+  is `zn migrate --contract` once the old release stopped, and the start's refusal should say so.
+- The recompute after a big write (issue #742; decisions 2.2 "Settle pages"). First half, branch
+  `fix/settle-pages-742`: settle pages every due group (`ZN_RECOMPUTE_PAGE`, `ZN-H508`) and halves a page past a
+  size limit by lane (`zn_logic::Halving`, `zn_settle_halvings_total`); tests in `crates/zn-server/tests/logic.rs`
+  and `limits.rs` (fixture `tests/common/settle.rs`) and `crates/zn-install/tests/shipped.rs`. Second half: a
+  delete over its inline bound starts the cascade job (cascade part 3).
 
 ## Background 1: Batch B and module base follow-ups
 
@@ -1702,8 +1789,9 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    Follow-up: `zn tenant token --reset-password` is recorded only as a warning on stderr; write a
    persistent `zn_audit` record once that table exists, and optionally a zn-auth "set by bootstrap"
    marker on the credential, so a reset is visible to the tenant's administrators.
-   Module `base` is done (row above). Its follow-ups: move the data-file checks of `modules/data_check.ts`
-   into `zn-build` or `zn check`; CI also runs `zn check` and `zn test` over modules/ through the CLI
+   Module `base` is done (row above). Its follow-ups: the data-file checks moved into `zn-build`
+   (`packages/sdk/src/data-check.ts`, logic constraints in data sandboxes `data-logic.ts` run by `sandbox.ts` `logicInSandbox`, sealed by `seal.ts`, over bounded requests (`ZN_BUILD_DATA_ROWS`, `ZN_BUILD_DATA_BYTES`); every
+   `zn-build` run fails on a finding; #312, done); CI also runs `zn check` and `zn test` over modules/ through the CLI
    (`crates/zn-cli/tests/modules.rs`), next to `crates/zn-engine/tests/modules.rs` and the node:test
    logic tests; guard
    `created_by`/`updated_by` like refs now that `base:user` has read rules (background item 2): every
@@ -1955,6 +2043,21 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
       deep page on it among the values filters in index order from the first row (inside the null
       group its order's index starts at the nulls, SQL-5): a split scan (the values, then the nulls)
       with `order-index`.
+    - The framework sweep (#561, from the code review of 2026-12-24b): one page per part per `zn.sweep` job
+      (sessions, failed sign-ins, finished jobs, request keys) and a keyed follow-up for the full parts, instead
+      of a delete loop inside one job transaction; the keep periods and the page are settings
+      (`ZN_JOBS_KEEP_DONE_H`, `ZN_JOBS_KEEP_DEAD_H`, `ZN_JOBS_SWEEP_PAGE`; decisions 2.3 "The session sweep"). Open: indexes for the
+      sessions and failures pages (#578).
+    - Job bounds (#472): payloads and idempotency keys have a size limit (`ZN_JOBS_PAYLOAD_BYTES`,
+      `ZN-J712`, `ZN-J730`) and a schedule's logic calls keep the job's deadline (decisions 2.3). The start
+      test of the limit has its own test binary, since the process's value is set once, and so does the
+      test that a `zn` command applies it (`ZN-J731` on a second value).
+    - Failed builds back off (#559): an engine thread refuses a (tenant, module) whose runtime failed to build,
+      `logic.unavailable` with no build, for a window of 1 s doubling up to `ZN_LOGIC_LOAD_BACKOFF_MS` with up to
+      a fifth of jitter (`crates/zn-runtime/src/pool/failed.rs`; decisions 2.1 "Failed builds back off");
+      `zn_logic_loads_total{kind="build_refused"}` counts the refusals. The refusal carries the rest of its window
+      (`LogicError::retry_after`); an install's recompute page waits it out once and tries the same page again, and a
+      second refusal fails the step, resumed by the next run (decisions 5 "Recompute pages").
 
 ## Background 12: Open work of 2026-12-08
 
@@ -2068,14 +2171,14 @@ toolkit with a status per concept; the reviewer agent checks rules 17-21.
 
 ## Background 7: Design prototype
 
-7. Design prototype (branch `design/desktop-prototype`, no PR yet): home built per docs/design.md; launcher, tabs and
-   motion done; next the owner's launcher list and the audit. Reports/mail are recorded in decisions (owner,
-   2026-11-22).
+7. Design prototype: the owner's private design folder beside this repository (never part of it), worked on with
+   the owner on the laptop. Desktop and phone are prototyped there; what the backend must provide for it is kept
+   in `docs/design.md` "What the framework must provide" (updated 2026-12-24).
 
 ## Background 8: Frontend phase
 
-8. Frontend phase after the backend milestone: design in Open Design from `docs/design.md`, then the client, then
-   `zn ui`; then the held UI-realtime functions.
+8. Frontend phase after the backend milestone: the client is built from the design prototype (its open needs in
+   `docs/design.md` get their decisions first), then `zn ui`; then the held UI-realtime functions.
 
 ## Background 10: Required, not optional
 

@@ -604,5 +604,32 @@ impl Model {
     }
 }
 
+// ── Fates of one model's references | docs/decisions.md 7.9 "Account administration" ──
+
+impl Registry {
+    /// What an erasure that reaches their targets does to the records of `model` through each of its
+    /// resolved `ref` fields, in field order: the fate the person graph gives the same edge. O(M + E)
+    /// for M models and E fields.
+    #[must_use]
+    pub fn erasure_fates<'a>(&'a self, model: &'a Model) -> Vec<(&'a Field, Fate)> {
+        let mut inverses: HashSet<(ModelRef, &str)> = HashSet::new();
+        for other in self.models() {
+            for field in other.fields() {
+                if let (FieldKind::Children { inverse, .. }, Some(child)) =
+                    (&field.kind, field.target)
+                    && child == model.handle()
+                {
+                    inverses.insert((child, inverse.as_str()));
+                }
+            }
+        }
+        model
+            .fields()
+            .iter()
+            .filter_map(|f| fate(f, model.handle(), &inverses).map(|(fate, _)| (f, fate)))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests;

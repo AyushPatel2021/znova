@@ -70,7 +70,7 @@ impl End {
 
 /// The company model: what the sign-in user's `company` field points to, when the installation
 /// declares a principal.
-fn company_model(reg: &Registry) -> Option<ModelRef> {
+pub(super) fn company_model(reg: &Registry) -> Option<ModelRef> {
     let p = reg.principal()?;
     reg.get(p.model)?.field(&p.company)?.target
 }
@@ -148,57 +148,6 @@ fn definition(reg: &Registry, model: &Model, mail: &Mail, findings: &mut Vec<Fin
             findings,
         );
     }
-    match slots(&mail.subject) {
-        Ok(slots) => {
-            for slot in slots {
-                if !mail.reads.iter().any(|r| r == slot) {
-                    findings.push(
-                        Finding::error(
-                            code::MAIL_PATH,
-                            module,
-                            format!("{at}/subject"),
-                            format!("the subject reads {{{slot}}}, which reads does not list"),
-                        )
-                        .fix(format!("add {slot:?} to reads")),
-                    );
-                }
-            }
-        }
-        Err(why) => findings.push(
-            Finding::error(code::MAIL_PATH, module, format!("{at}/subject"), why)
-                .fix("write record values as {path} slots, e.g. \"Quote {name}\"; no other braces"),
-        ),
-    }
-}
-
-/// The `{path}` slots of a subject; an unpaired brace or a slot that is not a dotted `snake_case` path
-/// is an error.
-fn slots(subject: &str) -> Result<Vec<&str>, String> {
-    let mut out = Vec::new();
-    let mut rest = subject;
-    while let Some(open) = rest.find(['{', '}']) {
-        if rest[open..].starts_with('}') {
-            return Err(format!(
-                "the subject {subject:?} has a '}}' that closes no slot"
-            ));
-        }
-        let after = &rest[open + 1..];
-        let Some(close) = after
-            .find(['{', '}'])
-            .filter(|&c| after[c..].starts_with('}'))
-        else {
-            return Err(format!(
-                "the subject {subject:?} has a '{{' that starts no slot"
-            ));
-        };
-        let slot = &after[..close];
-        if slot.is_empty() || !slot.split('.').all(super::names::is_snake) {
-            return Err(format!("{{{slot}}} in the subject is not a field path"));
-        }
-        out.push(slot);
-        rest = &after[close + 1..];
-    }
-    Ok(out)
 }
 
 /// `path` resolves from `model` as `module` sees it, within the path bound, and ends in `want`.

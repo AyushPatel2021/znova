@@ -247,6 +247,8 @@ async function askOnce(
         if (overflow) return failed(`answered more than ${String(outputBytes / 1024 / 1024)} MB`);
         if (code === COMPILER_STALLED) return failed(`stopped: its TypeScript compiler stopped or did not answer in time${again}`, true);
         if (code !== 0) return failed(`failed (${signal ?? `exit code ${String(code)}`})`);
+        // A parser that failed is named by its exit; one that exited cleanly without its whole request answered nothing.
+        if (unsent !== undefined) return failed(`exited before it took its whole request (${unsent})`);
         try {
           done({ parsed: JSON.parse(decodeChunks(stdout)) as unknown, stderr: err.end() });
         } catch {
@@ -254,6 +256,12 @@ async function askOnce(
         }
       };
       child.on("error", (error) => failed(`could not start: ${error.message}`));
+      // A request the parser never took (it is gone: EPIPE) is this batch's failure, reported by `ended`, never an
+      // unhandled error of the build (#766).
+      let unsent: string | undefined;
+      child.stdin.on("error", (error) => {
+        unsent ??= error.message;
+      });
       // The parser exited: its group goes now. The compiler it started holds the parser's stderr (the
       // compiler's client starts it with stderr inherited), so a compiler that outlives the parser would hold
       // 'close' back until the time bound, and a stalled batch would never get its second try. Once the

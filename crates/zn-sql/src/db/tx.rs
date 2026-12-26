@@ -1,18 +1,20 @@
 //! Write transactions on a leased connection.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio_postgres::Client;
 use tokio_postgres::error::{Severity, SqlState};
 
 use super::lane::{Pooled, Share};
 use super::read::{Decoder, Fit, Sink};
-use super::{Leased, Opening, ReadRows, Row, execute, run, stream_raw};
+use super::wave::{Raw, statement, together, unanswered};
+use super::{Leased, Opening, ReadRows, Row, decode_row, execute, run, stream_raw};
+use crate::audit::Kind;
 use crate::error::{DbError, RenderError};
 use crate::meter;
 use crate::query::{
-    Aggregate, Delete, DeleteLinks, Insert, Read, Select, Statement, TenantId, Update, Value,
+    Aggregate, Delete, DeleteLinks, Guard, Insert, Read, Select, Statement, TenantId, Update, Value,
 };
 use crate::render;
 
@@ -34,7 +36,15 @@ pub struct Tx {
     pub(super) failed: AtomicBool,
     /// Savepoints set so far ([`super::SAVEPOINTS`] at most).
     pub(super) savepoints: AtomicUsize,
+    /// The audit records its waves appended, counted when it commits (`Tx::settle_audits`).
+    pub(super) audits: Mutex<Vec<Kind>>,
     pub(super) _share: Share,
+    /// Cursors numbered so far (`Tx::next_cursor`), so two walks of one transaction never share a
+    /// name.
+    pub(super) cursors: AtomicU32,
+    /// The walk parked to be closed with the next declare (`Tx::park`): `0` none, `n + 1` cursor
+    /// `n`.
+    pub(super) parked: AtomicU64,
 }
 
 pub(super) async fn begin(
@@ -53,7 +63,7 @@ pub(super) async fn snapshot(
     tenant: TenantId,
     opening: Opening,
 ) -> Result<Tx, DbError> {
-    let begin = opening.begin(tenant)?;
+    let begin = opening.begin_read(tenant)?;
     let begin = match begin.strip_prefix("BEGIN;") {
         Some(rest) => format!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;{rest}"),
         None => {
@@ -88,7 +98,10 @@ async fn open(lane: Arc<Leased>, tenant: TenantId, begin: String) -> Result<Tx, 
         tenant,
         failed: AtomicBool::new(false),
         savepoints: AtomicUsize::new(0),
+        audits: Mutex::new(Vec::new()),
         _share: share,
+        cursors: AtomicU32::new(0),
+        parked: AtomicU64::new(0),
     })
 }
 
@@ -370,12 +383,15 @@ impl Tx {
     /// with an `Idempotency-Key` repeats with it ([`crate::request_key`]); one without reads first.
     async fn end(&mut self, verb: Verb) -> Result<(), DbError> {
         let Some(client) = self.client.take() else {
+            self.settle_audits(false);
             return Ok(());
         };
         let Err(e) = batch(&client, verb.sql(), 1).await else {
+            self.settle_audits(verb == Verb::Commit);
             self.lane.give_back([client]);
             return Ok(());
         };
+        self.settle_audits(false);
         let sqlstate = e.code().map(|c| c.code().to_owned());
         let gone = gone(&e, &client);
         let e = DbError::from(e);
@@ -459,6 +475,112 @@ impl Tx {
     pub fn lock_cap(&self) -> u32 {
         self.lane.lock_cap
     }
+
+    // ── A guard inside a transaction | filestore step 3b ──
+
+    /// Runs `q`'s checks inside the transaction (it sees the transaction's own writes): the first
+    /// failing check raises its verdict, and the transaction is then failed. One statement, so a
+    /// caller can send it together with another statement of the transaction (both awaited at
+    /// once ride one round trip; the guard sent first answers first).
+    ///
+    /// # Errors
+    /// `ZN-S330` ([`DbError::Verdict`]) for a failing check; as [`Tx::select`]; `ZN-S317` for a
+    /// guard without checks or a probe without ids (nothing sent).
+    pub async fn guard(&self, q: &Guard) -> Result<(), DbError> {
+        self.rows(q.tenant, render::guard(q)).await.map(drop)
+    }
+
+    // ── Cursors of a transaction (docs/decisions.md 2.2 "On the write path, as built") ──
+
+    /// The next cursor number of this transaction: each call a new one, whoever asks.
+    pub(crate) fn next_cursor(&self) -> u32 {
+        self.cursors.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Runs each of `firsts` and then `last`, all sent together: one round trip, `firsts.len() + 1`
+    /// statements. The rows of `firsts[answer]` and of `last`; the other firsts' counts are dropped.
+    ///
+    /// # Errors
+    /// As [`Tx::select`]; the transaction is then aborted.
+    pub(crate) async fn counts_then_rows(
+        &self,
+        tenant: TenantId,
+        firsts: &[Statement],
+        answer: usize,
+        last: &Statement,
+    ) -> Result<(Vec<Row>, Vec<Row>), DbError> {
+        let client = self.client(tenant)?;
+        let guard = Pending::arm(&self.failed);
+        let mut requests: Vec<_> = firsts
+            .iter()
+            .enumerate()
+            .map(|(i, st)| statement(client, st, i == answer))
+            .collect();
+        requests.push(statement(client, last, true));
+        let replies = together(requests, unanswered).await;
+        let mut first = None;
+        let mut rows = None;
+        let mut r = Ok(());
+        for (i, reply) in replies.into_iter().enumerate() {
+            match reply {
+                Some(Ok(Raw::Rows(got))) if i == firsts.len() => rows = Some(got),
+                Some(Ok(Raw::Rows(got))) if i == answer => first = Some(got),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    r = Err(DbError::from(e));
+                    break;
+                }
+                None => break,
+            }
+        }
+        let decoded = |got: Vec<tokio_postgres::Row>| -> Result<Vec<Row>, DbError> {
+            got.iter().map(decode_row).collect()
+        };
+        let r = match (r, first, rows) {
+            (Err(e), _, _) => Err(e),
+            (Ok(()), Some(first), Some(rows)) => {
+                decoded(first).and_then(|f| Ok((f, decoded(rows)?)))
+            }
+            (Ok(()), _, _) => Err(DbError::Decode(
+                "statements sent together did not all answer".to_owned(),
+            )),
+        };
+        let r = self.lane.seen(ended(r));
+        guard.settle(r.is_ok());
+        r
+    }
+
+    /// Parks finished walk `n`, to be closed with the next declare ([`Tx::take_parked`]); the walk
+    /// parked before, if any.
+    pub(crate) fn park(&self, n: u32) -> Option<u32> {
+        unpark(self.parked.swap(u64::from(n) + 1, Ordering::Relaxed))
+    }
+
+    /// The parked walk, which the caller now closes; none parked after.
+    pub(crate) fn take_parked(&self) -> Option<u32> {
+        unpark(self.parked.swap(0, Ordering::Relaxed))
+    }
+
+    /// Forgets the parked walk without closing it: a rollback to a savepoint closes a cursor
+    /// declared after it, so a later `CLOSE` could name a cursor that is gone. One declared before
+    /// the savepoint then stays open until the transaction ends.
+    pub(super) fn forget_parked(&self) {
+        self.parked.store(0, Ordering::Relaxed);
+    }
+
+    /// Counts a delete's walk run again on this transaction's lane ([`super::LaneStat::walk_redos`],
+    /// #741): the walk before read another tally than its lock.
+    pub fn walk_redone(&self) {
+        self.lane.counters().walk_redone();
+    }
+
+    /// Counts a delete refused on this transaction's lane ([`super::LaneStat::walk_refusals`]) and
+    /// answers its error: `ZN-S333` ([`DbError::Unsettled`]) after `tries` walks that never settled.
+    #[must_use]
+    pub fn walk_refused(&self, tries: u32) -> DbError {
+        self.lane.counters().walk_refused();
+        DbError::Unsettled { tries }
+    }
 }
 
 impl Drop for Tx {
@@ -512,7 +634,7 @@ impl Drop for Pending<'_> {
 
 /// The rows of a numbered insert ([`render::INSERT_ORDER`] first) in the order of their numbers,
 /// without the number: exactly one row per number from 1 to `count`.
-pub(super) fn in_insert_order(rows: Vec<Row>, count: usize) -> Result<Vec<Row>, DbError> {
+pub(crate) fn in_insert_order(rows: Vec<Row>, count: usize) -> Result<Vec<Row>, DbError> {
     let unmatched = |what: &str| {
         DbError::Decode(format!(
             "an insert of {count} rows returned {what}, so its rows cannot be matched to the \
@@ -592,6 +714,11 @@ pub(crate) fn by_id(rows: Vec<Row>) -> Result<Vec<Row>, DbError> {
         .collect::<Result<Vec<_>, _>>()?;
     keyed.sort_unstable_by_key(|(id, _)| *id);
     Ok(keyed.into_iter().map(|(_, r)| r).collect())
+}
+
+/// The walk number a [`Tx::parked`] value holds.
+fn unpark(v: u64) -> Option<u32> {
+    v.checked_sub(1).and_then(|n| u32::try_from(n).ok())
 }
 
 #[cfg(test)]
@@ -750,5 +877,13 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_parked_value_holds_one_walk_or_none() {
+        assert_eq!(unpark(0), None);
+        assert_eq!(unpark(1), Some(0));
+        assert_eq!(unpark(u64::from(u32::MAX) + 1), Some(u32::MAX));
+        assert_eq!(unpark(u64::from(u32::MAX) + 2), None);
     }
 }

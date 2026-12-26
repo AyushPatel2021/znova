@@ -3,10 +3,14 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import * as fs from "node:fs";
 import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import * as module from "node:module";
+import * as path from "node:path";
 import { join } from "node:path";
 import process from "node:process";
 import { test } from "node:test";
+import * as url from "node:url";
 
 import { DefinitionError } from "../src/errors.ts";
 import { batchesOf, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
@@ -482,7 +486,9 @@ test("a compiler that dies before it answers costs one more try with a new compi
     // answers a pending request when that happens, so the deadline ends the wait. The second start is the
     // real compiler.
     const typescript = realpathSync(join(REPO, "node_modules/typescript"));
-    const exe = ((await import(join(typescript, "lib/getExePath.js"))) as { default: () => string }).default();
+    // The compiler's own lookup of its platform binary, handed the Node modules it reads with.
+    const getExePath = ((await import(join(typescript, "lib/getExePath.js"))) as { default: (modules: { fs: typeof fs; module: typeof module; path: typeof path; url: typeof url }) => string }).default;
+    const exe = getExePath({ fs, module, path, url });
     const mark = join(dir, "first-try");
     const once = standIn(join(dir, "once"), `if [ -e '${mark}' ]; then exec '${exe}' "$@"; fi\n: > '${mark}'\nexit 1`);
     const sources = new Map([["models/a.ts", `${SDK}const always = 1;\nvoid always;\n`], ["models/b.ts", "export {};\n"]]);
@@ -589,3 +595,25 @@ async function assertGone(listed: string, least: number): Promise<void> {
     }
   }
 }
+
+test("a parser gone before it reads its request fails as that batch, never as a stray write error (#766)", async () => {
+  // A request far past the pipe's buffer, so most of it is still being written when the parser exits unread.
+  const crash = new URL("./fixtures/shadow/crash.ts", import.meta.url).pathname;
+  const big = new Map([["a.ts", `export {};\n//${"x".repeat(1024 * 1024)}\n`]]);
+  const stray: unknown[] = [];
+  const keep = (error: unknown): void => {
+    stray.push(error);
+  };
+  process.on("uncaughtException", keep);
+  try {
+    await assert.rejects(() => findShadowedBuilders(big, { timeoutMs: FAR_MS, parser: crash }), /ZN-M036: the check of today, always and never failed \(exit code 3\):\nparser crashed/);
+    // A write error comes on a later turn than the parser's exit: give one every chance to land before looking.
+    await new Promise<void>((done) => {
+      setTimeout(() => done(), 200);
+    });
+  } finally {
+    process.removeListener("uncaughtException", keep);
+  }
+  assert.deepEqual(stray, [], "no error escaped the run");
+});
+

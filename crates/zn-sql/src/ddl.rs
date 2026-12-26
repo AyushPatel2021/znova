@@ -63,6 +63,9 @@ pub enum ColumnType {
     /// Raw bytes (framework tables only: no field kind maps to it). Bound and returned as
     /// hex text (`\\x...` in, `encode(.., 'hex')` out), so the value codecs stay text.
     Bytea,
+    /// `int4[]` (framework tables only: no field kind maps to it): the groups and constraints a
+    /// delete job's check pass still has due on a row (`zn_cascade_value`).
+    Int4Array,
 }
 
 /// A constant in DDL (defaults, check values). Text is always rendered as an escape string.
@@ -132,6 +135,8 @@ pub enum Check {
     Octets { column: Ident, min: u32, max: u32 },
     /// `column >= min`, such as a size that is never negative.
     AtLeast { column: Ident, min: i64 },
+    /// `column BETWEEN min AND max`, such as a sequence counter's range (docs/decisions.md 7.17).
+    Between { column: Ident, min: i64, max: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,6 +335,19 @@ pub enum DdlOp {
     /// A fixed data step of zn-sql, run in its migration's transaction ([`DataStep`]): rows the
     /// framework writes once, never text from a caller.
     Data(DataStep),
+    /// `REVOKE DELETE ON table FROM app_role`: the application role keeps reading, adding and
+    /// changing rows of a table created with [`CreateTable`]'s grants but never removes one (a
+    /// sequence counter: a series is never forgotten, docs/decisions.md 7.17 part 3). Idempotent.
+    NoDelete {
+        table: Ident,
+        app_role: AppRole,
+    },
+    /// `ALTER TABLE table SET (fillfactor = percent)`: room on each page for updates that stay HOT
+    /// (a hot counter row, docs/decisions.md 7.17 part 3). Idempotent; `percent` 10 to 100.
+    FillFactor {
+        table: Ident,
+        percent: u8,
+    },
 }
 
 /// A right [`DdlOp::Grant`] gives on a table.
@@ -421,6 +439,8 @@ impl DdlOp {
             | Self::GrantRead { .. }
             | Self::ReadOnly { .. }
             | Self::Grant { .. }
+            | Self::NoDelete { .. }
+            | Self::FillFactor { .. }
             // The audit log's start writes rows of the tables its migration created and reads
             // the tenants and their released holds.
             | Self::Data(_) => Lock::ShareUpdateExclusive,
@@ -530,6 +550,21 @@ pub enum IndexFilter {
     /// `column IN (values...)`, such as the finished jobs of a queue; an empty list keeps no row
     /// (`false`).
     OneOf { column: Ident, values: Vec<Literal> },
+    /// `NULLS NOT DISTINCT WHERE column IS NOT NULL`: the unique index of a numbered field
+    /// (docs/decisions.md 7.17 part 4), where a null scope value equals another null (one series)
+    /// and an unnumbered row stays outside.
+    Numbered { column: Ident },
+    /// `column = value AND left <compare> right`: a state and a comparison of two columns of the same
+    /// row, such as the running jobs on their last attempt (`state = 'running' AND attempts >=
+    /// max_attempts`) and the ones with attempts left (`<`), docs/decisions.md 2.3 "Leases". A query
+    /// uses the index only when it writes the same comparison.
+    EqualsAndCompare {
+        column: Ident,
+        value: Literal,
+        left: Ident,
+        compare: Compare,
+        right: Ident,
+    },
 }
 
 /// What fires a [`Trigger`].
@@ -607,4 +642,13 @@ impl Trigger {
     pub fn function(&self) -> &Ident {
         &self.function
     }
+}
+
+/// How [`IndexFilter::EqualsAndCompare`] compares its two columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Compare {
+    /// `left < right`.
+    Less,
+    /// `left >= right`.
+    AtLeast,
 }

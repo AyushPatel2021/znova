@@ -39,7 +39,7 @@ use zn_engine::manifest::Manifest;
 use zn_schema::{CatalogChange, PathIndex, Phase, Plan, PlanInput, Retired, Risk, Step};
 use zn_sql::DbError;
 use zn_sql::control::{DEV, Mark, Migrator, RelaxedColumn, Release, ReleasePhase, Seen};
-use zn_sql::ddl::{AppRole, DdlOp};
+use zn_sql::ddl::{AppRole, DdlOp, IndexFilter, PartialIndex};
 
 use crate::bundle::sha256_hex;
 use crate::error::{InstallError, RelaxCause};
@@ -139,6 +139,26 @@ pub struct Schema {
     /// The target is an older release of the installed modules (a rolling deploy restarting an older
     /// process): nothing was planned or applied, and the per-tenant steps are skipped.
     pub older: bool,
+    /// The release serving after this run built the installed numbered fields' unique indexes
+    /// (docs/decisions.md 7.17 part 4): until one does, a tenant held for repeated numbers stays held.
+    /// A release this run recorded builds them; a resumed one did as it recorded.
+    pub numbered: bool,
+    /// The repeats that kept this run from building the numbered fields' unique indexes, counted
+    /// before the build while tenants held for them are among the run's ([`Gate::numbers_held`]):
+    /// the run planned without the builds and recorded no release for them (docs/decisions.md 7.17
+    /// part 4).
+    pub repeats: Option<Repeats>,
+    /// What the waits for delete jobs cost in the schema half.
+    pub cascade: crate::cascade::CascadeWaits,
+}
+
+/// The tenants whose rows repeat the numbers of a numbered field, each with how many, by tenant id
+/// (docs/decisions.md 7.17 part 4); never a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repeats {
+    /// The field, as its build step names it (`model.field`).
+    pub field: String,
+    pub tenants: Vec<(i64, u64)>,
 }
 
 /// The approval rules and the shape of the run.
@@ -153,9 +173,11 @@ pub struct Gate {
     /// Accept a target that drops an installed module or lowers its version.
     pub downgrade: bool,
     pub retry: Retry,
-    /// Tenants held when the run started ([`crate::hold`]): no contract step runs while any is, since
-    /// a held tenant has not finished the data steps of the release the contract would close.
-    pub held: Vec<i64>,
+    /// Tenants held for repeated numbers (`ZN-H819`, released or not): the run's, and every other
+    /// one while the settled release did not build the numbered fields' indexes. While any is, a run
+    /// whose only change is those builds counts the repeats first and, while they last, plans
+    /// without the builds (docs/decisions.md 7.17 part 4).
+    pub numbers_held: Vec<i64>,
     /// How long the run waits after recording the columns it makes nullable, before the expand
     /// steps drop their `NOT NULL` (`ZN_RELAX_WAIT_MS`, [`crate::RELAX_WAIT`] by default).
     pub relax_wait: Duration,
@@ -163,6 +185,11 @@ pub struct Gate {
     /// `test-clock`.
     #[cfg(feature = "test-clock")]
     pub relax_sleep: RelaxSleep,
+    /// The statement limit of the run's owner reads (`ZN_PARTITION_STATEMENT_MS`): it bounds each
+    /// tenant's count of the numbers a numbered field's unique index refuses (`ZN-H819`).
+    pub statement: zn_sql::partition::StatementLimit,
+    /// How long the run waits for delete jobs (`ZN_INSTALL_CASCADE_WAIT_MS`, [`crate::CascadeWait`]).
+    pub cascade_wait: Duration,
 }
 
 /// The SHA-256 a human approves: of the expand script, a newline and the contract script.
@@ -185,6 +212,18 @@ pub(crate) struct Releases {
     pub before: State,
     /// A release whose expand steps stopped part way: its id, plan SHA-256 and state.
     pub expanding: Option<(i64, String, State)>,
+    /// Which of these releases a framework recorded that builds the installed numbered fields'
+    /// indexes ([`Release::numbered_indexes`], 7.17 part 4, #573).
+    pub numbered: NumberedBy,
+}
+
+/// [`Release::numbered_indexes`] of the releases a run starts from; `false` for one that does not
+/// exist (it installed nothing, so there is nothing to build).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct NumberedBy {
+    pub settled: bool,
+    pub before: bool,
+    pub expanding: bool,
 }
 
 /// The newest releases: the one in progress, if any, and the settled ones before it.
@@ -200,17 +239,27 @@ pub(crate) async fn releases(m: &Migrator) -> Result<Releases, InstallError> {
 /// also what a server start reads without migrating ([`crate::fit`]).
 pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> {
     let mut latest = latest.into_iter().peekable();
+    let mut numbered = NumberedBy::default();
     let expanding = match latest.next_if(|r| r.phase == ReleasePhase::Expanding) {
-        Some(r) => Some((r.id, r.plan_sha256, State::from_json(r.state)?)),
+        Some(r) => {
+            numbered.expanding = r.numbered_indexes;
+            Some((r.id, r.plan_sha256, State::from_json(r.state)?))
+        }
         None => None,
     };
     let settled = latest.next();
     let state = match &settled {
-        Some(r) => State::from_json(r.state.clone())?,
+        Some(r) => {
+            numbered.settled = r.numbered_indexes;
+            State::from_json(r.state.clone())?
+        }
         None => State::default(),
     };
     let before = match latest.next() {
-        Some(r) => State::from_json(r.state)?,
+        Some(r) => {
+            numbered.before = r.numbered_indexes;
+            State::from_json(r.state)?
+        }
         None => State::default(),
     };
     Ok(Releases {
@@ -218,6 +267,7 @@ pub(crate) fn from_rows(latest: Vec<Release>) -> Result<Releases, InstallError> 
         state,
         before,
         expanding,
+        numbered,
     })
 }
 
@@ -254,21 +304,22 @@ pub(crate) fn versions(installed: &[Manifest], target: &[Manifest]) -> Versions 
     out
 }
 
-/// Plans and applies the schema for `target` under the lock `m` holds.
+/// Plans and applies the schema for `target` under the lock `m` holds. No contract step runs while
+/// a tenant is held when the run starts (`holds`; [`crate::hold::ContractHolds`]), since a held
+/// tenant has not finished the data steps of the release the contract would close; the tenants
+/// held outside the run are read only once the plan shows the run would contract.
 pub(crate) async fn schema(
     m: &Migrator,
-    target: &[Manifest],
-    retired: &Retired,
-    app_role: &AppRole,
+    (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
     gate: &Gate,
+    holds: &mut crate::hold::ContractHolds<'_>,
 ) -> Result<Schema, InstallError> {
     let dev = m
         .has_flag(DEV)
         .await
         .map_err(InstallError::db("reading the dev flag"))?;
     let (r, mark) = releases_marked(m).await?;
-    let newest = newest(&r);
-    let view = View::new(gate, mark);
+    let (newest, view) = (newest(&r), View::new(gate, mark));
     let state = r.state.clone();
     let mut out = Schema {
         state: state.clone(),
@@ -279,30 +330,24 @@ pub(crate) async fn schema(
         contracted: None,
         ran: 0,
         older: false,
+        numbered: r.numbered.settled,
+        repeats: None,
+        cascade: crate::cascade::CascadeWaits::default(),
     };
     if serves_as_is(&r, &state, target, gate)? {
         out.older = true;
         return marked(m, out, newest, &view).await;
     }
-    let (plan, older_expanding) = plan_toward(&r, target, retired, app_role)?;
-    let sha = plan_sha256(&plan);
-    if let Some((release, recorded, _)) = &r.expanding
-        && *recorded != sha
-    {
-        // Same manifests, another plan (different retired ids, or another planner): resuming would
-        // bind it to objects the recorded plan half-built.
-        return Err(InstallError::Unfinished { release: *release });
-    }
+    let (plan, sha, older_expanding, repeats) =
+        planned(m, &r, (target, retired, app_role), gate, holds.known()).await?;
+    out.repeats = repeats;
     out.plan = plan.clone();
     out.plan_sha256.clone_from(&sha);
-    // An unchanged target still changes when its path indexes do: a database installed before them
-    // gets them on the next run (docs/decisions.md section 5 "Indexes for declared paths"); so it
-    // does when its file handles move to references (docs/decisions.md 7.8).
+    // An unchanged target still changes with work of its own ([`changes_alone`]).
     let changed = r.expanding.is_some()
         || r.settled.is_none()
         || state.target != target
-        || changes_path_indexes(&plan)
-        || moves_file_handles(&plan);
+        || changes_alone(&plan);
     if changed {
         admit(m, &plan, &sha, dev, (newest, &r, &view), gate).await?;
     }
@@ -310,28 +355,39 @@ pub(crate) async fn schema(
         .settled
         .as_ref()
         .filter(|s| s.phase == ReleasePhase::Expanded);
+    // Every held tenant holds back a contract, the ones outside a run for some tenants too (#672):
+    // read only when this run would contract (the pending release's, or its own when asked).
+    let contracts = (pending.is_some() && (changed || gate.contract)) || (changed && gate.contract);
+    // `ZN-M091` names them only when a new release would contract the pending one first (#698).
+    let (held, blocked) = holds.when(contracts, pending.is_some() && changed).await?;
     if let Some(release) = pending
         && changed
-        && !gate.held.is_empty()
+        && !held.is_empty()
     {
         // A new release contracts the one before first; that waits for the held tenants.
         return Err(InstallError::ContractHeld {
             release: release.id,
-            tenants: gate.held.clone(),
+            tenants: held,
         });
     }
     if let Some(release) = pending
         && (changed || gate.contract)
-        && gate.held.is_empty()
+        && !blocked
     {
-        let previous = plan_recorded(&r.before, &state, app_role)?;
+        let numbered = (r.numbered.before, r.numbered.settled);
+        let previous = plan_recorded((&r.before, &state), numbered, app_role)?;
         if plan_sha256(&previous) != release.plan_sha256 {
             return Err(InstallError::Record(format!(
                 "the contract of release {} planned again differs from the plan it recorded",
                 release.id
             )));
         }
-        out.ran += run(m, &previous, Phase::Contract, gate.retry).await?;
+        // Under the contract lock on every path (review of #768, lead FINAL): asked for, or run
+        // first by a new target, whose expand needs it (one release expanded at a time), so a
+        // live job refuses the whole run there, nothing changed and the release still expanded.
+        let check = contract_check(holds, &state, None, gate, changed);
+        let waits = &mut out.cascade;
+        out.ran += locked(m, &check, release.id, &previous, gate, waits).await?;
         // Forgotten first: once its contract steps ran, no server of the release before serves.
         forget_relaxed(m, release.id).await?;
         out.contracted = Some(release.id);
@@ -345,6 +401,9 @@ pub(crate) async fn schema(
     if !changed {
         return marked(m, out, newest, &view).await;
     }
+    // A foreign key into a table a live delete job may delete from waits for the job, before the
+    // release is recorded (docs/decisions.md 5 "The install waits for delete jobs").
+    let edges = prechecked(m, &plan, &state, holds.db(), gate).await?;
     let mut next = state.next(target, retired, &plan.catalog);
     // As the older framework recorded it (none), so its contract plans again without them.
     next.path_indexes = next.path_indexes.take().filter(|_| !older_expanding);
@@ -358,18 +417,11 @@ pub(crate) async fn schema(
             .await
             .map_err(InstallError::db("recording the schema release"))?,
     };
-    relax(m, &plan, id, &view, gate).await?;
-    out.ran += run(m, &plan, Phase::Expand, gate.retry).await?;
-    out.release = Some(id);
-    if gate.contract && gate.held.is_empty() {
-        set_phase(m, id, ReleasePhase::Expanded).await?;
-        out.ran += run(m, &plan, Phase::Contract, gate.retry).await?;
-        forget_relaxed(m, id).await?;
-        finish(m, id, ReleasePhase::Contracted, id, &view).await?;
-        out.contracted = Some(id);
-    } else {
-        finish(m, id, ReleasePhase::Expanded, id, &view).await?;
-    }
+    out.ran += expand(m, &plan, (id, &view), gate, edges, &mut out.cascade).await?;
+    (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
+    let own = (gate.contract && !blocked)
+        .then(|| contract_check(holds, &state, Some(&next), gate, false));
+    close_own(m, (id, &view), &plan, gate, own.as_ref(), &mut out).await?;
     out.state = next;
     Ok(out)
 }
@@ -420,41 +472,58 @@ fn changes_path_indexes(plan: &Plan) -> bool {
 }
 
 /// The plan from `state` to `target`, with the path indexes the database holds; `file` fields as
-/// handles when `older_files` (a release a framework from before file references recorded, resumed).
+/// handles when `older_files` (a release a framework from before file references recorded,
+/// resumed); the installed numbered fields' indexes unless `numbered` (the state's release says
+/// they are built, or a release recorded before they were planned is resumed).
 fn plan_next(
     state: &State,
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
-    older_files: bool,
+    (older_files, numbered): (bool, bool),
 ) -> Result<Plan, InstallError> {
     let held = state.held_path_indexes()?;
-    plan_for(state, target, retired, app_role, Some(&held), older_files)
+    plan_for(
+        state,
+        target,
+        retired,
+        app_role,
+        Some(&held),
+        (older_files, numbered),
+    )
 }
 
 /// The plan the release that recorded `state` made from `before`, planned again as it was recorded:
-/// with path indexes only when that release recorded them (docs/decisions.md section 5), and its
-/// `file` fields as handles when a framework from before file references recorded it (7.8).
-fn plan_recorded(before: &State, state: &State, app_role: &AppRole) -> Result<Plan, InstallError> {
+/// with path indexes only when that release recorded them (docs/decisions.md section 5), its
+/// `file` fields as handles when a framework from before file references recorded it (7.8), and
+/// the installed numbered fields' indexes only when it built them over a release that had not
+/// (`(before, state)` of [`Release::numbered_indexes`]; 7.17 part 4, #573).
+fn plan_recorded(
+    (before, state): (&State, &State),
+    (numbered_before, numbered_state): (bool, bool),
+    app_role: &AppRole,
+) -> Result<Plan, InstallError> {
     let held = before.held_path_indexes()?;
     let path_indexes = state.path_indexes.is_some().then_some(&held);
+    let numbered = !numbered_state || numbered_before;
     plan_for(
         before,
         &state.target,
         &state.retired(),
         app_role,
         path_indexes,
-        state.file_handles(),
+        (state.file_handles(), numbered),
     )
 }
 
+/// `(older_files, numbered_held)`: [`PlanInput::older_files`] and [`PlanInput::numbered_held`].
 fn plan_for(
     state: &State,
     target: &[Manifest],
     retired: &Retired,
     app_role: &AppRole,
     path_indexes: Option<&BTreeSet<PathIndex>>,
-    older_files: bool,
+    (older_files, numbered_held): (bool, bool),
 ) -> Result<Plan, InstallError> {
     let catalog = state.catalog()?;
     zn_schema::plan(&PlanInput {
@@ -465,6 +534,7 @@ fn plan_for(
         app_role,
         path_indexes,
         older_files,
+        numbered_held,
     })
     .map_err(InstallError::Plan)
 }
@@ -475,19 +545,44 @@ async fn set_phase(m: &Migrator, id: i64, phase: ReleasePhase) -> Result<(), Ins
         .map_err(InstallError::db("recording the release phase"))
 }
 
-/// Applies the steps of `phase` in order; returns how many ran.
-async fn run(m: &Migrator, plan: &Plan, phase: Phase, retry: Retry) -> Result<usize, InstallError> {
+/// Applies the steps of `phase` in order; returns how many ran. With `edges`, the delete jobs' edge
+/// key is taken right before the first step that adds a foreign key into an installed table (after
+/// the drain of any live job started since the pre-check) and released right after the last one
+/// commits, or when a step fails ([`crate::cascade::EdgeHold`]).
+pub(crate) async fn run(
+    m: &Migrator,
+    plan: &Plan,
+    phase: Phase,
+    gate: &Gate,
+    mut edges: Option<&mut crate::cascade::EdgeHold<'_>>,
+) -> Result<usize, InstallError> {
     let mut ran = 0;
-    for step in plan.steps.iter().filter(|s| s.phase == phase) {
-        if apply(m, step, retry).await? {
-            ran += 1;
+    for (i, step) in plan.steps.iter().filter(|s| s.phase == phase).enumerate() {
+        if let Some(e) = edges.as_deref_mut()
+            && i == e.first()
+        {
+            e.take(m).await?;
+        }
+        match apply(m, step, gate).await {
+            Ok(applied) => ran += usize::from(applied),
+            Err(error) => {
+                if let Some(e) = edges.as_deref_mut() {
+                    e.release_quietly(m).await;
+                }
+                return Err(error);
+            }
+        }
+        if let Some(e) = edges.as_deref_mut()
+            && i == e.last()
+        {
+            e.release(m).await?;
         }
     }
     Ok(ran)
 }
 
-async fn apply(m: &Migrator, step: &Step, retry: Retry) -> Result<bool, InstallError> {
-    let retry = retry.for_step(!step.op.in_transaction());
+async fn apply(m: &Migrator, step: &Step, gate: &Gate) -> Result<bool, InstallError> {
+    let retry = gate.retry.for_step(!step.op.in_transaction());
     let mut tried = 0;
     loop {
         match m.apply_op(&step.op).await {
@@ -499,6 +594,11 @@ async fn apply(m: &Migrator, step: &Step, retry: Retry) -> Result<bool, InstallE
                 tried += 1;
             }
             Err(error) => {
+                if let Some(index) =
+                    numbered_index(&step.op).filter(|_| error.sqlstate() == Some(UNIQUE_VIOLATION))
+                {
+                    return Err(numbers_repeat(m, step, index, gate.statement).await);
+                }
                 return Err(InstallError::Db {
                     step: step.note(),
                     error,
@@ -552,9 +652,10 @@ fn serves_as_is(
 }
 
 /// The plan from the installed state to `target`, and whether it finishes a release an older
-/// framework left `expanding`: that one recorded no path indexes, so it is planned without them, as
-/// it was, and its hash matches; the next run adds them (docs/decisions.md section 5 "Indexes for
-/// declared paths").
+/// framework left `expanding`: one that recorded no path indexes is planned without them, as it
+/// was, and its hash matches; the next run adds them (docs/decisions.md section 5 "Indexes for
+/// declared paths"). The same for one recorded before the installed numbered fields' indexes were
+/// planned (7.17 part 4, #573).
 fn plan_toward(
     r: &Releases,
     target: &[Manifest],
@@ -565,15 +666,25 @@ fn plan_toward(
         .expanding
         .as_ref()
         .is_some_and(|(_, _, recorded)| recorded.path_indexes.is_none());
+    let older_numbered = r.expanding.is_some() && !r.numbered.expanding;
+    // Built when the settled release says they are not, unless an older framework's release resumes.
+    let numbered = r.numbered.settled || older_numbered;
     // A release a framework from before file references recorded resumes as it was planned.
     let older_files = r
         .expanding
         .as_ref()
         .is_some_and(|(_, _, recorded)| recorded.file_handles());
     let plan = if older {
-        plan_for(&r.state, target, retired, app_role, None, older_files)?
+        plan_for(
+            &r.state,
+            target,
+            retired,
+            app_role,
+            None,
+            (older_files, numbered),
+        )?
     } else {
-        plan_next(&r.state, target, retired, app_role, older_files)?
+        plan_next(&r.state, target, retired, app_role, (older_files, numbered))?
     };
     Ok((plan, older))
 }
@@ -745,14 +856,14 @@ async fn releases_marked(m: &Migrator) -> Result<(Releases, Option<Mark>), Insta
 
 /// The run's G and the mark it started from.
 #[derive(Debug, Clone, Copy)]
-struct View {
+pub(crate) struct View {
     /// This run's G (`ZN_RELAX_WAIT_MS`), in ms: what the mark stores after it.
     own_ms: i64,
     mark: Option<Mark>,
 }
 
 impl View {
-    fn new(gate: &Gate, mark: Option<Mark>) -> Self {
+    pub(crate) fn new(gate: &Gate, mark: Option<Mark>) -> Self {
         Self {
             own_ms: i64::try_from(gate.relax_wait.as_millis()).unwrap_or(i64::MAX),
             mark,
@@ -924,6 +1035,382 @@ impl PartialEq for RelaxSleep {
 
 #[cfg(feature = "test-clock")]
 impl Eq for RelaxSleep {}
+
+/// A plan that changes the database even with the same target: its path indexes change (a database
+/// installed before them gets them on the next run; docs/decisions.md section 5 "Indexes for
+/// declared paths"), its file handles move to references (7.8), or it builds a numbered field's
+/// unique index (7.17 part 4, #573).
+fn changes_alone(plan: &Plan) -> bool {
+    changes_path_indexes(plan) || builds_numbered_indexes(plan) || moves_file_handles(plan)
+}
+
+/// A plan that builds a numbered field's unique index: a new numbered field, or an installed one
+/// whose state does not say it holds its index (docs/decisions.md 7.17 part 4, #573).
+fn builds_numbered_indexes(plan: &Plan) -> bool {
+    plan.steps.iter().any(|s| numbered_index(&s.op).is_some())
+}
+
+/// The numbered field's unique index `op` builds, if it builds one.
+fn numbered_index(op: &DdlOp) -> Option<&PartialIndex> {
+    match op {
+        DdlOp::CreatePartialIndex(p) if matches!(p.filter, IndexFilter::Numbered { .. }) => Some(p),
+        _ => None,
+    }
+}
+
+/// `unique_violation`: a unique index build found a value twice.
+const UNIQUE_VIOLATION: &str = "23505";
+
+/// A numbered field's unique index whose build its rows refused (`23505`): the `INVALID` index
+/// the build left is dropped (a failure there is logged; the next run drops it before it builds
+/// again), the numbers held more than once are counted tenant by tenant (each tenant with repeats
+/// logged with its count), and the answer is `ZN-H819`, which names the field and the count, never a
+/// value or a tenant, and carries the tenants to hold (docs/decisions.md 7.17 part 4, #573): none
+/// when the drop or the count failed, since a release finished without the index needs it gone.
+async fn numbers_repeat(
+    m: &Migrator,
+    step: &Step,
+    index: &PartialIndex,
+    statement: zn_sql::partition::StatementLimit,
+) -> InstallError {
+    let drop = DdlOp::DropIndex {
+        name: index.index.name.clone(),
+    };
+    let dropped = match m.apply_op(&drop).await {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(step = %step.note(), %error, "dropping the index a failed build left");
+            false
+        }
+    };
+    let (count, tenants) = match m.numbered_duplicates(index, statement).await {
+        Ok(repeated) => {
+            log_repeats(step, &repeated);
+            let count = Some(repeated.iter().map(|(_, n)| n).sum());
+            (count, if dropped { repeated } else { Vec::new() })
+        }
+        Err(error) => {
+            tracing::warn!(step = %step.note(), %error, "counting the numbers held twice");
+            (None, Vec::new())
+        }
+    };
+    InstallError::NumberedDuplicates {
+        field: step.subject.clone(),
+        count,
+        tenants,
+    }
+}
+
+/// What [`without_numbered`] recorded: the release, the plan hash it replaced and the one it
+/// recorded, and the approval carried over to the plan without the builds ([`carry`]; `None` when
+/// it does not carry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Remarked {
+    pub release: i64,
+    pub was: String,
+    pub now: String,
+    pub approved: Option<String>,
+}
+
+/// After the rows of some tenants refused a numbered field's unique index (the executor held them):
+/// records the expanding release as one that does not build the installed numbered fields'
+/// indexes, with the hash of its plan without them, so the next [`schema`] finishes it as a release
+/// an older framework left and a contract plans again to that hash; the next run builds them again
+/// (docs/decisions.md 7.17 part 4). Both plans are made, as recorded and without the builds, so
+/// `approved` carries over only as [`carry`] allows. Two statements: the releases read, then the
+/// mark, which is idempotent ([`Migrator::mark_release_older`]).
+///
+/// # Errors
+/// `ZN-M079` without an expanding release, or when it is not one this framework recorded with its
+/// numbered indexes nor one already marked with the same hash; the plan's errors; `ZN-M080`.
+pub(crate) async fn without_numbered(
+    m: &Migrator,
+    (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
+    approved: Option<&str>,
+) -> Result<Remarked, InstallError> {
+    let mut r = releases(m).await?;
+    let Some((id, recorded, _)) = r.expanding.clone() else {
+        return Err(InstallError::Record(
+            "no expanding release to finish without its numbered indexes".to_owned(),
+        ));
+    };
+    let (full, _) = plan_toward(&r, target, retired, app_role)?;
+    r.numbered.expanding = false;
+    let (reduced, _) = plan_toward(&r, target, retired, app_role)?;
+    let now = plan_sha256(&reduced);
+    let marked = m
+        .mark_release_older(id, &now)
+        .await
+        .map_err(InstallError::db(
+            "recording the release without its numbered indexes",
+        ))?;
+    if !marked {
+        return Err(InstallError::Record(format!(
+            "release {id} is not the expanding release that recorded the numbered fields' indexes, \
+             nor one recorded without them with the same plan; nothing was marked"
+        )));
+    }
+    let approved = carry(approved, &full, &reduced).filter(|_| plan_sha256(&full) == recorded);
+    Ok(Remarked {
+        release: id,
+        was: recorded,
+        now,
+        approved,
+    })
+}
+
+// ── while repeated numbers last | docs/decisions.md 7.17 part 4 ──
+
+/// The approval of `full` carried over to `reduced`, the same plan without the numbered fields'
+/// unique index builds: the hash of `reduced` when `approved` is the hash of `full` and `full`
+/// without those builds is `reduced` step for step, in order. `None` otherwise, so a plan that
+/// differs in any other way is refused as unapproved (`ZN-M071`) like any other.
+pub(crate) fn carry(approved: Option<&str>, full: &Plan, reduced: &Plan) -> Option<String> {
+    if approved? != plan_sha256(full) {
+        return None;
+    }
+    let kept = full
+        .steps
+        .iter()
+        .filter(|s| numbered_index(&s.op).is_none());
+    kept.eq(reduced.steps.iter()).then(|| plan_sha256(reduced))
+}
+
+/// The plan without the numbered fields' unique index builds, and the repeats that keep them
+/// waiting, when the target is the installed one, no release is resumed and those builds are the
+/// plan's only change, while tenants are held for repeated numbers ([`Gate::numbers_held`]) or held
+/// for another reason (`held`, those known when the run starts: every one while the builds are
+/// unbuilt, [`crate::hold::ContractHolds::known`]) under a settled release still expanded
+/// (docs/decisions.md 7.17 part 4). Each numbered index `plan`
+/// builds is counted in order until one repeats; then the run plans without the builds, so it
+/// records no release and tries no build its rows refuse, and the repeats name the tenants to hold.
+/// With a tenant held for another reason the run plans without the builds whatever the count says,
+/// so the hold never refuses the run (`ZN-M091`) and the walk moves that tenant first; the next run
+/// builds. Otherwise the plan runs as it is when nothing repeats any more or a count failed
+/// (logged; the build then finds out). A new target is never held back here: it records its
+/// release and tries the build once, as any run. The count is [`Migrator::numbered_duplicates`]:
+/// two round trips per page of 500 tenants and one to restore the session, per index counted.
+async fn while_repeating(
+    m: &Migrator,
+    r: &Releases,
+    (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
+    (gate, held): (&Gate, &[i64]),
+    plan: Plan,
+) -> Result<(Plan, Option<Repeats>), InstallError> {
+    // Only a settled release still expanded makes a hold refuse the run (`ZN-M091`, its contract
+    // runs first); once it is contracted a new release's contract waits for the held tenant anyway.
+    let held = !held.is_empty()
+        && r.settled
+            .as_ref()
+            .is_some_and(|s| s.phase == ReleasePhase::Expanded);
+    let waits = (held || !gate.numbers_held.is_empty())
+        && r.expanding.is_none()
+        && r.settled.is_some()
+        && r.state.target == target
+        && builds_numbered_indexes(&plan);
+    if !waits {
+        return Ok((plan, None));
+    }
+    let reduced = plan_next(&r.state, target, retired, app_role, (false, true))?;
+    if changes_alone(&reduced) {
+        return Ok((plan, None));
+    }
+    for step in &plan.steps {
+        let Some(index) = numbered_index(&step.op) else {
+            continue;
+        };
+        match m.numbered_duplicates(index, gate.statement).await {
+            Ok(tenants) if tenants.is_empty() => {}
+            Ok(tenants) => {
+                log_repeats(step, &tenants);
+                tracing::warn!(
+                    step = %step.note(),
+                    tenants = tenants.len(),
+                    "numbers still repeat; the numbered fields' unique indexes wait, and no release is recorded"
+                );
+                let field = step.subject.clone();
+                return Ok((reduced, Some(Repeats { field, tenants })));
+            }
+            Err(error) => {
+                tracing::warn!(step = %step.note(), %error, "counting the numbers held twice before the build");
+                break;
+            }
+        }
+    }
+    // Held tenants never wait on a build that is the only change: the walk moves them first.
+    Ok(if held { (reduced, None) } else { (plan, None) })
+}
+
+/// The plan from the installed state toward `target` ([`plan_toward`]), without the numbered
+/// fields' unique index builds while their repeats last ([`while_repeating`]), with its hash and
+/// whether it finishes a release an older framework left.
+///
+/// # Errors
+/// `ZN-M086` when it would resume a release recorded with another plan; the plan's errors.
+async fn planned(
+    m: &Migrator,
+    r: &Releases,
+    (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
+    gate: &Gate,
+    held: &[i64],
+) -> Result<(Plan, String, bool, Option<Repeats>), InstallError> {
+    let (plan, older_expanding) = plan_toward(r, target, retired, app_role)?;
+    let (plan, repeats) =
+        while_repeating(m, r, (target, retired, app_role), (gate, held), plan).await?;
+    let sha = plan_sha256(&plan);
+    if let Some((release, recorded, _)) = &r.expanding
+        && *recorded != sha
+    {
+        // Same manifests, another plan (different retired ids, or another planner): resuming would
+        // bind it to objects the recorded plan half-built.
+        return Err(InstallError::Unfinished { release: *release });
+    }
+    Ok((plan, sha, older_expanding, repeats))
+}
+
+/// The operator's list of tenants to fix: one warning each, a tenant id and a count, never a value.
+fn log_repeats(step: &Step, repeated: &[(i64, u64)]) {
+    for (tenant, count) in repeated {
+        tracing::warn!(
+            tenant,
+            count,
+            field = %step.subject,
+            "a tenant's records hold numbers more than once; the field's unique index cannot be built"
+        );
+    }
+}
+
+// ── the install waits for delete jobs (docs/decisions.md 5 "The install waits for delete jobs") ──
+
+/// The hold of a plan whose expand steps add a foreign key into an installed table, after its
+/// pre-check (the listing, and the breaker and the drain when it finds live jobs); `None` without
+/// such a step, at no statement more.
+async fn prechecked<'d>(
+    m: &Migrator,
+    plan: &Plan,
+    installed: &State,
+    db: &'d zn_sql::Db,
+    gate: &Gate,
+) -> Result<Option<crate::cascade::EdgeHold<'d>>, InstallError> {
+    let Some(steps) = crate::cascade::edge_steps(m, plan, installed).await? else {
+        return Ok(None);
+    };
+    let mut hold = crate::cascade::EdgeHold::new(db, steps, gate.cascade_wait);
+    hold.precheck(m).await?;
+    Ok(Some(hold))
+}
+
+/// Release `id`'s relaxes ([`relax`]), then its expand steps ([`run`]) under `edges`, with what
+/// the waits cost added to `cascade` whether the steps succeed or not.
+pub(crate) async fn expand(
+    m: &Migrator,
+    plan: &Plan,
+    (id, view): (i64, &View),
+    gate: &Gate,
+    mut edges: Option<crate::cascade::EdgeHold<'_>>,
+    cascade: &mut crate::cascade::CascadeWaits,
+) -> Result<usize, InstallError> {
+    relax(m, plan, id, view, gate).await?;
+    let expanded = run(m, plan, Phase::Expand, gate, edges.as_mut()).await;
+    if let Some(e) = &edges {
+        // Added: the pending release's contract lock may have waited before in the same run.
+        *cascade = cascade.and(e.waits());
+    }
+    expanded
+}
+
+// ── every contract runs under the contract lock | review of #768 ──
+
+/// What a contract checks under the contract lock: the run's tenants
+/// ([`crate::hold::ContractHolds::run`]) over the tables of `state` and, for the run's own release,
+/// of `next`; `new_target` for the pending release's contract a new target runs first.
+fn contract_check<'a>(
+    holds: &crate::hold::ContractHolds<'a>,
+    state: &State,
+    next: Option<&State>,
+    gate: &Gate,
+    new_target: bool,
+) -> crate::cascade::ContractCheck<'a> {
+    let tables: BTreeSet<String> = state
+        .tables
+        .iter()
+        .chain(next.map_or(&[][..], |n| n.tables.as_slice()))
+        .map(|t| t.table.clone())
+        .collect();
+    crate::cascade::ContractCheck {
+        db: holds.db(),
+        tables: tables.into_iter().collect(),
+        run: holds.run(),
+        wait: gate.cascade_wait,
+        new_target,
+    }
+}
+
+/// The contract steps of `plan` (release `release`'s), under the contract lock (`check`;
+/// [`crate::cascade::lock_contract`]), which is released after them on every path.
+///
+/// # Errors
+/// `ZN-M091` from the lock; a step's error; `ZN-M079`, `ZN-M080` from the release.
+pub(crate) async fn locked(
+    m: &Migrator,
+    check: &crate::cascade::ContractCheck<'_>,
+    release: i64,
+    plan: &Plan,
+    gate: &Gate,
+    waits: &mut crate::cascade::CascadeWaits,
+) -> Result<usize, InstallError> {
+    crate::cascade::lock_contract(m, check, release, waits).await?;
+    match run(m, plan, Phase::Contract, gate, None).await {
+        Ok(ran) => crate::cascade::unlock_contract(m).await.map(|()| ran),
+        Err(e) => {
+            crate::cascade::unlock_contract_quietly(m).await;
+            Err(e)
+        }
+    }
+}
+
+/// The run's own release `id` after its expand steps: contracted under the contract lock when
+/// asked for (`check`), else left `Expanded`. A refusal of the lock (`ZN-M091`) leaves it
+/// `Expanded` too, as a contract not asked for, so the next run serves it and contracts it later.
+///
+/// # Errors
+/// `ZN-M091`; a step's error; `ZN-M079`, `ZN-M080`.
+async fn close_own(
+    m: &Migrator,
+    (id, view): (i64, &View),
+    plan: &Plan,
+    gate: &Gate,
+    check: Option<&crate::cascade::ContractCheck<'_>>,
+    out: &mut Schema,
+) -> Result<(), InstallError> {
+    let Some(check) = check else {
+        return finish(m, id, ReleasePhase::Expanded, id, view).await;
+    };
+    if let Err(e) = crate::cascade::lock_contract(m, check, id, &mut out.cascade).await {
+        finish(m, id, ReleasePhase::Expanded, id, view).await?;
+        return Err(e);
+    }
+    let closed = async {
+        set_phase(m, id, ReleasePhase::Expanded).await?;
+        let ran = run(m, plan, Phase::Contract, gate, None).await?;
+        forget_relaxed(m, id).await?;
+        finish(m, id, ReleasePhase::Contracted, id, view).await?;
+        Ok::<_, InstallError>(ran)
+    }
+    .await;
+    match closed {
+        Ok(ran) => {
+            crate::cascade::unlock_contract(m).await?;
+            out.ran += ran;
+            out.contracted = Some(id);
+            Ok(())
+        }
+        Err(e) => {
+            crate::cascade::unlock_contract_quietly(m).await;
+            Err(e)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1170,5 +1657,80 @@ mod tests {
         assert!(refuse_unheld(true).is_ok());
         let e = refuse_unheld(false).err();
         assert!(matches!(e, Some(InstallError::LockNotHeld)), "{e:?}");
+    }
+
+    // ── an approval carried over to the plan without the numbered builds ──
+
+    fn step(op: DdlOp, subject: &str) -> Step {
+        Step {
+            op,
+            stage: zn_schema::Stage::Index,
+            phase: Phase::Expand,
+            risk: Risk::R1,
+            subject: subject.to_owned(),
+            reason: "r".to_owned(),
+        }
+    }
+
+    fn ident(s: &str) -> zn_sql::Ident {
+        zn_sql::Ident::new(s).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A numbered field's unique index build.
+    fn build() -> Step {
+        let op = DdlOp::CreatePartialIndex(PartialIndex {
+            index: zn_sql::ddl::Index {
+                name: ident("item__number__uq"),
+                table: ident("item"),
+                columns: vec![ident("tenant_id"), ident("number")],
+                unique: true,
+                desc_nulls_last: vec![],
+            },
+            filter: IndexFilter::Numbered {
+                column: ident("number"),
+            },
+        });
+        step(op, "shop:item.number")
+    }
+
+    /// Any other step.
+    fn other(name: &str) -> Step {
+        step(DdlOp::DropIndex { name: ident(name) }, name)
+    }
+
+    fn plan_of(steps: Vec<Step>) -> Plan {
+        let mut plan = empty_plan();
+        plan.steps = steps;
+        plan
+    }
+
+    #[test]
+    fn an_approval_carries_only_to_the_same_plan_without_its_numbered_builds() {
+        let full = plan_of(vec![other("a"), build(), other("b")]);
+        let approved = plan_sha256(&full);
+        let reduced = plan_of(vec![other("a"), other("b")]);
+        assert_eq!(
+            carry(Some(&approved), &full, &reduced),
+            Some(plan_sha256(&reduced))
+        );
+        // Any other difference does not carry, so the plan is refused as unapproved (ZN-M071).
+        let differs = [
+            plan_of(vec![other("a")]),
+            plan_of(vec![other("a"), other("b"), other("c")]),
+            plan_of(vec![other("b"), other("a")]),
+            plan_of(vec![other("a"), other("x")]),
+            plan_of(vec![other("a"), build(), other("b")]),
+            plan_of(vec![]),
+        ];
+        for reduced in &differs {
+            assert_eq!(carry(Some(&approved), &full, reduced), None, "{reduced:?}");
+        }
+        let mut riskier = plan_of(vec![other("a"), other("b")]);
+        riskier.steps[1].risk = Risk::R3;
+        assert_eq!(carry(Some(&approved), &full, &riskier), None);
+        // Nor does an approval of another plan, or none.
+        let reduced = plan_of(vec![other("a"), other("b")]);
+        assert_eq!(carry(Some(&plan_sha256(&reduced)), &full, &reduced), None);
+        assert_eq!(carry(None, &full, &reduced), None);
     }
 }

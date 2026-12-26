@@ -427,5 +427,221 @@ disagrees with the order above, the order above wins.
 | RO3 VM housekeeping (disk, scratch databases, worktrees, branches) | weekly | 2026-12-19 (disk 63 % to 39 %, 119 GB free: build variants and incremental caches in `target/debug` untouched for over a day removed, 71 GB to 24 GB, a check build afterwards fine; six merged local branches deleted; no worktree left; no headless browser or profile directory; only the testkit's 36 template databases (294 MB), kept as rebuildable caches) | by 2026-12-26 |
 | RO4 Autopilot usage report; owner questions open over 7 days and pull requests over 3 days; the last scheduled scan (RO1) older than 36 h | weekly | 2026-12-19 (11 windows since 2026-12-17, 14 limit events: soft-limit wind-downs and two hard stops, one when automatic work was switched off and one at 96 %; idle nudges at 72 to 81 % came while two Rust builders filled the slots and the lead waited on reviews and CI; no owner question open over 7 days, three answered ones closed; no pull request open over 3 days) | by 2026-12-26 |
 | RO5 Security review by the strongest model | monthly, and before the first customer | not yet | by 2027-01-14, or before the first customer |
-| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`); 2026-12-17 (`.githooks/pre-push` with `tools/push_crates.py`: clippy over the changed members and their direct dependents before every push, after two red CI runs from pushing before clippy); 2026-12-18 (#79: the pre-commit hook and `check_repo.py --self-test` clear git's repository variables, `GIT_REPO_VARS`, after a self-test's temporary repositories committed over a branch and set `core.bare`; #84: the secrets-in-Debug gate covers key material, URLs and tuple structs); 2026-12-19 (CI checks each member's library alone, after #71's `tokio::join!` built only through feature unification; measured 152 s warm and 223 s cold on 2 cores, all 15 members pass); 2026-12-20 (`.githooks/pre-commit` rebuilds the dists when SDK or module sources are staged and fails on an unstaged dist change: a stale dist was pushed twice; the guard's rule 5 refuses a leftover temporary debug mark in a comment, after one reached a pushed commit) | next time a lesson repeats; start by listing the lessons a script could catch |
+| RO6 Lessons become gates in `tools/guard.sh` or `tools/check_repo.py` | whenever a lesson repeats | 2026-12-15 (first instance: `check_private_paths` in `tools/check_repo.py`, no tracked file names a path in the private notes folder); 2026-12-16 (CI-5, pull request #27, branch `ci/rule7-rule11-gates`: `check_sql_text` in `tools/check_repo.py` for rule 7, no SQL text outside `zn-sql` and no Postgres client crate in another member; a secret scan in `tools/guard.sh` for rule 11; none found on `main`); 2026-12-17 (`.githooks/pre-push` with `tools/push_crates.py`: clippy over the changed members and their direct dependents before every push, after two red CI runs from pushing before clippy); 2026-12-18 (#79: the pre-commit hook and `check_repo.py --self-test` clear git's repository variables, `GIT_REPO_VARS`, after a self-test's temporary repositories committed over a branch and set `core.bare`; #84: the secrets-in-Debug gate covers key material, URLs and tuple structs); 2026-12-19 (CI checks each member's library alone, after #71's `tokio::join!` built only through feature unification; measured 152 s warm and 223 s cold on 2 cores, all 15 members pass); 2026-12-20 (`.githooks/pre-commit` rebuilds the dists when SDK or module sources are staged and fails on an unstaged dist change: a stale dist was pushed twice; the guard's rule 5 refuses a leftover temporary debug mark in a comment, after one reached a pushed commit); 2026-12-24 (#348: tokio `test-util` in any manifest, a `Cargo.lock` that does not name each member's declared dependencies, two rows for one error code) | next time a lesson repeats; start by listing the lessons a script could catch |
 | RO7 Restore drill | quarterly, and before the first customer | not yet | before the first customer |
+
+## Work queue: finished in-flight lines (moved from status.md)
+
+Done 2026-12-25: #166 closed by #582 and #616; `session.revoke` and the audit writes metric moved to #618.
+VK8 merged in #611.
+
+In flight (2026-12-24): #166 AUDIT-1's user writers (`user.create`, `user.roles`, `user.disable` and `user.enable`
+in the record write's commit wave, decisions 7.7 "As built (AUDIT-1, the user writers)"), after its read model
+(decisions 7.7 "As built (AUDIT-1, the read model)"); `session.revoke` waits for a caller of `revoke_sessions`.
+
+View kinds (decisions 4.2), one issue per part: VK8 the layout store contract in base (`modules/base/lib/layout.ts`,
+base 0.4.0; decisions 4.2 part 8 "As built (#607)").
+
+Done 2026-12-25: #573 merged in #589.
+
+In flight (2026-12-24): #573, the unique index of a field installed numbered before SQ1, built by the next
+install run (`zn_schema_release.numbered_indexes`, `install-0008-numbered`), repeated numbers stopped with
+`ZN-H819` (decisions 7.17).
+
+## System reviews: hardening notes (moved 2026-12-25)
+
+Hardening of 2026-12-24, one pull request: sign-in answers a failure count it cannot write like a wrong password
+(`zn_auth::SignInStats`), a panic prints only its location and answers `500 ZN-H499`, sensitive fields take only the
+operators decisions 7.11 allows (`ZN-H687`), and secret files open through one checked open (`zn_secret::checked`). A joined task that panicked is worded by `zn_sql::task::stopped`.
+Tests: `zn-server/tests/panics.rs`, `zn-engine/tests/sensitive.rs`.
+
+## Stray files in `models/` (#647, 2026-12-25)
+
+zn-build refuses anything in `models/` but `snake_case.ts` files and their `.test.ts` (`ZN-M038`), on the sandbox's
+copy and on the real folder; such a file used to drop out of the build quietly and have its lockfile entry retired.
+Tests: `packages/sdk/test/model-folder.test.ts`.
+
+## SDK and module follow-ups (#677, 2026-12-25)
+
+A stored layout keeps up to 256 sort terms, the largest `ZN_ORDER_TERMS` (base 0.4.2); the live limit stays the
+read's `ZN-H412`. The SDK refuses a secret field of another kind, indexed or defaulted, at definition
+(`packages/sdk/test/secret.test.ts`), and `check_repo.py` wants a test beside every module logic file and every
+model file with functions.
+
+## System reviews: finished-work notes (moved 2026-12-25, review 2026-12-25g)
+
+Hardening, third pass (2026-12-25, #638): effect keys are `zn-` and a keyed digest under a key derived from the master
+key (`zn_secret::keyed`, decisions 7.6 "Derived keys"; the server's worker sets it from a ready master key, `ZN-J713`
+without one). Every blocking file step holds a permit of `ZN_FILES_STORE_STEPS` and its tenant's share until its thread
+is done (`zn_files::Steps`, `503 ZN-F250`), and the blocking pool is `ZN_BLOCKING_THREADS`, file work at most half of
+it. A signed-in user sets at most `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` passwords (`zn_auth::actors`, `429 ZN-A504`,
+counted in `zn_auth_password_set_refusals_total`). Tests: `zn-secret` `keyed` (a known answer),
+`zn-jobs/tests/effects.rs`, `zn-files` `steps` and `store/tests.rs`, `zn-server/tests/passwords.rs`, `secrets.rs`.
+
+Hardening, third pass, second pull request (2026-12-25, #641): a numbered field's index refused for repeated numbers
+logs each tenant to fix with its count; holding those tenants so the rest of the fleet goes on is the next entry
+(decisions 7.17 part 4). Test: `zn-install/tests/numbered.rs`.
+
+Hardening, third pass, holds for repeated numbers (2026-12-25, #655): each tenant whose numbers repeat is held with
+`ZN-H819` (a tenant held for another reason keeps that hold), the release is finished without the index and the rest
+of the fleet upgrades; while the numbers still repeat a run of the same target counts them and records no release, and
+once none repeats it builds the index and moves and releases the held tenants (decisions 7.17 part 4 (2)). Tests:
+`zn-install/tests/numbered.rs`, `zn-sql/tests/control.rs`.
+
+Job lease and kinds no worker runs (2026-12-25, #598): the lease's expired branch is one range per kind and the burial
+reads only last attempts (`jobs-0004-lease-kinds`, two partial indexes), both walked only once a lease ran out, so a
+backlog of expired jobs of foreign kinds no longer slows a lease (244 ms to 2.2 ms beside 50,000) and a busy tenant's
+lease stays as before (626 buffers over 200 kinds); a job of a kind no handler runs is buried after
+`ZN_JOBS_UNHANDLED_GRACE_H` (`ZN-J820`, `zn_jobs_unhandled_total`), and until then the loop skips a tenant whose last
+visit found nothing for one poll, never one short of effect slots (`zn_jobs_visits_skipped_total`; decisions 2.3
+"Leases"). Requeueing a dead job: #660. The planned call and run-as
+key migrations move to `jobs-0005-call-user` and `jobs-0006-run-as-key`. Tests: `zn-jobs/tests/unhandled.rs`,
+`barren.rs`, `zn-sql/tests/queue_plans.rs`.
+
+Hardening, fourth pass (2026-12-25): a job runs as a user only when its kind carries its caller and loads the user
+again (module path `ZN-J707` / `ZN-J716`, the worker buries the rest with `ZN-J707`); a held or suspended tenant leases
+framework upkeep only, decided by each kind's registration (`Handlers::with_tenant_work`, every module schedule so
+registered), for the lease and the tick; `Worker::pass` exists only in test builds (zn-jobs' `test-pass`, a test-only
+switch). Decisions 2.3 "Admission". Tests: `zn-jobs/tests/admission.rs`, `zn-server/tests/jobs.rs`.
+
+Prepared job lease (2026-12-25, #661): each writer connection prepares the job lease once and runs it on a generic plan
+(`zn-sql/src/db/generic.rs`; the plan mode set for the opening wave's transaction only, a stale statement resent once),
+so a lease skips its 2.1 to 2.3 ms of planning (decisions 2.3 "Leases", *Prepared lease*; `zn_db_wave_prepares_total`).
+Proved by `zn-sql/tests/lease_prepared.rs` (one prepare per connection, the stale resend) and `zn-jobs/tests/barren.rs`
+(a visit whose lease timed out is never skipped).
+
+Hardening, sixth pass (2026-12-25): zn-build writes each output whole (a new temporary file beside it, flushed, then
+renamed into place), the lockfile and bundle before the manifest, removals last, and only into a real module folder and
+`dist/` over regular files (`ZN-E525`, looked at for every folder before any is evaluated; `packages/sdk/src/outputs.ts`);
+zn-types writes `.gen/models.d.ts` the same way. Leftover temporary files are ignored by git and left out of the copy
+and the build cache's hash (decisions 4, the build sandbox). Test: `packages/sdk/test/outputs.test.ts`.
+
+Hardening, fifth pass (2026-12-25, #692): the query model's `Bump` raises a counter in SQL in one wave statement
+(decisions 8 "Waves", *Bumps*; `zn-sql/src/render/bump.rs`, `tests/wave.rs`); turning a user off ends their sessions in
+the same commit, the bump right after the draw and before every audit append (decisions 7.7 "Ending sessions";
+`zn-server/tests/user_disable.rs`); one account administrator rule for every account-wide gate, user creates, deletes
+and changes of roles, companies, the active marker or the login need it (`ZN-A630`, a user made as another record's
+child too), `zn check` warns at a record rule writing user records (`ZN-E520`) and refuses a reference on the user
+model through which a cascade or an erasure would delete or rewrite users (`ZN-E521`) and a computed `login`, `active`, `roles` or `companies` (`ZN-E183`; decisions 7.9 "Account
+administration"; `zn-server/tests/account_admin.rs`); the principal cache follows every model a write touched, the
+company model included, after every commit attempt, and a replay of a keyed write (decisions 7.1 "Principal cache";
+`zn-server/tests/principal_cache.rs`).
+
+## Jobs given back by token, and the tick in two round trips (#663, #664, 2026-12-25)
+
+A leased job a worker cut at shutdown, or one whose lease's `COMMIT` answer was lost, is given back by its lease token
+with its attempt not counted, in one statement per tenant (`zn-sql/src/queue/give_back.rs`; proved by
+`zn-jobs/src/worker/give_back_tests.rs`); a schedule tick is two
+waves, the busy check folded into the firings' insert (`zn-sql/src/queue/tick.rs`, its plan in
+`zn-sql/tests/queue_plans.rs`). Decisions 2.3 "Leases", "No pile-up, suspended tenants, shutdown" and "Round trips".
+
+Hardening, seventh pass (2026-12-25, #705): write allowances per principal. Every write route and upload takes a token of
+the signed-in user's interactive allowance before its handler reads anything (`429 ZN-H443` with `Retry-After`, the
+same answer whatever the target, before the request key's claim), and every `ZN_WRITE_ROWS_PER_TOKEN` rows a write
+answers cost one more, settled when the request's bill drops; a job lane with its page cost waits for the first user-run record kind
+(schedule pages are exempt). Buckets in memory per process, staff and portal maps per tenant under one global bound with a debt ledger, so nothing is refused
+for room and no tenant can refuse another's principals, 173 bytes an entry measured (decisions 8 "Writes per principal";
+`zn-auth/src/allowance.rs`, `zn-server/src/writes.rs`, `zn-server/tests/write_allowance.rs`,
+`zn-auth/tests/allowance_memory.rs`).
+
+## Requeue of a dead job (#660, 2026-12-25)
+
+`zn jobs requeue` makes dead jobs `ready` again in place, by id or by kind, one keyset page per
+transaction with its `job.requeue` audit record, as decisions 2.3 "Requeue of a dead job" designs it:
+the page in `crates/zn-sql/src/queue/requeue.rs`, the run in `crates/zn-jobs/src/requeue.rs`, the
+dead-kind index `jobs-0007-dead-kind`, and the purge's repeated conditions. The pages are proved against
+Postgres in `crates/zn-jobs/tests/requeue.rs` (counts, refusals, records, the key race, the next runs).
+The page's own statements are proved in `crates/zn-sql/tests/requeue.rs` (a pick waits on a held row,
+the guarded update raises on another count, the purge keeps a row a requeue made ready while it waited)
+and its plan in `crates/zn-sql/tests/queue_plans.rs` (a page reads in proportion to the page beside
+200,000 dead jobs).
+`zn jobs requeue <host> (--id N | --kind K [--after N]) [--dry-run] [--json]` is in `crates/zn-cli/src/jobs.rs`,
+proved in `crates/zn-cli/tests/jobs.rs` (pages with their cursor, refusals before any page, held and
+suspended tenants, the page setting at 1 and 1,000, no payload printed); the page default of 500 was
+measured beside 100,000 dead jobs (decisions 2.3 *Limits*).
+
+## A plain handler's wait (#703, 2026-12-25)
+
+A plain job handler returns `Failure::Later(wait)` to wait for a spent shared budget: its work rolls back and
+the job is `ready` again after the wait with its attempt given back (`Worker::release_later` in
+`crates/zn-jobs/src/worker.rs`, the bounds shared with effect jobs in `later_delay`). Proved in
+`crates/zn-jobs/tests/queue.rs` (one attempt, six waits, a wait past a week buried with `ZN-J713`) and
+`crates/zn-jobs/tests/budget.rs` (a waiting job costs what a failed one does). Decisions 2.3 "Effect jobs",
+*A plain handler waits too*.
+
+Hardening, eighth pass (2026-12-25): a delete's walk is one statement over every edge (`zn_sql::query::Reach`,
+`render/reach.rs`): a CTE per tag in level order, one join per edge, when no tag reaches itself, else `WITH RECURSIVE`
+with `UNION`; each reached row once (a diamond once, a cycle in the data ends). It runs behind a cursor of the
+transaction declared together with its first page of `ZN_CASCADE_INLINE` rows (one round trip, one evaluation), is
+noted page by page (`zn_logic::effects::Effects::deleting`), and then parked, its close riding in the next walk's
+declare (at most one finished walk open per transaction, no round trip to close it), so no more than a page
+of the walk's ids is held at a time and nothing is left out at any size; it replaces the per-edge, per-level walk, at
+about its speed (decisions 2.2 "On the write path, as built", with the measured table; every delete one statement
+more in the same round trips; `zn-sql/tests/reach.rs`; `zn-server/tests/delete_walk.rs`: a page one row larger
+than the walk sends what the default sends, a full or overflowing first page reads on, every row reached
+is recomputed at every page size, rows a cascade deletes two levels down make owners due through a `children`
+relation and a `ref_many` link, and a write set of deletes on several models closes each walk with the next).
+
+## Views in the manifest: the contract (#600 PR 1, 2026-12-26)
+
+The manifest's `views` (decisions 4.2 part 11.3): `crates/zn-engine/src/manifest/view.rs` holds `View`, `GroupTerm`
+and VK1's limits, mirrored in `packages/sdk/src/manifest.ts` and `packages/sdk/src/view-limits.ts` and described in
+`spec/manifest.schema.json` (parity in `crates/zn-engine/tests/contract.rs`). `ZN-E185` accepts a disabled
+`views/<name>.vue` and refuses a manifest that still holds that view. The layout's screen keys run to 134
+characters (base 0.5.0, an edge test at 134 and 135), and `ZN-E517` to `E519` are named for the later pull
+requests. The TypeScript half (the build reading `views/`) and the Rust half (`zn check`, the view types
+registry) follow.
+
+## A HEAD is a read; a record written then deleted in one set (#715, #702, 2026-12-26)
+
+`writes::class` takes a `HEAD` as its `GET`, as `observe::route_id` does, so a `HEAD` on a record path spends no
+write token and still answers at a spent allowance (`crates/zn-server/src/writes/tests.rs`). A write set that
+creates or updates a record and then deletes it checks that record's scope before the first delete of its run, as it stands
+then, instead of after the write, when it is gone and was counted out of scope (`403 ZN-H403` for any model):
+`records/ops.rs` `Checks` and `check_before_delete`. A create or update that left the caller's scope still answers
+`ZN-H403` in op order, and a delete after an update out of the delete scope answers as a missing record. Hardening of
+the write-then-delete check: a scope that reads a stored compute keeps its check for after the write
+(`reads_stored`, `Plan::stored_columns`), and so does every check of a delete whose own scope reads one; the
+statement counts are pinned. Tests in
+`actions.rs`, `audit_users.rs` and `write_runs.rs`; decisions 2.3 "Writes in runs", *A record written then deleted
+in one set*.
+
+## The bench profile without LTO (#688, 2026-12-26)
+
+The perf job's bench binaries build in a `[profile.bench]` with no LTO and 16 code generation units instead of the
+release profile's thin LTO and single unit, and its cargo cache key moved to `cargo-perf-nolto-...` so main saves
+dependencies built that way. The counts moved with the profile and `tools/bench-baselines.json` holds the mean of
+two `bench-measure.yml` runs (noise at most 0.6 %). Cold, with every dependency built, the measure step took 315 s
+and 455 s against 397 s warm on main; on main, with its saved cache, `tools/bench.py check` took 281 s against 392 s
+before, and the perf job (5 min 32 s) is no longer a run's slowest job (decisions 8 "The bench profile").
+
+## Views read by zn-build: the TypeScript half (#600 PR 2, 2026-12-26)
+
+zn-build reads a module's `views/` folder into the manifest (`packages/sdk/src/view-files.ts`): each view is a Vue
+single file whose root element names its kind, model and settings, parsed by `@vue/compiler-dom` behind
+`packages/sdk/src/view-parse.ts`, the only file that imports Vue (an exception in `DEPENDENCIES.md` until Vue 3.6.0, at
+most 2027-03-31). The parse runs in a worker with a deadline and a heap limit (`ZN_BUILD_VIEW_MS`,
+`ZN_BUILD_VIEW_HEAP_MB`, passed by `zn build` too); refusals are `ZN-E517` to `ZN-E519`, and `tools/guard.sh` refuses
+the same attribute forms in module views. The sales example and the upgrade gate's fixture ship views
+(decisions 4.2 part 11.1).
+
+## Views against the registry: the Rust half (#600 PR 3, 2026-12-26)
+
+The view types registry (`crates/zn-engine/src/view_types.rs`, decisions 4.2 part 11.4), the views and what each
+model offers in the registry (`crates/zn-engine/src/registry/views.rs`), the group route's groupable rule moved into
+`crates/zn-engine/src/compile/group.rs` and shared with zn-server's `records/group.rs`, and `zn check`'s refusals
+`ZN-E517` to `ZN-E519` (`crates/zn-engine/src/check/views.rs`, 11.5), proved in `crates/zn-engine/tests/views.rs` over
+`crates/zn-engine/tests/fixtures/views.json` (a view of a kind not built is never offered:
+`crates/zn-engine/src/registry/views/tests.rs`); `zn check` points a view's finding at its `views/<name>.vue`.
+
+## Jobs: the running-kind index and the barren back-off (#717, #718, 2026-12-26)
+
+Both from the measured review of 2026-12-26. #717: framework migration `jobs-0008-running-kind` adds
+`zn_job__running_kind__ix (tenant_id, kind) WHERE state = 'running'` (`zn_sql::queue::running_kind_index`), which the
+running branch of the busy check and of a tick's firings probes; the plan gate holds a running backlog
+(`zn-sql/tests/queue_plans.rs`: 4 to 6 buffers per busy check, 4,188 in a sequential scan without the index).
+#718: a barren tenant's skip doubles from one poll up to `ZN_JOBS_BARREN_MAX_MS` (60,000 by default), ends early when
+the due listing shows more due jobs than the fewest seen since the barren visit or a visit finds work, and never backs
+off at the listing's count cap (`zn-jobs/src/serve.rs`, unit
+tests in `serve/tests.rs`, `tests/barren.rs`). Decisions 2.3 "Leases" (*Back-off*) and the busy check's
+*Running jobs by kind*.

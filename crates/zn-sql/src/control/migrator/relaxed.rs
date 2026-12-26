@@ -84,11 +84,11 @@ const REMAINING: &str = "SELECT GREATEST(0, ceil(EXTRACT(epoch FROM ($1::timesta
 /// The newest `$1` releases, newest first, beside the mark (one row with nulls when there is no
 /// release): its release, its G and the floor a run's wait keeps ([`floor`]).
 const LATEST_MARKED_HEAD: &str = r#"SELECT "r"."id", "r"."phase", "r"."plan_sha256", "r"."state",
- "m"."release_id", "m"."wait_ms", "#;
+ "r"."numbered_indexes", "m"."release_id", "m"."wait_ms", "#;
 const LATEST_MARKED_TAIL: &str = r#"
  FROM (SELECT 1) AS "one"
- LEFT JOIN LATERAL (SELECT "id", "phase", "plan_sha256", "state" FROM "zn_schema_release"
-  ORDER BY "id" DESC LIMIT $1::int8) AS "r" ON true
+ LEFT JOIN LATERAL (SELECT "id", "phase", "plan_sha256", "state", "numbered_indexes"
+  FROM "zn_schema_release" ORDER BY "id" DESC LIMIT $1::int8) AS "r" ON true
  LEFT JOIN "zn_relaxed_mark" AS "m" ON "m"."name" = 'framework'
  ORDER BY "r"."id" DESC"#;
 /// One keyset page of the relaxed columns after `($1, $2)`, in key order, at most `$3`, beside the
@@ -151,8 +151,9 @@ fn mark_set() -> String {
 /// resume it.
 fn insert_marked() -> String {
     format!(
-        "WITH \"r\" AS (INSERT INTO \"zn_schema_release\" (\"phase\", \"plan_sha256\", \"state\") \
-         VALUES ($1::text, $2::text, $3::jsonb) RETURNING \"id\"), \
+        "WITH \"r\" AS (INSERT INTO \"zn_schema_release\" \
+         (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\") \
+         VALUES ($1::text, $2::text, $3::jsonb, true) RETURNING \"id\"), \
          \"m\" AS (INSERT INTO \"zn_relaxed_mark\" (\"name\", \"release_id\", \"wait_ms\") \
          SELECT 'framework', \"id\", $4::int8 FROM \"r\"{}) SELECT \"id\" FROM \"r\"",
         mark_upsert()
@@ -433,7 +434,7 @@ impl Migrator {
         let mut mark = None;
         let mut releases = Vec::with_capacity(rows.len());
         for row in rows {
-            let (release, marked) = row.split_at_checked(4).ok_or_else(|| {
+            let (release, marked) = row.split_at_checked(5).ok_or_else(|| {
                 DbError::Decode("a marked release row has another shape".to_owned())
             })?;
             mark = mark_of(marked)?;

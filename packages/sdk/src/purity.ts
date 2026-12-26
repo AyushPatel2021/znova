@@ -55,8 +55,8 @@
 // not plain data and harden them (`runtime.ts`), so no file swaps a compute's `get` after `model()`, and every
 // value the SDK hands to module code is hardened (`harden.ts`).
 
-import type { Node, SourceFile } from "typescript/unstable/ast";
-import { NodeFlags, SyntaxKind } from "typescript/unstable/ast";
+import type { Node, SourceFile } from "typescript/ast";
+import { NodeFlags, SyntaxKind } from "typescript/ast";
 import {
   isArrayLiteralExpression,
   isArrowFunction,
@@ -108,7 +108,7 @@ import {
   isVariableDeclaration,
   isVariableDeclarationList,
   isVariableStatement,
-} from "typescript/unstable/ast/is";
+} from "typescript/ast/is";
 
 import { CODES } from "./errors.ts";
 import { isModuleLibrary } from "./libraries.ts";

@@ -20,12 +20,14 @@ use zn_sql::admin::Admin;
 use zn_sql::query::TenantId;
 use zn_testkit::{Budget, measure};
 
-/// A visit with nothing to run: the tick (no schedules; 5 statements in 4 round trips) and the
-/// lease's transaction, whose `BEGIN` with the tenant carries the one lease statement (the burial,
-/// the plain and the effect jobs) in one round trip, then COMMIT (4 in 2; MR-5, 5 in 4 before).
+/// A visit with nothing to run: the tick (no schedules; 5 statements in 2 round trips, #664: its
+/// `BEGIN` with the tick lock and the states, then `COMMIT`; 5 in 4 before) and the lease's
+/// transaction, whose `BEGIN` with the tenant carries the one lease statement (the burial, the plain
+/// and the effect jobs) in one round trip, then COMMIT (4 in 2; MR-5, 5 in 4 before). 9 in 6 before
+/// #664.
 const IDLE: Budget = Budget {
     statements: 9,
-    round_trips: 6,
+    round_trips: 4,
 };
 
 /// What one job adds to a visit: its statements, and its round trips when it runs alone (BEGIN,
@@ -130,17 +132,19 @@ impl Handler for Lockstep {
     }
 }
 
-/// A tick of new schedules: BEGIN with the tenant and the lock wait, the tick lock, the states, the
-/// first firings written, COMMIT.
+/// A tick of new schedules: BEGIN with the tenant and the lock wait, the tick lock and the states in
+/// one round trip; the first firings written and COMMIT in the second (#664; 6 in 5 before).
 const TICK_NEW: Budget = Budget {
     statements: 6,
-    round_trips: 5,
+    round_trips: 2,
 };
 
-/// A tick of due schedules: as [`TICK_NEW`], and the busy kinds and the firings enqueued.
+/// A tick of due schedules: as [`TICK_NEW`], and the firings, their kinds checked for pending jobs in
+/// the same statement, in the second round trip (#664; 8 in 7 before, the busy check a statement of
+/// its own).
 const TICK_DUE: Budget = Budget {
-    statements: 8,
-    round_trips: 7,
+    statements: 7,
+    round_trips: 2,
 };
 
 /// `n` every-minute schedules, each of its own kind (so none is skipped as busy).
@@ -198,15 +202,16 @@ async fn overdue(owner: &Admin, tenant: TenantId) -> common::Result {
 /// claims, performs (no statement) and records it. The same for 1 unit and for 100: claim and record
 /// batch their units, never a statement per unit.
 ///
-/// `test:send`: the visit as [`IDLE`] (9 statements in 6 round trips; the one lease statement
+/// `test:send`: the visit as [`IDLE`] (9 statements in 4 round trips; the one lease statement
 /// leases plain and effect kinds alike), the claim transaction 5 in 4 (BEGIN with the tenant and
 /// the opening, the handler's select and update, COMMIT), the perform none, the record transaction
-/// 5 in 3 (BEGIN, the handler's update, the completion with COMMIT; MR-5, 20 in 16 before).
+/// 5 in 3 (BEGIN, the handler's update, the completion with COMMIT; MR-5, 20 in 16 before; #664,
+/// 19 in 13 before).
 const EFFECT_BUDGETS: &[(&str, Budget)] = &[(
     "test:send",
     Budget {
         statements: 19,
-        round_trips: 13,
+        round_trips: 11,
     },
 )];
 
@@ -220,6 +225,7 @@ async fn a_worker_with_both_kinds_sends_one_lease_statement() -> common::Result 
     let t = database().await?;
     let units = common::effect::Units::new(common::effect::Plan::default());
     let handlers = Handlers::new()
+        .with_effect_keys(common::effect::keyer())
         .with("work", Recorder::new(Act::Succeed))
         .with_effect("test:send", units);
     let worker = Worker::new(t.db().clone(), handlers, vec![], quick())?;
@@ -237,7 +243,9 @@ async fn every_effect_kind_has_a_budget_and_keeps_it_at_one_unit_and_at_a_hundre
     let t = database().await?;
     common::effect::units_table(t.owner_url()).await?;
     let units = common::effect::Units::new(common::effect::Plan::default());
-    let handlers = Handlers::new().with_effect("test:send", units);
+    let handlers = Handlers::new()
+        .with_effect_keys(common::effect::keyer())
+        .with_effect("test:send", units);
     let worker = Worker::new(t.db().clone(), handlers.clone(), vec![], quick())?;
     // Warm the statement caches.
     worker.pass(T1).await?;
@@ -287,5 +295,34 @@ async fn a_failed_job_is_released_in_one_round_trip() -> common::Result {
         round_trips: IDLE.round_trips + PER_FAILED_JOB.round_trips,
     }
     .check("a visit with one failed job", sent)?;
+    Ok(())
+}
+
+/// A handler that asks to wait (`Failure::Later`, #703) costs what a failed job does: its
+/// transaction rolled back, then its release (the wait, guarded by the lease token) in one wave.
+#[tokio::test]
+async fn a_waiting_job_is_released_in_one_round_trip_as_a_failed_one() -> common::Result {
+    let t = database().await?;
+    let wait = Recorder::new(Act::Later(Duration::from_secs(60)));
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", wait),
+        vec![],
+        quick(),
+    )?;
+    // Warm the statement caches with a wait of the same kind; that job is due a minute later, so
+    // the measured pass takes only the new one.
+    add(t.db(), 1).await?;
+    worker.pass(T1).await?;
+    add(t.db(), 1).await?;
+    let (pass, sent) = measure(worker.pass(T1)).await;
+    let outcomes = pass?.outcomes;
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].1, zn_jobs::Outcome::Later);
+    Budget {
+        statements: IDLE.statements + PER_FAILED_JOB.statements,
+        round_trips: IDLE.round_trips + PER_FAILED_JOB.round_trips,
+    }
+    .check("a visit with one waiting job", sent)?;
     Ok(())
 }

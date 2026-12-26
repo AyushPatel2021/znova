@@ -136,7 +136,9 @@ pub struct Config {
     /// in one statement (a wave's `Lock`, `zn_sql::DbConfig::lock_cap`); a write over more rows
     /// hands the work to a job that walks them in pages (docs/decisions.md section 8 "Waves"). A
     /// write set's run of updates or deletes is cut at it too, one locking read and one write per
-    /// cut (`Tx::lock_cap`, docs/decisions.md 2.3 "Writes in runs").
+    /// cut (`Tx::lock_cap`, docs/decisions.md 2.3 "Writes in runs"). A delete's walk locks the rows
+    /// below it first only up to it, and is read unlocked past it (docs/decisions.md 2.2 "Rows
+    /// attached during a walk").
     pub lock_cap: u32,
     /// `ZN_PAGE_MAX` (10,000, 1 to 10,000): most rows or groups of one page, a larger `limit` gets
     /// a full page and `next`; `ZN_RELATED_PAGE_MAX` (1,000, 0 to 10,000): most related rows per list
@@ -147,8 +149,9 @@ pub struct Config {
     /// `ZN_ORDER_TERMS` (32, 1 to 256): most terms of one request's `order`, and `ZN_GROUP_TERMS`
     /// (8, 1 to 256): most `group_by` fields and most `measures` of one group request, both refused
     /// above it (`400 ZN-H412`, docs/decisions.md section 3 "Sort terms"); `ZN_KEYSET_SPLIT_BRANCHES`
-    /// (9, 1 to 61): most branches one continued search page is read as, 1 the nested form
-    /// (docs/decisions.md section 3 "Keyset pages split by runs").
+    /// (9, 1 to 61): most branches one search page is read as, its arms times each arm's keyset
+    /// split, 1 the nested form and no arms (docs/decisions.md section 3 "Keyset pages split by
+    /// runs", section 5 "Indexes for declared paths", *One branch per rule*).
     pub reads: Reads,
     /// `ZN_ACROSS_ROLE`: the `NOLOGIN` role that owns the cross-tenant listing functions, `zn_across`
     /// by default; never the application or control role, and checked at start (`ZN-H497`).
@@ -187,7 +190,8 @@ pub struct Config {
     /// (one more is `ZN-L610`); `ZN_LOGIC_DEADLINE_MS` (10,000, 1 to 3,600,000), the longest a
     /// call takes from submission to answer, queue included (then `ZN-L609`);
     /// `ZN_LOGIC_LOAD_BACKOFF_MS` (30,000, 1 to 3,600,000), the cap of the window a module's
-    /// failed load is the answer for before a call tries it again (1 s, doubling per failure);
+    /// failed load, or a tenant's failed build of its runtime, is the answer for before a call
+    /// tries it again (1 s, doubling per failure);
     /// `ZN_LOGIC_INPUT_BYTES` (33,554,432, 65,536 to 67,108,864; `ZN-L613`), the largest batch a
     /// call may carry, which every load counts while it reads (then `ZN-L612`).
     /// The kept runtimes (docs/decisions.md 2.1 "Runtime cache by memory"): `ZN_LOGIC_MEMORY`
@@ -322,6 +326,47 @@ pub struct Config {
     /// `ZN_JOBS_BURY_PAGE` (1,000, 1 to [`zn_sql::queue::BURY_MAX`] 10,000): the most jobs whose lease
     /// ran out on their last attempt one lease buries; later leases bury the rest.
     pub jobs_bury_page: u32,
+    /// The framework sweep (docs/decisions.md 2.3 "The session sweep"): `ZN_JOBS_KEEP_DONE_H` (168)
+    /// and `ZN_JOBS_KEEP_DEAD_H` (720), hours a `done` or `dead` job is kept and its enqueue
+    /// idempotency key stays taken (24 to 8,760), and `ZN_JOBS_SWEEP_PAGE` (1,000, 100 to 10,000:
+    /// rows one sweep job deletes per part; a full page enqueues a follow-up job).
+    pub jobs_sweep: zn_jobs::SweepConfig,
+    /// `ZN_JOBS_PAYLOAD_BYTES` (65,536, 1,024 to 1,048,576): the largest payload of a job, as compact
+    /// JSON; a larger one is not enqueued (`ZN-J712`).
+    pub jobs_payload_bytes: usize,
+    /// `ZN_BLOCKING_THREADS` (512, 16 to 65,536; [`blocking_threads`]): the most threads of the
+    /// runtime's blocking pool (password hashing, file steps, sandbox builds, name lookups). With a
+    /// filestore, `ZN_FILES_STORE_STEPS` must be at most half of it, so file work stuck on a stalled
+    /// disk never takes the threads the rest needs (docs/decisions.md 7.8 "Limits").
+    pub blocking_threads: usize,
+    /// `ZN_JOBS_UNHANDLED_GRACE_H` (1, 1 to 720 hours): how long a job of a kind the worker has no
+    /// handler for may stay due before a lease buries it (`ZN-J820`, docs/decisions.md 2.3
+    /// "Leases"); longer than two releases with different kinds ever serve side by side.
+    pub jobs_unhandled_grace: Duration,
+    /// Writes per principal (docs/decisions.md 8 "Writes per principal"; [`writes`]):
+    /// `ZN_WRITES_PER_MINUTE` (1,200, 1 to 1,000,000: a user's interactive writes a minute),
+    /// `ZN_WRITE_JOB_PER_MINUTE` (6,000, 101 to 1,000,000 and at least a page's cost: tokens a
+    /// minute of the job pages a principal started), `ZN_WRITE_ROWS_PER_TOKEN` (100, 1 to
+    /// 1,000,000), `ZN_WRITE_PRINCIPALS` (100,000, 4 to 1,000,000: buckets and ledgers held in all),
+    /// `ZN_WRITE_TENANT_STAFF` and `ZN_WRITE_TENANT_PORTAL` (10,000 each, 4 to
+    /// `ZN_WRITE_PRINCIPALS`: buckets of one tenant's users and keys, and of its portal accounts).
+    pub writes: crate::writes::WriteSettings,
+    /// `ZN_CASCADE_INLINE` (10,000, or `ZN_LOCK_CAP` when lower; 1 to `ZN_LOCK_CAP`): the rows a
+    /// delete's walk reads and notes per page (`zn_logic::effects::Effects::deleting`); a walk
+    /// reaching more reads further pages, never fewer rows (docs/decisions.md 2.2).
+    pub cascade_inline: u32,
+    /// `ZN_JOBS_BARREN_MAX_MS` (60,000, 1 to 3,600,000): the longest skip of a listed tenant whose
+    /// visits find nothing the worker runs, doubled from one poll on each such visit
+    /// (docs/decisions.md 2.3 "Leases", #718); longer for one whose due jobs are all of kinds
+    /// outside the worker's own, up to their first burial (#776).
+    pub jobs_barren_max: Duration,
+    /// `ZN_RECOMPUTE_PAGE` (1,000, 1 to 10,000, else `ZN-H508`): the due ids one settle page
+    /// recomputes or checks (`zn_logic::Effects::recompute_page`); more due rows take more pages,
+    /// never a refusal (docs/decisions.md 2.2 "Settle pages").
+    pub recompute_page: u32,
+    /// `ZN_JOBS_RELIST_MAX` (10, 0 to 1,000; 0: none): extra due listings per poll after a full
+    /// page of skipped tenants, up to one wrap of the walk (docs/decisions.md 2.3 "Leases", #733).
+    pub jobs_relist_max: u32,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -359,6 +404,12 @@ pub struct InstallPages {
     /// in a start that migrates, `zn migrate`, `zn tenant create` and `zn maintain`; out of range is
     /// `ZN-S397` (docs/decisions.md section 5 "Concurrent steps wait longer").
     pub concurrent_lock: zn_sql::control::ConcurrentLock,
+    /// `ZN_INSTALL_CASCADE_WAIT_MS` (900,000, 0 to 86,400,000; [`zn_install::CascadeWait`]): how
+    /// long a start that migrates, `zn migrate` or `zn tenant create` waits for delete jobs too big
+    /// for one request before `ZN-M096`; 0 refuses at once; `zn migrate --cascade-wait-ms`
+    /// overrides it; out of range is `ZN-M102` (docs/decisions.md section 5 "The install waits for
+    /// delete jobs").
+    pub cascade_wait: zn_install::CascadeWait,
 }
 
 /// The answer budget of the request pool (docs/decisions.md section 3 "Bytes and memory in
@@ -452,6 +503,15 @@ impl fmt::Debug for Config {
             .field("audit", &self.audit)
             .field("breached_chosen", &self.breached_chosen)
             .field("jobs_bury_page", &self.jobs_bury_page)
+            .field("jobs_sweep", &self.jobs_sweep)
+            .field("jobs_payload_bytes", &self.jobs_payload_bytes)
+            .field("blocking_threads", &self.blocking_threads)
+            .field("jobs_unhandled_grace", &self.jobs_unhandled_grace)
+            .field("writes", &self.writes)
+            .field("cascade_inline", &self.cascade_inline)
+            .field("jobs_barren_max", &self.jobs_barren_max)
+            .field("recompute_page", &self.recompute_page)
+            .field("jobs_relist_max", &self.jobs_relist_max)
             .finish()
     }
 }
@@ -501,27 +561,18 @@ impl Config {
     /// # Errors
     /// `ZN-H430` naming the first bad variable.
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let required = |var: &'static str| {
-            get(var)
-                .filter(|v| !v.trim().is_empty())
-                .ok_or_else(|| err(var, "is required"))
-        };
         let listen = listen_addr(&get)?;
         let (app_role, control_role, across_role, audit_role) = roles(&get)?;
         let log = log_level(&get)?;
         let jobs = jobs_switch(&get)?;
-        let writers = usize_of(number(&get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
-        let scanners = usize_of(number(&get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
+        let (writers, scanners) = db_lanes(&get)?;
         // No scanner: the writers lease ranges alone.
         let leased = writers.min(if scanners == 0 { writers } else { scanners });
         let share = u64::try_from(Waits::share(leased)).unwrap_or(1);
         let millis = |var: &'static str, default: u64| {
             number(&get, var, default, 1, MAX_TIMEOUT_MS).map(Duration::from_millis)
         };
-        let jobs_writers = usize_of(
-            number(&get, "ZN_JOBS_WRITERS", 2, 1, 64)?,
-            "ZN_JOBS_WRITERS",
-        )?;
+        let jobs_writers = jobs_writers(&get)?;
         let reads = read_settings(&get)?;
         let (jobs_effects, jobs_effects_per_tenant) = jobs_effects(&get)?;
         let config = Self {
@@ -553,16 +604,12 @@ impl Config {
             idempotency: idempotency(&get)?,
             across_role,
             listen,
-            database_url: required("ZN_DATABASE_URL")?,
+            database_url: required(&get, "ZN_DATABASE_URL")?,
             admin_database_url: owner_url(&get)?,
-            control_database_url: required("ZN_CONTROL_DATABASE_URL")?,
+            control_database_url: required(&get, "ZN_CONTROL_DATABASE_URL")?,
             app_role,
             control_role,
-            module_path: required("ZN_MODULE_PATH")?
-                .split(':')
-                .filter(|p| !p.trim().is_empty())
-                .map(PathBuf::from)
-                .collect(),
+            module_path: module_paths(&required(&get, "ZN_MODULE_PATH")?),
             // After the required connection settings, so a bare environment names those first.
             auth: auth_settings(&get, &reads)?,
             logic: logic_settings(&get)?,
@@ -600,8 +647,18 @@ impl Config {
             audit: audit_settings(&get)?,
             breached_chosen: get("ZN_BREACHED_FILE").is_some(),
             jobs_bury_page: jobs_bury_page(&get)?,
+            jobs_sweep: jobs_sweep(&get)?,
+            jobs_payload_bytes: jobs_payload_bytes(&get)?,
+            blocking_threads: blocking_threads(&get)?,
+            jobs_unhandled_grace: jobs_unhandled_grace(&get)?,
+            writes: writes(&get, lock_cap(&get)?)?,
+            cascade_inline: cascade_inline(&get, lock_cap(&get)?)?,
+            jobs_barren_max: jobs_barren_max(&get)?,
+            recompute_page: recompute_page(&get)?,
+            jobs_relist_max: jobs_relist_max(&get)?,
         };
-        config.relax_fits().map(|()| config)
+        config.relax_fits()?;
+        config.blocking_fits().map(|()| config)
     }
 
     /// The request pool these settings describe (`DbConfig::requests` with the `ZN_DB_*` values).
@@ -667,6 +724,7 @@ impl Config {
             partitions_ahead: self.partitions_ahead,
             partition_statement: self.partition_statement,
             relax_wait: self.relaxed.wait,
+            cascade_wait: self.install.cascade_wait,
             ..zn_install::Options::default()
         }
     }
@@ -932,6 +990,7 @@ fn auth_settings(
         .map_err(|_| err("ZN_AUTH_TOUCH_PERCENT", "too large"))?;
     let unknown = unknown_tokens(get, &d)?;
     let breached = breached_list(get, &d)?;
+    let (password_sets_per_actor, password_set_actors) = password_sets(get, &d)?;
     Ok(AuthConfig {
         principal_cache_bytes: bytes,
         principal_cache_tenant_bytes: tenant_bytes,
@@ -954,6 +1013,8 @@ fn auth_settings(
         // A password change's audit record (docs/decisions.md 7.7), as every other writer's.
         audit_body: zn_sql::audit::BodyLimit::from_vars(get)
             .map_err(|e| err(zn_sql::audit::BodyLimit::VAR, e.to_string()))?,
+        password_sets_per_actor,
+        password_set_actors,
         ..d
     })
 }
@@ -1217,9 +1278,9 @@ fn log_level(get: &impl Fn(&str) -> Option<String>) -> Result<String, ConfigErro
 }
 
 /// `ZN_INSTALL_PAGE_ROWS`, `ZN_INSTALL_PAGE_LOCK_MS`, `ZN_INSTALL_COMPUTE_MS`,
-/// `ZN_INSTALL_PAGE_BUDGET_MS`, `ZN_MIGRATION_LOCK_WAIT_MS` and `ZN_INSTALL_CONCURRENT_LOCK_MS`
-/// ([`InstallPages`]); their `ZN-M110`, `ZN-M112`, `ZN-M131`, `ZN-M145`, `ZN-S396` and `ZN-S397`
-/// inside `ZN-H430`. The page budget follows `ZN_DB_LOCK_TIMEOUT_MS` when unset. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
+/// `ZN_INSTALL_PAGE_BUDGET_MS`, `ZN_MIGRATION_LOCK_WAIT_MS`, `ZN_INSTALL_CONCURRENT_LOCK_MS` and
+/// `ZN_INSTALL_CASCADE_WAIT_MS` ([`InstallPages`]); their `ZN-M110`, `ZN-M112`, `ZN-M131`,
+/// `ZN-M145`, `ZN-S396`, `ZN-S397` and `ZN-M102` inside `ZN-H430`. The page budget follows `ZN_DB_LOCK_TIMEOUT_MS` when unset. The page lock wait must stay below `ZN_DB_LOCK_TIMEOUT_MS`, read
 /// here as the request writers read it.
 fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, ConfigError> {
     use zn_install::{ComputeDeadline, PageBudget, PageLock, PageRows};
@@ -1233,6 +1294,8 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
         .map_err(|e| err(zn_sql::control::LockWait::VAR, e.to_string()))?;
     let concurrent_lock = zn_sql::control::ConcurrentLock::from_vars(get)
         .map_err(|e| err(zn_sql::control::ConcurrentLock::VAR, e.to_string()))?;
+    let cascade_wait = zn_install::CascadeWait::from_vars(get)
+        .map_err(|e| err(zn_install::CascadeWait::VAR, e.to_string()))?;
     let Some(text) = get(PageLock::VAR) else {
         let lock = PageLock::under(Duration::from_millis(write_lock));
         return Ok(InstallPages {
@@ -1242,6 +1305,7 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
             budget,
             lock_wait,
             concurrent_lock,
+            cascade_wait,
         });
     };
     let lock = PageLock::parse(&text).map_err(|e| err(PageLock::VAR, e.to_string()))?;
@@ -1258,6 +1322,7 @@ fn install_pages(get: &impl Fn(&str) -> Option<String>) -> Result<InstallPages, 
         budget,
         lock_wait,
         concurrent_lock,
+        cascade_wait,
     })
 }
 
@@ -1971,6 +2036,29 @@ impl Config {
             ),
         ))
     }
+
+    /// `ZN-H430` naming `ZN_BLOCKING_THREADS` when a filestore's file steps could take more than
+    /// half the blocking pool. Every blocking file step, an upload's spool writes and sniff included,
+    /// holds one of these permits while it has a thread, and steps stuck on a stalled disk keep
+    /// theirs, so the steps alone bound the threads file work can hold; an upload slot holds none
+    /// between its steps, so uploads do not count.
+    fn blocking_fits(&self) -> Result<(), ConfigError> {
+        if self.files.store.is_none() {
+            return Ok(());
+        }
+        let files = u64::from(self.files.store_steps);
+        let threads = u64::try_from(self.blocking_threads).unwrap_or(u64::MAX);
+        if files.saturating_mul(2) <= threads {
+            return Ok(());
+        }
+        Err(err(
+            "ZN_BLOCKING_THREADS",
+            format!(
+                "{threads} is below twice ZN_FILES_STORE_STEPS ({files}): file work must never hold \
+                 more than half the blocking pool"
+            ),
+        ))
+    }
 }
 
 /// `ZN_RELAX_WAIT_MS` (1,000 to 3,600,000, 30,000 when unset, else `ZN-H536`) and
@@ -2132,7 +2220,7 @@ fn files(get: &impl Fn(&str) -> Option<String>) -> Result<zn_files::Settings, Co
 /// The audit log's limits (docs/decisions.md 7.7 "Limits", rule 18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AuditSettings {
-    /// `ZN_AUDIT_BODY_BYTES` (16,384, 1,024 to 1,048,576, else `ZN-A560`): the largest audit record
+    /// `ZN_AUDIT_BODY_BYTES` (131,072, 1,024 to 1,048,576, else `ZN-A560`): the largest audit record
     /// an admin action may write; a larger one refuses the action, never truncated.
     pub body: zn_sql::audit::BodyLimit,
     /// `ZN_AUDIT_VERIFY_PAGE` (10,000, 100 to 100,000, else `ZN-A566`): how many records one
@@ -2211,6 +2299,274 @@ fn jobs_bury_page(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigEr
         max,
     )?;
     u32::try_from(n).map_err(|_| err("ZN_JOBS_BURY_PAGE", "too large"))
+}
+
+/// `ZN_JOBS_KEEP_DONE_H` and `ZN_JOBS_KEEP_DEAD_H` (hours, [`zn_jobs::MIN_KEEP`] to
+/// [`zn_jobs::MAX_KEEP`], a week and thirty days by default) and
+/// `ZN_JOBS_SWEEP_PAGE` ([`zn_jobs::MIN_SWEEP_PAGE`] to [`zn_jobs::MAX_SWEEP_PAGE`],
+/// [`zn_jobs::SWEEP_PAGE`] by default).
+fn jobs_sweep(get: &impl Fn(&str) -> Option<String>) -> Result<zn_jobs::SweepConfig, ConfigError> {
+    let hours = |d: Duration| d.as_secs() / 3600;
+    let keep = |var: &'static str, default: Duration| {
+        number(
+            get,
+            var,
+            hours(default),
+            hours(zn_jobs::MIN_KEEP),
+            hours(zn_jobs::MAX_KEEP),
+        )
+        .map(|h| Duration::from_secs(h * 3600))
+    };
+    let page = number(
+        get,
+        "ZN_JOBS_SWEEP_PAGE",
+        u64::from(zn_jobs::SWEEP_PAGE),
+        u64::from(zn_jobs::MIN_SWEEP_PAGE),
+        u64::from(zn_jobs::MAX_SWEEP_PAGE),
+    )?;
+    Ok(zn_jobs::SweepConfig {
+        keep_done: keep("ZN_JOBS_KEEP_DONE_H", zn_jobs::KEEP_DONE)?,
+        keep_dead: keep("ZN_JOBS_KEEP_DEAD_H", zn_jobs::KEEP_DEAD)?,
+        page: u32::try_from(page).map_err(|_| err("ZN_JOBS_SWEEP_PAGE", "too large"))?,
+    })
+}
+
+/// `ZN_JOBS_WRITERS`: 1 to 64, 2 by default.
+fn jobs_writers(get: &impl Fn(&str) -> Option<String>) -> Result<usize, ConfigError> {
+    let n = number(get, "ZN_JOBS_WRITERS", 2, 1, 64)?;
+    usize_of(n, "ZN_JOBS_WRITERS")
+}
+
+/// `ZN_JOBS_PAYLOAD_BYTES`: [`zn_jobs::MIN_PAYLOAD_BYTES`] to [`zn_jobs::MAX_PAYLOAD_BYTES`],
+/// [`zn_jobs::PAYLOAD_BYTES`] by default.
+fn jobs_payload_bytes(get: &impl Fn(&str) -> Option<String>) -> Result<usize, ConfigError> {
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let n = number(
+        get,
+        "ZN_JOBS_PAYLOAD_BYTES",
+        wide(zn_jobs::PAYLOAD_BYTES),
+        wide(zn_jobs::MIN_PAYLOAD_BYTES),
+        wide(zn_jobs::MAX_PAYLOAD_BYTES),
+    )?;
+    usize::try_from(n).map_err(|_| err("ZN_JOBS_PAYLOAD_BYTES", "too large"))
+}
+
+/// `ZN_AUTH_PASSWORD_SETS_PER_MINUTE` (30, 1 to 60,000: password sets per signed-in user, refilled
+/// over a minute) and `ZN_AUTH_PASSWORD_SET_ACTORS` (10,000, 4 to 1,000,000: users with a bucket;
+/// docs/decisions.md 7.9 "Password sets per user").
+fn password_sets(
+    get: &impl Fn(&str) -> Option<String>,
+    d: &AuthConfig,
+) -> Result<(zn_auth::Rate, usize), ConfigError> {
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let per_minute = u32::try_from(number(
+        get,
+        "ZN_AUTH_PASSWORD_SETS_PER_MINUTE",
+        u64::from(d.password_sets_per_actor.burst),
+        1,
+        60_000,
+    )?)
+    .map_err(|_| err("ZN_AUTH_PASSWORD_SETS_PER_MINUTE", "too large"))?;
+    let actors = usize_of(
+        number(
+            get,
+            "ZN_AUTH_PASSWORD_SET_ACTORS",
+            wide(d.password_set_actors),
+            4,
+            1_000_000,
+        )?,
+        "ZN_AUTH_PASSWORD_SET_ACTORS",
+    )?;
+    let rate = zn_auth::Rate {
+        burst: per_minute,
+        per: Duration::from_mins(1),
+    };
+    Ok((rate, actors))
+}
+
+/// `ZN_BLOCKING_THREADS`: 16 to 65,536, 512 by default (the runtime's own default). Both binaries
+/// read it before they build their runtime.
+///
+/// # Errors
+/// `ZN-H430` naming the variable when it is out of range.
+pub fn blocking_threads(get: &impl Fn(&str) -> Option<String>) -> Result<usize, ConfigError> {
+    usize_of(
+        number(get, "ZN_BLOCKING_THREADS", 512, 16, 65_536)?,
+        "ZN_BLOCKING_THREADS",
+    )
+}
+
+/// The folders of `ZN_MODULE_PATH`, `:`-separated, empty parts left out.
+fn module_paths(value: &str) -> Vec<PathBuf> {
+    value
+        .split(':')
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// `ZN_JOBS_UNHANDLED_GRACE_H`: 1 to [`zn_jobs::MAX_UNHANDLED_GRACE`] hours,
+/// [`zn_jobs::UNHANDLED_GRACE`] by default (#598).
+fn jobs_unhandled_grace(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    let hours = |d: Duration| d.as_secs() / 3600;
+    number(
+        get,
+        "ZN_JOBS_UNHANDLED_GRACE_H",
+        hours(zn_jobs::UNHANDLED_GRACE),
+        1,
+        hours(zn_jobs::MAX_UNHANDLED_GRACE),
+    )
+    .map(|h| Duration::from_secs(h * 3600))
+}
+
+// ── Writes per principal | docs/decisions.md 8 "Writes per principal" ──
+
+/// The `ZN_WRITE*` settings, a job page's cost (`ZN_LOCK_CAP` rows) within the job lane's burst.
+fn writes(
+    get: &impl Fn(&str) -> Option<String>,
+    lock_cap: u32,
+) -> Result<crate::writes::WriteSettings, ConfigError> {
+    let d = crate::writes::WriteSettings::default();
+    let small = |var: &'static str, n: u64| u32::try_from(n).map_err(|_| err(var, "too large"));
+    let count = |var: &'static str, n: u64| usize::try_from(n).map_err(|_| err(var, "too large"));
+    let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let per_minute = number(
+        get,
+        "ZN_WRITES_PER_MINUTE",
+        u64::from(d.allowance.per_minute),
+        1,
+        1_000_000,
+    )?;
+    let job_per_minute = number(
+        get,
+        "ZN_WRITE_JOB_PER_MINUTE",
+        u64::from(d.allowance.job_per_minute),
+        101,
+        1_000_000,
+    )?;
+    let rows_per_unit = number(
+        get,
+        "ZN_WRITE_ROWS_PER_TOKEN",
+        u64::from(d.rows_per_unit),
+        1,
+        1_000_000,
+    )?;
+    let principals = number(
+        get,
+        "ZN_WRITE_PRINCIPALS",
+        wide(d.allowance.principals),
+        4,
+        1_000_000,
+    )?;
+    let staff = number(
+        get,
+        "ZN_WRITE_TENANT_STAFF",
+        wide(d.allowance.tenant_staff).min(principals),
+        4,
+        principals,
+    )?;
+    let portal = number(
+        get,
+        "ZN_WRITE_TENANT_PORTAL",
+        wide(d.allowance.tenant_portal).min(principals),
+        4,
+        principals,
+    )?;
+    let settings = crate::writes::WriteSettings {
+        allowance: zn_auth::allowance::AllowanceSettings {
+            per_minute: small("ZN_WRITES_PER_MINUTE", per_minute)?,
+            job_per_minute: small("ZN_WRITE_JOB_PER_MINUTE", job_per_minute)?,
+            principals: count("ZN_WRITE_PRINCIPALS", principals)?,
+            tenant_staff: count("ZN_WRITE_TENANT_STAFF", staff)?,
+            tenant_portal: count("ZN_WRITE_TENANT_PORTAL", portal)?,
+        },
+        rows_per_unit: small("ZN_WRITE_ROWS_PER_TOKEN", rows_per_unit)?,
+        lock_cap,
+    };
+    // A page that could never be admitted would wait for ever.
+    if settings.page_cost() > settings.allowance.job_per_minute {
+        return Err(err(
+            "ZN_WRITE_JOB_PER_MINUTE",
+            format!(
+                "below a job page's cost of {} tokens (one, and ZN_LOCK_CAP rows at \
+                 ZN_WRITE_ROWS_PER_TOKEN)",
+                settings.page_cost()
+            ),
+        ));
+    }
+    Ok(settings)
+}
+
+/// `ZN_CASCADE_INLINE`: 1 to `lock_cap` (`ZN_LOCK_CAP`) rows a delete's walk reads per page,
+/// [`zn_logic::effects::REACH_PAGE`] by default, or `lock_cap` when that is lower.
+fn cascade_inline(
+    get: &impl Fn(&str) -> Option<String>,
+    lock_cap: u32,
+) -> Result<u32, ConfigError> {
+    let most = u64::from(lock_cap);
+    let default = u64::from(zn_logic::effects::REACH_PAGE).min(most);
+    let n = number(get, "ZN_CASCADE_INLINE", default, 1, most)?;
+    u32::try_from(n).map_err(|_| err("ZN_CASCADE_INLINE", "too large"))
+}
+
+// ── the longest skip of a barren tenant | jobs back-off (#718) ──
+
+/// `ZN_JOBS_BARREN_MAX_MS`: 1 to [`zn_jobs::MAX_BARREN_SKIP`] in milliseconds,
+/// [`zn_jobs::BARREN_SKIP`] by default.
+fn jobs_barren_max(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    number(
+        get,
+        "ZN_JOBS_BARREN_MAX_MS",
+        millis(zn_jobs::BARREN_SKIP),
+        1,
+        millis(zn_jobs::MAX_BARREN_SKIP),
+    )
+    .map(Duration::from_millis)
+}
+
+// ── settle pages | docs/decisions.md 2.2 "Settle pages" ──
+
+/// `ZN_RECOMPUTE_PAGE`: 1 to 10,000 due ids per settle page, [`zn_logic::effects::RECOMPUTE_PAGE`]
+/// when unset, else `ZN-H508`.
+fn recompute_page(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    let default = u64::from(zn_logic::effects::RECOMPUTE_PAGE);
+    number(get, "ZN_RECOMPUTE_PAGE", default, 1, 10_000)
+        .and_then(|n| u32::try_from(n).map_err(|_| err("ZN_RECOMPUTE_PAGE", "too large")))
+        .map_err(|e| err(e.var, format!("ZN-H508: {}", e.reason)))
+}
+
+/// `ZN_DB_WRITERS` (1 to 256, 4 when unset) and then `ZN_DB_SCANNERS` (0 to 256, 4 when unset).
+fn db_lanes(get: &impl Fn(&str) -> Option<String>) -> Result<(usize, usize), ConfigError> {
+    let writers = usize_of(number(get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
+    let scanners = usize_of(number(get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
+    Ok((writers, scanners))
+}
+
+// ── a page of skipped tenants lists again at once | relist (#733) ──
+
+/// `ZN_JOBS_RELIST_MAX`: 0 to [`zn_jobs::MAX_RELIST`] extra due listings per poll,
+/// [`zn_jobs::RELIST_MAX`] by default.
+fn jobs_relist_max(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    let n = number(
+        get,
+        "ZN_JOBS_RELIST_MAX",
+        u64::from(zn_jobs::RELIST_MAX),
+        0,
+        u64::from(zn_jobs::MAX_RELIST),
+    )?;
+    u32::try_from(n).map_err(|_| err("ZN_JOBS_RELIST_MAX", "too large"))
+}
+
+/// The value of the required setting `var`: `ZN-H430` when unset or blank (moved out of
+/// `Config::from_vars` to keep it short).
+fn required(
+    get: &impl Fn(&str) -> Option<String>,
+    var: &'static str,
+) -> Result<String, ConfigError> {
+    get(var)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| err(var, "is required"))
 }
 
 #[cfg(test)]
@@ -2630,9 +2986,17 @@ mod tests {
         assert_eq!(caps(&[]), Ok((10_000, 10_000, 10_000)));
         assert_eq!(MAX_LOCK_CAP_SETTING, u64::from(zn_sql::db::MAX_LOCK_CAP));
         assert_eq!(caps(&[("ZN_LOCK_CAP", "1")]), Ok((1, 1, 1)));
+        // A job page of a million rows needs a job lane that holds its cost (`ZN_WRITE*`).
         assert_eq!(
-            caps(&[("ZN_LOCK_CAP", "1000000")]),
+            caps(&[
+                ("ZN_LOCK_CAP", "1000000"),
+                ("ZN_WRITE_JOB_PER_MINUTE", "1000000")
+            ]),
             Ok((1_000_000, 1_000_000, 1_000_000))
+        );
+        assert!(
+            caps(&[("ZN_LOCK_CAP", "1000000")])
+                .is_err_and(|e| e.contains("ZN_WRITE_JOB_PER_MINUTE"))
         );
         for refused in ["0", "1000001", "many"] {
             let got = caps(&[("ZN_LOCK_CAP", refused)]);
@@ -3767,6 +4131,7 @@ mod tests {
             ("ZN_MIGRATION_LOCK_WAIT_MS", "4000"),
             ("ZN_INSTALL_CONCURRENT_LOCK_MS", "120000"),
             ("ZN_DB_LOCK_TIMEOUT_MS", "1500"),
+            ("ZN_INSTALL_CASCADE_WAIT_MS", "0"),
         ])
         .map(|c| c.install_options())
         .map_err(|e| e.to_string());
@@ -3781,6 +4146,7 @@ mod tests {
                 concurrent_lock: zn_sql::control::ConcurrentLock::new(120_000)
                     .map_err(|e| zn_install::InstallError::Record(e.to_string()))?,
                 writers_lock: Duration::from_millis(1500),
+                cascade_wait: zn_install::CascadeWait::new(0)?,
                 ..zn_install::Options::default()
             })
         })()
@@ -4800,6 +5166,369 @@ mod tests {
                 refused
                     .as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_BURY_PAGE")),
+                "{value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sweep_settings_are_checked_at_their_limits() {
+        let sweep = |vars: &[(&str, &str)]| with(vars).map(|c| c.jobs_sweep);
+        assert_eq!(sweep(&[]), Ok(zn_jobs::SweepConfig::default()));
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        for var in ["ZN_JOBS_KEEP_DONE_H", "ZN_JOBS_KEEP_DEAD_H"] {
+            let keep = |v: &str| {
+                sweep(&[(var, v)]).map(|c| {
+                    if var == "ZN_JOBS_KEEP_DONE_H" {
+                        c.keep_done
+                    } else {
+                        c.keep_dead
+                    }
+                })
+            };
+            assert_eq!(keep("24"), Ok(hours(24)), "{var}");
+            assert_eq!(keep("8760"), Ok(hours(8760)), "{var}");
+            for value in ["23", "0", "8761", "1.5"] {
+                let refused = keep(value).map_err(|e| e.to_string());
+                assert!(
+                    refused
+                        .as_ref()
+                        .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                    "{var}={value}: {refused:?}"
+                );
+            }
+        }
+        let page = |v: &str| sweep(&[("ZN_JOBS_SWEEP_PAGE", v)]).map(|c| c.page);
+        assert_eq!(page("100"), Ok(100));
+        assert_eq!(page("10000"), Ok(10_000));
+        for value in ["99", "10001"] {
+            let refused = page(value).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_SWEEP_PAGE")),
+                "{value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_job_payload_limit_is_a_setting_checked_at_its_limits() {
+        let max = |v: &str| with(&[("ZN_JOBS_PAYLOAD_BYTES", v)]).map(|c| c.jobs_payload_bytes);
+        assert_eq!(with(&[]).map(|c| c.jobs_payload_bytes), Ok(65_536));
+        assert_eq!(max("1024"), Ok(1_024));
+        assert_eq!(max("1048576"), Ok(1_048_576));
+        for value in ["1023", "1048577"] {
+            let refused = max(value).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_PAYLOAD_BYTES")),
+                "{value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_blocking_pool_is_a_setting_and_file_work_holds_at_most_half_of_it() {
+        let threads = |pairs: &[(&str, &str)]| with(pairs).map(|c| c.blocking_threads);
+        assert_eq!(threads(&[]), Ok(512));
+        assert_eq!(threads(&[("ZN_BLOCKING_THREADS", "16")]), Ok(16));
+        assert_eq!(threads(&[("ZN_BLOCKING_THREADS", "65536")]), Ok(65_536));
+        for value in ["15", "65537", "x"] {
+            let refused = threads(&[("ZN_BLOCKING_THREADS", value)]).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_BLOCKING_THREADS")),
+                "{value}: {refused:?}"
+            );
+        }
+        // With a filestore, the steps at most half: the default 64 needs 128, whatever the uploads.
+        let store = [
+            ("ZN_FILES_STORE", "local"),
+            ("ZN_FILES_DIR", "/srv/files"),
+            ("ZN_FILES_SPOOL_DIR", "/srv/spool"),
+        ];
+        let with_store = |n: &str| {
+            let mut pairs = store.to_vec();
+            pairs.push(("ZN_BLOCKING_THREADS", n));
+            threads(&pairs).map_err(|e| e.to_string())
+        };
+        assert_eq!(with_store("128"), Ok(128), "at the limit");
+        let past = with_store("127");
+        assert!(
+            past.as_ref().is_err_and(|e| e
+                .starts_with("ZN-H430: ZN_BLOCKING_THREADS: 127 is below twice")
+                && e.contains("(64)")),
+            "{past:?}"
+        );
+        // Fewer steps fit a smaller pool; without a store any pool fits.
+        let mut fewer = store.to_vec();
+        fewer.extend([
+            ("ZN_FILES_STORE_STEPS", "8"),
+            ("ZN_FILES_UPLOADS", "4096"),
+            ("ZN_BLOCKING_THREADS", "16"),
+        ]);
+        assert_eq!(threads(&fewer), Ok(16));
+        assert_eq!(threads(&[("ZN_BLOCKING_THREADS", "16")]), Ok(16));
+        assert_eq!(blocking_threads(&|_: &str| None), Ok(512));
+    }
+
+    #[test]
+    fn the_password_sets_per_user_are_settings_checked_at_their_limits() {
+        let sets = |pairs: &[(&str, &str)]| {
+            with(pairs).map(|c| {
+                let a = &c.auth;
+                (a.password_sets_per_actor.burst, a.password_set_actors)
+            })
+        };
+        assert_eq!(sets(&[]), Ok((30, 10_000)));
+        assert_eq!(
+            with(&[]).map(|c| c.auth.password_sets_per_actor.per),
+            Ok(Duration::from_mins(1))
+        );
+        let per = "ZN_AUTH_PASSWORD_SETS_PER_MINUTE";
+        let actors = "ZN_AUTH_PASSWORD_SET_ACTORS";
+        assert_eq!(sets(&[(per, "1")]), Ok((1, 10_000)));
+        assert_eq!(sets(&[(per, "60000")]), Ok((60_000, 10_000)));
+        assert_eq!(sets(&[(actors, "4")]), Ok((30, 4)));
+        assert_eq!(sets(&[(actors, "1000000")]), Ok((30, 1_000_000)));
+        for (var, value) in [
+            (per, "0"),
+            (per, "60001"),
+            (actors, "3"),
+            (actors, "1000001"),
+        ] {
+            let refused = sets(&[(var, value)]).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_unhandled_grace_is_a_setting_checked_at_its_limits() {
+        let grace =
+            |v: &str| with(&[("ZN_JOBS_UNHANDLED_GRACE_H", v)]).map(|c| c.jobs_unhandled_grace);
+        assert_eq!(
+            with(&[]).map(|c| c.jobs_unhandled_grace),
+            Ok(zn_jobs::UNHANDLED_GRACE)
+        );
+        assert_eq!(grace("1"), Ok(Duration::from_hours(1)));
+        assert_eq!(grace("720"), Ok(zn_jobs::MAX_UNHANDLED_GRACE));
+        for value in ["0", "721", "1.5"] {
+            let refused = grace(value).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_UNHANDLED_GRACE_H")),
+                "{value}: {refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_write_allowances_are_settings_checked_at_their_limits() {
+        let writes = |pairs: &[(&str, &str)]| with(pairs).map(|c| c.writes);
+        assert_eq!(writes(&[]), Ok(crate::writes::WriteSettings::default()));
+        let edge = writes(&[
+            ("ZN_WRITES_PER_MINUTE", "1"),
+            ("ZN_WRITE_JOB_PER_MINUTE", "101"),
+            ("ZN_WRITE_ROWS_PER_TOKEN", "100"),
+            ("ZN_WRITE_PRINCIPALS", "4"),
+            ("ZN_WRITE_TENANT_STAFF", "4"),
+            ("ZN_WRITE_TENANT_PORTAL", "4"),
+        ]);
+        assert_eq!(
+            edge.map(|w| (w.allowance, w.rows_per_unit, w.page_cost())),
+            Ok((
+                zn_auth::allowance::AllowanceSettings {
+                    per_minute: 1,
+                    job_per_minute: 101,
+                    principals: 4,
+                    tenant_staff: 4,
+                    tenant_portal: 4,
+                },
+                100,
+                101
+            ))
+        );
+        let top = writes(&[
+            ("ZN_WRITES_PER_MINUTE", "1000000"),
+            ("ZN_WRITE_JOB_PER_MINUTE", "1000000"),
+            ("ZN_WRITE_ROWS_PER_TOKEN", "1000000"),
+            ("ZN_WRITE_PRINCIPALS", "1000000"),
+            ("ZN_WRITE_TENANT_STAFF", "1000000"),
+            ("ZN_WRITE_TENANT_PORTAL", "1000000"),
+        ]);
+        assert!(top.is_ok(), "{top:?}");
+        // A smaller bound lowers the caps' defaults to it.
+        assert_eq!(
+            writes(&[("ZN_WRITE_PRINCIPALS", "50")]).map(|w| w.allowance.tenant_staff),
+            Ok(50)
+        );
+        for (var, value) in [
+            ("ZN_WRITES_PER_MINUTE", "0"),
+            ("ZN_WRITES_PER_MINUTE", "1000001"),
+            ("ZN_WRITE_JOB_PER_MINUTE", "100"),
+            ("ZN_WRITE_JOB_PER_MINUTE", "1000001"),
+            ("ZN_WRITE_ROWS_PER_TOKEN", "0"),
+            ("ZN_WRITE_ROWS_PER_TOKEN", "1000001"),
+            ("ZN_WRITE_PRINCIPALS", "3"),
+            ("ZN_WRITE_PRINCIPALS", "1000001"),
+            ("ZN_WRITE_TENANT_STAFF", "3"),
+            ("ZN_WRITE_TENANT_STAFF", "100001"),
+            ("ZN_WRITE_TENANT_PORTAL", "3"),
+            ("ZN_WRITE_TENANT_PORTAL", "100001"),
+        ] {
+            let refused = writes(&[(var, value)]).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with(&format!("ZN-H430: {var}"))),
+                "{var}={value}: {refused:?}"
+            );
+        }
+        // A job page's cost above the job lane's burst could never run: refused.
+        let refused = writes(&[
+            ("ZN_WRITE_ROWS_PER_TOKEN", "1"),
+            ("ZN_WRITE_JOB_PER_MINUTE", "10000"),
+        ])
+        .map_err(|e| e.to_string());
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.starts_with("ZN-H430: ZN_WRITE_JOB_PER_MINUTE")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn the_delete_walk_page_is_a_setting_within_the_lock_cap() {
+        let page = |vars: &[(&'static str, &'static str)]| {
+            with(vars)
+                .map(|c| c.cascade_inline)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(page(&[]), Ok(zn_logic::effects::REACH_PAGE));
+        assert_eq!(page(&[("ZN_CASCADE_INLINE", "1")]), Ok(1));
+        assert_eq!(page(&[("ZN_CASCADE_INLINE", "10000")]), Ok(10_000));
+        // Up to the lock cap, which bounds it, and its default follows a lower cap.
+        assert_eq!(
+            page(&[("ZN_LOCK_CAP", "20000"), ("ZN_CASCADE_INLINE", "20000")]),
+            Ok(20_000)
+        );
+        assert_eq!(page(&[("ZN_LOCK_CAP", "500")]), Ok(500));
+        for (vars, refused) in [
+            (&[("ZN_CASCADE_INLINE", "0")][..], "0"),
+            (&[("ZN_CASCADE_INLINE", "10001")][..], "10001"),
+            (
+                &[("ZN_LOCK_CAP", "500"), ("ZN_CASCADE_INLINE", "501")][..],
+                "501",
+            ),
+            (&[("ZN_CASCADE_INLINE", "many")][..], "many"),
+        ] {
+            let got = page(vars);
+            assert!(
+                got.as_ref().is_err_and(|e| e.contains("ZN_CASCADE_INLINE")),
+                "{refused}: {got:?}"
+            );
+        }
+    }
+
+    // ── the longest skip of a barren tenant | jobs back-off (#718) ──
+
+    #[test]
+    fn the_longest_barren_skip_is_a_setting_checked_at_its_limits() {
+        let max = |v: &str| with(&[("ZN_JOBS_BARREN_MAX_MS", v)]).map(|c| c.jobs_barren_max);
+        assert_eq!(
+            with(&[]).map(|c| c.jobs_barren_max),
+            Ok(zn_jobs::BARREN_SKIP)
+        );
+        assert_eq!(max("1"), Ok(Duration::from_millis(1)));
+        assert_eq!(max("3600000"), Ok(zn_jobs::MAX_BARREN_SKIP));
+        for value in ["0", "3600001", "1.5"] {
+            let refused = max(value).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_BARREN_MAX_MS")),
+                "{value}: {refused:?}"
+            );
+        }
+    }
+
+    // ── settle pages | docs/decisions.md 2.2 "Settle pages" ──
+
+    #[test]
+    fn recompute_page_setting_limits() {
+        let page = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.recompute_page)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(page(&[]), Ok(1_000));
+        assert_eq!(page(&[("ZN_RECOMPUTE_PAGE", "1")]), Ok(1));
+        assert_eq!(page(&[("ZN_RECOMPUTE_PAGE", "10000")]), Ok(10_000));
+        for bad in ["0", "10001", "x", "-1", "1.5"] {
+            let got = page(&[("ZN_RECOMPUTE_PAGE", bad)]);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_RECOMPUTE_PAGE: ZN-H508")),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_cascade_wait_is_read_and_bounded() {
+        let ms = |pairs: &[(&str, &str)]| {
+            with(pairs)
+                .map(|c| c.install.cascade_wait.get().as_millis())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(ms(&[]), Ok(900_000), "the default");
+        assert_eq!(
+            ms(&[("ZN_INSTALL_CASCADE_WAIT_MS", "0")]),
+            Ok(0),
+            "refuse at once"
+        );
+        assert_eq!(
+            ms(&[("ZN_INSTALL_CASCADE_WAIT_MS", "86400000")]),
+            Ok(86_400_000)
+        );
+        for bad in ["86400001", "-1", "x", "15m"] {
+            let got = ms(&[("ZN_INSTALL_CASCADE_WAIT_MS", bad)]);
+            assert!(
+                got.as_ref().is_err_and(|e| {
+                    e.starts_with("ZN-H430: ZN_INSTALL_CASCADE_WAIT_MS: ZN-M102")
+                }),
+                "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    // ── a page of skipped tenants lists again at once | relist (#733) ──
+
+    #[test]
+    fn the_relist_cap_is_a_setting_checked_at_its_limits() {
+        let max = |v: &str| with(&[("ZN_JOBS_RELIST_MAX", v)]).map(|c| c.jobs_relist_max);
+        assert_eq!(
+            with(&[]).map(|c| c.jobs_relist_max),
+            Ok(zn_jobs::RELIST_MAX)
+        );
+        assert_eq!(max("0"), Ok(0));
+        assert_eq!(max("1000"), Ok(zn_jobs::MAX_RELIST));
+        for value in ["1001", "-1", "1.5"] {
+            let refused = max(value).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_RELIST_MAX")),
                 "{value}: {refused:?}"
             );
         }

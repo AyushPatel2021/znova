@@ -92,13 +92,10 @@ pub fn error_response(e: &AuthError) -> Response {
     }
     let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = json_response(status, &Value::Object(body));
-    if let AuthError::TooManyAttempts { retry_after } | AuthError::TooManyLookups { retry_after } =
-        e
-    {
-        let secs = retry_after.as_secs().max(1);
+    if let Some(retry_after) = e.retry_after() {
         response
             .headers_mut()
-            .insert(RETRY_AFTER, HeaderValue::from(secs));
+            .insert(RETRY_AFTER, HeaderValue::from(retry_after.as_secs()));
     }
     // A database limit that bit (every connection busy, a statement or lock wait past its bound)
     // says when to retry like every other channel (`DbError::retry_after`, decisions 8).
@@ -263,9 +260,18 @@ async fn login<S: PrincipalSource>(State(auth): State<Auth<S>>, req: Request) ->
         let previous = session_cookie(req.headers()).map(str::to_owned);
         let (login, password) = credentials(&read_body(req).await?)?;
         let signed_in = auth.login(tenant, &login, &password, ip).await?;
-        // A new sign-in replaces the browser's previous session instead of leaving it alive.
-        if let Some(previous) = previous {
-            auth.logout(tenant, &previous).await?;
+        // A new sign-in replaces the browser's previous session instead of leaving it alive. Best
+        // effort: the new session is already committed, so a failure here never fails the sign-in
+        // (that would leave the new session unused and the browser without its cookie); the old one
+        // still ends at its idle or absolute limit, and `end` forgets its cached principal before the
+        // statement, so a failure never leaves it served from memory.
+        if let Some(previous) = previous
+            && let Err(e) = auth.logout(tenant, &previous).await
+        {
+            tracing::warn!(
+                code = e.code(),
+                "the previous session was not ended at sign-in"
+            );
         }
         Ok(signed_in)
     }

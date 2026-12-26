@@ -593,3 +593,138 @@ fn a_file_on_an_unreadable_record_answers_like_a_missing_one() -> Result {
         Ok(())
     })?
 }
+
+// ── One branch per rule (docs/decisions.md section 5 "Indexes for declared paths", *One branch per rule*) ──
+
+/// Two test roles on `sales:order`, each reading it through one sole rule (so each rule has its
+/// list index): `sales:clerk` the drafts, `sales:keeper` the orders of customer Rich.
+fn two_sole_rules(sales: &mut Json) -> Result {
+    let roles = sales["roles"].as_array_mut().ok_or("no roles")?;
+    roles.push(
+        json!({"id": "sales:clerk", "label": "Clerk", "help": "Reads drafts", "implies": []}),
+    );
+    roles.push(
+        json!({"id": "sales:keeper", "label": "Keeper", "help": "Reads Rich", "implies": []}),
+    );
+    let access = sales["access"].as_array_mut().ok_or("no access")?;
+    for role in ["sales:clerk", "sales:keeper"] {
+        access.push(json!({"model": "sales:order", "role": role, "read": true}));
+    }
+    let added = sales["rules"].as_array_mut().ok_or("no rules")?;
+    added.push(
+        json!({"name": "drafts_read", "model": "sales:order", "roles": ["sales:clerk"],
+                      "filter": ["state", "=", "draft"], "ops": {"read": true}}),
+    );
+    added.push(
+        json!({"name": "rich_read", "model": "sales:order", "roles": ["sales:keeper"],
+                      "filter": ["customer", "=", RICH], "ops": {"read": true}}),
+    );
+    Ok(())
+}
+
+/// A caller holding two roles with one sole rule each lists exactly the orders either rule lets
+/// it read, each once, in the default order, page by page, with the count of distinct orders:
+/// orders both rules hold are not repeated, and orders neither holds never show.
+#[test]
+fn a_list_through_several_sole_rules_holds_each_order_once() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &two_sole_rules).await?;
+        let tight = common::shop::TIGHT;
+        for (number, customer) in [
+            ("D1", RICH),
+            ("D2", tight),
+            ("C1", RICH),
+            ("C2", tight),
+            ("D3", RICH),
+            ("C3", RICH),
+            ("C4", tight),
+        ] {
+            s.create(ACME, ALICE, "sales:order", &order(number, customer, &[]))
+                .await?;
+        }
+        let a = s.acme.0;
+        s.owner(&format!(
+            "UPDATE sales_order SET state = 'confirmed' WHERE tenant_id = {a} AND number LIKE 'C%'"
+        ))
+        .await?;
+        let both = "1;sales:clerk,sales:keeper";
+        // The server reads this list as two arms, one per rule, each on its list index.
+        let reg = s.state.registry();
+        let model = reg.model("sales:order").ok_or("no sales:order")?;
+        let ctx = zn_engine::compile::Ctx::for_user(
+            a,
+            1,
+            1,
+            vec![1],
+            zn_engine::compile::Date::UNIX_EPOCH,
+            0,
+        )
+        .ok_or("no ctx")?;
+        let mut compiler = zn_engine::compile::Compiler::new(reg, &ctx);
+        let roles = reg.role_set(["sales:clerk", "sales:keeper"]);
+        let Ok(zn_engine::compile::Access::Allow(scope)) = compiler.scope(
+            model.handle(),
+            &roles,
+            zn_engine::registry::Operation::Read,
+            None,
+        ) else {
+            return Err("no access".into());
+        };
+        let order = compiler.order(&scope, &[]).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(model.arms(&scope.rows, &order).len(), 2, "{:?}", scope.rows);
+        // What the manager (no rule) finds under the rules' `or`: the expected list, in order.
+        let either = json!({"or": [["state", "=", "draft"], ["customer", "=", RICH]]});
+        let want = found(&s, MIA, "sales:order", either).await?;
+        assert_eq!(want.len(), 5, "D1, D2, C1, D3, C3");
+        // Every page size walks the same list, each order once.
+        for limit in 1..=3 {
+            let mut got = Vec::new();
+            let mut after = Json::Null;
+            loop {
+                let mut body = json!({"fields": ["number"], "limit": limit, "count": true});
+                if !after.is_null() {
+                    body["after"] = after.clone();
+                }
+                let (status, page) = s.post(ACME, both, "sales:order", "search", &body).await?;
+                assert_eq!(status, StatusCode::OK, "{page}");
+                // The count is of distinct orders (3 drafts and 4 of Rich's would sum to 7), from
+                // the cursor on.
+                let rest = i64::try_from(want.len() - got.len())?;
+                assert_eq!(
+                    (&page["count"], &page["capped"]),
+                    (&json!(rest), &json!(false))
+                );
+                let records = page["records"].as_array().cloned().unwrap_or_default();
+                got.extend(records.iter().filter_map(|r| r["id"].as_i64()));
+                after = page["next"].clone();
+                if after.is_null() {
+                    break;
+                }
+            }
+            assert_eq!(got, want, "pages of {limit}");
+        }
+        // Each role alone reads its own rule's orders.
+        assert_eq!(
+            found(&s, "1;sales:clerk", "sales:order", json!({"and": []}))
+                .await?
+                .len(),
+            3
+        );
+        assert_eq!(
+            found(&s, "1;sales:keeper", "sales:order", json!({"and": []}))
+                .await?
+                .len(),
+            4
+        );
+        // A caller filter beside the rules: the order it names when a rule lets the caller read
+        // it, nothing for one neither rule holds.
+        let named = |n: &str| json!(["number", "=", n]);
+        assert_eq!(found(&s, both, "sales:order", named("D2")).await?.len(), 1);
+        assert_eq!(found(&s, both, "sales:order", named("C1")).await?.len(), 1);
+        assert_eq!(
+            found(&s, both, "sales:order", named("C2")).await?,
+            Vec::<i64>::new()
+        );
+        Ok(())
+    })?
+}

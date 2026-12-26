@@ -17,16 +17,19 @@
 //!   `Auth::hash_stats` (the password-hashing slots: the `Hasher` of
 //!   `crates/zn-auth/src/password.rs`, whose `Fair::new` is pool `password_hash`) and
 //!   `Auth::lookup_stats` (the allowance of session lookups that find no session, per client
-//!   network) and `Auth::breached_stats` (the breached password list's checks, files and age).
+//!   network) and `Auth::breached_stats` (the breached password list's checks, files and age) and
+//!   `Auth::password_set_stats` (password sets refused past the actor's allowance).
 //!   Pushed by `listen`, which holds the `Auth`.
 //! - [`Logic`]: `zn_logic::Runtime::stats`, the logic pool's `zn_runtime::Pool::stats` (its queues
 //!   are the `Fair::new` of `crates/zn-runtime/src/pool.rs`; their refusals are `tenant_busy` and
-//!   `busy` here; its runtimes built and trial loads are `zn_logic_loads_total`; the runtimes it
+//!   `busy` here; its runtimes built, trial loads and builds refused after a failed one are
+//!   `zn_logic_loads_total`; the runtimes it
 //!   keeps between calls and their measured memory are `zn_logic_runtimes` and
 //!   `zn_logic_runtime_bytes`, the evicted ones a thread has not dropped yet
 //!   `zn_logic_runtime_bytes_unfreed`, and the ones it dropped `zn_logic_evictions_total`). The
 //!   process's compile slots, `zn_runtime::QuickJs::compile_stats` (the `Fair::new` of
-//!   `crates/zn-runtime/src/quickjs/mod.rs`), are pool `logic_compile`.
+//!   `crates/zn-runtime/src/quickjs/mod.rs`), are pool `logic_compile`. The settle pages tried
+//!   again at half their ids, `zn_logic::Runtime::settle_stats`, are `zn_settle_halvings_total`.
 //! - [`Answers`]: `Db::answers` of each pool, its answer memory (`Fair::new`:
 //!   `crates/zn-sql/src/db/memory.rs` -> pools `answers_requests` and `answers_jobs`, in 64 KiB
 //!   permits).
@@ -58,8 +61,17 @@
 //!   refusals the `503 ZN-H441` answers).
 //!
 //! - [`FilesShares`]: the filestore (`zn_files::Files::stats` through `AppState::files`): its upload
-//!   slots and spool (`Fair::new`: `crates/zn-files/src/lib.rs` -> pools `files_uploads` and
-//!   `files_spool`), uploads by outcome, bytes received, store writes and their time.
+//!   slots, spool and blocking file steps (`Fair::new`: `crates/zn-files/src/lib.rs` -> pools
+//!   `files_uploads`, `files_spool` and `files_steps`), uploads by outcome, bytes received, store
+//!   writes and their time.
+//! - [`WriteAllowance`]: the write allowances per principal (`crate::writes::Writes::stats`
+//!   through `AppState::writes`, with `zn_auth::allowance::Allowance::stats`): takes by channel,
+//!   lane and outcome, rows charged and unbilled, buckets and ledgers held by class, evictions by
+//!   class and debt (docs/decisions.md 8 "Writes per principal"); no tenant label.
+//! - [`AuditWrites`]: `Db::audit_writes` of every pool summed, the audit records committed by kind
+//!   (`zn_audit_writes_total{kind}`, every kind of `zn_sql::audit::KINDS` always present;
+//!   docs/decisions.md 7.7 "Metrics"). Counted in zn-sql's wave once a record's `COMMIT` succeeded,
+//!   so no writer can forget it and a rolled-back record never counts.
 //!
 //! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
 //! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
@@ -90,7 +102,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use zn_obs::{Collect, Family, Source};
 use zn_sql::db::AnswerStats;
-use zn_sql::{Db, LaneStat, LaneStats, WaveStats};
+use zn_sql::{AuditWriteStats, Db, LaneStat, LaneStats, WaveStats};
 
 use crate::config::ConfigError;
 use crate::health::ReadyStats;
@@ -137,11 +149,16 @@ impl Token {
     /// trimmed).
     ///
     /// # Errors
-    /// `ZN-H430` naming `ZN_METRICS_TOKEN_FILE`: the file cannot be read, is larger, is not text, or
-    /// holds no valid token ([`Token::parse`]). The message names the path, never the content.
+    /// `ZN-H430` naming `ZN_METRICS_TOKEN_FILE`: the file cannot be read, is not a regular file nor a
+    /// link to one (a FIFO, a device or a folder is refused before any open), is owned by neither
+    /// the server's user nor root, gives others any access or its group write access (the checked
+    /// open of `ZN_KEY_FILE`, `zn_secret::checked`), is larger, is not text, or holds no valid
+    /// token ([`Token::parse`]). The message names the path, never the content.
     pub fn read(path: &Path) -> Result<Self, ConfigError> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| token_error(format!("cannot open {}: {}", path.display(), e.kind())))?;
+        // The one checked open of a secret file, as `ZN_KEY_FILE`'s: a FIFO, a device or a folder
+        // is refused before any open, so none can hang the start.
+        let zn_secret::checked::Opened { file, .. } = zn_secret::checked::open(path)
+            .map_err(|refusal| token_error(format!("{} {refusal}", path.display())))?;
         let mut bytes = Vec::new();
         file.take(TOKEN_FILE_MAX + 1)
             .read_to_end(&mut bytes)
@@ -473,6 +490,8 @@ fn lane_samples(out: &mut Collect<'_>, labels: &[(&'static str, &'static str)], 
     out.counter(LOCK_TIMEOUTS, labels, s.lock_timeouts as f64);
     out.counter(REOPENS, labels, s.reopens as f64);
     out.counter(CUT_DROPS, labels, s.cut_drops as f64);
+    out.counter(WALK_REDOS, labels, s.walk_redos as f64);
+    out.counter(WALK_REFUSALS, labels, s.walk_refusals as f64);
 }
 
 const WAVES: Family = Family {
@@ -484,6 +503,11 @@ const WAVES: Family = Family {
 const WAVE_STATEMENTS: Family = Family {
     name: "zn_db_wave_statements_total",
     help: "Statements sent in waves, BEGIN and the end counted as one each.",
+};
+const WAVE_PREPARES: Family = Family {
+    name: "zn_db_wave_prepares_total",
+    help: "Statements writer connections prepared for an opening wave run on a generic plan (the job \
+           lease): one per connection, and one more after a stale one.",
 };
 
 /// A pool's waves (`Db::waves`): every wave counted once under one outcome.
@@ -505,6 +529,7 @@ impl Source for Waves {
             );
         }
         out.counter(WAVE_STATEMENTS, &[("pool", self.pool)], w.statements as f64);
+        out.counter(WAVE_PREPARES, &[("pool", self.pool)], w.prepared as f64);
     }
 }
 
@@ -678,6 +703,12 @@ const LOOKUPS_EVENTS: Family = Family {
            from the full map).",
 };
 
+const PASSWORD_SET_REFUSALS: Family = Family {
+    name: "zn_auth_password_set_refusals_total",
+    help: "Password sets refused past the signed-in user's allowance (429 ZN-A504, \
+           ZN_AUTH_PASSWORD_SETS_PER_MINUTE).",
+};
+
 const BREACHED_CHECKS: Family = Family {
     name: "zn_auth_breached_total",
     help: "Breached password list checks (password sets and sign-ins), by outcome (clean; \
@@ -700,8 +731,15 @@ const BREACHED_AGE: Family = Family {
            verified or the check is off.",
 };
 
-/// The sign-in service's principal cache, password-hashing slots, lookup allowance and breached
-/// password list (`Auth::breached_stats`, docs/decisions.md 7.9).
+const SIGN_IN_UNCOUNTED: Family = Family {
+    name: "zn_auth_sign_in_uncounted_total",
+    help: "Failed sign-ins of an existing login whose failure count could not be read or written, \
+           answered as a wrong password, by reason (contention: ZN-A515; database: ZN-A512).",
+};
+
+/// The sign-in service's principal cache, password-hashing slots, lookup allowance, breached
+/// password list (`Auth::breached_stats`, docs/decisions.md 7.9) and failed sign-ins it could not
+/// count (`Auth::sign_in_stats`, decisions 7.1).
 pub struct Signin<S: zn_auth::PrincipalSource>(pub zn_auth::Auth<S>);
 
 impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
@@ -757,6 +795,15 @@ impl<S: zn_auth::PrincipalSource> Source for Signin<S> {
         if let Some(age) = b.age_seconds {
             out.gauge(BREACHED_AGE, &[], age as f64);
         }
+        let u: zn_auth::SignInStats = self.0.sign_in_stats();
+        for (reason, n) in [
+            ("contention", u.uncounted_contention),
+            ("database", u.uncounted_database),
+        ] {
+            out.counter(SIGN_IN_UNCOUNTED, &[("reason", reason)], n as f64);
+        }
+        let sets: zn_auth::PasswordSetStats = self.0.password_set_stats();
+        out.counter(PASSWORD_SET_REFUSALS, &[], sets.refused as f64);
     }
 }
 
@@ -775,7 +822,8 @@ const LOGIC_LOADS: Family = Family {
     help: "Module logic loads by kind (build: a tenant's runtime built on an engine thread; trial: \
            an install's trial load, one per module version; trial_shared: an install that reused \
            a trial of the same bytecode, run or running; expired: a load a caller stopped waiting \
-           for at its deadline).",
+           for at its deadline; build_refused: a call refused without a build because its \
+           tenant's last build of the module failed within its window).",
 };
 
 const LOGIC_RUNTIMES: Family = Family {
@@ -800,7 +848,15 @@ const LOGIC_EVICTIONS: Family = Family {
            recovered from a panic).",
 };
 
-/// The module logic pool (`zn_logic::Runtime::stats`); nothing when no module has logic.
+const SETTLE_HALVINGS: Family = Family {
+    name: "zn_settle_halvings_total",
+    help: "Settle pages tried again at half their ids after a size limit or a logic call's \
+           deadline while the request's or job's own was still ahead, by lane (request; job: a \
+           job's write).",
+};
+
+/// The module logic pool (`zn_logic::Runtime::stats`, nothing when no module has logic) and the
+/// settle pages it halved (`zn_logic::Runtime::settle_stats`).
 pub struct Logic(pub AppState);
 
 impl Source for Logic {
@@ -809,6 +865,10 @@ impl Source for Logic {
     fn collect(&self, out: &mut Collect<'_>) {
         if let Some(slots) = zn_runtime::QuickJs::compile_stats() {
             fair_samples(out, "logic_compile", &slots);
+        }
+        let settle: zn_logic::SettleStats = self.0.runtime().settle_stats();
+        for (lane, n) in [("request", settle.request), ("job", settle.job)] {
+            out.counter(SETTLE_HALVINGS, &[("lane", lane)], n as f64);
         }
         let Some(p) = self.0.runtime().stats() else {
             return;
@@ -830,6 +890,7 @@ impl Source for Logic {
             ("trial", p.trials),
             ("trial_shared", p.trials_shared),
             ("expired", p.loads_expired),
+            ("build_refused", p.builds_refused),
         ] {
             out.counter(LOGIC_LOADS, &[("kind", kind)], n as f64);
         }
@@ -1130,6 +1191,10 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     out.push(Box::new(KeyedWrites(state.clone())));
     out.push(Box::new(WriteRuns(state.clone())));
     out.push(Box::new(FilesShares(state.clone())));
+    out.push(Box::new(WriteAllowance(state.clone())));
+    let mut dbs = vec![state.db().clone()];
+    dbs.extend(worker.map(|w| w.db().clone()));
+    out.push(Box::new(AuditWrites { dbs }));
     out
 }
 
@@ -1469,10 +1534,10 @@ const FILES_STORE_SECONDS: Family = Family {
     help: "Time spent writing blobs to the store.",
 };
 
-/// The filestore (`zn_files::Files::stats` through `AppState::files`): the upload slots and the
-/// spool in 1 MiB permits (the `Fair::new` of `crates/zn-files/src/lib.rs` -> pools `files_uploads`
-/// and `files_spool`), the uploads by outcome, the bytes received and the store's writes. Nothing
-/// without `ZN_FILES_STORE`.
+/// The filestore (`zn_files::Files::stats` through `AppState::files`): the upload slots, the
+/// spool in 1 MiB permits and the blocking file steps (the `Fair::new` of
+/// `crates/zn-files/src/lib.rs` -> pools `files_uploads`, `files_spool` and `files_steps`), the
+/// uploads by outcome, the bytes received and the store's writes. Nothing without `ZN_FILES_STORE`.
 pub struct FilesShares(pub AppState);
 
 impl Source for FilesShares {
@@ -1485,6 +1550,7 @@ impl Source for FilesShares {
         let s: zn_files::FilesStats = files.stats();
         fair_samples(out, "files_uploads", &s.uploads);
         fair_samples(out, "files_spool", &s.spool);
+        fair_samples(out, "files_steps", &s.steps);
         out.counter(FILES_UPLOADS, &[("outcome", "hit")], s.hits as f64);
         out.counter(FILES_UPLOADS, &[("outcome", "miss")], s.misses as f64);
         out.counter(FILES_BYTES, &[], s.bytes as f64);
@@ -1492,6 +1558,117 @@ impl Source for FilesShares {
         out.counter(FILES_STORE_SECONDS, &[], s.store_micros as f64 / 1e6);
     }
 }
+
+// ── The audit records written | #618 ──
+
+const AUDIT_WRITES: Family = Family {
+    name: "zn_audit_writes_total",
+    help: "Audit records committed, by kind (counted once their transaction committed).",
+};
+
+/// The audit records the pools' transactions committed (`Db::audit_writes`), summed by kind.
+pub struct AuditWrites {
+    /// Every pool that writes: `requests`, and `jobs` when the worker runs here.
+    pub dbs: Vec<Db>,
+}
+
+impl Source for AuditWrites {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let mut stats: Vec<AuditWriteStats> = Vec::with_capacity(self.dbs.len());
+        for db in &self.dbs {
+            stats.push(db.audit_writes());
+        }
+        for kind in zn_sql::audit::KINDS {
+            let n: u64 = stats.iter().map(|s| s.get(kind)).sum();
+            out.counter(AUDIT_WRITES, &[("kind", kind.as_str())], n as f64);
+        }
+    }
+}
+
+// ── Writes per principal | docs/decisions.md 8 "Writes per principal" ──
+
+const WRITE_TAKES: Family = Family {
+    name: "zn_write_allowance_total",
+    help: "Takes of the write allowances per principal by channel (api, local, job), lane \
+           (interactive, job) and outcome (taken; refused: 429 ZN-H443, or a job page put back to \
+           wait). Per tenant on the request log lines, never as a label.",
+};
+const WRITE_ROWS: Family = Family {
+    name: "zn_write_allowance_rows_total",
+    help: "Rows charged to the write allowances: rows the write statements answered, and the \
+           reserves of statements whose answer never came.",
+};
+const WRITE_UNBILLED: Family = Family {
+    name: "zn_write_allowance_unbilled_rows_total",
+    help: "Rows charged past a bucket's floor of minus one burst, billed to nobody.",
+};
+const WRITE_PRINCIPALS: Family = Family {
+    name: "zn_write_allowance_principals",
+    help: "Entries the write allowances hold now, by class (staff: users and keys; portal: portal \
+           accounts; ledger: the debt ledgers of evicted buckets), at most ZN_WRITE_PRINCIPALS.",
+};
+const WRITE_EVICTED: Family = Family {
+    name: "zn_write_allowance_evicted_total",
+    help: "Buckets evicted to make room, by class and whether they were in debt (their debt moved \
+           to their tenant's ledger).",
+};
+
+/// The write allowances per principal (`crate::writes::Writes::stats`).
+pub struct WriteAllowance(pub AppState);
+
+impl Source for WriteAllowance {
+    // Exact below 2^53.
+    #[allow(clippy::cast_precision_loss)]
+    fn collect(&self, out: &mut Collect<'_>) {
+        let s: crate::writes::WriteStats = self.0.writes().stats();
+        for (c, channel) in crate::writes::Channel::LABELS.iter().enumerate() {
+            for (l, lane) in crate::writes::LANES.iter().enumerate() {
+                for (o, outcome) in crate::writes::OUTCOMES.iter().enumerate() {
+                    out.counter(
+                        WRITE_TAKES,
+                        &[
+                            ("channel", *channel),
+                            ("lane", *lane),
+                            ("outcome", *outcome),
+                        ],
+                        s.takes[c][l][o] as f64,
+                    );
+                }
+            }
+        }
+        out.counter(WRITE_ROWS, &[], s.rows as f64);
+        out.counter(WRITE_UNBILLED, &[], s.unbilled_rows as f64);
+        let a: zn_auth::allowance::AllowanceStats = s.allowance;
+        for (class, n) in [
+            ("staff", a.staff),
+            ("portal", a.portal),
+            ("ledger", a.ledgers),
+        ] {
+            out.gauge(WRITE_PRINCIPALS, &[("class", class)], n as f64);
+        }
+        for (class, debt, n) in [
+            ("staff", "no", a.staff_evicted_clear),
+            ("staff", "yes", a.staff_evicted_debt),
+            ("portal", "no", a.portal_evicted_clear),
+            ("portal", "yes", a.portal_evicted_debt),
+        ] {
+            out.counter(WRITE_EVICTED, &[("class", class), ("debt", debt)], n as f64);
+        }
+    }
+}
+
+// ── a delete walk's redo and refusal, by lane | rows attached during a walk (#741) ──
+
+const WALK_REDOS: Family = Family {
+    name: "zn_db_walk_redos_total",
+    help: "Delete walks run again because rows below the delete changed while its lock ran.",
+};
+const WALK_REFUSALS: Family = Family {
+    name: "zn_db_walk_refusals_total",
+    help: "Deletes refused because their walk never settled (ZN-S333, answered ZN-H454).",
+};
 
 #[cfg(test)]
 mod tests {
@@ -1542,12 +1719,32 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let good = dir.join("good");
         std::fs::write(&good, format!("{}\n", canary()))?;
+        let mode = |path: &Path, mode: u32| {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        };
+        mode(&good, 0o600)?;
         assert!(Token::read(&good).is_ok_and(|t| t.matches(&canary())));
+        // Group read is allowed; others reading it or the group writing it is refused.
+        mode(&good, 0o640)?;
+        assert!(Token::read(&good).is_ok());
+        for loose in [0o644, 0o660, 0o604] {
+            mode(&good, loose)?;
+            let shown = Token::read(&good)
+                .err()
+                .map_or_else(String::new, |e| e.to_string());
+            assert!(
+                shown.starts_with("ZN-H430: ZN_METRICS_TOKEN_FILE"),
+                "{loose:o}: {shown}"
+            );
+            assert!(!shown.contains("canary-"), "{shown}");
+        }
         let at = dir.join("at");
         std::fs::write(
             &at,
             "b".repeat(usize::try_from(TOKEN_FILE_MAX).unwrap_or(4096)),
         )?;
+        mode(&at, 0o600)?;
         assert!(Token::read(&at).is_ok());
         let over = dir.join("over");
         let mut big = canary().repeat(200);
@@ -1557,6 +1754,10 @@ mod tests {
         std::fs::write(&short, "canary")?;
         let binary = dir.join("binary");
         std::fs::write(&binary, [0xff, 0xfe, 0x63, 0x61])?;
+        // Tight modes, so each is refused for its content, not its mode.
+        for path in [&over, &short, &binary] {
+            mode(path, 0o600)?;
+        }
         for path in [over, short, binary, dir.join("missing")] {
             let refused = Token::read(&path);
             let shown = refused
@@ -1672,6 +1873,7 @@ mod tests {
             failed: 7,
             verdicts: 3,
             unknown: 1,
+            prepared: 2,
         };
         let outcomes = wave_outcomes(&w);
         assert_eq!(
@@ -1836,5 +2038,56 @@ mod tests {
         assert!(text.contains("zn_secret_opens_total 0"), "{text}");
         assert!(!text.contains("canary-metric"), "{text}");
         assert!(!text.contains("billing-api"), "{text}");
+    }
+
+    // ── the token file goes through the checked open of secret files ──
+
+    #[test]
+    fn the_token_file_is_a_regular_file_never_a_fifo_a_folder_or_a_device()
+    -> Result<(), std::io::Error> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = std::env::temp_dir().join(format!("zn-metrics-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let good = dir.join("good");
+        std::fs::write(&good, format!("{}\n", canary()))?;
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600))?;
+        // A link to a regular file is followed (secret mounts are links).
+        let link = dir.join("link");
+        symlink(&good, &link)?;
+        assert!(Token::read(&link).is_ok_and(|t| t.matches(&canary())));
+        // A FIFO is refused before any open, so the read never waits for a writer: on another
+        // thread, the bound only stops a hung test.
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&fifo)
+            .status()?;
+        assert!(made.success(), "mkfifo failed");
+        let folder = dir.join("folder");
+        std::fs::create_dir(&folder)?;
+        let to_folder = dir.join("to-folder");
+        symlink(&folder, &to_folder)?;
+        let to_fifo = dir.join("to-fifo");
+        symlink(&fifo, &to_fifo)?;
+        for path in [fifo, to_fifo, folder, to_folder, "/dev/null".into()] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let at = path.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Token::read(&at).err().map(|e| e.to_string()));
+            });
+            let shown = rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("{} blocked the read", path.display()));
+            let shown = shown.unwrap_or_default();
+            assert!(
+                shown.starts_with("ZN-H430: ZN_METRICS_TOKEN_FILE")
+                    && shown.ends_with("is not a regular file"),
+                "{}: {shown}",
+                path.display()
+            );
+        }
+        std::fs::remove_dir_all(&dir)
     }
 }

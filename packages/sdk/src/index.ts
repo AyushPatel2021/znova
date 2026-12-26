@@ -37,7 +37,7 @@ export type { Calc, FormulaEntry, FormulaJson, Num } from "./formula.ts";
 export type { ChildList, Created, Draft, FieldsOf, LooseModel, Models, PathRef, Paths, RefInput, RefList, Row, Values as RecordValues } from "./rows.ts";
 export { defineRoles } from "./roles.ts";
 export type { RoleDef, Roles } from "./roles.ts";
-// The one bundle path a manifest's logic.file takes, for checkers outside the SDK (modules/data_check.ts).
+// The one bundle path a manifest's logic.file takes, for checkers outside the SDK.
 export { LOGIC_FILE } from "./manifest.ts";
 // Privacy declarations (decisions 7.11): `.pii({...})`, `.subject(...)`, `person` and `retention`.
 export type { PiiOptions } from "./chain.ts";
@@ -46,3 +46,16 @@ export type { RetentionJson, SubjectJson } from "./manifest.ts";
 // Sequences (decisions 7.17): `.sequence({...})` numbers a string field; `sequenceOf` in `@znova/sdk/testing`.
 export type { SequenceOptions } from "./chain.ts";
 export type { SequenceJson } from "./manifest.ts";
+// Templates (decisions 7.24): reports, and the manifest shapes of reports, partials, patches and the brand.
+export { report } from "./report.ts";
+export type { Report, ReportDef } from "./report.ts";
+export type { BrandJson, ReportJson, TemplateFileJson } from "./manifest.ts";
+// Volume generators (decisions 7.26 part 5): recipes per model, the fake catalogue and the counter-based generator.
+export { extendGenerator, generator } from "./generator.ts";
+export type { ChildrenRecipe, ExtendGeneratorDef, Generator, GeneratorDef, GeneratorJson } from "./generator.ts";
+export { recipe } from "./generate-recipe.ts";
+export type { BoolRecipe, DateRecipe, DecimalRecipe, EnumRecipe, FakeRecipe, FnRecipe, IntRecipe, PatternRecipe, PickRecipe, RecipeFor, RecipeJson, RecipeKind, RecipeOptions, TextRecipe } from "./generate-recipe.ts";
+export type { FakeKind } from "./generate-catalogue.ts";
+export type { Dist, Draws } from "./generate-counter.ts";
+export { generators } from "./generate-value.ts";
+export type { GeneratedValue, GeneratorBatch, GeneratorFunction, ValuePlace } from "./generate-value.ts";

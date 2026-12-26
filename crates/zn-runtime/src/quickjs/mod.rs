@@ -17,7 +17,7 @@ mod tests;
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rquickjs::context::intrinsic::{
@@ -564,7 +564,8 @@ where
             "too many modules are being compiled at once; try again shortly",
         )
     })?;
-    let (answer, answered) = mpsc::sync_channel(1);
+    let answer = Arc::new(Answer::default());
+    let reply = Reply(Arc::clone(&answer));
     let owned = source.clone();
     std::thread::Builder::new()
         .name("zn-logic-compile".to_owned())
@@ -582,7 +583,7 @@ where
             // The slot is free before the answer wakes the caller.
             drop(slot);
             // A caller past its deadline is gone: nobody reads this answer.
-            let _ = answer.send(compiled);
+            reply.send(compiled);
         })
         .map_err(|e| {
             LogicError::new(
@@ -590,16 +591,16 @@ where
                 format!("cannot start a compile thread: {e}"),
             )
         })?;
-    match answered.recv_timeout(time) {
-        Ok(compiled) => compiled,
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(LogicError::new(
+    match answer.wait(time) {
+        Answered::Done(compiled) => compiled,
+        Answered::Waiting => Err(LogicError::new(
             LogicCode::Timeout,
             format!(
                 "compiling the module took longer than {} ms",
                 time.as_millis()
             ),
         )),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(LogicError::new(
+        Answered::Gone => Err(LogicError::new(
             LogicCode::Load,
             "the compile ended without an answer",
         )),
@@ -620,4 +621,66 @@ fn compile_here(source: &Source, stack: usize) -> Result<Bytecode, LogicError> {
             .map_err(|e| errors::classify(&ctx, e, LogicCode::Load, &Cell::default()))
     })?;
     Ok(Bytecode::new(QuickJs::NAME, &source.file, bytes))
+}
+
+// ── One compile's answer | #728 ──
+
+/// Where a compile thread leaves its answer for the caller waiting on it. Allocated once before the
+/// thread starts, and waiting on it allocates nothing, so a compile makes the same heap allocations
+/// however its thread and the caller interleave. A channel did not: its receiver allocates a waker
+/// entry, and on a thread's first wait a context, only when the answer is not there yet, which made the
+/// bench gate's exact heap-block count flaky (docs/decisions.md 8 "Heap blocks are exact", #728).
+#[derive(Default)]
+struct Answer {
+    state: Mutex<Answered>,
+    ready: Condvar,
+}
+
+/// The state of an [`Answer`]. The first settled state stays.
+#[derive(Default)]
+enum Answered {
+    #[default]
+    Waiting,
+    Done(Result<Bytecode, LogicError>),
+    /// The thread ended without an answer.
+    Gone,
+}
+
+impl Answer {
+    /// Settles the answer unless it is settled already, and wakes the caller.
+    fn settle(&self, answered: Answered) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, Answered::Waiting) {
+            *state = answered;
+            self.ready.notify_one();
+        }
+    }
+
+    /// Waits at most `time` for the answer and takes it: [`Answered::Waiting`] when none came in time.
+    /// Either way it is settled as [`Answered::Gone`] after, so an answer that comes too late is
+    /// dropped by the thread that made it.
+    fn wait(&self, time: Duration) -> Answered {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut state, _) = self
+            .ready
+            .wait_timeout_while(state, time, |s| matches!(s, Answered::Waiting))
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *state, Answered::Gone)
+    }
+}
+
+/// The compile thread's end of an [`Answer`]: dropped without [`Reply::send`] (the thread ended
+/// another way), it settles the answer as [`Answered::Gone`].
+struct Reply(Arc<Answer>);
+
+impl Reply {
+    fn send(self, compiled: Result<Bytecode, LogicError>) {
+        self.0.settle(Answered::Done(compiled));
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        self.0.settle(Answered::Gone);
+    }
 }

@@ -63,6 +63,21 @@ pub struct Opening {
     pub statement: Option<Duration>,
     /// `lock_timeout` for this transaction only.
     pub lock: Option<Duration>,
+    /// When the transaction takes its id: in its opening statement unless it checks no record.
+    pub id: TxId,
+}
+
+/// When a write transaction takes its id (docs/decisions.md 2.2 "Deletes too big for one request").
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TxId {
+    /// In the statement that opens it ([`render::begin`]), so every check it makes sits in a later
+    /// statement, whose snapshot is taken after the id exists, and a delete job's fence waits for it.
+    #[default]
+    First,
+    /// At its first write, as Postgres does by itself ([`render::begin_read`]'s opening): only for a
+    /// transaction that checks no record before writing (the job lease visit, the schedule tick), so
+    /// a visit that finds nothing to do uses no id.
+    OnWrite,
 }
 
 /// The longest bound Postgres accepts: `INT_MAX` milliseconds (about 24.8 days).
@@ -320,7 +335,23 @@ impl Opening {
     /// # Errors
     /// `ZN-S326` for a bound above [`MAX_BOUND`].
     pub(crate) fn begin(&self, tenant: TenantId) -> Result<String, DbError> {
-        let mut text = render::begin(tenant);
+        self.bounds(match self.id {
+            TxId::First => render::begin(tenant),
+            TxId::OnWrite => render::begin_read(tenant),
+        })
+    }
+
+    /// [`Opening::begin`] for a read-only transaction: the opening without the transaction id
+    /// ([`render::begin_read`]).
+    ///
+    /// # Errors
+    /// As [`Opening::begin`].
+    pub(crate) fn begin_read(&self, tenant: TenantId) -> Result<String, DbError> {
+        self.bounds(render::begin_read(tenant))
+    }
+
+    /// `text` with each bound appended to its `SELECT`.
+    fn bounds(&self, mut text: String) -> Result<String, DbError> {
         for (name, value) in [
             ("statement_timeout", self.statement),
             ("lock_timeout", self.lock),
@@ -1022,19 +1053,39 @@ mod tests {
         let long = Opening {
             statement: Some(Duration::from_secs(290)),
             lock: Some(ms(5000)),
+            ..Opening::default()
         };
         assert_eq!(
             long.begin(t).ok().as_deref(),
+            Some(
+                "BEGIN; SELECT set_config('zn.tenant_id', '7', true), pg_current_xact_id(), \
+                 set_config('statement_timeout', '290000', true), \
+                 set_config('lock_timeout', '5000', true)"
+            )
+        );
+        // A read-only opening carries the same bounds and no transaction id.
+        assert_eq!(
+            long.begin_read(t).ok().as_deref(),
             Some(
                 "BEGIN; SELECT set_config('zn.tenant_id', '7', true), \
                  set_config('statement_timeout', '290000', true), \
                  set_config('lock_timeout', '5000', true)"
             )
         );
+        assert_eq!(Opening::default().begin_read(t), Ok(render::begin_read(t)));
+        // A transaction that checks no record takes its id at its first write: the same bounds and
+        // no transaction id in its opening, on both forms.
+        let lazy = Opening {
+            id: TxId::OnWrite,
+            ..long
+        };
+        assert_eq!(lazy.begin(t), long.begin_read(t));
+        assert_eq!(lazy.begin_read(t), long.begin_read(t));
         // Never 0, which would switch the bound off.
         let zero = Opening {
             statement: Some(Duration::ZERO),
             lock: None,
+            ..Opening::default()
         };
         assert!(
             zero.begin(t)
@@ -1043,6 +1094,7 @@ mod tests {
         let too_long = Opening {
             statement: None,
             lock: Some(MAX_BOUND + ms(1)),
+            ..Opening::default()
         };
         assert_eq!(code(too_long.begin(t)), Some("ZN-S326"));
     }

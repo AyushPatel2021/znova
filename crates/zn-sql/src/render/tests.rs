@@ -116,6 +116,11 @@ fn tenant_setting_is_a_safe_literal() {
     );
     assert_eq!(
         begin(TenantId(-3)),
+        "BEGIN; SELECT set_config('zn.tenant_id', '-3', true), pg_current_xact_id()"
+    );
+    // A read-only opening takes no transaction id.
+    assert_eq!(
+        begin_read(TenantId(-3)),
         "BEGIN; SELECT set_config('zn.tenant_id', '-3', true)"
     );
     // The policy reads the same setting the reads and writes set.

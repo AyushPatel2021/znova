@@ -27,8 +27,9 @@ pub const ORDER_TERMS: usize = 32;
 pub const GROUP_TERMS: usize = 8;
 /// The largest `ZN_ORDER_TERMS` and `ZN_GROUP_TERMS`.
 pub const MAX_TERMS_SETTING: usize = 256;
-/// `ZN_KEYSET_SPLIT_BRANCHES` by default: most branches one continued search page sends
-/// (`zn_sql::keyset::split`; docs/decisions.md section 3 "Keyset pages split by runs").
+/// `ZN_KEYSET_SPLIT_BRANCHES` by default: most branches one search page sends, its arms times
+/// each arm's keyset split (`zn_sql::keyset::split`; docs/decisions.md section 3 "Keyset pages
+/// split by runs", section 5 "Indexes for declared paths", *One branch per rule*).
 pub const KEYSET_SPLIT_BRANCHES: usize = 9;
 /// The largest `ZN_KEYSET_SPLIT_BRANCHES`: an index holds at most 30 terms before `id`, two
 /// branches each and one for `id`.
@@ -59,10 +60,12 @@ pub struct Reads {
     /// `ZN_FILTER_NODES`, `ZN_FILTER_LIST_VALUES`, `ZN_FILTER_VALUES`: how large one caller filter may
     /// be (`400 ZN-F214` / `ZN-F215` above them; `zn_engine::compile::FilterLimits`).
     pub filter: zn_engine::compile::FilterLimits,
-    /// `ZN_KEYSET_SPLIT_BRANCHES`: most branches a continued search page is read as, each one
-    /// range of an index (`zn_sql::keyset::split`); past it the leading runs are split while they
-    /// fit and the rest is one nested branch, and 1 sends the nested form alone. A bound on planning
-    /// time, never on rows. 1 to [`MAX_KEYSET_SPLIT_BRANCHES`].
+    /// `ZN_KEYSET_SPLIT_BRANCHES`: most branches a search page is read as, each one range of an
+    /// index: the arms of an `or` (`zn_engine::registry::Model::arms`; more arms than this read the
+    /// `or` whole), each split after a cursor within this divided by the arms
+    /// (`zn_sql::keyset::split`); past it the leading runs are split while they fit and the rest is
+    /// one nested branch, and 1 sends the nested form alone. A bound on planning time, never on
+    /// rows. 1 to [`MAX_KEYSET_SPLIT_BRANCHES`].
     pub keyset_split_branches: usize,
 }
 

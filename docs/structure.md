@@ -43,15 +43,19 @@ znova/
   tools/code_map.py                                       ● generated code map (docs/generated/code-map.md)
   tools/base_data.py                                      ● regenerates modules/base/data/*.json
   tools/formula_vectors.py                                ● regenerates spec/vectors/formula.json (check_repo)
-  tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job)
+  tools/generate_vectors.py                               ● regenerates spec/vectors/generate.json (check_repo)
+  tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job and bench-measure.yml)
   tools/push_crates.py                                    ● the crates the pre-push hook lints (RO6)
-  tools/test_timings.py                                   ● each TypeScript test file's time, slowest first (CI)
+  tools/test_timings.py                                   ● each TypeScript test file's time, slowest first; --counts: every declared test reported (CI)
   tools/pnpm/                                             ● the pnpm CI installs (npm ci; lockfile pins every tarball)
   .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories); ○ nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
   dev/scenarios/                                          ○ zn generate scenarios: ci.json (run in CI), review.json (decisions 7.26)
-  spec/vectors/generate.json                              ○ shared vectors of the generators' value function, Rust + TS (decisions 7.26)
+  spec/vectors/generate.json                              ● shared vectors of the generators' value function, Rust + TS (decisions 7.26)
   spec/vectors/sequence.json                              ● shared vectors of numbered fields' formats and keys, Rust + TS (decisions 7.17)
+  spec/vectors/views.json                                 ● shared cases of the views pipeline: sources, entries, expected findings (decisions 4.4 part 3)
+  spec/vectors/url.json                                   ● static link cases of zn_template::url's mail and app modes (decisions 4.4 part 5)
+  spec/vectors/grammars.json                              ● names the view policy's grammars take and refuse, Rust + TS; patterns outside the subset (decisions 4.4 part 3)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
     zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
@@ -91,6 +95,12 @@ znova/
                                   as a fixed principal or behind the auth layer, no axum types in
                                   its surface; `logging`: the binaries' stderr logs (`zn-server`,
                                   `zn`), the only `tracing-subscriber` setup;
+                                  `writes`: writes per principal (decisions 8 "Writes per
+                                  principal"): a class for every route, the layer that takes a
+                                  token before a write's handler (`429 ZN-H443`), the bill and its
+                                  row meter settled on drop, the job lane's page, the
+                                  `ZN_WRITE*` settings and the `test-clock` feature's hand-moved
+                                  clock; `writes/tests.rs`, `tests/write_allowance.rs`;
                                   the job worker (`jobs`: the framework sweep and module schedules, a
                                   page at a time as their role through `records::schedule`, `ZN_JOBS`);
                                   no data caps on reads (decisions 3): pages cut to the answer
@@ -98,7 +108,9 @@ znova/
                                   keyset cursors `next`/`after` and `more` (`records/cursor.rs`),
                                   one related list paged on its own (`records/related.rs`,
                                   `.../records/{id}/related/{field}`), paged groups
-                                  (`records/group.rs`); `tests/answers.rs`;
+                                  (`records/group.rs`, groupable by zn-engine's `compile::group::term`,
+                                  the rule `zn check` applies to a view's default grouping);
+                                  `tests/answers.rs`;
                                   answers written in one pass into bytes that own their
                                   answer memory until freed (`records/json.rs`; decisions 3
                                   "Bytes and memory in flight"), deferred values `null` and
@@ -107,14 +119,36 @@ znova/
                                   the four write routes (`records/key.rs`, the `ZN_IDEMPOTENCY_*`
                                   settings `Idempotency`, decisions 3 "Request keys") and per-row
                                   unique conflicts (`records/changes.rs` `conflicts`);
-                                  `tests/idempotency.rs`;
+                                  `tests/idempotency.rs`; the password route (`records/password.rs`)
+                                  and the attach guard on `file` fields (`records/attach.rs`,
+                                  decisions 7.8 "As built, step 3b"); gapless numbering on the
+                                  write paths (`records/sequence.rs`, the draw and the
+                                  `sequence.explicit` record in `records/key.rs`' commit, decisions
+                                  7.17), `tests/sequence.rs`;
+                                  the audit log's read model (`records/audit.rs`, `POST
+                                  /audit/search` and `/audit/count`, decisions 7.7 "Reading";
+                                  `tests/audit_read.rs`); the audit records of writes to user
+                                  records (`records/user_audit.rs`, appended in `records/key.rs`'
+                                  commit, decisions 7.7 "As built (AUDIT-1, the user writers)"),
+                                  `tests/audit_users.rs`; a user turned off loses every session in
+                                  the same commit (decisions 7.7 "Ending sessions",
+                                  `tests/user_disable.rs`); writes only an account administrator
+                                  makes (`caller.rs` `account_admin`, `records/apply.rs`
+                                  `account_gate`, decisions 7.9 "Account administration",
+                                  `tests/account_admin.rs`); the principal cache told about every
+                                  model a write touched (`tests/principal_cache.rs`);
                                   `observe`: a `zn_obs` scope per request, HTTP metrics by route and
                                   class, the request line, `zn-request-id` and `"request"` in error
                                   answers (`tests/observe.rs`; the password route's own lines in
                                   `tests/password_log.rs`); `metrics`: the operator listener
                                   (`ZN_METRICS_ADDR`, `GET /metrics`, bearer token, rate, one scrape
                                   at a time) and every `stats()` read at scrape; `logging` also
-                                  `start` (JSON or text through the log queue) and `request`; benches
+                                  `start` (JSON or text through the log queue), `request` and
+                                  `panic_hook` (a panic logs `ZN-H499`, its thread and location,
+                                  never its message; both binaries install it); `harden::caught`
+                                  (a panicking handler answers `500 ZN-H499`, or `503 ZN-H455`
+                                  after its `COMMIT` was sent, `harden::panicked`;
+                                  `tests/panics.rs`, its own binary for the process-wide hook); benches
                                   `line` (the request line) and `layer` (observation around a stub
                                   router) for `tools/bench.py`; `listener`: both listeners' accept
                                   loop on hyper's HTTP/1 server connection (connection slots, the
@@ -148,6 +182,8 @@ znova/
                                   (`Compiler::formula`, `Compiler::for_formulas`), its result scale
                                   and size checked by `zn check` in `check/formula.rs` (`ZN-E270`,
                                   `E271`, cycles `E275`, the delta warning `E296`);
+                                  `check/accounts.rs`: the warning at a record rule writing user
+                                  records (`ZN-E520`, decisions 7.9 "Account administration");
                                   `tests/fixtures/formulas.json` holds the models of the formula
                                   vectors; mail definitions, mailboxes, action `sends` and timeline
                                   roles: `manifest/mail.rs`, `registry/mail.rs` (ids, shape, expiry,
@@ -169,7 +205,27 @@ znova/
                                   `manifest/sequence.rs` (`Sequence`, the format parser and renderer,
                                   `Reset::period`, `Date`; unit tests in `manifest/sequence/tests.rs`),
                                   `check/sequence.rs` (`ZN-E430`-`E437`, `E439`), `tests/sequence.rs`
-                                  (the findings and `spec/vectors/sequence.json`)
+                                  (the findings and `spec/vectors/sequence.json`); views (decisions
+                                  4.2 part 11): `manifest/view.rs` (`View`, `GroupTerm`, `Bucket`,
+                                  `Axis` and VK1's limits, which the SDK copies in `view-limits.ts`;
+                                  unit tests in `manifest/view/tests.rs`), and the views pipeline's
+                                  contract (decisions 4.4): `manifest/view/template.rs` (`Node`,
+                                  `Element`, `Directive`: a view's `template`), `manifest/view/patch.rs`
+                                  (`ViewPatch`, `Op`, `OpKind`, `Place`: `Manifest.view_patches`),
+                                  `manifest/view/policy.rs` (`ViewPolicy`, the typed reader of the SDK's
+                                  `view-policy.json`), `manifest/view/grammar.rs` (`Grammar`: the
+                                  policy's name grammars, a regular expression subset matched by a
+                                  Thompson automaton, its input bounded by `MAX_MATCH_BYTES`), each with its `tests.rs` beside it; a disabled
+                                  `views/<name>.vue`, a view or a patch file, accepted by
+                                  `check/local.rs` (`ZN-E185`),
+                                  `view_types.rs` (the view types registry: `ViewTypes`, `ViewKind`
+                                  and the framework's kinds, 11.4), `registry/views.rs` (the views,
+                                  `Registry::view`, `Registry::offered` with the generated views;
+                                  `ZN-E519`; `registry/views/tests.rs`), `check/views.rs` (kinds and keys `ZN-E517`, the default
+                                  grouping `E518`, generated names `E519`), `compile/group.rs` (the
+                                  group route's groupable rule, `group::term`, which zn-server's
+                                  `records/group.rs` calls), `tests/views.rs` with
+                                  `tests/fixtures/views.json` (the golden table of kinds)
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -180,13 +236,17 @@ znova/
                                   stored sum moved by its owners' deltas; `render/links.rs`:
                                   `InsertLinks`, the links of many records of one `ref_many` field in
                                   one statement (two arrays); point lookups prepared per reader
-                                  in `db/prepared.rs`; three lanes, point readers, leased range
+                                  in `db/prepared.rs`, and the job lease once per writer
+                                  connection on a generic plan in `db/generic.rs` (proved by
+                                  `tests/lease_prepared.rs`); three lanes, point readers, leased range
                                   scanners and writers, each with its server-side bounds as startup
                                   options in `db/limits.rs` (`Limits`, `Waits`, `Opening`,
                                   `DbConfig::requests|jobs|install|check`), the per-tenant share,
                                   reconnect backoff and lane metrics in `db/lane.rs`), `control`
                                   (tenants, hosts; `control::migrator`: ledger, lock, the schema release, the tenants'
-                                  finished targets in `migrator/sync.rs`, the relaxed columns and
+                                  finished targets in `migrator/sync.rs`, the numbers a numbered
+                                  field's unique index refuses counted per tenant in
+                                  `migrator/numbered.rs`, the relaxed columns and
                                   their mark in `migrator/relaxed.rs` with `Db::read_trusting`
                                   sending a trusted page only on a leased scanner before an
                                   instant, `tests/relaxed.rs`; `control::changes`: the
@@ -196,6 +256,11 @@ znova/
                                   LOCKED`, idempotent enqueue, the tick lock, purge), `meter`
                                   (statements, syncs and round trips per task; feature `meter`, tests only),
                                   `tls` (rustls connector; `sslmode`, `sslrootcert`, decisions 7.3);
+                                  `task` (`task::stopped`: the fixed text of a joined task that
+                                  panicked or was cancelled, used by every crate that joins one, so
+                                  a panic's payload never reaches an error or a log line; here
+                                  beside `block_on`, as the one runtime helper every such crate
+                                  already depends on);
                                   formula computes (`query::Expr`, `Recompute`, `computed` on
                                   `Insert`/`Update`) rendered in `render/expr.rs`, unit tests in
                                   `render/tests/expr.rs`, live digits and tenant isolation in
@@ -242,7 +307,18 @@ znova/
                                   `sql-0003-request-keys`: claim, guarded finish, look-up, sweep;
                                   wave item `Item::Fixed`) and `collisions` (unique conflicts per
                                   row in one statement, `render/collisions.rs`), live in
-                                  `tests/request_key.rs`; `principal` (the principal read: a
+                                  `tests/request_key.rs`; `sequence` (`zn_sequence_counter`,
+                                  migration `sql-0010-sequence-counter`: the key builder, the
+                                  renderer, the draw, the date fills, `Numbering` with a
+                                  create's numbering and its `sequence.explicit` record;
+                                  decisions 7.17), unit tests in `sequence/tests.rs`, live in
+                                  `tests/sequence.rs`; `cascade` (the delete jobs' tables
+                                  `zn_cascade` and `zn_cascade_work`, migration
+                                  `sql-0011-cascade`, the checks `frozen_row`, `free_row`,
+                                  `frozen_targets` and `free_targets` every write composes in;
+                                  decisions 2.2 "Deletes too big for one request"), unit tests
+                                  in `cascade/tests.rs`, live in zn-server's `tests/cascade.rs`;
+                                  `principal` (the principal read: a
                                   session or a user with its companies and roles in one
                                   statement, `Db::principal`, text in `render/principal.rs`,
                                   unit tests in `principal/tests.rs`; decisions 7.1); `secret`
@@ -279,7 +355,12 @@ znova/
                                   `partition/tests.rs`) and `control/migrator/partitions.rs`
                                   (`Migrator::partitions`: make ahead for every table, then per
                                   table finish a pending detach, indexes, expire, past failures),
-                                  live in `tests/partitions.rs`; `files` (`zn_blob`, `zn_file`,
+                                  live in `tests/partitions.rs`; `audit` (the audit log,
+                                  decisions 7.7: `audit/body.rs` the records and the append,
+                                  `audit/verify.rs` verification and anchors, `audit/read.rs` the
+                                  read model `Db::audit_page` and `Db::audit_count`; unit tests in
+                                  `audit/tests.rs` and `audit/read/tests.rs`), live in
+                                  `tests/audit.rs`; `files` (`zn_blob`, `zn_file`,
                                   `zn_file_derived`, `zn_blob_trash`, migration
                                   `files-0001-tables`, listed by zn-install; decisions 7.8), unit
                                   tests in `files/tests.rs`, live in zn-schema's `tests/files.rs`,
@@ -295,7 +376,8 @@ znova/
                                   list, live in zn-server's `tests/startup.rs`; decisions 7.1)
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
-                                  filter nothing else covers and one `(tenant_id, t1, ..., id)` index
+                                  filter nothing else covers, `(tenant_id, column, <default order>, id)` for
+                                  a carried rule's `=` condition (zn-engine `paths/listed.rs`) and one `(tenant_id, t1, ..., id)` index
                                   per default order, each term in its direction (`tests/paths.rs`)
     zn-runtime/                 ● QuickJS logic bridge + runtime pool (only crate allowed `unsafe`, only in `src/quickjs/raw.rs`); engine conformance suite in `tests/conformance/`; the pool's caller deadline, abandoned-call skip and per-tenant queue share (`pool.rs` on `zn-fair`, scripted-engine tests in `pool/tests.rs`); one trial load per module bytecode, shared by installs at the same time (`pool/flight.rs`); the kept runtimes accounted by measured memory in one budget with a share per tenant (`pool/cache.rs`); the many-tenant cache probe (`examples/cache.rs`) the cached pool call bench (`benches/pool_call.rs`) and the runtime build bench (`benches/instantiate.rs`, a runtime from bytecode with its realm frozen); the realm freeze every runtime runs before the bundle (`src/quickjs/realm.js`, compiled once by `realm.rs`; conformance `tests/conformance/realm.rs`); turns between tenants by run time on each engine thread (`pool/turns.rs`, the thread's `Lane` in `pool.rs`); each call's `Timing` (when its thread took it, how long it ran) through `Reply::send_timed`, and `Reply::taken` at the take, so a caller that stopped waiting still splits wait from run time (rule 20)
     zn-testkit/                 ● template databases, `TestDb` clone per test, `measure` + `Budget` for the
@@ -318,7 +400,10 @@ znova/
                                   (`pages.rs`); the key of a run's target, so tenants already up to
                                   date are skipped (`sync.rs`); the columns a plan makes nullable
                                   recorded and waited for before `NOT NULL` goes (`apply.rs`,
-                                  `install-0007-relaxed`, `tests/relaxed.rs`)
+                                  `install-0007-relaxed`, `tests/relaxed.rs`); the unique index of a
+                                  field installed numbered before SQ1 built once, repeated numbers
+                                  refused with `ZN-H819` (`apply.rs`, `install-0008-numbered`,
+                                  `tests/numbered.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (`Loader`: trusted, or cut to the
                                   caller's reads, within the logic input limit while it reads), values between the database, columns and logic JSON, the
@@ -337,15 +422,16 @@ znova/
                                   its lease), schedule `tick` (a firing skipped while its kind is pending),
                                   admission per tenant (`Admit`: a suspended one gets framework work
                                   only), a shutdown grace, the queue migration, the framework sweep
-                                  and `purge`; all SQL in `zn_sql::queue`; job slots on `zn-fair`
+                                  (`sweep.rs`: `SweepConfig`, `Swept`, `sweep_parts`, `purge_page`); all SQL in `zn_sql::queue`; job slots on `zn-fair`
                                   (one per writer, a share per tenant), the continuous loop in
                                   `serve.rs` (`Due` listing, round robin, visit bounds, jobs cut at
-                                  shutdown released), spread firings (`tick_spread`, `offset`), the
+                                  shutdown given back by token, one write per tenant), spread firings (`tick_spread`, `offset`), the
                                   lease index migration `jobs-0002-lease`, the purge's index
                                   migration `jobs-0003-purge`; effect jobs (`handler.rs`
                                   `EffectHandler`, `Finish`, `Callers`; `effect.rs` the three-phase
                                   runner: claim on a writer slot, perform on an effect slot with no
-                                  transaction, record always, `OutcomeSink`, `EffectKeys`;
+                                  transaction, record always, `OutcomeSink`, `EffectKeys` keyed by
+                                  the host's `EffectKeyer` (`Handlers::with_effect_keys`);
                                   `tests/effects.rs`), caller-carrying `zn.*` kinds
                                   (`enqueue_caller`, the principal reloaded at run);
                                   `metrics.rs` (rule 20: outcomes, retries, run time, queue wait and
@@ -402,11 +488,18 @@ znova/
                                   principal cache (`cache.rs`: a shard per tenant, byte budgets, the
                                   shared `Signed` principal and grants, one refresh in flight per
                                   token; unit tests in `cache/tests.rs`), the hash pool's per-tenant share on
-                                  `zn-fair` (`password.rs`; `tests/fairness.rs`); later passkeys,
+                                  `zn-fair` (`password.rs`; `tests/fairness.rs`), the write
+                                  allowances (`allowance.rs`: token buckets per principal and
+                                  lane, staff and portal maps per tenant under one bound with a
+                                  debt ledger; `allowance/tests.rs`, `tests/allowance_memory.rs`); later passkeys,
                                   OAuth 2.1 server, API keys
-    zn-secret/                  ● stored secrets (decisions 7.6): `keys` (the key file `ZN_KEY_FILE`
+    zn-secret/                  ● stored secrets (decisions 7.6): `checked` (the one checked open of a
+                                  file holding a secret: regular file or a link to one, a nonblocking
+                                  open, owner and mode checked on the open file; `ZN_KEY_FILE` and
+                                  zn-server's `ZN_METRICS_TOKEN_FILE`), `keys` (the key file `ZN_KEY_FILE`
                                   checked on the open file, `keygen`, the `Wrapper` trait, data keys),
-                                  `cipher` (AES-256-GCM-SIV through aws-lc-rs, the format, `wipe`,
+                                  `keyed` (derived keys, one per `Purpose`, and their HMAC-SHA256
+                                  `Keyed::digest`), `cipher` (AES-256-GCM-SIV through aws-lc-rs, the format, `wipe`,
                                   `Plain`), `binding` (labelled length-prefixed associated data),
                                   `rules` (names, canonical origins and uses), `limits`
                                   (`ZN_KEY_VERSION`, `ZN_SECRET_*`), `store` (`Keys` and the start's
@@ -423,18 +516,54 @@ znova/
                                   (the type from the bytes, capped), `types` (the extension table,
                                   the field's `mime`, image sides), `name` (NFC and the name rules),
                                   `commit` (one round trip for known bytes, two for new ones; SQL in
-                                  `zn_sql::files::blobs`); upload slots and spool bytes on `zn-fair`;
+                                  `zn_sql::files::blobs`), `steps` (`Steps`: every blocking file step
+                                  under a permit held until its thread is done); upload slots, spool
+                                  bytes and file steps on `zn-fair`;
                                   `tests/commit.rs` against Postgres; the route is zn-server's
                                   `files.rs`
+    zn-template/                ● the template language (decisions 7.24), no dependency: `markup` (the
+                                  strict reader: well formed, five named entities, comments dropped,
+                                  `MAX_TEMPLATE_BYTES`, nodes and depth), `expr` (the closed expression
+                                  grammar, the fixed function list, `MAX_EXPR_NODES`), `tree` (the
+                                  allowlist checker over the syntax tree: elements and attributes per
+                                  output kind, conditions, loops, `z-limit` and `z-more`, blocks),
+                                  `css` (a mail stylesheet by an allowlist over its parsed rules),
+                                  `slots` (subjects and file names with `{path}` slots), `url` (the
+                                  static link check), `patch` (block patches, applied in dependency
+                                  order), `types` (typed checks against the manifest through the
+                                  `Schema` trait), `set` (every template of an installation at once,
+                                  what `zn check` calls) and `limits` (the contract constants); codes
+                                  `ZN-E495`-`ZN-E499`; the evaluator and writers come with TP2
     zn-mail/  zn-sanitize/  zn-report/  zn-i18n/  zn-money/  zn-seq/  zn-hooks/  zn-search/
     zn-ai/  zn-formats/   ○
 
   packages/                     TypeScript
-    sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), field
+    sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), caller
+                                  checks (caller.ts, decisions 2.2), field
                                   chains (chain.ts), conditions, formulas, roles, the filter AST, logic
-                                  bundle and generated glue (`zn-build`, bundle.ts, glue.ts), the records
+                                  bundle and generated glue (`zn-build`, bundle.ts, glue.ts; its outputs
+                                  written whole into real folders only, outputs.ts), the records
                                   runtime (records.ts, also `ctx.after.mail` and the `send_mail` op),
-                                  mail definitions (mail.ts, the `mail/` layout in mail-files.ts) and
+                                  mail definitions (mail.ts, the `mail/` layout in mail-files.ts),
+                                  reports (report.ts), volume generators (decisions 7.26: `generator` and
+                                  `extendGenerator` in generator.ts, with `readGenerators`, zn-build's check
+                                  of what the sandbox reports before it writes dist/generators.json, the
+                                  recipe kinds and `recipe.*` in generate-recipe.ts, the fake catalogue in
+                                  generate-catalogue.ts, the counter-based generator in
+                                  generate-counter.ts, the value function and
+                                  the `generators` helper for `fn` recipes in generate-value.ts) and the template files zn-build writes into the
+                                  manifest (template-files.ts; the contract limits it shares with
+                                  zn-template in template-limits.ts), the views zn-build reads into the
+                                  manifest (view-files.ts: the folder, the blocks, the root, the group-by
+                                  grammar, `withViews`; parsed by Vue's template parser in view-parse.ts,
+                                  the only importer of Vue, in the build's parent only, inside a worker
+                                  thread of its own with a deadline and a heap limit
+                                  (`ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`; its start
+                                  under its own `VIEW_START_MS`); the contract
+                                  limits it shares with zn-engine's `manifest/view.rs` in
+                                  view-limits.ts; decisions 4.2 part 11; the element policy both sides
+                                  read, view-policy.json, and the template and patch types in
+                                  manifest.ts, decisions 4.4), and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules;
@@ -443,18 +572,21 @@ znova/
                                   `@znova/sdk/api` (the record API's request and answer envelopes for
                                   clients, types only: api.ts; decisions 3 "No data caps")
     client/                     ○ @znova/client: shell, renderers, record store, registries, tokens
-    vite-plugin/                ○ compiles the merged .vue templates (patches applied by zn-build) with Vue
+    vite-plugin/                ○ compiles the merged .vue templates (patches applied by zn-engine, decisions 4.4) with Vue
     ui-driver/                  ○ `zn ui`: our own Chrome DevTools driver for screenshots and UI checks
 
   modules/                      ● first-party modules (anatomy in section 3, catalogue in section 5): base;
-                                tsconfig.json (type checks every module), data_check.ts + data.test.ts
-                                (shipped data of every module checked against its manifest and logic)
+                                tsconfig.json (type checks every module), data.test.ts (facts about
+                                base's shipped data; the data itself is checked by zn-build, section 7)
   spec/                         ● manifest.schema.json, filter-ast.schema.json, vectors/ shared by Rust + TS tests
-                                  (formula.json: the formula specification, generated by tools/formula_vectors.py);
+                                  (formula.json: the formula specification, generated by tools/formula_vectors.py;
+                                  generate.json: the generators' values, generated by tools/generate_vectors.py);
                                   examples/ modules built by the SDK, read by zn-engine's contract test;
+                                  upgrade/ the upgrade gate's seed and fixture module, one folder per
+                                  version, each type checked alone by `pnpm typecheck` (`tsconfig.fixture.json`);
                                 ○ openapi/: golden OpenAPI documents (decisions 7.1 "The OpenAPI document")
   recipes/                      ○ framework-upgrade codemods, one folder per release
-  e2e/                          ○ Playwright journeys
+  e2e/                          ○ end-to-end journeys driven by `zn ui`
   evals/                        ○ AI authoring and agent evals
   docs/                         decisions.md, structure.md, guide/ (hand-written: operations.md),
                                 generated/ (ignored: code-map.md, rebuilt at session start)
@@ -472,11 +604,11 @@ retire once none uses them.
 modules/<name>/
   module.ts                 defineModule({ name, version, framework, depends, capabilities, public,
                             disabled }); disabled: files switched off while debugging, e.g.
-                            ["models/order_line.ts"]: not loaded, tables and data kept, a dev build
-                            (decisions 5)
+                            ["models/order_line.ts", "views/order_board.vue"]: not loaded (a view not
+                            built into the manifest), tables and data kept, a dev build (decisions 5)
   roles.ts                  defineRoles({ user: { label, help }, manager: { ..., implies: ["user"] } }):
                             the module's roles, ids <name>:<role>
-  models/
+  models/                   only snake_case .ts files and their .test.ts, directly here (ZN-M038, decisions 4)
     <entity>.ts             export const Order = model("<name>:<entity>", { label, help, display, order,
                             fields (one chain per field), capabilities, computes, defaults, checks,
                             suggest, actions, principal, access: { can, rules, follow } })
@@ -494,30 +626,42 @@ modules/<name>/
   .gen/                     never committed; only in the folder that holds modules: models.d.ts, the
                             typed registry `zn-types` writes from the built manifests (`pnpm typecheck`)
   views/
-    <name>.vue              a view: root <form-view|list-view|kanban-view|search-view model name>, our
-                            components + free HTML + Vue syntax; small <script setup>/<style scoped>
-                            inline, large ones in <name>.ts / <name>.css beside it
-    <name>_patch.vue        <patch view="<module>:<view>"> before/after/inside/replace/set/move/wrap/
-                            hide on element ids (decisions 4 "Views")
+    <name>.vue              a view: root <kind-view model="<module>:<entity>" name? label? group-by?
+                            kind keys?> (kinds and keys: decisions 4.2 part 11), our components + free
+                            HTML + Vue syntax; one <template>, small <script setup lang="ts">/<style
+                            scoped> inline, large ones in <name>.ts / <name>.css beside it; nothing
+                            else in views/ (ZN-E519); <name> snake_case of at most 63 bytes (70 for a
+                            generated view's name, <entity>_list/_form/_search); at most 512 views.
+                            zn-build reads each with Vue's template parser and writes its root
+                            declaration into the manifest's `views` (VK1; the tree with the views
+                            pipeline)
+    <name>.vue              or a patch: <patch view="<module>:<view>"> with add/swap/remove/set/move/
+                            wrap on element ids (decisions 4 "Views"; with the views pipeline, ZN-M053
+                            until then)
   menus.ts                  navigation entries; also feed the command registry
   sequences.ts  schedules.ts  hooks.ts                    only when used; a schedule names an
                                                           exported function of a model or lib file
   reports/<report>/
-    <report>.html           layout in the template language (decisions 7.24; planned)
+    <report>.html           layout in the template language (decisions 7.24), written into the
+                            manifest by zn-build
     <report>.ts             export const Invoice = report("<module>:<name>", { label, help, model, roles,
-                            records, language, filename, reads, data, ai }): exactly one per folder
+                            records, language, filename, reads, data, customize, ai }): exactly one
+                            per folder (ZN-E499)
     <report>.test.ts        optional
-    assets/                 images only (PNG, JPEG, SVG), checked at build
+    assets/                 images only (PNG, JPEG, SVG, lowercase names); the names are listed in the
+                            manifest, the bytes checked when the worker embeds them (TP1)
   partials/<name>.html      <z-partial of="<model>" public="true">: a block other templates include
-                            (decisions 7.24; planned)
-  patches/<name>.html       <z-patch template="<id>">: block patches of another module's mail or report
-                            (decisions 7.24; planned)
+                            (decisions 7.24; ZN-E497)
+  patches/<name>.html       <z-patch template="<id>"> with <z-add place="above|below|start|end"|z-swap|
+                            z-remove block="<name>">: block patches of another module's mail or report
+                            (decisions 7.24; ZN-E498)
   mail/<name>/
     <name>.ts               export const QuoteSent = mail("<module>:<name>", { label, help, model,
-                            records, stream, to, roles, subject, reads, ai, ... }): exactly one per
+                            records, stream, to, roles, subject, customize, ai, ... }): exactly one per
                             folder; an action lists it in `sends` and calls ctx.after.mail(...)
     <name>.html  <name>.css the body (z-block, z-field) and its styles, CSS inlined at send (the
-                            template language: decisions 7.24); nothing else in the folder
+                            template language: decisions 7.24)
+    <name>.txt              optional: the text part written by hand (template elements only)
     <name>.test.ts          optional
   mailboxes.ts              export const Support = mailbox("<module>:<name>", { model, role, create,
                             writes, ... }): inbound handlers; the functions are exports of a model or
@@ -534,9 +678,10 @@ modules/<name>/
   data/                     shipped records with stable keys (installed always; format below)
   demo/                     sample records, loaded only into tenants with the demo mark, in pages
                             (decisions 7.26; today: only with the executor's demo option)
-  generators/<entity>.ts    exports generator("<module>:<entity>", { fields, children, trashed }):
-                            volume recipes; generators/<module>_<entity>.ts holds extendGenerator(...)
-                            for a model the module extends (decisions 7.26; planned)
+  generators/<entity>.ts    exports one generator("<module>:<entity>", { fields, children, trashed }):
+                            volume recipes; generators/<module>_<entity>.ts exports one
+                            extendGenerator(...) for a model the module extends, and each file the
+                            functions its fn recipes name (decisions 7.26)
   migrations/
     <version>_<what>.ts     defineMigration + its required test
   import-maps/              saved column mappings for data imports (spreadsheet column -> field)
@@ -555,9 +700,9 @@ modules/<name>/
                             named <module>$<entity>$<section>$<name>; the manifest records its
                             SHA-256, exports and source lines); committed for the
                             spec examples and for modules/ (CI rebuilds them `--frozen` and refuses a
-                            diff); generators.json and generators.js when the module has generators/,
-                            outside the manifest and the logic bundle, inside the contents list
-                            (decisions 7.26; planned)
+                            diff); generators.json when the module has generators/ (one entry per
+                            definition, sorted by file), outside the manifest and the logic bundle,
+                            and generators.js with the fn functions (DD5, planned) (decisions 7.26)
 ```
 
 **Shipped data** (`data/`, and `demo/` in the same format; agreed with the install executor,
@@ -576,7 +721,7 @@ decisions 5 "Shipped data"). `data/<entity>.json` holds records of the module's 
 
 - `key` is `snake_case`, unique per (module, model): (module, model, key) is the record's stable
   external key. Shipped keys are permanent: never re-key a record (a new key is a new record, and
-  the old key is retired, its record kept). One record per line, exactly as `renderDataFile` in `modules/data_check.ts` writes
+  the old key is retired, its record kept). One record per line, exactly as `renderDataFile` in `packages/sdk/src/data-check.ts` writes
   it, so a change is a one-line diff.
 - `values` use the record API's create encoding (decimals as strings, ISO dates, enum keys); unknown,
   system, computed, secret, `file` and `children` fields are refused, and every required field
@@ -587,10 +732,12 @@ decisions 5 "Shipped data"). `data/<entity>.json` holds records of the module's 
   error. `data/` may reference `data/`; `demo/` may reference `data/` and `demo/`. Records of the
   principal model and its role model are refused (users come from tenant bootstrap, role records
   from the install step).
-- `modules/data_check.ts` (`checkData`) checks all of this, plus unique constraints (defaults
-  included), the module's logic constraints run on the records (a constraint whose `depends` it
+- `zn-build`'s data check (`packages/sdk/src/data-check.ts`, `checkData`) checks all of this after every
+  build, over the folders of the run, plus unique constraints (defaults included), the module's logic
+  constraints run on the records in the data sandbox (`data-logic.ts`; a constraint whose `depends` it
   cannot build a batch for is a finding, never skipped), and that each `dist/logic.js` matches its
-  manifest's `sha256`; `modules/data.test.ts` runs it over modules/ and over bad fixtures.
+  manifest's `sha256`; any finding fails the build. `packages/sdk/test/data-check.test.ts` runs it over bad
+  fixtures.
 - Module `base`'s reference data is regenerated with `tools/base_data.py` (sources and licences in
   `DEPENDENCIES.md`, "Data sources").
 
@@ -619,7 +766,8 @@ A module sits on the lowest layer its dependencies allow. Lower layers never dep
 
 ```
 L0  base            users, roles, companies, currencies, countries, languages, units of measure,
-                    user preferences (dock, widgets, window and pane layouts); built: modules/base
+                    user preferences (dock, widgets, window and pane layouts), the company brand and
+                    the public partials base:address and base:signature; built: modules/base
 L1  master data     contacts · product
 L2  apps            crm · sales · purchase · invoicing · accounting · inventory · project · hr · ...
 L3  bridges         sales_inventory · sales_invoicing · purchase_inventory · inventory_accounting · ...
@@ -636,7 +784,7 @@ installed, so users never pick one by hand.
 | Phase | Modules | What it proves |
 |---|---|---|
 | 1 | base, contacts, product | models, references, default views, security, import |
-| 2 | crm | kanban, activities, timeline, AI search on records |
+| 2 | crm | board, activities, timeline, AI search on records |
 | 3 | sales, invoicing, sales_invoicing | sequences, money, taxes, PDF reports, mail, bridges |
 | 4 | accounting, inventory_accounting | double entry, immutability, period locks, scale of journal lines |
 | 5 | inventory, sales_inventory, purchase, purchase_inventory | stock moves, valuation, high write volume |
@@ -665,8 +813,8 @@ capability, which then lands in the framework first, for every module.
    compute reaching `lib/*.server.ts` (ZN-M051).
 5. Extend other modules only through `extend()`, `<patch>` on element ids, registries and declared
    hooks. Never by copying or patching their files.
-6. Every migration has a test; every model file with behaviour and every lib file has a test file beside
-   it.
+6. Every migration has a test; every model file with behaviour and every lib and logic file has a test file beside
+   it. `check_repo.py` gates them (and that every test file runs).
 7. Translations: user-facing text only through message keys; `en.json` is generated.
 8. Custom UI as `.vue` components in `web/`, styled with tokens only.
 9. `version` is semver; `framework` is a compatible range; a breaking change bumps major and ships a
@@ -683,7 +831,8 @@ capability, which then lands in the framework first, for every module.
 zn new module <name> [--depends a,b] [--dir P]  scaffold module.ts and models/
 zn new model <module>:<entity> [--dir M]        models/<entity>.ts (model()) and models/<entity>.test.ts
 zn build [dir...] [zn-build options]            the SDK's zn-build: manifest, logic bundle, lockfile;
-                                                many folders build in dependency order
+                                                many folders build in dependency order; then the
+                                                shipped data of each is checked (fails on a finding)
 zn check [dir...] [--json]                      engine checks plus the bundle loaded in QuickJS:
                                                 every finding with code, file, line, fix
 zn test [dir] [--json]                          model, lib and logic tests in QuickJS against the
@@ -692,6 +841,7 @@ zn plan [--json]                                schema plan of ZN_MODULE_PATH, r
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
            [--all-tenants] [--compute-ms N]     the production runner (a Job before the
            [--page-budget-ms N] [--lock-wait-ms N]
+           [--cascade-wait-ms N]
            [--json]                             rollout): framework migrations, then install
                                                 or upgrade; needs ZN_ADMIN_DATABASE_URL
                                                 (ZN-C720, as plan and tenant create|release);
@@ -707,6 +857,11 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 migration lock another process holds, 1000
                                                 to 86400000 (ZN_MIGRATION_LOCK_WAIT_MS,
                                                 600000; ZN-S396; past it ZN-S395);
+                                                --cascade-wait-ms: how long to wait for
+                                                delete jobs too big for one request, per
+                                                wait point, 0 to 86400000
+                                                (ZN_INSTALL_CASCADE_WAIT_MS, 900000;
+                                                ZN-M102; past it ZN-M096);
                                                 concurrent index builds and drops wait for
                                                 their locks up to
                                                 ZN_INSTALL_CONCURRENT_LOCK_MS (600000;
@@ -719,9 +874,14 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 halvings (a page past the logic deadline or
                                                 memory limit) and
                                                 second tries (a page of one row), pages
-                                                over the page budget,
+                                                over the page budget, its shipped data's
+                                                settle halvings (decisions 2.2 "Settle
+                                                pages"),
                                                 each tenant held with its install error, and
-                                                how many tenants were already up to date;
+                                                how many tenants were already up to date,
+                                                and the time waited for delete jobs and the
+                                                held tenants' jobs refused (--json:
+                                                cascade_waited_ms, cascade_refused);
                                                 a release making columns nullable records
                                                 them, then waits the larger of ZN_RELAX_WAIT_MS
                                                 and the stored G on the database's clock (not
@@ -844,16 +1004,42 @@ zn passwords check <file>                       verifies a list as the server do
                                                 and ZN_BREACHED_MAX_SHARDS apply; ZN-A622)
                                                 and prints its entries, shards, bytes, build
                                                 time, age and source
+zn jobs requeue <host> (--id N | --kind K [--after N]) [--dry-run] [--json]
+                                                dead jobs made ready again in place
+                                                (decisions 2.3 "Requeue of a dead job"):
+                                                attempts 0, run_at now, id, payload,
+                                                principal and key kept; only rows buried
+                                                inside ZN_JOBS_KEEP_DEAD_H; by kind in
+                                                keyset pages of ZN_JOBS_REQUEUE_PAGE (500,
+                                                1..1000) until a short page, each its own
+                                                transaction as the application role with a
+                                                job.requeue record (the release read on the
+                                                control role, never the owner), 6 statements in 2 round
+                                                trips (4 in 2 when nothing is taken), on
+                                                ZN_DB_STATEMENT_TIMEOUT_MS and
+                                                ZN_DB_LOCK_TIMEOUT_MS; one stdout line per
+                                                page with its --after cursor (--json: the
+                                                route's answer), never a payload; refused
+                                                before any page: ZN-J841 unknown kind,
+                                                ZN-J844 page setting or record size,
+                                                ZN-C708 not the installed release, ZN-C707
+                                                and ZN-H426 for a host not active or held;
+                                                ZN-J840 no such dead job, ZN-J842 wrong
+                                                principal shape (left, or by --id refused),
+                                                ZN-J843 a lock or deadlock after 3 retries
+                                                (the cursor named), ZN-J845 a broken count
 zn openapi [--roles R,R] [--module M]           planned: the OpenAPI document for a role set from
                                                 ZN_MODULE_PATH, as the route serves it (decisions
                                                 7.1 "The OpenAPI document")
 zn-build <dir>... [--rename A=B] [--retire K] [--frozen] [--rebuild] [--module-path D]
-                                                @znova/sdk: manifest, logic bundle, lockfile;
-                                                an unchanged module is reused ("unchanged")
+                                                @znova/sdk: manifest, logic bundle, lockfile,
+                                                dist/generators.json when generators/ holds
+                                                recipes; an unchanged module is reused ("unchanged")
 ```
 
 `zn` is `crates/zn-cli` (help text in `src/help.rs`, `zn help` and `zn <command> --help`; errors
-`ZN-C701`-`ZN-C711`, `ZN-C720`-`ZN-C723`). Database commands read `ZN_DATABASE_URL`,
+`ZN-C701`-`ZN-C711`, `ZN-C720`-`ZN-C723`, and the library codes it passes through, such as `ZN-J840`-`ZN-J845`
+of `zn jobs requeue`). Database commands read `ZN_DATABASE_URL`,
 `ZN_CONTROL_DATABASE_URL` and `ZN_MODULE_PATH` like zn-server (`zn serve` also needs `ZN_BREACHED_FILE`, a
 list or `off`: unset refuses the start with `ZN-A623`); `zn migrate`, `zn plan`, `zn tenant
 create`, `zn tenant release` and `zn maintain` also `ZN_ADMIN_DATABASE_URL` (`ZN-C720` without it), which `zn
@@ -863,9 +1049,10 @@ next to `zn` (above its binary, or in the repository it was built in; never one 
 on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
 `$NVM_DIR`'s, `~/.nvm` by default), passing it only `PATH`, `HOME`, `NVM_DIR`, `ZN_NODE`, `ZN_LOG`,
 `ZN_MODULE_PATH`, `TMPDIR`, `XDG_CACHE_HOME`, `ZN_BUILD_DEFINITION_DEPTH`, `ZN_BUILD_DEFINITION_NODES`,
-`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS` and `ZN_BUILD_CHECK_REQUEST_MS` (as
+`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`, `ZN_BUILD_DATA_ROWS` and `ZN_BUILD_DATA_BYTES` (as
 `zn help build` lists them); `zn check` runs no Node.js. `zn check` points each finding at the source file and line
-(`check/locate.rs`: the model, security or principal file, else the line in `dist/manifest.json`).
+(`check/locate.rs`: the model, security or principal file, a view's `views/<name>.vue` at its root attribute, else
+the line in `dist/manifest.json`).
 `zn test` checks the bundle as an install does, has the SDK build a test module (`tests.ts`: the bundle,
 a `node:test`/`node:assert/strict` stand-in from `test-engine.ts`, each test file), and runs each case
 in QuickJS under the engine's limits, a fresh runtime after a case that hit one; frames map back to the
@@ -898,21 +1085,24 @@ built in the same run; a folder given twice, one module twice or a cycle is `ZN-
 neither among the folders nor built on the module path `ZN-M121`, both before anything is written, and
 `--rename` / `--retire` take one folder. Up to `ZN_BUILD_SANDBOXES` folders are evaluated at once
 (default: the processors Node may use, at most 4). A module whose inputs are all as at its last build
-(its folder but `dist/`, the SDK, the `spec/` schemas, Node, TypeScript, the definition limits, and the
+(its folder but `dist/`, the SDK, the `spec/` schemas, Node, TypeScript, the view parser's packages (every
+package of `@vue/compiler-dom`'s resolved closure, by manifest hash and real path), the definition limits, and the
 manifests and lockfiles of the modules it reads) and whose files are what that build wrote is reused and printed as `unchanged`
 (`packages/sdk/src/stamp.ts`, decisions 4 "Build cache and parallel sandboxes"); the record of the last
 build lives in `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else
-`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v1/`, and `compile/`, Node's compile
-cache of the SDK sources, a folder per checkout that the sandbox only reads, pruned after 30 idle days: decisions 4
+`~/.cache/znova/zn-build`; `off` for none; a stamp folder per format, `v2/` since the stamp covers
+`dist/generators.json`, which also holds the data check's last clean check per set of folders
+(`data-<hash>.json`, #779), and `compile/`, Node's compile cache of the SDK sources, a folder per checkout that
+the sandbox only reads, pruned after 30 idle days: decisions 4
 "The compile cache"), never in the
 repository, and CI sets it `off`, so CI always builds; a cache folder another user could write to is not
 used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`,
-`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
+`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`, `ZN_BUILD_DATA_ROWS`, `ZN_BUILD_DATA_BYTES` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
 `ZN-M123`, a setting out of range `ZN-M122`. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
-bounded child process (`shadow-parse.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; `ZN_BUILD_CHECK_MS` (30 s) and 4 MB of answer per folder in the batch, `ZN_BUILD_CHECK_REQUEST_MS` (10 s) per compiler request, one more try with a new compiler when it stops or stalls, its last stage mark named in every error: decisions 4 "The check's own bounds"; a batch's files are read only when it is sent), for a `today`, `always` or `never` that is not the SDK's
+bounded child process (`shadow-parse.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; `ZN_BUILD_CHECK_MS` (30 s) and 4 MB of answer per folder in the batch, `ZN_BUILD_CHECK_REQUEST_MS` (10 s) per compiler request, one more try with a new compiler when it stops or stalls, its last stage mark named in every error: decisions 4 "The check's own bounds"; a batch's files are read only when it is sent; its compiler reads the sources and nothing else, from a full request file system and a host file system serving only them, `shadow-host.ts`), for a `today`, `always` or `never` that is not the SDK's
 (`packages/sdk/src/shadow.ts`, ZN-M092), for a name starting with `__zn` (ZN-M135) and for a binding of a
 global of the logic runtime, or an assignment of one by name (ZN-M136, the list `packages/sdk/src/runtime-globals.json`, held
 equal to `zn_runtime::GLOBALS` by `crates/zn-runtime/tests/conformance`; the same parse reads every compute
@@ -939,6 +1129,18 @@ generates from what the definitions declared (`glue.ts`, typed by the dependenci
 the sandbox evaluates a stand-in with the same names), the bundle evaluated once to read its exports.
 The build prints every file it wrote (`wrote dist/manifest.json,
 dist/logic.js, schema.lock.json`) and fails when a named logic function is not exported (`ZN-M039`).
+Then it checks the shipped records of every folder of the run (`data/`, `demo/`; section 3 "Shipped data")
+against the manifests without a database (`packages/sdk/src/data-check.ts`, decisions 5 "Shipped data"), and
+any finding fails it with one `zn-build: <file>: <problem>` line each: every file read without following a
+link (ZN-M076) and at most 32 MiB (ZN-M095), references into a module outside the run left to install. The
+logic constraints run in data sandboxes (`data-logic.ts` through `sandbox-main.ts`, started by `sandbox.ts`
+`logicInSandbox`: the evaluation sandbox's flags, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB` and
+`ZN_BUILD_RESULT_BYTES`, an HMAC on the result, `seal.ts`'s seals before the bundle loads, the compile cache read
+only), on the bundle text the check read and hashed; module code never runs in the build's own process. Shipped
+data is never capped: a module's rows go over as many requests as they take (`data-check.ts` `requestsOf`), each
+of at most `ZN_BUILD_DATA_ROWS` rows and `ZN_BUILD_DATA_BYTES` bytes of values (one row at least), a call cut
+between rows where a limit falls, and up to `ZN_BUILD_SANDBOXES` requests run at once. Results are not cached:
+the constraints read `now` and `today`, which no build cache can prove unchanged.
 
 External modules use the same commands from their own folder and are found through `ZN_MODULE_PATH`.
 They run in sandboxed runner processes, and installing or upgrading one shows the tenant admin the
@@ -947,8 +1149,9 @@ capabilities it requests.
 ### Server and build settings
 
 The environment settings of `cargo run -p zn-server` and of `zn-build` (and `zn build`), moved here from
-CLAUDE.md's Commands block. `tools/check_repo.py` (`check_guide_settings`) reads the `ZN_*` names here, and the
-operator guides under `docs/guide/` may name only these.
+CLAUDE.md's Commands block. `tools/check_repo.py` (`check_guide_settings`, `check_code_settings`) reads the
+`ZN_*` names here: the operator guides under `docs/guide/` may name only these, and every name the code reads is
+here.
 
 `pnpm build:modules` and `zn build`, env:
 
@@ -969,7 +1172,17 @@ data/ and demo/ are not copied or counted),
 ZN_BUILD_SANDBOX_MS 60000 (1000..3600000),
 ZN_BUILD_SANDBOX_HEAP_MB 256 (64..4096),
 ZN_BUILD_RESULT_BYTES 16777216
-(1048576..268435456), ZN_BUILD_CACHE
+(1048576..268435456), ZN_BUILD_VIEW_MS 10000
+(Vue's parse of one view file, in a worker
+thread; past it the file is ZN-E519;
+100..3600000), ZN_BUILD_VIEW_HEAP_MB 256 (that
+worker's heap, 64..4096; both read by zn-build,
+the pnpm builds and `zn build`),
+ZN_BUILD_DATA_ROWS 10000 (rows per request of
+the data check's logic constraints,
+1..10000000), ZN_BUILD_DATA_BYTES 8388608
+(bytes of values per such request, one row at
+least, 1..268435456), ZN_BUILD_CACHE
 ($XDG_CACHE_HOME/znova/zn-build, else
 ~/.cache/znova/zn-build; off, or an
 absolute path; ZN-M122; CI: off; its
@@ -1000,7 +1213,8 @@ ZN_ADMIN_DATABASE_URL refuses the start,
 ZN-H503; zn migrate needs it, ZN-C720),
 ZN_KEY_FILE (unset: secrets refused, ZN-G840,
 the server still starts; a bad file refuses
-the start, ZN-G841 to ZN-G845; a wrong key
+the start, ZN-G841 to ZN-G845, through the
+one checked open zn_secret::checked; a wrong key
 refuses every secret use, ZN-G846),
 ZN_KEY_VERSION 1, ZN_SECRET_MAX_BYTES 8192
 (1..65536), ZN_SECRET_ORIGINS 16 (1..256),
@@ -1032,10 +1246,18 @@ ZN_FILES_TENANT_UPLOAD_BYTES_PER_MINUTE
 4294967296 (1048576..1099511627776; at least
 the minimum rate times 60),
 ZN_FILES_STORE_TIMEOUT_MS 60000 (1000..3600000),
+ZN_FILES_STORE_STEPS 64 (1..4096),
+ZN_FILES_STORE_STEPS_PER_TENANT 16 (1..steps;
+blocking file steps at once, each holding its
+permit until its thread is done, ZN-F250 when
+none comes free in half the store timeout),
 ZN_FILES_SNIFF_BYTES 1048576 (4096..67108864),
 ZN_FILES_NAME_BYTES 255 (1..1024),
 ZN_FILES_IMAGE_PIXELS 64000000 (1..1000000000),
-ZN_FILES_IMAGE_SIDE 32768 (1..1000000) (all
+ZN_FILES_IMAGE_SIDE 32768 (1..1000000),
+ZN_FILES_UNUSED_GRACE_S 86400 (3600..2592000;
+how long an upload may be attached to a
+record, also without a store) (all
 ZN-F245 out of range, decisions 7.8),
 ZN_ACROSS_ROLE zn_across (the NOLOGIN owner of
 the cross-tenant functions; start refused,
@@ -1046,7 +1268,9 @@ and across roles; start refused, ZN-H665 or
 ZN-H666, unless it is fit and its writers are in
 place; decisions 7.7),
 the audit log, decisions 7.7: ZN_AUDIT_BODY_BYTES
-16384 (1024..1048576, ZN-A560; a larger record
+131072 (1024..1048576, ZN-A560; the next power
+of two above the largest user.roles record;
+a larger record
 refuses its action, ZN-A563, never cut),
 ZN_AUDIT_VERIFY_PAGE 10000 (100..100000,
 ZN-A566; records a statement of zn audit
@@ -1066,7 +1290,12 @@ debug, trace), ZN_REQUEST_TIMEOUT_MS 10000
 (100..600000; then ZN-H419), ZN_BODY_LIMIT_BYTES
 1048576 (1024..67108864; then ZN-H413),
 ZN_TENANT_CACHE_SECONDS 30 (0..3600, how long a
-resolved host is trusted); database
+resolved host is trusted), ZN_BLOCKING_THREADS
+512 (16..65536; the runtime's blocking pool, read
+by both binaries before their runtime starts;
+with a filestore at least twice
+ZN_FILES_STORE_STEPS, else
+ZN-H430; decisions 7.8); database
 lanes, decisions 8 "Limits per lane":
 ZN_DB_READERS 2, ZN_DB_WRITERS 4, ZN_DB_SCANNERS 4,
 ZN_DB_WAIT_MS 1000, ZN_DB_PER_TENANT (lane - 1),
@@ -1088,7 +1317,47 @@ ZN_JOBS_EFFECTS_PER_TENANT (effects / 4,
 1..effects),
 ZN_JOBS_BURY_PAGE 1000 (1..10000; jobs
 whose lease ran out on their last attempt
-one lease buries, later leases the rest);
+one lease buries, later leases the rest;
+as many of each state for the next one),
+ZN_JOBS_UNHANDLED_GRACE_H 1 (1..720; hours
+a job of a kind no handler of the worker
+runs may stay due before a lease buries
+it, ZN-J820; above any time two releases
+with different kinds serve side by side),
+ZN_JOBS_BARREN_MAX_MS 60000 (1..3600000;
+the longest skip of a listed tenant whose
+visits find nothing this worker runs: a
+poll after the first such visit, doubled
+on each next one up to this, at most one
+poll when below it; ZN-J721; a tenant
+whose due jobs are all of kinds outside
+the worker's own: up to their first
+burial when later, #776),
+ZN_JOBS_RELIST_MAX 10 (0..1000; extra due
+listings per poll after a full page of
+skipped tenants, up to one wrap of the
+walk; 0: none; ZN-J721, decisions 2.3
+"Leases");
+the framework sweep, decisions 2.3 "The
+session sweep": ZN_JOBS_KEEP_DONE_H 168
+(24..8760; hours a done job is kept),
+ZN_JOBS_KEEP_DEAD_H 720 (24..8760; hours a
+dead job is kept; a kept job's enqueue
+idempotency key stays taken), ZN_JOBS_SWEEP_PAGE 1000
+(100..10000; rows one sweep job deletes per
+part, a full page enqueues a follow-up);
+the requeue of dead jobs, decisions 2.3
+"Requeue of a dead job": ZN_JOBS_REQUEUE_PAGE
+500 (1..1000; dead jobs one `zn jobs requeue`
+page takes, one transaction and one audit
+record each; outside it, or its largest
+record over ZN_AUDIT_BODY_BYTES, ZN-J844);
+ZN_JOBS_PAYLOAD_BYTES 65536
+(1024..1048576; the largest job payload as
+compact JSON, ZN-J712; applied once per
+process by the server's start and by `zn`
+commands that read these settings, another
+value later ZN-J731);
 job metrics, decisions 8 "Job and sandbox
 metrics": ZN_JOBS_METRIC_KINDS 32 (1..64;
 kinds labelled by name, the rest other),
@@ -1113,14 +1382,30 @@ ZN_FILTER_NODES 200 (1..10000; then
 (1..ZN_FILTER_VALUES), ZN_FILTER_VALUES
 5000 (1..30000; both then 400 ZN-F215),
 ZN_KEYSET_SPLIT_BRANCHES 9 (1..61; the most
-branches a continued search page is read as,
-each one index range; 1 sends the nested
-form; decisions 3 "Keyset pages split by
-runs");
+branches a search page is read as, each one
+index range: the arms of an or times each
+arm's keyset split; 1 sends the nested form
+and no arms; decisions 3 "Keyset pages split
+by runs", 5 *One branch per rule*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3
-"Writes in runs");
+"Writes in runs", and bounds the rows a
+delete's walk locks, decisions 2.2 "Rows
+attached during a walk"; the walk's lock
+costs about 4 to 8 us per row it locks, so
+past about 600,000 it runs over the writers'
+statement_timeout (WRITE_STATEMENT, 5 s) and
+such a delete answers 503 ZN-H453 on every
+retry);
+deletes, decisions 2.2 "On the write path":
+ZN_CASCADE_INLINE 10000 or ZN_LOCK_CAP if
+lower (1 to ZN_LOCK_CAP; the ids a delete's
+walk reads and notes per page, a walk
+reaching more read page by page);
+settle, decisions 2.2 "Settle pages":
+ZN_RECOMPUTE_PAGE 1000 (1 to 10000, ZN-H508;
+the due ids per settle page);
 install, decisions 5 "Recompute pages":
 ZN_INSTALL_PAGE_ROWS 2000 (1 to 10000,
 ZN-M110; zn migrate --page-rows),
@@ -1153,6 +1438,18 @@ at worst twice this; in zn maintain and the
 install run's partition step a detach, its
 FINALIZE and an invalid index drop also stop
 at ZN_PARTITION_STATEMENT_MS, 57014);
+ZN_INSTALL_CASCADE_WAIT_MS 900000 (0 to
+86400000, ZN-M102; zn migrate
+--cascade-wait-ms; decisions 5 "The install
+waits for delete jobs": how long a run waits
+for delete jobs too big for one request, per
+wait point: the schema half's drain before a
+foreign key into a table they may delete
+from, each retake of the edge key, and the
+data half's one wait for the tenants passed
+over, then ZN-M096; the contract lock before
+every contract a run runs, then ZN-M091; 0
+refuses at once);
 answers, decisions 3 "Bytes and memory in
 flight": ZN_ANSWER_BYTES 16777216 (65536 to
 1073741824), ZN_ANSWER_MEMORY 268435456 or
@@ -1172,7 +1469,9 @@ ZN_LOG_REQUESTS all|slow|errors|off,
 ZN_LOG_SLOW_MS 500, ZN_LOG_QUEUE 8192,
 ZN_LOG_QUEUE_BYTES 4194304, ZN_METRICS_ADDR
 (unset: no operator listener),
-ZN_METRICS_TOKEN_FILE (required off loopback),
+ZN_METRICS_TOKEN_FILE (required off loopback; a regular file or a link to one, owned by
+the server's user or root, mode 600 or 640, others never read it; the checked open of
+ZN_KEY_FILE, zn_secret::checked, so a FIFO never hangs the start; ZN-H430),
 ZN_METRICS_PER_SECOND 10,
 ZN_METRICS_TIMEOUT_MS 5000,
 ZN_TRACE_TRUST_PARENT false;
@@ -1206,12 +1505,19 @@ then 503 ZN-A626, the password not set),
 ZN_BREACHED_MAX_BYTES 64 GiB (1 KiB..1 TiB),
 ZN_BREACHED_MAX_SHARDS 65536 (1..1048576;
 the file and header sizes read, ZN-A622);
+password sets per signed-in user, decisions
+7.9 "Password sets per user":
+ZN_AUTH_PASSWORD_SETS_PER_MINUTE 30
+(1..60000; then 429 ZN-A504),
+ZN_AUTH_PASSWORD_SET_ACTORS 10000
+(4..1000000);
 logic, decisions 2.1:
 ZN_LOGIC_QUEUE_PER_TENANT 256,
 ZN_LOGIC_DEADLINE_MS 10000,
 ZN_LOGIC_LOAD_BACKOFF_MS 30000
 (1..3600000; the cap of a failed
-load's window, 1 s doubling),
+load's window, and of a tenant's
+failed build's, 1 s doubling),
 ZN_LOGIC_INPUT_BYTES 33554432
 (65536..67108864, ZN-L613; the
 largest batch a call carries,
@@ -1336,7 +1642,19 @@ timeouts above on both listeners),
 ZN_SHUTDOWN_GRACE_MS 15000 (0..600000; the API
 listener's; the stop timeout of the
 orchestrator must be above it); at the cap the
-connection idle longest is closed)
+connection idle longest is closed);
+writes per principal, decisions 8 "Writes per
+principal": ZN_WRITES_PER_MINUTE 1200
+(1..1000000; a user's interactive writes a
+minute, then 429 ZN-H443), ZN_WRITE_JOB_PER_MINUTE
+6000 (101..1000000, at least a job page's cost
+of 1 + ZN_LOCK_CAP / ZN_WRITE_ROWS_PER_TOKEN),
+ZN_WRITE_ROWS_PER_TOKEN 100 (1..1000000),
+ZN_WRITE_PRINCIPALS 100000 (4..1000000; buckets
+and ledgers held in all), ZN_WRITE_TENANT_STAFF
+10000 and ZN_WRITE_TENANT_PORTAL 10000
+(4..ZN_WRITE_PRINCIPALS; one tenant's user and
+key buckets, its portal account buckets)
 ```
 
 Planned, not yet read by any code (decisions 3.1; each build pull request moves its settings into the block above
@@ -1350,13 +1668,35 @@ at most `ZN_FILES_SPOOL_TENANT_BYTES`), `ZN_EXPORT_MIN_READ_BYTES_PER_S` 4194304
 worker's `ZN_IMPORT_WORKER_WALL_S` 3600 (10 to 86400). The start checks between them answer `ZN-H648`. The other import and export settings are listed in
 decisions 3.1 "Limits".
 
+Test and bench settings (read only by tests, test helpers and the bench examples, never by a server or a CLI command
+in production; listed so every `ZN_*` name the code reads is documented, `check_code_settings`):
+
+```
+ZN_TEST_PG_HOST 127.0.0.1, ZN_TEST_PG_PORT 54318
+(dev/compose.yaml and CI), ZN_TEST_PG_OWNER znova,
+ZN_TEST_PG_APP zn_app, ZN_TEST_PG_CONTROL zn_control,
+ZN_TEST_PG_ACROSS and ZN_TEST_PG_AUDIT (the across and
+audit roles, defaults zn_sql::across::DEFAULT_ACROSS_ROLE
+and zn_sql::audit_role::DEFAULT_AUDIT_ROLE): the test
+database and its roles. ZN_BLESS (set: zn-schema's golden
+tests rewrite their files; review the diff).
+ZN_BENCH_DB, ZN_BENCH_ROWS 1000000, ZN_BENCH_TENANTS 1000:
+the zn-install bench examples (recompute_pages,
+start_tenants). ZN_T_LOG_KEEP_MONTHS 12 (1..1200): the
+retention setting of the partition tests' own table.
+```
+
 ## 8. Gates in detail
 
 How each gate in CLAUDE.md "Gates" checks, moved from there verbatim; CLAUDE.md keeps what each gate enforces and
 the instructions an agent acts on. Change a gate and its bullet here in the same commit.
 
-- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` in CI checks every commit message on HEAD):
-  rules 1, 3 (file types), no embedded repositories, no leftover temporary debug mark in a comment (the word of
+- `tools/guard.sh` (pre-commit, commit-msg, CI; `--history [REV]` in CI checks every commit message after
+  `HISTORY_FROM` up to HEAD: squashed history cannot be rewritten and three older messages hold words banned on
+  2026-12-24; until then the check ran in a pipe subshell and never failed, and its self-test now proves a banned
+  message, and an anchor that is not a commit, fail the run):
+  no co-author trailer line in a commit message (`--msg` and `--history`, a line starting with the trailer's name
+  in any case; #564, self-tested), rules 1, 3 (file types), no embedded repositories, no leftover temporary debug mark in a comment (the word of
   the builders' debug tag after a comment opener, RO6; reported as file and line), and rule 11
   (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub
   token `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_` or `github_pat_`, an AWS key id `AKIA` or `ASIA`, a Slack token
@@ -1365,9 +1705,31 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   unless the password is a placeholder (`p`, `pw`, `pass`, `secret`,
   `x...`, `*...`, `{...}`, `$VAR`, `%s`) or the host is reserved (`example`, `example.com`, `.net`, `.org`,
   `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
-  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted (after
-  whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. A check whose grep cannot run (exit above 1)
+  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes (`v-html`, an innerHTML or
+  outerHTML binding with `:`, `v-bind:`, `.` or `^`, and `style` or an `on` attribute, also behind the runtime's `^`) are caught
+  quoted (after whitespace or at the start of a line) or unquoted inside a tag that opens on the same line (the
+  innerHTML and outerHTML pattern, `(:|v-bind:|\.|\^)(inner|outer)-?html\b`, matches anywhere in a `.vue` file, so it
+  refuses a script line such as `el.innerHTML = ...` too, not only a binding); a known
+  limit: a `style` or `on` attribute whose `=` or unquoted value is on a later line is not seen there (in a module
+  view the build still refuses it, ZN-E519). The bindings of
+  decisions 4.2 part 11.1, which could set an `on` key or `innerHTML` at run time: a binding of an `on` key
+  followed by a letter (`:onclick`, `v-bind:onClick`, `.onclick`, `^onclick`, any case) in every `.vue` file, and a
+  `v-bind` with no argument (`v-bind="obj"`), a dynamic argument (`:[name]`), a `^` attribute or `v-pre` (under which
+  a binding's form is a plain attribute) in `modules/` and `spec/` only (core components forward props with
+  `v-bind="forwarded"`). With them, in every `.vue` file, a plain `innerHTML` or `outerHTML` attribute (any case,
+  `inner-html` too; hardening of the refused attribute forms): `<[a-z][^>]*\s(inner|outer)-?html(?![\w-])` in a tag,
+  `^\s*(inner|outer)-?html\s*(=|$)` on its own line. Each is caught inside a tag on one line (`<[a-z][^>]*\s(:|v-bind:|\.|\^)on[a-z]`,
+  `<[a-z][^>]*\sv-bind\s*=`, `<[a-z][^>]*\s(:|v-bind:)\[`, `<[a-z][^>]*\s(\^[\w-]|v-pre\b)`) or on its own line, Vue's
+  one-attribute-per-line layout (`^\s*(:|v-bind:|\.|\^)on[a-z][\w-]*\s*(=|$)`, the `=` on that line or the next, or
+  none; `^\s*v-bind\s*(=|$)`; `^\s*(:|v-bind:)\[`; `^\s*(\^[\w-]|v-pre\b)`), the line forms only between a file's
+  top-level `<template>` (indented or not) and its `</template>` (read from the index with `git show`, nested
+  `<template>` elements counted), so script lines such as `  .once(handler)`, `  .onerror = f` or `  :[c]` never count
+  (a text line inside the template that starts like a line form is refused too);
+  self-tested in both layouts, with those script lines passing, in a core component passing, and as "the .vue binding
+  check" with a broken `git grep`. A check whose grep cannot run (exit above 1)
   fails the guard, never reads as clean (self-tested with a broken grep and with a `git` whose grep fails, each `git grep` check by name).
+  A refused word is never printed, so it cannot reach a public log (#676): a content or `.vue` hit is file and line,
+  a path holding the word is named by its place in `git ls-files`, and any hit line that holds the word is withheld.
   `--text FILE` checks one text meant for the public repository's issues, pull requests and comments before it is
   posted: rule 1 (the banned list, decoded at run time only), rule 11's secret shapes, a private path (`notes`
   followed by a slash and a name, except after the word "release" in prose or inside a longer path such as a JSON
@@ -1392,9 +1754,14 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   zn-runtime's differ only in `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`), and rule
   12 (`TcpStream::connect`, `lookup_host`, `to_socket_addrs`, `TcpSocket`, `UdpSocket`, `hyper::client`,
   `hyper_util::client` and `reqwest` only in `crates/zn-egress`, scanned the same way), and test-only
-  switches (zn-sql's `admin` and `meter` features and zn-install's `test-clock` only in dev-dependencies
+  switches (zn-sql's `admin` and `meter` features, zn-install's `test-clock`, zn-jobs' `test-pass` (the
+  one-visit `Worker::pass`, decisions 2.3 "Admission") and zn-server's `test-clock` (the write allowances'
+  hand-moved clock) only in dev-dependencies
   or through zn-testkit, never
-  in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency), and connection
+  in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency; a feature of any workspace
+  crate whose `[features]` list turns one on, through a dependency key (renamed, inherited or `?/`) or one of its
+  own features, to a fixed point, is test-only too, and no crate's `default` turns one on: #675,
+  `forwarded_test_only`), and connection
   limits (outside tests, `src/` of every crate but zn-testkit: no path to `DbConfig::new`,
   `Control::connect` or `Admin::connect`, called or not, raw (`r#new`), qualified (`<DbConfig>::`,
   with a path prefix or `as Trait`) or through an alias (`as`, `type`, generic `type`) declared in any
@@ -1403,10 +1770,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   of scope are paths built by a macro and `Self::new` inside an `impl ... for DbConfig` (an
   extension trait on the foreign type). Pools come from
   `DbConfig::requests|jobs|install` or a literal, connections from `connect_with`, so a lane without
-  server-side bounds cannot be added unnoticed; decisions 8), and the formula vectors
-  (`spec/vectors/formula.json` is byte for byte what `tools/formula_vectors.py` writes, both read from the
-  index; `packages/sdk/test/formula-vectors.test.ts` checks the same and runs every vector through
-  `@znova/sdk/decimal` and the bundle's formula evaluator), and fair shares (every `Semaphore::new` or
+  server-side bounds cannot be added unnoticed; decisions 8), and the shared vectors
+  (`check_vectors`, over `VECTOR_PAIRS`: `spec/vectors/formula.json` is byte for byte what
+  `tools/formula_vectors.py` writes and `spec/vectors/generate.json` what `tools/generate_vectors.py` writes,
+  both files of a pair read from the index, and every tracked `tools/*_vectors.py` is a key of `VECTOR_PAIRS`;
+  `packages/sdk/test/formula-vectors.test.ts` checks the same and runs
+  every vector through `@znova/sdk/decimal` and the bundle's formula evaluator, and
+  `packages/sdk/test/generate-vectors.test.ts` every generator vector through the SDK's value function), and fair shares (every `Semaphore::new` or
   `Semaphore as` in a crate's `src/` goes through `zn-fair` or is listed in `SEMAPHORE_ALLOWED` with
   its reason; today only zn-sql's `db/lane.rs` until it moves onto `zn-fair`; rule 18), and secrets in `Debug`
   (rules 11 and 19: a derived `Debug` over a named field matching `SECRET_FIELD`, such as password, token, secret,
@@ -1430,9 +1800,11 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `docs/guide/` page, read from the index, is one the `### Server and build settings` block of
   `docs/structure.md` (section 7) or the Commands section below names, a prefix such as
   `ZN_FILTER_*` matching some name there, so a guide never sends an operator to a renamed or missing setting),
-  and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
+  code settings (`check_code_settings`, the other direction: every `ZN_*` name in a quoted string literal of a `.rs`
+  or `.ts` file under `crates/`, `packages/` or `tools/zn-t/` is named in that block or in the Commands section;
+  test and bench settings have their own block there), and tool self-tests (`check_tool_tests`: every tracked file under `tools/` that is neither data nor inside a package
   has a one-line `run: ... tools/x --self-test` step in a workflow, sits in the self-test list of `.githooks/pre-commit`
-  and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the two data generators; a stale
+  and reads `--self-test`, or `TOOL_TEST_REASONS` says what tests it instead, today the three data generators; a stale
   reason, step or hook entry fails, and so does a self-test step under an `if:` or with `continue-on-error`), and the
   key check store (`check_key_check_store`: `Keys::checked` only in `crates/zn-server/src/lib.rs` outside test code,
   through any alias or qualified path; `KEY_CHECK_ALLOWED`, a stale entry fails), and status rows
@@ -1442,7 +1814,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   merged; CI checks out the full history), and status numbers (`check_status_numbers`: a numbered item of
   `docs/status-detail.md` or `docs/status-history.md` (not `docs/status.md`, whose numbered list is the autopilot
   rules since the work queue moved to GitHub Issues), its first line and the indented lines under it, that says merged, done or landed as a whole
-  word fails unless it names a `#N` or says no PR), and raised codes (`check_unraised_codes`: a code row of
+  word fails unless it names a `#N` or says no PR), the review log (`check_review_section`: under `docs/status.md`'s
+  "System reviews" only the intro, the table and the "Next review" paragraph stand; notes of finished work go to
+  `docs/status-history.md`), and raised codes (`check_unraised_codes`: a code row of
   `docs/error-codes.md` fails when its code appears in no file outside markdown under `crates/`, `packages/`,
   `modules/`, `spec/` or `tools/`, read from the index, `tools/check_repo.py` aside, counting only code: not a
   comment (`//`, `///`, `/* */`, `#`, a Python docstring) and not test code (a member's tests/, benches/ and
@@ -1467,12 +1841,136 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   case; a manifest's semver, a package name with its version, a count or factor (a number followed by `x`,
   `times`, `%` or `percent`), a date and a path pass; one `git grep`
   over the index, and a grep that cannot run fails the gate).
-- CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `perf` and `cargo-deny` on a pull request
-  that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in); job-level `if` only,
-  never workflow-level `paths:`, so the five required checks always report. A newer push cancels the older
-  run of a pull request, never of `main`, where each commit is its own concurrency group, so every merge
-  runs to the end and gets its verdict. `rust`, `perf` and `cargo-deny`
-  wait for `repo`. Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only. Every
+- RO6 gates in `check_repo.py`, three lessons that became checks, all reading the index and failing closed
+  (a manifest that does not parse, or a missing `Cargo.toml`, `Cargo.lock` or `docs/error-codes.md`, is a named
+  error): test-util (`check_test_util`: no member's `Cargo.toml` and no `[workspace.dependencies]` entry turns on
+  tokio's `test-util`, in any dependency table, per target, renamed or inherited from a renamed workspace entry,
+  or through a `[features]` list, because dev-dependency features unify into every bench binary of a workspace
+  build and its clock changes what they measure; #143 turned the perf gate red), lock members
+  (`check_lock_members`: each `[workspace]` member, `exclude` honoured, has in `Cargo.lock` exactly the
+  dependencies its manifest declares, an optional one may be absent, so a manifest committed without its lock
+  change fails at commit; a change of version or features alone is not seen) and one row per error code
+  (`check_code_rows`: a code with two rows in `docs/error-codes.md` fails, as when parallel branches each took the
+  next free code and the merge had no text conflict).
+  A fourth, upper wall-clock bounds (`check_clock_bounds`; #61, #531, #571): in a member's `tests/`, an inline
+  `#[cfg(test)] mod` or a file of one, no `assert!` or `debug_assert!` holds a measured duration (`.elapsed()`,
+  `Instant::now() -`, `duration_since` but not since `UNIX_EPOCH`, or a name the same function took from one)
+  under a bound (`<`, `<=`, the mirrored `>`, a range's `contains`): prove the outcome, order or a count. A lower
+  bound and a `while` or `if` that gives up pass. Read from rustfmt's spacing. Known blind spots: a duration a
+  helper function or another statement's tuple hands over is not followed, and `tokio::time::timeout(d, fut).await?`
+  used as the proof of speed is not an `assert!`, so it passes. `CLOCK_BOUND_ALLOWED` holds the hang guards and
+  `CLOCK_BOUND_OPEN` the bounds from before the gate, each classed as a timeout proof or a speed assert (#612).
+  An entry is a function, the count of bounds it holds and a reason: one more is refused, one fewer is stale.
+  With `--base`, a `CLOCK_BOUND_OPEN` key or count that the base commit did not have fails: the list only shrinks.
+  Every tracked `*.test.ts` is read too (#745), with the same two lists, keyed `path::unit` (a `test(` or `it(` by
+  its title, a `function` by its name): no `assert(`, `assert.ok(` or `assert.equal`-like first argument holds a
+  measured duration under a bound, measured being `performance.now() -`, `hrtime.bigint() -`, `process.hrtime(x)`, a
+  subtraction of a start (a name the unit took from a clock read) or a name taken from one; comments, strings,
+  templates and regular expression literals are blanked first. `Date.now() - KEEP_MS` is a date and `Date.now() <
+  deadline` a hang guard, so both pass. Blind spots as in Rust, and a deadline handed to the code under test (a
+  short `ms` it must meet) is not an assertion, so review catches it.
+- RO6 gates of 2026-12-25 in `check_repo.py`, each reading the index: password literals
+  (`check_password_literals`: a name holding `password` or `passwd` next to a string literal, or the path of the
+  system's account or shadow file, in any tracked file, and in `.yml`, `.sh`, `.env` files and hooks an
+  unquoted value too; an external scanner fails a pull request on either for
+  good, so only a new branch clears it. An interpolated value passes. `PASSWORD_ALLOWED` holds the older lines as
+  a count per file with its reason, a count above or below what the file holds fails, and with `--base` a new key
+  or a higher count fails, #617), unchecked pipes
+  (`check_unchecked_pipes`: in a workflow `run:` script, a tracked `.sh` file or a hook, a pipe from `cargo`,
+  `git`, `pnpm`, `node`, `python`, `zn` or a repository tool needs `set -o pipefail` earlier in that script, else a
+  failed check reads as success; a step's `shell: bash` is not read, so write the `set` line) and session signals
+  (`check_backend_signals`: `pg_terminate_backend` or `pg_cancel_backend` directly after `WHERE`, `AND` or `OR`,
+  since SQL may run it before the filters beside it). Also bench baselines (`check_bench_baselines`: every
+  entry of `tools/bench-baselines.json` has a number for `ir` and `blocks`, so a null left for CI to fill fails
+  at commit, not in the perf job).
+- Decimal context (`check_decimal_context`, RO6), reading the index with Python's `ast`: every tracked `.py` file
+  that imports `decimal` installs a context trapping both `Inexact` and `Rounded` (`setcontext` or
+  `with localcontext` of such a `Context`, or `getcontext().traps[...] = True` for both), since the default one
+  keeps 28 digits and rounds silently. Defining the context without installing it fails, as does installing it in a
+  function nothing in the file calls by name, setting either trap to False, or a file that does not parse or cannot
+  be read. So do, at their own line, a `clear_traps()` and any other `setcontext` or `localcontext` whose context does
+  not trap both, a bare `localcontext()` among them. Reachability by name is an approximation and nothing proves every
+  computation runs under the context, so a generator's `Fraction` check stays the backstop. `DECIMAL_CONTEXT_ALLOWED`
+  names a file that needs none, with its reason; a stale entry fails.
+- Test files (`check_test_files`, #630), reading the index: every tracked `*.test.ts` matches a glob of the
+  `test` script in `package.json`, read from there (`zn test` reads `lib/`, `models/` and `logic/` of a module,
+  all within those globs), and every `modules/*/lib/*.ts` and `modules/*/logic/*.ts` but a test or a `.d.ts`, and
+  every `modules/*/models/*.ts` that defines a function (a `get`, `test`, `run`, `batch` or `compute` member,
+  shorthand and quoted keys too, on a line that is not a comment; a field of such a name, `run: f.string(...)`, is
+  none), has `<name>.test.ts` beside it; a file
+  nested under `lib/` or `logic/` is refused. No file needs an allowlist: every one that exists has its test.
+  `spec/` is not gated, since `pnpm test` runs no test there. A script whose globs cannot be read, with an unquoted `**` or with a
+  partly quoted word, fails.
+- Test reports reach the runner (#756). Under `node --test` each test file reports to the runner over its own
+  stdout, so a test that replaces the writer loses reports, pass or fail (stamp.test.ts declared 14 tests and
+  reported 13). `check_repo.py` `check_test_stdout`, reading the index: since a stream reaches a test under many
+  names (an alias, a destructured binding, a cast, `process["stdout"]`), no tracked `*.test.ts` assigns to any
+  member named `write`, `_write` or `_writev` (through `.name`, also `||=`, `&&=`, `??=`, a quoted computed key, or
+  inside a destructuring or parenthesized target such as `[s.write] = [f]`), calls `Reflect.set`,
+  `Reflect.defineProperty`, `Object.defineProperty`, `defineProperties`, `mock.method` or `spyOn` with arguments
+  that name `stdout` or `stderr` or a quoted writer name, hands `stdout` or `stderr` to `Object.assign`, or passes
+  `Object.assign`, `Object.defineProperties`, `Object.defineProperty`, `Object.setPrototypeOf` or
+  `Reflect.setPrototypeOf` (or a bare `assign` taken from Object by destructuring, never another object's `.assign`)
+  an object literal with a writer key at its own top level or in a `...{ }` spread there (`write:`, the shorthand
+  `{ write }`, a method, accessor, async or generator method, quoted or computed), so an alias handed over with the
+  key is caught too (#761). A call whose first argument is fresh (`{`, `[`, `new ...`) passes, as do a writer key
+  nested in a value and a writer name used as a value (#764). `Object.assign(config, { write: false })` is refused:
+  the gate cannot tell a config object from a stream, so rename the key. Comments, strings and templates are
+  blanked first, so a child script's text passes. No allowlist: a test captures through a writer the command takes
+  (zn-build's `main` takes `out` and `err`) or runs it in a child process. Blind spots: a helper module outside
+  `*.test.ts` that patches the stream, an object built first and then handed over, `Object["assign"]`, an aliased
+  `Object.assign`, `Object?.assign`, a key held in a variable, a target reached through a literal
+  (`[process.stdout][0]`, `{ s: process.stdout }.s`), `new Proxy(...)`, and a parenthesised or conditional argument;
+  the exact-count step below backs these up.
+  In CI, the TypeScript job's step "every declared test reported" runs `tools/test_timings.py --counts` on Node's
+  JUnit report, also after a failed run: each tracked `*.test.ts` must report exactly the top-level tests it
+  declares (a literal `test(`, `it(`, `describe(` or `suite(` call, `.only`, `.skip`, `.todo` too, outside every
+  bracket, on blanked text); a file missing from the report reports none. A file that makes top-level tests in a
+  loop or a helper states its count on a line of its own, `// tests: N`: only a real comment counts (never the
+  same text in a template or a string), and a stated count equal to the literal count is refused (#761), as is a
+  real comment that reads like one but is not exactly `// tests: N` on a line of its own (indented, extra or
+  missing spaces or tabs, a trailing space, another case; #764). Blind spots of the literal count, each
+  seen as a difference so the file states its count: a top-level `function test(...)` helper counts its
+  declaration, `if (cond) test(...)` counts though it may not run, and a test called through an aliased import is
+  not counted. Today every file reports exactly what it declares, with no stated count.
+- Vue imports (`check_vue_imports`, decisions 4.2 part 11.1), reading the index: no tracked `.ts`, `.mts`, `.cts`,
+  `.js`, `.mjs`, `.cjs` or `.vue` file names `vue`, `vue/...` or `@vue/...` in an import form (`from`, `import "..."`,
+  a dynamic `import()`, `require()`, the call of a call's result such as `createRequire(url)("vue")`, or any call
+  whose one argument is the name, such as `load("vue")` after `const load = createRequire(url)`), comments
+  removed, unless it is in `VUE_IMPORT_ALLOWED` with its reason: today only `packages/sdk/src/view-parse.ts`, the
+  view parser's wrapper, which exports our own types (decisions 10's wrapper rule). A package name as data (the tool
+  hash's `packageFolder(root, "@vue/compiler-dom")`, a test fixture) is not an import. A known limit: a name built at
+  run time (`"v" + "ue"`) is not seen, since the gate reads text; review catches it. An entry whose file no longer
+  imports Vue, or without a reason, fails; the client and the Vite plugin add theirs when they land.
+- Dated dependency exceptions (`check_dependency_exceptions`, decisions 10, #731), reading the index: in every
+  table of `DEPENDENCIES.md` with a Verdict column, a row whose verdict starts with `exception` (in any case, after
+  any punctuation: `Exception (...)` and `**exception**` count, #745) names its last day
+  as exactly one "at most YYYY-MM-DD" in that cell, and fails from the next day (UTC), until the pin moves or the
+  row is re-decided with a new date; under 14 days before (`EXCEPTION_WARN_DAYS`) it prints a warning, never a
+  failure. A verdict with no such date or two, a date that is not a day, a register with no Verdict table, or an
+  unreadable file fails; dates in other cells are not read.
+- Note dates (`check_note_dates`, RO6: a note dated the next day reached two pull requests in a row, #774 and #781),
+  reading the diff: with `--staged` or `--base`, every added line of a tracked `.md` file at the top or under
+  `docs/` (not `docs/generated/`) dates a note at most on the day it is committed. A note's date is the first
+  thing in its parentheses, or follows `owner` or `lead` and a comma there ("(owner, 2026-12-15)",
+  "(2026-12-24, #561"), also when the line wraps right after that opening. The day is today's local day with
+  `--staged`, and with `--base` the latest committer day of `base..HEAD` (an amend keeps the author day, not this
+  one), each read in the commit's own time zone. The diff uses fixed prefixes and no external differ, so a user's
+  `diff.noprefix` or `diff.mnemonicPrefix` changes nothing. A due date ("by 2027-01-09", "(until 2027-01-01)", "at
+  most 2027-03-31") is not read. A full run (no flag) has no diff and checks nothing; a `--base` that cannot be
+  diffed fails.
+- CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
+  on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
+  job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
+  cancels the older run of a pull request, never of `main`, where each commit is its own concurrency group, so
+  every merge
+  runs to the end and gets its verdict. `rust`, `members`, `perf` and `cargo-deny`
+  wait for `repo`. `members` ("each member builds alone", not a required check) runs beside `rust`: it restores the
+  rust job's cargo cache, never saves it, and needs no Postgres or Node.
+  Cargo and pnpm caches are restored everywhere and saved on pushes to `main` only; before the
+  cargo save (and on every run, so a pull request proves it) `cargo clean --workspace` drops the members' own
+  artifacts from `target/`, which a later run never reuses. The valgrind install has a step timeout and three
+  tries with a longer wait each time. Every
   checkout is a deliberately duplicated step: one more try after a failure or 3 minutes, inside a job
   timeout that holds both; the cargo-deny
   download retries (ci.yml and scan.yml). CI sets
@@ -1481,9 +1979,15 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`RUSTUP_TOOLCHAIN` overrides the file for editor components). The rust job starts Postgres in a step, not a
   service container: the image of `dev/compose.yaml` by the same digest, from Google's Docker Hub mirror first
   and Docker Hub second, three rounds with backoff, so one registry refusing pulls does not fail every PR.
+  Starting a container (in `rust` and `upgrade`) gets one more try, as Docker sometimes fails to bind the port.
   It runs with the server flags of `dev/compose.yaml` (`pg_stat_statements` preloaded, which `answers.rs` reads).
-  Its tests build in one step (`cargo test --frozen --no-run`) and run in the next under their own 14-minute
-  `timeout-minutes`, inside the job's 26.
+  Its tests build in one step (`cargo test --frozen --no-run`, its JSON messages written to a file that names the
+  test binaries; the run step fails unless their number is that of cargo metadata's test targets) and run in the next under their own 14-minute
+  `timeout-minutes`, inside the job's 26. There the built test binaries run in two groups at once, `zn-server` and
+  `zn-cli` against the rest (#563), one binary at a time per group, each group against its own Postgres (54318 and
+  54319: tests change server-wide state), and `cargo clippy --all-targets -- -D warnings` runs as a third group
+  beside them, so it stays in this required check and off the critical path; every line carries its group and
+  a failed binary or clippy prints `FAILED:`. Doc tests run after, through cargo.
   `.github/workflows/scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily, on each push to `main`
   and on demand, read-only, and fails loudly; scheduled runs start 7 to 11 hours late (measured 2026-12-22), so
   the push trigger is what keeps the scan current. `pnpm audit` keeps
@@ -1493,14 +1997,19 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `dist/`; `zn check` passes over all of them (`crates/zn-engine/tests/modules.rs`, and through the
   `zn` CLI in `crates/zn-cli/tests/modules.rs`), and so does `zn test` (every module's model, lib and logic tests in
   QuickJS against its bundle; the rust job has the pinned Node); shipped data is checked by
-  `modules/data.test.ts`.
+  `zn-build`'s data check in the same frozen build (`packages/sdk/src/data-check.ts`).
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans (rquickjs `allocator`/`rust-alloc`), build
   scripts only from `[bans.build] allow-build-scripts` (every crate of both targets' graph with a `custom-build`
   target, listed from `cargo metadata --all-features --filter-platform <target>`, a reason beside each; setting
   the table also denies a native executable in any crate that runs at build time), sources, advisories. CI also runs fmt, clippy with
-  warnings as errors, each member's library checked alone (`cargo check -p <member> --lib`: features unify across
-  the workspace build, so a crate that builds only beside others fails), and tests against Postgres 18.
-- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify`, force pushes, `git
+  warnings as errors and tests against Postgres 18, and, in its own job (`members`), checks each member's library
+  alone (`cargo check -p <member> --lib`: features unify across the workspace build, so a crate that builds only
+  beside others fails).
+- `tools/hooks/pre_bash.py` (Claude Code hook): blocks `git add -A/./--all`, `--no-verify` and every
+  shortened form from `--no-v` (git accepts them; `--no-verbose` passes; a quoted whole option counts; an
+  alias's value is judged as the command it stands for), force, mirror and deleting pushes (`--delete`, `-d`, a
+  `:ref` refspec), another config file for git (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, a moved `HOME`, an
+  `include.path`), `git
   stash` without `-m` (`pop`, `drop`, `clear` and `-u` included; `list`, `show` and `apply` pass: the stack is shared
   by every worktree), `git checkout -- <file>`, `checkout -f` and `git restore` without `--staged` (they drop every
   uncommitted change in the file; a `checkout <file>` without `--` reads like a branch and passes),
@@ -1508,7 +2017,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`git -C dir`, `git -c k=v`, quoted or not), a command passed to `bash -c '...'` or `eval '...'`, lines joined
   by a backslash, combined short flags (`-nm`), `git add *`, `+refspec` pushes, `GIT_CONFIG_*` settings and
   `core.hooksPath` set to anything but `.githooks` (reading it is fine); a heredoc's body is data, like quoted
-  text, unless a shell or `eval` reads it. Text for the public repository (`gh_text_verdict`, 2026-12-22; it
+  text, unless a shell or `eval` reads it. Quotes are read as the shell reads them (`quote_spans`): a backslash
+  outside quotes escapes the next character, `$'...'` reads its own escapes, a `#` comment (not inside `${...}`) is
+  data, and an unclosed quote is not, so nothing misread hides a later line. From the first `$(` or backtick the
+  shell would run (outside single quotes, or in a heredoc with an unquoted delimiter) the whole rest of the
+  command is judged with nothing blanked: the hook over-approximates on purpose, so a double-quoted message holding one and later a refused phrase is refused
+  too (single-quote it or use a `<<'EOF'` heredoc). A full shell parser is not the goal; CI is the backstop. Text for the public repository (`gh_text_verdict`, 2026-12-22; it
   catches honest slips, not a hostile shell): `gh issue|pr create|comment|edit|review|close|merge` and `gh
   release create|edit` with an inline body (`--body`, `-b`, a close's `--comment`, `--notes`, `-n`) are refused; a
   body file (`--body-file`, `-F`, `--notes-file`, `gh api --input`, a `gh api` field `key=@file`) must be a
@@ -1527,7 +2041,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   without one, on a count above or below its budget, or on a read of 100 records sending more than a
   read of one.
 - Rule 20 (CI): the `perf` job runs every bench binary (`[[bench]] harness = false`, iterations as its
-  argument) under valgrind through `tools/bench.py check`: instructions per iteration above
+  argument; built in the `bench` profile, no LTO and 16 code generation units, decisions 8 "The bench
+  profile") under valgrind through `tools/bench.py check`: instructions per iteration above
   `tools/bench-baselines.json` by 2 % or below it by 5 % fail, heap blocks per iteration exact, a bench
   without a baseline or a baseline without a bench fails. `tools/check_repo.py` fails on a reporting
   method outside tests (`pub fn x(&self) -> XStats`, a `pub fn x(&self)` whose return type holds an `XStat` or
@@ -1539,29 +2054,55 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   and the operator listener's token, rate and single scrape; `observe::codes()` reads every `ZN-H`,
   `ZN-A` and `ZN-F` code from `docs/error-codes.md` (compiled in), and a test fails on a declared
   route missing from `observe::ROUTES`.
+- Manual bench measurement (`.github/workflows/bench-measure.yml`, `workflow_dispatch`, no inputs): builds and
+  measures the branch it is dispatched on (`--ref <branch>`; no SHA, and no fork's commit can be named) as
+  the `perf` job does (`tools/bench.py measure`), compares
+  nothing, and uploads `bench-measured.json` in the shape of `tools/bench-baselines.json`. Red only on a real
+  error (build failure, no valgrind, a bench that dies, nothing measured). It runs in the branch's own
+  cache scope, restores the perf job's cargo cache and never saves it. The branch must hold the workflow file
+  (merge `main` first if it predates it). `tools/check_repo.py` (`check_bench_measure`,
+  self-tested) fails when its toolchain or valgrind step, cache paths and key, runner or build settings differ
+  from the perf job's. It measures the branch itself, while the gate measures the merge with `main`: bring the
+  branch up to date first.
 - Tenants already up to date (CI, `cargo test -p zn-install`): every `.rs` file of `crates/zn-install/src`
   (test modules aside) is either in `zn_install::sync::SOURCES`, whose text is in the run's key so a change
   to it moves every tenant once, or in `sync/tests.rs` `OUTSIDE` with the reason it writes nothing a tenant
   keeps; a new file, a listed file gone or a compiled text unlike the file fails. A change in another crate
   that changes what the data half writes raises `SYNC_VERSION` (decisions 5 "Tenants already up to
   date").
-- The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, rust]`, running
-  only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`; job-level `if` only, so the
-  skipped job still reports; a failed `changes` runs it). The `rust` job uploads its stripped `zn` for the run and,
-  on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
+- The upgrade test (routine RO2, decisions 5 "RO2 gate"): CI job `upgrade`, `needs: [changes, zn-bin]`, running
+  only when `tools/upgrade_gate.py paths` says the change touches its paths (`PATHS`: `FIXED_PATHS` and `src/` and
+  `Cargo.toml` of `zn-install`, `zn-schema`, `zn-sql` and every crate they depend on by path, read from the manifests, so a
+  crate they start to use is covered without an edit, #676; a crate update or a new
+  toolchain included: `Cargo.lock`, the root `Cargo.toml`, `rust-toolchain.toml`, `.cargo/config.toml`; job-level `if` only, so the
+  skipped job still reports; a failed `changes` runs it; a failed or skipped `zn-bin` fails it in its first step,
+  never skips it). The `zn-bin` job ("zn binary for the upgrade test",
+  beside `rust`, so the gate waits for one binary's build, not the whole test run; #563) builds `zn` alone on the rust
+  job's cargo cache, uploads it stripped for the run and, on `main`, caches it as `zn-bin-<hash>` (`upgrade_gate.py inputs`: the tree ids of what the binary is built from);
   `upgrade` takes the release before's (the first parent) from that cache after checking its stamp, else builds it.
   `upgrade_gate.py gate` then seeds `spec/upgrade/seed.json` and the fixture module `spec/upgrade/fixture/` through
-  the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`), both releases serve (the held
+  the old binary and checks: nothing lost (`ROW_DROPS`), values kept (`VALUE_CHANGES`; `UPGRADE_RUN`, the sync key,
+  may move on any release; a module whose manifest changed may move `MODULE_UPGRADE`'s columns, the audit head only
+  of a tenant that moved a module and by exactly its new `module.install` records, one per tenant not held; a release
+  recorded with no module upgrade may move the relax mark to it, `RELEASE_RECORD`; the recorded releases are logged and
+  the newest must have `numbered_indexes` true), both releases serve (the held
   tenant answers 503 `ZN-H426`), a second run and an `--all-tenants` run change nothing (`RUN_BOOKKEEPING`), and the
-  schema equals a fresh install's. Every framework table must hold rows before the upgrade (`UNSEEDED` lists the
-  ones no path of the old release can write). Its `--self-test` (the `repo` job) proves each check fails on a
-  changed value, a lost row, a changed hold, a touched held tenant, a second run that did work and a schema
-  difference; `seed-check` (same job) fails a seed naming a model or field the head lacks and a compiled-in file
-  outside the cache inputs. `check_repo.py` fails a Rust file outside `PATHS` that builds framework migration steps.
-  Run it locally with two binaries and a checkout of the release before:
-  `python3 tools/upgrade_gate.py gate --old-zn <bin> --new-zn <bin> --old-tree <dir> --work <dir>
-  --pg-container znova-dev-postgres-1 --db-prefix zn_t_<name>` (drops and creates `<prefix>_up` and `<prefix>_fresh`).
-  Not a required check until the owner adds it: the merge flow watches it by name.
+  schema equals a fresh install's. The log also names each path index the upgrade's expand built (`__px`, or a cut
+  name) with the rows its table held before. Every framework table must hold rows before the upgrade (`UNSEEDED`
+  lists the ones no path of the old release can write), and check 6 holds a framework table the head adds to the
+  same rule in its own pull request: the head writes the seed entries the old release could not (`deferred_part`)
+  and each new table must then hold rows in both framework tenants or be in `UNSEEDED` (read after the held tenant's
+  fix); an `UNSEEDED` table the seed now fills is logged so its entry goes in the next change, whose rows check then
+  fails the entry as stale. Its `--self-test` (the `repo` job) proves each check fails on a changed value, a lost
+  row, a changed hold, a touched held tenant, a module upgrade's bookkeeping outside an upgraded module or tenant,
+  without its one record per tenant or with an audit head that moved past its records, a manifest that only changed
+  its spacing, a second run that did work, a schema difference and a new framework table without rows; `seed-check`
+  (same job) fails a seed naming a model or field the head lacks and a compiled-in file outside the cache inputs.
+  `check_repo.py` fails a Rust file outside `PATHS` that builds framework migration steps. Run it locally with two
+  binaries and a checkout of the release before: `python3 tools/upgrade_gate.py gate --old-zn <bin> --new-zn <bin>
+  --old-tree <dir> --work <dir> --pg-container znova-dev-postgres-1 --db-prefix zn_t_<name>` (drops and creates
+  `<prefix>_up` and `<prefix>_fresh`). Not a required check until the owner adds it: the merge flow watches it by
+  name.
 - `.githooks/pre-push` (routine RO6: pushing before clippy finished turned CI red twice): `cargo clippy
   --all-targets -- -D warnings` over the members the pushed commits change since they left `origin/main` (a
   file outside `crates/`, such as `docs/error-codes.md` or a spec example's `dist/`, counts for every member
@@ -1570,7 +2111,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   change to the root Cargo files, the toolchain or the cargo or clippy config lints the whole workspace; a
   push that changes nothing a member compiles skips it. It takes `/tmp/zn-cargo.lock` like the builders' cargo runs,
   so `git push` runs bare: a push inside `flock /tmp/zn-cargo.lock` is refused at once (it would wait for its own
-  lock), and any other wait stops after `ZN_PUSH_LOCK_WAIT_S` (1800 s, 1 to 86400; rule 18).
+  lock), and any other wait stops after `ZN_PUSH_LOCK_WAIT_S` (1800 s, 1 to 86400; rule 18). Before clippy, when
+  the push holds HEAD, it runs `tools/check_repo.py --base origin/main` (#564: the added-files status rule passed
+  `--staged` and turned CI red in #501); a push of another ref leaves that to CI.
 - TypeScript lint and format (decisions 9): `pnpm lint` (`oxlint --type-aware --deny-warnings
   --report-unused-disable-directives` over `packages`,
   `spec` and `modules`, rules in `.oxlintrc.json`) runs in the CI TypeScript job after `pnpm typecheck` (which
@@ -1578,15 +2121,19 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `pnpm-lock.yaml` is staged;
   `check_repo.py` `check_ts_whitespace` refuses CRLF, a trailing blank, a tab indent and a missing final newline
   in `.ts`, `.vue` and `.css` files outside `dist/`.
-- `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, `pnpm lint`
+- `.githooks/pre-commit` (under `set -euo pipefail`, with git's output captured before it is tested, so a failing
+  git fails the commit instead of skipping a gate, #676): guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, `pnpm lint`
   when a TypeScript file is staged, and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
-  `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`), as CI runs them: `--staged` never runs a self-test, and an
+  `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`), as CI runs them: `--staged` never runs a self-test, and an
   allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's
   repository variables (`GIT_DIR`, `GIT_INDEX_FILE` and kin, check_repo's `GIT_REPO_VARS`, which its self-test
   holds equal to the hook's list): in a worktree git exports them to hooks, and a self-test's temporary
   repositories once committed over a branch and set `core.bare` in the shared config. When a file under
-  `packages/sdk/src/`, `modules/` or `spec/examples/` is staged it also rebuilds both sets of dists with
-  `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
+  `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged it also rebuilds every set of
+  dists (modules, examples, the upgrade fixture's versions 1 to 3) with `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
   changed, went missing or is new but is not staged: the SDK glue is copied into every bundle and `--frozen` only
-  freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk.
+  freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk. The fixture's version
+  folders are listed first (`fixture_versions`): a folder that is gone, cannot be listed or holds no version fails
+  the commit, never builds nothing and passes; `pnpm build:upgrade` (CI's frozen build) fails the same way, and
+  `check_repo.py`'s self-test runs both as written (#745).

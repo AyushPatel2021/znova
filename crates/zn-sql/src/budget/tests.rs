@@ -57,6 +57,7 @@ fn read(columns: usize, refs: usize, limit: Option<u32>) -> Read {
         count: None,
         names: crate::query::Names::default(),
         keyset: None,
+        arms: Vec::new(),
     }
 }
 

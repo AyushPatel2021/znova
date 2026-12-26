@@ -3,10 +3,11 @@
 //! loaded per tenant after the role records and before recomputes.
 //!
 //! - [`read`] reads the files of a module folder; [`check::check`] checks them against the target
-//!   registry before anything is applied, as `modules/data_check.ts` does (own models only, never the
-//!   principal or its role model; known, writable fields with values in the record API's create
-//!   encoding; required fields; stable keys; `$key` references that resolve to earlier records or to
-//!   files that load first; unique constraints), and orders them for loading.
+//!   registry before anything is applied, as zn-build's data check
+//!   (`packages/sdk/src/data-check.ts`) does (own models only, never the principal or its role
+//!   model; known, writable fields with values in the record API's create encoding; required
+//!   fields; stable keys; `$key` references that resolve to earlier records or to files that load
+//!   first; unique constraints), and orders them for loading.
 //! - [`load::run`] loads them per tenant as a trusted framework write through the write path of
 //!   `zn-logic` (static and function defaults, stored computes, logic constraints), recording each key
 //!   in `zn_module_data` ([`store`]) with the values last shipped per field. Install creates every
@@ -112,6 +113,13 @@ pub struct Loaded {
     pub skipped: u64,
     /// Keys that left the files (their records stay).
     pub retired: u64,
+    /// Shipments left unrecorded because a delete job holds a record they change or name (a
+    /// record's own change, or a reference field): the tenant is not recorded as up to date, so the
+    /// next run ships them again (docs/decisions.md 2.2 "Deletes too big for one request").
+    pub waiting: u64,
+    /// Settle pages of the load's computes and constraints tried again at half their ids
+    /// (docs/decisions.md 2.2 "Settle pages"): many mean `ZN_INSTALL_PAGE_ROWS` is too large.
+    pub halvings: u64,
 }
 
 impl Loaded {
@@ -121,6 +129,8 @@ impl Loaded {
         self.kept += other.kept;
         self.skipped += other.skipped;
         self.retired += other.retired;
+        self.waiting += other.waiting;
+        self.halvings += other.halvings;
     }
 }
 

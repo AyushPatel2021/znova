@@ -64,6 +64,8 @@ export interface Capabilities<F extends Fields> {
   readonly analytics?: boolean;
   /** Rows cannot change once this holds (e.g. posted entries). */
   readonly immutableWhen?: Filter<F>;
+  /** On the company model: the `file` field of the logo and the `string` fields of the two colours templates use. */
+  readonly brand?: { readonly logo: keyof F & string; readonly color: keyof F & string; readonly accent: keyof F & string };
 }
 
 declare const constraintKey: unique symbol;

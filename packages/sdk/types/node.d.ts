@@ -61,6 +61,7 @@ declare module "node:fs" {
     isSymbolicLink(): boolean;
   }
   export function lstatSync(path: string): Stats;
+  export function lstatSync(path: string, options: { throwIfNoEntry: false }): Stats | undefined;
   export function fstatSync(fd: number): Stats;
   export function openSync(path: string, flags: number): number;
   export function closeSync(fd: number): void;
@@ -69,7 +70,15 @@ declare module "node:fs" {
   export function readFileSync(path: string): Uint8Array;
   export function writeFileSync(path: string, data: Uint8Array): void;
   export function writeSync(fd: number, data: Uint8Array, offset: number, length: number): number;
-  export const constants: { readonly O_RDONLY: number; readonly O_NOFOLLOW: number; readonly O_NONBLOCK: number };
+  export const constants: {
+    readonly O_RDONLY: number;
+    readonly O_NOFOLLOW: number;
+    readonly O_NONBLOCK: number;
+    readonly O_WRONLY: number;
+    readonly O_CREAT: number;
+    readonly O_EXCL: number;
+    readonly O_DIRECTORY: number;
+  };
   /** The first folder it made, `undefined` when every folder existed. */
   export function mkdirSync(path: string, options: { recursive?: boolean; mode: number }): string | undefined;
   export function writeFileSync(path: string, data: string, options: { mode: number; flag?: "wx" }): void;
@@ -79,6 +88,11 @@ declare module "node:fs" {
   export function utimesSync(path: string, atime: number, mtime: number): void;
   export function readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number;
   export function chmodSync(path: string, mode: number): void;
+  export function openSync(path: string, flags: number, mode: number): number;
+  export function writeFileSync(fd: number, data: string): void;
+  export function fsyncSync(fd: number): void;
+  export function unlinkSync(path: string): void;
+  export function mkdirSync(path: string): void;
 }
 
 declare module "node:crypto" {
@@ -112,6 +126,8 @@ declare module "node:child_process" {
   }
   interface Writable {
     end(data: string): void;
+    destroy(): void;
+    on(event: "error", listener: (error: Error) => void): void;
   }
   export interface ChildProcess {
     readonly pid: number | undefined;
@@ -186,6 +202,8 @@ declare module "node:module" {
   export function flushCompileCache(): void;
   /** The folder of this Node version and flags inside the compile cache folder, `undefined` when it is off. */
   export function getCompileCacheDir(): string | undefined;
+  /** A CommonJS `require` resolving from `path` (a file URL or path): `view-parse.ts` loads Vue's parser with it on the first view. */
+  export function createRequire(path: string | URL): (id: string) => unknown;
   export const constants: { readonly compileCacheStatus: { readonly FAILED: number; readonly ENABLED: number; readonly ALREADY_ENABLED: number; readonly DISABLED: number } };
 }
 
@@ -209,6 +227,7 @@ declare module "node:process" {
     kill(pid: number, signal: string): boolean;
     on(event: "uncaughtException" | "unhandledRejection", listener: (error: unknown) => void): void;
     on(event: "exit", listener: () => void): void;
+    removeListener(event: "uncaughtException" | "unhandledRejection", listener: (error: unknown) => void): void;
     readonly stdin: AsyncIterable<string> & { setEncoding(encoding: "utf8"): void };
     readonly stdout: Stream;
     readonly stderr: Stream;
@@ -225,6 +244,7 @@ declare module "node:util" {
 
 declare module "node:test" {
   export function test(name: string, fn: () => void | Promise<void>): void;
+  export function test(name: string, options: { readonly skip: boolean }, fn: () => void | Promise<void>): void;
 }
 
 declare module "node:assert/strict" {
@@ -272,4 +292,40 @@ declare module "node:perf_hooks" {
 
 declare module "node:v8" {
   export function getHeapStatistics(): { readonly total_allocated_bytes: number };
+}
+
+declare module "node:worker_threads" {
+  /** The parse of a view file runs in one (`view-parse.ts`), bounded in time and heap. */
+  export class MessagePort {
+    postMessage(value: unknown): void;
+    on(event: "message", listener: (value: unknown) => void): this;
+    close(): void;
+  }
+  export class MessageChannel {
+    readonly port1: MessagePort;
+    readonly port2: MessagePort;
+  }
+  export interface ResourceLimits {
+    readonly maxOldGenerationSizeMb?: number;
+    readonly maxYoungGenerationSizeMb?: number;
+    readonly codeRangeSizeMb?: number;
+    readonly stackSizeMb?: number;
+  }
+  export interface WorkerOptions {
+    readonly workerData?: unknown;
+    readonly transferList?: readonly MessagePort[];
+    readonly resourceLimits?: ResourceLimits;
+    readonly execArgv?: readonly string[];
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  }
+  export class Worker {
+    constructor(file: string | URL, options?: WorkerOptions);
+    on(event: "error", listener: (error: unknown) => void): this;
+    unref(): void;
+    terminate(): Promise<number>;
+  }
+  export const isMainThread: boolean;
+  export const workerData: unknown;
+  /** The next message queued on `port`, read without waiting; `undefined` when there is none. */
+  export function receiveMessageOnPort(port: MessagePort): { readonly message: unknown } | undefined;
 }

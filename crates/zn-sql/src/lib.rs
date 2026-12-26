@@ -38,7 +38,7 @@ pub mod principal;
 pub mod secret;
 
 pub use db::{
-    CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx,
+    CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx, TxId,
     Waits, block_on,
 };
 pub use error::{DbError, RenderError, TlsError};
@@ -54,6 +54,9 @@ pub use db::{
 // Appended: reads under one byte budget (RT-5).
 pub use db::ReadBudget;
 
+// Appended: the audit records committed, by kind (docs/decisions.md 7.7 "Metrics").
+pub use db::AuditWriteStats;
+
 // Appended: time partitions (docs/decisions.md 7.7).
 pub mod partition;
 
@@ -66,3 +69,9 @@ pub mod files;
 pub mod audit_role;
 // Appended: the audit log (docs/decisions.md 7.7 slice 2).
 pub mod audit;
+// Appended: gapless numbering (docs/decisions.md 7.17).
+pub mod sequence;
+// Appended: fixed text for a task that did not finish (CLAUDE.md rule 11).
+pub mod task;
+// Appended: deletes too big for one request, their tables and checks (docs/decisions.md 2.2).
+pub mod cascade;

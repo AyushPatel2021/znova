@@ -5,8 +5,8 @@
 
 use std::collections::HashSet;
 
-use super::Schedule;
 use super::build::{Builder, origin};
+use super::{RoleRef, Schedule};
 use crate::check::names::{is_blank, is_snake};
 use crate::check::{Finding, code};
 use crate::cron::Cron;
@@ -35,12 +35,14 @@ impl Builder<'_> {
                     None
                 }
             };
-            let role = self.resolve_role(
-                module,
-                &s.run_as,
-                &format!("{at}/run_as"),
-                code::SCHEDULE_ROLE,
-            );
+            let role = self
+                .resolve_role(
+                    module,
+                    &s.run_as,
+                    &format!("{at}/run_as"),
+                    code::SCHEDULE_ROLE,
+                )
+                .and_then(|r| self.own_run_role(module, r, &s.run_as, &format!("{at}/run_as")));
             let model = if let Some(id) = &s.model {
                 let found = self.resolve_model(
                     module,
@@ -151,5 +153,30 @@ impl Builder<'_> {
             }
         }
         ok
+    }
+}
+
+// ── A run role is the module's own (decisions 2.3, 7.14) ──
+
+impl Builder<'_> {
+    /// `Some(role)` when `role` belongs to `module`; otherwise a `ZN-E190` finding: a role run is unattended,
+    /// so it never borrows the rights of a role another module defines.
+    fn own_run_role(&mut self, module: &str, role: RoleRef, id: &str, at: &str) -> Option<RoleRef> {
+        let owner = self.reg.role_at(role).map(|r| r.origin.module.clone())?;
+        if owner == module {
+            return Some(role);
+        }
+        self.findings.push(
+            Finding::error(
+                code::SCHEDULE_ROLE,
+                module,
+                at,
+                format!("role {id:?} belongs to module {owner:?}; a schedule runs as a role of its own module"),
+            )
+            .fix(format!(
+                "declare a role in {module}'s roles.ts (it may imply {id}) and run the schedule as that role"
+            )),
+        );
+        None
     }
 }

@@ -29,6 +29,7 @@
 
 pub mod apply;
 pub mod bundle;
+pub mod cascade;
 pub mod error;
 pub mod fit;
 pub mod hold;
@@ -60,6 +61,7 @@ use zn_sql::query::TenantId;
 #[cfg(feature = "test-clock")]
 pub use apply::RelaxSleep;
 pub use apply::{Retry, plan_sha256};
+pub use cascade::{CascadeWait, CascadeWaits};
 pub use error::{InstallError, RelaxCause};
 pub use fit::{Behind, Fit, fit};
 pub use hold::{Hold, Release, Released, held};
@@ -161,6 +163,10 @@ pub struct Options {
     /// with the feature `test-clock`, like `page_clock`.
     #[cfg(feature = "test-clock")]
     pub relax_sleep: RelaxSleep,
+    /// How long the run waits for delete jobs too big for one request before `ZN-M096`
+    /// ([`CascadeWait`]: `ZN_INSTALL_CASCADE_WAIT_MS`, `zn migrate --cascade-wait-ms`;
+    /// docs/decisions.md section 5 "The install waits for delete jobs").
+    pub cascade_wait: CascadeWait,
 }
 
 impl Default for Options {
@@ -190,6 +196,7 @@ impl Default for Options {
             relax_wait: RELAX_WAIT,
             #[cfg(feature = "test-clock")]
             relax_sleep: RelaxSleep::Wall,
+            cascade_wait: CascadeWait::DEFAULT,
         }
     }
 }
@@ -215,7 +222,9 @@ pub struct Outcome {
     pub older: bool,
     pub tenants: Vec<TenantReport>,
     /// The tenants this run held: their shipped data failed, or one of their rows alone ran a
-    /// compute past the logic deadline, so they stay where they were.
+    /// compute past the logic deadline, so they stay where they were; or their numbers repeat
+    /// (`ZN-H819`), listed by each run that finds them still repeating (a tenant that keeps an
+    /// earlier hold for another reason is not listed). Each tenant once.
     pub held: Vec<Hold>,
     /// Every hold among the run's tenants when it ended, in their order: the ones it held and the
     /// ones still held from before, so a caller need not read them again (a tenant already up to
@@ -229,6 +238,9 @@ pub struct Outcome {
     /// What the run's partition step did: pending detaches finished, partitions and indexes made,
     /// and the steps that failed without failing the run (docs/decisions.md 7.7 "As built").
     pub partitions: zn_sql::control::migrator::Report,
+    /// What the run's waits for delete jobs cost, both halves (docs/decisions.md 5 "The install
+    /// waits for delete jobs").
+    pub cascade: CascadeWaits,
 }
 
 /// Applies module installs and upgrades: DDL on the owner connection, data as the application role.
@@ -280,7 +292,12 @@ impl Executor {
         let all = modules.to_vec();
         let bundles = tokio::task::spawn_blocking(move || check_bundles(&all))
             .await
-            .map_err(|e| InstallError::Record(format!("checking the logic bundles: {e}")))??;
+            .map_err(|e| {
+                InstallError::Record(format!(
+                    "checking the logic bundles: {}",
+                    zn_sql::task::stopped(&e)
+                ))
+            })??;
         let mut raw = Vec::new();
         for module in modules {
             raw.extend(shipped::read(module)?);
@@ -321,8 +338,8 @@ impl Executor {
         tenants: &[TenantId],
         options: &Options,
     ) -> Result<Outcome, InstallError> {
-        let (target, retired) = (input.target, input.retired);
-        let (installed, due) = self.first_read(m, options).await?;
+        let target = input.target;
+        let (installed, due, unbuilt) = self.first_read(m, options).await?;
         let before =
             Registry::load(target, &installed.catalog()?).map_err(InstallError::Manifests)?;
         // Shipped data is checked before anything is applied; demo files are checked even unloaded.
@@ -331,35 +348,46 @@ impl Executor {
             .filter(|f| options.demo || f.kind == shipped::Kind::Data)
             .collect();
         let (stale, skipped) = Self::stale(m, input, tenants, options).await?;
+        // A tenant the walk would pass over refuses a contract asked for (review of #768).
+        self.contract_jobs(&installed, &stale, options).await?;
         // A held tenant never has a finished target, so the holds are among the others. A hold an
-        // operator released still holds its tenant but no longer the contract.
+        // operator released still holds its tenant but no longer the contract, nor does one for
+        // repeated numbers (that tenant's data moves like any other's).
         let found = hold::holds_among(&self.db, &stale).await?;
+        let (numbers_held, held_beyond) = self.numbers_held(&found, &stale, unbuilt).await?;
+        // The held tenants outside the run hold back a contract too (#672): read when the run
+        // would contract, unless the numbers' reads above read them already.
+        let mut contract_holds = hold::ContractHolds::new(&self.db, &stale, &found, held_beyond);
         let gate = apply::Gate {
             allowed: options.allowed,
             approved: options.approved.clone(),
             contract: options.contract,
             downgrade: options.downgrade,
             retry: options.retry,
-            held: found
-                .iter()
-                .filter(|(_, released)| !released)
-                .map(|(h, _)| h.tenant.0)
-                .collect(),
+            numbers_held,
             relax_wait: options.relax_wait,
             #[cfg(feature = "test-clock")]
             relax_sleep: options.relax_sleep.clone(),
+            statement: options.partition_statement,
+            cascade_wait: options.cascade_wait.get(),
         };
-        let holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
-        let schema = apply::schema(m, target, retired, &self.app_role, &gate).await?;
+        let mut holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
+        let (schema, numbers) = self
+            .schema_holding(m, input, &gate, &mut contract_holds)
+            .await?;
+        // The tenants held for repeated numbers now, so the move keeps them held.
+        holds.retain(|h| !numbers.held.iter().any(|n| n.tenant == h.tenant));
+        holds.extend(numbers.held.iter().cloned());
         let partitions = self.tables_ready(m, options, &stale, due).await?;
         let registry =
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
         let todo = if schema.older { &[][..] } else { &stale[..] };
-        let moved = if todo.is_empty() {
+        let mut moved = if todo.is_empty() {
             Moved {
                 reports: Vec::new(),
                 held: Vec::new(),
                 holds,
+                cascade: cascade::CascadeWaits::default(),
             }
         } else {
             let plan = Plan::new(&registry);
@@ -390,10 +418,13 @@ impl Executor {
                 ),
                 clock: recompute::Clock::of(options),
                 audit_body: self.audit_body,
+                cascade_wait: options.cascade_wait.get(),
             };
-            self.move_tenants(m, input.key, &context, todo, holds)
+            let numbered = numbers.walk(schema.numbered);
+            self.move_tenants(m, input.key, &context, todo, (holds, numbered))
                 .await?
         };
+        moved.add_numbers(numbers.held);
         Ok(Outcome {
             state: schema.state,
             dev: schema.dev,
@@ -409,21 +440,25 @@ impl Executor {
             skipped,
             registry,
             partitions,
+            cascade: schema.cascade.and(moved.cascade),
         })
     }
 
     /// Moves `todo` to the target one tenant after another. Their finished targets are forgotten
     /// first, so a tenant this run stops part way, or holds, is never skipped by a later run; the
     /// tenants moved in full are recorded with `key` in one statement at the end, also when a later
-    /// tenant stops the run (a record lost to a crash only moves that tenant again). `holds` are the
-    /// holds among `todo` before.
+    /// tenant stops the run (a record lost to a crash only moves that tenant again), but for those
+    /// whose shipped data waits for a delete job (`Loaded::waiting`), which the next run moves again
+    /// until it lands. `holds` are the
+    /// holds among `todo` before; `numbered`, what the walk knows of repeated numbers
+    /// ([`NumberedWalk`]).
     async fn move_tenants(
         &self,
         m: &Migrator,
         key: &str,
         context: &tenant::Context<'_>,
         todo: &[TenantId],
-        holds: Vec<Hold>,
+        (holds, numbered): (Vec<Hold>, NumberedWalk<'_>),
     ) -> Result<Moved, InstallError> {
         m.forget_synced(todo).await.map_err(InstallError::db(
             "forgetting the targets of the tenants to move",
@@ -434,9 +469,18 @@ impl Executor {
             reports: Vec::with_capacity(todo.len()),
             held: Vec::new(),
             holds: Vec::new(),
+            cascade: cascade::CascadeWaits::default(),
         };
-        let walked = self.walk(context, todo, &mut before, &mut moved).await;
-        let done: Vec<TenantId> = moved.reports.iter().map(|r| r.tenant).collect();
+        let walked = self
+            .walk(m, context, (todo, numbered), &mut before, &mut moved)
+            .await;
+        // A tenant with shipments waiting for a delete job is moved again by the next run.
+        let done: Vec<TenantId> = moved
+            .reports
+            .iter()
+            .filter(|r| r.data.waiting == 0)
+            .map(|r| r.tenant)
+            .collect();
         let marked = m.mark_synced(&done, key).await;
         walked?;
         marked.map_err(InstallError::db("recording the tenants' finished target"))?;
@@ -444,15 +488,79 @@ impl Executor {
         Ok(moved)
     }
 
-    /// The walk of [`Executor::move_tenants`]: each tenant's data half, then its release or its hold.
+    /// The walk of [`Executor::move_tenants`]: each tenant's data half, then its release or its hold,
+    /// under the tenant's delete phase key held shared on `m` ([`cascade::try_enter`]), released
+    /// once its release or hold row is written, on every path. A tenant with a delete job checking
+    /// or deleting its records (a held one never) is passed over and the walk goes on; the tenants
+    /// passed over are tried again after it, in one wait for the whole run
+    /// (`ZN_INSTALL_CASCADE_WAIT_MS`, from the end of the first pass), and those still waiting at
+    /// its end are left unmoved, their targets not recorded, and named by `ZN-M096`.
     async fn walk(
         &self,
+        m: &Migrator,
         context: &tenant::Context<'_>,
-        todo: &[TenantId],
+        (todo, numbered): (&[TenantId], NumberedWalk<'_>),
         before: &mut HashMap<TenantId, Hold>,
         moved: &mut Moved,
     ) -> Result<(), InstallError> {
+        let mut waiting = Vec::new();
         for &tenant in todo {
+            if !self
+                .visit_tenant(m, context, tenant, &numbered, before, moved)
+                .await?
+            {
+                waiting.push(tenant);
+            }
+        }
+        let Some(deadline) = tokio::time::Instant::now().checked_add(context.cascade_wait) else {
+            return Err(InstallError::Record(
+                "the delete job wait is past the clock".into(),
+            ));
+        };
+        let mut poll = zn_sql::control::migrator::Poll::default();
+        let began = tokio::time::Instant::now();
+        while !waiting.is_empty() {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep(poll.pause(deadline - now)).await;
+            let mut still = Vec::new();
+            for tenant in waiting {
+                if !self
+                    .visit_tenant(m, context, tenant, &numbered, before, moved)
+                    .await?
+                {
+                    still.push(tenant);
+                }
+            }
+            waiting = still;
+        }
+        moved.cascade.wait(began.elapsed());
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        Err(InstallError::DeleteJobs {
+            tenants: waiting.iter().map(|t| t.0).collect(),
+            stuck: vec![],
+            steps: vec![],
+            in_part: false,
+        })
+    }
+
+    /// One tenant of [`Executor::walk`]: its data half, then its release or its hold. Until the
+    /// serving release built the numbered fields' unique indexes, a tenant held for repeated numbers
+    /// stays held, its target not recorded (so every run visits it), and one this run found
+    /// repeating under an earlier hold is held for its numbers once its data moved.
+    async fn tenant_step(
+        &self,
+        context: &tenant::Context<'_>,
+        tenant: TenantId,
+        numbered: &NumberedWalk<'_>,
+        before: &mut HashMap<TenantId, Hold>,
+        moved: &mut Moved,
+    ) -> Result<(), InstallError> {
+        {
             // Boxed: the data steps' future is large, and the executor's future stays small.
             let mut paging = recompute::Paging::default();
             match Box::pin(tenant::sync(context, tenant, &mut paging)).await {
@@ -470,8 +578,29 @@ impl Executor {
                         overruns = p.overruns,
                         growths = p.growths,
                         cancels = p.cancels,
+                        settle_halvings = report.data.halvings,
                         "tenant data steps done"
                     );
+                    if !numbered.built {
+                        if before.get(&tenant).is_some_and(|h| h.code == hold::NUMBERS) {
+                            tracing::info!(
+                                tenant = tenant.0,
+                                "tenant still held: its numbers repeat until a run builds the index"
+                            );
+                            return Ok(());
+                        }
+                        if let Some(why) = numbered.repeating.get(&tenant) {
+                            // Its earlier hold ends with its data moved; its numbers still repeat.
+                            let h = hold::hold(&self.db, tenant, why).await?;
+                            tracing::warn!(
+                                tenant = tenant.0,
+                                "tenant data moved; still held: its numbers repeat"
+                            );
+                            before.insert(tenant, h.clone());
+                            moved.held.push(h);
+                            return Ok(());
+                        }
+                    }
                     if hold::release(&self.db, tenant).await? {
                         tracing::info!(tenant = tenant.0, "tenant released");
                     }
@@ -615,6 +744,124 @@ impl Executor {
         );
         Ok(released)
     }
+
+    // ── repeated numbers hold their tenants (docs/decisions.md 7.17 part 4) ──
+
+    /// [`apply::schema`]; when the rows of some tenants refuse a numbered field's unique index,
+    /// each of them is held (`ZN-H819`, [`InstallError::NumbersHeld`]; [`Executor::hold_numbers`])
+    /// and the release is finished without the index ([`apply::without_numbered`]; an approval of
+    /// its plan carries over to the plan without the builds only as [`apply::carry`] allows), so one
+    /// tenant's records never stop the others' upgrade; the next run builds it again, or, while the
+    /// same numbers still repeat and nothing else changed, counts them and waits
+    /// ([`apply::Schema::repeats`], whose tenants are held again). Returns what it held; without a
+    /// tenant to hold (the drop or the count failed) the run stops with `ZN-H819`.
+    async fn schema_holding(
+        &self,
+        m: &Migrator,
+        input: &Input<'_>,
+        gate: &apply::Gate,
+        holds: &mut hold::ContractHolds<'_>,
+    ) -> Result<(apply::Schema, Numbers), InstallError> {
+        let planning = (input.target, input.retired, &self.app_role);
+        let (field, tenants) = match apply::schema(m, planning, gate, holds).await {
+            Ok(schema) => {
+                let numbers = match &schema.repeats {
+                    Some(r) => self.hold_numbers(m, &r.field, &r.tenants).await?,
+                    None => Numbers::default(),
+                };
+                return Ok((schema, numbers));
+            }
+            Err(InstallError::NumberedDuplicates { field, tenants, .. }) if !tenants.is_empty() => {
+                (field, tenants)
+            }
+            Err(e) => return Err(e),
+        };
+        let numbers = self.hold_numbers(m, &field, &tenants).await?;
+        let remarked = apply::without_numbered(m, planning, gate.approved.as_deref()).await?;
+        // The migrator's record of the re-mark: the release row itself, and this line (hashes are
+        // not secrets, and no number is in it).
+        tracing::warn!(
+            release = remarked.release,
+            was = %remarked.was,
+            now = %remarked.now,
+            carried = remarked.approved.is_some(),
+            tenants = tenants.len(),
+            field = %field,
+            "a numbered field's unique index was refused: the release is recorded and finished without it"
+        );
+        let mut gate = gate.clone();
+        if let Some(approved) = remarked.approved {
+            gate.approved = Some(approved);
+        }
+        let schema = apply::schema(m, planning, &gate, holds).await?;
+        Ok((schema, numbers))
+    }
+
+    /// Holds each of `tenants` for its repeated numbers of `field` ([`hold::hold_numbers`]) after
+    /// forgetting the finished target of every one of them first, so every later run visits it
+    /// (one statement per page of `SYNC_PAGE` tenants, none for no tenant). One read transaction per tenant, and
+    /// a write transaction for each held now.
+    async fn hold_numbers(
+        &self,
+        m: &Migrator,
+        field: &str,
+        tenants: &[(i64, u64)],
+    ) -> Result<Numbers, InstallError> {
+        // Forgotten first, every one of them: a run that stops between two holds, or after one
+        // found already written, leaves no held tenant recorded as up to date.
+        let ids: Vec<TenantId> = tenants.iter().map(|&(t, _)| TenantId(t)).collect();
+        m.forget_synced(&ids).await.map_err(InstallError::db(
+            "forgetting the targets of the tenants whose numbers repeat",
+        ))?;
+        let mut out = Numbers::default();
+        for &(tenant, count) in tenants {
+            let tenant = TenantId(tenant);
+            let why = InstallError::NumbersHeld {
+                field: field.to_owned(),
+                count,
+            };
+            match hold::hold_numbers(&self.db, tenant, &why).await? {
+                hold::NumbersHold::Held(h) | hold::NumbersHold::Same(h) => out.held.push(h),
+                hold::NumbersHold::Kept(h) => {
+                    tracing::warn!(
+                        tenant = tenant.0,
+                        code = h.code,
+                        "a tenant's records hold numbers more than once; it keeps its earlier hold"
+                    );
+                }
+            }
+            out.repeating.insert(tenant, why);
+        }
+        Ok(out)
+    }
+
+    /// The tenants held for repeated numbers (`ZN-H819`, released or not), by id: those among
+    /// `found` (the holds of the run's tenants), and, when the settled release did not build the
+    /// numbered fields' indexes (`unbuilt`), every other held tenant of the database too; with
+    /// them, from the same reads, the other tenants outside the run under an unreleased hold of
+    /// another code ([`hold::held_beyond`]), `None` when not read. So a run for a few tenants (a
+    /// tenant created) waits for the repeats like a run for all of them, nor records a release per
+    /// run. Nothing is read when the indexes are built; a run that would contract then reads the
+    /// held tenants outside it on its own ([`hold::ContractHolds::every`]).
+    async fn numbers_held(
+        &self,
+        found: &[(Hold, bool)],
+        stale: &[TenantId],
+        unbuilt: bool,
+    ) -> Result<(Vec<i64>, Option<Vec<i64>>), InstallError> {
+        let mut numbers: Vec<i64> = found
+            .iter()
+            .filter(|(h, _)| h.code == hold::NUMBERS)
+            .map(|(h, _)| h.tenant.0)
+            .collect();
+        let mut held = None;
+        if unbuilt {
+            let beyond = hold::held_beyond(&self.db, stale).await?;
+            numbers.extend(beyond.numbers);
+            held = Some(beyond.held);
+        }
+        Ok((numbers, held))
+    }
 }
 
 /// What a run installs, read and checked before the migration lock.
@@ -634,6 +881,8 @@ struct Moved {
     reports: Vec<TenantReport>,
     held: Vec<Hold>,
     holds: Vec<Hold>,
+    /// What the data half's waits for delete jobs cost.
+    cascade: cascade::CascadeWaits,
 }
 
 /// The logic runtime of the data steps: each bundle compiled once (off the async reactor) and loaded
@@ -653,7 +902,12 @@ async fn runtime(
     }
     let built = tokio::task::spawn_blocking(move || Runtime::new(pool, &registry, &bundles))
         .await
-        .map_err(|e| InstallError::Record(format!("compiling the logic bundles: {e}")))?;
+        .map_err(|e| {
+            InstallError::Record(format!(
+                "compiling the logic bundles: {}",
+                zn_sql::task::stopped(&e)
+            ))
+        })?;
     Ok(built?)
 }
 
@@ -789,17 +1043,20 @@ impl Executor {
     /// The run's first statement after the lock: the installed state, the check that its backend
     /// holds the lock (`ZN-M166`), and whether the partition step has work, as the month it works
     /// from (`None`: nothing to do, so an idle run skips the step; rule 17, docs/decisions.md 5
-    /// "Tenants already up to date").
+    /// "Tenants already up to date"), and whether the settled release did not build the numbered
+    /// fields' unique indexes (7.17 part 4).
     async fn first_read(
         &self,
         m: &Migrator,
         options: &Options,
-    ) -> Result<(release::State, Option<zn_sql::partition::Month>), InstallError> {
+    ) -> Result<(release::State, Option<zn_sql::partition::Month>, bool), InstallError> {
         let now = zn_sql::partition::Month::now();
         let due =
             zn_sql::control::migrator::Due::of(self.partitioned, options.partitions_ahead, now);
         let (releases, partitions_due) = apply::held_releases(m, &due).await?;
-        Ok((releases.state, partitions_due.then_some(now)))
+        // The settled release did not build the numbered fields' indexes (7.17 part 4).
+        let unbuilt = releases.settled.is_some() && !releases.numbered.settled;
+        Ok((releases.state, partitions_due.then_some(now), unbuilt))
     }
 
     /// The tenants of `tenants` whose data half has not reached `input.key`, and how many have: one
@@ -853,6 +1110,133 @@ fn recordable(target: &[Manifest]) -> Result<(), InstallError> {
             .map_err(InstallError::Audit)?;
     }
     Ok(())
+}
+
+// ── the installed numbered fields' indexes (docs/decisions.md 7.17 part 4, #573) ──
+
+impl Executor {
+    /// [`Executor::installed`] with whether the newest settled release was recorded by a framework
+    /// that builds the installed numbered fields' unique indexes
+    /// (`zn_sql::control::Release::numbered_indexes`), from one read of the releases: what `zn plan`
+    /// passes as `zn_schema::PlanInput::numbered_held`, as a run does.
+    ///
+    /// # Errors
+    /// `ZN-M080`, `ZN-M079`.
+    pub async fn installed_numbered(&self) -> Result<(State, bool, bool), InstallError> {
+        let m = self.migrator().await?;
+        let releases = apply::releases(&m).await?;
+        let dev = m
+            .has_flag(DEV)
+            .await
+            .map_err(InstallError::db("reading the dev flag"))?;
+        Ok((releases.state, dev, releases.numbered.settled))
+    }
+}
+
+// ── repeated numbers hold their tenants (docs/decisions.md 7.17 part 4) ──
+
+/// The tenants a run found repeating numbers (docs/decisions.md 7.17 part 4).
+#[derive(Debug, Default)]
+struct Numbers {
+    /// The holds for repeated numbers the run wrote, or found already written with the same text.
+    held: Vec<Hold>,
+    /// Every tenant found repeating, with the hold it gets: also one that keeps an earlier hold,
+    /// which the walk holds for its numbers once its data moved.
+    repeating: HashMap<TenantId, InstallError>,
+}
+
+/// What the walk of a run knows of repeated numbers.
+#[derive(Debug, Clone, Copy)]
+struct NumberedWalk<'a> {
+    /// The serving release built the numbered fields' unique indexes ([`apply::Schema::numbered`]).
+    built: bool,
+    repeating: &'a HashMap<TenantId, InstallError>,
+}
+
+impl Moved {
+    /// The tenants a run held for repeated numbers (`held`), also those it did not move, each listed
+    /// once: one the walk held again for another reason keeps that hold only.
+    fn add_numbers(&mut self, held: Vec<Hold>) {
+        for h in held {
+            if !self.holds.iter().any(|o| o.tenant == h.tenant) {
+                self.holds.push(h.clone());
+            }
+            if !self.held.iter().any(|o| o.tenant == h.tenant) {
+                self.held.push(h);
+            }
+        }
+    }
+}
+
+impl Numbers {
+    /// What the walk knows of repeated numbers, `built` when the serving release built the numbered
+    /// fields' unique indexes.
+    fn walk(&self, built: bool) -> NumberedWalk<'_> {
+        NumberedWalk {
+            built,
+            repeating: &self.repeating,
+        }
+    }
+}
+
+// ── a tenant whose delete jobs rely on its data is passed over, not waited for alone (rv768) ──
+
+impl Executor {
+    /// One tenant of [`Executor::walk`] when it is ready ([`cascade::try_enter`]): its data half,
+    /// then its release or its hold, its phase key released after on every path. `false` when it is
+    /// not ready (nothing of it changed).
+    async fn visit_tenant(
+        &self,
+        m: &Migrator,
+        context: &tenant::Context<'_>,
+        tenant: TenantId,
+        numbered: &NumberedWalk<'_>,
+        before: &mut HashMap<TenantId, Hold>,
+        moved: &mut Moved,
+    ) -> Result<bool, InstallError> {
+        let held = before.contains_key(&tenant);
+        if !cascade::try_enter(m, &self.db, tenant, held, &mut moved.cascade).await? {
+            return Ok(false);
+        }
+        let stepped = self
+            .tenant_step(context, tenant, numbered, before, moved)
+            .await;
+        match stepped {
+            Ok(()) => cascade::leave(m, tenant).await.map(|()| true),
+            Err(e) => {
+                cascade::leave_quietly(m, tenant).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// With [`Options::contract`], `ZN-M091` when a tenant of the run (`stale`) has a delete job
+    /// checking or deleting its records ([`cascade::passed_over`], over the `installed` tables):
+    /// the walk would pass it over, so it would not finish the data steps of the release the
+    /// contract closes. Before the schema half, so nothing is changed; nothing read without it.
+    ///
+    /// # Errors
+    /// `ZN-M091`; `ZN-M080`.
+    async fn contract_jobs(
+        &self,
+        installed: &release::State,
+        stale: &[TenantId],
+        options: &Options,
+    ) -> Result<(), InstallError> {
+        if !options.contract {
+            return Ok(());
+        }
+        let tables: Vec<String> = installed.tables.iter().map(|t| t.table.clone()).collect();
+        let waiting = cascade::passed_over(&self.db, &tables, stale).await?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        Err(InstallError::ContractJobs {
+            release: None,
+            tenants: waiting.iter().map(|t| t.0).collect(),
+            new_target: false,
+        })
+    }
 }
 
 #[cfg(test)]

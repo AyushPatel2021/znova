@@ -7,6 +7,9 @@ use std::process::ExitCode;
 use zn_server::logging::{self, SHUTDOWN_FLUSH};
 
 fn main() -> ExitCode {
+    // A panic logs where it happened, never its message (CLAUDE.md rule 11); a request that
+    // panics answers `500 ZN-H499` (`zn_server::harden::caught`).
+    logging::panic_hook();
     let config = match zn_server::config::Config::from_env() {
         Ok(c) => c,
         Err(e) => {
@@ -42,6 +45,7 @@ fn main() -> ExitCode {
 fn run(config: zn_server::config::Config) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .max_blocking_threads(config.blocking_threads)
         .build()
     {
         Ok(r) => r,

@@ -24,6 +24,16 @@ export interface ManifestJson {
   readonly mails?: readonly MailJson[];
   /** From `mailboxes.ts`, sorted by id. */
   readonly mailboxes?: readonly MailboxJson[];
+  /** From `reports/<name>/<name>.ts`, sorted by id; the build adds each layout and asset list. */
+  readonly reports?: readonly ReportJson[];
+  /** From `partials/<name>.html`, sorted by id, written by the build. */
+  readonly partials?: readonly TemplateFileJson[];
+  /** From `patches/<name>.html`, sorted by id, written by the build. */
+  readonly patches?: readonly TemplateFileJson[];
+  /** From `views/<name>.vue`, each root's declaration, sorted by id, written by the build (decisions 4.2 part 11). */
+  readonly views?: readonly ViewJson[];
+  /** From `views/<name>.vue` files whose root is `<patch>`, sorted by id, written by the build (decisions 4.4). */
+  readonly view_patches?: readonly ViewPatchJson[];
   /** Written by the build from `logic/*.ts`, never by definitions. */
   readonly logic?: LogicJson;
 }
@@ -61,7 +71,7 @@ export interface ModelJson {
 export interface ModelExtensionJson {
   readonly target: string;
   readonly fields: readonly FieldJson[];
-  /** Logic constraints of the target this module switches off, by name, sorted. */
+  /** Logic and caller checks of the target this module switches off, by name, sorted. */
   readonly disable?: readonly string[];
 }
 
@@ -170,12 +180,26 @@ export interface CapabilitiesJson {
   readonly files?: true;
   readonly analytics?: true;
   readonly immutable_when?: FilterJson;
+  /** The company model's logo and colours for templates (decisions 7.24 part 8). */
+  readonly brand?: BrandJson;
+}
+
+/** `capabilities.brand`: field names of the model. */
+export interface BrandJson {
+  /** A `file` field. */
+  readonly logo: string;
+  /** A `string` field holding a six-digit hex colour. */
+  readonly color: string;
+  /** A `string` field holding a six-digit hex colour. */
+  readonly accent: string;
 }
 
 export type ConstraintJson =
   | { readonly kind: "unique"; readonly name: string; readonly fields: readonly string[]; readonly message: string }
   | { readonly kind: "check"; readonly name: string; readonly filter: FilterJson; readonly message: string }
-  | { readonly kind: "logic"; readonly name: string; readonly function: string; readonly depends: readonly string[]; readonly message: string };
+  | { readonly kind: "logic"; readonly name: string; readonly function: string; readonly depends: readonly string[]; readonly message: string }
+  /** A condition on the written row that may name the caller, judged at write time (decisions 2.2 "Caller checks"). */
+  | { readonly kind: "caller"; readonly name: string; readonly filter: FilterJson; readonly message: string; readonly field?: string };
 
 export interface RoleJson {
   readonly id: string;
@@ -321,7 +345,77 @@ export interface MailJson {
   readonly expires_s?: number;
   readonly timeline?: true;
   readonly ai: AiMode;
+  /** Roles that may save a tenant's override, besides account-wide administrators. */
+  readonly customize?: readonly string[];
+  /** `<name>.html`, added by the build. */
+  readonly html: string;
+  /** `<name>.css`, added by the build. */
+  readonly css: string;
+  /** `<name>.txt` when the folder has one, added by the build. */
+  readonly text?: string;
 }
+
+/** A report a module prints (`reports/<name>/<name>.ts`, decisions 7.24 part 3). Keys in the Rust field order. */
+export interface ReportJson {
+  readonly id: string;
+  readonly label: string;
+  readonly help: string;
+  readonly model: string;
+  readonly roles: readonly string[];
+  readonly records: "one" | "many";
+  readonly language?: string;
+  readonly filename?: string;
+  readonly data?: string;
+  readonly reads?: readonly string[];
+  readonly customize?: readonly string[];
+  readonly ai: "never";
+  /** `<name>.html`, added by the build. */
+  readonly layout: string;
+  /** The file names of `assets/`, sorted, added by the build. */
+  readonly assets?: readonly string[];
+}
+
+/** A partial or a patch of templates: its id and the file's text, both written by the build. */
+export interface TemplateFileJson {
+  readonly id: string;
+  readonly source: string;
+}
+
+/**
+ * A view's root declaration (`views/<name>.vue`, decisions 4.2 part 11.3). Keys in the Rust field order;
+ * the optional keys are written only when the author wrote them.
+ */
+export interface ViewJson {
+  /** `<module>:<file name>`. */
+  readonly id: string;
+  /** The kind the root's tag names (`board`, a module's `mail:timeline`); `zn check` knows which exist. */
+  readonly kind: string;
+  readonly model: string;
+  readonly label?: string;
+  /** The default grouping as the query model's `group_by` takes it; never written empty. */
+  readonly group_by?: readonly GroupTermJson[];
+  readonly page?: number;
+  readonly columns?: number;
+  readonly lanes?: number;
+  readonly lane_page?: number;
+  readonly rows?: number;
+  readonly start?: string;
+  readonly end?: string;
+  /** The root's children (decisions 4.4 part 1); left out when the root has none, never written empty. */
+  readonly template?: readonly ViewNodeJson[];
+}
+
+/** A date bucket of a group term. */
+export type BucketJson = "day" | "week" | "month" | "quarter" | "year";
+
+/**
+ * A term of a view's default grouping: a field name for a plain term, else the object with its bucket or
+ * its axis (rows when absent, so only `columns` is written); never an object with neither.
+ */
+export type GroupTermJson =
+  | string
+  | { readonly field: string; readonly bucket: BucketJson; readonly axis?: "columns" }
+  | { readonly field: string; readonly bucket?: BucketJson; readonly axis: "columns" };
 
 export type MailAccept = "anyone" | "known" | "aligned";
 
@@ -355,4 +449,95 @@ export interface SequenceJson {
   readonly assign: "create" | { readonly when: { readonly [field: string]: readonly string[] } };
   /** The first number of every new series. */
   readonly start: number;
+}
+
+// ── a view's template tree and a module's view patches | views pipeline contract (#710) ──
+
+/**
+ * One node of a view's template tree (decisions 4.4 part 1): exactly one of an element, a text or an
+ * interpolation, each with the line it starts on. Keys in the Rust field order, written only when they apply;
+ * an optional list or map is left out when empty, never written empty.
+ */
+export type ViewNodeJson = ViewElementJson | ViewTextJson | ViewInterpolationJson;
+
+/** An HTML element, a component or a `<template>`. */
+export interface ViewElementJson {
+  /** As written: lowercase HTML, kebab-case components. */
+  readonly tag: string;
+  readonly line: number;
+  /** Static attributes, sorted by key; a bare attribute is `""`. */
+  readonly attributes?: { readonly [key: string]: string };
+  /** In written order. */
+  readonly directives?: readonly ViewDirectiveJson[];
+  readonly children?: readonly ViewNodeJson[];
+}
+
+/** Text as Vue's template compile sees it: entities decoded, white space condensed. */
+export interface ViewTextJson {
+  readonly text: string;
+  readonly line: number;
+}
+
+/** The expression of `{{ }}`. */
+export interface ViewInterpolationJson {
+  readonly interpolation: string;
+  readonly line: number;
+}
+
+/**
+ * A directive as Vue's parser decided its parts: `:x` is `bind`, `@x` is `on`, `#x` is `slot`; a same-name
+ * shorthand carries the expression Vue compiles for it (the camelized argument).
+ */
+export interface ViewDirectiveJson {
+  /** Without `v-`: `if`, `bind`, `on`, `slot`. */
+  readonly name: string;
+  readonly argument?: string;
+  /** In written order. */
+  readonly modifiers?: readonly string[];
+  readonly expression?: string;
+  readonly line: number;
+}
+
+/** A patch file of a module (decisions 4.4 part 6). */
+export interface ViewPatchJson {
+  /** `<module>:<file name>`. */
+  readonly id: string;
+  /** The view it patches, `<module>:<name>`. */
+  readonly view: string;
+  readonly line: number;
+  /** In file order; always written. */
+  readonly ops: readonly ViewOpJson[];
+}
+
+/** The six ops, in our own words (4 "Views"). */
+export type ViewOpKindJson = "add" | "swap" | "remove" | "set" | "move" | "wrap";
+
+/** Where an add or a move puts its content. */
+export type ViewPlaceJson = "above" | "below" | "start" | "end" | "index";
+
+/**
+ * One op of a patch: one flat set of keys in the Rust field order, written only when they apply (which keys fit
+ * which op is `zn check`'s, `ZN-E535`).
+ */
+export interface ViewOpJson {
+  readonly op: ViewOpKindJson;
+  /** `step (" > " step)*`, a step `id` or `tag:id`. */
+  readonly target: string;
+  /** A move's destination. */
+  readonly to?: string;
+  /** An add's or a move's place. */
+  readonly place?: ViewPlaceJson;
+  /** With the `index` place, 0-based. */
+  readonly index?: number;
+  /** A set's static keys, sorted. */
+  readonly attributes?: { readonly [key: string]: string };
+  /** A set's directive keys. */
+  readonly directives?: readonly ViewDirectiveJson[];
+  /** The keys a set drops. */
+  readonly unset?: readonly string[];
+  /** What an add puts in or a swap puts in place; always written on those ops. */
+  readonly content?: readonly ViewNodeJson[];
+  /** A wrap's one element, with an explicit id and no children. */
+  readonly with?: ViewElementJson;
+  readonly line: number;
 }

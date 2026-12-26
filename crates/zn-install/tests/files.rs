@@ -62,6 +62,7 @@ async fn recorded_with_a_handle(t: &zn_testkit::TestDb, owner: &Admin, files: &[
         app_role: &common::app_role()?,
         path_indexes: Some(&std::collections::BTreeSet::new()),
         older_files: true,
+        numbered_held: true,
     })?;
     let sha = zn_install::plan_sha256(&before);
     owner
@@ -171,6 +172,7 @@ async fn a_release_an_older_framework_left_expanding_keeps_its_file_handle() -> 
         app_role: &common::app_role()?,
         path_indexes: Some(&std::collections::BTreeSet::new()),
         older_files: true,
+        numbered_held: true,
     })?;
     let recorded = state.next(&target, &retired, &older.catalog);
     assert!(recorded.file_handles());

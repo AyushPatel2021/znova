@@ -107,6 +107,24 @@ pub mod code {
     /// `403`: the record password route on the caller's own record once its credential is no longer
     /// the operator's setup one (`records/password.rs`, docs/decisions.md 7.9).
     pub const OWN_PASSWORD: &str = "ZN-A617";
+    /// `403`: a number given on a create by a caller without `sequence.manage`
+    /// (`records/sequence.rs`, docs/decisions.md 7.17).
+    pub const SEQUENCE_EXPLICIT: &str = "ZN-H810";
+    /// `409`: an update writing a numbered field (`records/changes.rs`, docs/decisions.md 7.17).
+    pub const SEQUENCE_IMMUTABLE: &str = "ZN-H811";
+    /// `409`: an update moving a numbered record into another series, or a draw whose record has
+    /// no series date or keeps a number of another period (`records/sequence.rs`, decisions 7.17).
+    pub const SEQUENCE_SERIES: &str = "ZN-H812";
+    /// `403`: a write that only an account administrator makes (a user record created or deleted,
+    /// or its roles, companies, active marker or login changed) by a caller who is not one
+    /// (`records/apply.rs`, [`crate::caller::Caller::account_admin`], docs/decisions.md 7.9).
+    pub const ACCOUNT_ADMIN: &str = "ZN-A630";
+    /// `429` with `Retry-After`: the caller's write allowance is spent for now (`writes.rs`,
+    /// docs/decisions.md 8 "Writes per principal").
+    pub const WRITE_ALLOWANCE: &str = "ZN-H443";
+    /// `409`: a write to, a new reference to or a delete of a record a delete job is deleting
+    /// (`records/apply.rs`, docs/decisions.md 2.2 "Deletes too big for one request").
+    pub const BEING_DELETED: &str = "ZN-H444";
 }
 
 impl ApiError {
@@ -278,8 +296,8 @@ impl ApiError {
                     "the outcome is unknown: the change may or may not have been saved",
                 )
                 .fix(
-                    "repeat it with the same Idempotency-Key, or read the record first when you \
-                     sent none",
+                    "repeat it with the same Idempotency-Key (after a 429, wait its Retry-After), \
+                     or read the record first when you sent none",
                 )
             }
             DbError::Connect(_) => {
@@ -295,6 +313,8 @@ impl ApiError {
                 tenant_share,
                 waited_ms,
             } => answer_memory_busy(*tenant_share, *waited_ms),
+            // Appended (#741): rows below a delete kept changing while its walk locked them.
+            DbError::Unsettled { tries } => walk_unsettled(*tries),
             _ => Self::internal(&e.to_string()),
         }
     }
@@ -359,6 +379,20 @@ fn answer_memory_busy(tenant_share: bool, waited_ms: u64) -> ApiError {
         StatusCode::SERVICE_UNAVAILABLE,
         code::BUSY,
         "the server is busy answering other reads; retry shortly",
+    )
+}
+
+// ── a delete's walk that did not settle | rows attached during a walk (#741) ──
+
+/// `409 ZN-H454` for [`DbError::Unsettled`]: other changes kept adding or moving rows below a
+/// deleted record while its walk locked them, `tries` walks in a row; nothing was deleted, and a
+/// retry shortly usually finds them done (`Retry-After` from [`DbError::retry_after`]).
+fn walk_unsettled(tries: u32) -> ApiError {
+    tracing::warn!(code = code::LOCKED, tries, "a delete's walk did not settle");
+    ApiError::new(
+        StatusCode::CONFLICT,
+        code::LOCKED,
+        "other changes kept adding or moving rows below this record; retry shortly",
     )
 }
 
@@ -556,6 +590,7 @@ mod tests {
                 message: "x".into(),
             },
             DbError::CommitUnknown("x".into()),
+            DbError::Unsettled { tries: 3 },
         ] {
             let response = ApiError::db(&e).into_response();
             let header = response
@@ -566,5 +601,29 @@ mod tests {
             let shared = e.retry_after().map(|d| d.as_secs().to_string());
             assert_eq!(header, shared, "{e}");
         }
+    }
+
+    // ── a delete's walk that did not settle | rows attached during a walk (#741) ──
+
+    #[test]
+    fn a_walk_that_did_not_settle_is_a_conflict_to_retry_shortly() {
+        let answer = ApiError::db(&DbError::Unsettled { tries: 3 });
+        assert_eq!(
+            (answer.status, answer.code),
+            (StatusCode::CONFLICT, code::LOCKED)
+        );
+        assert!(
+            answer.message.contains("retry shortly"),
+            "{}",
+            answer.message
+        );
+        let response = answer.into_response();
+        assert_eq!(
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .map(HeaderValue::as_bytes),
+            Some(&b"1"[..])
+        );
     }
 }

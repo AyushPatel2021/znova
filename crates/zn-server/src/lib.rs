@@ -69,6 +69,9 @@ pub mod relaxed;
 // Appended: the upload route (docs/decisions.md 7.8).
 pub mod files;
 
+// Appended: writes per principal (docs/decisions.md 8 "Writes per principal").
+pub mod writes;
+
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -125,12 +128,16 @@ pub fn app_with(
         records::routes()
             .route_layer(from_fn(route_span))
             .route_layer(from_fn(observe::principal))
+            // Inside the request slots: a request refused a slot spends no write token.
+            .route_layer(from_fn_with_state(state.clone(), writes::layer))
             .route_layer(from_fn_with_state(state.clone(), inflight::layer))
-            // Uploads hold their own slots (`ZN_FILES_UPLOADS`), not a request slot.
+            // Uploads hold their own slots (`ZN_FILES_UPLOADS`), not a request slot, and a write
+            // layer of their own.
             .merge(
                 files::routes()
                     .route_layer(from_fn(route_span))
-                    .route_layer(from_fn(observe::principal)),
+                    .route_layer(from_fn(observe::principal))
+                    .route_layer(from_fn_with_state(state.clone(), writes::layer)),
             )
             .with_state(state.clone()),
     )
@@ -420,7 +427,7 @@ async fn shutdown_signal() {
 /// [`StartError`] when startup fails or serving stops with an error.
 pub async fn serve(config: Config) -> Result<(), StartError> {
     let (config, owner) = config.split_owner();
-    compile_limits(&config)?;
+    process_limits(&config)?;
     // Read first, so a missing or bad token file refuses to start before any work.
     let token = config
         .observe
@@ -625,7 +632,7 @@ async fn checked_modules(config: &Config) -> Result<Vec<zn_install::Module>, Sta
         Ok(modules)
     })
     .await
-    .map_err(|e| StartError::Logic(e.to_string()))?
+    .map_err(|e| StartError::Logic(zn_sql::task::stopped(&e).to_owned()))?
     .map_err(StartError::Install)
 }
 
@@ -692,6 +699,10 @@ async fn run(
     // Before anything reads it: the defaults would be fixed by the first request otherwise.
     state.set_reads(config.reads);
     state.set_idempotency(config.idempotency);
+    state.set_audit_body(config.audit.body);
+    state.set_writes(writes::Writes::new(config.writes));
+    state.set_cascade_inline(config.cascade_inline);
+    state.set_recompute_page(config.recompute_page);
     state.set_in_flight(
         inflight::InFlight::new(config.listeners.in_flight()).map_err(|e| {
             StartError::Config(config::ConfigError {
@@ -802,6 +813,10 @@ async fn job_worker(
         effects_per_tenant: Some(config.jobs_effects_per_tenant),
         metric_kinds: config.jobs_metrics.kinds,
         bury_page: config.jobs_bury_page,
+        sweep: config.jobs_sweep,
+        unhandled_grace: config.jobs_unhandled_grace,
+        barren_max: config.jobs_barren_max,
+        relist_max: config.jobs_relist_max,
         ..zn_jobs::Config::default()
     };
     jobs::worker(state, db, auth, pacing)
@@ -819,7 +834,7 @@ async fn compile_logic(
             .map_err(|e| StartError::Logic(e.to_string()))
     })
     .await
-    .map_err(|e| StartError::Logic(e.to_string()))?
+    .map_err(|e| StartError::Logic(zn_sql::task::stopped(&e).to_owned()))?
 }
 
 /// Serves `state` behind `auth` on `bound` (the API listener a start waiting for `zn migrate` already
@@ -938,7 +953,10 @@ async fn listen<S: PrincipalSource>(
     if let Some(worker) = worker
         && let Err(e) = worker.await
     {
-        tracing::error!(error = %e, "the job worker ended abnormally");
+        tracing::error!(
+            error = zn_sql::task::stopped(&e),
+            "the job worker ended abnormally"
+        );
     }
     Ok(())
 }
@@ -1089,20 +1107,24 @@ fn files_refused(e: zn_files::FilesError) -> StartError {
     })
 }
 
-/// Sets this process's compile limits from `config` (`ZN_LOGIC_COMPILE_MS`,
-/// `ZN_LOGIC_COMPILE_SLOTS`, `ZN_LOGIC_COMPILE_BYTES`) before anything compiles: the start and
-/// every `zn` command that reads the server's settings call it; `zn test`, which reads no other
-/// server setting, calls [`compile_limits_from`].
+/// Sets this process's limits from `config` before anything compiles or enqueues: the compile
+/// limits (`ZN_LOGIC_COMPILE_MS`, `ZN_LOGIC_COMPILE_SLOTS`, `ZN_LOGIC_COMPILE_BYTES`) and the job
+/// payload limit (`ZN_JOBS_PAYLOAD_BYTES`). The start and every `zn` command that reads the
+/// server's settings call it; `zn test`, which reads no other server setting, calls
+/// [`compile_limits_from`].
 ///
 /// # Errors
-/// `ZN-H437` when other limits are already in force in this process.
-pub fn compile_limits(config: &Config) -> Result<(), StartError> {
+/// `ZN-H437` when other compile limits are already in force in this process; the jobs error
+/// (`ZN-J731`) when another payload limit is.
+pub fn process_limits(config: &Config) -> Result<(), StartError> {
     zn_runtime::QuickJs::configure_compile(config.compile)
-        .map_err(|e| StartError::Logic(e.to_string()))
+        .map_err(|e| StartError::Logic(e.to_string()))?;
+    zn_jobs::set_payload_limit(config.jobs_payload_bytes)
+        .map_err(|e| StartError::Jobs(e.to_string()))
 }
 
-/// [`compile_limits`] from the three compile settings alone, read through `get`, for a command
-/// that needs no other server setting (`zn test`).
+/// The compile part of [`process_limits`], from the three compile settings alone, read through
+/// `get`, for a command that needs no other server setting (`zn test`).
 ///
 /// # Errors
 /// `ZN-H430` for a setting out of its range, `ZN-H437` when other limits are already in force.

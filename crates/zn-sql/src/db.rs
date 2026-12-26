@@ -48,7 +48,7 @@ pub use limits::{
     CONTROL_STATEMENT, CONTROL_TRANSACTION, INSTALL_CONNECTION_WAIT, INSTALL_LOCK,
     INSTALL_STATEMENT, JOB_CONNECTION_WAIT, JOB_IDLE, JOB_LOCK, JOB_STATEMENT, JOB_TRANSACTION,
     LOCK_CAP, LONG_IDLE, Limits, MAX_BOUND, MAX_LANE, MAX_LOCK_CAP, MIN_SERVER_VERSION, Opening,
-    POINT_STATEMENT, RANGE_STATEMENT, READ_LOCK, SLOW_CLIENT_CHECK, WRITE_IDLE, WRITE_LOCK,
+    POINT_STATEMENT, RANGE_STATEMENT, READ_LOCK, SLOW_CLIENT_CHECK, TxId, WRITE_IDLE, WRITE_LOCK,
     WRITE_STATEMENT, WRITE_TRANSACTION, Waits,
 };
 pub use memory::{
@@ -59,10 +59,12 @@ pub use prepared::CAPACITY as PREPARED_PER_READER;
 pub use read::{
     Counted, Deferred, Fit, Groups, Joined, Memory, NestedRow, NestedRows, ReadRow, ReadRows,
 };
+pub(crate) use tx::in_insert_order;
 pub use tx::{CommitWatch, Tx};
 
 // Appended: statements sent together (C4a).
 mod wave;
+pub(crate) use wave::together;
 pub use wave::{
     Answer, Answers, End, Fixed, Item, MAX_WAVE_ITEMS, Outcome, Wave, WaveError, WaveStats,
 };
@@ -77,6 +79,12 @@ pub use savepoint::SAVEPOINTS;
 
 // Appended: the file a `file` column names (docs/decisions.md 7.8).
 pub use read::FileMeta;
+
+// Appended: the audit records committed, by kind (docs/decisions.md 7.7 "Metrics").
+pub use wave::AuditWriteStats;
+
+// Appended: the write statements a writer connection prepares (docs/decisions.md 2.3 *Prepared lease*).
+mod generic;
 
 use crate::decode::Cell;
 use crate::error::DbError;
@@ -126,7 +134,8 @@ pub struct DbConfig {
     /// Most rows one [`crate::query::Lock`] of a wave may lock: its `cap` is at most this, or the
     /// wave is refused before sending (`ZN-S334`). A protection setting, never a cap on data: a
     /// caller with more rows hands the work to a job that walks them in keyset pages. [`LOCK_CAP`]
-    /// by default (the server's `ZN_LOCK_CAP`).
+    /// by default (the server's `ZN_LOCK_CAP`). A delete's walk locks its rows first only up to
+    /// it (`render::lock_reach`); a walk reaching more is read unlocked (#741).
     pub lock_cap: u32,
     /// Most bytes one read answer keeps, as the JSON the server writes and as wire bytes
     /// ([`MAX_ANSWER_BYTES`] by default, the server's `ZN_ANSWER_BYTES`; `db/read/size.rs`): a
@@ -244,7 +253,7 @@ pub(crate) struct Leased {
     opener: Opener,
     /// [`DbConfig::answer_cells`], for [`Tx::read`].
     answer_cells: u64,
-    /// [`DbConfig::lock_cap`], for a wave's locks.
+    /// [`DbConfig::lock_cap`], for a wave's locks and a delete walk's lock.
     lock_cap: u32,
     /// The pool's answer budget, for [`Tx::read`]; `None` (a lane built apart from a pool): no byte
     /// budget and no answer memory.
@@ -370,6 +379,11 @@ impl Leased {
     /// Counts a scanner dropped in the middle of an answer ([`LaneStat::cut_drops`]).
     fn dropped(&self) {
         self.gate.counters.cut_dropped();
+    }
+
+    /// The lane's counters, for what a transaction reports of itself (a delete walk's redo).
+    pub(crate) fn counters(&self) -> &Counters {
+        &self.gate.counters
     }
 }
 
@@ -1577,6 +1591,42 @@ impl Db {
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+// ── Framework listings on the range lane (the audit log's pages, docs/decisions.md 7.7) ──
+
+impl Db {
+    /// A framework listing of `tenant` ([`crate::audit`]'s pages): `st` on the range lane (a leased
+    /// scanner under the tenant's share, cancelled when dropped; the next reader unprepared without
+    /// scanners), its rows held in answer memory like [`Db::read`]'s and counted as JSON by
+    /// [`read::Listed`] (`envelope` bytes, then `per_row` and each value): the page ends at the row
+    /// before the byte budget or before answer memory runs short, the first row always kept.
+    ///
+    /// # Errors
+    /// `ZN-S335` when no answer memory comes for the first row (none sent when it is the first
+    /// permit); the statement's own errors.
+    pub(crate) async fn range_listed(
+        &self,
+        st: &Statement,
+        tenant: TenantId,
+        envelope: u64,
+        per_row: u64,
+    ) -> Result<read::Listing, DbError> {
+        let shape = Shape::Range(tenant);
+        let answers = &self.inner.answers;
+        let held = answers.memory.first(tenant).await?;
+        let mut sink = Sink::new(
+            read::Listed::new(answers.bytes, envelope, per_row),
+            Some(held),
+            self.grow_wait(shape),
+            answers.memory.tenant_bytes(),
+        );
+        let cut = self
+            .stream_read(&mut Pick::one(st), shape, &mut sink)
+            .await?;
+        let (listed, memory) = sink.finish();
+        Ok(listed.listing(cut, memory))
     }
 }
 

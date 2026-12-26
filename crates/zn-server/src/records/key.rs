@@ -41,9 +41,11 @@ use zn_sql::query::Verdict;
 use zn_sql::request_key::{
     self, CLAIM_BYTES, FINGERPRINT_BYTES, KEY_BYTES_MAX, KeyRef, NewClaim, SALT_BYTES, Stored,
 };
+use zn_sql::sequence::{self, Numbering};
 use zn_sql::{DbError, End, Item, Opening, Outcome, Tx, Wave, WaveError};
 
 use super::apply::auth_error;
+use super::user_audit::UserAudits;
 use crate::caller::Caller;
 use crate::error::{ApiError, code};
 use crate::state::AppState;
@@ -376,21 +378,68 @@ pub(crate) async fn replay<F: Future>(tx: Tx, read: F) -> F::Output {
 }
 
 /// Commits: plainly without a key; with one, the finish storing `status` and `answer` goes with
-/// the `COMMIT`.
+/// the `COMMIT`. The closing statements go in the order [`closing`] gives: the draw of what the
+/// write numbers (docs/decisions.md 7.17), after every lock the write took; the bump that ends
+/// every session of the users the write turned off (7.7 "Ending sessions": one statement for all
+/// of them, the credential rows' locks); then the audit appends, the `sequence.explicit` record of
+/// numbers the caller gave (7.17 part 5) and the records of what the write did to user records
+/// (`audits`, 7.7 "As built (AUDIT-1, the user writers)"), so the audit head's lock is the last
+/// lock the transaction takes. One statement more each, no round trip. They go in waves of at most
+/// `MAX_WAVE_ITEMS` ([`waves`]): no round trip more up to that many, one per full wave past it.
 ///
 /// # Errors
 /// `422 ZN-H473` an action's answer is larger than a key keeps (rolled back, nothing written; the
-/// other routes store a pointer of fixed size); the commit errors of [`ApiError::db`] (`503
-/// ZN-H455` when the outcome is unknown).
+/// other routes store a pointer of fixed size); the draw's refusals (`409 ZN-H812`, `409 ZN-S351`);
+/// a refused audit record (`500`, its `ZN-A56x` in the log; nothing written); the commit errors of
+/// [`ApiError::db`] (`503 ZN-H455` when the outcome is unknown).
 pub(crate) async fn commit(
     state: &AppState,
     tx: Tx,
     claim: Option<&Claim<'_>>,
-    status: StatusCode,
-    answer: &Json,
+    (status, answer): (StatusCode, &Json),
+    numbering: &Numbering,
+    audits: &UserAudits,
 ) -> Result<(), ApiError> {
+    let draw = if numbering.is_empty() {
+        None
+    } else {
+        let item = sequence::draw_item(&numbering.draw(tx.tenant()))
+            .map_err(|e| ApiError::internal(&format!("the draw: {e}")))?;
+        Some(item)
+    };
+    let parts = audits.revoke(tx.tenant()).and_then(|bump| {
+        let explicit = explicit(state, &tx, numbering, audits)?;
+        let appends = audits
+            .appends(tx.tenant(), state.audit_body())
+            .map_err(|e| ApiError::internal(&e.to_string()))?;
+        Ok((bump, explicit, appends))
+    });
+    let (bump, explicit, appends) = match parts {
+        Ok(parts) => parts,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+    };
+    let Closing {
+        mut items,
+        drawn,
+        audited,
+        users,
+    } = closing(draw, bump, explicit, appends);
+    let audited_at = |at: Option<usize>| audit_item(at, audited, &users);
     let Some(claim) = claim else {
-        return tx.commit().await.map_err(ApiError::from);
+        if items.is_empty() {
+            return tx.commit().await.map_err(ApiError::from);
+        }
+        return match committed(tx, items).await {
+            Ok(()) => Ok(()),
+            Err(e) if audited_at(e.at) => Err(audit_failed(&e.error)),
+            Err(e) if drawn.is_some() && e.at == drawn => {
+                Err(super::sequence::draw_error(&e.error))
+            }
+            Err(e) => Err(ApiError::db(&e.error)),
+        };
     };
     if claim.keyed.route == Route::Action
         && let Err(e) = fits(answer, state.idempotency().answer_bytes)
@@ -398,15 +447,17 @@ pub(crate) async fn commit(
         let _ = tx.rollback().await;
         return Err(e);
     }
-    let mut wave = Wave::new();
-    let at = wave.push(Item::Fixed(request_key::finish(
+    let at = items.len();
+    items.push(request_key::finish(
         &claim.keyed.key_ref(),
         &claim.token,
         status.as_u16(),
         answer,
-    )));
-    match tx.finish(wave, End::Commit).await {
-        Ok(_) => Ok(()),
+    ));
+    match committed(tx, items).await {
+        Ok(()) => Ok(()),
+        Err(e) if drawn.is_some() && e.at == drawn => Err(super::sequence::draw_error(&e.error)),
+        Err(e) if audited_at(e.at) => Err(audit_failed(&e.error)),
         Err(e) => Err(finish_failed(&e, at, claim.keyed)),
     }
 }
@@ -530,16 +581,16 @@ fn too_large(size: usize, max: usize) -> ApiError {
 }
 
 /// Middleware on every route: `400 ZN-H470` for a key on a route that takes none (reads are
-/// idempotent already; a password's body is a secret that is never fingerprinted).
+/// idempotent already; a password's body is a secret that is never fingerprinted). The audit
+/// routes answer it themselves past their gate, so a caller without the right gets their `404`.
 pub async fn other_routes(req: Request, next: Next) -> Response {
     if req.headers().contains_key(HEADER) {
         let path = req
             .extensions()
             .get::<MatchedPath>()
             .map_or("", MatchedPath::as_str);
-        if Route::of(req.method(), path).is_none() {
-            return bad_key("this route takes no Idempotency-Key: only creates, updates, deletes and actions do")
-                .into_response();
+        if Route::of(req.method(), path).is_none() && !super::audit::PATHS.contains(&path) {
+            return no_key_here().into_response();
         }
     }
     next.run(req).await
@@ -582,6 +633,186 @@ impl KeyMeter {
     pub fn snapshot(&self) -> [(&'static str, KeyStat); 4] {
         let stats = *self.stats.lock().unwrap_or_else(PoisonError::into_inner);
         Route::ALL.map(|route| (route.name(), stats[route.slot()]))
+    }
+}
+
+// ── The `sequence.explicit` record in the commit wave | docs/decisions.md 7.17 part 5 ──
+
+/// The append of the write's `sequence.explicit` record, when it kept numbers its caller gave: by
+/// the operator, with no actor, when a tool wrote for one, as the write's user records (`audits`).
+///
+/// # Errors
+/// `500` for a record the audit log refuses before it is sent (`ZN-A562`, `ZN-A563`).
+fn explicit(
+    state: &AppState,
+    tx: &Tx,
+    numbering: &Numbering,
+    audits: &UserAudits,
+) -> Result<Option<zn_sql::Fixed>, ApiError> {
+    let via = zn_sql::audit::Via::named("api").map_err(|e| ApiError::internal(&e.to_string()))?;
+    numbering
+        .explicit(via, audits.operator())
+        .map(|body| body.and_then(|b| zn_sql::audit::append(tx.tenant(), &b, state.audit_body())))
+        .transpose()
+        .map_err(|e| ApiError::internal(&e.to_string()))
+}
+
+// ── The order of a write's closing statements | docs/decisions.md 7.7 "Ending sessions" ──
+
+/// A write's closing statements in order, with where the draw, the `sequence.explicit` record and
+/// the user records sit, so a failure is answered for its statement.
+struct Closing {
+    items: Vec<zn_sql::Fixed>,
+    drawn: Option<usize>,
+    audited: Option<usize>,
+    users: std::ops::Range<usize>,
+}
+
+/// The draw first, then the session bump (credential row locks), then every audit append (the
+/// explicit record, then the user records): the audit head's lock is taken last, after every
+/// other lock, as every other writer of the head and of credentials takes them.
+fn closing(
+    draw: Option<zn_sql::Fixed>,
+    bump: Option<zn_sql::Fixed>,
+    explicit: Option<zn_sql::Fixed>,
+    appends: Vec<zn_sql::Fixed>,
+) -> Closing {
+    let drawn = draw.as_ref().map(|_| 0);
+    let mut items: Vec<zn_sql::Fixed> = draw.into_iter().chain(bump).collect();
+    let audited = explicit.map(|e| {
+        items.push(e);
+        items.len() - 1
+    });
+    let first = items.len();
+    items.extend(appends);
+    let users = first..items.len();
+    Closing {
+        items,
+        drawn,
+        audited,
+        users,
+    }
+}
+
+/// The answer for a failed audit append (`sequence.explicit`, a user record): the audit refusal's
+/// code in the log (a missing head, a refused body, no partition), `500` either way; any other
+/// failure as the database's.
+pub(crate) fn audit_failed(e: &DbError) -> ApiError {
+    match zn_sql::audit::body_error(e) {
+        Some(audit) => ApiError::internal(&audit.to_string()),
+        None => ApiError::db(e),
+    }
+}
+
+/// `400 ZN-H470` for a key on a route that takes none ([`other_routes`], and the audit routes past
+/// their gate).
+pub(crate) fn no_key_here() -> ApiError {
+    bad_key("this route takes no Idempotency-Key: only creates, updates, deletes and actions do")
+}
+
+// ── A write's closing statements in waves of at most `MAX_WAVE_ITEMS` | docs/decisions.md 7.7 "When" ──
+
+/// `items` in their order, cut into waves of at most [`zn_sql::MAX_WAVE_ITEMS`], each with the
+/// place of its first item: a write's closing statements (its draw, its audit records, its finish)
+/// fit one wave below the limit and take floor((items - 1) / 64) round trips more above it, never a
+/// refusal for being many (rule 18).
+///
+/// The split lives here, not in zn-sql's wave sender: this commit (and a schedule page's
+/// [`super::apply::Writer::draw_now`]) is the only wave whose length grows with data, one audit
+/// record per user written. Every other wave holds a fixed handful of statements (a claim, a lease,
+/// a password, a hold release, a file commit), and a write set's own statements go in runs that
+/// `ZN_LOCK_CAP` cuts. `MAX_WAVE_ITEMS` stays a protocol bound that data never reaches.
+pub(crate) fn waves(items: Vec<zn_sql::Fixed>) -> Vec<(usize, Wave<'static>)> {
+    let mut out: Vec<(usize, Wave<'static>)> = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        if i % zn_sql::MAX_WAVE_ITEMS == 0 {
+            out.push((i, Wave::new()));
+        }
+        if let Some((_, wave)) = out.last_mut() {
+            wave.push(Item::Fixed(item));
+        }
+    }
+    out
+}
+
+/// `e` with its place counted from the first of all the items, its wave starting at `from`.
+fn shifted(mut e: WaveError, from: usize) -> WaveError {
+    e.at = e.at.map(|at| at + from);
+    e
+}
+
+/// Sends `items` ([`waves`]) and commits with the last wave; a failure's place counts from the
+/// first item, and a wave failing before the last rolls the transaction back. No items commit
+/// plainly: an empty wave is never sent (the callers commit plainly before they get here).
+///
+/// # Errors
+/// The first failing statement's, or the commit's, [`WaveError`].
+async fn committed(tx: Tx, items: Vec<zn_sql::Fixed>) -> Result<(), WaveError> {
+    let mut waves = waves(items);
+    let Some((from, last)) = waves.pop() else {
+        return tx.commit().await.map_err(|error| WaveError {
+            at: None,
+            outcome: if matches!(error, DbError::CommitUnknown(_)) {
+                Outcome::Unknown
+            } else {
+                Outcome::RolledBack
+            },
+            error,
+        });
+    };
+    for (start, wave) in waves {
+        if let Err(e) = tx.send(wave).await {
+            let _ = tx.rollback().await;
+            return Err(shifted(e, start));
+        }
+    }
+    tx.finish(last, End::Commit)
+        .await
+        .map(drop)
+        .map_err(|e| shifted(e, from))
+}
+
+/// Sends `items` ([`waves`]) on `tx` without ending it (a schedule page, which its job commits); a
+/// failure's place counts from the first item.
+///
+/// # Errors
+/// The first failing statement's [`WaveError`].
+pub(crate) async fn sent(tx: &Tx, items: Vec<zn_sql::Fixed>) -> Result<(), WaveError> {
+    for (start, wave) in waves(items) {
+        tx.send(wave).await.map_err(|e| shifted(e, start))?;
+    }
+    Ok(())
+}
+
+/// Whether the item at `at` (counted from the first of all the commit's items, [`shifted`]) is an
+/// audit record: the `sequence.explicit` record at `explicit` or one of the user records `users`.
+fn audit_item(at: Option<usize>, explicit: Option<usize>, users: &std::ops::Range<usize>) -> bool {
+    at.is_some_and(|a| Some(a) == explicit || users.contains(&a))
+}
+
+// ── The principal cache across replays | docs/decisions.md 7.1 "Principal cache" ──
+
+/// The key of a stored answer saying its write touched a model principals are read from
+/// ([`AppState::touches_principals`]), so a replay tells the cache again; never answered.
+const PRINCIPALS: &str = "principals";
+
+/// Sets the principal flag in `stored` when `changed`.
+pub(crate) fn flag_principals(stored: &mut Json, changed: bool) {
+    if changed && let Some(map) = stored.as_object_mut() {
+        map.insert(PRINCIPALS.to_owned(), Json::Bool(true));
+    }
+}
+
+/// Whether `stored` carries the principal flag. An answer without it (stored by an earlier
+/// release, or by a write that changed no principal) leaves the caller to its fallback.
+pub(crate) fn principals_flagged(stored: &Json) -> bool {
+    stored.get(PRINCIPALS) == Some(&Json::Bool(true))
+}
+
+/// Takes the principal flag out of `answer`, which is then what the client gets.
+pub(crate) fn unflag_principals(answer: &mut Json) {
+    if let Some(map) = answer.as_object_mut() {
+        map.remove(PRINCIPALS);
     }
 }
 
@@ -817,5 +1048,114 @@ mod tests {
         for (i, route) in Route::ALL.into_iter().enumerate() {
             assert_eq!(route.slot(), i, "{}", route.name());
         }
+    }
+
+    /// A write's closing statements past one wave: a draw at 0, 70 user records at 1 to 70 and the
+    /// finish at 71, sent as waves from 0 and from 64. The second wave's statement 2 is item 66, a
+    /// user record: the refused body answers as the audit's failure (`500`), never as the draw or
+    /// the finish, which the unshifted place (2, then 0 for the wave's first) would have blamed.
+    #[test]
+    fn a_body_refused_in_the_second_wave_is_the_audits_failure() {
+        let (drawn, explicit, users, finish) = (Some(0), None, 1..71, 71);
+        let refused = || DbError::Query {
+            sqlstate: Some("ZA562".to_owned()),
+            constraint: None,
+            message: "audit body refused".to_owned(),
+        };
+        let from = zn_sql::MAX_WAVE_ITEMS;
+        let in_second = |at: usize| {
+            shifted(
+                WaveError {
+                    at: Some(at),
+                    error: refused(),
+                    outcome: Outcome::RolledBack,
+                },
+                from,
+            )
+        };
+        let e = in_second(2);
+        assert_eq!(e.at, Some(66));
+        assert!(audit_item(e.at, explicit, &users));
+        assert!(zn_sql::audit::body_error(&e.error).is_some());
+        let answer = audit_failed(&e.error);
+        assert_eq!(
+            (answer.status, answer.code),
+            (StatusCode::INTERNAL_SERVER_ERROR, code::INTERNAL)
+        );
+        // The wave's first statement is item 64, a user record, not the draw at 0.
+        let first = in_second(0);
+        assert_eq!(first.at, Some(64));
+        assert!(audit_item(first.at, explicit, &users));
+        assert_ne!(first.at, drawn);
+        // Its last is the finish, never an audit record; nor are a draw, a missing place or one
+        // past the items.
+        assert_eq!(in_second(7).at, Some(finish));
+        for at in [drawn, None, Some(finish), Some(finish + 1)] {
+            assert!(!audit_item(at, explicit, &users), "{at:?}");
+        }
+        // The `sequence.explicit` record counts as the audit's too.
+        assert!(audit_item(Some(1), Some(1), &(2..3)));
+    }
+
+    #[test]
+    fn the_principal_flag_is_kept_only_when_set_and_taken_out_before_answering() {
+        let mut stored = serde_json::json!({ "model": "base:user", "id": 2 });
+        flag_principals(&mut stored, false);
+        assert!(!principals_flagged(&stored), "nothing changed");
+        flag_principals(&mut stored, true);
+        assert!(principals_flagged(&stored));
+        unflag_principals(&mut stored);
+        assert_eq!(stored, serde_json::json!({ "model": "base:user", "id": 2 }));
+        // An answer stored by an earlier release, or not an object, carries none.
+        assert!(!principals_flagged(&serde_json::json!({})));
+        assert!(!principals_flagged(&Json::Null));
+        assert!(!principals_flagged(
+            &serde_json::json!({ "principals": "yes" })
+        ));
+        let mut null = Json::Null;
+        flag_principals(&mut null, true);
+        assert_eq!(null, Json::Null);
+    }
+
+    #[test]
+    fn the_session_bump_goes_after_the_draw_and_before_every_audit_append() {
+        let t = TenantId(1);
+        let via = || zn_sql::audit::Via::named("api").unwrap_or_else(|e| panic!("{e}"));
+        let append = |body: zn_sql::audit::Body| {
+            zn_sql::audit::append(t, &body, zn_sql::audit::BodyLimit::default())
+                .unwrap_or_else(|e| panic!("{e}"))
+        };
+        // Stand-ins told apart by their `Debug` (kind and record kind, never values).
+        let draw = zn_sql::secret::delete(t, "stand-in");
+        let bump = zn_auth::credential::revoke_item(t, &[7], std::time::SystemTime::now())
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("a bump for one user"));
+        let explicit = append(
+            zn_sql::audit::Body::user_create(None, via(), "base:user", 8, (true, &[]))
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let user = append(
+            zn_sql::audit::Body::user_active(None, via(), "base:user", 7, false)
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let shown = |f: &zn_sql::Fixed| format!("{f:?}");
+        let want: Vec<String> = [&draw, &bump, &explicit, &user].map(shown).to_vec();
+        let c = closing(
+            Some(draw.clone()),
+            Some(bump.clone()),
+            Some(explicit.clone()),
+            vec![user.clone()],
+        );
+        assert_eq!(c.items.iter().map(shown).collect::<Vec<_>>(), want);
+        assert_eq!((c.drawn, c.audited, c.users), (Some(0), Some(2), 3..4));
+        // Without a draw or an explicit record, the bump still leads the user records.
+        let c = closing(None, Some(bump.clone()), None, vec![user.clone()]);
+        assert_eq!(
+            c.items.iter().map(shown).collect::<Vec<_>>(),
+            [shown(&bump), shown(&user)]
+        );
+        assert_eq!((c.drawn, c.audited, c.users), (None, None, 1..2));
+        let c = closing(None, None, None, Vec::new());
+        assert_eq!((c.items.len(), c.users), (0, 0..0));
     }
 }

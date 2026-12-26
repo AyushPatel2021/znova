@@ -1181,3 +1181,478 @@ fn a_drop_record_states_what_went() {
         );
     }
 }
+
+#[test]
+fn a_sequence_record_names_each_field_with_its_records_as_runs() {
+    let api = || ok(Via::named("api"));
+    let ids = [12, 10, 11, 14, 11, 20];
+    let body = ok(Body::sequence_explicit(
+        Some(3),
+        api(),
+        &[
+            GivenNumbers {
+                model: "sales:order",
+                field: "number",
+                ids: &ids,
+                kept: 4,
+            },
+            GivenNumbers {
+                model: "sales:line",
+                field: "ref_no",
+                ids: &[7],
+                kept: 0,
+            },
+        ],
+    ));
+    assert_eq!(body.kind(), Kind::SequenceExplicit);
+    assert_eq!(
+        text(&body.bytes()),
+        "{\"actor\":3,\"detail\":{\"fields\":[{\"field\":\"number\",\
+         \"ids\":[[10,12],[14,14],[20,20]],\"kept\":4,\"model\":\"sales:order\"},\
+         {\"field\":\"ref_no\",\"ids\":[[7,7]],\"kept\":0,\"model\":\"sales:line\"}]},\
+         \"kind\":\"sequence.explicit\",\"subject\":\"sales:order\",\"via\":\"api\"}"
+    );
+    // The largest id stays one run, never overflowing.
+    let top = ok(Body::sequence_explicit(
+        None,
+        api(),
+        &[GivenNumbers {
+            model: "sales:order",
+            field: "number",
+            ids: &[i64::MAX - 1, i64::MAX],
+            kept: 2,
+        }],
+    ));
+    assert!(text(&top.bytes()).contains(&format!("[[{},{}]]", i64::MAX - 1, i64::MAX)));
+    // A thousand consecutive records stay two numbers long, far under the smallest limit.
+    let many: Vec<i64> = (1..=1_000).collect();
+    let run = ok(Body::sequence_explicit(
+        Some(3),
+        api(),
+        &[GivenNumbers {
+            model: "sales:order",
+            field: "number",
+            ids: &many,
+            kept: 1_000,
+        }],
+    ));
+    assert!(run.bytes().len() <= BodyLimit::MIN as usize);
+    let bad: [(&str, &str, &[i64]); 5] = [
+        ("Sales:order", "number", &[1]),
+        ("sales:order", "num ber", &[1]),
+        ("", "number", &[1]),
+        ("sales:order", "number", &[]),
+        ("sales:order", "number", &[0]),
+    ];
+    for (model, field, ids) in bad {
+        let given = [GivenNumbers {
+            model,
+            field,
+            ids,
+            kept: 0,
+        }];
+        let e = Body::sequence_explicit(Some(3), api(), &given).map(|_| ());
+        assert_eq!(e.map_err(|e| e.code()), Err("ZN-A562"), "{model} {field}");
+    }
+    let none = Body::sequence_explicit(Some(3), api(), &[]).map(|_| ());
+    assert_eq!(none.map_err(|e| e.code()), Err("ZN-A562"));
+}
+
+// ── Writes of user records | docs/decisions.md 7.7 "As built (AUDIT-1, the user writers)" ──
+
+#[test]
+fn a_user_create_names_the_user_whether_it_signs_in_and_its_roles() {
+    let body = ok(Body::user_create(
+        Some(3),
+        ok(Via::named("api")),
+        "base:user",
+        9,
+        (true, &[4, 2, 3, 3, 7]),
+    ));
+    assert_eq!(body.kind(), Kind::UserCreate);
+    assert_eq!(
+        text(&body.bytes()),
+        r#"{"actor":3,"detail":{"active":true,"roles":[[2,4],[7,7]]},"kind":"user.create","subject":"base:user/9","via":"api"}"#
+    );
+    let bare = ok(Body::user_create(
+        None,
+        ok(Via::named("job")),
+        "base:user",
+        9,
+        (false, &[]),
+    ));
+    assert_eq!(
+        doc(&bare)["detail"],
+        serde_json::json!({"active": false, "roles": []})
+    );
+    assert_eq!(doc(&bare)["actor"], Json::Null);
+}
+
+#[test]
+fn a_user_roles_record_keeps_what_the_write_gave() {
+    let set = ok(Body::user_roles(
+        Some(3),
+        ok(Via::named("api")),
+        "base:user",
+        9,
+        RolesChange::Set(&[5, 1, 2]),
+    ));
+    assert_eq!(set.kind(), Kind::UserRoles);
+    assert_eq!(
+        text(&set.bytes()),
+        r#"{"actor":3,"detail":{"set":[[1,2],[5,5]]},"kind":"user.roles","subject":"base:user/9","via":"api"}"#
+    );
+    let delta = ok(Body::user_roles(
+        Some(3),
+        ok(Via::named("action")),
+        "base:user",
+        9,
+        RolesChange::Delta {
+            add: &[8],
+            remove: &[],
+        },
+    ));
+    assert_eq!(
+        doc(&delta)["detail"],
+        serde_json::json!({"add": [[8, 8]], "remove": []})
+    );
+    assert_eq!(doc(&delta)["via"], "action");
+    // An emptied list is a change too.
+    let emptied = ok(Body::user_roles(
+        Some(3),
+        ok(Via::named("api")),
+        "base:user",
+        9,
+        RolesChange::Set(&[]),
+    ));
+    assert_eq!(doc(&emptied)["detail"], serde_json::json!({"set": []}));
+}
+
+#[test]
+fn a_user_disable_and_enable_name_only_the_user() {
+    let off = ok(Body::user_active(
+        Some(3),
+        ok(Via::named("api")),
+        "base:user",
+        9,
+        false,
+    ));
+    assert_eq!(off.kind(), Kind::UserDisable);
+    assert_eq!(
+        text(&off.bytes()),
+        r#"{"actor":3,"detail":{},"kind":"user.disable","subject":"base:user/9","via":"api"}"#
+    );
+    let on = ok(Body::user_active(
+        Some(3),
+        ok(Via::named("api")),
+        "base:user",
+        9,
+        true,
+    ));
+    assert_eq!(on.kind(), Kind::UserEnable);
+    assert_eq!(doc(&on)["kind"], "user.enable");
+    assert_eq!(Kind::UserEnable.as_str(), "user.enable");
+    assert_eq!(KINDS.get(16), Some(&Kind::UserEnable));
+}
+
+#[test]
+fn a_user_record_refuses_a_bad_model_user_or_role_and_its_largest_forms_fit_their_limits() {
+    let api = || ok(Via::named("api"));
+    for bad in [
+        Body::user_active(Some(3), api(), "Base:user", 9, true),
+        Body::user_active(Some(3), api(), "", 9, true),
+        Body::user_active(Some(3), api(), "base:user", 0, true),
+        Body::user_active(Some(0), api(), "base:user", 9, true),
+        Body::user_create(Some(3), api(), "base:user", 9, (true, &[0])),
+        Body::user_roles(Some(3), api(), "base:user", 9, RolesChange::Set(&[-1])),
+        Body::user_roles(
+            Some(3),
+            api(),
+            "base:user",
+            9,
+            RolesChange::Delta {
+                add: &[1],
+                remove: &[0],
+            },
+        ),
+    ] {
+        assert_eq!(refused(bad), "ZN-A562");
+    }
+    // A thousand roles (`MAX_IDS`, the most one list names) of consecutive ids stay two numbers
+    // long, far under the smallest limit.
+    let consecutive: Vec<i64> = (1_000_000..1_001_000).collect();
+    let run = ok(Body::user_roles(
+        Some(i64::MAX),
+        api(),
+        "base:user",
+        i64::MAX,
+        RolesChange::Set(&consecutive),
+    ));
+    assert!(run.bytes().len() <= BodyLimit::MIN as usize);
+    // A thousand scattered ids below a million fit the default, and so does the largest delta
+    // (#631, below).
+    let scattered: Vec<i64> = (0..1_000).map(|i| 999_999 - 2 * i).collect();
+    let fits = ok(Body::user_roles(
+        Some(i64::MAX),
+        api(),
+        "base:user",
+        i64::MAX,
+        RolesChange::Set(&scattered),
+    ));
+    assert!(
+        fits.bytes().len() <= BodyLimit::DEFAULT.get() as usize,
+        "{}",
+        fits.bytes().len()
+    );
+}
+
+// ── The largest user.roles body fits the default limit | #631 ──
+
+/// The largest delta a valid write makes: an add and a remove of `ROLE_IDS_MAX` ids each, every id
+/// its own run at the largest ids, by the largest actor about the largest user of the longest model,
+/// through the longest `via`, every character of it written as two escapes. It fits
+/// `ROLES_BODY_MAX`, which stays close to it, and the default limit, so the write appends under the
+/// default setting; one more id than the record API allows is never sent.
+#[test]
+fn the_largest_roles_delta_fits_the_default_limit() {
+    let count = i64::from(ROLE_IDS_MAX);
+    let add: Vec<i64> = (0..count).map(|i| i64::MAX - 2 * i).collect();
+    let remove: Vec<i64> = (0..count).map(|i| i64::MAX - 1 - 2 * i).collect();
+    let operator: String = std::iter::repeat_n('\u{1F600}', VIA_CHARS_MAX as usize - 4).collect();
+    let model = format!("{}:{}", "m".repeat(63), "n".repeat(63));
+    assert_eq!(model.len(), MODEL_CHARS_MAX);
+    let largest = ok(Body::user_roles(
+        Some(i64::MAX),
+        ok(Via::cli(&operator)),
+        &model,
+        i64::MAX,
+        RolesChange::Delta {
+            add: &add,
+            remove: &remove,
+        },
+    ));
+    let size = largest.bytes().len();
+    assert_eq!(size, 108_780);
+    assert_eq!(ROLES_BODY_MAX, 109_344);
+    assert!(
+        ROLES_BODY_MAX as usize - size < 2_048,
+        "{size}: the bound stays tight"
+    );
+    assert!(ROLES_BODY_MAX <= BodyLimit::DEFAULT.get());
+    assert_eq!(BodyLimit::DEFAULT.get(), 131_072);
+    assert!(append(TenantId(1), &largest, BodyLimit::DEFAULT).is_ok());
+    // The same body under the old default would have refused the write.
+    assert_eq!(
+        refused(append(TenantId(1), &largest, ok(BodyLimit::new(16_384)))),
+        "ZN-A563"
+    );
+}
+
+// ── Sessions ended, and the records counted by kind | #618 ──
+
+#[test]
+fn a_session_revoke_names_the_user_and_whether_keys_went_too() {
+    let api = || ok(Via::named("api"));
+    let body = ok(Body::session_revoke(Some(3), api(), "base:user", 9, false));
+    assert_eq!(body.kind(), Kind::SessionRevoke);
+    assert_eq!(
+        text(&body.bytes()),
+        r#"{"actor":3,"detail":{"keys":false},"kind":"session.revoke","subject":"base:user/9","via":"api"}"#
+    );
+    let keys = ok(Body::session_revoke(None, api(), "base:user", 9, true));
+    assert_eq!(doc(&keys)["detail"]["keys"], true);
+    for bad in [
+        Body::session_revoke(Some(3), api(), "Base:user", 9, false),
+        Body::session_revoke(Some(3), api(), "base:user", 0, false),
+        Body::session_revoke(Some(0), api(), "base:user", 9, false),
+    ] {
+        assert_eq!(refused(bad), "ZN-A562");
+    }
+}
+
+#[test]
+fn each_append_carries_its_kind_and_each_kind_its_place_in_kinds() {
+    for (i, kind) in KINDS.iter().enumerate() {
+        assert_eq!(kind.place(), i, "{kind}");
+    }
+    let body = ok(Body::session_revoke(
+        Some(3),
+        ok(Via::named("api")),
+        "base:user",
+        9,
+        false,
+    ));
+    let fixed = match append(TenantId(1), &body, BodyLimit::DEFAULT) {
+        Ok(f) => f,
+        Err(e) => panic!("{e}"),
+    };
+    assert_eq!(fixed.audit, Some(Kind::SessionRevoke));
+    assert!(format!("{fixed:?}").contains("SessionRevoke"));
+}
+
+// ── Logins, deletes and companies of user records | #669 ──
+
+#[test]
+fn a_login_change_and_a_delete_name_the_user_and_the_credential_never_the_login() {
+    let api = || ok(Via::named("api"));
+    let login = ok(Body::user_login(Some(3), api(), "base:user", 9, true));
+    assert_eq!(login.kind(), Kind::UserLogin);
+    assert_eq!(
+        text(&login.bytes()),
+        r#"{"actor":3,"detail":{"credential":true},"kind":"user.login","subject":"base:user/9","via":"api"}"#
+    );
+    let gone = ok(Body::user_delete(
+        None,
+        ok(Via::cli("ops")),
+        "base:user",
+        9,
+        false,
+    ));
+    assert_eq!(gone.kind(), Kind::UserDelete);
+    assert_eq!(
+        text(&gone.bytes()),
+        r#"{"actor":null,"detail":{"credential":false},"kind":"user.delete","subject":"base:user/9","via":"cli:ops"}"#
+    );
+    for bad in [
+        Body::user_login(Some(3), api(), "Base:user", 9, true),
+        Body::user_login(Some(3), api(), "base:user", 0, true),
+        Body::user_login(Some(0), api(), "base:user", 9, true),
+        Body::user_delete(Some(3), api(), "", 9, true),
+        Body::user_delete(Some(3), api(), "base:user", -1, true),
+        Body::user_delete(Some(0), api(), "base:user", 9, true),
+    ] {
+        assert_eq!(refused(bad), "ZN-A562");
+    }
+}
+
+#[test]
+fn a_companies_change_keeps_what_the_write_gave_as_runs() {
+    let api = || ok(Via::named("action"));
+    let set = ok(Body::user_companies(
+        Some(3),
+        api(),
+        "base:user",
+        9,
+        RolesChange::Set(&[4, 2, 3, 7]),
+    ));
+    assert_eq!(set.kind(), Kind::UserCompanies);
+    assert_eq!(
+        text(&set.bytes()),
+        r#"{"actor":3,"detail":{"set":[[2,4],[7,7]]},"kind":"user.companies","subject":"base:user/9","via":"action"}"#
+    );
+    let delta = ok(Body::user_companies(
+        Some(3),
+        api(),
+        "base:user",
+        9,
+        RolesChange::Delta {
+            add: &[5],
+            remove: &[],
+        },
+    ));
+    assert_eq!(
+        doc(&delta)["detail"],
+        serde_json::json!({ "add": [[5, 5]], "remove": [] })
+    );
+    for bad in [
+        Body::user_companies(Some(3), api(), "base:user", 9, RolesChange::Set(&[0])),
+        Body::user_companies(
+            Some(3),
+            api(),
+            "base:user",
+            9,
+            RolesChange::Delta {
+                add: &[1],
+                remove: &[-2],
+            },
+        ),
+        Body::user_companies(Some(3), api(), "base user", 9, RolesChange::Set(&[1])),
+    ] {
+        assert_eq!(refused(bad), "ZN-A562");
+    }
+}
+
+/// The largest companies delta (as [`the_largest_roles_delta_fits_the_default_limit`], a kind four
+/// bytes longer) stays under `ROLES_BODY_MAX`, so the default limit holds every valid user write.
+#[test]
+fn the_largest_companies_delta_fits_under_the_roles_bound() {
+    let count = i64::from(ROLE_IDS_MAX);
+    let add: Vec<i64> = (0..count).map(|i| i64::MAX - 2 * i).collect();
+    let remove: Vec<i64> = (0..count).map(|i| i64::MAX - 1 - 2 * i).collect();
+    let operator: String = std::iter::repeat_n('\u{1F600}', VIA_CHARS_MAX as usize - 4).collect();
+    let model = format!("{}:{}", "m".repeat(63), "n".repeat(63));
+    let largest = ok(Body::user_companies(
+        Some(i64::MAX),
+        ok(Via::cli(&operator)),
+        &model,
+        i64::MAX,
+        RolesChange::Delta {
+            add: &add,
+            remove: &remove,
+        },
+    ));
+    let size = largest.bytes().len();
+    assert_eq!(size, 108_784);
+    assert!(size <= ROLES_BODY_MAX as usize);
+    assert!(append(TenantId(1), &largest, BodyLimit::DEFAULT).is_ok());
+}
+
+#[test]
+fn the_new_user_kinds_follow_user_enable_in_kinds() {
+    assert_eq!(
+        KINDS[17..20],
+        [Kind::UserLogin, Kind::UserDelete, Kind::UserCompanies]
+    );
+    for (kind, name) in [
+        (Kind::UserLogin, "user.login"),
+        (Kind::UserDelete, "user.delete"),
+        (Kind::UserCompanies, "user.companies"),
+    ] {
+        assert_eq!(kind.as_str(), name);
+        assert_eq!(
+            kind.place(),
+            KINDS.iter().position(|k| *k == kind).unwrap_or(99)
+        );
+    }
+}
+
+// ── Dead jobs requeued | #660 ──
+
+#[test]
+fn a_requeue_record_names_the_kind_and_its_ids_only_and_its_largest_page_fits() {
+    let body = ok(Body::job_requeue(
+        None,
+        ok(Via::cli("ops on host")),
+        "sales:sync",
+        &[4, 9],
+        RequeuedBy::Kind,
+    ));
+    assert_eq!(body.kind(), Kind::JobRequeue);
+    assert_eq!(
+        text(&body.bytes()),
+        r#"{"actor":null,"detail":{"ids":[4,9],"scope":"kind"},"kind":"job.requeue","subject":"sales:sync","via":"cli:ops on host"}"#
+    );
+    let one = ok(Body::job_requeue(
+        Some(2),
+        ok(Via::named("api")),
+        "zn.sweep",
+        &[7],
+        RequeuedBy::Id,
+    ));
+    assert_eq!(doc(&one)["detail"]["scope"], "id");
+    assert_eq!(Kind::JobRequeue.as_str(), "job.requeue");
+    assert_eq!(KINDS.last(), Some(&Kind::JobRequeue));
+    let long = "k".repeat(SUBJECT_CHARS_MAX as usize + 1);
+    assert!(Body::job_requeue(None, ok(Via::named("api")), &long, &[1], RequeuedBy::Id).is_err());
+    // The largest page (1,000 ids at the largest id), the longest via and kind: under the largest
+    // body of all, so the default limit holds it.
+    let via: String = std::iter::repeat_n('\u{1F600}', VIA_CHARS_MAX as usize - 4).collect();
+    let largest = ok(Body::job_requeue(
+        None,
+        ok(Via::cli(&via)),
+        &"k".repeat(SUBJECT_CHARS_MAX as usize),
+        &[i64::MAX; 1_000],
+        RequeuedBy::Kind,
+    ));
+    assert!(largest.bytes().len() < ROLES_BODY_MAX as usize);
+}

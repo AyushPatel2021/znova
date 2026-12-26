@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use zn_sql::query::TenantId;
 use zn_sql::{Db, DbError, Tx};
 
-use crate::effect::{Effect, EffectKeys, OutcomeSink};
+use crate::effect::{Effect, EffectKeyer, EffectKeys, OutcomeSink};
 use crate::error::JobsError;
-use crate::job::{FRAMEWORK_KINDS, Job};
+use crate::job::{FRAMEWORK_KINDS, Job, RunAs, refused};
 
 /// The future a handler returns.
 pub type Running<'a> = Pin<Box<dyn Future<Output = Result<(), Failure>> + Send + 'a>>;
@@ -27,12 +27,25 @@ pub enum Failure {
     Retry(String),
     /// Can never succeed as it is (a bad payload, a principal who can no longer act): buried now.
     Never(String),
+    /// Not a failure: the job must wait (a spent shared budget, #703), from a plain handler or an
+    /// effect handler's claim. Its transaction rolls back and the job is `ready` again this long
+    /// after the release's now (the database clock), the attempt its lease took given back and its
+    /// last error kept, so waiting never spends the attempts. As [`Finish::Later`]: at least
+    /// [`crate::MIN_LATER`] (a shorter wait is raised to it) and at most [`crate::MAX_LATER`]
+    /// (`ZN-J713` otherwise, and the job is buried). The worker adds no jitter: jobs waiting on one
+    /// budget should each jitter their wait. Since a wait gives the attempt back, attempts never end
+    /// a job that keeps waiting: the handler holds its own deadline, from the payload or a domain
+    /// record, and past it returns [`Failure::Never`]. From an effect handler's record (after its
+    /// perform) a wait counts as [`Failure::Retry`]: the attempt is spent, so an effect is never
+    /// repeated without bound.
+    Later(Duration),
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Retry(m) | Self::Never(m) => f.write_str(m),
+            Self::Later(wait) => write!(f, "waits {} s", wait.as_secs_f64()),
         }
     }
 }
@@ -57,12 +70,15 @@ pub(crate) enum Runs {
     Effect(Arc<dyn Effect>),
 }
 
-/// A registered kind: how it runs, and whether it carries its caller (a `zn.*` kind run as the user
-/// who caused it, the principal reloaded at run).
+/// A registered kind: how it runs, whether it carries its caller (a `zn.*` kind run as the user
+/// who caused it, the principal reloaded at run), and whether it is tenant work.
 #[derive(Clone)]
 pub(crate) struct Entry {
     pub(crate) runs: Runs,
     pub(crate) caller: bool,
+    /// Marked at registration ([`Handlers::with_tenant_work`]): the kind runs module logic or starts
+    /// it, so a tenant admitted for framework work only (held or suspended) never runs it.
+    pub(crate) tenant_work: bool,
 }
 
 /// The handlers of a worker, by kind, and the host's principal reader for caller-carrying kinds.
@@ -70,6 +86,8 @@ pub(crate) struct Entry {
 pub struct Handlers {
     kinds: HashMap<String, Entry>,
     callers: Option<Arc<dyn Callers>>,
+    /// The host's keyed digest of effect keys: effect kinds need one (`ZN-J713`).
+    keys: Option<Arc<dyn EffectKeyer>>,
 }
 
 impl Handlers {
@@ -220,7 +238,14 @@ pub trait Callers: Send + Sync + 'static {
 
 impl Handlers {
     fn entry_for(mut self, kind: impl Into<String>, runs: Runs, caller: bool) -> Self {
-        self.kinds.insert(kind.into(), Entry { runs, caller });
+        self.kinds.insert(
+            kind.into(),
+            Entry {
+                runs,
+                caller,
+                tenant_work: false,
+            },
+        );
         self
     }
 
@@ -296,7 +321,76 @@ impl Handlers {
                     .to_owned(),
             ));
         }
+        if !self.effect_kinds().is_empty() && self.keys.is_none() {
+            return Err(JobsError::Misuse(
+                "effect kinds need the host's key source (Handlers::with_effect_keys)".to_owned(),
+            ));
+        }
         Ok(())
+    }
+
+    /// The host's keyed digest of effect keys ([`crate::EffectKeys`]): the server's is HMAC-SHA256
+    /// under a key derived from the master key (`zn_secret::MasterKey::keyed`). Effect kinds need
+    /// one: [`crate::Worker::new`] refuses them without it (`ZN-J713`).
+    #[must_use]
+    pub fn with_effect_keys(mut self, keyer: impl EffectKeyer) -> Self {
+        self.keys = Some(Arc::new(keyer));
+        self
+    }
+
+    pub(crate) fn effect_keys(&self) -> Option<&Arc<dyn EffectKeyer>> {
+        self.keys.as_ref()
+    }
+}
+
+// ── Tenant work and framework upkeep (docs/decisions.md 2.3 "Admission") ──
+
+impl Handlers {
+    /// Registers `handler` for `kind` as tenant work, replacing any earlier one: a kind that runs
+    /// module logic or starts it (a module schedule, a purge of module records). A tenant admitted
+    /// for framework work only never runs it, whatever its name.
+    #[must_use]
+    pub fn with_tenant_work(mut self, kind: impl Into<String>, handler: impl Handler) -> Self {
+        self.kinds.insert(
+            kind.into(),
+            Entry {
+                runs: Runs::Plain(Arc::new(handler)),
+                caller: false,
+                tenant_work: true,
+            },
+        );
+        self
+    }
+
+    /// The kinds registered as tenant work, sorted.
+    #[must_use]
+    pub fn tenant_work_kinds(&self) -> Vec<String> {
+        self.sorted(|e| e.tenant_work)
+    }
+}
+
+impl Entry {
+    /// Whether the kind is framework upkeep, all a tenant admitted for framework work only runs:
+    /// a plain kind run as the framework, marked neither tenant work nor caller-carrying. Every
+    /// effect kind and every principal-carrying kind is tenant work by its shape.
+    pub(crate) fn upkeep(&self) -> bool {
+        matches!(self.runs, Runs::Plain(_)) && !self.caller && !self.tenant_work
+    }
+}
+
+// ── whether a job's principal fits its kind | requeue of a dead job (#660) ──
+
+impl Handlers {
+    /// Whether a job of `kind` may run as `run_as` under these handlers, and why not (`ZN-J707`'s
+    /// reason, without the code): a caller-carrying kind runs as a user and nothing else, every other
+    /// kind as [`crate::mismatch`] says. The one check: the worker's burial and the requeue
+    /// (docs/decisions.md 2.3 "Requeue of a dead job") both call it.
+    ///
+    /// # Errors
+    /// The reason the principal does not fit the kind.
+    pub fn fits(&self, kind: &str, run_as: &RunAs) -> Result<(), String> {
+        let caller = self.entry(kind).is_some_and(|e| e.caller);
+        refused(kind, run_as, caller).map_or(Ok(()), Err)
     }
 }
 
@@ -320,6 +414,10 @@ mod tests {
         assert_eq!(format!("{h:?}"), "Handlers([\"a\", \"b\"])");
         assert_eq!(Failure::Retry("busy".into()).to_string(), "busy");
         assert_eq!(Failure::Never("bad".into()).to_string(), "bad");
+        assert_eq!(
+            Failure::Later(Duration::from_millis(1500)).to_string(),
+            "waits 1.5 s"
+        );
         let db = Failure::from(zn_sql::DbError::Connect("down".into()));
         assert!(matches!(db, Failure::Retry(m) if m.contains("down")));
     }
@@ -389,6 +487,17 @@ mod tests {
         );
         let h = h.with_callers(NoOne);
         assert!(h.callers().is_some());
+        // ... and effect kinds the host's key source.
+        let keyless = h.check().map_err(|e| e.to_string());
+        assert!(
+            keyless
+                .as_ref()
+                .is_err_and(|e| e.starts_with("ZN-J713: ") && e.contains("with_effect_keys")),
+            "{keyless:?}"
+        );
+        assert!(h.effect_keys().is_none());
+        let h = h.with_effect_keys(|_: &[u8]| [9; 32]);
+        assert!(h.effect_keys().is_some_and(|k| k.digest(b"m") == [9; 32]));
         assert_eq!(h.check(), Ok(()));
         // ... and must be a framework kind.
         let outside = Handlers::new()
@@ -423,5 +532,43 @@ mod tests {
             Finish::Later(Duration::from_secs(3))
         );
         assert_ne!(Finish::Done, Finish::Later(Duration::ZERO));
+    }
+
+    #[test]
+    fn only_a_plain_kind_run_as_the_framework_and_not_marked_is_upkeep() {
+        let h = Handlers::new()
+            .with("zn.sweep", Nothing)
+            .with_tenant_work("zn.purge", Nothing)
+            .with_caller("zn.compose", Nothing)
+            .with_effect("zn.send", Effectful)
+            .with_caller_effect("zn.mail", Effectful);
+        assert_eq!(h.tenant_work_kinds(), ["zn.purge"]);
+        let upkeep: Vec<String> = h
+            .kinds()
+            .into_iter()
+            .filter(|k| h.entry(k).is_some_and(Entry::upkeep))
+            .collect();
+        assert_eq!(upkeep, ["zn.sweep"]);
+        // A tenant-work kind runs plain, and registering it again plain drops the mark.
+        assert!(h.get("zn.purge").is_some());
+        let again = h.with("zn.purge", Nothing);
+        assert_eq!(again.tenant_work_kinds(), [] as [String; 0]);
+        assert!(again.entry("zn.purge").is_some_and(Entry::upkeep));
+    }
+
+    #[test]
+    fn a_principal_fits_its_kind_as_the_worker_judges_it() {
+        let h = Handlers::new()
+            .with("sales:sync", Nothing)
+            .with_caller("zn.compose", Nothing);
+        let role = RunAs::Role("sales:manager".into());
+        assert_eq!(h.fits("sales:sync", &role), Ok(()));
+        assert!(h.fits("sales:sync", &RunAs::User(3)).is_err());
+        assert!(h.fits("sales:sync", &RunAs::Framework).is_err());
+        assert_eq!(h.fits("zn.compose", &RunAs::User(3)), Ok(()));
+        assert!(h.fits("zn.compose", &RunAs::Framework).is_err());
+        // A kind no handler runs is judged by its name alone, as the worker's burial judges it.
+        assert_eq!(h.fits("zn.other", &RunAs::Framework), Ok(()));
+        assert!(h.fits("zn.other", &RunAs::User(3)).is_err());
     }
 }
