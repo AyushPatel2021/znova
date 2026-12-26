@@ -316,8 +316,13 @@ fn request_deadline_does_not_halve() -> Result {
             "{}",
             answer.1
         );
+        // The engine cuts the call at its deadline (`ZN-L601`) as the caller's timer ends (`ZN-L609`):
+        // either answers first.
         let message = answer.1["message"].as_str().unwrap_or_default();
-        assert!(message.contains("ZN-L601"), "{message}");
+        assert!(
+            message.contains("ZN-L601") || message.contains("ZN-L609"),
+            "{message}"
+        );
         assert_eq!(s.state.runtime().settle_stats().request, 0);
         assert!(echoing(&s, 1, "old", 10).await);
         Ok(())

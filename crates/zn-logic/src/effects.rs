@@ -1009,7 +1009,9 @@ impl Halving {
             } => true,
             LogicFault::Logic { error, .. } => match error.code {
                 LogicCode::InputBudget | LogicCode::Memory => true,
-                LogicCode::Timeout => self != Self::Request,
+                // A call cut at its deadline answers `Timeout`, unless the caller's own timer at the
+                // same instant answers first (`Expired`): both are the deadline.
+                LogicCode::Timeout | LogicCode::Expired => self != Self::Request,
                 _ => false,
             },
             LogicFault::Db { .. } | LogicFault::Value { .. } | LogicFault::Deleting { .. } => false,
@@ -1447,15 +1449,16 @@ mod tests {
             ] {
                 assert!(lane.halves(size), "{lane:?}: {size}");
             }
-            assert_eq!(
-                lane.halves(&logic(LogicCode::Timeout)),
-                lane != Halving::Request,
-                "{lane:?}"
-            );
+            for deadline in [LogicCode::Timeout, LogicCode::Expired] {
+                assert_eq!(
+                    lane.halves(&logic(deadline)),
+                    lane != Halving::Request,
+                    "{lane:?}: {deadline:?}"
+                );
+            }
             for other in [
                 logic(LogicCode::Error),
                 logic(LogicCode::Contract),
-                logic(LogicCode::Expired),
                 LogicFault::Db {
                     step: "s".into(),
                     error: zn_sql::DbError::Decode("x".into()),
