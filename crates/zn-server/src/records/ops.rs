@@ -15,7 +15,7 @@ use serde_json::{Map, Value as Json, json};
 use zn_engine::compile::{ROOT_ALIAS, Scope};
 use zn_engine::manifest::FieldKind;
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
-use zn_logic::LogicFault;
+use zn_logic::{LogicFault, StoredColumns};
 use zn_runtime::{IdRef, Labels, LogicCode, LogicError, WriteOp, WriteSet};
 use zn_sql::Ident;
 use zn_sql::query::{Col, Cond, Value};
@@ -26,7 +26,7 @@ use super::fields::SYSTEM;
 use super::{related_scope, scope};
 use crate::caller::Caller;
 use crate::error::ApiError;
-use crate::state::{AppState, StoredComputes};
+use crate::state::AppState;
 
 /// What the action wrote, in op order.
 #[derive(Debug, Default)]
@@ -578,7 +578,8 @@ impl<'s> Run<'s> {
         };
         let model = first.model;
         if matches!(first.write, Write::Delete) {
-            check_before_delete(w, model, self.items.iter().map(|i| i.id), checks).await?;
+            let ids = self.items.iter().map(|i| i.id);
+            check_before_delete(w, model, &first.scope, ids, checks).await?;
         }
         let ran = if self.items.len() < 2 {
             None
@@ -822,18 +823,26 @@ impl<'s> ScopeChecks<'s> {
 /// sets null or cascades is not seen; nor is any stored compute, which runs only at
 /// `Writer::settle`, after every op. So a check whose scope reads a stored computed column on any
 /// path ([`reads_stored`]) stays for after the write, where a deleted record still answers
-/// `ZN-H403`: a record never leaves its scope unchecked. One statement per model and scope, only
-/// when such a record is deleted (rule 17).
+/// `ZN-H403`, and so does every check of the run when the delete's own scope (`delete_scope`)
+/// reads one, since the delete would then match on old values: a record never leaves its scope
+/// unchecked. One statement per model and scope, only when such a record is deleted (rule 17).
 async fn check_before_delete<'s>(
     w: &Writer<'s>,
     model: &Model,
+    delete_scope: &Scope,
     ids: impl IntoIterator<Item = i64>,
     checks: &mut ScopeChecks<'s>,
 ) -> Result<(), ApiError> {
-    let stored = w.state.stored_computes();
+    let stored = w.state.plan().stored_columns();
+    let deletes_on_stored = reads_stored(
+        &delete_scope.rows,
+        &mut vec![(ROOT_ALIAS, &model.table)],
+        stored,
+    );
     let mut due = Vec::new();
     for (m, scope, id) in checks.take(model.handle(), ids) {
-        if reads_stored(&scope.rows, &mut vec![(ROOT_ALIAS, &m.table)], stored) {
+        if deletes_on_stored || reads_stored(&scope.rows, &mut vec![(ROOT_ALIAS, &m.table)], stored)
+        {
             checks.check(m, scope, id);
         } else {
             due.push((m, scope, id));
@@ -852,7 +861,7 @@ async fn check_before_delete<'s>(
 fn reads_stored<'c>(
     cond: &'c Cond,
     aliases: &mut Vec<(&'c str, &'c Ident)>,
-    stored: &StoredComputes,
+    stored: &StoredColumns,
 ) -> bool {
     let read = |col: &Col, aliases: &[(&str, &Ident)]| {
         aliases
@@ -927,7 +936,7 @@ mod tests {
             op: CmpOp::Eq,
             value: Value::Bool(false),
         };
-        let mut stored = StoredComputes::new();
+        let mut stored = StoredColumns::new();
         stored.insert(id("shop_order"), HashSet::from([id("locked")]));
         stored.insert(id("shop_contact"), HashSet::from([id("score")]));
         let order = id("shop_order");

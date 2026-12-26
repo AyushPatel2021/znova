@@ -2647,11 +2647,12 @@ only wake a worker sooner.
     delete answer `ZN-H406`, exactly as a missing record (rule 19).
     - *Stored computes keep the check after the write.* A stored compute an earlier op made due is not
       recomputed before the check (computes run at `Writer::settle`, after every op), so a scope that reads
-      one would be judged on its old value. So a check whose scope reads a
-      stored computed column on any path (its own columns, the columns of every table its related paths
+      one would be judged on its old value. So a check whose scope reads a stored computed column on any
+      path, or the delete's scope reads one (its own columns, the columns of every table its related paths
       join, and any column whose table it cannot place; `reads_stored`, linear in the scope, against the
-      registry's stored computes by table, built once per process, `AppState::stored_computes`) stays for
-      after the write, where a deleted record still answers `ZN-H403`. Such a set is refused as before
+      stored computes by table that `zn_logic::Plan::stored_columns` builds with the plan, so they change
+      with the registry the plan is built from), stays for after the write, where a deleted record still
+      answers `ZN-H403`. Such a set is refused as before
       (#702's false refusal stays on those scopes); no record ever leaves its scope unchecked. Not chosen:
       settling before the delete, which would run computes and fire logic constraints at a point inside the
       set instead of at its end.
@@ -2672,9 +2673,10 @@ only wake a worker sooner.
       record not written and an update that stays; an update out of the delete scope then its delete answers
       as a missing record; an update leaving the caller's scope then a delete of it or of another record
       answers `ZN-H403`; an update raising a stored amount out of a scope on it then a delete answers
-      `ZN-H403` and writes nothing; the statement counts), `audit_users.rs` (a user updated then deleted in
+      `ZN-H403` and writes nothing, and so does an update then a delete whose own scope reads the stored
+      amount; the statement counts), `audit_users.rs` (a user updated then deleted in
       one action, with its records), `write_runs.rs` (the same with a run of deletes, run and op by op
-      equal), and unit tests of `Checks` and `reads_stored`.
+      equal), unit tests of `Checks` and `reads_stored`, and of `Plan::stored_columns` in zn-logic.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data

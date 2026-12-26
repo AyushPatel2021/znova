@@ -964,19 +964,70 @@ fn an_update_out_of_a_scope_on_a_stored_compute_is_refused_though_a_delete_follo
         .await?;
         let anchor = alice_order(&s, "K0").await?;
         let order = alice_order(&s, "K1").await?;
-        let (_, lines) = s
-            .post(ACME, ALICE, "sales:order_line", "search", &json!({}))
-            .await?;
-        let line = lines["records"]
-            .as_array()
-            .ok_or("no lines")?
-            .iter()
-            .find(|l| {
-                let of = &l["order"];
-                of == &json!(order) || of["id"] == json!(order)
-            })
-            .and_then(|l| l["id"].as_i64())
-            .ok_or("no line of the order")?;
+        let line = line_of(&s, order).await?;
+        let ops = json!([
+            { "op": "update", "model": "sales:order_line", "id": line.to_string(),
+              "values": { "quantity": "1000" } },
+            { "op": "delete", "model": "sales:order_line", "id": line.to_string() },
+        ]);
+        let answer = run_ops(&s, ALICE, anchor, &ops).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::FORBIDDEN, "ZN-H403", None),
+            "{answer:?}"
+        );
+        let (status, read) = s.get(ACME, ALICE, "sales:order_line", line).await?;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(
+            (&read["record"]["quantity"], &read["record"]["amount"]),
+            (&json!("1.0000"), &json!("2.00"))
+        );
+        Ok(())
+    })?
+}
+
+/// The id of the first line of order `order`, as Alice reads it.
+async fn line_of(s: &Server, order: i64) -> Result<i64> {
+    let (_, lines) = s
+        .post(ACME, ALICE, "sales:order_line", "search", &json!({}))
+        .await?;
+    Ok(lines["records"]
+        .as_array()
+        .ok_or("no lines")?
+        .iter()
+        .find(|l| {
+            let of = &l["order"];
+            of == &json!(order) || of["id"] == json!(order)
+        })
+        .and_then(|l| l["id"].as_i64())
+        .ok_or("no line of the order")?)
+}
+
+/// A delete whose own scope reads a stored compute keeps the checks of the records it deletes for
+/// after the write: here a line may be deleted only while its amount is under 100 and its quantity
+/// at least 1,000, and its update scope is plain. Alice raises a line's quantity to 1,000 (its
+/// amount becomes 2,000 once the set settles), then deletes it: the delete would match on the new
+/// quantity and the old amount, so the update's check stays after the write and answers `ZN-H403`,
+/// and nothing is written.
+#[test]
+fn a_delete_whose_scope_reads_a_stored_compute_keeps_the_check_after_the_write() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+            alice_deletes_patch(sales)?;
+            sales["rules"]
+                .as_array_mut()
+                .ok_or("no rules")?
+                .push(json!({
+                    "name": "bulk_small_lines", "model": "sales:order_line",
+                    "filter": { "and": [["amount", "<", "100"], ["quantity", ">=", "1000"]] },
+                    "ops": { "delete": true },
+                }));
+            Ok(())
+        })
+        .await?;
+        let anchor = alice_order(&s, "L0").await?;
+        let order = alice_order(&s, "L1").await?;
+        let line = line_of(&s, order).await?;
         let ops = json!([
             { "op": "update", "model": "sales:order_line", "id": line.to_string(),
               "values": { "quantity": "1000" } },

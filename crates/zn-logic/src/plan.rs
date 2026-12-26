@@ -77,7 +77,12 @@ pub struct Plan {
     formula_errors: Vec<CompileError>,
     /// The stored `ref` fields pointing at each model, for the walk of a delete.
     incoming: HashMap<ModelRef, Vec<Incoming>>,
+    /// The stored computed columns of every model, by table ([`Plan::stored_columns`]).
+    stored: StoredColumns,
 }
+
+/// Columns by table: [`Plan::stored_columns`].
+pub type StoredColumns = HashMap<Ident, HashSet<Ident>>;
 
 /// Groups the fields `pick` selects by (declaring module, function), in declaration order.
 fn grouped(
@@ -175,6 +180,7 @@ impl Plan {
                 plan.defaults.insert(model.handle(), defaults);
             }
             plan.add_incoming(model);
+            plan.add_stored(model);
         }
         plan
     }
@@ -315,6 +321,30 @@ impl Plan {
                 column: column.clone(),
                 on_delete: *on_delete,
             });
+        }
+    }
+
+    // ── Stored computes by table (docs/decisions.md 2.3 "Writes in runs") ──
+
+    /// The stored computed columns of every model, by table: what the write path's scope check
+    /// before a delete must not read before the set settles. Built with the plan, so it changes
+    /// with the registry it was built from.
+    #[must_use]
+    pub fn stored_columns(&self) -> &StoredColumns {
+        &self.stored
+    }
+
+    /// Records the stored computed columns of `model` under its table.
+    fn add_stored(&mut self, model: &Model) {
+        for f in model.fields() {
+            if f.compute.as_ref().is_some_and(|c| c.store)
+                && let Some(column) = f.column()
+            {
+                self.stored
+                    .entry(model.table.clone())
+                    .or_default()
+                    .insert(column.clone());
+            }
         }
     }
 }
