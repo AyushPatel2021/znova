@@ -5361,8 +5361,12 @@ def test_stdout_self_test() -> None:
 # not docs/generated/) dates a note at most on the day it is committed. A note's date is the first thing in its
 # parentheses, or follows `owner` or `lead` and a comma there: "(owner, 2026-12-15)", "(2026-12-24, #561", also
 # when the line wraps right after the opening ("(lead under autopilot," and the date first on the next line).
-# --staged reads today's local day; --base the latest committer day of base..HEAD (an amend or a rebase keeps the
-# author day but not this one), each in the commit's own time zone. A due date ("by 2027-01-09", "(until 2027-01-01)", "at most 2027-03-31") is no note's date and is not read.
+# --staged reads today's local day. --base reads each added line of the branch's net diff (base...HEAD) against the
+# committer day of the commit that added it (an amend or a rebase keeps the author day but not this one), in the
+# commit's own time zone. Merge commits never date a line: CI's HEAD is GitHub's merge commit, dated the run day, and
+# a branch's own merge of main is dated the day it is made, so the latest day of base..HEAD let every note through
+# (#782 follow-up). A line no single commit added as it stands (a merge's conflict resolution) takes the latest day
+# of the branch's own commits. A due date ("by 2027-01-09", "(until 2027-01-01)", "at most 2027-03-31") is no note's date and is not read.
 NOTE_DATE = re.compile(r"\((?:(?:owner|lead)\b[^(),\n]{0,40}, )?(\d{4}-\d{2}-\d{2})\b")
 # The opening of a note at the end of a line, so the next line's first date is its date.
 NOTE_OPEN = re.compile(r"\((?:(?:owner|lead)\b[^(),\n]{0,40},)?\s*$")
@@ -5416,17 +5420,31 @@ def check_note_dates(files: list[str], cwd: Path, staged: bool, base: str | None
     if not (staged or base):
         return []
     today = today or datetime.date.today()
+    # Fixed prefixes and no external differ: `diff.noprefix` or `diff.mnemonicPrefix` would hide every file.
+    plain = ["-U1", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
+             "--dst-prefix=b/"]
     try:
-        # Fixed prefixes and no external differ: `diff.noprefix` or `diff.mnemonicPrefix` would hide every file.
-        diff = git("diff", "--cached" if staged else f"{base}...HEAD", "-U1", "--no-renames", "--no-color",
-                   "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", cwd=cwd)
-        days = [] if staged else git("log", "--format=%cd", "--date=format:%Y-%m-%d", f"{base}..HEAD",
-                                     cwd=cwd).split()
+        diff = git("diff", "--cached" if staged else f"{base}...HEAD", *plain, cwd=cwd)
+        log = "" if staged else git("log", "--no-merges", "-p", *plain, "--format=%x00%cd",
+                                    "--date=format:%Y-%m-%d", f"{base}..HEAD", cwd=cwd)
     except subprocess.CalledProcessError:
         what = "the index" if staged else f"--base {base}"
         return [f"{what}: cannot diff it, so the note dates cannot be checked"]
-    day = max((datetime.date.fromisoformat(d) for d in days), default=today)
-    return future_note_dates(added_doc_lines(diff), day)
+    if staged:
+        return future_note_dates(added_doc_lines(diff), today)
+    # Each line a commit of the branch added, with the latest committer day of the commits that added it.
+    added_on: dict[tuple[str, str], datetime.date] = {}
+    days = []
+    for part in log.split("\0")[1:]:
+        stamp, _, patch = part.partition("\n")
+        days.append(day := datetime.date.fromisoformat(stamp.strip()))
+        for line in added_doc_lines(patch):
+            added_on[line] = max(day, added_on.get(line, day))
+    latest = max(days, default=today)
+    errors = []
+    for line in added_doc_lines(diff):
+        errors += future_note_dates([line], added_on.get(line, latest))
+    return errors
 
 
 def note_dates_self_test() -> None:
@@ -5473,11 +5491,16 @@ def note_dates_self_test() -> None:
         assert len(check_note_dates([], root, True, today=day)) == 1
         assert check_note_dates([], root, True, today=datetime.date(2026, 12, 27)) == []
         assert check_note_dates([], root, False, today=day) == [], "no diff to read without --staged or --base"
-        # Base: the latest author day of the branch in the commit's own zone. 00:30 on the 27th at +05:30 is the
-        # 26th in UTC, and it is read as the 27th, the day the writer saw.
+        # Base: each added line against the committer day of the commit that added it, in the commit's own zone.
+        # 23:30 on the 26th at +05:30 adds a note dated the 27th: flagged, whatever today is.
         commit("start\n(lead, 2026-12-27)\n", "2026-12-26T23:30:00+05:30")
         assert len(check_note_dates([], root, False, "base", today=datetime.date(2027, 1, 5))) == 1
+        # A later commit does not excuse the line an earlier one added.
         commit("start\n(lead, 2026-12-27)\nmore\n", "2026-12-27T00:30:00+05:30")
+        assert len(check_note_dates([], root, False, "base", today=day)) == 1
+        # Rewriting the line clears it, so a fix needs no rebase. 00:30 on the 27th at +05:30 is the 26th in UTC,
+        # and it is read as the 27th, the day the writer saw: a note dated D in a commit dated D passes.
+        commit("start\n(lead, 2026-12-27) again\nmore\n", "2026-12-27T00:30:00+05:30")
         assert check_note_dates([], root, False, "base", today=day) == []
         assert "cannot diff it" in check_note_dates([], root, False, "nowhere", today=day)[0]
         # An amend keeps the author day: the committer day decides.
@@ -5490,6 +5513,46 @@ def note_dates_self_test() -> None:
         git("config", "diff.noprefix", "false", cwd=root)
         git("config", "diff.mnemonicPrefix", "true", cwd=root)
         assert len(check_note_dates([], root, False, "base", today=day)) == 1
+        git("config", "diff.mnemonicPrefix", "false", cwd=root)
+        # A merge commit dated the next day (CI's merge of main, or the branch's own) dates no line: the note
+        # dated the 29th, added on the 28th, stays flagged behind it.
+        branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=root).strip()
+        git("checkout", "-q", "-b", "side", "base", cwd=root)
+        (root / "b.txt").write_text("side\n")
+        git("add", "b.txt", cwd=root)
+        when = {"GIT_COMMITTER_DATE": "2026-12-28T10:00:00+05:30", "GIT_AUTHOR_DATE": "2026-12-28T10:00:00+05:30"}
+        ident = ["git", "-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        subprocess.run([*ident, "commit", "-q", "-m", "side"], cwd=root, check=True, capture_output=True,
+                       env={**os.environ, **when})
+        git("checkout", "-q", branch, cwd=root)
+        merged = {"GIT_COMMITTER_DATE": "2026-12-29T09:00:00+05:30", "GIT_AUTHOR_DATE": "2026-12-29T09:00:00+05:30"}
+        subprocess.run([*ident, "merge", "-q", "--no-ff", "-m", "merge", "side"], cwd=root, check=True,
+                       capture_output=True, env={**os.environ, **merged})
+        assert len(check_note_dates([], root, False, "base", today=datetime.date(2026, 12, 29))) == 1
+        # A line only a merge wrote (its conflict resolution) takes the latest day of the branch's own commits, the
+        # 28th, never the merge's: rewritten in a commit of its own day, it passes.
+        commit("start\n", "2026-12-28T11:00:00+05:30")
+        git("checkout", "-q", "side", cwd=root)
+        (root / "b.txt").write_text("side 2\n")
+        git("add", "b.txt", cwd=root)
+        subprocess.run([*ident, "commit", "-q", "-m", "side 2"], cwd=root, check=True, capture_output=True,
+                       env={**os.environ, **when})
+        git("checkout", "-q", branch, cwd=root)
+        subprocess.run([*ident, "merge", "-q", "--no-ff", "--no-commit", "side"], cwd=root, check=True,
+                       capture_output=True, env={**os.environ, **merged})
+        (root / "docs/a.md").write_text("start\n(lead, 2026-12-29) resolved\n")
+        git("add", "docs/a.md", cwd=root)
+        subprocess.run([*ident, "commit", "-q", "-m", "merge 2"], cwd=root, check=True, capture_output=True,
+                       env={**os.environ, **merged})
+        assert len(check_note_dates([], root, False, "base", today=datetime.date(2026, 12, 29))) == 1
+        commit("start\n(lead, 2026-12-29) rewritten\n", "2026-12-29T10:00:00+05:30")
+        assert check_note_dates([], root, False, "base", today=datetime.date(2026, 12, 29)) == []
+        # A line added again by a later commit takes that commit's day: added on the 29th, dropped, added again on
+        # the 30th, its note dated the 30th passes.
+        commit("start\n(lead, 2026-12-30) twice\n", "2026-12-29T11:00:00+05:30")
+        commit("start\n", "2026-12-29T12:00:00+05:30")
+        commit("start\n(lead, 2026-12-30) twice\n", "2026-12-30T09:00:00+05:30")
+        assert check_note_dates([], root, False, "base", today=datetime.date(2026, 12, 30)) == []
     import inspect
 
     assert "check_note_dates(files, cwd, staged, base)" in inspect.getsource(run), "run() must call check_note_dates"
