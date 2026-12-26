@@ -301,7 +301,13 @@ znova/
                                   renderer, the draw, the date fills, `Numbering` with a
                                   create's numbering and its `sequence.explicit` record;
                                   decisions 7.17), unit tests in `sequence/tests.rs`, live in
-                                  `tests/sequence.rs`; `principal` (the principal read: a
+                                  `tests/sequence.rs`; `cascade` (the delete jobs' tables
+                                  `zn_cascade` and `zn_cascade_work`, migration
+                                  `sql-0011-cascade`, the checks `frozen_row`, `free_row`,
+                                  `frozen_targets` and `free_targets` every write composes in;
+                                  decisions 2.2 "Deletes too big for one request"), unit tests
+                                  in `cascade/tests.rs`, live in zn-server's `tests/cascade.rs`;
+                                  `principal` (the principal read: a
                                   session or a user with its companies and roles in one
                                   statement, `Db::principal`, text in `render/principal.rs`,
                                   unit tests in `principal/tests.rs`; decisions 7.1); `secret`

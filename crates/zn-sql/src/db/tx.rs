@@ -63,7 +63,7 @@ pub(super) async fn snapshot(
     tenant: TenantId,
     opening: Opening,
 ) -> Result<Tx, DbError> {
-    let begin = opening.begin(tenant)?;
+    let begin = opening.begin_read(tenant)?;
     let begin = match begin.strip_prefix("BEGIN;") {
         Some(rest) => format!("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;{rest}"),
         None => {

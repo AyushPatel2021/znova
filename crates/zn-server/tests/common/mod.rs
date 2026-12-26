@@ -242,6 +242,8 @@ impl Server {
             id: zn_sql::files::MIGRATION,
             ops: zn_sql::files::tables(&app_role()?)?,
         }]);
+        // The delete jobs' tables, which every write checks (docs/decisions.md 2.2).
+        lists.push(zn_sql::cascade::framework_migrations(&app_role()?)?);
         zn_server::migrate::run(db.owner_url(), &lists).await?;
         // Marked by a run of this framework with G a day, so the view is trusted for a day.
         owner

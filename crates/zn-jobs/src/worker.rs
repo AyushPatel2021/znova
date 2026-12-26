@@ -35,7 +35,7 @@ use zn_fair::{Fair, FairStats, Share};
 use zn_sql::query::TenantId;
 use zn_sql::query::Verdict;
 use zn_sql::queue::{self, Leased, Release};
-use zn_sql::{Db, DbError, End, Item, Opening, Tx, Waits, Wave, WaveError};
+use zn_sql::{Db, DbError, End, Item, Opening, Tx, TxId, Waits, Wave, WaveError};
 
 use crate::error::{JobsError, code};
 use crate::handler::{Entry, Failure, Handlers, Runs};
@@ -557,7 +557,7 @@ impl Worker {
             let (tx, answers) = self
                 .inner
                 .db
-                .open(tenant, Opening::default(), wave)
+                .open(tenant, LEASE_OPENING, wave)
                 .await
                 .map_err(|e| e.error)?;
             let leases = queue::leases_of(answers.get(at))?;
@@ -705,6 +705,7 @@ impl Worker {
         let opening = Opening {
             statement: Some(left + self.inner.config.margin() / 2),
             lock: None,
+            ..Opening::default()
         };
         // Waiting for a connection counts against the lease too.
         let until = tokio::time::Instant::from_std(deadline);
@@ -1426,6 +1427,15 @@ impl Visit {
         }
     }
 }
+
+/// The opening of a visit's lease: the lease checks no record, so it takes its transaction id at
+/// its first write and a visit that leases nothing uses no id (docs/decisions.md 2.2 "Deletes too
+/// big for one request").
+const LEASE_OPENING: Opening = Opening {
+    statement: None,
+    lock: None,
+    id: TxId::OnWrite,
+};
 
 #[cfg(test)]
 mod tests {
