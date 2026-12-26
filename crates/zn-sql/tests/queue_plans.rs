@@ -1208,3 +1208,100 @@ async fn no_statement_reads_the_state_index_and_its_drop_keeps_every_plan() -> R
     assert!(busy < MOST, "the busy check read {busy} buffers:\n{plan}");
     Ok(())
 }
+
+// ── how long until the first burial of a job no worker runs | barren back-off (#776) ──
+
+/// A database as [`queue_with`] builds it, holding for tenant 1 100,000 ready jobs of three kinds no
+/// worker here runs, due one to eleven minutes ago (inside an hour's grace), vacuumed.
+async fn unrun() -> Result<(TestDb, Client)> {
+    queue_with(
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+         SELECT 1, 'left:' || (g % 3), '{}', 5, now() - make_interval(secs => 60 + g % 600) \
+         FROM generate_series(1, 100000) AS g",
+    )
+    .await
+}
+
+/// The burial time of [`LEASE`] (its last column, milliseconds) in tenant 1's transaction after
+/// `setup`, rolled back.
+async fn bury_in(c: &Client, setup: &str, sql: &str) -> Result<Option<i64>> {
+    c.batch_execute("BEGIN").await?;
+    c.execute(
+        &format!("SELECT set_config('{TENANT_SETTING}', '1', true)"),
+        &[],
+    )
+    .await?;
+    let rows = match c.batch_execute(setup).await {
+        Ok(()) => c.query(sql, &[]).await,
+        Err(e) => Err(e),
+    };
+    c.batch_execute("ROLLBACK").await?;
+    let rows = rows?;
+    let first = rows.first().ok_or("the lease answered no row")?;
+    Ok(first.get(13))
+}
+
+#[tokio::test]
+async fn a_lease_that_took_nothing_says_when_its_first_unrun_job_is_buried() -> Result {
+    let (_t, c) = unrun().await?;
+    let work = r#"["work"]"#;
+    let lease = unhandled(10, work, 3600, 100);
+    // The oldest of the three kinds' jobs is due 659 seconds ago (`g % 600` reaches 599): buried
+    // when the hour's grace runs out, 2,941 seconds from now less the time the test took since
+    // (the youngest job would give 3,540 seconds; the bound below leaves ten minutes for the test).
+    let ms = bury_in(&c, "", &lease)
+        .await?
+        .ok_or("no burial time for a tenant with only unrun kinds")?;
+    assert!(
+        (2_341_000..=2_941_000).contains(&ms),
+        "first burial in {ms} ms, not about 2,941 s"
+    );
+    // The walk of the three kinds is one descent each, never the 100,000 jobs.
+    buffers(&c, &lease).await?;
+    let (read, plan) = buffers(&c, &lease).await?;
+    assert!(
+        read < MOST,
+        "a lease beside 100,000 unrun jobs read {read} buffers:\n{plan}"
+    );
+    let walk = cte_buffers(&plan, "dk")?;
+    assert!(
+        walk < MOST,
+        "the walk of 3 kinds read {walk} buffers:\n{plan}"
+    );
+    // No burial time when the lease took a job, when a due job is of a kind the worker runs (its
+    // lease limit at 0: as a tenant at its share), when a lease ran out (its jobs are leased or
+    // buried at another time), when the walk reached its `$10` kinds, or with no grace.
+    let due = "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+               VALUES (1, 'work', '{}', 5, now() - interval '1 second')";
+    assert_eq!(bury_in(&c, due, &lease).await?, None, "a job was leased");
+    let none = unhandled(0, work, 3600, 100);
+    assert_eq!(
+        bury_in(&c, due, &none).await?,
+        None,
+        "a due job of its own kind"
+    );
+    let later = "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+                 VALUES (1, 'work', '{}', 5, now() + interval '1 hour')";
+    assert!(
+        bury_in(&c, later, &none).await?.is_some(),
+        "a job of its own kind not yet due"
+    );
+    let ran_out = "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, \
+                   run_at, lease_until, lease_token) VALUES (1, 'left:0', '{}', 5, 1, 'running', \
+                   now() - interval '1 hour', now() - interval '1 second', 'gone')";
+    assert_eq!(bury_in(&c, ran_out, &lease).await?, None, "a lease ran out");
+    let two = unhandled(10, work, 3600, 100).replace("< 1000::int8", "< 2::int8");
+    let two = two.replace(">= 1000::int8", ">= 2::int8");
+    assert_ne!(two, lease, "the walk's bound was not replaced");
+    assert_eq!(
+        bury_in(&c, "", &two).await?,
+        None,
+        "the walk reached its bound"
+    );
+    assert_eq!(
+        bury_in(&c, "", &bound(LEASE, 10, work, "[]")).await?,
+        None,
+        "no grace"
+    );
+    Ok(())
+}

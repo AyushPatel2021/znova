@@ -541,7 +541,8 @@ znova/
     zn-ai/  zn-formats/   ○
 
   packages/                     TypeScript
-    sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), field
+    sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), caller
+                                  checks (caller.ts, decisions 2.2), field
                                   chains (chain.ts), conditions, formulas, roles, the filter AST, logic
                                   bundle and generated glue (`zn-build`, bundle.ts, glue.ts; its outputs
                                   written whole into real folders only, outputs.ts), the records
@@ -1331,7 +1332,10 @@ the longest skip of a listed tenant whose
 visits find nothing this worker runs: a
 poll after the first such visit, doubled
 on each next one up to this, at most one
-poll when below it; ZN-J721),
+poll when below it; ZN-J721; a tenant
+whose due jobs are all of kinds outside
+the worker's own: up to their first
+burial when later, #776),
 ZN_JOBS_RELIST_MAX 10 (0..1000; extra due
 listings per poll after a full page of
 skipped tenants, up to one wrap of the

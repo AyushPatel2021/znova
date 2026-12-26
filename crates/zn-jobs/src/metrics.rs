@@ -59,6 +59,7 @@ const FAILURES: &[&str] = &[
     "tick",
     "release_at_shutdown",
     "record",
+    "visit_failed",
 ];
 
 /// Bounds of a job's run time, in seconds (a lease is five minutes by default).
@@ -133,7 +134,8 @@ const SKIPPED: Family = Family {
     name: "zn_jobs_visits_skipped_total",
     help: "Listed tenants the worker did not visit because their last visits found nothing it \
            could lease, bury or tick (jobs of kinds it does not run, or rows other workers hold): \
-           skipped a poll, doubled per such visit up to ZN_JOBS_BARREN_MAX_MS.",
+           skipped a poll, doubled per such visit up to ZN_JOBS_BARREN_MAX_MS, or to the first \
+           burial of jobs no worker here runs (#776).",
 };
 const BARREN: Family = Family {
     name: "zn_jobs_barren_tenants",
@@ -292,6 +294,8 @@ pub(crate) enum Failure {
     ReleaseAtShutdown,
     /// `ZN-J714`: an effect job's outcomes could not be recorded.
     Record,
+    /// A visit's lease or its commit failed (a database error, "job visit failed"; #772).
+    VisitFailed,
 }
 
 impl Metrics {
@@ -596,6 +600,7 @@ mod tests {
             Failure::Tick,
             Failure::ReleaseAtShutdown,
             Failure::Record,
+            Failure::VisitFailed,
         ] {
             m.failed(f);
         }
@@ -623,6 +628,7 @@ mod tests {
             "zn_jobs_failures_total{failure=\"tick\"} 1\n",
             "zn_jobs_failures_total{failure=\"release_at_shutdown\"} 1\n",
             "zn_jobs_failures_total{failure=\"record\"} 1\n",
+            "zn_jobs_failures_total{failure=\"visit_failed\"} 1\n",
             "zn_jobs_owed_ticks 3\n",
             "zn_job_retries_total{kind=\"other\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"5\"} 1\n",
