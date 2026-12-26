@@ -599,6 +599,8 @@ write token and still answers at a spent allowance (`crates/zn-server/src/writes
 creates or updates a record and then deletes it checks that record's scope just before its delete, as it stands
 then, instead of after the write, when it is gone and was counted out of scope (`403 ZN-H403` for any model):
 `records/ops.rs` `Checks` and `check_before_delete`. A create or update that left the caller's scope still answers
-`ZN-H403` in op order, and a delete after an update out of the delete scope answers as a missing record. Tests in
+`ZN-H403` in op order, and a delete after an update out of the delete scope answers as a missing record. Hardening of
+the write-then-delete check: a scope that reads a stored compute keeps its check for after the write
+(`reads_stored`, `AppState::stored_computes`), and the statement counts are pinned. Tests in
 `actions.rs`, `audit_users.rs` and `write_runs.rs`; decisions 2.3 "Writes in runs", *A record written then deleted
 in one set*.

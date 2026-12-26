@@ -12,12 +12,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value as Json, json};
-use zn_engine::compile::Scope;
+use zn_engine::compile::{ROOT_ALIAS, Scope};
 use zn_engine::manifest::FieldKind;
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
 use zn_logic::LogicFault;
 use zn_runtime::{IdRef, Labels, LogicCode, LogicError, WriteOp, WriteSet};
-use zn_sql::query::Value;
+use zn_sql::Ident;
+use zn_sql::query::{Col, Cond, Value};
 
 use super::apply::{Ran, RunRow, Writer, fault, reads_any};
 use super::changes::{Changes, Links};
@@ -25,7 +26,7 @@ use super::fields::SYSTEM;
 use super::{related_scope, scope};
 use crate::caller::Caller;
 use crate::error::ApiError;
-use crate::state::AppState;
+use crate::state::{AppState, StoredComputes};
 
 /// What the action wrote, in op order.
 #[derive(Debug, Default)]
@@ -71,10 +72,11 @@ fn breach(o: &Origin<'_>, op: usize, message: impl Into<String>) -> ApiError {
 /// Applies `set`; returns what it wrote, and puts in `scopes` the records whose scope the handler
 /// checks before commit.
 ///
-/// A record an earlier op of the set created or updated and a later op deletes is checked just
-/// before that delete, as it stands then, and not again after the write ([`Checks::take`]): its
-/// create or update answers `ZN-H403` in op order when it left the caller's scope, and a record it
-/// left in scope is deleted as the delete op alone would (#702).
+/// A record an earlier op of the set created or updated and a later op deletes is checked before
+/// the first delete of that op's run, as it stands then, and not again after the write
+/// ([`check_before_delete`]): its create or update answers `ZN-H403` in op order when it left the
+/// caller's scope, and a record it left in scope is deleted as the delete op alone would. A scope
+/// that reads a stored compute keeps its check for after the write (#702).
 ///
 /// Consecutive updates of one model and field set, or deletes of one model, each record once, are
 /// applied together as a run of at most the pool's lock cap (`ZN_LOCK_CAP`), cut again where one
@@ -767,7 +769,9 @@ struct Checks<E, K = ModelRef> {
     at: HashMap<(K, i64), Vec<usize>>,
 }
 
-/// The scope checks of a write set: a model, the caller's scope of the op, the record's id.
+/// The scope checks of a write set: a model, the caller's scope of the op, the record's id. The
+/// model keys its records' table: each model has a table of its own (the planner creates one per
+/// model, named from its id or kept from its catalog entry), so no two models share an id space.
 type ScopeChecks<'s> = Checks<(&'s Model, Scope, i64)>;
 
 impl<E, K> Default for Checks<E, K> {
@@ -810,24 +814,76 @@ impl<'s> ScopeChecks<'s> {
     }
 }
 
-/// Checks, before a delete of the records `ids` of `model`, the scope of those an earlier op of
-/// the set created or updated, as they stand now, and takes them out of `checks`: a record deleted
-/// by the set is gone at the check after the write, which would count it out of scope although it
-/// was not, while a create or update that really left the caller's scope still answers `ZN-H403`,
-/// before the delete as in op order. One statement per model and scope, only when such a record
-/// is deleted (rule 17).
+/// Checks, before the first delete of a run deleting the records `ids` of `model`, the scope of
+/// those an earlier op of the set created or updated, as they stand then, and takes them out of
+/// `checks`: a record deleted by the set is gone at the check after the write, which would count it
+/// out of scope although it was not, while a create or update that really left the caller's scope
+/// still answers `ZN-H403`, before the delete as in op order. What a delete earlier in the same run
+/// sets null or cascades is not seen; nor is any stored compute, which runs only at
+/// `Writer::settle`, after every op. So a check whose scope reads a stored computed column on any
+/// path ([`reads_stored`]) stays for after the write, where a deleted record still answers
+/// `ZN-H403`: a record never leaves its scope unchecked. One statement per model and scope, only
+/// when such a record is deleted (rule 17).
 async fn check_before_delete<'s>(
     w: &Writer<'s>,
     model: &Model,
     ids: impl IntoIterator<Item = i64>,
     checks: &mut ScopeChecks<'s>,
 ) -> Result<(), ApiError> {
-    let due = checks.take(model.handle(), ids);
+    let stored = w.state.stored_computes();
+    let mut due = Vec::new();
+    for (m, scope, id) in checks.take(model.handle(), ids) {
+        if reads_stored(&scope.rows, &mut vec![(ROOT_ALIAS, &m.table)], stored) {
+            checks.check(m, scope, id);
+        } else {
+            due.push((m, scope, id));
+        }
+    }
     if due.is_empty() {
         return Ok(());
     }
     let due: Vec<(&Model, &Scope, i64)> = due.iter().map(|(m, s, id)| (*m, s, *id)).collect();
     w.check_scopes(&due).await
+}
+
+/// Whether `cond` reads a stored computed column (`stored`, by table) on any path: its own columns
+/// on the tables `aliases` name, and every related table its subqueries join. A column on an alias
+/// it cannot place counts as read, so a doubt keeps the check after the write. Linear in `cond`.
+fn reads_stored<'c>(
+    cond: &'c Cond,
+    aliases: &mut Vec<(&'c str, &'c Ident)>,
+    stored: &StoredComputes,
+) -> bool {
+    let read = |col: &Col, aliases: &[(&str, &Ident)]| {
+        aliases
+            .iter()
+            .rev()
+            .find(|(alias, _)| *alias == col.alias.as_str())
+            .is_none_or(|(_, table)| stored.get(*table).is_some_and(|c| c.contains(&col.column)))
+    };
+    match cond {
+        Cond::True | Cond::False => false,
+        Cond::Cmp { col, .. }
+        | Cond::In { col, .. }
+        | Cond::IsNull { col, .. }
+        | Cond::Like { col, .. } => read(col, aliases),
+        Cond::Row { terms, .. } => terms.iter().any(|(col, _)| read(col, aliases)),
+        Cond::RowIn { cols, .. } => cols.iter().any(|col| read(col, aliases)),
+        Cond::And(parts) | Cond::Or(parts) => {
+            parts.iter().any(|c| reads_stored(c, aliases, stored))
+        }
+        Cond::Not(c) => reads_stored(c, aliases, stored),
+        Cond::Exists(e) => {
+            aliases.push((e.from.alias.as_str(), &e.from.table));
+            let reads = e
+                .join
+                .iter()
+                .any(|(inner, outer)| read(inner, aliases) || read(outer, aliases))
+                || reads_stored(&e.filter, aliases, stored);
+            aliases.pop();
+            reads
+        }
+    }
 }
 
 #[cfg(test)]
@@ -856,6 +912,99 @@ mod tests {
         );
         let empty: Checks<&str, u8> = Checks::default();
         assert_eq!(empty.into_vec(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_scope_reads_a_stored_compute_on_any_path_or_where_it_cannot_tell() {
+        use zn_sql::query::{CmpOp, Exists, TableRef};
+        let id = |n: &str| Ident::new(n).unwrap_or_else(|e| panic!("{e:?}"));
+        let col = |a: &str, c: &str| Col {
+            alias: id(a),
+            column: id(c),
+        };
+        let cmp = |a: &str, c: &str| Cond::Cmp {
+            col: col(a, c),
+            op: CmpOp::Eq,
+            value: Value::Bool(false),
+        };
+        let mut stored = StoredComputes::new();
+        stored.insert(id("shop_order"), HashSet::from([id("locked")]));
+        stored.insert(id("shop_contact"), HashSet::from([id("score")]));
+        let order = id("shop_order");
+        let reads = |cond: &Cond| reads_stored(cond, &mut vec![(ROOT_ALIAS, &order)], &stored);
+        let related = |join: (&str, &str), filter: Cond| {
+            Cond::Exists(Box::new(Exists {
+                from: TableRef {
+                    table: id("shop_contact"),
+                    alias: id("t1"),
+                },
+                join: vec![(col("t1", join.0), col("t0", join.1))],
+                filter,
+            }))
+        };
+        assert!(!reads(&Cond::True) && !reads(&Cond::False));
+        assert!(reads(&cmp("t0", "locked")));
+        assert!(!reads(&cmp("t0", "stage")));
+        // The same column name on another table is not that table's compute.
+        assert!(!reads(&cmp("t0", "score")));
+        // A column on an alias nothing names counts as read.
+        assert!(reads(&cmp("t9", "stage")));
+        // Through a related table: its filter, or its join.
+        assert!(reads(&related(("id", "customer"), cmp("t1", "score"))));
+        assert!(!reads(&related(("id", "customer"), cmp("t1", "name"))));
+        assert!(reads(&related(("score", "customer"), Cond::True)));
+        assert!(reads(&related(("id", "locked"), Cond::True)));
+        // The subquery's alias ends with it.
+        assert!(reads(&Cond::And(vec![
+            related(("id", "customer"), Cond::True),
+            cmp("t1", "name"),
+        ])));
+        // Every other kind of condition, nested.
+        let other = [
+            Cond::In {
+                col: col("t0", "locked"),
+                values: vec![],
+                negated: false,
+            },
+            Cond::IsNull {
+                col: col("t0", "locked"),
+                negated: true,
+            },
+            Cond::Like {
+                col: col("t0", "locked"),
+                pattern: "x".into(),
+                case_insensitive: false,
+                negated: false,
+            },
+            Cond::Row {
+                terms: vec![
+                    (col("t0", "stage"), Value::Int(1)),
+                    (col("t0", "locked"), Value::Int(1)),
+                ],
+                op: CmpOp::Gt,
+            },
+            Cond::RowIn {
+                cols: vec![col("t0", "stage"), col("t0", "locked")],
+                rows: vec![],
+            },
+        ];
+        for cond in other {
+            assert!(reads(&Cond::Not(Box::new(Cond::Or(vec![
+                Cond::False,
+                cond
+            ])))));
+        }
+        assert!(!reads(&Cond::Not(Box::new(Cond::Or(vec![
+            cmp("t0", "stage"),
+            Cond::Row {
+                terms: vec![(col("t0", "stage"), Value::Int(1))],
+                op: CmpOp::Gt,
+            },
+            Cond::RowIn {
+                cols: vec![col("t0", "stage")],
+                rows: vec![],
+            },
+        ])))));
     }
 
     #[test]

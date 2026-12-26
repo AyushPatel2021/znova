@@ -1,6 +1,7 @@
 //! What every handler shares: the request pool, the control connection, the installed registry, the
 //! module logic and the limits. Cheap to clone.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,9 +11,9 @@ use std::time::Duration;
 use zn_auth::{AuthError, PrincipalSource};
 use zn_engine::registry::Registry;
 use zn_logic::{Plan, Runtime};
-use zn_sql::Db;
 use zn_sql::control::Control;
 use zn_sql::query::TenantId;
+use zn_sql::{Db, Ident};
 
 use crate::admission::Holds;
 use crate::holds::{HoldStats, Watch};
@@ -86,7 +87,14 @@ struct Inner {
     /// The rows a delete's walk reads per page ([`AppState::set_cascade_inline`]); the default
     /// until set.
     cascade_inline: OnceLock<u32>,
+    /// The stored computed columns of the registry by table, built at first use
+    /// ([`AppState::stored_computes`]).
+    stored_computes: OnceLock<StoredComputes>,
 }
+
+/// The stored computed columns of every model, by table: what a write's scope check before a delete
+/// must not read (docs/decisions.md 2.3 "Writes in runs").
+pub type StoredComputes = HashMap<Ident, HashSet<Ident>>;
 
 impl AppState {
     /// `tenant_cache` is how long a resolved host is trusted (zero turns the cache off); `holds` are
@@ -153,6 +161,7 @@ impl AppState {
                 audit_body: OnceLock::new(),
                 writes: OnceLock::new(),
                 cascade_inline: OnceLock::new(),
+                stored_computes: OnceLock::new(),
             }),
         }
     }
@@ -576,6 +585,30 @@ impl AppState {
             .inner
             .cascade_inline
             .get_or_init(|| zn_logic::effects::REACH_PAGE)
+    }
+
+    // ── Stored computes by table (docs/decisions.md 2.3 "Writes in runs") ──
+
+    /// The stored computed columns of the installed registry, by table: built once, linear in its
+    /// models and fields, and fixed with it.
+    #[must_use]
+    pub fn stored_computes(&self) -> &StoredComputes {
+        self.inner.stored_computes.get_or_init(|| {
+            let mut by_table = StoredComputes::new();
+            for model in self.inner.registry.models() {
+                for field in model.fields() {
+                    if field.compute.as_ref().is_some_and(|c| c.store)
+                        && let Some(column) = field.column()
+                    {
+                        by_table
+                            .entry(model.table.clone())
+                            .or_default()
+                            .insert(column.clone());
+                    }
+                }
+            }
+            by_table
+        })
     }
 }
 

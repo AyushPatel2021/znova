@@ -838,25 +838,27 @@ fn a_delete_after_an_update_out_of_the_delete_scope_answers_not_found() -> Resul
 /// The shop where `sales:user` (Alice) also deletes orders and runs `run_ops`: her update scope is
 /// `own_orders`, her delete scope every order not confirmed.
 async fn alice_deletes() -> Result<Server> {
-    common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
-        let grant = sales["access"]
-            .as_array_mut()
-            .and_then(|a| {
-                a.iter_mut()
-                    .find(|g| g["model"] == "sales:order" && g["role"] == "sales:user")
-            })
-            .ok_or("no grant of sales:user on sales:order")?;
-        grant["delete"] = json!(true);
-        let run = sales["models"]
-            .as_array_mut()
-            .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
-            .and_then(|m| m["actions"].as_array_mut())
-            .and_then(|a| a.iter_mut().find(|a| a["name"] == "run_ops"))
-            .ok_or("no action run_ops")?;
-        run["roles"] = json!(["sales:manager", "sales:user"]);
-        Ok(())
-    })
-    .await
+    common::shop::shop_patched(zn_sql::db::LOCK_CAP, &alice_deletes_patch).await
+}
+
+/// The manifest change of [`alice_deletes`].
+fn alice_deletes_patch(sales: &mut Json) -> Result {
+    let grant = sales["access"]
+        .as_array_mut()
+        .and_then(|a| {
+            a.iter_mut()
+                .find(|g| g["model"] == "sales:order" && g["role"] == "sales:user")
+        })
+        .ok_or("no grant of sales:user on sales:order")?;
+    grant["delete"] = json!(true);
+    let run = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order"))
+        .and_then(|m| m["actions"].as_array_mut())
+        .and_then(|a| a.iter_mut().find(|a| a["name"] == "run_ops"))
+        .ok_or("no action run_ops")?;
+    run["roles"] = json!(["sales:manager", "sales:user"]);
+    Ok(())
 }
 
 /// The refusal stays for a write that really leaves the caller's scope: Alice hands an order to
@@ -888,6 +890,110 @@ fn a_write_leaving_the_callers_scope_is_refused_though_a_delete_follows() -> Res
         let (status, done) = run_ops(&s, ALICE, anchor, &ops).await?;
         assert_eq!(status, StatusCode::OK, "{done}");
         assert!(!exists(&s, one).await? && exists(&s, other).await?);
+        Ok(())
+    })?
+}
+
+/// The statements of a set deleting records it wrote (rule 17): each run of deletes sends the
+/// check of its written records before it, in place of the check after the write, so one update
+/// then a delete of the same order sends what an update then a delete of another order sends, and
+/// two such pairs, interleaved, send one statement more than two updates and two other deletes (two
+/// checks before their deletes against one after the write for both updated orders).
+#[test]
+fn a_written_record_deleted_in_its_set_moves_its_check_before_the_delete() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        let anchor = alice_order(&s, "G0").await?;
+        let mut ids = Vec::new();
+        for i in 1..=12 {
+            ids.push(alice_order(&s, &format!("G{i}")).await?);
+        }
+        let terms = json!({ "terms": "Counted" });
+        let sent = |ops: Json| {
+            let s = &s;
+            async move {
+                let (answer, counts) = zn_testkit::measure(run_ops(s, MIA, anchor, &ops)).await;
+                let (status, body) = answer?;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                Ok::<_, Box<dyn std::error::Error>>(counts.statements)
+            }
+        };
+        // Warm the caches and the runtime.
+        sent(json!([update_op(ids[0], &terms)])).await?;
+        let same = sent(json!([update_op(ids[1], &terms), delete_op(ids[1])])).await?;
+        let other = sent(json!([update_op(ids[2], &terms), delete_op(ids[3])])).await?;
+        assert_eq!(same, other, "one pair");
+        let pairs = sent(json!([
+            update_op(ids[4], &terms),
+            delete_op(ids[4]),
+            update_op(ids[5], &terms),
+            delete_op(ids[5]),
+        ]))
+        .await?;
+        let others = sent(json!([
+            update_op(ids[6], &terms),
+            delete_op(ids[7]),
+            update_op(ids[8], &terms),
+            delete_op(ids[9]),
+        ]))
+        .await?;
+        assert_eq!(pairs, others + 1, "two interleaved pairs");
+        Ok(())
+    })?
+}
+
+/// A scope that reads a stored compute keeps its check for after the write: the compute an update
+/// makes due runs only when the set settles, so a check before the delete would read its old value.
+/// Here every update of a line must leave its amount (stored, quantity times price) under 100, and
+/// Alice raises a line's quantity so its amount becomes 2,000, then deletes the line: `ZN-H403`, and
+/// nothing is written.
+#[test]
+fn an_update_out_of_a_scope_on_a_stored_compute_is_refused_though_a_delete_follows() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+            alice_deletes_patch(sales)?;
+            sales["rules"]
+                .as_array_mut()
+                .ok_or("no rules")?
+                .push(json!({
+                    "name": "small_lines", "model": "sales:order_line",
+                    "filter": ["amount", "<", "100"], "ops": { "update": true },
+                }));
+            Ok(())
+        })
+        .await?;
+        let anchor = alice_order(&s, "K0").await?;
+        let order = alice_order(&s, "K1").await?;
+        let (_, lines) = s
+            .post(ACME, ALICE, "sales:order_line", "search", &json!({}))
+            .await?;
+        let line = lines["records"]
+            .as_array()
+            .ok_or("no lines")?
+            .iter()
+            .find(|l| {
+                let of = &l["order"];
+                of == &json!(order) || of["id"] == json!(order)
+            })
+            .and_then(|l| l["id"].as_i64())
+            .ok_or("no line of the order")?;
+        let ops = json!([
+            { "op": "update", "model": "sales:order_line", "id": line.to_string(),
+              "values": { "quantity": "1000" } },
+            { "op": "delete", "model": "sales:order_line", "id": line.to_string() },
+        ]);
+        let answer = run_ops(&s, ALICE, anchor, &ops).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::FORBIDDEN, "ZN-H403", None),
+            "{answer:?}"
+        );
+        let (status, read) = s.get(ACME, ALICE, "sales:order_line", line).await?;
+        assert_eq!(status, StatusCode::OK, "{read}");
+        assert_eq!(
+            (&read["record"]["quantity"], &read["record"]["amount"]),
+            (&json!("1.0000"), &json!("2.00"))
+        );
         Ok(())
     })?
 }
