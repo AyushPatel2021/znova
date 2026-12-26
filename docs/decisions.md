@@ -2672,6 +2672,49 @@ only wake a worker sooner.
     that binds (`render/tests/writes.rs`). Unit tests: the tables a delete changes (`run_deletes`),
     subqueries (`reads_any`), logic paths (`walks_back_twice`), the skipping read's SQL. There is no
     change log on tenant tables yet, so none is compared.
+  - **A record written then deleted in one set** (2026-12-26, #702; `records/ops.rs` `Checks`,
+    `check_before_delete`, `reads_stored`). Every create and update of a write set is checked against the
+    caller's scope of its op after the write (`Writer::check_scopes`), but a record a later op deleted is gone
+    by then and was counted out of scope: an action updating a record and then deleting it answered
+    `403 ZN-H403` although each op alone succeeds, for any model. Now each run of deletes (one delete op
+    alone is a run of one) first checks the records among its own that earlier ops of the set created or
+    updated, as they stand before the run's first delete, in one statement per model and scope, and takes
+    them off the checks after the write (indexed by model and id, so linear in the set whatever its order).
+    The answer is the first failing op's: a create or update that left the caller's scope answers `ZN-H403`
+    before the delete runs, and one that left the record in scope but out of the delete scope makes the
+    delete answer `ZN-H406`, exactly as a missing record (rule 19).
+    - *Stored computes keep the check after the write.* A stored compute an earlier op made due is not
+      recomputed before the check (computes run at `Writer::settle`, after every op), so a scope that reads
+      one would be judged on its old value. So a check whose scope reads a stored computed column on any
+      path, or the delete's scope reads one (its own columns, the columns of every table its related paths
+      join, and any column whose table it cannot place; `reads_stored`, linear in the scope, against the
+      stored computes by table that `zn_logic::Plan::stored_columns` builds with the plan, so they change
+      with the registry the plan is built from), stays for after the write, where a deleted record still
+      answers `ZN-H403`. Such a set is refused as before
+      (#702's false refusal stays on those scopes); no record ever leaves its scope unchecked. Not chosen:
+      settling before the delete, which would run computes and fire logic constraints at a point inside the
+      set instead of at its end.
+    - *What the check does not see.* A `set_null` or cascade from a delete earlier in the same run is not
+      applied yet at the check, nor is anything a later op does. A record the set updated and a later delete
+      removes only by cascade is still checked after the write and answers `ZN-H403` (a false refusal,
+      #725).
+    - Not chosen: dropping a deleted record's checks (the issue's first sketch), which lets an update move a
+      record out of the update scope into the delete scope and delete it, a delete neither op allows alone.
+    - Cost (rule 17): no statement on any set that deletes no record it wrote. Each run of deletes that
+      removes records the set wrote sends one check statement per model and scope before it, and those
+      records leave the check after the write, which still sends one statement per model and scope for the
+      records that stay: k interleaved update-then-delete pairs send k checks where k updates followed by
+      deletes of other records send one, so such a set costs up to one statement more per delete run. Pinned
+      in `actions.rs` with `zn_testkit::measure`: one pair sends what an update and a delete of another
+      record send, and two interleaved pairs send one statement more than their counterpart.
+    - Tests: `actions.rs` (an update or a create then a delete applies, also in a run of deletes beside a
+      record not written and an update that stays; an update out of the delete scope then its delete answers
+      as a missing record; an update leaving the caller's scope then a delete of it or of another record
+      answers `ZN-H403`; an update raising a stored amount out of a scope on it then a delete answers
+      `ZN-H403` and writes nothing, and so does an update then a delete whose own scope reads the stored
+      amount; the statement counts), `audit_users.rs` (a user updated then deleted in
+      one action, with its records), `write_runs.rs` (the same with a run of deletes, run and op by op
+      equal), unit tests of `Checks` and `reads_stored`, and of `Plan::stored_columns` in zn-logic.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data
@@ -24286,7 +24329,9 @@ measurement asks for one).
   - *Routes.* Every route has a class in `writes::ROUTE_CLASSES` (a test checks it against `observe::ROUTES`, so a
     new route without one fails): `write` (record creates, updates, deletes and actions: a token and their rows),
     `per_call` (uploads: a token; their bytes have limits of their own), `own` (sign-in, logout and password sets,
-    each with its own allowance) and `read`. The layer sits inside the request slots on the record routes, so a
+    each with its own allowance) and `read`. A `HEAD` takes its `GET`'s class, the handler axum answers it with, as
+    `observe::route_id` counts it (2026-12-26, #715: it took the path's strictest class, so a `HEAD` on a record
+    spent a write token); another method a path does not declare takes the path's strictest class. The layer sits inside the request slots on the record routes, so a
     request refused `ZN-H441` spends nothing, and the files router has its own; a held or suspended tenant is
     refused by the admission layer before it. The bill is a local of the layer's own frame and settles in `Drop`,
     after the answer, a cancellation (the client gone, the request deadline) or a panic alike; handlers hold a

@@ -984,8 +984,9 @@ impl Writer<'_> {
     /// Fails with `403 ZN-H403` unless every record of `checks` (a model, the caller's scope of the
     /// operation that wrote it, its id) lies inside its scope, seen from inside the transaction: a
     /// caller cannot write a record out of its own reach. One statement per model and scope over
-    /// all its ids (`id = ANY(...)`), whatever the number of records; a record gone by now (deleted
-    /// later in the same write) is out of scope too.
+    /// all its ids (`id = ANY(...)`), whatever the number of records. A record gone by now counts
+    /// as out of scope, so a write set checks a record it deletes before that delete instead, unless
+    /// the scope reads a stored compute (`ops::apply`, #702).
     ///
     /// # Errors
     /// `ZN-H403`, database errors.
