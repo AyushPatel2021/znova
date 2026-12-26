@@ -550,7 +550,7 @@ async fn set_phase(m: &Migrator, id: i64, phase: ReleasePhase) -> Result<(), Ins
 /// key is taken right before the first step that adds a foreign key into an installed table (after
 /// the drain of any live job started since the pre-check) and released right after the last one
 /// commits, or when a step fails ([`crate::cascade::EdgeHold`]).
-async fn run(
+pub(crate) async fn run(
     m: &Migrator,
     plan: &Plan,
     phase: Phase,

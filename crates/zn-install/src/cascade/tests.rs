@@ -1,7 +1,7 @@
 use zn_sql::Ident;
 use zn_sql::ddl::{ForeignKey, OnDelete};
 
-use super::{CascadeWait, changes, letter};
+use super::{CascadeWait, EdgeHold, EdgeSteps, changes, edge_steps, letter};
 
 fn id(name: &str) -> Ident {
     Ident::new(name).unwrap_or_else(|e| panic!("{name}: {e}"))
@@ -76,4 +76,157 @@ fn a_key_changes_the_edges_only_when_postgres_lacks_it_as_planned() {
     assert_eq!(letter(&null), 'n');
     assert!(!changes(&fk(null.clone(), true), Some('n')));
     assert!(changes(&fk(null, true), Some('a')));
+}
+
+// ── the schema half against a database: its statements and the edge key on every path ──
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+fn role(var: &str, default: &str) -> Result<zn_sql::ddl::AppRole, Box<dyn std::error::Error>> {
+    let name = std::env::var(var).unwrap_or_else(|_| default.to_owned());
+    Ok(zn_sql::ddl::AppRole::new(Ident::new(&name)?)?)
+}
+
+/// A database with the install's tables and the delete jobs' listing, its owner connection holding
+/// nothing, and a second one that probes the keys.
+async fn database() -> Result<
+    (
+        zn_testkit::TestDb,
+        zn_sql::control::Migrator,
+        zn_sql::control::Migrator,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let t = zn_testkit::TestDb::new("install_edges", "SELECT 1").await?;
+    let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+    let app = role("ZN_TEST_PG_APP", "zn_app")?;
+    let across = role("ZN_TEST_PG_ACROSS", zn_sql::across::DEFAULT_ACROSS_ROLE)?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    for migration in crate::framework_migrations(&app)?
+        .into_iter()
+        .chain(zn_sql::cascade::tenant_migrations(&app, &across)?)
+    {
+        m.apply(&migration).await?;
+    }
+    m.unlock().await?;
+    let probe = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+    Ok((t, m, probe))
+}
+
+/// Whether a session other than `probe`'s holds the edge key now.
+async fn edge_held(probe: &zn_sql::control::Migrator) -> Result<bool, Box<dyn std::error::Error>> {
+    let free = probe.try_edge_lock().await?;
+    if free {
+        assert!(probe.unlock_edge().await?);
+    }
+    Ok(!free)
+}
+
+fn steps() -> EdgeSteps {
+    EdgeSteps {
+        models: vec!["zt_head".to_owned()],
+        names: vec!["zt_line__head__fk".to_owned()],
+        first: 0,
+        last: 0,
+    }
+}
+
+#[tokio::test]
+async fn the_schema_half_sends_nothing_without_a_trigger_and_four_statements_with_one() -> TestResult
+{
+    let (t, m, probe) = database().await?;
+    // No foreign key into an installed table: nothing read, nothing listed.
+    let plan = zn_schema::Plan {
+        lock_timeout_ms: zn_schema::LOCK_TIMEOUT_MS,
+        steps: vec![],
+        catalog: vec![],
+        warnings: vec![],
+        disabled: vec![],
+    };
+    let installed = crate::release::State::default();
+    let (found, sent) = zn_testkit::measure(edge_steps(&m, &plan, &installed)).await;
+    assert!(found?.is_none());
+    zn_testkit::Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check("a plan without a trigger", sent)?;
+    // A trigger and no live job: the pre-check's listing, then the key's try, the listing again
+    // and the unlock.
+    let mut edges = EdgeHold::new(t.db(), steps(), std::time::Duration::from_secs(1));
+    let (taken, sent) = zn_testkit::measure(async {
+        edges.precheck(&m).await?;
+        edges.take(&m).await?;
+        let between = edge_held(&probe)
+            .await
+            .map_err(|e| crate::InstallError::Record(e.to_string()))?;
+        edges.release(&m).await?;
+        Ok::<_, crate::InstallError>(between)
+    })
+    .await;
+    assert!(taken?, "the key is held between the take and the release");
+    // The probe's own try runs on its connection inside the scope: one more (it fails, so the
+    // probe has nothing to unlock).
+    zn_testkit::Budget {
+        statements: 4 + 1,
+        round_trips: 4 + 1,
+    }
+    .check("a trigger with no live job", sent)?;
+    assert!(!edge_held(&probe).await?, "released");
+    assert_eq!(
+        edges.waits(),
+        super::CascadeWaits::default(),
+        "no wait, no refusal"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_step_that_fails_after_the_take_releases_the_edge_key() -> TestResult {
+    let (t, m, probe) = database().await?;
+    // One expand step adding a foreign key into a table that does not exist: it fails after the
+    // run took the key for it.
+    let fk = fk(OnDelete::Cascade, false);
+    let plan = zn_schema::Plan {
+        lock_timeout_ms: zn_schema::LOCK_TIMEOUT_MS,
+        steps: vec![zn_schema::Step {
+            op: zn_sql::ddl::DdlOp::AddForeignKey(fk),
+            stage: zn_schema::Stage::ForeignKey,
+            phase: zn_schema::Phase::Expand,
+            risk: zn_schema::Risk::R0,
+            subject: "zt:line.head".to_owned(),
+            reason: "a reference".to_owned(),
+        }],
+        catalog: vec![],
+        warnings: vec![],
+        disabled: vec![],
+    };
+    let gate = crate::apply::Gate {
+        allowed: zn_schema::Risk::R3,
+        approved: None,
+        contract: false,
+        downgrade: false,
+        retry: crate::apply::Retry {
+            attempts: 1,
+            ..crate::apply::Retry::DEFAULT
+        },
+        numbers_held: vec![],
+        relax_wait: std::time::Duration::ZERO,
+        #[cfg(feature = "test-clock")]
+        relax_sleep: crate::apply::RelaxSleep::Wall,
+        statement: zn_sql::partition::StatementLimit::default(),
+        cascade_wait: std::time::Duration::from_secs(1),
+    };
+    let mut hold = EdgeHold::new(t.db(), steps(), gate.cascade_wait);
+    let ran = crate::apply::run(&m, &plan, zn_schema::Phase::Expand, &gate, Some(&mut hold)).await;
+    assert!(ran.is_err(), "{ran:?}");
+    assert!(
+        !edge_held(&probe).await?,
+        "the failed step released the key"
+    );
+    // The connection that ran it is alive and still holds nothing: a start is not refused.
+    assert!(m.try_edge_lock().await?);
+    assert!(m.unlock_edge().await?);
+    Ok(())
 }
