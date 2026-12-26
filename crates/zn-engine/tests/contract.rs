@@ -654,3 +654,48 @@ fn the_view_vectors_entries_are_in_the_contract_s_form() {
 fn written<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).unwrap_or_else(|e| panic!("{e}"))
 }
+
+/// `spec/manifest.schema.json` lists exactly the constraint kinds of `manifest::Constraint`, and the
+/// `caller` branch exactly the keys a caller check writes with every optional key set (decisions 2.2).
+#[test]
+fn the_schema_lists_the_rust_constraint_kinds_and_caller_keys() {
+    use zn_engine::filter::Filter;
+    use zn_engine::manifest::Constraint;
+    let schema = read_json(&spec().join("manifest.schema.json"));
+    let branches = schema["$defs"]["constraint"]["oneOf"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let kinds: Vec<String> = branches
+        .iter()
+        .filter_map(|b| b["properties"]["kind"]["const"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(kinds, ["unique", "check", "logic", "caller"]);
+    let filter: Filter = serde_json::from_value(serde_json::json!(
+        ["company", "in", {"$ctx": "companies"}]
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let every = Constraint::Caller {
+        name: "own_company".into(),
+        filter,
+        message: "Pick one of your companies".into(),
+        field: Some("company".into()),
+    };
+    let written = serde_json::to_value(&every).unwrap_or_else(|e| panic!("{e}"));
+    let keys = |v: &Value| -> Vec<String> {
+        let mut k: Vec<String> = v
+            .as_object()
+            .map_or_else(Vec::new, |o| o.keys().cloned().collect());
+        k.sort();
+        k
+    };
+    let caller = branches
+        .iter()
+        .find(|b| b["properties"]["kind"]["const"] == "caller")
+        .unwrap_or_else(|| panic!("the schema has a caller branch"));
+    assert_eq!(keys(&caller["properties"]), keys(&written));
+    assert_eq!(
+        caller["required"],
+        serde_json::json!(["kind", "name", "filter", "message"])
+    );
+}
