@@ -1293,3 +1293,283 @@ fn a_move_into_itself_is_judged_where_the_module_sees_it() {
         key(code::PATCH_TARGET, "putter", "/view_patches/0/ops/0")
     );
 }
+#[test]
+fn a_move_next_to_a_stand_in_lands_beside_it_in_either_order() {
+    let mover = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([{"op": "move", "target": "lines", "to": "quoted_on", "place": "below", "line": 3}]),
+        )
+    };
+    let slim = patcher("slim", &["sales"], &[], &json!([remove("quoted_on")]));
+    let want = "main(customer quoted_on! lines) tabs@1(details(^lines))";
+    assert_eq!(outline(vec![mover("mover"), slim.clone()]), want);
+    assert_eq!(outline(vec![mover("zmover"), slim]), want);
+}
+
+#[test]
+fn a_remove_meets_another_modules_work_on_a_stand_in_or_a_gone_element() {
+    // delivery sets a key, then removes the element itself (or what holds it); slim removes it too.
+    for (ops, target) in [
+        (
+            json!([
+                set("quoted_on", &json!({"label": "Quoted"})),
+                remove("quoted_on")
+            ]),
+            "quoted_on",
+        ),
+        (
+            json!([set("customer", &json!({"label": "Who"})), remove("main")]),
+            "customer",
+        ),
+    ] {
+        let delivery = patcher("delivery", &["sales"], &[], &ops);
+        let slim = |name: &str| patcher(name, &["sales"], &[], &json!([remove(target)]));
+        assert_eq!(
+            only(vec![delivery.clone(), slim("slim")]),
+            key(code::PATCH_CONFLICT, "slim", "/view_patches/0/ops/0")
+        );
+        assert_eq!(
+            only(vec![delivery, slim("aslim")]),
+            key(
+                code::PATCH_TARGET,
+                "delivery",
+                "/view_patches/0/ops/0/target"
+            )
+        );
+    }
+}
+
+#[test]
+fn an_add_next_to_an_element_gone_with_an_unseen_wrapper_lands_beside_the_wrapper() {
+    let wrapper = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([
+            {"op": "wrap", "target": "customer", "with": {"tag": "div", "line": 3, "attributes": {"id": "who"}}, "line": 3},
+            {"op": "swap", "target": "who", "content": [{"tag": "div", "line": 4, "attributes": {"id": "box"}}], "line": 4}]),
+        )
+    };
+    let adder = patcher(
+        "delivery",
+        &["sales"],
+        &["delivery_address"],
+        &json!([add("customer", "below", &[field("delivery_address", 3)])]),
+    );
+    let want = "main(who!(box) delivery_address quoted_on) tabs@1(details(lines))";
+    assert_eq!(outline(vec![wrapper("wrapper"), adder.clone()]), want);
+    assert_eq!(outline(vec![wrapper("awrapper"), adder]), want);
+}
+
+#[test]
+fn two_moves_that_would_make_a_cycle_are_refused_in_either_order() {
+    let inner = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([{"op": "move", "target": "details", "to": "quoted_on", "place": "start", "line": 3}]),
+        )
+    };
+    let outer = patcher(
+        "putter",
+        &["sales"],
+        &[],
+        &json!([{"op": "move", "target": "main", "to": "details", "place": "end", "line": 3}]),
+    );
+    assert_eq!(
+        only(vec![inner("amover"), outer.clone()]),
+        key(code::PATCH_TARGET, "putter", "/view_patches/0/ops/0")
+    );
+    assert_eq!(
+        only(vec![inner("zmover"), outer]),
+        key(code::PATCH_TARGET, "zmover", "/view_patches/0/ops/0")
+    );
+}
+
+// ── the order of independent modules never matters ──
+
+/// A xorshift generator: the cases are the same on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        usize::try_from(self.next() % u64::try_from(n).unwrap_or(1)).unwrap_or(0)
+    }
+
+    fn pick<'a>(&mut self, items: &'a [String]) -> &'a str {
+        items
+            .get(self.below(items.len()))
+            .map_or("", String::as_str)
+    }
+}
+
+/// Up to four random ops of module `m` over the base ids and the ids `m` added itself.
+fn random_ops(rng: &mut Rng, m: &str, base: &[String]) -> Vec<Json> {
+    let mut ids: Vec<String> = base.to_vec();
+    let places = ["above", "below", "start", "end"];
+    let div = |id: &str| json!({"tag": "div", "line": 3, "attributes": {"id": id}});
+    (0..=rng.below(4))
+        .map(|i| {
+            let target = rng.pick(&ids).to_owned();
+            let place = places[rng.below(places.len())];
+            match rng.below(6) {
+                0 => {
+                    let id = format!("{m}x{i}");
+                    let op = json!({"op": "add", "target": target, "place": place, "content": [div(&id)], "line": 3});
+                    ids.push(id);
+                    op
+                }
+                1 => json!({"op": "remove", "target": target, "line": 3}),
+                2 => {
+                    let id = format!("{m}s{i}");
+                    let op = json!({"op": "swap", "target": target, "content": [div(&id)], "line": 3});
+                    ids.push(id);
+                    op
+                }
+                3 => {
+                    let value = if rng.below(2) == 0 { "one" } else { "two" };
+                    json!({"op": "set", "target": target, "attributes": {"title": value}, "line": 3})
+                }
+                4 => {
+                    let to = rng.pick(&ids).to_owned();
+                    json!({"op": "move", "target": target, "to": to, "place": place, "line": 3})
+                }
+                _ => {
+                    let id = format!("{m}w{i}");
+                    let op = json!({"op": "wrap", "target": target, "with": div(&id), "line": 3});
+                    ids.push(id);
+                    op
+                }
+            }
+        })
+        .collect()
+}
+
+/// What must not depend on the order: every live element's id, its attributes and its parent's id,
+/// and the order of the base elements no op moved within each parent.
+fn shape(merged: &zn_engine::views::merge::Merged, moved: &[String]) -> Vec<String> {
+    use zn_engine::views::merge::{Kind, State};
+    let mut out = Vec::new();
+    let mut todo = vec![(merged.root(), "root".to_owned())];
+    while let Some((ix, parent)) = todo.pop() {
+        let mut base_order = Vec::new();
+        for &c in merged.children(ix) {
+            let Some(node) = merged.node(c) else { continue };
+            let Kind::Element(e) = &node.kind else {
+                continue;
+            };
+            let id = e.id.clone().unwrap_or_default();
+            if e.state == State::Live {
+                let attributes: Vec<String> = e
+                    .attributes
+                    .iter()
+                    .map(|(k, w)| format!("{k}={}", w.value))
+                    .collect();
+                out.push(format!("{id} in {parent} [{}]", attributes.join(" ")));
+                if node.origin == 0 && !moved.contains(&id) {
+                    base_order.push(id.clone());
+                }
+            }
+            todo.push((c, id));
+        }
+        if !base_order.is_empty() {
+            out.push(format!("order in {parent}: {}", base_order.join(" ")));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn independent_modules_give_one_tree_or_one_refusal_in_either_order() {
+    use zn_engine::manifest::{Node, ViewPatch};
+    use zn_engine::view_components::Components;
+    use zn_engine::views::merge::{Base, Context, Patch, merge};
+
+    let base_ids: Vec<String> = (0..4)
+        .flat_map(|g| {
+            std::iter::once(format!("g{g}")).chain((0..3).map(move |e| format!("e{g}{e}")))
+        })
+        .collect();
+    let template: Vec<Node> = serde_json::from_value(json!((0..4)
+        .map(|g| json!({"tag": "div", "line": 3, "attributes": {"id": format!("g{g}")},
+            "children": (0..3).map(|e| json!({"tag": "div", "line": 4, "attributes": {"id": format!("e{g}{e}")}})).collect::<Vec<_>>()}))
+        .collect::<Vec<_>>()))
+    .unwrap_or_else(|e| panic!("the base template: {e}"));
+    let builds_on = |m: &str, o: &str| m == o || o == "base";
+    let ctx = Context {
+        components: Components::framework_once(),
+        builds_on: &builds_on,
+        policy: None,
+    };
+    let base = Base {
+        module: "base",
+        pointer: "/views/0",
+        template: &template,
+    };
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let (mut same, mut refused) = (0, 0);
+    for case in 0..5_000 {
+        let ops: Vec<Vec<Json>> = ["pa", "pb"]
+            .iter()
+            .map(|m| random_ops(&mut rng, m, &base_ids))
+            .collect();
+        let declared: Vec<ViewPatch> = ["pa", "pb"]
+            .iter()
+            .zip(&ops)
+            .map(|(m, ops)| {
+                serde_json::from_value(json!({"id": format!("{m}:order_form_{m}"), "view": "base:order_form", "line": 2, "ops": ops}))
+                    .unwrap_or_else(|e| panic!("a patch: {e}"))
+            })
+            .collect();
+        let moved: Vec<String> = ops
+            .iter()
+            .flatten()
+            .filter(|o| o["op"] == "move")
+            .filter_map(|o| o["target"].as_str().map(str::to_owned))
+            .collect();
+        let patch = |i: usize| Patch {
+            module: ["pa", "pb"][i],
+            pointer: ["/view_patches/0", "/view_patches/0"][i],
+            declared: &declared[i],
+        };
+        let ab = merge(base, &[patch(0), patch(1)], &ctx);
+        let ba = merge(base, &[patch(1), patch(0)], &ctx);
+        let errors = |m: &zn_engine::views::merge::Merged| m.findings.iter().any(Finding::is_error);
+        let (e1, e2) = (errors(&ab), errors(&ba));
+        let context = || {
+            format!(
+                "case {case}: ops {}\nab {} {:#?}\nba {} {:#?}",
+                json!(ops),
+                ab.outline(),
+                ab.findings,
+                ba.outline(),
+                ba.findings
+            )
+        };
+        assert_eq!(e1, e2, "{}", context());
+        if e1 {
+            refused += 1;
+        } else {
+            assert_eq!(shape(&ab, &moved), shape(&ba, &moved), "{}", context());
+            same += 1;
+        }
+    }
+    // Both outcomes are exercised, so neither half of the property is vacuous.
+    assert!(
+        same > 500 && refused > 500,
+        "{same} the same, {refused} refused"
+    );
+}

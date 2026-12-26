@@ -102,6 +102,11 @@ pub struct El {
     keys: HashMap<String, Vec<KeyMark>>,
     moves: Vec<Move>,
     wrap: Option<OpRef>,
+    /// Every swap of it, kept when a later remove of the same module replaces the state.
+    swaps: Vec<OpRef>,
+    /// The children a remove or swap took out, kept for the conflict rule: work another module
+    /// did there counts in either order.
+    dropped: Vec<usize>,
 }
 
 /// What a node is.
@@ -169,6 +174,8 @@ struct Gone {
     holder: String,
     /// When the gone element was itself a removed stand-in: who removed it.
     removed_by: Option<OpRef>,
+    /// The gone element's node, its subtree as it was when it went.
+    node: usize,
 }
 
 /// One step of a target: `id` or `tag:id`.
@@ -529,7 +536,12 @@ impl Merger<'_, '_> {
             self.mark_broken(op);
             return None;
         }
-        let Some(&ix) = self.out.live.get(last.id) else {
+        let Some(&ix) = self
+            .out
+            .live
+            .get(last.id)
+            .or_else(|| self.beside_gone(m, op, last.id, key))
+        else {
             self.missing(at, m, op, last.id, key);
             return None;
         };
@@ -575,6 +587,12 @@ impl Merger<'_, '_> {
         let removing = op.op == OpKind::Remove && key == "target";
         if let Some(g) = self.gone.get(id) {
             if removing {
+                // Nothing to do, unless the gone element holds another module's work, which this
+                // remove would refuse in the other order (its target still there).
+                let node = g.node;
+                if let Some(why) = self.conflict(m, node) {
+                    self.conflict_finding(at, m, node, &why);
+                }
                 return;
             }
             let message = format!(
@@ -647,10 +665,20 @@ impl Merger<'_, '_> {
             self.mark_broken(op);
             return false;
         }
-        let next_to = matches!(op.place, Some(Place::Above | Place::Below)) && key == "target";
+        // Content or a moved element lands beside a stand-in (it renders nothing): the same in
+        // either order, since a remove or swap never looks beside its target.
+        let next_to = matches!(op.place, Some(Place::Above | Place::Below))
+            && matches!((op.op, key), (OpKind::Add, "target") | (OpKind::Move, "to"));
         match state {
             State::Live => {}
-            State::Removed(_) if removing => return false,
+            State::Removed(_) if removing => {
+                // Both want it gone, unless another module's work on the stand-in (a key it set
+                // before its own remove) would be dropped in one order and refused in the other.
+                if let Some(why) = self.conflict(m, ix) {
+                    self.conflict_finding(at, m, ix, &why);
+                }
+                return false;
+            }
             State::Swapped(by) if removing => {
                 if !self.sees(m, by.patch + 1) {
                     let message = format!(
@@ -673,7 +701,7 @@ impl Merger<'_, '_> {
                     return false;
                 }
             }
-            State::Removed(_) | State::Swapped(_) if op.op == OpKind::Add && next_to => {}
+            State::Removed(_) | State::Swapped(_) if next_to => {}
             State::Removed(by) | State::Swapped(by) => {
                 let message = format!(
                     "{:?} was {} by {}'s patch {}",
@@ -741,6 +769,7 @@ impl Merger<'_, '_> {
         self.go(t, at);
         if let Some(el) = self.el_mut(t) {
             el.state = State::Swapped(at);
+            el.swaps.push(at);
         }
         self.insert_added(content, t, 0, &pointer, at);
         Flow::Go
@@ -876,7 +905,10 @@ impl Merger<'_, '_> {
         };
         let module = self.module_name(m);
         let id = self.el(e).and_then(|x| x.id.clone()).unwrap_or_default();
-        if dest == e || self.ancestors(m, dest).contains(&e) {
+        // Inside itself as M sees it, or where M means it inside itself in the tree as built: the
+        // other order would make a cycle of the same two moves.
+        let below = self.descendants(e);
+        if dest == e || self.ancestors(m, dest).contains(&e) || below.contains(&self.pos(m, dest)) {
             self.refuse_into_itself(at, &module, &id);
             return Flow::Go;
         }
@@ -905,7 +937,7 @@ impl Merger<'_, '_> {
         let Some((parent, index)) = self.place(at, m, op, dest, place, "to") else {
             return Flow::Go;
         };
-        if parent == e || self.descendants(e).contains(&parent) {
+        if parent == e || below.contains(&parent) {
             self.refuse_into_itself(at, &module, &id);
             return Flow::Go;
         }
@@ -1193,6 +1225,10 @@ impl Merger<'_, '_> {
                     if let Some(op) = e.wrap.filter(|&op| unseen(op)) {
                         return Some((op.patch + 1, format!("wrapped {id:?}"), op));
                     }
+                    if let Some(&op) = e.swaps.iter().find(|&&op| unseen(op)) {
+                        return Some((op.patch + 1, format!("swapped {id:?}"), op));
+                    }
+                    todo.extend(e.dropped.iter().rev().copied());
                 }
             }
             todo.extend(n.children.iter().rev().copied());
@@ -1560,13 +1596,19 @@ impl Merger<'_, '_> {
                         op: at,
                         holder: holder.clone(),
                         removed_by,
+                        node: d,
                     },
                 );
             }
         }
         self.count -= below.len();
-        if let Some(n) = self.out.nodes.get_mut(t) {
-            n.children.clear();
+        let dropped = self
+            .out
+            .nodes
+            .get_mut(t)
+            .map_or_else(Vec::new, |n| std::mem::take(&mut n.children));
+        if let Some(el) = self.el_mut(t) {
+            el.dropped.extend(dropped);
         }
     }
 
@@ -1968,6 +2010,20 @@ impl Merger<'_, '_> {
         );
     }
 
+    /// A gone element an `above` or `below` may still be placed next to: one that went inside a
+    /// wrapper of a module M does not build on, which M sees through (4.4 part 6), so for M it is
+    /// where the wrapper's stand-in is.
+    fn beside_gone(&self, m: usize, op: &Op, id: &str, key: &str) -> Option<&usize> {
+        let next_to = matches!(op.place, Some(Place::Above | Place::Below))
+            && matches!((op.op, key), (OpKind::Add, "target") | (OpKind::Move, "to"));
+        if !next_to {
+            return None;
+        }
+        let g = self.gone.get(id)?;
+        let anchor = self.anchor(m, g.node);
+        (anchor != g.node && self.detached(anchor).is_none()).then_some(&g.node)
+    }
+
     /// A move whose element would land inside itself (`ZN-E536`).
     fn refuse_into_itself(&mut self, at: OpRef, module: &str, id: &str) {
         let message = format!("moves {id:?} into itself");
@@ -2046,6 +2102,8 @@ fn el_of(e: &Element) -> El {
         keys: HashMap::new(),
         moves: Vec::new(),
         wrap: None,
+        swaps: Vec::new(),
+        dropped: Vec::new(),
     }
 }
 

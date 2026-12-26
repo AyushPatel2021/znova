@@ -8059,7 +8059,18 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    `set` wrote by the setter's module, any other by the node's origin), with a `children` or `ref_many` field's
    target as the scope inside it. `zn check` points a template or patch pointer at `views/<name>.vue`, at the deepest
    `line` the manifest records along the pointer, then at the attribute's own line when it follows within a few
-   lines (`zn-cli` `check/locate.rs`).
+   lines (`zn-cli` `check/locate.rs`). The property test of part 6 (random pairs of modules over one tree, both
+   orders, 5,000 cases a run and 80,000 over four seeds while building) settled what part 6 left open, each pair also
+   a named test: every writer of a key is kept, so a module's own later write never hides an unseen writer's
+   value; the perspective sees through an unseen wrapper to its slot when that wrapper was moved; a move lands
+   inside itself when it would as the module sees the tree, or where it means the place in the tree as built (the
+   other order would make a cycle of the two moves); an `above` or `below` whose anchor, as the module sees it,
+   lies inside what another module removed or swapped since is `ZN-E536` (its mirror is `ZN-E537`); a remove of a
+   removed stand-in or of a gone id is refused (`ZN-E537`) when what it removes still holds an unseen module's
+   work, a swap or a key it set included, since the other order refuses that module's op on the stand-in; an
+   `above` or `below` next to an element that went inside an unseen wrapper lands beside that wrapper's stand-in;
+   and a `move` `above` or `below` a stand-in lands beside it as an add does, the same in either order, while
+   `start`, `end` or `index` into a stand-in and a move to a gone id stay `ZN-E536`.
 3. **TypeScript half**: `view-parse.ts` (full content, directive parts and expressions, the shorthand's expression,
    the compiler's white space), `view-tree.ts` (nodes, per-file bounds, policy, grammars, one form per key, static
    URLs, explicit ids), `view-patch.ts`, `view-files.ts` (`ZN-M053` lifted; patches counted apart from `MAX_VIEWS`),
