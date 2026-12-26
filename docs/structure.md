@@ -1758,7 +1758,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   one-visit `Worker::pass`, decisions 2.3 "Admission") and zn-server's `test-clock` (the write allowances'
   hand-moved clock) only in dev-dependencies
   or through zn-testkit, never
-  in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency), and connection
+  in the root `[workspace.dependencies]`, and zn-testkit only ever a dev-dependency; a feature of any workspace
+  crate whose `[features]` list turns one on, through a dependency key (renamed, inherited or `?/`) or one of its
+  own features, to a fixed point, is test-only too, and no crate's `default` turns one on: #675,
+  `forwarded_test_only`), and connection
   limits (outside tests, `src/` of every crate but zn-testkit: no path to `DbConfig::new`,
   `Control::connect` or `Admin::connect`, called or not, raw (`r#new`), qualified (`<DbConfig>::`,
   with a path prefix or `as Trait`) or through an alias (`as`, `type`, generic `type`) declared in any
