@@ -10,8 +10,8 @@ import { viewCaps, viewOf } from "../src/view-files.ts";
 import { MAX_VIEW_DEPTH, MAX_VIEW_NODES } from "../src/view-limits.ts";
 import { type ViewElement, parseView } from "../src/view-parse.ts";
 // STAND-IN import, from view-limits.ts and manifest.ts when the views contract (#710 PR 1) lands.
-import { MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, type ViewNodeJson } from "../src/view-standin.ts";
-import { treeOf } from "../src/view-tree.ts";
+import { MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, POLICY, type ViewNodeJson } from "../src/view-standin.ts";
+import { grammar, treeOf } from "../src/view-tree.ts";
 import { withScratch, writeModule } from "./helpers.ts";
 
 /** A view file of `crm:lead` whose root holds `body` (from line 3). */
@@ -165,4 +165,11 @@ test("a value, an expression and an interpolation of MAX_VIEW_ATTR_BYTES bytes p
     assert.ok(message.startsWith("ZN-E519: views/lead_form.vue:3:"), message);
     assert.match(message, why);
   }
+});
+
+test("a name grammar refuses a name over MAX_VIEW_ATTR_BYTES before its pattern runs, as zn check's matcher does", () => {
+  const tag = grammar(POLICY.grammars.tag);
+  assert.equal(tag.test("a".repeat(MAX_VIEW_ATTR_BYTES)), true);
+  assert.equal(tag.test("a".repeat(MAX_VIEW_ATTR_BYTES + 1)), false);
+  assert.equal(grammar(POLICY.grammars.id).test(`a${"b".repeat(MAX_VIEW_ATTR_BYTES)}`), false);
 });

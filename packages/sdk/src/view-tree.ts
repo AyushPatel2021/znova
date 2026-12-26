@@ -270,7 +270,16 @@ function trimControls(value: string): string {
   return value.slice(from, to);
 }
 
-/** A name grammar of the policy as a regular expression matching a whole name (decisions 4.4 part 5). */
-export function grammar(source: string): RegExp {
-  return new RegExp(`^(?:${source})$`);
+/** A name grammar's matcher: whether a name is one of its names. */
+export interface Grammar {
+  test(name: string): boolean;
+}
+
+/**
+ * A name grammar of the policy as a matcher of whole names (decisions 4.4 part 5): a name over
+ * {@link MAX_VIEW_ATTR_BYTES} bytes of UTF-8 is refused before the pattern runs, the bound zn check's matcher applies.
+ */
+export function grammar(source: string): Grammar {
+  const whole = new RegExp(`^(?:${source})$`);
+  return { test: (name) => name.length <= MAX_VIEW_ATTR_BYTES && utf8Bytes(name) <= MAX_VIEW_ATTR_BYTES && whole.test(name) };
 }
