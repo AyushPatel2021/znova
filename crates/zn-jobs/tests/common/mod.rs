@@ -371,6 +371,8 @@ pub struct Listing {
     db: Db,
     pub held: std::sync::atomic::AtomicBool,
     pub listings: AtomicUsize,
+    /// Every tenant suspended on a fresh view (`Admit::Suspended`, #753), over `held`.
+    pub suspend: std::sync::atomic::AtomicBool,
 }
 
 impl Listing {
@@ -379,6 +381,7 @@ impl Listing {
             db: db.clone(),
             held: std::sync::atomic::AtomicBool::new(held),
             listings: AtomicUsize::new(0),
+            suspend: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -390,7 +393,9 @@ impl zn_jobs::Due for Listing {
         limit: u32,
     ) -> std::result::Result<zn_jobs::DuePage, zn_sql::DbError> {
         self.listings.fetch_add(1, Ordering::SeqCst);
-        let admit = if self.held.load(Ordering::SeqCst) {
+        let admit = if self.suspend.load(Ordering::SeqCst) {
+            zn_jobs::Admit::Suspended
+        } else if self.held.load(Ordering::SeqCst) {
             zn_jobs::Admit::FrameworkOnly
         } else {
             zn_jobs::Admit::All

@@ -851,6 +851,12 @@ async fn listen<S: PrincipalSource>(
     warm_until: std::time::Instant,
 ) -> Result<(), StartError> {
     let auth = auth.map_err(StartError::Auth)?;
+    // The unpark side of parked jobs (#753), checked before anything is served.
+    let unparker = worker
+        .as_ref()
+        .map(|w| zn_jobs::Unparker::new(w.clone(), config.jobs_unpark))
+        .transpose()
+        .map_err(|e| StartError::Jobs(e.to_string()))?;
     breached_list(&auth, warm_until).await;
     state.set_passwords(std::sync::Arc::new(auth.clone()));
     let router = app_with(
@@ -924,6 +930,8 @@ async fn listen<S: PrincipalSource>(
         .as_ref()
         .map(|w| jobs::watch_depth(w.clone(), m.depth_every, m.depth_cap, deadline));
     let files = state.files_arc();
+    // A suspended tenant's parked jobs made due again after each read of the suspended tenants.
+    let unparking = unparker.map(|u| jobs::unpark(jobs::Unparking::new(u, &state), state.clone()));
     let worker = worker.map(|w| jobs::spawn(w, state, stopping));
     listener
         .serve(router, async move {
@@ -946,6 +954,9 @@ async fn listen<S: PrincipalSource>(
     }
     if let Some(depth) = depth {
         depth.abort();
+    }
+    if let Some(unparking) = unparking {
+        unparking.abort();
     }
     if let Some(operator) = operator {
         operator.abort();

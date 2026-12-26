@@ -1337,7 +1337,19 @@ ZN_JOBS_RELIST_MAX 10 (0..1000; extra due
 listings per poll after a full page of
 skipped tenants, up to one wrap of the
 walk; 0: none; ZN-J721, decisions 2.3
-"Leases");
+"Leases"),
+ZN_JOBS_UNPARK_PAGES 100 (1..10000; unpark
+statements one round sends, after each read
+of the suspended tenants, for tenants no
+longer suspended, a ZN_JOBS_BURY_PAGE of
+parked jobs each; the rest wait for the
+next round; ZN-J747), ZN_JOBS_UNPARK_PASS_S
+60 (1..86400; seconds between two full
+passes over the tenants holding parked
+jobs, the first on the first round; a
+reactivation no round saw is caught within
+one pass; ZN-J748; decisions 2.3 "Parked
+jobs of a suspended tenant");
 the framework sweep, decisions 2.3 "The
 session sweep": ZN_JOBS_KEEP_DONE_H 168
 (24..8760; hours a done job is kept),

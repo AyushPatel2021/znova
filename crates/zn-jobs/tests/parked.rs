@@ -1,0 +1,508 @@
+//! A suspended tenant's jobs parked and made due again (#753, docs/decisions.md 2.3 "Parked jobs of
+//! a suspended tenant"), against Postgres as `zn_app`:
+//!
+//! 1. a lease under `Admit::Suspended` parks the tenant's ready jobs and its run-out running jobs
+//!    with attempts left, a page of each per lease, of the kinds the worker knows and does not
+//!    lease; upkeep runs, last attempts are buried, unknown kinds wait for their burial; once every
+//!    job is parked the due listing no longer returns the tenant, and the other tenants' counts are
+//!    unchanged; no other admission parks anything, and the lease's statements stay the same;
+//! 2. a parked job keeps its key (an enqueue of the same key adds nothing), the sweep keeps it, a
+//!    running one gets `run_at` now and the unpark keeps it;
+//! 3. a visit that parked is no barren visit: the loop visits again until the tenant leaves the
+//!    listing;
+//! 4. the unparker: an edge round unparks a page per statement with no listing and bounded per
+//!    round, a tenant leaves the pending set on the page that made nothing ready, the full pass runs
+//!    on the first round and then every pass, a new unparker (a restart) finishes through its first
+//!    pass, a tenant parked again after its unpark is caught by the next pass, the gauge counts every
+//!    listed tenant, and a round with nothing to do sends nothing.
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::{Act, Listing, Recorder, T1, T2, across, database, nothing, quick, row, sample};
+use zn_jobs::{Admit, Handlers, NewJob, Outcome, RunAs, UnparkConfig, Unparker, Worker, enqueue};
+use zn_sql::admin::Admin;
+use zn_sql::ddl::AppRole;
+use zn_sql::query::TenantId;
+use zn_sql::{Db, Ident};
+use zn_testkit::{Budget, TestDb, measure};
+
+const MODULE: &str = "test:work";
+const UPKEEP: &str = "zn.test.upkeep";
+
+fn job(kind: &str) -> NewJob {
+    NewJob::new(kind, nothing(), RunAs::Role("test:worker".into()))
+}
+
+async fn add(db: &Db, tenant: TenantId, job: &NewJob) -> common::Result<Option<i64>> {
+    let tx = db.begin(tenant).await?;
+    let id = enqueue(&tx, job).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// `n` ready module jobs of `tenant`, due `ago` in the past, in one statement.
+async fn ready(owner: &Admin, tenant: TenantId, n: u32, ago: &str) -> common::Result {
+    owner
+        .script(&format!(
+            "INSERT INTO zn_job (tenant_id, kind, payload, run_as_role, max_attempts, run_at) \
+             SELECT {}, '{MODULE}', '{{}}', 'test:worker', 5, now() - interval '{ago}' \
+             FROM generate_series(1, {n})",
+            tenant.0
+        ))
+        .await?;
+    Ok(())
+}
+
+/// Fails with `what` unless `condition` (SQL, read as the owner) holds.
+async fn holds(owner: &Admin, condition: &str, what: &str) -> common::Result {
+    owner
+        .script(&format!(
+            "DO $$ BEGIN IF NOT ({condition}) THEN RAISE EXCEPTION 'not so'; END IF; END $$"
+        ))
+        .await
+        .map_err(|e| format!("{what}: {e}").into())
+}
+
+/// The number of `tenant`'s jobs in `state`, as SQL.
+fn count(tenant: TenantId, state: &str) -> String {
+    format!(
+        "(SELECT count(*) FROM zn_job WHERE tenant_id = {} AND state = '{state}')",
+        tenant.0
+    )
+}
+
+/// The worker: a module kind and an upkeep kind, burial page `page`.
+fn worker(t: &TestDb, page: u32) -> common::Result<Worker> {
+    let handlers = Handlers::new()
+        .with(MODULE, Recorder::new(Act::Succeed))
+        .with(UPKEEP, Recorder::new(Act::Succeed));
+    let mut config = quick();
+    config.bury_page = page;
+    Ok(Worker::new(t.db().clone(), handlers, vec![], config)?)
+}
+
+/// The due listing and the parked tenants' listing, as the server's migrator applies them.
+async fn listings(t: &TestDb) -> common::Result {
+    across(t).await?;
+    let app = AppRole::new(Ident::new("zn_app")?)?;
+    let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+    let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    for migration in zn_sql::across::parked_migrations(&app, &across)? {
+        m.apply(&migration).await?;
+    }
+    m.unlock().await?;
+    Ok(())
+}
+
+/// The tenants the due listing returns now, with their counts.
+async fn listed(db: &Db) -> common::Result<Vec<(i64, u32)>> {
+    let due = db
+        .due_tenants(
+            zn_jobs::Resume::default(),
+            zn_sql::across::MAX_DUE_LIMIT,
+            zn_sql::across::MAX_DUE_SCAN,
+        )
+        .await?;
+    Ok(due.tenants.iter().map(|d| (d.tenant.0, d.ready)).collect())
+}
+
+// ── 1. parking in the lease ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suspend_parks_then_listing_skips() -> common::Result {
+    let t = database().await?;
+    listings(&t).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let worker = worker(&t, 1000)?;
+    ready(&owner, T1, 2500, "1 minute").await?;
+    // Two running jobs whose lease ran out with attempts left, one on its last attempt.
+    owner
+        .script(&format!(
+            "INSERT INTO zn_job (tenant_id, kind, payload, run_as_role, max_attempts, attempts, \
+             state, lease_until, lease_token, run_at) \
+             SELECT {t}, '{MODULE}', '{{}}', 'test:worker', 5, 2, 'running', \
+             now() - interval '1 minute', 'gone', now() - interval '2 hours' FROM generate_series(1, 2); \
+             INSERT INTO zn_job (tenant_id, kind, payload, run_as_role, max_attempts, attempts, \
+             state, lease_until, lease_token) VALUES ({t}, '{MODULE}', '{{}}', 'test:worker', 5, 5, \
+             'running', now() - interval '1 minute', 'gone')",
+            t = T1.0
+        ))
+        .await?;
+    // Another tenant with work of its own, never touched.
+    ready(&owner, T2, 3, "1 minute").await?;
+    assert_eq!(listed(t.db()).await?, [(T1.0, 1000), (T2.0, 3)]);
+
+    // A page of each per lease: 1,000 ready and both running, then 1,000, then the last 500.
+    let first = worker.pass_admitted(T1, Admit::Suspended).await?;
+    assert_eq!((first.parked, first.expired), (1002, 1), "{first:?}");
+    assert!(first.outcomes.is_empty());
+    assert_eq!(
+        worker.pass_admitted(T1, Admit::Suspended).await?.parked,
+        1000
+    );
+    assert_eq!(
+        worker.pass_admitted(T1, Admit::Suspended).await?.parked,
+        500
+    );
+    assert_eq!(worker.pass_admitted(T1, Admit::Suspended).await?.parked, 0);
+    holds(
+        &owner,
+        &format!("{} = 2502", count(T1, "parked")),
+        "all parked",
+    )
+    .await?;
+    holds(
+        &owner,
+        &format!("{} = 1", count(T1, "dead")),
+        "the last attempt buried",
+    )
+    .await?;
+    holds(
+        &owner,
+        &format!("{} + {} = 0", count(T1, "ready"), count(T1, "running")),
+        "nothing left due",
+    )
+    .await?;
+    // A parked job keeps its attempts and loses its lease.
+    holds(
+        &owner,
+        &format!(
+            "(SELECT count(*) FROM zn_job WHERE tenant_id = {} AND state = 'parked' AND attempts = 2 \
+             AND lease_until IS NULL AND lease_token IS NULL) = 2",
+            T1.0
+        ),
+        "the running ones keep their attempts",
+    )
+    .await?;
+    assert_eq!(listed(t.db()).await?, [(T2.0, 3)], "out of the listing");
+    assert!(
+        (sample(&worker, "zn_jobs_parked_total") - 2502.0).abs() < 0.5,
+        "the counter"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upkeep_not_parked_still_runs_and_unknown_kinds_are_left_to_their_burial() -> common::Result
+{
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let worker = worker(&t, 1000)?;
+    let upkeep = add(
+        t.db(),
+        T1,
+        &NewJob::new(UPKEEP, nothing(), RunAs::Framework),
+    )
+    .await?
+    .ok_or("key")?;
+    let module = add(t.db(), T1, &job(MODULE)).await?.ok_or("key")?;
+    let unknown = add(t.db(), T1, &job("gone:kind")).await?.ok_or("key")?;
+    let pass = worker.pass_admitted(T1, Admit::Suspended).await?;
+    assert_eq!(pass.outcomes, [(upkeep, Outcome::Done)]);
+    assert_eq!(pass.parked, 1);
+    assert_eq!(row(t.db(), T1, module).await?.0, "parked");
+    assert_eq!(
+        row(t.db(), T1, unknown).await?.0,
+        "ready",
+        "not one the worker knows"
+    );
+    holds(
+        &owner,
+        &format!("{} = 1", count(T1, "parked")),
+        "one parked",
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_other_admission_parks_and_the_lease_sends_the_same_statements() -> common::Result {
+    let t = database().await?;
+    let worker = worker(&t, 1000)?;
+    let module = add(t.db(), T1, &job(MODULE)).await?.ok_or("key")?;
+    // Warm the statement caches.
+    worker.pass_admitted(T2, Admit::FrameworkOnly).await?;
+    worker.pass_admitted(T2, Admit::Suspended).await?;
+    // Held, or any refusal on a stale view: framework work only, nothing parked.
+    let (only, plain) = measure(worker.pass_admitted(T1, Admit::FrameworkOnly)).await;
+    assert_eq!(only?.parked, 0);
+    assert_eq!(row(t.db(), T1, module).await?.0, "ready");
+    let (parking, parked) = measure(worker.pass_admitted(T1, Admit::Suspended)).await;
+    assert_eq!(parking?.parked, 1);
+    // The park rides in the lease: the same statements and round trips.
+    let same = Budget {
+        statements: plain.statements,
+        round_trips: plain.round_trips,
+    };
+    same.check("a lease that parks", parked)?;
+    // Admitted again (after an unpark), it runs.
+    let n = worker.unpark_page(T1).await?;
+    assert_eq!(n, 1);
+    assert_eq!(worker.pass(T1).await?.outcomes, [(module, Outcome::Done)]);
+    Ok(())
+}
+
+// ── 2. what a parked job keeps ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parked_row_keeps_key_and_the_sweep_keeps_it() -> common::Result {
+    let t = database().await?;
+    let worker = worker(&t, 1000)?;
+    let keyed = job(MODULE).key("once");
+    let id = add(t.db(), T1, &keyed).await?.ok_or("key")?;
+    assert_eq!(worker.pass_admitted(T1, Admit::Suspended).await?.parked, 1);
+    assert_eq!(
+        add(t.db(), T1, &keyed).await?,
+        None,
+        "the key is still taken"
+    );
+    // A sweep with no keep period at all leaves it.
+    let tx = t.db().begin(T1).await?;
+    let sweep = zn_jobs::SweepConfig {
+        keep_done: zn_jobs::MIN_KEEP,
+        keep_dead: zn_jobs::MIN_KEEP,
+        ..zn_jobs::SweepConfig::default()
+    };
+    zn_jobs::purge_page(&tx, &sweep).await?;
+    tx.commit().await?;
+    assert_eq!(row(t.db(), T1, id).await?, ("parked".into(), 0, None));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parked_running_row_run_at_set_at_park_and_unpark_keeps_it() -> common::Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let worker = worker(&t, 1000)?;
+    let id = add(t.db(), T1, &job(MODULE)).await?.ok_or("key")?;
+    let later = add(t.db(), T1, &job(MODULE)).await?.ok_or("key")?;
+    owner
+        .script(&format!(
+            "UPDATE zn_job SET state = 'running', attempts = 1, lease_token = 'gone', \
+             lease_until = now() - interval '1 minute', run_at = now() - interval '3 hours' \
+             WHERE id = {id}; \
+             UPDATE zn_job SET run_at = now() + interval '1 hour' WHERE id = {later}"
+        ))
+        .await?;
+    assert_eq!(worker.pass_admitted(T1, Admit::Suspended).await?.parked, 2);
+    let at = |id: i64, cond: &str| format!("(SELECT run_at {cond} FROM zn_job WHERE id = {id})");
+    holds(
+        &owner,
+        &at(id, "> now() - interval '1 minute'"),
+        "the running one runs now",
+    )
+    .await?;
+    holds(
+        &owner,
+        &at(later, "> now() + interval '50 minutes'"),
+        "a ready one keeps run_at",
+    )
+    .await?;
+    assert_eq!(worker.unpark_page(T1).await?, 2);
+    assert_eq!(
+        worker.unpark_page(T1).await?,
+        0,
+        "a second unpark changes nothing"
+    );
+    holds(
+        &owner,
+        &at(id, "> now() - interval '1 minute'"),
+        "kept by the unpark",
+    )
+    .await?;
+    holds(
+        &owner,
+        &at(later, "> now() + interval '50 minutes'"),
+        "kept too",
+    )
+    .await?;
+    assert_eq!(row(t.db(), T1, id).await?, ("ready".into(), 1, None));
+    Ok(())
+}
+
+// ── 3. a visit that parked is work ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_visit_that_parked_is_visited_again_until_the_tenant_leaves_the_listing() -> common::Result
+{
+    let t = database().await?;
+    listings(&t).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let worker = worker(&t, 10)?;
+    ready(&owner, T1, 35, "1 minute").await?;
+    let listing = Listing::new(t.db(), false);
+    listing
+        .suspend
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    common::serve_while(&worker, &listing, async {
+        for _ in 0..2000 {
+            if sample(&worker, "zn_jobs_parked_total") >= 35.0 {
+                return Ok(());
+            }
+            worker.wake();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Err("never parked every job".into())
+    })
+    .await?;
+    assert!(
+        sample(&worker, "zn_jobs_visits_skipped_total") < 0.5,
+        "no visit that parked is barren"
+    );
+    assert_eq!(listed(t.db()).await?, []);
+    Ok(())
+}
+
+// ── 4. the unparker ──
+
+/// `n` parked jobs of `tenant`.
+async fn parked(owner: &Admin, tenant: TenantId, n: u32) -> common::Result {
+    owner
+        .script(&format!(
+            "INSERT INTO zn_job (tenant_id, kind, payload, run_as_role, max_attempts, state) \
+             SELECT {}, '{MODULE}', '{{}}', 'test:worker', 5, 'parked' FROM generate_series(1, {n})",
+            tenant.0
+        ))
+        .await?;
+    Ok(())
+}
+
+fn config(pages: u32, pass: Duration) -> UnparkConfig {
+    UnparkConfig { pages, pass }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edge_rounds_unpark_a_page_a_statement_bounded_per_round() -> common::Result {
+    let t = database().await?;
+    listings(&t).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let worker = worker(&t, 10)?;
+    parked(&owner, T1, 25).await?;
+    let mut unparker = Unparker::new(worker.clone(), config(2, Duration::from_secs(3600)))?;
+    // The first round's pass finds T1 still suspended: listed, left alone, one statement.
+    let start = Instant::now();
+    let (round, sent) = measure(unparker.round(&[], |_| true, start)).await;
+    let round = round?;
+    assert_eq!((round.listed, round.pages, round.jobs), (Some(1), 0, 0));
+    Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check("a pass over one suspended tenant", sent)?;
+    // Admitted again: each round sends at most two pages and no listing.
+    let none = |_| false;
+    let (first, sent) = measure(unparker.round(&[T1], none, start)).await;
+    let first = first?;
+    assert_eq!(
+        (first.listed, first.pages, first.jobs, first.pending),
+        (None, 2, 20, 1)
+    );
+    // Each page is its own transaction in one round trip: `BEGIN` with the tenant, the page and
+    // `COMMIT` (4 statements).
+    Budget {
+        statements: 8,
+        round_trips: 2,
+    }
+    .check("an edge round of two pages", sent)?;
+    // Five left: a page of five, then the page that makes nothing ready ends it.
+    let second = unparker.round(&[], none, start).await?;
+    assert_eq!((second.pages, second.jobs, second.pending), (2, 5, 0));
+    // Nothing pending and no pass due: nothing sent.
+    let (idle, sent) = measure(unparker.round(&[], none, start)).await;
+    assert_eq!(idle?, zn_jobs::Unparked::default());
+    Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check("an idle round", sent)?;
+    let owner_count = count(T1, "ready");
+    holds(&owner, &format!("{owner_count} = 25"), "all ready again").await?;
+    assert!((sample(&worker, "zn_jobs_unparked_total") - 25.0).abs() < 0.5);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_full_pass_runs_at_start_and_every_pass_and_catches_a_missed_change() -> common::Result
+{
+    let t = database().await?;
+    listings(&t).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let worker = worker(&t, 1000)?;
+    // Parked while suspended; this process never saw the reactivation (it started after it).
+    parked(&owner, T1, 3).await?;
+    parked(&owner, T2, 4).await?;
+    let pass = Duration::from_secs(60);
+    let mut unparker = Unparker::new(worker.clone(), config(100, pass))?;
+    let start = Instant::now();
+    // T2 still suspended: counted, kept parked; T1 unparked by the start pass.
+    let first = unparker.round(&[], |t| t == T2, start).await?;
+    assert_eq!((first.listed, first.jobs, first.pending), (Some(2), 3, 0));
+    assert!((sample(&worker, "zn_jobs_parked_tenants") - 2.0).abs() < 0.5);
+    // A worker whose view was older parks T1 again after the unpark: no edge, no pass yet.
+    parked(&owner, T1, 1).await?;
+    let early = unparker.round(&[], |t| t == T2, start + pass / 2).await?;
+    assert_eq!((early.listed, early.jobs), (None, 0));
+    // The next pass catches it.
+    let next = unparker.round(&[], |t| t == T2, start + pass).await?;
+    assert_eq!((next.listed, next.jobs), (Some(2), 1));
+    holds(
+        &owner,
+        &format!("{} = 4", count(T1, "ready")),
+        "T1 all ready",
+    )
+    .await?;
+    holds(
+        &owner,
+        &format!("{} = 4", count(T2, "parked")),
+        "T2 still parked",
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_set_lost_on_restart_the_start_pass_finishes() -> common::Result {
+    let t = database().await?;
+    listings(&t).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let worker = worker(&t, 10)?;
+    parked(&owner, T1, 30).await?;
+    let start = Instant::now();
+    let none = |_| false;
+    let mut before = Unparker::new(worker.clone(), config(1, Duration::from_secs(3600)))?;
+    // The start pass and one page, then the process stops with the tenant pending.
+    let round = before.round(&[T1], none, start).await?;
+    assert_eq!((round.jobs, round.pending), (10, 1));
+    drop(before);
+    let mut after = Unparker::new(worker.clone(), config(100, Duration::from_secs(3600)))?;
+    let round = after.round(&[], none, start).await?;
+    assert_eq!((round.listed, round.jobs, round.pending), (Some(1), 20, 0));
+    holds(&owner, &format!("{} = 30", count(T1, "ready")), "all ready").await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_suspended_again_leaves_the_pending_set() -> common::Result {
+    let t = database().await?;
+    listings(&t).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let worker = worker(&t, 10)?;
+    parked(&owner, T1, 30).await?;
+    let start = Instant::now();
+    let mut unparker = Unparker::new(worker.clone(), config(1, Duration::from_secs(3600)))?;
+    let round = unparker.round(&[T1], |_| false, start).await?;
+    assert_eq!((round.jobs, round.pending), (10, 1));
+    // Suspended again before its pages are done: nothing more unparked.
+    let round = unparker.round(&[], |_| true, start).await?;
+    assert_eq!((round.pages, round.pending), (0, 0));
+    holds(
+        &owner,
+        &format!("{} = 20", count(T1, "parked")),
+        "the rest parked",
+    )
+    .await?;
+    Ok(())
+}

@@ -70,6 +70,20 @@ impl Suspended {
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }
+
+    /// The tenants of this view that `now` no longer holds (admitted again since), in id order: one
+    /// lookup per suspended tenant, in memory (#753).
+    #[must_use]
+    pub fn left(&self, now: &Self) -> Vec<TenantId> {
+        let mut left: Vec<TenantId> = self
+            .ids
+            .iter()
+            .copied()
+            .filter(|t| !now.contains(*t))
+            .collect();
+        left.sort_unstable_by_key(|t| t.0);
+        left
+    }
 }
 
 /// The ids of every suspended tenant, in id order, one statement per page of
@@ -177,6 +191,7 @@ pub async fn start(state: &AppState, deadline: Duration) -> Result<usize, Failed
     let count = view.len();
     state.replace_suspended(view);
     state.suspended_watch().succeeded();
+    state.suspended_read().notify_one();
     tracing::info!(suspended = count, "suspended tenants read");
     Ok(count)
 }
@@ -196,6 +211,7 @@ pub async fn refresh(state: &AppState, deadline: Duration) -> Result<Change, Fai
             let (view, change) = merge(&state.suspended(), ids);
             state.replace_suspended(view);
             let failed = watch.succeeded();
+            state.suspended_read().notify_one();
             if was_stale {
                 tracing::info!(failed, "the suspended tenants were read again: ready");
             }
@@ -297,6 +313,14 @@ mod tests {
         let (empty, all_back) = merge(&now, vec![]);
         assert!(empty.is_empty());
         assert_eq!(all_back.resumed, ids(&[2, 4, 7]));
+    }
+
+    #[test]
+    fn a_view_says_which_of_its_tenants_another_left_out() {
+        let before = Suspended::new(ids(&[5, 1, 3]));
+        assert_eq!(before.left(&Suspended::new(ids(&[3, 9]))), ids(&[1, 5]));
+        assert_eq!(before.left(&before), ids(&[]));
+        assert_eq!(Suspended::none().left(&before), ids(&[]));
     }
 
     #[test]
