@@ -304,6 +304,9 @@ const NEW_CONSTRAINTS: ReadonlySet<string> = new Set(["base:company color_format
 /** Keys the privacy contract added (decisions 7.11), `ai` only as a field's `true`, never an action's mode; the sequences contract's `sequence` (decisions 7.17); and the templates contract's `capabilities.brand` (decisions 7.24), on base's company since #554. */
 const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention", "sequence", "brand"]);
 
+/** Versions raised since (`<module>` to `[before, now]`): the sales example gained its views (decisions 4.2 part 11.3). */
+const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = { sales: ["0.2.0", "0.2.1"] };
+
 function comparable(m: ManifestJson): unknown {
   const json = JSON.parse(JSON.stringify(m)) as Record<string, unknown> & {
     access?: { model: string; role: string }[];
@@ -318,6 +321,10 @@ function comparable(m: ManifestJson): unknown {
   delete json["reports"];
   delete json["partials"];
   delete json["patches"];
+  // Views are new in the views contract (decisions 4.2 part 11), and a module that gains them raises its version.
+  delete json["views"];
+  const raised = RAISED_VERSIONS[m.module.name];
+  if (raised !== undefined && m.module.version === raised[1]) json["module"] = { ...m.module, version: raised[0] };
   json.access?.sort((a, b) => `${a.model} ${a.role}`.localeCompare(`${b.model} ${b.role}`));
   json.rules?.sort((a, b) => `${a.model} ${a.name}`.localeCompare(`${b.model} ${b.name}`));
   for (const model of json.models ?? []) {

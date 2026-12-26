@@ -20,8 +20,9 @@ export interface ModuleDef {
   /** Installs automatically once every dependency is installed. */
   readonly bridge?: boolean;
   /**
-   * Module files to switch off while debugging, e.g. `["models/order_line.ts", "logic/order.ts"]`. They
-   * are not loaded, but their tables and data stay; nothing enabled may refer to what they define. A
+   * Module files to switch off while debugging, e.g. `["models/order_line.ts", "logic/order.ts",
+   * "views/order_board.vue"]`. They are not loaded (a view is not built into the manifest), but their tables
+   * and data stay; nothing enabled may refer to what they define. A
    * module that lists any is a dev build, which is never installed on a non-dev database.
    */
   readonly disabled?: readonly string[];

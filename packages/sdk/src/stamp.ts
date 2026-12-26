@@ -7,7 +7,8 @@
 // The inputs of a module's build: its folder exactly as `copy.ts` copies it (every file and folder, its
 // lockfile included), the tools (`toolsHash`: this stamp format, Node's version, every file of the SDK
 // package, the JSON schemas of `spec/` the finished manifest is checked against, the `typescript`
-// package's manifest and installed path, the limits on each definition, the parser), and the built
+// package's manifest and installed path, the view parser's packages (`viewParserClosure`), the limits on
+// each definition, the parser), and the built
 // manifests and lockfiles of the modules it reads (`build.ts` `depsHash`).
 //
 // Stamps live outside the module folder and outside the repository, in the cache folder
@@ -135,12 +136,16 @@ function sdkHash(): string {
  * SHA-256 of everything a build runs with besides the module folder and its dependencies: the stamp
  * format, Node's version, the SDK's files, the manifest and real path of the `typescript` package the SDK
  * resolves (its scanner bundles logic, its parser checks the files; `typescript` is that package's folder,
- * a parameter for tests), the limits on each definition and the parser.
+ * a parameter for tests), the same of every package of the view parser's closure (`views` is the folder of
+ * `@vue/compiler-dom`, a parameter for tests: a new version of any of them, `entities` included, which
+ * decodes a view's attribute values, builds every module again), the limits on each definition and the
+ * parser.
  */
-export function toolsHash(limits: DefinitionLimits, parser: string | undefined, spec: string = SPEC, typescript: string | undefined = typescriptFolder()): string {
+export function toolsHash(limits: DefinitionLimits, parser: string | undefined, spec: string = SPEC, typescript: string | undefined = typescriptFolder(), views: string | undefined = packageFolder(SDK_ROOT, "@vue/compiler-dom")): string {
   // The real path too: pnpm's store path names the version and the hash of any patch applied.
   const ts = typescript === undefined ? "" : `${sha256Hex(readFileSync(join(typescript, "package.json")))} ${realpathSync(typescript)}`;
-  const parts = [`format ${String(STAMP_FORMAT)}`, `node ${process.version}`, `sdk ${sdkHash()}`, `spec ${specHash(spec)}`, `typescript ${ts}`, `depth ${String(limits.depth)}`, `nodes ${String(limits.nodes)}`, `parser ${parser ?? ""}`];
+  const vue = views === undefined ? [] : viewParserClosure(views);
+  const parts = [`format ${String(STAMP_FORMAT)}`, `node ${process.version}`, `sdk ${sdkHash()}`, `spec ${specHash(spec)}`, `typescript ${ts}`, `views ${vue.join(";")}`, `depth ${String(limits.depth)}`, `nodes ${String(limits.nodes)}`, `parser ${parser ?? ""}`];
   return sha256Hex(parts.join("\n"));
 }
 
@@ -472,4 +477,41 @@ function typescriptFolder(): string | undefined {
     if (existsSync(join(folder, "package.json"))) return folder;
     if (dirname(dir) === dir) return undefined;
   }
+}
+
+// ── The view parser's closure (decisions 4.2 part 11.1) ──
+
+/** The folder of package `name` as Node resolves it from the folder `from` (the first `node_modules/<name>` up), or `undefined`. */
+function packageFolder(from: string, name: string): string | undefined {
+  for (let dir = from; ; dir = dirname(dir)) {
+    const folder = join(dir, "node_modules", name);
+    if (existsSync(join(folder, "package.json"))) return folder;
+    if (dirname(dir) === dir) return undefined;
+  }
+}
+
+/**
+ * Every package of the closure of the package folder `start` (it and each package its `dependencies` and
+ * installed `optionalDependencies` name, followed from each package's real folder, as Node resolves them),
+ * one entry each, `<name> <SHA-256 of package.json> <real path>`, sorted; a dependency that resolves
+ * nowhere is an entry `<name> missing`, so the parser failing to load is never hidden behind an old stamp.
+ */
+export function viewParserClosure(start: string): string[] {
+  const entries = new Set<string>();
+  const seen = new Set<string>();
+  const queue = [realpathSync(start)];
+  for (let folder = queue.shift(); folder !== undefined; folder = queue.shift()) {
+    if (seen.has(folder)) continue;
+    seen.add(folder);
+    const bytes = readFileSync(join(folder, "package.json"));
+    const manifest = JSON.parse(new TextDecoder().decode(bytes)) as { name?: unknown; dependencies?: Record<string, unknown>; optionalDependencies?: Record<string, unknown> };
+    entries.add(`${String(manifest.name)} ${sha256Hex(bytes)} ${folder}`);
+    const optional = Object.keys(manifest.optionalDependencies ?? {});
+    for (const name of [...Object.keys(manifest.dependencies ?? {}), ...optional]) {
+      const found = packageFolder(folder, name);
+      if (found !== undefined) queue.push(realpathSync(found));
+      else if (!optional.includes(name)) entries.add(`${name} missing`);
+    }
+  }
+  return [...entries].sort();
 }
