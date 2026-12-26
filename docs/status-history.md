@@ -613,3 +613,22 @@ dependencies built that way. The counts moved with the profile and `tools/bench-
 two `bench-measure.yml` runs (noise at most 0.6 %). Cold, with every dependency built, the measure step took 315 s
 and 455 s against 397 s warm on main; the warm time is measured on main after the merge (decisions 8 "The bench
 profile").
+
+## Views read by zn-build: the TypeScript half (#600 PR 2, 2026-12-26)
+
+zn-build reads a module's `views/` folder into the manifest (`packages/sdk/src/view-files.ts`): each view is a Vue
+single file whose root element names its kind, model and settings, parsed by `@vue/compiler-dom` behind
+`packages/sdk/src/view-parse.ts`, the only file that imports Vue (an exception in `DEPENDENCIES.md` until Vue 3.6.0, at
+most 2027-03-31). The parse runs in a worker with a deadline and a heap limit (`ZN_BUILD_VIEW_MS`,
+`ZN_BUILD_VIEW_HEAP_MB`, passed by `zn build` too); refusals are `ZN-E517` to `ZN-E519`, and `tools/guard.sh` refuses
+the same attribute forms in module views. The sales example and the upgrade gate's fixture ship views
+(decisions 4.2 part 11.1).
+
+## Views against the registry: the Rust half (#600 PR 3, 2026-12-26)
+
+The view types registry (`crates/zn-engine/src/view_types.rs`, decisions 4.2 part 11.4), the views and what each
+model offers in the registry (`crates/zn-engine/src/registry/views.rs`), the group route's groupable rule moved into
+`crates/zn-engine/src/compile/group.rs` and shared with zn-server's `records/group.rs`, and `zn check`'s refusals
+`ZN-E517` to `ZN-E519` (`crates/zn-engine/src/check/views.rs`, 11.5), proved in `crates/zn-engine/tests/views.rs` over
+`crates/zn-engine/tests/fixtures/views.json` (a view of a kind not built is never offered:
+`crates/zn-engine/src/registry/views/tests.rs`); `zn check` points a view's finding at its `views/<name>.vue`.

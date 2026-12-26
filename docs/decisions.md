@@ -6852,6 +6852,19 @@ load at install and at the server's start refuses the same (`ZN-H432` at start).
   read answers that default with `400 ZN-H412`, and a default on a `ref` whose every target the user cannot read is
   answered `403 ZN-H421`. In both the client reads the screen with no grouping and marks the default as not
   applied, as part 10 treats a stale stored set, so neither breaks a screen.
+- **As built** (#600, the Rust half). The registry stores the views (`registry/views.rs`): there the count, the
+  ids (the module's, a view's file name, sorted and unique, as the build writes them), a blank `label` (`ZN-E119`)
+  and the model, unknown, outside `depends` or of a disabled file (all `ZN-E519`, never `ZN-E184`: nothing
+  refers to a view yet, and the view names a model that does not exist). `check/views.rs` checks the rest after
+  every other check: the kind first, so a view with an unknown or reserved kind gets no other finding, then the
+  generated name rule, the keys, `start` and `end`, and the default grouping.
+  A missing needed key points at `/views/<i>/kind` (the kind needs it; the key is not in the manifest). A name of
+  64 to 70 bytes passes only as a generated view's name of a model of the module (11.1); otherwise `ZN-E519` at
+  its id. A module's kind (`<module>:<name>`) not in the registry is `ZN-E517` naming 4.1 build step 3.
+  `compile::group::term` answers why a field is not groupable (`Ungroupable`: unreadable, sensitive, json or
+  file), so the group route keeps each answer's code and message (`ZN-H407`, `ZN-H687`) and `zn check` gives all
+  three as `ZN-E518`. `Registry::offered` takes a `ModelRef`; an `Offer` is an id, a kind and whether it is
+  generated.
 
 **11.6 Traces.**
 

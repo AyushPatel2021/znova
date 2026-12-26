@@ -35,6 +35,8 @@ mod sequence;
 mod templates;
 // Appended: record rules writing user records (docs/decisions.md 7.9 "Account administration").
 mod accounts;
+// Appended: views against the registry (docs/decisions.md 4.2 part 11.5).
+mod views;
 
 use serde::Serialize;
 
@@ -258,6 +260,16 @@ pub mod code {
     /// A `ref` on the principal model with `on_delete: cascade`: deleting its target would delete
     /// users (docs/decisions.md 7.9 "Account administration").
     pub const USER_CASCADE: &str = "ZN-E521";
+    // Views (docs/decisions.md 4.2 part 11.5).
+    /// A view's kind or kind keys: an unknown, reserved or module kind, a key the kind does not take
+    /// or one it needs missing, a malformed size, `start` or `end`.
+    pub const VIEW_KIND: &str = "ZN-E517";
+    /// A view's default grouping: too many terms, a term twice, a field that cannot be grouped, or a
+    /// bucket or an axis before the group route takes them.
+    pub const VIEW_GROUP: &str = "ZN-E518";
+    /// The view itself: its file, folder or root (raised by the build), the count, its id, its model,
+    /// or a generated view's name used for another model or kind.
+    pub const VIEW: &str = "ZN-E519";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -357,6 +369,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     templates::check(&registry, &mut findings);
     indexes::check(manifests, &mut findings);
     accounts::check(&registry, &mut findings);
+    views::check(&registry, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();
     (registry, findings)
