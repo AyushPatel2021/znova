@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 
 CODE = re.compile(r"\bZN-[A-Z]\d{3}\b")
@@ -595,6 +596,8 @@ def self_test() -> None:
     bench_measure_self_test()
     vue_imports_self_test()
     dependency_exceptions_self_test()
+    ts_clock_bounds_self_test()
+    fixture_versions_self_test()
     print("check_repo self-test passed")
 
 
@@ -844,7 +847,8 @@ def check_limits(files: list[str], cwd: Path) -> list[str]:
 # of `<`, `<=`, `>`, `>=`, or inside a `(..bound).contains(&..)`. Measured: `.elapsed()`, `Instant::now() - x`,
 # `duration_since` (not since UNIX_EPOCH, which is a date), or a name a `let` or `=` of the same function took
 # from one. A lower bound (a wait happened) and a `while`/`if` that gives up are not assertions of speed. Read
-# from rustfmt's layout: a comparison has a space on each side, a generic's angle bracket never does.
+# from rustfmt's layout: a comparison has a space on each side, a generic's angle bracket never does. Every
+# `*.test.ts` is read too, with the same lists ("Clock bounds in TypeScript tests" at the end of this file).
 CLOCK_BOUND = ("a test asserts a measured duration stays under a bound, which flakes on a slow runner: prove the "
                "outcome, order or a count instead (a hang guard goes in CLOCK_BOUND_ALLOWED)")
 # "path::function" of matches that are not speed asserts: how many the function holds, and the reason. One more
@@ -991,14 +995,15 @@ def measured_names(body: str) -> set[str]:
     return names
 
 
-def upper_bound(condition: str, names: set[str]) -> bool:
+def upper_bound(condition: str, names: set[str], is_measured: Callable[[str, set[str]], bool] = measured) -> bool:
+    """Whether `condition` holds a measured duration (`is_measured`, Rust's by default) on a bound's smaller side."""
     for part in re.split(r"&&|\|\|", condition):
         ranged = re.search(r"\.\.=?\s*[^.\s)][^)]*\)\s*\.\s*contains\s*\((.*)", part, re.S)
-        if ranged and measured(ranged.group(1), names):
+        if ranged and is_measured(ranged.group(1), names):
             return True
         for op in BOUND_OP.finditer(part):
             smaller = part[:op.start()] if op.group(1)[0] == "<" else part[op.end():]
-            if measured(smaller, names):
+            if is_measured(smaller, names):
                 return True
     return False
 
@@ -1048,6 +1053,11 @@ def check_clock_bounds(files: list[str], cwd: Path, allowed: dict[str, tuple[int
                 code = "".join(c if c == "\n" or c != o else " " for c, o in zip(code, outside))
         for at, function in clock_bounds(code):
             matches.setdefault(f"{f}::{function}", []).append(f"{f}:{code.count(chr(10), 0, at) + 1}")
+    # TypeScript tests (#745): every `*.test.ts`, read whole.
+    for f, original in read_many([f for f in files if f.endswith(TEST_FILE_SUFFIX)], cwd).items():
+        code = blank_ts(original)
+        for at, unit in ts_clock_bounds(code, original):
+            matches.setdefault(f"{f}::{unit}", []).append(f"{f}:{code.count(chr(10), 0, at) + 1}")
     for key, lines in matches.items():
         count = allowed[key][0] if key in allowed else 0
         if len(lines) > count:
@@ -4655,13 +4665,15 @@ def vue_imports_self_test() -> None:
 # ── Dated dependency exceptions | #731 ──
 
 # An exception in DEPENDENCIES.md is dated (its header: "exception (dated, with expiry)"; decisions 10): a row of a
-# table with a Verdict column whose verdict starts with `exception` names its last day as "at most YYYY-MM-DD" in that
-# cell, and fails from the next day (UTC), so every commit and CI run is red until the pin moves or the row is
+# table with a Verdict column whose verdict starts with `exception` (EXCEPTION_VERDICT: in any case, after any
+# punctuation, so `Exception (...)` and `**exception**` count too, #745) names its last day as "at most YYYY-MM-DD"
+# in that cell, and fails from the next day (UTC), so every commit and CI run is red until the pin moves or the row is
 # re-decided with a new date. An exception with no such date, or with a date that is not a day, fails at once: an
 # exception without an end would never be looked at again. Dates elsewhere in a row (its purpose) are not read.
 # Under EXCEPTION_WARN_DAYS before its last day, an exception prints a warning (never a failure), so a person renews
 # or drops it before main turns red.
 EXCEPTION_DATE = re.compile(r"\bat most (\d{4}-\d{2}-\d{2})\b")
+EXCEPTION_VERDICT = re.compile(r"[\W_]*exception", re.I)
 EXCEPTION_WARN_DAYS = 14
 
 
@@ -4683,7 +4695,8 @@ def dependency_exceptions(text: str, today: datetime.date, name: str = "DEPENDEN
             verdict = cells.index("Verdict") if "Verdict" in cells else -1
             tables += verdict >= 0
             continue
-        if verdict < 0 or set(line) <= set("|-: ") or verdict >= len(cells) or not cells[verdict].startswith("exception"):
+        if verdict < 0 or set(line) <= set("|-: ") or verdict >= len(cells) \
+                or not EXCEPTION_VERDICT.match(cells[verdict]):
             continue
         row = f"{name}:{n}: the exception for {cells[0]!r}"
         dates = EXCEPTION_DATE.findall(cells[verdict])
@@ -4740,6 +4753,14 @@ def dependency_exceptions_self_test() -> None:
     twice = head + "| a | npm | p | exception (at most 2027-01-01, at most 2028-01-01) | none |\n"
     assert "names 2 last days" in dependency_exception_errors(twice, day("2026-01-01"))[0]
     bad = dependency_exception_errors(head + "| a | npm | p | exception (at most 2027-02-30) | none |\n", day("2026-01-01"))
+    # The verdict is matched in any case after any punctuation: none of these escapes the gate, undated or late.
+    for verdict in ("Exception (until 2.0)", "**exception** (until 2.0)", "_EXCEPTION_", "`exception`", "(exception)",
+                    "> Exception"):
+        undated = head + f"| a | npm | p | {verdict} | none |\n"
+        assert "names 0 last days" in "".join(dependency_exception_errors(undated, day("2026-01-01"))), verdict
+        late = head + f"| a | npm | p | {verdict} at most 2026-01-01 | none |\n"
+        assert "ended on 2026-01-01" in "".join(dependency_exception_errors(late, day("2026-01-02"))), verdict
+    assert dependency_exception_errors(head + "| a | npm | p | adopt, no exception | none |\n", day("2026-01-01")) == []
     assert bad == ["DEPENDENCIES.md:5: the exception for 'a' ends on 2027-02-30, which is not a day"], bad
     # Under 14 days before the last day a warning, never an error; 14 days before or more, nothing.
     assert dependency_exceptions(good, day("2027-03-17")) == ([], []), "14 days before: quiet"
@@ -4777,6 +4798,297 @@ def dependency_exceptions_self_test() -> None:
 
     assert "check_dependency_exceptions(files, cwd)" in inspect.getsource(run), \
         "run() must call check_dependency_exceptions"
+
+
+
+# ── Clock bounds in TypeScript tests | #745 ──
+
+# The clock-bound gate (CLOCK_BOUND) reads every tracked `*.test.ts` too, with the same two allowlists (keys
+# "path::unit"). A unit is a `test(` or `it(` call, named by its title, or a `function` declaration, by its name; an
+# assertion is `assert(`, `assert.ok(`, or an `assert.equal`, `strictEqual`, `deepEqual` or `deepStrictEqual(` whose
+# first argument holds the comparison, with a measured duration on the smaller side of `<`, `<=`, `>`, `>=`.
+# Measured: `performance.now() -` or `hrtime.bigint() -` (a monotonic clock, never a date), `process.hrtime(x)`, a
+# subtraction of a start (a name a `const`, `let`, `var` or `=` of the unit took from a clock read), or a name taken
+# from a measured value. `Date.now() - KEEP_MS` is a date, not a duration, and a clock read compared with a deadline
+# (`Date.now() < deadline`) is a hang guard, as in Rust. Comments, strings, template literals and regular expression
+# literals are blanked first; read from the formatter's layout: a comparison has a space on each side.
+TS_CLOCK_READ = re.compile(r"\b(?:performance\s*\.\s*now|Date\s*\.\s*now|hrtime\s*\.\s*bigint)\s*\(\s*\)"
+                           r"|\bprocess\s*\.\s*hrtime\s*\(\s*\)")
+TS_MEASURED = re.compile(r"\b(?:performance\s*\.\s*now|hrtime\s*\.\s*bigint)\s*\(\s*\)\s*-(?![-=])"
+                         r"|\bprocess\s*\.\s*hrtime\s*\(\s*[^)\s]")
+TS_ASSERT = re.compile(r"(?<![\w$.])assert(?:\s*\.\s*(?:ok|equal|strictEqual|deepEqual|deepStrictEqual))?\s*\(")
+TS_UNIT = re.compile(r"(?<![\w$.])(?:(?:test|it)\s*(?:\.\s*(?:only|skip|todo)\s*)?\("
+                     r"|function\b\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>(]*>)?\s*\()")
+TS_BINDING = re.compile(r"(?<![\w$.])(?:const|let|var)\s+([\w$\s,\[\]{}:<>|?.]+?)\s*(?<![=!<>])=(?![=>])"
+                        r"|^[ \t]*([A-Za-z_$][\w$]*)\s*=(?![=>])", re.M)
+TS_NAME = re.compile(r"(?<![\w$.])[A-Za-z_$][\w$]*")
+# After one of these (or at the start), a `/` opens a regular expression literal; after an operand it divides.
+TS_REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^")
+TS_REGEX_WORDS = {"return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "instanceof",
+                  "yield", "await"}
+
+
+def blank_ts(code: str) -> str:
+    """TypeScript with comments and string, template (their `${}` code too) and regular expression literals each
+    turned into spaces, newlines kept, so offsets and line numbers stay true. An unterminated one runs to the end."""
+    out, n = list(code), len(code)
+
+    def blank(a: int, b: int) -> None:
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    def template(i: int) -> int:
+        """From just after an opening backtick to just after its closing one."""
+        while i < n:
+            if code[i] == "\\":
+                i += 2
+            elif code[i] == "`":
+                return i + 1
+            elif code.startswith("${", i):
+                i = scan(i + 2, True)
+            else:
+                i += 1
+        return n
+
+    def regex_end(i: int) -> int | None:
+        """Just after the regular expression literal opening at `i`, or None when its line ends first."""
+        j, in_class = i + 1, False
+        while j < n and code[j] != "\n":
+            c = code[j]
+            if c == "\\":
+                j += 2
+                continue
+            if in_class:
+                in_class = c != "]"
+            elif c == "[":
+                in_class = True
+            elif c == "/":
+                j += 1
+                while j < n and (code[j].isalnum() or code[j] == "_"):
+                    j += 1
+                return j
+            j += 1
+        return None
+
+    def scan(i: int, to_brace: bool) -> int:
+        """Code from `i` to the end, or to just after the `}` that closes a template's `${` when `to_brace`."""
+        depth, last = 0, ""
+        while i < n:
+            c = code[i]
+            if c in "'\"":
+                j = i + 1
+                while j < n and code[j] != c and code[j] != "\n":
+                    j += 2 if code[j] == "\\" else 1
+                blank(i, j + 1)
+                i, last = j + 1, '"'
+            elif c == "`":
+                j = template(i + 1)
+                blank(i, j)
+                i, last = j, '"'
+            elif code.startswith("//", i):
+                j = code.find("\n", i)
+                j = n if j < 0 else j
+                blank(i, j)
+                i = j
+            elif code.startswith("/*", i):
+                j = code.find("*/", i + 2)
+                j = n if j < 0 else j + 2
+                blank(i, j)
+                i = j
+            elif c == "/" and (last == "" or last in TS_REGEX_AFTER or last in TS_REGEX_WORDS) \
+                    and (j := regex_end(i)) is not None:
+                blank(i, j)
+                i, last = j, '"'
+            else:
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    if depth == 0 and to_brace:
+                        return i + 1
+                    depth -= 1
+                if c.isalnum() or c in "_$":
+                    j = i
+                    while j < n and (code[j].isalnum() or code[j] in "_$"):
+                        j += 1
+                    word = code[i:j]
+                    last = word if word in TS_REGEX_WORDS else "a"
+                    i = j
+                    continue
+                if not c.isspace():
+                    last = c
+                i += 1
+        return n
+
+    scan(0, False)
+    return "".join(out)
+
+
+def ts_measured(expr: str, names: set[str], starts: set[str]) -> bool:
+    expr = CLOCK_CONDITION.sub(" {", expr)
+    if TS_MEASURED.search(expr):
+        return True
+    near = r"(?<![\w$.])"
+    return any(re.search(rf"(?<![-+])-(?![-=])\s*{re.escape(s)}(?![\w$]|\s*\()", expr) for s in starts) \
+        or any(re.search(rf"{near}{re.escape(m)}(?![\w$]|\s*\()", expr) for m in names)
+
+
+def ts_measured_names(body: str) -> tuple[set[str], set[str]]:
+    """The names of a unit taken from a measured duration, and its starts: names taken from a clock read."""
+    names: set[str] = set()
+    starts: set[str] = set()
+    for m in TS_BINDING.finditer(body):
+        expr = body[m.end():top_end(body, m.end(), ";")].strip()
+        pattern = m.group(2) or split_top(m.group(1), ":")[0].strip()
+        pairs = [(pattern, expr)]
+        if pattern[:1] == "[" and expr[:1] == "[":
+            left, right = split_top(pattern[1:-1], ","), split_top(expr[1:-1], ",")
+            if len(left) == len(right):
+                pairs = list(zip(left, right))
+        for pattern, value in pairs:
+            bound = set(TS_NAME.findall(split_top(pattern, ":")[0] if pattern[:1] not in "[{" else pattern))
+            if ts_measured(value, names, starts):
+                names |= bound
+            elif TS_CLOCK_READ.search(value):
+                starts |= bound
+    return names, starts
+
+
+def ts_clock_bounds(code: str, original: str) -> list[tuple[int, str]]:
+    """(offset, unit) of each assertion of an upper bound in blanked `code` of a test file whose text is `original`."""
+    units: list[tuple[int, int, str]] = []
+    for u in TS_UNIT.finditer(code):
+        open_at = u.end() - 1
+        if u.group(1):
+            body_at = top_end(code, closing(code, open_at) + 1, "{;")
+            if body_at >= len(code) or code[body_at] != "{":
+                continue
+            units.append((body_at, closing(code, body_at), u.group(1)))
+        else:
+            title = re.match(r"\s*([\"'`])((?:\\.|(?!\1).)*)\1", original[open_at + 1:])
+            name = title.group(2) if title else f"test at line {code.count(chr(10), 0, open_at) + 1}"
+            units.append((open_at, closing(code, open_at), name))
+    found: dict[int, str] = {}
+    seen: dict[tuple[int, int], tuple[set[str], set[str]]] = {}
+    for a in TS_ASSERT.finditer(code):
+        inside = [u for u in units if u[0] < a.start() <= u[1]]
+        start, end, unit = max(inside) if inside else (0, len(code), "(top level)")
+        if (start, end) not in seen:
+            seen[(start, end)] = ts_measured_names(code[start:end + 1])
+        names, starts = seen[(start, end)]
+        condition = code[a.end():top_end(code, a.end(), ",")]
+        if upper_bound(condition, names, lambda e, m: ts_measured(e, m, starts)):
+            found[a.start()] = unit
+    return sorted(found.items())
+
+
+def ts_clock_bounds_self_test() -> None:
+    bad = ('test("a", () => { const t0 = performance.now(); run(); assert.ok(performance.now() - t0 < 100); });\n'
+           'test("b", () => {\n  const start = Date.now();\n  const took = Date.now() - start;\n'
+           '  assert.ok(took <= 2000, "slow");\n});\n'
+           "test('c', () => { const [r, took] = [call(), performance.now() - s];\n"
+           "  assert(took >= LOW && took < HIGH); });\n"
+           'test("d", () => { assert.equal(LIMIT > process.hrtime.bigint() - begin, true); });\n'
+           "function e(): void { const gap = process.hrtime(t); assert.ok(gap[0] < 2); }\n"
+           'test("f", async () => {\n  let took;\n  took = performance.now() - s;\n'
+           '  assert.strictEqual(took < D, true);\n});\n'
+           'it("g", () => { const deadline = Date.now() + 5000; assert.ok(Date.now() - deadline < 0); });\n'
+           'test(`h`, () => { const t0 = Date.now(); work(); const end = Date.now(); assert.ok(end - t0 < D); });\n')
+    good = ('test("a", () => { assert.ok(performance.now() - t0 >= D); assert.ok(D <= performance.now() - t0); '
+            'assert.ok(took > D, "a < b"); });\n'
+            "// assert.ok(performance.now() - t0 < D);\n"
+            'const T = "assert.ok(performance.now() - t0 < D)";\n'
+            "const R = /assert.ok(performance.now() - t0 < D)[/'\\]]/u;\n"
+            'const M = `${"`"} assert.ok(performance.now() - t0 < D) ${`${1}`}`;\n'
+            'test("b", () => { while (performance.now() - t0 < D) { poll(); }\n'
+            '  if (performance.now() - t0 > D) { fail(); } });\n'
+            'test("c", () => { assert.ok(lstatSync(f).mtimeMs > Date.now() - KEEP_MS); '
+            "const past = Date.now() - KEEP_MS; assert.ok(m > past); });\n"
+            'test("d", () => { const took = performance.now() - t0; assert.ok(took >= D, `${took} < ${D}`); '
+            "assert.ok(rows.length < 2); });\n"
+            'test("e", () => { assert.ok(took < D); assert.ok(ms < 2000); assert.ok(x.took < D); '
+            "const v: Array<number> = []; assert.ok(f<number>(performance.now() - t0)); });\n"
+            'test("f", () => { const deadline = Date.now() + GONE_MS; assert.ok(Date.now() < deadline); '
+            "const n = 10 / 2; const k = n / 5; assert.ok(n < 6); });\n")
+    blank = blank_ts(good)
+    assert len(blank) == len(good) and blank.count("\n") == good.count("\n"), "self-test: blank_ts keeps offsets"
+    assert "10 / 2" in blank and "n / 5" in blank and "assert.ok(performance" not in blank.split("\n", 2)[1], blank
+    found = [(code_line(bad, at), unit) for at, unit in ts_clock_bounds(blank_ts(bad), bad)]
+    assert found == [(1, "a"), (5, "b"), (8, "c"), (9, "d"), (10, "e"), (14, "f"), (16, "g"), (17, "h")], found
+    assert ts_clock_bounds(blank, good) == [], ts_clock_bounds(blank, good)
+    # Through the gate, as run() calls it: a test file's bound is refused, keyed by its title, and an entry covers it.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "packages/a/test").mkdir(parents=True)
+        (root / "packages/a/test/bad.test.ts").write_text(bad)
+        (root / "packages/a/test/good.test.ts").write_text(good)
+        (root / "packages/a/test/helper.ts").write_text(bad)
+        (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
+        git("add", "Cargo.toml", "packages", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        errors = check_clock_bounds(files, root, {})
+        assert len(errors) == 8 and all(e.startswith("packages/a/test/bad.test.ts:") for e in errors), errors
+        assert errors[0] == f"packages/a/test/bad.test.ts:1: {CLOCK_BOUND} (fn a)", errors[0]
+        listed = check_clock_bounds(files, root, {"packages/a/test/bad.test.ts::b": (1, "hang guard"),
+                                                  "packages/a/test/good.test.ts::a": (1, "r")})
+        assert not any(":5:" in e for e in listed) and len(listed) == 8, listed
+        assert any(e.startswith("packages/a/test/good.test.ts::a: a stale") for e in listed), listed
+        assert any("bad.test.ts:17: " + CLOCK_BOUND in e for e in run(root, staged=False)), "self-test: run skips it"
+
+
+def code_line(code: str, at: int) -> int:
+    return code.count("\n", 0, at) + 1
+
+
+
+# ── The upgrade fixture's versions | #745 ──
+
+# `.githooks/pre-commit` and `pnpm build:upgrade` (CI's frozen build) build the upgrade fixture one version folder
+# at a time: a folder that is gone, cannot be listed or holds no version must fail them, never build nothing and pass.
+# Both are run here as written: the hook's `fixture_versions` function, and the script with a stand-in `node` that
+# records what it was asked to build.
+def fixture_versions_self_test() -> None:
+    repo = Path(__file__).resolve().parent.parent
+    hook = (repo / ".githooks/pre-commit").read_text()
+    function = re.search(r"^fixture_versions\(\) \{\n.*?^\}\n", hook, re.S | re.M)
+    assert function, "self-test: .githooks/pre-commit has no fixture_versions function"
+    assert re.search(r'^\s*versions="\$\(fixture_versions "\$root/spec/upgrade/fixture"\)" \|\| exit 1$', hook, re.M) \
+        and re.search(r"for v in \$versions; do", hook) and "$(ls" not in hook.replace(function.group(0), ""), \
+        "self-test: the hook builds the fixture's versions from fixture_versions, and lists nothing else with ls"
+    script = shlex.split(json.loads((repo / "package.json").read_text())["scripts"]["build:upgrade"])
+    assert script[:2] == ["sh", "-c"] and len(script) == 4, script
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        folder = root / "spec/upgrade/fixture"
+        (root / "bin").mkdir()
+        (root / "bin/node").write_text('#!/bin/sh\necho "$@" >> "$NODE_LOG"\n')
+        (root / "bin/node").chmod(0o755)
+        env = {**os.environ, "PATH": f"{root / 'bin'}:{os.environ.get('PATH', '')}", "NODE_LOG": str(root / "log")}
+
+        def versions() -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["bash", "-c", f'set -euo pipefail\n{function.group(0)}fixture_versions "$1"', "t",
+                                  str(folder)], capture_output=True, text=True, check=False)
+
+        def build() -> subprocess.CompletedProcess[str]:
+            (root / "log").write_text("")
+            return subprocess.run([*script, "--frozen"], cwd=root, env=env, capture_output=True, text=True, check=False)
+
+        gone, gone_build = versions(), build()
+        assert gone.returncode != 0 and "cannot list" in gone.stderr, gone
+        assert gone_build.returncode != 0 and "holds no version folder" in gone_build.stderr, gone_build
+        folder.mkdir(parents=True)
+        empty, empty_build = versions(), build()
+        assert empty.returncode != 0 and "holds no version folder" in empty.stderr, empty
+        assert empty_build.returncode != 0 and (root / "log").read_text() == "", empty_build
+        for v in ("10", "2", "1"):
+            (folder / v / "m").mkdir(parents=True)
+        listed, built = versions(), build()
+        assert listed.returncode == 0 and listed.stdout == "1\n2\n10\n", listed
+        assert built.returncode == 0, built
+        assert (root / "log").read_text().splitlines() == [
+            f"packages/sdk/src/cli/zn-build.ts --frozen spec/upgrade/fixture/{v}/m/" for v in ("1", "2", "10")], \
+            (root / "log").read_text()
 
 
 if __name__ == "__main__":

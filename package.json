@@ -13,7 +13,7 @@
     "test": "node --test --test-concurrency=$(node -p \"Math.max(2, os.availableParallelism() - 1)\") $TEST_FLAGS \"packages/sdk/test/*.test.ts\" \"modules/*.test.ts\" \"modules/*/lib/*.test.ts\" \"modules/*/models/*.test.ts\" \"modules/*/logic/*.test.ts\"",
     "build:examples": "node packages/sdk/src/cli/zn-build.ts spec/examples/*/",
     "build:modules": "node packages/sdk/src/cli/zn-build.ts modules/*/",
-    "build:upgrade": "sh -c 'for v in $(ls spec/upgrade/fixture | sort -n); do node packages/sdk/src/cli/zn-build.ts \"$@\" spec/upgrade/fixture/$v/*/ || exit 1; done' build:upgrade",
+    "build:upgrade": "sh -c 'vs=$(ls spec/upgrade/fixture) && [ -n \"$vs\" ] || { echo \"build:upgrade: spec/upgrade/fixture cannot be listed or holds no version folder\" >&2; exit 1; }; for v in $(printf \"%s\\n\" $vs | sort -n); do node packages/sdk/src/cli/zn-build.ts \"$@\" spec/upgrade/fixture/$v/*/ || exit 1; done' build:upgrade",
     "lint": "oxlint --type-aware --deny-warnings --report-unused-disable-directives packages spec modules"
   },
   "devDependencies": {

@@ -214,9 +214,10 @@ detail" (read the matching bullet before changing a gate or when one fails).
   baselines, guide and code settings, tool self-tests, status rows and numbers, the review log section, and raised
   codes (a code row of `docs/error-codes.md` must be raised in code or say reserved), and no tokio `test-util` in any
   manifest, `Cargo.lock` naming the dependencies of each member's manifest, one row per error code and no upper
-  wall-clock bound asserted in a Rust test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN` the older ones
-  (#612) and only shrinks), and a tracked Python file that imports `decimal` installs a context trapping Inexact and
-  Rounded, and a dated exception row of `DEPENDENCIES.md` ("at most YYYY-MM-DD") warns 14 days before its day and fails once it has passed.
+  wall-clock bound asserted in a Rust or TypeScript test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN`
+  the older ones (#612) and only shrinks), and a tracked Python file that imports `decimal` installs a context trapping
+  Inexact and Rounded, and a dated exception row of `DEPENDENCIES.md` ("at most YYYY-MM-DD"; the verdict read in any
+  case after any punctuation) warns 14 days before its day and fails once it has passed.
   Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
   `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`, `DECIMAL_CONTEXT_ALLOWED`,
   `VUE_IMPORT_ALLOWED`)
@@ -271,7 +272,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
 - `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, the
   self-test of every staged repository tool (`--staged` never runs a self-test), and, when a file under
   `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged, a rebuild of every set of dists with
-  `zn-build --frozen` that fails when a dist file changed, went missing or is new but not staged. The self-tests run
+  `zn-build --frozen` that fails when a dist file changed, went missing or is new but not staged, or when the upgrade
+  fixture's versions cannot be listed or there are none (`pnpm build:upgrade` too). The self-tests run
   without git's repository variables (`GIT_REPO_VARS`).
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
