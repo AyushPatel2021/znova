@@ -234,6 +234,13 @@ function runChild<T>(prlimit: string, child: ChildRun<T>): Promise<T> {
   let stderr = "";
   let result = "";
   let overflow: string | undefined;
+  // A request the child never took: a write to a child that is gone fails on the stream (EPIPE). It is this run's
+  // failure, never an unhandled error of the build (#766): named at the close when it came first, and otherwise the
+  // run fails anyway, as a child that never read its key cannot authenticate a result.
+  let unsent: string | undefined;
+  proc.stdin.on("error", (error) => {
+    unsent ??= error.message;
+  });
   const collect = (which: string, cap: number, append: (chunk: string) => number) => (chunk: string) => {
     if (overflow !== undefined) return;
     if (append(chunk) > cap) {
@@ -278,6 +285,7 @@ function runChild<T>(prlimit: string, child: ChildRun<T>): Promise<T> {
       if (overflow !== undefined) return reject(failed(`was stopped: it ${overflow}`));
       // A result counts only from a child that exited by itself; a killed one may have written anything.
       if (signal !== null) return reject(failed(`was stopped by ${signal}`));
+      if (unsent !== undefined) return reject(failed(`exited with code ${String(code)} before it took its request (${unsent})`));
       const text = authenticated(result, key);
       if (text === undefined) return reject(failed(`exited with code ${String(code)} and no authenticated result (it was missing, forged or had other bytes beside it)`));
       let parsed: unknown;
@@ -290,7 +298,9 @@ function runChild<T>(prlimit: string, child: ChildRun<T>): Promise<T> {
       if (answer === undefined) return reject(failed(`exited with code ${String(code)} and a malformed result`));
       return "ok" in answer ? resolve(answer.ok) : reject(answer.error);
     });
-    proc.stdin.end(child.input(key));
+    // A run stopped before this point (an aborted signal) is killed already: its request is never written.
+    if (overflow === undefined) proc.stdin.end(child.input(key));
+    else proc.stdin.destroy();
   });
 }
 
@@ -362,6 +372,9 @@ export function probeSandbox(flags: readonly string[], options: ProbeOptions = {
   const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
   const args = [`--as=${ADDRESS_SPACE_BYTES}`, "--", process.execPath, ...flags, options.probe ?? PROBE];
   const child = spawn(prlimitPath(), args, { cwd: SDK_SRC, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+  // The probe reads no input: a probe gone before its empty stdin closes (EPIPE) is judged by its exit and report,
+  // never an unhandled error of the build (#766).
+  child.stdin.on("error", () => undefined);
   child.stdin.end("");
   let stdout = "";
   let stderr = "";

@@ -1636,7 +1636,11 @@ a finished item moves to `docs/status-history.md`.
       since an `error-codes.md` change compiles most crates on push).
     - PR 1, contract and reader (Rust builder, alone): the manifest types, schema, `manifest.ts`, `view-limits.ts`,
       `packages/sdk/src/view-policy.json` and its Rust reader, `spec/vectors/views.json` and `url.json`, `ZN-E185`
-      for a disabled patch, the reserved paragraph in `docs/error-codes.md`.
+      for a disabled patch, the reserved paragraph in `docs/error-codes.md`. Building (branch
+      `feat/views-contract-710`): the grammars a regular expression subset both sides run (Rust: a Thompson
+      automaton in `manifest/view/grammar.rs`), optional lists and maps left out and refused when written empty, an
+      op one flat set of keys whose fit to its op is `zn check`'s (`ZN-E535`); `views.json` holds each file's source
+      and entry with the expected finding (its format in its description).
     - PR 2, Rust half: ids, policy, the merge (stand-ins, the gone map, slots, the perspective), the components
       registry, the app mode of `zn_template::url`, the tree and patch checks,
       `locate.rs`, the `views_merge` bench; merged before PR 3.

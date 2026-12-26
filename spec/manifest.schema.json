@@ -22,6 +22,7 @@
     "partials": { "description": "From partials/<name>.html, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/template_file" } },
     "patches": { "description": "From patches/<name>.html, sorted by id.", "type": "array", "items": { "$ref": "#/$defs/template_file" } },
     "views": { "description": "From views/<name>.vue, each root's declaration, sorted by id (decisions 4.2 part 11). Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view" }, "minItems": 1, "maxItems": 512 },
+    "view_patches": { "description": "From views/<name>.vue files whose root is <patch>, sorted by id (decisions 4.4 parts 1 and 6). Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view_patch" }, "minItems": 1, "maxItems": 512 },
     "logic": { "$ref": "#/$defs/logic" }
   },
   "$defs": {
@@ -588,7 +589,90 @@
         "lane_page": { "$ref": "#/$defs/view_size" },
         "rows": { "$ref": "#/$defs/view_size" },
         "start": { "description": "The date or datetime field dating a calendar's or a timeline's records.", "$ref": "#/$defs/snake" },
-        "end": { "description": "The field ending them, of start's kind.", "$ref": "#/$defs/snake" }
+        "end": { "description": "The field ending them, of start's kind.", "$ref": "#/$defs/snake" },
+        "template": { "description": "The root's children (decisions 4.4 part 1); left out when the root has none.", "type": "array", "items": { "$ref": "#/$defs/view_node" }, "minItems": 1 }
+      }
+    },
+    "view_line": { "description": "The file line a node, a directive, a patch or an op starts on.", "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "view_node": {
+      "description": "One node of a view's template tree: exactly one of an element, a text or an interpolation (decisions 4.4 part 1).",
+      "oneOf": [
+        { "$ref": "#/$defs/view_element" },
+        {
+          "type": "object",
+          "required": ["text", "line"],
+          "additionalProperties": false,
+          "properties": {
+            "text": { "description": "As Vue's template compile sees it: entities decoded, white space condensed.", "type": "string" },
+            "line": { "$ref": "#/$defs/view_line" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["interpolation", "line"],
+          "additionalProperties": false,
+          "properties": {
+            "interpolation": { "description": "The expression of {{ }}.", "type": "string" },
+            "line": { "$ref": "#/$defs/view_line" }
+          }
+        }
+      ]
+    },
+    "view_element": {
+      "description": "An HTML element, a component or a <template>; what it may be is zn check's (the element policy, ZN-E530).",
+      "type": "object",
+      "required": ["tag", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "tag": { "description": "As written: lowercase HTML, kebab-case components.", "type": "string" },
+        "line": { "$ref": "#/$defs/view_line" },
+        "attributes": { "description": "Static attributes; a bare attribute is the empty string. Left out when empty.", "type": "object", "additionalProperties": { "type": "string" }, "minProperties": 1 },
+        "directives": { "description": "In written order. Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view_directive" }, "minItems": 1 },
+        "children": { "description": "Left out when empty.", "type": "array", "items": { "$ref": "#/$defs/view_node" }, "minItems": 1 }
+      }
+    },
+    "view_directive": {
+      "description": "A directive as Vue's parser decided its parts: :x is bind, @x is on, #x is slot; a same-name shorthand carries the expression Vue compiles for it.",
+      "type": "object",
+      "required": ["name", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "description": "Without v-: if, bind, on, slot.", "type": "string" },
+        "argument": { "type": "string" },
+        "modifiers": { "description": "In written order. Left out when empty.", "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "expression": { "type": "string" },
+        "line": { "$ref": "#/$defs/view_line" }
+      }
+    },
+    "view_patch": {
+      "description": "A patch file of a module (decisions 4.4 part 6): the view it patches and its ops in file order.",
+      "type": "object",
+      "required": ["id", "view", "line", "ops"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "description": "<module>:<file name>.", "type": "string" },
+        "view": { "description": "The view it patches, <module>:<name>.", "type": "string" },
+        "line": { "$ref": "#/$defs/view_line" },
+        "ops": { "description": "In file order; at most MAX_PATCH_OPS, an empty patch is zn check's (ZN-E535).", "type": "array", "items": { "$ref": "#/$defs/view_op" }, "maxItems": 256 }
+      }
+    },
+    "view_op": {
+      "description": "One op of a patch. Which keys fit which op is zn check's (ZN-E535): to with move; place with add and move; index with the index place; attributes, directives and unset with set; content with add and swap; with with wrap.",
+      "type": "object",
+      "required": ["op", "target", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "op": { "enum": ["add", "swap", "remove", "set", "move", "wrap"] },
+        "target": { "description": "step ( > step)*, a step id or tag:id.", "type": "string" },
+        "to": { "type": "string" },
+        "place": { "enum": ["above", "below", "start", "end", "index"] },
+        "index": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "attributes": { "type": "object", "additionalProperties": { "type": "string" }, "minProperties": 1 },
+        "directives": { "type": "array", "items": { "$ref": "#/$defs/view_directive" }, "minItems": 1 },
+        "unset": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "content": { "type": "array", "items": { "$ref": "#/$defs/view_node" } },
+        "with": { "$ref": "#/$defs/view_element" },
+        "line": { "$ref": "#/$defs/view_line" }
       }
     },
     "view_size": { "description": "A view's size, 1 to MAX_VIEW_PAGE; a larger live page setting is fitted by the read.", "type": "integer", "minimum": 1, "maximum": 10000 },

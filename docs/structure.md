@@ -53,6 +53,9 @@ znova/
   dev/scenarios/                                          ○ zn generate scenarios: ci.json (run in CI), review.json (decisions 7.26)
   spec/vectors/generate.json                              ● shared vectors of the generators' value function, Rust + TS (decisions 7.26)
   spec/vectors/sequence.json                              ● shared vectors of numbered fields' formats and keys, Rust + TS (decisions 7.17)
+  spec/vectors/views.json                                 ● shared cases of the views pipeline: sources, entries, expected findings (decisions 4.4 part 3)
+  spec/vectors/url.json                                   ● static link cases of zn_template::url's mail and app modes (decisions 4.4 part 5)
+  spec/vectors/grammars.json                              ● names the view policy's grammars take and refuse, Rust + TS; patterns outside the subset (decisions 4.4 part 3)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
     zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
@@ -205,8 +208,16 @@ znova/
                                   (the findings and `spec/vectors/sequence.json`); views (decisions
                                   4.2 part 11): `manifest/view.rs` (`View`, `GroupTerm`, `Bucket`,
                                   `Axis` and VK1's limits, which the SDK copies in `view-limits.ts`;
-                                  unit tests in `manifest/view/tests.rs`), a disabled
-                                  `views/<name>.vue` accepted by `check/local.rs` (`ZN-E185`),
+                                  unit tests in `manifest/view/tests.rs`), and the views pipeline's
+                                  contract (decisions 4.4): `manifest/view/template.rs` (`Node`,
+                                  `Element`, `Directive`: a view's `template`), `manifest/view/patch.rs`
+                                  (`ViewPatch`, `Op`, `OpKind`, `Place`: `Manifest.view_patches`),
+                                  `manifest/view/policy.rs` (`ViewPolicy`, the typed reader of the SDK's
+                                  `view-policy.json`), `manifest/view/grammar.rs` (`Grammar`: the
+                                  policy's name grammars, a regular expression subset matched by a
+                                  Thompson automaton, its input bounded by `MAX_MATCH_BYTES`), each with its `tests.rs` beside it; a disabled
+                                  `views/<name>.vue`, a view or a patch file, accepted by
+                                  `check/local.rs` (`ZN-E185`),
                                   `view_types.rs` (the view types registry: `ViewTypes`, `ViewKind`
                                   and the framework's kinds, 11.4), `registry/views.rs` (the views,
                                   `Registry::view`, `Registry::offered` with the generated views;
@@ -549,7 +560,9 @@ znova/
                                   (`ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`; its start
                                   under its own `VIEW_START_MS`); the contract
                                   limits it shares with zn-engine's `manifest/view.rs` in
-                                  view-limits.ts; decisions 4.2 part 11), and
+                                  view-limits.ts; decisions 4.2 part 11; the element policy both sides
+                                  read, view-policy.json, and the template and patch types in
+                                  manifest.ts, decisions 4.4), and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules;

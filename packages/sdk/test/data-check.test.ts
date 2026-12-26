@@ -784,3 +784,30 @@ test("a failed request stops the running ones and starts no more, and a stopped 
   const params = { now: 0, today: 0, tz: "UTC", user: null, company: null, companies: [] };
   await assert.rejects(() => sandboxed("shop", `export function spin() { for (;;) {} }\n`, [call], params, stop.signal), /running the logic constraints of shop was stopped: it was not needed/);
 });
+
+test("a data sandbox gone before it reads its request fails as that run, never as a stray write error (#766)", async () => {
+  // A request far past the pipe's buffer (1 MiB of bundle text), so most of it is still being written when the
+  // child goes: killed by a 1 ms time bound before it starts reading, or killed at once by an aborted signal.
+  const bundle = `export function f() { return [[]]; }\n//${"x".repeat(1024 * 1024)}\n`;
+  const call: LogicCall = { function: "f", batch: { length: 1, cols: { code: ["A"] }, valid: {} } };
+  const params = { now: 0, today: 0, tz: "UTC", user: null, company: null, companies: [] };
+  const stray: unknown[] = [];
+  const keep = (error: unknown): void => {
+    stray.push(error);
+  };
+  process.on("uncaughtException", keep);
+  try {
+    const hurried = logicInSandbox({ timeoutMs: 1, heapMb: 256, resultBytes: 1024 * 1024 });
+    await assert.rejects(() => hurried("shop", bundle, [call], params), /running the logic constraints of shop was stopped: it ran over 0\.001 s \(ZN_BUILD_SANDBOX_MS\)/);
+    const stop = new AbortController();
+    stop.abort();
+    await assert.rejects(() => sandboxed("shop", bundle, [call], params, stop.signal), /running the logic constraints of shop was stopped: it was not needed/);
+    // A write error comes on a later turn than the child's exit: give one every chance to land before looking.
+    await new Promise<void>((done) => {
+      setTimeout(() => done(), 200);
+    });
+  } finally {
+    process.removeListener("uncaughtException", keep);
+  }
+  assert.deepEqual(stray, [], "no error escaped the runs");
+});
