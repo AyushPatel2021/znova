@@ -554,11 +554,6 @@ impl Config {
     /// # Errors
     /// `ZN-H430` naming the first bad variable.
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let required = |var: &'static str| {
-            get(var)
-                .filter(|v| !v.trim().is_empty())
-                .ok_or_else(|| err(var, "is required"))
-        };
         let listen = listen_addr(&get)?;
         let (app_role, control_role, across_role, audit_role) = roles(&get)?;
         let log = log_level(&get)?;
@@ -602,12 +597,12 @@ impl Config {
             idempotency: idempotency(&get)?,
             across_role,
             listen,
-            database_url: required("ZN_DATABASE_URL")?,
+            database_url: required(&get, "ZN_DATABASE_URL")?,
             admin_database_url: owner_url(&get)?,
-            control_database_url: required("ZN_CONTROL_DATABASE_URL")?,
+            control_database_url: required(&get, "ZN_CONTROL_DATABASE_URL")?,
             app_role,
             control_role,
-            module_path: module_paths(&required("ZN_MODULE_PATH")?),
+            module_path: module_paths(&required(&get, "ZN_MODULE_PATH")?),
             // After the required connection settings, so a bare environment names those first.
             auth: auth_settings(&get, &reads)?,
             logic: logic_settings(&get)?,
@@ -2549,6 +2544,17 @@ fn jobs_relist_max(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigE
         u64::from(zn_jobs::MAX_RELIST),
     )?;
     u32::try_from(n).map_err(|_| err("ZN_JOBS_RELIST_MAX", "too large"))
+}
+
+/// The value of the required setting `var`: `ZN-H430` when unset or blank (moved out of
+/// `Config::from_vars` to keep it short).
+fn required(
+    get: &impl Fn(&str) -> Option<String>,
+    var: &'static str,
+) -> Result<String, ConfigError> {
+    get(var)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| err(var, "is required"))
 }
 
 #[cfg(test)]
