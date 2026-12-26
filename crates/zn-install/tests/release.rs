@@ -785,11 +785,13 @@ async fn a_contract_reads_past_released_and_numbered_holds_outside_the_run() -> 
 }
 
 /// What a run for T2 to a new target sends with no release pending, asked to contract, T1 held
-/// outside it: the schema half (its expand steps), T2's walk and the read of the tenants held
-/// outside the run (one listing and one statement for T1), measured once.
+/// outside it: the schema half (its expand steps), T2's walk (with its delete phase key tried, its
+/// delete jobs read and the key released: 3 statements, docs/decisions.md 5 "The install waits for
+/// delete jobs") and the read of the tenants held outside the run (one listing and one statement
+/// for T1), measured once.
 const OWN_RELEASE_HELD: zn_testkit::Budget = zn_testkit::Budget {
-    statements: 55,
-    round_trips: 47,
+    statements: 58,
+    round_trips: 50,
 };
 
 /// With no release pending, a run for T2 to a new target asked to contract would contract its own
