@@ -62,6 +62,18 @@ export const SANDBOX_HEAP_MB: WholeSetting = { name: "ZN_BUILD_SANDBOX_HEAP_MB",
 /** Most bytes a sandbox may send as its result (`sandbox.ts`); default 16 MB, 1 MB to 256 MB (one JSON string). */
 export const RESULT_BYTES: WholeSetting = { name: "ZN_BUILD_RESULT_BYTES", fallback: 16 * 1024 * 1024, min: 1024 * 1024, max: 256 * 1024 * 1024 };
 /**
+ * Most shipped rows one request of the data check's logic constraints holds (`data-check.ts`; a module's rows go
+ * over as many requests, each in a data sandbox of its own, as they take); default 10000, 1 to 10000000. Each
+ * violation of a request travels in its result, so this also bounds the result (ZN_BUILD_RESULT_BYTES).
+ */
+export const DATA_ROWS: WholeSetting = { name: "ZN_BUILD_DATA_ROWS", fallback: 10_000, min: 1, max: 10_000_000 };
+/**
+ * Most bytes of column values (as JSON) one request of the data check's logic constraints holds, one row at least
+ * whatever its size (`data-check.ts`); default 8 MB, 1 to 256 MB (the request is one JSON string, parsed inside
+ * the sandbox's heap, ZN_BUILD_SANDBOX_HEAP_MB).
+ */
+export const DATA_BYTES: WholeSetting = { name: "ZN_BUILD_DATA_BYTES", fallback: 8 * 1024 * 1024, min: 1, max: 256 * 1024 * 1024 };
+/**
  * How long Vue's parser may take over one view file, in milliseconds (`view-parse.ts`; its worker's start has
  * its own deadline, `VIEW_START_MS`, so this times the parse alone); a parse not done in time is stopped and
  * the file refused (ZN-E519). Default 10 s, 100 ms to 1 h.

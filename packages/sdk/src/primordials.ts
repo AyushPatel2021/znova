@@ -2,7 +2,7 @@
 // file first, `evaluate.ts`), before any module code runs. Module code runs in the same realm, and a
 // global binding is a property of `globalThis`: a model file that rebinds `Object` or `Function` would
 // otherwise turn `Object.freeze` into a no-op or make the recorder read a fake source. The sandbox also
-// freezes and locks the globals (`load.ts` `sealGlobals`); this file is the layer under that one. The
+// freezes and locks the globals (`seal.ts` `sealGlobals`); this file is the layer under that one. The
 // loader's hooks use it too (`hooks.ts`: `URL` and the SHA-256 of a file), since they run after module
 // code.
 
