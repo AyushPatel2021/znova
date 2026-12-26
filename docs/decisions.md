@@ -1333,8 +1333,11 @@ only wake a worker sooner.
   wake that finds it, its tenant on the third listing; at a cap of 1 the budget runs out after one
   extra listing, `zn_jobs_relist_capped_total` 1, and the next wake reaches the job; 150 such tenants
   and a cap of 100 relist once, not 100 times; a cap of 0 lists once a wake; a failed listing ends the
-  relist until the next wake; `zn_jobs_barren_tenants` reads the tenants marked), the setting's limits
-  in `worker.rs` and zn-server's config. *Prepared lease*
+  relist until the next wake; `zn_jobs_barren_tenants` reads the tenants marked), zn-sql's
+  `tests/across.rs` for the three facts of the real listing the relist reads (a short half from the
+  start answers its last tenant, a walk round from a marker without a job answers the last tenant
+  before it, a half at its limit lists exactly the limit), the setting's limits in `worker.rs` and
+  zn-server's config. *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
   of execution. Each writer connection now prepares it once and runs it on one generic plan. Measured
