@@ -63,6 +63,7 @@ pub fn quick() -> Config {
         bury_page: zn_jobs::BURY_PAGE,
         sweep: zn_jobs::SweepConfig::default(),
         unhandled_grace: zn_jobs::UNHANDLED_GRACE,
+        barren_max: zn_jobs::BARREN_SKIP,
     }
 }
 

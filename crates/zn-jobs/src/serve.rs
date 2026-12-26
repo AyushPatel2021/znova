@@ -34,7 +34,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::task::{Id, JoinSet};
 use zn_sql::DbError;
@@ -268,9 +268,9 @@ impl Worker {
                 down = true;
                 break;
             }
-            // Its last visit found nothing to lease, bury or tick: it waits for the next poll, like a
-            // tenant served (#598). A due schedule is always ticked (decisions 7.1's invariant).
-            if d.schedules == 0 && self.is_barren(d.tenant) {
+            // Its last visits found nothing to lease, bury or tick: it waits out its skip, like a
+            // tenant served (#598, #718). A due schedule is always ticked (decisions 7.1's invariant).
+            if d.schedules == 0 && self.is_barren(d) {
                 self.inner.metrics.skipped();
                 served.jobs.insert(d.tenant);
                 continue;
@@ -428,49 +428,124 @@ async fn grace_for(running: &mut Running, effects: bool, grace: tokio::time::Ins
     }
 }
 
-// ── listed tenants with nothing for this worker | lease kinds (#598) ──
+// ── listed tenants with nothing for this worker | lease kinds (#598), back-off (#718) ──
 
 impl Worker {
-    /// Whether the loop skips `tenant` now: its last visit, less than a poll ago, found nothing.
-    fn is_barren(&self, tenant: TenantId) -> bool {
-        self.barren()
-            .get(&tenant)
-            .is_some_and(|until| Instant::now() < *until)
+    /// Whether the loop skips the tenant listed as `d` now ([`skipped`]).
+    fn is_barren(&self, d: &DueTenant) -> bool {
+        skipped(&mut self.barren(), d, Instant::now())
     }
 
-    /// Drops the tenants whose skip has run out, so the map holds only the last poll's visits.
+    /// Drops the skips that ended more than [`crate::Config::barren_max`] ago ([`forget`]).
     fn forget_barren(&self) {
-        let now = Instant::now();
-        self.barren().retain(|_, until| now < *until);
+        forget(
+            &mut self.barren(),
+            Instant::now(),
+            self.inner.config.barren_max,
+        );
     }
 
-    /// After a visit of `d`: skipped for one poll when it was listed with due jobs and leased,
-    /// buried and enqueued nothing (every due job is of a kind this worker does not run, or held by
-    /// another worker), which would otherwise visit it again on every round a job's end starts (the
-    /// review of 2026-12-25b measured 10 a second); else no longer skipped. Never skipped after a
-    /// visit short of effect slots ([`Visit::starved`]): its effect jobs may wait only for a slot,
-    /// and the round a freed slot starts must lease them. A job enqueued for it meanwhile waits at
-    /// most that poll, as after a lost wake-up.
+    /// After a visit of `d`: skipped ([`mark`]) when it was listed with due jobs and leased, buried
+    /// and enqueued nothing (every due job is of a kind this worker does not run, or held by another
+    /// worker), which would otherwise visit it again on every round a job's end starts (the review
+    /// of 2026-12-25b measured 10 a second); else no longer skipped. Never skipped after a visit
+    /// short of effect slots ([`Visit::starved`]): its effect jobs may wait only for a slot, and the
+    /// round a freed slot starts must lease them.
     fn mark_barren(&self, d: &DueTenant, visit: &Visit) {
         let found = !visit.jobs.is_empty()
             || !visit.effects.is_empty()
             || visit.expired > 0
             || visit.unhandled > 0
             || !visit.ticked.enqueued.is_empty();
-        let mut barren = self.barren();
-        if d.ready > 0 && !found && !visit.starved {
-            barren.insert(d.tenant, Instant::now() + self.inner.config.poll);
-        } else {
-            barren.remove(&d.tenant);
-        }
+        let barren = d.ready > 0 && !found && !visit.starved;
+        let config = &self.inner.config;
+        mark(
+            &mut self.barren(),
+            d,
+            barren,
+            Instant::now(),
+            config.poll,
+            config.barren_max,
+        );
     }
 
-    fn barren(&self) -> std::sync::MutexGuard<'_, HashMap<TenantId, Instant>> {
+    fn barren(&self) -> std::sync::MutexGuard<'_, HashMap<TenantId, Skip>> {
         self.inner
             .barren
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// A listed tenant the loop skips after visits that found nothing it runs (#598), backed off
+/// (#718, docs/decisions.md 2.3 "Leases").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Skip {
+    /// Until when the loop skips it.
+    pub(crate) until: Instant,
+    /// How long this skip is: the next barren visit doubles it ([`next_skip`]).
+    pub(crate) length: Duration,
+    /// The due jobs it was listed with at that visit: a listing with more ends the skip.
+    pub(crate) ready: u32,
+}
+
+/// The skip after a barren visit: one `poll` after the first (no `last`), twice `last` after the
+/// next ones, at most `max`; a `max` below the poll gives one poll each time (no back-off).
+pub(crate) fn next_skip(last: Option<Duration>, poll: Duration, max: Duration) -> Duration {
+    let max = max.max(poll);
+    last.map_or(poll, |l| l.saturating_mul(2)).clamp(poll, max)
+}
+
+/// Whether the tenant listed as `d` is skipped at `now`: its skip has not ended and it is listed
+/// with no more due jobs than its barren visit saw. More (a job enqueued for it, or come due, since,
+/// from any process) drops the skip, so it is visited now and its back-off starts over.
+pub(crate) fn skipped(skips: &mut HashMap<TenantId, Skip>, d: &DueTenant, now: Instant) -> bool {
+    match skips.get(&d.tenant) {
+        Some(skip) if d.ready > skip.ready => {
+            skips.remove(&d.tenant);
+            false
+        }
+        Some(skip) => now < skip.until,
+        None => false,
+    }
+}
+
+/// Drops the skips that ended `max` or more before `now`. An ended skip stays that long, so the next
+/// barren visit doubles it even when the due listing reaches the tenant late (its walk round robin
+/// over many such tenants); after it the tenant starts over. So the map holds at most the tenants
+/// marked within the last two `max`.
+pub(crate) fn forget(skips: &mut HashMap<TenantId, Skip>, now: Instant, max: Duration) {
+    skips.retain(|_, skip| skip.until.checked_add(max).is_none_or(|end| now < end));
+}
+
+/// After a visit of the tenant listed as `d` at `now`: when `barren`, skipped for [`next_skip`]
+/// after the skip it had (kept by [`forget`]); else no longer skipped, its back-off over.
+pub(crate) fn mark(
+    skips: &mut HashMap<TenantId, Skip>,
+    d: &DueTenant,
+    barren: bool,
+    now: Instant,
+    poll: Duration,
+    max: Duration,
+) {
+    if !barren {
+        skips.remove(&d.tenant);
+        return;
+    }
+    let length = next_skip(skips.get(&d.tenant).map(|s| s.length), poll, max);
+    // A skip past the clock's range is no skip: the tenant is visited, never lost.
+    let Some(until) = now.checked_add(length) else {
+        skips.remove(&d.tenant);
+        return;
+    };
+    skips.insert(
+        d.tenant,
+        Skip {
+            until,
+            length,
+            ready: d.ready,
+        },
+    );
 }
 
 #[cfg(test)]

@@ -1244,7 +1244,13 @@ ZN_JOBS_UNHANDLED_GRACE_H 1 (1..720; hours
 a job of a kind no handler of the worker
 runs may stay due before a lease buries
 it, ZN-J820; above any time two releases
-with different kinds serve side by side);
+with different kinds serve side by side),
+ZN_JOBS_BARREN_MAX_MS 60000 (1..3600000;
+the longest skip of a listed tenant whose
+visits find nothing this worker runs: a
+poll after the first such visit, doubled
+on each next one up to this, at most one
+poll when below it; ZN-J721);
 the framework sweep, decisions 2.3 "The
 session sweep": ZN_JOBS_KEEP_DONE_H 168
 (24..8760; hours a done job is kept),

@@ -96,6 +96,11 @@ pub struct Config {
     /// (`ZN-J820`, `ZN_JOBS_UNHANDLED_GRACE_H`, [`UNHANDLED_GRACE`] by default, 1 to 720 hours,
     /// `ZN-J721`): longer than any time two releases with different kinds serve side by side.
     pub unhandled_grace: Duration,
+    /// The longest skip of a listed tenant whose visits find nothing this worker runs
+    /// (`ZN_JOBS_BARREN_MAX_MS`, [`BARREN_SKIP`] by default, 1 ms to [`MAX_BARREN_SKIP`], `ZN-J721`):
+    /// one poll after the first such visit, doubled on each next one up to this (#718); below the
+    /// poll, one poll each time.
+    pub barren_max: Duration,
 }
 
 impl Default for Config {
@@ -117,6 +122,7 @@ impl Default for Config {
             bury_page: BURY_PAGE,
             sweep: crate::SweepConfig::default(),
             unhandled_grace: UNHANDLED_GRACE,
+            barren_max: BARREN_SKIP,
         }
     }
 }
@@ -257,10 +263,11 @@ pub(crate) struct Inner {
     /// [`Config::unhandled_grace`] (#598).
     pub(crate) known: Vec<String>,
     /// Tenants whose last visit leased, buried and ticked nothing although listed with due jobs (jobs
-    /// of kinds this worker does not run, or rows other workers hold), until when the loop skips them
-    /// (one poll after that visit; [`crate::serve`]). Entries end after a poll, so it holds at most
-    /// the tenants visited in the last poll.
-    pub(crate) barren: std::sync::Mutex<HashMap<TenantId, Instant>>,
+    /// of kinds this worker does not run, or rows other workers hold), and their skips: a poll after
+    /// the first such visit, doubled on each next one up to [`Config::barren_max`] ([`crate::serve`],
+    /// #718). An entry is dropped `barren_max` after its skip ends, so it holds at most the tenants
+    /// marked within the last two `barren_max`.
+    pub(crate) barren: std::sync::Mutex<HashMap<TenantId, crate::serve::Skip>>,
 }
 
 /// Runs jobs of every tenant it is given. Cheap to clone; clones share one wake signal and the slots.
@@ -1255,8 +1262,9 @@ pub const MAX_UNHANDLED_GRACE: Duration = Duration::from_hours(720);
 
 /// `ZN-J721` unless the due page is 1 to `zn_sql::across::MAX_DUE_LIMIT` tenants, the visit bound
 /// 1 ms to [`MAX_VISIT`] (five minutes, the default lease: a bound above it no longer bounds a visit
-/// in any useful sense), the burial page 1 to `zn_sql::queue::BURY_MAX` jobs and the sweep's
-/// settings in their ranges (`crate::sweep::check_sweep`).
+/// in any useful sense), the burial page 1 to `zn_sql::queue::BURY_MAX` jobs, the unhandled grace 1
+/// to 720 hours, the longest barren skip 1 ms to [`MAX_BARREN_SKIP`] and the sweep's settings in
+/// their ranges (`crate::sweep::check_sweep`).
 ///
 /// # Errors
 /// `ZN-J721` naming the setting, its value and its range.
@@ -1303,6 +1311,15 @@ pub(crate) fn check_poll(config: &Config) -> Result<(), JobsError> {
             value: hours,
             min: 1,
             max: max_hours,
+        });
+    }
+    let (barren, max_barren) = (millis(config.barren_max), millis(MAX_BARREN_SKIP));
+    if !(1..=max_barren).contains(&barren) {
+        return Err(JobsError::Poll {
+            setting: "ZN_JOBS_BARREN_MAX_MS",
+            value: barren,
+            min: 1,
+            max: max_barren,
         });
     }
     crate::sweep::check_sweep(&config.sweep)
@@ -1715,3 +1732,46 @@ impl Worker {
 
 #[cfg(test)]
 mod give_back_tests;
+
+// ── the longest skip of a barren tenant | back-off (#718) ──
+
+/// The longest skip of a listed tenant whose visits find nothing this worker runs, by default
+/// (`ZN_JOBS_BARREN_MAX_MS`): such a tenant costs about one lease a minute once backed off, and a
+/// job enqueued for it that its due count cannot show waits at most this long.
+pub const BARREN_SKIP: Duration = Duration::from_mins(1);
+/// The longest `ZN_JOBS_BARREN_MAX_MS`: one hour, the shortest unhandled grace, so the burial past
+/// the grace is never later than one more grace.
+pub const MAX_BARREN_SKIP: Duration = Duration::from_hours(1);
+
+#[cfg(test)]
+mod barren_tests {
+    use std::time::Duration;
+
+    use super::{BARREN_SKIP, Config, MAX_BARREN_SKIP, check_poll};
+
+    #[test]
+    fn the_longest_barren_skip_is_checked_at_its_limits() {
+        let with = |ms: u64| {
+            check_poll(&Config {
+                barren_max: Duration::from_millis(ms),
+                ..Config::default()
+            })
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(Config::default().barren_max, BARREN_SKIP);
+        assert_eq!(BARREN_SKIP, Duration::from_mins(1));
+        let top = u64::try_from(MAX_BARREN_SKIP.as_millis()).unwrap_or(u64::MAX);
+        assert_eq!(top, 3_600_000);
+        assert_eq!((with(1), with(top)), (Ok(()), Ok(())));
+        for ms in [0, top + 1] {
+            let refused = with(ms);
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-J721: ZN_JOBS_BARREN_MAX_MS ")
+                        && e.contains("3600000")),
+                "{ms}: {refused:?}"
+            );
+        }
+    }
+}

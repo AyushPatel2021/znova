@@ -353,6 +353,10 @@ pub struct Config {
     /// delete's walk reads and notes per page (`zn_logic::effects::Effects::deleting`); a walk
     /// reaching more reads further pages, never fewer rows (docs/decisions.md 2.2).
     pub cascade_inline: u32,
+    /// `ZN_JOBS_BARREN_MAX_MS` (60,000, 1 to 3,600,000): the longest skip of a listed tenant whose
+    /// visits find nothing the worker runs, doubled from one poll on each such visit
+    /// (docs/decisions.md 2.3 "Leases", #718).
+    pub jobs_barren_max: Duration,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -489,6 +493,7 @@ impl fmt::Debug for Config {
             .field("jobs_unhandled_grace", &self.jobs_unhandled_grace)
             .field("writes", &self.writes)
             .field("cascade_inline", &self.cascade_inline)
+            .field("jobs_barren_max", &self.jobs_barren_max)
             .finish()
     }
 }
@@ -636,6 +641,7 @@ impl Config {
             jobs_unhandled_grace: jobs_unhandled_grace(&get)?,
             writes: writes(&get, lock_cap(&get)?)?,
             cascade_inline: cascade_inline(&get, lock_cap(&get)?)?,
+            jobs_barren_max: jobs_barren_max(&get)?,
         };
         config.relax_fits()?;
         config.blocking_fits().map(|()| config)
@@ -2482,6 +2488,22 @@ fn cascade_inline(
     let default = u64::from(zn_logic::effects::REACH_PAGE).min(most);
     let n = number(get, "ZN_CASCADE_INLINE", default, 1, most)?;
     u32::try_from(n).map_err(|_| err("ZN_CASCADE_INLINE", "too large"))
+}
+
+// ── the longest skip of a barren tenant | jobs back-off (#718) ──
+
+/// `ZN_JOBS_BARREN_MAX_MS`: 1 to [`zn_jobs::MAX_BARREN_SKIP`] in milliseconds,
+/// [`zn_jobs::BARREN_SKIP`] by default.
+fn jobs_barren_max(get: &impl Fn(&str) -> Option<String>) -> Result<Duration, ConfigError> {
+    let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    number(
+        get,
+        "ZN_JOBS_BARREN_MAX_MS",
+        millis(zn_jobs::BARREN_SKIP),
+        1,
+        millis(zn_jobs::MAX_BARREN_SKIP),
+    )
+    .map(Duration::from_millis)
 }
 
 #[cfg(test)]
@@ -5349,6 +5371,28 @@ mod tests {
             assert!(
                 got.as_ref().is_err_and(|e| e.contains("ZN_CASCADE_INLINE")),
                 "{refused}: {got:?}"
+            );
+        }
+    }
+
+    // ── the longest skip of a barren tenant | jobs back-off (#718) ──
+
+    #[test]
+    fn the_longest_barren_skip_is_a_setting_checked_at_its_limits() {
+        let max = |v: &str| with(&[("ZN_JOBS_BARREN_MAX_MS", v)]).map(|c| c.jobs_barren_max);
+        assert_eq!(
+            with(&[]).map(|c| c.jobs_barren_max),
+            Ok(zn_jobs::BARREN_SKIP)
+        );
+        assert_eq!(max("1"), Ok(Duration::from_millis(1)));
+        assert_eq!(max("3600000"), Ok(zn_jobs::MAX_BARREN_SKIP));
+        for value in ["0", "3600001", "1.5", ""] {
+            let refused = max(value).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_BARREN_MAX_MS")),
+                "{value}: {refused:?}"
             );
         }
     }

@@ -945,19 +945,34 @@ only wake a worker sooner.
   keyed job again adds nothing meanwhile; an admin action requeues a dead job ("Requeue of a dead job" below, #660).
   `zn_jobs_unhandled_total` counts them, and the `ZN-J820` log line names the tenant, the count and
   the first 10 of their kinds by name (`zn_sql::queue::UNHANDLED_NAMES`, bounded however many kinds). Until the grace ends, the worker skips a listed tenant whose
-  last visit (less than a poll ago) leased, buried and enqueued nothing although listed with due jobs
+  last visit leased, buried and enqueued nothing although listed with due jobs
   (`serve.rs`, `zn_jobs_visits_skipped_total`), so the rounds a job's end starts no longer visit it
-  again and again: one visit per poll at most, and a job enqueued for it meanwhile waits that poll at
-  most, as after a lost wake-up; a tenant with a due schedule is always visited (7.1's invariant), and
+  again and again; a tenant with a due schedule is always visited (7.1's invariant), and
   so is one whose last visit got fewer effect slots than it wanted (at its effect share, or the pool
   full; `Visit::starved`, rv659): its empty lease says nothing about its jobs, and the round a freed
-  slot starts must lease them. The
+  slot starts must lease them. *Back-off* (2026-12-26, #718): the skip is a poll after the first such
+  visit and doubles on each next one, up to `ZN_JOBS_BARREN_MAX_MS` (60,000 by default, 1 to 3,600,000;
+  below the poll it is one poll, the skip without back-off). Reason: one poll each was still a visit
+  per poll per tenant for the whole grace (the review of 2026-12-26 measured 100 such tenants at
+  3,340 empty leases in 52 s, 64 a second, 4 statements each, and no job ran); with the back-off such
+  a tenant costs about one lease a minute after its first six. The skip ends early, and the back-off
+  starts over, when the tenant is listed with more due jobs than its barren visit saw (a job enqueued
+  for it or come due since, from any process: the listing's count is the one signal every worker
+  shares, and no wake names a tenant), and when a visit finds work. A job enqueued for such a tenant
+  waits at most the skip, and only when its count cannot rise: at the listing's cap (1,000 due jobs)
+  or when another job of the tenant left the due set at the same time (a lease by a worker that runs
+  that kind). The burial past the grace waits at most one skip too. A skip that ended is kept for one
+  `ZN_JOBS_BARREN_MAX_MS` more, so the doubling survives a due listing that reaches the tenant late
+  (round robin over many such tenants), then dropped: the map holds at most the tenants marked within
+  the last two maxima, each a few words. Statements unchanged: a skipped visit sends none, a visit the
+  same 4 (`tests/barren.rs`, `tests/budget.rs`). The
   due listing itself is unchanged: it cannot know which kinds the other workers run, and listing a
   tenant costs one descent. Tested: `crates/zn-jobs/tests/unhandled.rs` (the grace, both states, a
   suspended tenant, the page, the upgrade over the previous release) and `tests/barren.rs` (twenty rounds
   after the first visit send no statement; a due schedule is still ticked; a visit that finds work
   clears the skip; a tenant short of an effect slot is never skipped, so its next effect job is leased
-  on the round its first one's end starts), `tests/logs.rs` (the line names the kinds). *Prepared lease*
+  on the round its first one's end starts; a listing with one due job more visits it at once and the job
+  runs; the doubling, the cap and the start over in `serve/tests.rs`), `tests/logs.rs` (the line names the kinds). *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
   of execution. Each writer connection now prepares it once and runs it on one generic plan. Measured
@@ -1576,6 +1591,19 @@ only wake a worker sooner.
     does a give-back of 10 or 40 leased jobs by their tokens (#663), there and beside 200,000
     running jobs of its tenant, where its plan is shown to probe the primary key per listed job,
     never the tenant's running set.
+    *Running jobs by kind* (2026-12-26, #717; framework migration `jobs-0008-running-kind`, risk R0, an
+    expand step built concurrently, no rewrite, no data change, so `SYNC_VERSION` stays): the running
+    branch of the busy check and of a tick's firings probes `zn_job__running_kind__ix (tenant_id, kind)
+    WHERE state = 'running'`. Neither `zn_job__kind_lease__ix` (attempts left only) nor
+    `zn_job__running__ix` (by `lease_until`) answers `state = 'running' AND kind = k`, so a kind with no
+    running job walked the tenant's running rows or the table: the review of 2026-12-26 measured a
+    firing of such a kind at 122 to 161 ms and the busy check at 148 ms (a sequential scan of 1.01M rows,
+    14,500 buffers, beside 90,000 running jobs), and 0.7 ms and 2 buffers with the index. Plan gate
+    (`queue_plans.rs`, 90,000 running jobs of ten kinds, one on its last attempt, 210,000 ready): the
+    busy check reads 4 to 6 buffers (0.1 ms) for a kind with no job, a running kind, the last attempt
+    and the ready kind, and each firing 6 (24 to 46 for the one that enqueues); without the index the
+    first was a sequential scan of 4,188 buffers (33 ms). The cost: a lease writes one index entry
+    more (a finish leaves the partial index); the statements and their counts are unchanged.
   - *Round trips* (rule 17, `crates/zn-jobs/tests/budget.rs`): a visit with no job sends 9
     statements in 4 round trips (9 in 6 before #664; the tick's transaction with its lock, schedules and
     deferrals, 5 in 2, 5 in 4 before; then the lease's transaction, 4 in 2: its `BEGIN` with the tenant and the one lease statement

@@ -73,6 +73,8 @@ pub use requeue::{
     Requeue, RequeueError, RequeuePage, RequeueTotals, Requeued, requeue, requeue_body,
     requeue_run,
 };
+// Appended: the back-off of a barren tenant's skip (#718).
+pub use worker::{BARREN_SKIP, MAX_BARREN_SKIP};
 
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";
