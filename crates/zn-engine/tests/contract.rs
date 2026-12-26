@@ -624,7 +624,18 @@ fn the_view_vectors_entries_are_in_the_contract_s_form() {
                 Ok(written) => assert_eq!(&written, entry, "{name}: written back unchanged"),
                 Err(e) => panic!("{name}: {e}"),
             }
-            assert!(file["source"].is_string(), "{name}: source");
+            // The source as the build reads it: one `<template>` block holding the root (4.4).
+            let source = file["source"].as_str().unwrap_or_default();
+            assert!(
+                source.starts_with("<template>\n") && source.contains("\n</template>\n"),
+                "{name}: the source is wrapped in its <template> block"
+            );
+            // The root on line 2, so a patch's line is 2 and a view's first node is below it.
+            if entry.get("ops").is_some() {
+                assert_eq!(entry["line"], 2, "{name}: a patch root sits on line 2");
+            } else if let Some(first) = entry["template"][0]["line"].as_u64() {
+                assert!(first >= 3, "{name}: a view's nodes are below its root");
+            }
         }
     }
     let urls = read_json(&spec().join("vectors/url.json"));

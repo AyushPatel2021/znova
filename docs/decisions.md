@@ -7709,8 +7709,10 @@ upgrade fixture, and the open item "Compiled client per module set" stays open. 
   `ZN-E535` with a pointer, so a hand-edited manifest gets the code and the place instead of a parse error; a wrap's
   `with` is read as an element. Reason: the build never writes a misfit key, so the choice only decides which
   answer an edited manifest gets, and a code with a pointer is the better one. `spec/vectors/views.json` holds each
-  case as a module set of files, each with its source as the build reads it and the entry the build writes for
-  it, and the expected finding (code, module, pointer, line, severity) or `ok`; `url.json` holds each value with
+  case as a module set of files, each with its source as the build reads it (the root inside its one
+  `<template>` block, so the root is on line 2) and the entry the build writes for it, the expected finding (code,
+  module, pointer, line, severity) or `ok`, and its side: `both`, `check` (only `zn check` can judge it) or `build`
+  (only the build can, such as a file's blocks, which the manifest never holds); `url.json` holds each value with
   its answer in both modes.
 
 **2. Bounds** (rule 18). Named constants of the contract in `manifest/view.rs`, copied in `view-limits.ts`: structural
