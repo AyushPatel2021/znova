@@ -1322,7 +1322,12 @@ the longest skip of a listed tenant whose
 visits find nothing this worker runs: a
 poll after the first such visit, doubled
 on each next one up to this, at most one
-poll when below it; ZN-J721);
+poll when below it; ZN-J721),
+ZN_JOBS_RELIST_MAX 10 (0..1000; extra due
+listings per poll after a full page of
+skipped tenants, up to one wrap of the
+walk; 0: none; ZN-J721, decisions 2.3
+"Leases");
 the framework sweep, decisions 2.3 "The
 session sweep": ZN_JOBS_KEEP_DONE_H 168
 (24..8760; hours a done job is kept),

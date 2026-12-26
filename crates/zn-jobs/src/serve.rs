@@ -44,6 +44,7 @@ use zn_sql::query::TenantId;
 use zn_sql::queue::Leased;
 
 use crate::error::code;
+use crate::metrics::Failure;
 use crate::worker::{Admit, Outcome, Visit, Worker};
 
 /// Tenants asked for per due listing.
@@ -203,12 +204,21 @@ impl Worker {
         let mut shutdown = std::pin::pin!(shutdown);
         let mut running = Running::default();
         let mut cursor = Resume::default();
+        let mut budget = RelistBudget::default();
         let mut down = false;
         while !down {
             running.reap();
-            down = self
+            let mut round = self
                 .round(due, &mut cursor, &mut running, shutdown.as_mut())
                 .await;
+            // A page of skipped tenants lists again at once, within the budget (#733).
+            while !round.down && self.relists(&mut budget, round.relist.as_ref()) {
+                running.reap();
+                round = self
+                    .round(due, &mut cursor, &mut running, shutdown.as_mut())
+                    .await;
+            }
+            down = round.down;
             if down {
                 break;
             }
@@ -228,17 +238,22 @@ impl Worker {
     }
 
     /// One round: one due listing, then a visit per listed tenant while slots are free; the marker
-    /// moves only past the tenants served. Whether shutdown came meanwhile.
+    /// moves only past the tenants served. Whether shutdown came meanwhile, and what the listing
+    /// tells [`relist`] (none when nothing was listed).
     async fn round<D: Due, F: Future<Output = ()>>(
         &self,
         due: &D,
         cursor: &mut Resume,
         running: &mut Running,
         mut shutdown: Pin<&mut F>,
-    ) -> bool {
+    ) -> Round {
+        let idle = Round {
+            down: false,
+            relist: None,
+        };
         let stats = self.inner.slots.stats();
         if stats.in_use >= stats.total {
-            return false;
+            return idle;
         }
         let bound = self.inner.config.visit;
         let page = match tokio::time::timeout(bound, due.due(*cursor, self.inner.config.due_page))
@@ -247,18 +262,22 @@ impl Worker {
             Ok(Ok(page)) => page,
             Ok(Err(e)) => {
                 tracing::warn!(code = code::DUE_LISTING, error = %e, "cannot list tenants with due work; retrying next poll");
-                return false;
+                self.inner.metrics.failed(Failure::DueListing);
+                return idle;
             }
             Err(_) => {
+                self.inner.metrics.failed(Failure::DueListing);
                 tracing::warn!(
                     code = code::DUE_LISTING,
                     "listing tenants with due work timed out; retrying next poll"
                 );
-                return false;
+                return idle;
             }
         };
         let mut served = Served::default();
         let mut down = false;
+        // Every listed tenant skipped so far (none visited, none at its share, no full break).
+        let mut skips_only = !page.tenants.is_empty();
         self.listed_barren(*cursor, &page);
         // Ready walk order: the tenants after the ready marker first, then from the start.
         let mut order = page.tenants.clone();
@@ -276,6 +295,7 @@ impl Worker {
                 served.jobs.insert(d.tenant);
                 continue;
             }
+            skips_only = false;
             match self.visit_listed(d, running).await {
                 Visited::Served { ticked } => {
                     served.jobs.insert(d.tenant);
@@ -292,8 +312,18 @@ impl Worker {
                 Visited::Full => break,
             }
         }
+        let before = *cursor;
         *cursor = advance(*cursor, &page, &served);
-        down
+        self.inner.metrics.owed(self.owed_ticks());
+        Round {
+            down,
+            relist: Some(Relist::of(
+                before,
+                &page,
+                skips_only,
+                self.inner.config.due_page,
+            )),
+        }
     }
 
     /// Visits one listed tenant: on free slots of its own, its tick (when a schedule is due) and a
@@ -443,8 +473,13 @@ impl Worker {
     fn listed_barren(&self, before: Resume, page: &DuePage) {
         let config = &self.inner.config;
         let mut barren = self.barren();
-        forget(&mut barren, Instant::now(), config.poll, config.barren_max);
+        let backed_off = forget(&mut barren, Instant::now(), config.poll, config.barren_max);
         emptied(&mut barren, before, page);
+        let metrics = &self.inner.metrics;
+        metrics.barren(barren.skips.len());
+        if let Some(n) = backed_off {
+            metrics.backed_off(n);
+        }
     }
 
     /// After a visit of `d`: skipped ([`mark`]) when it was listed with due jobs and leased, buried
@@ -461,14 +496,16 @@ impl Worker {
             || !visit.ticked.enqueued.is_empty();
         let barren = d.ready > 0 && !found && !visit.starved;
         let config = &self.inner.config;
+        let mut skips = self.barren();
         mark(
-            &mut self.barren(),
+            &mut skips,
             d,
             barren,
             Instant::now(),
             config.poll,
             config.barren_max,
         );
+        self.inner.metrics.barren(skips.skips.len());
     }
 
     fn barren(&self) -> std::sync::MutexGuard<'_, Barren> {
@@ -536,19 +573,31 @@ pub(crate) fn skipped(barren: &mut Barren, d: &DueTenant, now: Instant) -> bool 
 /// [`Barren::forgot`]), so a round a job's end starts never walks the map. An ended skip stays that
 /// long, so the next barren visit doubles it even when the due listing reaches the tenant late (its
 /// walk round robin over many such tenants); after it the tenant starts over. So the map holds at
-/// most the tenants marked within the last two `max` and a poll.
-pub(crate) fn forget(barren: &mut Barren, now: Instant, poll: Duration, max: Duration) {
+/// most the tenants marked within the last two `max` and a poll. When it walked, how many of the
+/// skips it kept have not ended (`zn_jobs_barren_backed_off`, counted in the same walk).
+pub(crate) fn forget(
+    barren: &mut Barren,
+    now: Instant,
+    poll: Duration,
+    max: Duration,
+) -> Option<usize> {
     if barren
         .forgot
         .and_then(|last| last.checked_add(poll))
         .is_some_and(|next| now < next)
     {
-        return;
+        return None;
     }
     barren.forgot = Some(now);
-    barren
-        .skips
-        .retain(|_, skip| skip.until.checked_add(max).is_none_or(|end| now < end));
+    let mut backed_off = 0;
+    barren.skips.retain(|_, skip| {
+        let keep = skip.until.checked_add(max).is_none_or(|end| now < end);
+        if keep && now < skip.until {
+            backed_off += 1;
+        }
+        keep
+    });
+    Some(backed_off)
 }
 
 /// After a visit of the tenant listed as `d` at `now`: when `barren`, skipped for [`next_skip`]
@@ -675,6 +724,143 @@ fn passed(before: Option<TenantId>, answer: Option<TenantId>, id: i64) -> bool {
         .into_iter()
         .flatten()
         .any(|range| std::ops::RangeBounds::contains(&range, &id))
+}
+
+// ── a page of skipped tenants lists again at once, within a bound (#733) ──
+
+/// What [`Worker::round`] did: whether shutdown came, and what its listing tells [`relist`].
+struct Round {
+    down: bool,
+    relist: Option<Relist>,
+}
+
+/// What one listing tells [`relist`] (docs/decisions.md 2.3 "Leases", the relist).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Relist {
+    /// Every tenant listed was skipped: none visited, none at its share, no round cut short by
+    /// full slots, and the page not empty.
+    pub(crate) skips_only: bool,
+    /// The page lists at least the page size of tenants with due jobs, so a job half may have
+    /// stopped on its limit with more after it.
+    pub(crate) full: bool,
+    /// The ready and lease halves' markers before the listing.
+    pub(crate) before: [Option<TenantId>; 2],
+    /// Where the ready and lease halves stopped.
+    pub(crate) answer: [Option<TenantId>; 2],
+}
+
+impl Relist {
+    fn of(before: Resume, page: &DuePage, skips_only: bool, due_page: u32) -> Self {
+        let jobs = page.tenants.iter().filter(|d| d.ready > 0).count();
+        Self {
+            skips_only,
+            full: jobs >= usize::try_from(due_page).unwrap_or(usize::MAX),
+            before: [before.ready, before.leases],
+            answer: [page.resume.ready, page.resume.leases],
+        }
+    }
+}
+
+/// The relist's budget and the series of listings since it refilled.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct RelistBudget {
+    /// When the budget last refilled: it refills a poll after, whatever woke the loop.
+    pub(crate) refilled: Option<Instant>,
+    /// Extra listings since the refill.
+    pub(crate) used: u32,
+    /// Listings in the series: the pages of skipped tenants in a row since the refill or since the
+    /// last listing that found a tenant to visit, extra or not.
+    pub(crate) listings: u32,
+    /// Each job half's marker before the series' first listing (`None`: from the first tenant).
+    pub(crate) start: [Option<TenantId>; 2],
+    /// Each job half has walked past its start since the series' first listing.
+    pub(crate) came_round: [bool; 2],
+}
+
+/// What [`relist`] decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// List again at once.
+    Relist,
+    /// Wait for the poll, a wake or a job's end, as before.
+    Wait,
+    /// It would list again, but the budget is spent (`zn_jobs_relist_capped_total`).
+    Capped,
+}
+
+/// Whether the loop lists again at once after a listing that told `r` (`None`: nothing listed, an
+/// error or a timeout), at `now`, with at most `max` extra listings per `poll`. It relists when the
+/// page was all skipped tenants, it was full, a job half has not yet walked round past where the
+/// series started, and the budget has room. The budget refills once `poll` has passed since the
+/// last refill, so job ends and wakes never multiply it. The series starts over with the refill and
+/// after a page with a tenant to visit: the wrap bounds a run of skipped pages, and the walk past a
+/// visited tenant is new ground (the budget still bounds the listings of a poll).
+pub(crate) fn relist(
+    state: &mut RelistBudget,
+    r: Option<&Relist>,
+    now: Instant,
+    poll: Duration,
+    max: u32,
+) -> Next {
+    let Some(r) = r else {
+        return Next::Wait;
+    };
+    let due = state
+        .refilled
+        .and_then(|at| at.checked_add(poll))
+        .is_none_or(|next| now >= next);
+    if due {
+        state.refilled = Some(now);
+        state.used = 0;
+        state.listings = 0;
+    }
+    if !r.skips_only {
+        state.listings = 0;
+        return Next::Wait;
+    }
+    if state.listings == 0 {
+        state.start = r.before;
+        state.came_round = [false; 2];
+    }
+    state.listings = state.listings.saturating_add(1);
+    // From the series' second listing on: a half whose walk passed its start has wrapped. (The
+    // first listing starts at the start itself, and a `None` start reads as the first id, which a
+    // walk from the first tenant always passes.)
+    if state.listings > 1 {
+        for half in 0..2 {
+            let start = state.start[half].map_or(i64::MIN, |t| t.0);
+            if passed(r.before[half], r.answer[half], start) {
+                state.came_round[half] = true;
+            }
+        }
+    }
+    if max == 0 || !r.full || state.came_round.iter().all(|&w| w) {
+        return Next::Wait;
+    }
+    if state.used >= max {
+        return Next::Capped;
+    }
+    state.used = state.used.saturating_add(1);
+    Next::Relist
+}
+
+impl Worker {
+    /// [`relist`] with this worker's settings, counted (`zn_jobs_relists_total`,
+    /// `zn_jobs_relist_capped_total`).
+    fn relists(&self, budget: &mut RelistBudget, r: Option<&Relist>) -> bool {
+        let config = &self.inner.config;
+        match relist(budget, r, Instant::now(), config.poll, config.relist_max) {
+            Next::Relist => {
+                self.inner.metrics.relisted();
+                true
+            }
+            Next::Capped => {
+                self.inner.metrics.relist_capped();
+                false
+            }
+            Next::Wait => false,
+        }
+    }
 }
 
 #[cfg(test)]
