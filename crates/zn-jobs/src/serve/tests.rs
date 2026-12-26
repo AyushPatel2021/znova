@@ -156,7 +156,7 @@ fn repeated_barren_visits_double_the_skip_up_to_its_limit() {
         assert!(skipped(
             &mut skips,
             &due(10),
-            skip.until - Duration::from_millis(1)
+            now + skip.length.saturating_sub(Duration::from_millis(1))
         ));
         assert!(!skipped(&mut skips, &due(10), skip.until));
         now = skip.until;
@@ -231,7 +231,11 @@ fn an_ended_skip_is_kept_for_the_longest_skip_then_forgotten() {
     mark(&mut skips, &due(10), true, now, POLL, MAX);
     let until = now + Duration::from_secs(2);
     // Ended, but kept: a late visit still doubles it.
-    forget(&mut skips, until + MAX - Duration::from_millis(1), MAX);
+    forget(
+        &mut skips,
+        until + MAX.saturating_sub(Duration::from_millis(1)),
+        MAX,
+    );
     assert_eq!(length(&skips), Some(Duration::from_secs(2)));
     let late = until + Duration::from_secs(30);
     assert!(!skipped(&mut skips, &due(10), late));
