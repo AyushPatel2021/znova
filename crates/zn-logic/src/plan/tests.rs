@@ -245,3 +245,22 @@ async fn building_a_plan_with_formulas_sends_nothing() {
     assert_eq!(plan.formulas(handle(&reg, "calc:record")).len(), 7);
     assert_eq!(counts, zn_sql::meter::Counts::default());
 }
+
+#[test]
+fn the_stored_computes_are_listed_by_table() {
+    let reg = registry();
+    let plan = Plan::new(&reg);
+    let id = |n: &str| Ident::new(n).unwrap_or_else(|e| panic!("{e:?}"));
+    let stored = plan.stored_columns();
+    assert_eq!(
+        stored.get(&id("sales_order")),
+        Some(&HashSet::from([id("total")]))
+    );
+    assert_eq!(
+        stored.get(&id("sales_order_line")),
+        Some(&HashSet::from([id("amount")]))
+    );
+    // Only tables with a stored compute.
+    assert_eq!(stored.len(), 2, "{stored:?}");
+    assert!(Plan::default().stored_columns().is_empty());
+}
