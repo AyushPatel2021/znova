@@ -99,10 +99,10 @@ fn every_check_case_finds_exactly_what_it_expects() {
 }
 
 /// A vector file holding `source` and `entry`, with `fill` when given.
-fn fill_file(source: &str, entry: Json, fill: Option<Json>) -> Json {
+fn fill_file(source: &str, entry: &Json, form: Option<Json>) -> Json {
     let mut file = serde_json::json!({"source": source, "entry": entry});
-    if let Some(fill) = fill {
-        file["fill"] = fill;
+    if let Some(form) = form {
+        file["fill"] = form;
     }
     file
 }
@@ -110,13 +110,13 @@ fn fill_file(source: &str, entry: Json, fill: Option<Json>) -> Json {
 #[test]
 fn the_fill_form_expands_the_source_and_the_entry_in_place() {
     let node = serde_json::json!({"tag": "b", "line": 3});
-    let fill = serde_json::json!({"times": 3, "source": "<b/>$&$$", "node": node});
+    let form = serde_json::json!({"times": 3, "source": "<b/>$&$$", "node": node});
     let entry = serde_json::json!({"template": [{"tag": "div", "children": [
         {"tag": "i"}, {"fill": true}, {"tag": "u"}]}]});
     let mut file = fill_file(
         "<template>\n<div><i/>@@fill@@<u/></div>\n</template>\n",
-        entry,
-        Some(fill),
+        &entry,
+        Some(form),
     );
     assert_eq!(expand_fill(&mut file), Ok(()));
     // Taken literally: no replacement pattern is read.
@@ -131,20 +131,20 @@ fn the_fill_form_expands_the_source_and_the_entry_in_place() {
     );
     // Zero copies leave the list without the mark; `content` and `template` are node lists too.
     for key in ["template", "content"] {
-        let fill = serde_json::json!({"times": 0, "source": "<b/>", "node": {"tag": "b"}});
+        let form = serde_json::json!({"times": 0, "source": "<b/>", "node": {"tag": "b"}});
         let entry = serde_json::json!({ key: [{"fill": true}] });
-        let mut file = fill_file("@@fill@@", entry, Some(fill));
+        let mut file = fill_file("@@fill@@", &entry, Some(form));
         assert_eq!(expand_fill(&mut file), Ok(()), "{key}");
         assert_eq!(file["source"], "");
         assert_eq!(file["entry"][key], serde_json::json!([]));
     }
     // The copies are not walked again, so a node holding a mark is copied as it is.
     let marked = serde_json::json!({"tag": "b", "children": [{"fill": true}]});
-    let fill = serde_json::json!({"times": 2, "source": "x", "node": marked});
+    let form = serde_json::json!({"times": 2, "source": "x", "node": marked});
     let mut file = fill_file(
         "@@fill@@",
-        serde_json::json!({"template": [{"fill": true}]}),
-        Some(fill),
+        &serde_json::json!({"template": [{"fill": true}]}),
+        Some(form),
     );
     assert_eq!(expand_fill(&mut file), Ok(()));
     assert_eq!(
@@ -154,7 +154,7 @@ fn the_fill_form_expands_the_source_and_the_entry_in_place() {
     // A file without fill and without marks is left as it is.
     let plain = fill_file(
         "<template>\n<b/>\n</template>\n",
-        serde_json::json!({"template": []}),
+        &serde_json::json!({"template": []}),
         None,
     );
     let mut same = plain.clone();
@@ -248,8 +248,8 @@ fn each_malformed_fill_fails_the_case() {
             "the entry mark is not in a list of nodes",
         ),
     ];
-    for (source, entry, fill, why) in cases {
-        let mut file = fill_file(source, entry.clone(), fill);
+    for (source, entry, form, why) in cases {
+        let mut file = fill_file(source, &entry, form);
         assert_eq!(
             expand_fill(&mut file),
             Err(why.to_owned()),

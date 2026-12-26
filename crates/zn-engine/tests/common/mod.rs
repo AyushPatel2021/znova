@@ -259,19 +259,19 @@ pub fn expand_fill(file: &mut Json) -> Result<(), String> {
         .as_str()
         .map_or(0, |s| s.matches(FILL_SOURCE_MARK).count());
     let entry_marks = fill_marks(&file["entry"]);
-    let Some(fill) = file.get("fill").cloned() else {
+    let Some(form) = file.get("fill").cloned() else {
         return if source_marks == 0 && entry_marks == 0 {
             Ok(())
         } else {
             Err("a fill mark in a file without fill".to_owned())
         };
     };
-    let times = fill["times"]
+    let times = form["times"]
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
         .ok_or("fill times is not a whole number from 0")?;
-    let text = fill["source"].as_str().ok_or("fill source is not text")?;
-    let node = fill["node"].clone();
+    let text = form["source"].as_str().ok_or("fill source is not text")?;
+    let node = form["node"].clone();
     if !node.is_object() {
         return Err("fill node is not an object".to_owned());
     }
