@@ -58,6 +58,11 @@ impl Ident {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// `"id"`, every table's key column.
+    pub(crate) fn id() -> Self {
+        Self("id".to_owned())
+    }
 }
 
 impl fmt::Display for Ident {
