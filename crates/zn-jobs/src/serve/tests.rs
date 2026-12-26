@@ -775,3 +775,35 @@ fn the_cap_is_checked_at_zero_one_and_ten() {
     assert!(ten[..10].iter().all(|&n| n == Next::Relist), "{ten:?}");
     assert_eq!(ten[10..], [Next::Capped, Next::Capped]);
 }
+
+#[test]
+fn a_page_with_a_visit_starts_the_series_over() {
+    let now = Instant::now();
+    let mut budget = RelistBudget::default();
+    // From the first tenant round past the end: the walk passed its start (`None`).
+    let got = decide(
+        &mut budget,
+        now,
+        100,
+        &[
+            listing(true, true, None, Some(100)),
+            listing(true, true, Some(100), Some(20)),
+        ],
+    );
+    assert_eq!(got, [Next::Relist, Next::Wait]);
+    // A page with a visit ends that series; the skipped pages after it start a new one from 50.
+    let got = decide(
+        &mut budget,
+        now,
+        100,
+        &[
+            listing(false, true, Some(20), Some(50)),
+            listing(true, true, Some(50), Some(150)),
+            listing(true, true, Some(150), Some(40)),
+            listing(true, true, Some(40), Some(60)),
+        ],
+    );
+    assert_eq!(got, [Next::Wait, Next::Relist, Next::Relist, Next::Wait]);
+    assert_eq!(budget.start, [Some(t(50)); 2]);
+    assert_eq!(budget.used, 3, "one budget for the poll across both series");
+}

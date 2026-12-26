@@ -764,7 +764,8 @@ pub(crate) struct RelistBudget {
     pub(crate) refilled: Option<Instant>,
     /// Extra listings since the refill.
     pub(crate) used: u32,
-    /// Listings in the series (every listing since the refill, extra or not).
+    /// Listings in the series: the pages of skipped tenants in a row since the refill or since the
+    /// last listing that found a tenant to visit, extra or not.
     pub(crate) listings: u32,
     /// Each job half's marker before the series' first listing (`None`: from the first tenant).
     pub(crate) start: [Option<TenantId>; 2],
@@ -787,7 +788,9 @@ pub(crate) enum Next {
 /// error or a timeout), at `now`, with at most `max` extra listings per `poll`. It relists when the
 /// page was all skipped tenants, it was full, a job half has not yet walked round past where the
 /// series started, and the budget has room. The budget refills once `poll` has passed since the
-/// last refill, and the series starts over with it, so job ends and wakes never multiply it.
+/// last refill, so job ends and wakes never multiply it. The series starts over with the refill and
+/// after a page with a tenant to visit: the wrap bounds a run of skipped pages, and the walk past a
+/// visited tenant is new ground (the budget still bounds the listings of a poll).
 pub(crate) fn relist(
     state: &mut RelistBudget,
     r: Option<&Relist>,
@@ -803,13 +806,17 @@ pub(crate) fn relist(
         .and_then(|at| at.checked_add(poll))
         .is_none_or(|next| now >= next);
     if due {
-        *state = RelistBudget {
-            refilled: Some(now),
-            used: 0,
-            listings: 0,
-            start: r.before,
-            came_round: [false; 2],
-        };
+        state.refilled = Some(now);
+        state.used = 0;
+        state.listings = 0;
+    }
+    if !r.skips_only {
+        state.listings = 0;
+        return Next::Wait;
+    }
+    if state.listings == 0 {
+        state.start = r.before;
+        state.came_round = [false; 2];
     }
     state.listings = state.listings.saturating_add(1);
     // From the series' second listing on: a half whose walk passed its start has wrapped. (The
@@ -823,7 +830,7 @@ pub(crate) fn relist(
             }
         }
     }
-    if max == 0 || !r.skips_only || !r.full || state.came_round.iter().all(|&w| w) {
+    if max == 0 || !r.full || state.came_round.iter().all(|&w| w) {
         return Next::Wait;
     }
     if state.used >= max {

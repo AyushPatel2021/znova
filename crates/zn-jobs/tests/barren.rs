@@ -438,3 +438,265 @@ async fn with_a_page_of_one_the_walk_round_to_its_marker_empties_a_tenant_it_pas
     Box::pin(serve_while(&worker, &listing, Box::pin(drive))).await?;
     Ok(())
 }
+
+// ── a page of skipped tenants lists again at once, within a bound (#733) ──
+
+/// A round-robin walk over tenants with one due job each, as the ready half of the real listing
+/// walks them (after the marker, round to it, at most `limit`; the lease half lists none), that
+/// counts its listings, notes the listing that first lists `live`, and fails listing `fail`.
+struct Ring {
+    tenants: std::sync::Mutex<Vec<zn_sql::query::TenantId>>,
+    listings: AtomicUsize,
+    live: Option<zn_sql::query::TenantId>,
+    live_at: AtomicUsize,
+    fail: AtomicUsize,
+}
+
+impl Ring {
+    /// Tenants `1001..=1000 + n`, then `live` once added.
+    fn new(n: i64, live: Option<zn_sql::query::TenantId>) -> Self {
+        Self {
+            tenants: std::sync::Mutex::new(
+                (1001..=1000 + n).map(zn_sql::query::TenantId).collect(),
+            ),
+            listings: AtomicUsize::new(0),
+            live,
+            live_at: AtomicUsize::new(0),
+            fail: AtomicUsize::new(0),
+        }
+    }
+
+    /// The live tenant joins the walk, after every other.
+    fn add_live(&self) -> common::Result {
+        let live = self.live.ok_or("no live tenant")?;
+        self.tenants.lock().map_err(|_| "poisoned")?.push(live);
+        Ok(())
+    }
+
+    fn listed(&self) -> usize {
+        self.listings.load(Ordering::SeqCst)
+    }
+}
+
+impl Due for Ring {
+    fn due(
+        &self,
+        after: zn_jobs::Resume,
+        limit: u32,
+    ) -> impl Future<Output = Result<DuePage, DbError>> + Send {
+        let n = self.listings.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail.load(Ordering::SeqCst) == n {
+            return std::future::ready(Err(DbError::Connect("the test's listing fails".into())));
+        }
+        let ring = match self.tenants.lock() {
+            Ok(r) => r.clone(),
+            Err(_) => Vec::new(),
+        };
+        let start = after
+            .ready
+            .map_or(0, |a| ring.partition_point(|t| t.0 <= a.0));
+        let page: Vec<zn_sql::query::TenantId> = ring
+            .iter()
+            .skip(start)
+            .chain(ring.iter().take(start))
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .copied()
+            .collect();
+        if self.live.is_some_and(|l| page.contains(&l)) {
+            let _ = self
+                .live_at
+                .compare_exchange(0, n, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        let resume = zn_jobs::Resume {
+            ready: page.last().copied(),
+            ..zn_jobs::Resume::default()
+        };
+        let tenants = page
+            .into_iter()
+            .map(|tenant| DueTenant {
+                tenant,
+                admit: Admit::All,
+                ready: 1,
+                schedules: 0,
+            })
+            .collect();
+        std::future::ready(Ok(DuePage { tenants, resume }))
+    }
+}
+
+/// The live tenant of the relist tests, after every barren one in the walk.
+const LIVE: zn_sql::query::TenantId = zn_sql::query::TenantId(5000);
+
+/// A worker with an hour's poll (only wakes start rounds, and the relist budget never refills) and
+/// `relist` extra listings a poll.
+fn relisting(t: &zn_testkit::TestDb, relist: u32) -> common::Result<Worker> {
+    let mut config = quick();
+    config.poll = Duration::from_hours(1);
+    config.barren_max = zn_jobs::MAX_BARREN_SKIP;
+    config.relist_max = relist;
+    let handlers = Handlers::new().with("work", Recorder::new(Act::Succeed));
+    Ok(Worker::new(t.db().clone(), handlers, vec![], config)?)
+}
+
+/// Wakes the loop once and waits for `ring`'s listing `n`; a hang guard of 2,000 tries.
+async fn listed(worker: &Worker, ring: &Ring, n: usize) -> common::Result {
+    worker.wake();
+    for _ in 0..2000 {
+        if ring.listed() >= n {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Err(format!("only {} listings of {n}", ring.listed()).into())
+}
+
+/// Waits until `series` reads `n`; a hang guard of 2,000 tries.
+async fn reads(worker: &Worker, series: &str, n: f64) -> common::Result {
+    for _ in 0..2000 {
+        if sample(worker, series) >= n {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Err(format!("{series} reads {} of {n}", sample(worker, series)).into())
+}
+
+/// Marks the 250 tenants of `ring` barren: the first round and two wakes visit them, a page of 100
+/// each (the third round wraps round to 1001..1050, skipped). Its marker ends at 1050.
+async fn marked(worker: &Worker, ring: &Ring) -> common::Result {
+    for n in 1..=3 {
+        listed(worker, ring, n).await?;
+    }
+    reads(worker, "zn_jobs_barren_tenants", 250.0).await?;
+    assert_eq!(
+        sample(worker, "zn_jobs_relists_total"),
+        0.0,
+        "a page with visits never relists"
+    );
+    Ok(())
+}
+
+/// A job of a kind the worker runs, for the live tenant.
+async fn live_job(t: &zn_testkit::TestDb) -> common::Result<i64> {
+    let tx = t.db().begin(LIVE).await?;
+    let work = NewJob::new("work", nothing(), RunAs::Role("test:worker".into()));
+    let id = enqueue(&tx, &work).await?.ok_or("the key was taken")?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_job_behind_skipped_tenants_is_leased_in_the_wake_that_finds_it() -> common::Result {
+    let t = database().await?;
+    let worker = relisting(&t, zn_jobs::RELIST_MAX)?;
+    let ring = Ring::new(250, Some(LIVE));
+    let drive = async {
+        marked(&worker, &ring).await?;
+        let skipped = sample(&worker, "zn_jobs_visits_skipped_total");
+        let id = live_job(&t).await?;
+        ring.add_live()?;
+        // From 1050: 1051..1150 and 1151..1250 are all skipped, so the loop lists again at once,
+        // twice, and the third listing reaches the live tenant: one wake, no poll.
+        let base = ring.listed();
+        worker.wake();
+        common::done(&worker, t.db(), LIVE, id).await?;
+        assert_eq!(ring.live_at.load(Ordering::SeqCst), base + 3);
+        assert!(sample(&worker, "zn_jobs_relists_total") >= 2.0);
+        // The two skipped pages and the 99 tenants after the live one in the third.
+        assert!(sample(&worker, "zn_jobs_visits_skipped_total") >= skipped + 299.0);
+        Ok(())
+    };
+    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn at_the_cap_the_next_wake_goes_on_where_the_relist_stopped() -> common::Result {
+    let t = database().await?;
+    let worker = relisting(&t, 1)?;
+    let ring = Ring::new(250, Some(LIVE));
+    let drive = async {
+        marked(&worker, &ring).await?;
+        let id = live_job(&t).await?;
+        ring.add_live()?;
+        let base = ring.listed();
+        // One extra listing, then the budget is spent with the page still full of skips.
+        worker.wake();
+        reads(&worker, "zn_jobs_relist_capped_total", 1.0).await?;
+        assert_eq!(ring.listed(), base + 2);
+        assert_eq!(sample(&worker, "zn_jobs_relists_total"), 1.0);
+        assert_eq!(ring.live_at.load(Ordering::SeqCst), 0, "not reached yet");
+        // The next wake (no refill within the hour) lists from 1250 and reaches the live tenant.
+        common::done(&worker, t.db(), LIVE, id).await?;
+        assert_eq!(ring.live_at.load(Ordering::SeqCst), base + 3);
+        assert_eq!(sample(&worker, "zn_jobs_relists_total"), 1.0);
+        Ok(())
+    };
+    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_relist_stops_after_one_wrap_and_is_off_at_zero() -> common::Result {
+    let t = database().await?;
+    // 150 barren tenants and no live one, with room for 100 extra listings.
+    let worker = relisting(&t, 100)?;
+    let ring = Ring::new(150, None);
+    let drive = async {
+        // The first round visits 1001..1100; a wake visits 1101..1150 and skips 1001..1050.
+        listed(&worker, &ring, 1).await?;
+        listed(&worker, &ring, 2).await?;
+        reads(&worker, "zn_jobs_barren_tenants", 150.0).await?;
+        let base = ring.listed();
+        // From 1050 a page is the whole ring, all skipped: one extra listing, which goes round
+        // past 1050, and no more.
+        listed(&worker, &ring, base + 2).await?;
+        reads(&worker, "zn_jobs_relists_total", 1.0).await?;
+        // The next listing comes from a wake, not a relist: the count stays at one.
+        listed(&worker, &ring, base + 3).await?;
+        assert_eq!(sample(&worker, "zn_jobs_relists_total"), 1.0);
+        assert_eq!(sample(&worker, "zn_jobs_relist_capped_total"), 0.0);
+        Ok(())
+    };
+    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    // Off: each wake lists once.
+    let worker = relisting(&t, 0)?;
+    let ring = Ring::new(150, None);
+    let drive = async {
+        for n in 1..=5 {
+            listed(&worker, &ring, n).await?;
+        }
+        reads(&worker, "zn_jobs_barren_tenants", 150.0).await?;
+        assert_eq!(sample(&worker, "zn_jobs_relists_total"), 0.0);
+        assert_eq!(sample(&worker, "zn_jobs_relist_capped_total"), 0.0);
+        Ok(())
+    };
+    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listing_that_fails_ends_the_relist_until_the_next_wake() -> common::Result {
+    let t = database().await?;
+    let worker = relisting(&t, zn_jobs::RELIST_MAX)?;
+    let ring = Ring::new(250, None);
+    let drive = async {
+        marked(&worker, &ring).await?;
+        let base = ring.listed();
+        // The wake's page (1051..1150) is all skipped and full: the loop relists, and that listing
+        // fails. The loop waits for the next wake.
+        ring.fail.store(base + 2, Ordering::SeqCst);
+        listed(&worker, &ring, base + 2).await?;
+        reads(&worker, "zn_jobs_relists_total", 1.0).await?;
+        // The next wake lists again from 1150 (1151..1250, relisted once, then 1001..1100 goes
+        // round past 1050), and a last wake lists once more with nothing to relist: by then every
+        // relist is counted, two. A relist after the failure would have made it three.
+        listed(&worker, &ring, base + 4).await?;
+        listed(&worker, &ring, base + 5).await?;
+        assert_eq!(sample(&worker, "zn_jobs_relists_total"), 2.0);
+        assert_eq!(ring.listed(), base + 5);
+        Ok(())
+    };
+    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    Ok(())
+}

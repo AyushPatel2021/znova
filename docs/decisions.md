@@ -1304,12 +1304,18 @@ only wake a worker sooner.
   share, no full break, the page not empty), the page lists at least `ZN_JOBS_DUE_PAGE` tenants with
   due jobs (a job half that stopped on its limit lists that many; the halves' sum can reach it with
   neither full, which costs one listing), a job half has not yet walked round past the marker the
-  series started from (a series is the listings since the budget's refill; checked from its second
-  listing, so a first listing that already went round is caught by the next one: at most one listing
-  past a full wrap), and the budget has room: `ZN_JOBS_RELIST_MAX` extra listings (10 by default, 0 to
+  series started from (a series is the pages of skipped tenants in a row since the budget's refill or
+  since the last page with a tenant to visit; checked from its second listing, so a first listing that
+  already went round is caught by the next one: at most one listing past a full wrap), and the budget
+  has room: `ZN_JOBS_RELIST_MAX` extra listings (10 by default, 0 to
   1,000, 0 turns it off) per poll, refilled once a poll has passed since the last refill whatever woke
   the loop, so job ends and wakes never multiply it. An error or a timeout ends the relisting until
-  the next wake or poll. The exact form (each half's stop reason on its marker row) would change the
+  the next wake or poll. The series starts over after a page with a visit, not only at the refill
+  (built so; the design reset it at the refill alone): a fresh worker's marker is the first tenant,
+  which any walk past the last tenant passes, so a walk that visited round the end once would turn
+  the relist off for the rest of the poll, and with it the case it exists for. The wrap bounds a run
+  of skipped pages; past a visited tenant the walk is new ground, and the budget still bounds the
+  listings of a poll. The exact form (each half's stop reason on its marker row) would change the
   reviewed cross-tenant listing and its marker shape under a rolling deploy, for one listing saved:
   not taken. With the defaults 1 + 10 listings walk 1,100 skipped tenants a poll, so 5,000 cost about
   5 polls instead of 50; a worker sends at most 11 due listings a poll more than the rounds job ends
@@ -1321,8 +1327,14 @@ only wake a worker sooner.
   once a poll); no tenant label. The cause of most such tenants (a suspended tenant's leftover jobs
   stay ready for good) is a separate item; the relist bounds the delay. Tested: `serve/tests.rs` (the
   decision: all skips, full, the wrap from a `None` and a `Some` start, inside one listing and with a
-  `None` answer, one half still walking, the refill once a poll, the cap at 0, 1 and 10), the
-  setting's limits in `worker.rs` and zn-server's config. *Prepared lease*
+  `None` answer, one half still walking, the refill once a poll, the cap at 0, 1 and 10, a page with
+  a visit starting the series over), `tests/barren.rs` over a round-robin walk of 250 barren
+  tenants, counted in listings and the series, never in time (a job behind them is leased in the
+  wake that finds it, its tenant on the third listing; at a cap of 1 the budget runs out after one
+  extra listing, `zn_jobs_relist_capped_total` 1, and the next wake reaches the job; 150 such tenants
+  and a cap of 100 relist once, not 100 times; a cap of 0 lists once a wake; a failed listing ends the
+  relist until the next wake; `zn_jobs_barren_tenants` reads the tenants marked), the setting's limits
+  in `worker.rs` and zn-server's config. *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
   of execution. Each writer connection now prepares it once and runs it on one generic plan. Measured
