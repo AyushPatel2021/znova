@@ -71,7 +71,7 @@ export interface ModelJson {
 export interface ModelExtensionJson {
   readonly target: string;
   readonly fields: readonly FieldJson[];
-  /** Logic constraints of the target this module switches off, by name, sorted. */
+  /** Logic and caller checks of the target this module switches off, by name, sorted. */
   readonly disable?: readonly string[];
 }
 
@@ -197,7 +197,9 @@ export interface BrandJson {
 export type ConstraintJson =
   | { readonly kind: "unique"; readonly name: string; readonly fields: readonly string[]; readonly message: string }
   | { readonly kind: "check"; readonly name: string; readonly filter: FilterJson; readonly message: string }
-  | { readonly kind: "logic"; readonly name: string; readonly function: string; readonly depends: readonly string[]; readonly message: string };
+  | { readonly kind: "logic"; readonly name: string; readonly function: string; readonly depends: readonly string[]; readonly message: string }
+  /** A condition on the written row that may name the caller, judged at write time (decisions 2.2 "Caller checks"). */
+  | { readonly kind: "caller"; readonly name: string; readonly filter: FilterJson; readonly message: string; readonly field?: string };
 
 export interface RoleJson {
   readonly id: string;

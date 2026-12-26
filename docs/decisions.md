@@ -1182,7 +1182,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     `children`, no computed field; `ZN-E540`). It must name a `$ctx` key: `user`, `company` or `companies`
     (`tenant` is implicit in every statement and never a key). One that names none is refused (`ZN-E541`,
     lead, 2026-12-26), a filter of `today()` alone included: access belongs in a rule, and a message without
-    `$ctx` in a logic check. `field` is one the condition names (`ZN-E542`); `$ctx user` or `$ctx company` on a
+    `$ctx` in a logic check. A filter that names `$ctx tenant` anywhere, inside a list or beside a branch that
+    names the caller, is refused the same way (`ZN-E541`, lead, 2026-12-27). `field` is a declared field of the
+    model that the condition names and that is editable: not a system column, not readonly, not computed and not
+    numbered by a sequence (`ZN-E542`, lead, 2026-12-27); `$ctx user` or `$ctx company` on a
     model a schedule's role writes is a warning, since such a write is refused unless another branch of the
     filter passes (`ZN-E543`). The SDK refuses the first three at authoring (`ZN-M200` to `ZN-M202`).
   - *An extending module* (lead, 2026-12-26) switches a caller check off with `checks: { name: false }`, as it
@@ -1240,6 +1243,20 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   - *Pull requests:* this contract; then the engine (the constraint, `zn check`, compile, vectors; the manifest
     schema and reader) and the SDK side by side; then the server (the statement, `ZN-H950`, the job run log, tests
     at 5,001 companies and the budgets in `roundtrips.rs`).
+  - *As built, the SDK half* (2026-12-27, #783). `packages/sdk/src/caller.ts` records the `caller` lambda with the
+    rules' recorder (`condition.ts`) and returns the constraint, keys in the contract's order; `model()`'s checks
+    take it as a fifth form beside `unique`, `where`, `test` and `batch` (exactly one per check). Its lambda is
+    typed `CallerConditionOf<F>`: the record holds the model's own stored fields and system columns, a `ref` is
+    its id with no path through it, and `ref_many`, `children` and computed fields are absent, so the editor
+    refuses what `ZN-M200` refuses. `ZN-M201` counts only the keys `user`, `company` and `companies`, and refuses
+    `me.tenant` wherever it stands; `ZN-M202` refuses a `field` that is not a declared, editable field the
+    condition names (`chainLock` in `chain.ts` says why a field is not editable), and the type of `field` already
+    leaves out computed and readonly fields.
+    An extension's `checks: { name: false }` needed no change (the SDK cannot see the target's checks; the engine
+    resolves the name). The manifest schema's `caller` branch comes with the engine pull request, so until it
+    lands a module declaring a caller check builds no manifest; no example or module declares one yet, and the
+    end-to-end build test (a module with a caller check through zn-build) lands with that pull request: the
+    engine PR adds a test of the `disabled.ts` caller case and a template test that flips from the schema refusal.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -1341,7 +1358,39 @@ only wake a worker sooner.
   below the poll it is one poll, the skip without back-off). Reason: one poll each was still a visit
   per poll per tenant for the whole grace (the review of 2026-12-26 measured 100 such tenants at
   3,340 empty leases in 52 s, 64 a second, 4 statements each, and no job ran); with the back-off such
-  a tenant costs about one lease a minute after its first six. The skip ends early, and the back-off
+  a tenant costs about one lease a minute after its first six. *To the burial* (2026-12-26, #776): when
+  every due job a barren visit saw is of a kind outside the worker's own (no due job of a kind it knows,
+  no lease run out), the skip keeps doubling past `ZN_JOBS_BARREN_MAX_MS` up to the first burial of one
+  of them, the earliest such ready job's `run_at` plus the grace (`zn_jobs::serve::skip_cap`). The lease
+  answers that time in its last column (`zn_sql::queue::Leases::bury_in`, still one statement, 4 per
+  visit): only when it took nothing, `dk` walks the tenant's distinct ready kinds with the oldest
+  `run_at` of each, one descent of `zn_job__kind_ready__ix` per kind, at most the known kinds plus
+  `zn_sql::queue::KIND_WALK` of them, as the burial's walk above (NULL past it, and NULL when a due one is
+  of a known kind or the running walk found a lease run out).
+  Reason: at one lease a minute, 5,000 such tenants still cost 84 leases a second for the whole grace
+  (the review of 2026-12-26d), for example during a rolling deploy that adds a kind. A job this worker
+  runs that comes due for such a tenant shows as more due jobs (or comes with another admission), which
+  ends the skip at once, unless another worker drains the tenant's jobs of a kind it runs (a mixed fleet)
+  in the same while: one out and one in leave the count as it was. So a listing with fewer due jobs than
+  the skip kept, or a walk that lowers that count to 0, cuts a skip past `ZN_JOBS_BARREN_MAX_MS` to end
+  at most that long after it, and holds the tenant's next skip to it (`serve::cut`, `Skip::capped`,
+  review of #790). What remains is exactly one out and one in within one listing interval with no drop
+  seen after it: that job waits up to the burial, at most the grace (`ZN_JOBS_UNHANDLED_GRACE_H`, an hour
+  by default), since the burial is the oldest unrun job's `run_at` plus the grace. At the burial the
+  visit buries the job and the skip ends. Measured with 5,000 such tenants (one due job each), the default settings and the real
+  listing, both releases side by side for 25 minutes: over minutes 13 to 25, 4,615 leases a minute before
+  (77 a second, 18,570 statements a minute) and 769 after (13 a second, 3,627 statements a minute, of
+  them 550 listings), still falling as the skips double (computed: about 2.4 a second once they pass
+  2,048 s, then each tenant's burial). The first nine minutes match: the listing walks 5,000 tenants at
+  its page of 100 in about a minute, so a skip shorter than that lap cuts nothing; once whole pages are
+  skipped the relist (#733 below) lists up to 11 times a poll, one statement each. Tested: `tests/barren.rs`
+  (a tenant three seconds from its burial is visited at most 12 times before it, against 56 with
+  the longest skip as its cap), `serve/tests.rs` (the doubling to the burial, the start over on more due jobs and on
+  another admission, the minute's cap again without a burial time, a skip to the burial cut by fewer due jobs
+  listed and by a walk to 0, then a net-zero enqueue ending within the minute and the next skip held to it) and zn-sql `tests/queue_plans.rs`
+  (the time against 100,000 unrun jobs of three kinds in under 100 buffers, and NULL when the lease took a
+  job, a due job is of a known kind, a lease ran out, the walk reached its bound, or no grace). The skip
+  ends early, and the back-off
   starts over, when the tenant is listed with more due jobs than the fewest seen since its barren visit
   (a job enqueued for it or come due since, from any process: the listing's count is the one signal
   every worker shares, and no wake names a tenant; the fewest, so jobs another worker leased meanwhile
@@ -1394,7 +1443,10 @@ only wake a worker sooner.
   already went round is caught by the next one: at most one listing past a full wrap), and the budget
   has room: `ZN_JOBS_RELIST_MAX` extra listings (10 by default, 0 to
   1,000, 0 turns it off) per poll, refilled once a poll has passed since the last refill whatever woke
-  the loop, so job ends and wakes never multiply it. An error or a timeout ends the relisting until
+  the loop, so job ends and wakes never multiply it, and only on a chain's first decision after the
+  loop's wait (#772): a chain whose listings each take a poll or longer never crosses a refill, so one
+  chain is at most `ZN_JOBS_RELIST_MAX` extra listings and one wrap, and the loop waits before the
+  next (the rate bound alone would have held, but a chain could then run on past it in one burst). An error or a timeout ends the relisting until
   the next wake or poll. The series starts over after a page with a visit, not only at the refill
   (built so; the design reset it at the refill alone): a fresh worker's marker is the first tenant,
   which any walk past the last tenant passes, so a walk that visited round the end once would turn
@@ -1408,12 +1460,13 @@ only wake a worker sooner.
   with one ready job each, vacuumed): 11 listings at page 100, walking from the start, took 11.5 ms of
   statement time (`EXPLAIN (ANALYZE, BUFFERS)`, about 1.1 ms and 408 buffer hits each) once warm and
   24.7 ms on the first pass, 37 ms through `Db::due_tenants` with the round trips; under 5 % of the
-  default poll (50 ms), so 10 stays the default, a skipped tenant still sends nothing, and nothing grows with tenants per new job
+  default 1 s poll (50 ms), so 10 stays the default, a skipped tenant still sends nothing, and nothing grows with tenants per new job
   beyond that bound. Reported: `zn_jobs_relists_total`, `zn_jobs_relist_capped_total` (the budget ran
   out while a page was still full and under one wrap: the cap is low for the tenants skipped),
   `zn_jobs_barren_tenants` (the skips kept, set after each listing and visit) and
   `zn_jobs_barren_backed_off` (skips not yet ended, counted in the walk that drops ended ones, at most
-  once a poll); no tenant label. The cause of most such tenants (a suspended tenant's leftover jobs
+  once a poll, and set with `zn_jobs_barren_tenants` from the same map, never above it: #772); no tenant
+  label. The cause of most such tenants (a suspended tenant's leftover jobs
   stay ready for good) is a separate item; the relist bounds the delay. Tested: `serve/tests.rs` (the
   decision: all skips, full, the wrap from a `None` and a `Some` start, inside one listing and with a
   `None` answer, one half still walking, the refill once a poll, the cap at 0, 1 and 10, a page with
@@ -25584,10 +25637,11 @@ measurement asks for one).
     `visit_timed_out` (`ZN-J709`: a lease, or the wait for a writer slot, past the visit bound),
     `due_listing` (`ZN-J718`: failed or timed out), `tick` (a schedule tick that failed or timed out, at a
     visit or when owed), `release_at_shutdown` (`ZN-J710`: jobs cut at shutdown not given back, per tenant
-    write or the whole bound) and `record` (`ZN-J714`: an effect job's outcomes not recorded after its
-    tries), so each has something to alert on beside its log line; `zn_jobs_owed_ticks`, the tenants owed
+    write or the whole bound), `record` (`ZN-J714`: an effect job's outcomes not recorded after its
+    tries) and `visit_failed` (a visit's lease or commit failed with a database error, logged as "job visit
+    failed"; #772), so each has something to alert on beside its log line; `zn_jobs_owed_ticks`, the tenants owed
     a tick, set after each round (`Worker::owed_ticks` was a gauge only tests read). With them the
-    relist's series (2.3 "Leases", *Relist*). Five fixed label values, no tenant label.
+    relist's series (2.3 "Leases", *Relist*). Six fixed label values, no tenant label.
   The kind label is bounded at start: the kinds the worker has handlers for (the framework's `zn.*` kinds
   first, then the rest by name; `zn_jobs::labelled`), at most `ZN_JOBS_METRIC_KINDS` (32, 1 to 64, `ZN-J721`
   in zn-jobs, `ZN-H430` at the server's start) of them, then `other` for every kind past them. The worker
