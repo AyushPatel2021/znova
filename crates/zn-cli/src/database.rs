@@ -37,6 +37,7 @@ const MIGRATE_OPTS: &[Opt] = &[
     Opt::value("page-budget-ms"),
     Opt::value("lock-wait-ms"),
     Opt::switch("json"),
+    Opt::value("cascade-wait-ms"),
 ];
 
 /// The server's configuration from `env`, its limits set for this process.
@@ -271,8 +272,8 @@ fn write_plan(
 /// `zn migrate`.
 ///
 /// # Errors
-/// `ZN-H430`, `ZN-H431`, `ZN-H434`, `ZN-M110`, `ZN-M131`, `ZN-M145`, database errors and the
-/// executor's `ZN-M` errors.
+/// `ZN-H430`, `ZN-H431`, `ZN-H434`, `ZN-M102`, `ZN-M110`, `ZN-M131`, `ZN-M145`, database errors
+/// and the executor's `ZN-M` errors.
 pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> {
     let a = args::parse(rest, MIGRATE_OPTS, "migrate")?;
     a.at_most(0, "migrate")?;
@@ -282,6 +283,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
     let compute = compute_ms(&a, &config)?;
     let page_budget = page_budget_ms(&a, &config)?;
     let lock_wait = lock_wait_ms(&a, &config)?;
+    let cascade_wait = cascade_wait_ms(&a, &config)?;
     let owner = owner(&config, "migrate")?;
     let modules = zn_install::load_path(&config.module_path)?;
     let json = a.switch("json");
@@ -321,6 +323,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
                 compute,
                 page_budget,
                 lock_wait,
+                cascade_wait,
                 tenants: if a.switch("all-tenants") {
                     Tenants::All
                 } else {
@@ -547,6 +550,19 @@ pub fn migrate_json(applied: &[&str], dev: bool, o: &Outcome, sent: zn_obs::Stat
         "statements": sent.statements,
         "round_trips": sent.round_trips,
     })
+}
+
+/// The install's wait for delete jobs of one `zn migrate`: `--cascade-wait-ms`, else
+/// `ZN_INSTALL_CASCADE_WAIT_MS` (`config`, 900,000 by default). The variable is checked even when
+/// the flag overrides it: `config` read it first.
+///
+/// # Errors
+/// `ZN-M102` when `--cascade-wait-ms` is not a whole number from 0 to 86,400,000.
+fn cascade_wait_ms(a: &args::Args, config: &Config) -> Result<zn_install::CascadeWait, CliError> {
+    a.value("cascade-wait-ms")
+        .map_or(Ok(config.install.cascade_wait), |text| {
+            Ok(zn_install::CascadeWait::parse(text)?)
+        })
 }
 
 #[cfg(test)]

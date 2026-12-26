@@ -186,6 +186,8 @@ pub struct Gate {
     /// The statement limit of the run's owner reads (`ZN_PARTITION_STATEMENT_MS`): it bounds each
     /// tenant's count of the numbers a numbered field's unique index refuses (`ZN-H819`).
     pub statement: zn_sql::partition::StatementLimit,
+    /// How long the run waits for delete jobs (`ZN_INSTALL_CASCADE_WAIT_MS`, [`crate::CascadeWait`]).
+    pub cascade_wait: Duration,
 }
 
 /// The SHA-256 a human approves: of the expand script, a newline and the contract script.
@@ -377,7 +379,7 @@ pub(crate) async fn schema(
                 release.id
             )));
         }
-        out.ran += run(m, &previous, Phase::Contract, gate).await?;
+        out.ran += run(m, &previous, Phase::Contract, gate, None).await?;
         // Forgotten first: once its contract steps ran, no server of the release before serves.
         forget_relaxed(m, release.id).await?;
         out.contracted = Some(release.id);
@@ -391,6 +393,9 @@ pub(crate) async fn schema(
     if !changed {
         return marked(m, out, newest, &view).await;
     }
+    // A foreign key into a table a live delete job may delete from waits for the job, before the
+    // release is recorded (docs/decisions.md 5 "The install waits for delete jobs").
+    let mut edges = prechecked(m, &plan, &state, holds.db(), gate).await?;
     let mut next = state.next(target, retired, &plan.catalog);
     // As the older framework recorded it (none), so its contract plans again without them.
     next.path_indexes = next.path_indexes.take().filter(|_| !older_expanding);
@@ -405,11 +410,11 @@ pub(crate) async fn schema(
             .map_err(InstallError::db("recording the schema release"))?,
     };
     relax(m, &plan, id, &view, gate).await?;
-    out.ran += run(m, &plan, Phase::Expand, gate).await?;
+    out.ran += run(m, &plan, Phase::Expand, gate, edges.as_mut()).await?;
     (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
     if gate.contract && !blocked {
         set_phase(m, id, ReleasePhase::Expanded).await?;
-        out.ran += run(m, &plan, Phase::Contract, gate).await?;
+        out.ran += run(m, &plan, Phase::Contract, gate, None).await?;
         forget_relaxed(m, id).await?;
         finish(m, id, ReleasePhase::Contracted, id, &view).await?;
         out.contracted = Some(id);
@@ -539,12 +544,37 @@ async fn set_phase(m: &Migrator, id: i64, phase: ReleasePhase) -> Result<(), Ins
         .map_err(InstallError::db("recording the release phase"))
 }
 
-/// Applies the steps of `phase` in order; returns how many ran.
-async fn run(m: &Migrator, plan: &Plan, phase: Phase, gate: &Gate) -> Result<usize, InstallError> {
+/// Applies the steps of `phase` in order; returns how many ran. With `edges`, the delete jobs' edge
+/// key is taken right before the first step that adds a foreign key into an installed table (after
+/// the drain of any live job started since the pre-check) and released right after the last one
+/// commits, or when a step fails ([`crate::cascade::EdgeHold`]).
+async fn run(
+    m: &Migrator,
+    plan: &Plan,
+    phase: Phase,
+    gate: &Gate,
+    mut edges: Option<&mut crate::cascade::EdgeHold<'_>>,
+) -> Result<usize, InstallError> {
     let mut ran = 0;
-    for step in plan.steps.iter().filter(|s| s.phase == phase) {
-        if apply(m, step, gate).await? {
-            ran += 1;
+    for (i, step) in plan.steps.iter().filter(|s| s.phase == phase).enumerate() {
+        if let Some(e) = edges.as_deref_mut()
+            && i == e.first()
+        {
+            e.take(m, i > 0).await?;
+        }
+        match apply(m, step, gate).await {
+            Ok(applied) => ran += usize::from(applied),
+            Err(error) => {
+                if let Some(e) = edges.as_deref_mut() {
+                    e.release_quietly(m).await;
+                }
+                return Err(error);
+            }
+        }
+        if let Some(e) = edges.as_deref_mut()
+            && i == e.last()
+        {
+            e.release(m).await?;
         }
     }
     Ok(ran)
@@ -1247,6 +1277,26 @@ fn log_repeats(step: &Step, repeated: &[(i64, u64)]) {
             "a tenant's records hold numbers more than once; the field's unique index cannot be built"
         );
     }
+}
+
+// ── the install waits for delete jobs (docs/decisions.md 5 "The install waits for delete jobs") ──
+
+/// The hold of a plan whose expand steps add a foreign key into an installed table, after its
+/// pre-check (the listing, and the breaker and the drain when it finds live jobs); `None` without
+/// such a step, at no statement more.
+async fn prechecked<'d>(
+    m: &Migrator,
+    plan: &Plan,
+    installed: &State,
+    db: &'d zn_sql::Db,
+    gate: &Gate,
+) -> Result<Option<crate::cascade::EdgeHold<'d>>, InstallError> {
+    let Some(steps) = crate::cascade::edge_steps(m, plan, installed).await? else {
+        return Ok(None);
+    };
+    let mut hold = crate::cascade::EdgeHold::new(db, steps, gate.cascade_wait);
+    hold.precheck(m).await?;
+    Ok(Some(hold))
 }
 
 #[cfg(test)]

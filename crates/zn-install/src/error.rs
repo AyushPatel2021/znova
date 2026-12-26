@@ -1,5 +1,5 @@
-//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M110`,
-//! `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160`, `ZN-M162`, `ZN-M163`, `ZN-M166` or
+//! Typed errors of the install executor, each with a stable `ZN-M07x`-`ZN-M09x`, `ZN-M102`,
+//! `ZN-M110`, `ZN-M112`, `ZN-M130`-`ZN-M134`, `ZN-M145`, `ZN-M160`, `ZN-M162`, `ZN-M163`, `ZN-M166` or
 //! `ZN-H819` code (`docs/error-codes.md`).
 
 use std::fmt;
@@ -8,6 +8,9 @@ use zn_engine::check::Finding;
 use zn_runtime::LogicError;
 use zn_schema::{PlanError, Risk};
 use zn_sql::DbError;
+
+/// The tenant ids a `ZN-M096` names before it counts the others.
+const DELETE_JOBS_NAMED: usize = 10;
 
 /// Why an install or upgrade did not happen, or stopped. Every variant names what to fix; an upgrade
 /// that stopped part way is resumed by running it again.
@@ -172,6 +175,23 @@ pub enum InstallError {
     /// numbers are its own and a run builds the index (docs/decisions.md 7.17 part 4). Never a value
     /// in the text.
     NumbersHeld { field: String, count: u64 },
+    /// `ZN-M096`: delete jobs too big for one request still run past `ZN_INSTALL_CASCADE_WAIT_MS`
+    /// (docs/decisions.md 5 "The install waits for delete jobs"), or cannot end at all: `tenants`
+    /// are the tenants with such a job, by id; `stuck`, those of them held with a job past its
+    /// point of no return (`deleting` or `blocked`), which cannot move until the tenant does.
+    /// `steps` are the foreign keys the schema half would add (constraint names; empty: the data
+    /// half, before a tenant's data step), `in_part` whether the phase ran in part. Tenant ids and
+    /// constraint names only, never a value.
+    DeleteJobs {
+        tenants: Vec<i64>,
+        stuck: Vec<i64>,
+        steps: Vec<String>,
+        in_part: bool,
+    },
+    /// `ZN-M102`: the install's wait for delete jobs (`ZN_INSTALL_CASCADE_WAIT_MS`, `zn migrate
+    /// --cascade-wait-ms`) is not a whole number of milliseconds from [`crate::CascadeWait::MIN_MS`]
+    /// to [`crate::CascadeWait::MAX_MS`]; `given` is the value as written.
+    CascadeWaitMs { given: String },
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -258,6 +278,8 @@ impl InstallError {
             Self::LockNotHeld => "ZN-M166",
             Self::Audit(e) => e.code(),
             Self::NumberedDuplicates { .. } | Self::NumbersHeld { .. } => "ZN-H819",
+            Self::DeleteJobs { .. } => "ZN-M096",
+            Self::CascadeWaitMs { .. } => "ZN-M102",
         }
     }
 
@@ -384,12 +406,14 @@ impl fmt::Display for InstallError {
             Self::PageRows { .. }
             | Self::PageLock { .. }
             | Self::ComputeMs { .. }
+            | Self::CascadeWaitMs { .. }
             | Self::PageBudget { .. } => self.fmt_setting(f),
             Self::PageLimit(page) => page.fmt(f),
             Self::ContractHeld { .. }
             | Self::NotHeld { .. }
             | Self::ReleaseText { .. }
             | Self::ReleaseNotNow { .. } => self.fmt_hold(f),
+            Self::DeleteJobs { .. } => self.fmt_delete_jobs(f),
         }
     }
 }
@@ -467,6 +491,14 @@ impl InstallError {
                 crate::ComputeDeadline::MIN_MS,
                 crate::ComputeDeadline::MAX_MS,
                 crate::ComputeDeadline::VAR
+            ),
+            Self::CascadeWaitMs { given } => write!(
+                f,
+                "{given:?} ms for the install's wait for delete jobs: give a whole number from {} \
+                 to {} ({}, zn migrate --cascade-wait-ms)",
+                crate::CascadeWait::MIN_MS,
+                crate::CascadeWait::MAX_MS,
+                crate::CascadeWait::VAR
             ),
             Self::PageBudget { given } => write!(
                 f,
@@ -590,6 +622,66 @@ impl InstallError {
                  release"
             ),
         }
+    }
+
+    /// The text of delete jobs the install waits for (`ZN-M096`): at most the first ten tenant ids
+    /// and the number of the others, the held ones whose job cannot move, the foreign keys of the
+    /// schema half and whether its phase ran in part, and the remedy.
+    fn fmt_delete_jobs(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::DeleteJobs {
+            tenants,
+            stuck,
+            steps,
+            in_part,
+        } = self
+        else {
+            return Ok(());
+        };
+        let first = |ids: &[i64]| {
+            let named = ids
+                .iter()
+                .take(DELETE_JOBS_NAMED)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            match ids.len().checked_sub(DELETE_JOBS_NAMED) {
+                Some(more) if more > 0 => format!("{named} and {more} more"),
+                _ => named,
+            }
+        };
+        if steps.is_empty() {
+            write!(
+                f,
+                "tenant(s) {} have delete jobs checking or deleting their records, so their data \
+                 step cannot run now; nothing of theirs was changed",
+                first(tenants)
+            )?;
+        } else {
+            write!(
+                f,
+                "tenant(s) {} have live delete jobs on tables the foreign key(s) {} point at",
+                first(tenants),
+                steps.join(", ")
+            )?;
+            f.write_str(if *in_part {
+                "; the schema phase ran in part, and the next run resumes it"
+            } else {
+                "; nothing of the release was applied"
+            })?;
+        }
+        if !stuck.is_empty() {
+            write!(
+                f,
+                "; held tenant(s) {} have a job past its point of no return, which cannot move \
+                 while they are held",
+                first(stuck)
+            )?;
+        }
+        f.write_str(
+            ". Run zn migrate again once their delete jobs end (GET /api/v1/jobs/{id}); a job \
+             blocked (ZN-J732) needs its referrer removed, and a held tenant's job past its point \
+             of no return needs a release without this change that moves the tenant first",
+        )
     }
 }
 
@@ -800,8 +892,6 @@ mod tests {
                 release: 4,
                 tenants: vec![1, 2],
             },
-            InstallError::PageRows { given: "0".into() },
-            InstallError::PageLock { given: "0".into() },
             InstallError::PageLimit(Box::new(PastLimit {
                 model: "m:x".into(),
                 module: "m".into(),
@@ -811,8 +901,6 @@ mod tests {
                 last: 7,
                 error: LogicError::new(LogicCode::Timeout, "x"),
             })),
-            InstallError::ComputeMs { given: "0".into() },
-            InstallError::PageBudget { given: "0".into() },
             InstallError::ComputeRefused(Box::new(Refused {
                 model: "m".into(),
                 rows: Some((1, 2)),
@@ -822,6 +910,7 @@ mod tests {
         .into_iter()
         .chain(release_errors())
         .chain(relax_errors())
+        .chain(setting_and_wait_errors())
         .collect::<Vec<_>>();
         let mut codes: Vec<&str> = all.iter().map(InstallError::code).collect();
         for e in &all {
@@ -1043,5 +1132,22 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("a run builds the index"), "{text}");
+    }
+
+    /// The settings' errors, and the install's wait for delete jobs (`ZN-M096`).
+    fn setting_and_wait_errors() -> Vec<InstallError> {
+        vec![
+            InstallError::PageRows { given: "0".into() },
+            InstallError::PageLock { given: "0".into() },
+            InstallError::ComputeMs { given: "0".into() },
+            InstallError::PageBudget { given: "0".into() },
+            InstallError::DeleteJobs {
+                tenants: vec![1],
+                stuck: vec![],
+                steps: vec![],
+                in_part: false,
+            },
+            InstallError::CascadeWaitMs { given: "x".into() },
+        ]
     }
 }

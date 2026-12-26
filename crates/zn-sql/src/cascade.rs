@@ -468,7 +468,52 @@ impl crate::db::Tx {
         };
         self.rows(self.tenant(), Ok(st)).await.map(drop)
     }
+
+    /// Refuses the transaction tenant's delete jobs in one of `states` (of a root table in `models`
+    /// when given) with `code`, in one statement, and answers their ids: the install's breaker for a
+    /// held tenant, whose jobs the worker never moves. The update is conditional on the state, so a
+    /// worker's own move of the same job (also conditional) serialises on the row and exactly one
+    /// wins; nothing was deleted before `deleting`, so refusing a job in `walking`, `fencing` or
+    /// `checking` is clean.
+    ///
+    /// # Errors
+    /// `ZN-S321`; `ZN-S322` for an answer of another shape.
+    pub async fn refuse_jobs(
+        &self,
+        states: &[&str],
+        models: Option<&[String]>,
+        code: &str,
+    ) -> Result<Vec<i64>, crate::DbError> {
+        let list = |items: Vec<String>| Value::Json(serde_json::Value::from(items));
+        let st = crate::query::Statement {
+            sql: REFUSE.to_owned(),
+            params: vec![
+                Some(list(states.iter().map(|s| (*s).to_owned()).collect())),
+                models.map(|m| list(m.to_vec())),
+                Some(Value::Text(code.to_owned())),
+                Some(Value::Int(self.tenant().0)),
+            ],
+        };
+        self.rows(self.tenant(), Ok(st))
+            .await?
+            .iter()
+            .map(|row| match row.as_slice() {
+                [Some(Value::Int(id))] => Ok(*id),
+                _ => Err(crate::DbError::Decode(
+                    "a refused delete job's row has another shape".to_owned(),
+                )),
+            })
+            .collect()
+    }
 }
+
+/// The breaker's statement ([`crate::db::Tx::refuse_jobs`]): the tenant's jobs in the states `$1`, of
+/// the root tables `$2` (any when null), refused with code `$3`.
+const REFUSE: &str = "UPDATE zn_cascade SET state = 'refused', code = $3::text, updated_at = now() \
+     WHERE tenant_id = $4::int8 \
+     AND state = ANY (ARRAY(SELECT jsonb_array_elements_text($1::jsonb))) \
+     AND ($2::jsonb IS NULL OR model = ANY (ARRAY(SELECT jsonb_array_elements_text($2::jsonb)))) \
+     RETURNING id";
 
 /// `int4[] NULL`.
 fn ints(name: &str) -> Result<TableColumn, IdentError> {

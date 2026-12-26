@@ -18,7 +18,8 @@ Database
   plan [--json]                       what migrate would change, with risk levels and the plan SHA-256
   migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
           [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N]
-          [--json]                    framework migrations, then install or upgrade the modules
+          [--cascade-wait-ms N] [--json]
+                                      framework migrations, then install or upgrade the modules
   tenant create <name> --host <host> --admin <login>
                                       a tenant, its host, its modules and its first administrator
   tenant token <host> --admin <login> --reset-password
@@ -177,7 +178,8 @@ installed release over ZN_DATABASE_URL. Writes nothing.
 
 pub const MIGRATE: &str = "\
 zn migrate [--confirm-risk <plan sha256>] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
-           [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N] [--json]
+           [--all-tenants] [--compute-ms N] [--page-budget-ms N] [--lock-wait-ms N]
+           [--cascade-wait-ms N] [--json]
 
 The production runner (a Kubernetes Job before the rollout): applies the framework migrations, then
 installs or upgrades the modules on ZN_MODULE_PATH for every tenant through the install executor.
@@ -208,6 +210,14 @@ this ran. Needs ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it):
                       1000 to 86400000 ms (default ZN_MIGRATION_LOCK_WAIT_MS, else 600000; out of
                       range is ZN-S396, and the variable is checked even when this overrides it):
                       past it the run stops with ZN-S395 instead of waiting on
+  --cascade-wait-ms N how long to wait for delete jobs too big for one request, 0 to 86400000 ms
+                      (default ZN_INSTALL_CASCADE_WAIT_MS, else 900000; 0 refuses at once; out of
+                      range is ZN-M102, and the variable is checked even when this overrides it):
+                      a plan adding a foreign key into a table a live delete job may delete from
+                      waits for the job, refusing new ones meanwhile, and a tenant's data steps
+                      wait for its jobs checking or deleting records; past it the run stops with
+                      ZN-M096, naming the tenants (a held tenant's job that deleted nothing yet is
+                      refused instead, and one past that point stops the run at once)
   --compute-ms N      how long one recompute page's compute call may run for this run, 1 to 30000
                       ms (default ZN_INSTALL_COMPUTE_MS, else 1000; out of range is ZN-M131, and
                       the variable is checked even when this overrides it): a page past it is
