@@ -49,6 +49,7 @@ use super::writer::{TENANT, Writer};
 use crate::db::Row;
 use crate::db::Tx;
 use crate::error::{DbError, RenderError};
+use crate::ident::Ident;
 use crate::param::id_array_text;
 use crate::query::{Reach, ReachEdge, Statement, TenantId, Value};
 
@@ -245,8 +246,10 @@ pub fn close_reach(n: u32) -> Statement {
 pub struct ReachCursor {
     tenant: TenantId,
     n: u32,
-    /// The rows the lock statement's walk read ([`lock_reach`]), the root rows included.
+    /// The rows the lock statement's walk read ([`lock_reach`]) under `counted`.
     reached: u64,
+    /// The tags the lock took and counted ([`locked_tags`]).
+    counted: BTreeSet<i64>,
 }
 
 /// `(tag, id)` of each row of a walk.
@@ -319,6 +322,7 @@ impl Tx {
                     tenant: cursor.tenant,
                     n,
                     reached: 0,
+                    counted: BTreeSet::new(),
                 })
                 .await
             }
@@ -369,6 +373,7 @@ impl Tx {
                 tenant: q.tenant,
                 n,
                 reached: reached(&locked)?,
+                counted: locked_tags(q),
             },
             tagged(&page)?,
         ))
@@ -387,31 +392,51 @@ fn declare(q: &Reach, n: u32, force_recursive: bool) -> Result<Statement, Render
 // ── the lock before the walk | rows attached during a walk (#741) ──
 
 impl ReachCursor {
-    /// The rows the lock statement's walk read, the root rows included: a walk whose cursor reads
-    /// as many read the rows the lock froze ([`lock_reach`]); one that reads another number met a
-    /// row attached below it, or moved away, while the lock ran, and is walked again.
+    /// The rows the lock statement's walk read under the tags it locks ([`lock_reach`]): the roots
+    /// and every tag some edge leaves from.
     #[must_use]
     pub fn reached(&self) -> u64 {
         self.reached
     }
+
+    /// The rows of `rows` (a page of this walk) under the tags the lock counted: a walk whose pages
+    /// add up to [`ReachCursor::reached`] read the rows its lock froze; one that reads another number
+    /// met a row attached below it, or moved away, while the lock ran, and is walked again.
+    #[must_use]
+    pub fn counted(&self, rows: &[(i64, i64)]) -> u64 {
+        rows.iter()
+            .filter(|(tag, _)| self.counted.contains(tag))
+            .count() as u64
+    }
 }
 
-/// The walk's lock (docs/decisions.md 2.2 "Rows attached during a walk", #741): the walk once,
-/// materialized, and every row it reaches locked `FOR UPDATE` (the roots, which the caller locked
-/// before, aside), one locked read per reached tag; answers how many rows the walk read and how
-/// many it locked. Sent before [`declare_reach`] in its round trip: under `READ COMMITTED` the
-/// declare takes its snapshot after these locks, so a row another transaction attached below the
-/// walk before them is in the walk, one it attaches after them waits for this transaction (its key
-/// check takes `FOR KEY SHARE` on the row it hangs from), and no reached row moves away. The walk
-/// the cursor then reads names the same rows unless one changed while the lock ran, which its
-/// count shows ([`ReachCursor::reached`]).
+/// The tags a walk's lock takes and counts: the roots and every tag some edge leaves from (a row
+/// another transaction can attach rows below). A tag no edge leaves from (a row deleted with
+/// nothing below it, an emptied reference) is left alone: nothing hangs from it in the walk, and a
+/// row of it moving away only makes its owners due once more.
+fn locked_tags(q: &Reach) -> BTreeSet<i64> {
+    let mut tags: BTreeSet<i64> = q.edges.iter().map(|e| e.from).collect();
+    tags.insert(Reach::ROOT);
+    tags
+}
+
+/// The walk's lock (docs/decisions.md 2.2 "Rows attached during a walk", #741): the walk over the
+/// edges into the tags it locks ([`locked_tags`]), materialized, and each of its rows locked `FOR
+/// UPDATE`, the roots in [`Reach::root`] and one locked read per tag; answers how many rows that
+/// walk read and how many it locked. Sent before [`declare_reach`] in its round trip: under `READ
+/// COMMITTED` the declare takes its snapshot after these locks, so a row another transaction
+/// attached below a locked row before them is in the walk, and one it attaches after them waits
+/// for this transaction (its key check takes `FOR KEY SHARE` on the row it hangs from, which `FOR
+/// UPDATE` holds off), as does a move of a locked row. The walk the cursor reads then counts the
+/// same rows under those tags unless one changed while the lock ran ([`ReachCursor::counted`]).
 ///
 /// ```text
-/// WITH "zn$w" ("tag", "id") AS MATERIALIZED (<the walk>)
+/// WITH "zn$w" ("tag", "id") AS MATERIALIZED (<the walk over the locked tags>)
 /// SELECT (SELECT count(*) FROM "zn$w"), (SELECT count(*) FROM (
-///   SELECT 1 FROM (SELECT 1 FROM "line" AS "zn$c" WHERE "zn$c"."tenant_id" = $1::int8
-///     AND "zn$c"."id" IN (SELECT "id" FROM "zn$w" WHERE "tag" = 1) FOR UPDATE OF "zn$c") AS "zn$l1"
-///   UNION ALL ...) AS "zn$l")
+///   SELECT 1 FROM (SELECT 1 FROM "order" AS "zn$c" WHERE "zn$c"."tenant_id" = $1::int8
+///     AND "zn$c"."id" IN (SELECT "id" FROM "zn$w" WHERE "tag" = 0) FOR UPDATE OF "zn$c") AS "zn$l0"
+///   UNION ALL SELECT 1 FROM (SELECT 1 FROM "line" AS "zn$c" WHERE ... "tag" = 1 ...) AS "zn$l1"
+/// ) AS "zn$l")
 /// ```
 ///
 /// # Errors
@@ -422,31 +447,55 @@ pub fn lock_reach(q: &Reach) -> Result<Statement, RenderError> {
 
 /// The text of [`lock_reach`], the recursive form forced when `force_recursive`.
 fn lock(q: &Reach, force_recursive: bool) -> Result<Statement, RenderError> {
+    // The whole walk's checks first, so the lock refuses what the declare refuses.
+    walk(q, force_recursive)?;
+    let tags = locked_tags(q);
+    let inner = Reach {
+        edges: q
+            .edges
+            .iter()
+            .filter(|e| tags.contains(&e.tag))
+            .cloned()
+            .collect(),
+        ..q.clone()
+    };
     let mut w = Writer::new(q.tenant.0);
     w.push("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (");
-    walk_into(&mut w, q, force_recursive)?;
+    if inner.edges.is_empty() {
+        w.push("SELECT DISTINCT ");
+        w.push(&Reach::ROOT.to_string());
+        w.push("::int8, \"zn$r\".\"id\" FROM unnest(");
+        w.bound(Value::Text(id_array_text(&q.roots)), "int8", "[])");
+        w.push(" AS \"zn$r\" (\"id\")");
+    } else {
+        walk_into(&mut w, &inner, force_recursive)?;
+    }
     w.push(") SELECT (SELECT count(*) FROM \"zn$w\"), (SELECT count(*) FROM (");
+    locked_read(&mut w, Reach::ROOT, &q.root, "id");
     let mut seen = BTreeSet::new();
-    for e in &q.edges {
-        if !seen.insert((e.tag, &e.table, &e.pick)) {
-            continue;
-        }
-        if seen.len() > 1 {
+    for e in &inner.edges {
+        if seen.insert((e.tag, &e.table, &e.pick)) {
             w.push(" UNION ALL ");
+            locked_read(&mut w, e.tag, &e.table, e.pick.as_str());
         }
-        let k = seen.len();
-        w.push("SELECT 1 FROM (SELECT 1 FROM ");
-        w.ident(&e.table);
-        w.push(" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" = ");
-        w.push(TENANT);
-        w.push(" AND \"zn$c\".");
-        w.ident(&e.pick);
-        w.push(" IN (SELECT \"id\" FROM \"zn$w\" WHERE \"tag\" = ");
-        w.push(&e.tag.to_string());
-        w.push(&format!(") FOR UPDATE OF \"zn$c\") AS \"zn$l{k}\""));
     }
     w.push(") AS \"zn$l\")");
     w.finish()
+}
+
+/// `SELECT 1 FROM (SELECT 1 FROM <table> ... "tag" = <tag> ... FOR UPDATE OF "zn$c") AS "zn$l<tag>"`:
+/// the rows of `table` the materialized walk read under `tag`, named by `pick` (an [`Ident`]'s text,
+/// or `id` for the roots), locked.
+fn locked_read(w: &mut Writer, tag: i64, table: &Ident, pick: &str) {
+    w.push("SELECT 1 FROM (SELECT 1 FROM ");
+    w.ident(table);
+    w.push(" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" = ");
+    w.push(TENANT);
+    w.push(" AND \"zn$c\".\"");
+    w.push(pick);
+    w.push("\" IN (SELECT \"id\" FROM \"zn$w\" WHERE \"tag\" = ");
+    w.push(&tag.to_string());
+    w.push(&format!(") FOR UPDATE OF \"zn$c\") AS \"zn$l{tag}\""));
 }
 
 /// The walk's count from the lock statement's one row (`count`, `locked`).

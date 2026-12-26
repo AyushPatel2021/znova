@@ -902,6 +902,9 @@ pub struct Reach {
     pub tenant: TenantId,
     pub roots: Vec<i64>,
     pub edges: Vec<ReachEdge>,
+    /// The roots' table, whose rows `roots` the walk's lock takes `FOR UPDATE` by `id`, with the
+    /// rows below them it reaches (`render::lock_reach`, #741).
+    pub root: Ident,
 }
 
 impl Reach {

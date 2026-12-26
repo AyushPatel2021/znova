@@ -365,54 +365,77 @@ async fn walk_lock_waits(watcher: &zn_sql::admin::Admin) -> Result {
     Err("the walk's lock never waited".into())
 }
 
+/// Deletes shelf 1 while another transaction, which ran `attach` (shelf 1's tenant is `{a}` in it)
+/// and holds its key lock, commits as soon as the delete's walk lock waits for it; answers what the
+/// delete sent. Order 1 keeps lines 3 and 4 after it (a total of 4 + 1) and order 2's picks of
+/// lines 1 and 2 go, whatever the attached rows were, as long as they hang below shelf 1 and add
+/// to order 1.
+async fn delete_while_attaching(attach: &str) -> Result<Counts> {
+    let s = stocked(None).await?;
+    let other = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+    other
+        .script(&format!(
+            "BEGIN; {}",
+            attach.replace("{a}", &s.acme.0.to_string())
+        ))
+        .await?;
+    let watcher = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+    let (deleted, committed) =
+        tokio::join!(measure(s.delete(ACME, MIA, "sales:shelf", 1)), async {
+            walk_lock_waits(&watcher).await?;
+            other.script("COMMIT").await?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        });
+    committed?;
+    let (answer, counts) = deleted;
+    let (status, body) = answer?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        sums(&s, 1).await?,
+        ("5".to_owned(), "0".to_owned()),
+        "order 1's total counts no deleted line"
+    );
+    assert_eq!(sums(&s, 2).await?.1, "4");
+    Ok(counts)
+}
+
 #[test]
-fn a_line_attached_while_the_walk_locks_is_noted_and_its_order_recomputed() -> Result {
+fn a_row_attached_while_the_walk_locks_is_noted_and_its_order_recomputed() -> Result {
     zn_sql::block_on(async {
         // The same delete with nothing attached: what one walk sends.
         let calm = stocked(None).await?;
         let (answer, once) = measure(calm.delete(ACME, MIA, "sales:shelf", 1)).await;
         assert_eq!(answer?.0, StatusCode::NO_CONTENT);
-        let s = stocked(None).await?;
-        let a = s.acme.0;
-        // Another transaction adds a line of order 1 (amount 7) to lot 1 on shelf 1 and keeps
-        // its key lock on lot 1 open.
-        let other = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
-        other
-            .script(&format!(
-                "BEGIN; INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, \
-                 price, amount, lot) VALUES ({a}, 1, 'E', 1, 7, 7, 1)"
-            ))
-            .await?;
-        let watcher = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
-        // The delete of shelf 1 locks the rows its walk read before that line committed and waits
-        // on lot 1; the line commits while it waits, so its first walk reads one row more than
-        // its lock counted and it walks again (#741).
-        let (deleted, committed) =
-            tokio::join!(measure(s.delete(ACME, MIA, "sales:shelf", 1)), async {
-                walk_lock_waits(&watcher).await?;
-                other.script("COMMIT").await?;
-                Ok::<(), Box<dyn std::error::Error>>(())
-            });
-        committed?;
-        let (answer, twice) = deleted;
-        let (status, body) = answer?;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-        // The second walk: the first one's close, the lock, the declare and the first page, in
-        // one round trip more, and its page noted again (the lines' walk back to their orders and
-        // to the orders picking them, one statement and round trip each).
+        // A line of order 1 (amount 7) added to lot 1, whose key lock the walk's lock waits on: a
+        // line is a leaf of this walk (nothing is walked below it), so the declare after the lock,
+        // whose snapshot follows the commit, reads it, and one walk is enough.
+        let leaf = delete_while_attaching(
+            "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, \
+             amount, lot) VALUES ({a}, 1, 'E', 1, 7, 7, 1)",
+        )
+        .await?;
         assert_eq!(
-            (twice.statements, twice.round_trips),
+            (leaf.statements, leaf.round_trips),
+            (once.statements, once.round_trips),
+            "a leaf attached: {leaf} against {once}"
+        );
+        // A new lot on shelf 1 with a line of order 1 in it: the walk's lock waits on shelf 1,
+        // then counts the walk it read before the commit, without that lot; the walk after it
+        // reads one lot more than the lock counted, so the delete walks again (#741): the first
+        // walk's close, the lock, the declare and the first page in one round trip more, and its
+        // page noted again (the lines' walk back to their orders and to the orders picking them,
+        // one statement and round trip each).
+        let below = delete_while_attaching(
+            "WITH l AS (INSERT INTO sales_lot (tenant_id, name, shelf) VALUES ({a}, 'L4', 1) \
+             RETURNING id) INSERT INTO sales_order_line (tenant_id, \"order\", description, \
+             quantity, price, amount, lot) SELECT {a}, 1, 'E', 1, 7, 7, id FROM l",
+        )
+        .await?;
+        assert_eq!(
+            (below.statements, below.round_trips),
             (once.statements + 6, once.round_trips + 3),
-            "walked again: {twice} against {once}"
+            "walked again: {below} against {once}"
         );
-        // Lines 1, 2 and the new one went with lots 1 and 2: order 1 keeps lines 3 and 4 (4 + 1),
-        // and order 2's picks of lines 1 and 2 went.
-        assert_eq!(
-            sums(&s, 1).await?,
-            ("5".to_owned(), "0".to_owned()),
-            "order 1's total counts no deleted line"
-        );
-        assert_eq!(sums(&s, 2).await?.1, "4");
         Ok(())
     })?
 }

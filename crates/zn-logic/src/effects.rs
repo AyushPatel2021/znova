@@ -257,6 +257,7 @@ impl<'a> Effects<'a> {
             tenant,
             roots: ids.to_vec(),
             edges,
+            root: model_of(self.registry, model)?.table.clone(),
         };
         let page = self.reach_page.max(1);
         for _ in 0..WALK_TRIES {
@@ -267,7 +268,7 @@ impl<'a> Effects<'a> {
                 .map_err(LogicFault::db("walking a delete"))?;
             let mut read = 0_u64;
             loop {
-                read += rows.len() as u64;
+                read += cursor.counted(&rows);
                 self.noted(model, &meanings, &rows).await?;
                 if rows.len() < page as usize {
                     break;

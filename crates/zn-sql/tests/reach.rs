@@ -84,6 +84,7 @@ fn reach() -> Reach {
             edge(2, "walk_c", "parent", 2),
             edge(1, "walk_d", "b_id", 3),
         ],
+        root: id("walk_a"),
     }
 }
 
@@ -523,6 +524,7 @@ fn race() -> Reach {
             edge(1, "race_c", "b_id", 2),
             edge(2, "race_d", "c_id", 3),
         ],
+        root: id("race_a"),
     }
 }
 
@@ -573,10 +575,10 @@ async fn present(db: &zn_sql::Db) -> Result<BTreeSet<(i64, i64)>> {
     Ok(out)
 }
 
-/// How another transaction attaches a row below the walk's child 10 while the delete of root 1 is
-/// open: a new grandchild of it (with a reference to that grandchild), or root 2's grandchild 200
-/// moved under it.
-const ATTACH: [(&str, &str); 2] = [
+/// How another transaction attaches a row below the walk while the delete of root 1 is open: a
+/// new grandchild of child 10 (with a reference to that grandchild), root 2's grandchild 200 moved
+/// under child 10, or a new child of root 1 itself (with a grandchild).
+const ATTACH: [(&str, &str); 3] = [
     (
         "a new grandchild",
         "INSERT INTO race_c VALUES (1, 101, 10); INSERT INTO race_d VALUES (1, 1010, 101)",
@@ -585,9 +587,14 @@ const ATTACH: [(&str, &str); 2] = [
         "a moved grandchild",
         "UPDATE race_c SET b_id = 10 WHERE tenant_id = 1 AND id = 200",
     ),
+    (
+        "a new child of the root",
+        "INSERT INTO race_b VALUES (1, 11, 1); INSERT INTO race_c VALUES (1, 110, 11)",
+    ),
 ];
 
-/// T1 locks root 1, walks its delete in pages of `page` and notes every row; T2 (the owner's own
+/// T1 walks the delete of root 1 in pages of `page` (no lock of its own first: the walk's lock
+/// takes the root) and notes every row; T2 (the owner's own
 /// session, committing at once) attaches a row below the reached child 10 once the walk is read
 /// (`after_page`: after the first page only, the rest read after T2); T1 then deletes the root and
 /// commits. What the walk noted must be exactly what the database removed or emptied: a row the
@@ -596,18 +603,6 @@ const ATTACH: [(&str, &str); 2] = [
 /// key lock waits behind T1's lock past its `lock_timeout`); either way nothing goes unnoted.
 async fn attach_during_the_walk(t: &TestDb, attach: &str, page: u32, after_page: bool) -> Result {
     let tx = t.db().begin(TenantId(1)).await?;
-    let root = Cond::In {
-        col: Col {
-            alias: id("r"),
-            column: id("id"),
-        },
-        values: vec![Value::Int(1)],
-        negated: false,
-    };
-    assert_eq!(
-        tx.select_for_update(&ids_of("race_a", root)).await?.len(),
-        1
-    );
     let (walk, mut rows) = tx.declare_reach(&race(), page).await?;
     let mut noted: BTreeSet<(i64, i64)> = BTreeSet::new();
     let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
@@ -734,16 +729,18 @@ async fn a_row_attached_while_the_lock_waits_shows_in_the_count_and_the_next_wal
         first,
         BTreeSet::from([(0, 1), (1, 10), (2, 100), (2, 101), (3, 1000), (3, 1010)])
     );
+    // The lock counted the root, child 10 and grandchild 100 (it leaves the references below
+    // unlocked); the walk after it counts grandchild 101 too.
     assert_eq!(
         walk.reached(),
-        4,
+        3,
         "the lock counted the walk before T2 committed"
     );
-    assert_ne!(walk.reached(), rows.len() as u64);
+    assert_eq!(walk.counted(&rows), 4);
     tx.park_reach(walk).await?;
     // Walked again, the lock reads what the walk reads: settled, and every row is locked now.
     let (again, rows) = tx.declare_reach(&race(), 100).await?;
-    assert_eq!(again.reached(), rows.len() as u64);
+    assert_eq!(again.reached(), again.counted(&rows));
     assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), first);
     tx.close_reach(again).await?;
     tx.rollback().await?;

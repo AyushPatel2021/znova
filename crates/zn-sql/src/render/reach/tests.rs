@@ -25,6 +25,7 @@ fn q() -> Reach {
             edge(Reach::ROOT, "sales_order_line", "order", 1),
             edge(1, "sales_note", "line", 2),
         ],
+        root: id("sales_order"),
     }
 }
 
@@ -207,66 +208,98 @@ fn the_recursive_form_can_be_forced_on_a_walk_without_cycles() -> Result<(), Ren
 // ── the lock before the walk | rows attached during a walk (#741) ──
 
 #[test]
-fn the_lock_locks_each_reached_tag_once_over_the_materialized_walk() -> Result<(), RenderError> {
-    // `q`'s tree, and the same tag reached over two edges of one table (a diamond): one locked
-    // read per tag and table.
-    let mut diamond = q();
-    diamond
-        .edges
-        .push(edge(Reach::ROOT, "sales_note", "order", 2));
-    for (shape, reach, tags) in [("tree", q(), 2), ("diamond", diamond, 2)] {
-        let s = lock_reach(&reach)?;
-        assert!(
-            s.sql
-                .starts_with("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (WITH \"zn$t0\""),
-            "{shape}: {}",
-            s.sql
-        );
-        assert_eq!(
-            s.sql.matches("FOR UPDATE OF \"zn$c\"").count(),
-            tags,
-            "{shape}"
-        );
-        assert!(
-            s.sql.contains(
-                "SELECT 1 FROM (SELECT 1 FROM \"sales_order_line\" AS \"zn$c\" WHERE \
+fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), RenderError> {
+    // `q`'s tree: orders (the roots) and their lines are locked, the notes below the lines (a tag
+    // no edge leaves from) are not; the lock's walk stops at the lines.
+    let s = lock_reach(&q())?;
+    let roots = "SELECT 1 FROM (SELECT 1 FROM \"sales_order\" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" \
+                 = $1::int8 AND \"zn$c\".\"id\" IN (SELECT \"id\" FROM \"zn$w\" WHERE \"tag\" = 0) \
+                 FOR UPDATE OF \"zn$c\") AS \"zn$l0\"";
+    let lines = "SELECT 1 FROM (SELECT 1 FROM \"sales_order_line\" AS \"zn$c\" WHERE \
                  \"zn$c\".\"tenant_id\" = $1::int8 AND \"zn$c\".\"id\" IN (SELECT \"id\" FROM \
-                 \"zn$w\" WHERE \"tag\" = 1) FOR UPDATE OF \"zn$c\") AS \"zn$l1\" UNION ALL \
-                 SELECT 1 FROM (SELECT 1 FROM \"sales_note\""
-            ),
-            "{shape}: {}",
-            s.sql
-        );
-        assert!(
-            s.sql.ends_with("AS \"zn$l2\") AS \"zn$l\")"),
-            "{shape}: {}",
-            s.sql
-        );
-        assert!(
-            s.sql
-                .contains(") SELECT (SELECT count(*) FROM \"zn$w\"), (SELECT count(*) FROM ("),
-            "{shape}: {}",
-            s.sql
-        );
-        // The walk's own parameters, the same as its declare's.
-        assert_eq!(s.params, declare_reach(&reach, 0)?.params, "{shape}");
-    }
-    // The recursive form forced: the walk inside is the recursive one.
-    let forced = lock(&q(), true)?;
-    assert!(
-        forced
-            .sql
-            .starts_with("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (WITH RECURSIVE"),
-        "{}",
-        forced.sql
+                 \"zn$w\" WHERE \"tag\" = 1) FOR UPDATE OF \"zn$c\") AS \"zn$l1\"";
+    let walk = "WITH \"zn$t0\" (\"id\") AS (SELECT DISTINCT \"zn$r\".\"id\" FROM \
+                unnest($2::int8[]) AS \"zn$r\" (\"id\")), \"zn$t1\" (\"id\") AS (SELECT \
+                \"zn$c\".\"id\" FROM \"sales_order_line\" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" = \
+                $1::int8 AND \"zn$c\".\"order\" IN (SELECT \"id\" FROM \"zn$t0\")) SELECT 0::int8 AS \
+                \"tag\", \"id\" FROM \"zn$t0\" UNION ALL SELECT 1::int8 AS \"tag\", \"id\" FROM \"zn$t1\"";
+    assert_eq!(
+        s.sql,
+        format!(
+            "WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED ({walk}) SELECT (SELECT count(*) \
+             FROM \"zn$w\"), (SELECT count(*) FROM ({roots} UNION ALL {lines}) AS \"zn$l\")"
+        )
     );
-    // No edges: refused like the walk.
+    // The walk's own parameters, the same as its declare's.
+    assert_eq!(s.params, declare_reach(&q(), 0)?.params);
+    assert_eq!(locked_tags(&q()), BTreeSet::from([0, 1]));
+    // A tag reached over two edges of one table is locked once.
+    let twice = Reach {
+        edges: vec![
+            edge(Reach::ROOT, "line", "order", 1),
+            edge(Reach::ROOT, "line", "first_order", 1),
+            edge(1, "note", "line", 2),
+        ],
+        ..q()
+    };
+    assert_eq!(lock_reach(&twice)?.sql.matches("FOR UPDATE OF").count(), 2);
+    // One level only: the roots alone, read as the walk reads them.
+    let flat = Reach {
+        edges: vec![edge(Reach::ROOT, "sales_note", "order", 1)],
+        ..q()
+    };
+    let s = lock_reach(&flat)?;
+    assert_eq!(
+        s.sql,
+        format!(
+            "WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (SELECT DISTINCT 0::int8, \
+             \"zn$r\".\"id\" FROM unnest($2::int8[]) AS \"zn$r\" (\"id\")) SELECT (SELECT \
+             count(*) FROM \"zn$w\"), (SELECT count(*) FROM ({roots}) AS \"zn$l\")"
+        )
+    );
+    assert_eq!(s.params, declare_reach(&flat, 0)?.params);
+    // A cycle: the recursive walk inside, its one tag locked; and the recursive form forced.
+    assert!(
+        lock_reach(&cycle())?
+            .sql
+            .starts_with("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (WITH RECURSIVE")
+    );
+    assert!(
+        lock(&q(), true)?
+            .sql
+            .starts_with("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (WITH RECURSIVE")
+    );
+    // What the walk refuses, the lock refuses.
     let empty = Reach {
         edges: vec![],
         ..q()
     };
     assert_eq!(lock_reach(&empty), Err(RenderError::Empty("reach edges")));
+    let unknown = Reach {
+        edges: vec![edge(5, "a", "x", 6)],
+        ..q()
+    };
+    assert_eq!(
+        lock_reach(&unknown),
+        Err(RenderError::UnknownAlias("reach tag 5".to_owned()))
+    );
     Ok(())
+}
+
+#[test]
+fn a_cursor_counts_only_the_tags_its_lock_took() {
+    let cursor = ReachCursor {
+        tenant: TenantId(7),
+        n: 0,
+        reached: 3,
+        counted: locked_tags(&q()),
+    };
+    assert_eq!(cursor.reached(), 3);
+    assert_eq!(
+        cursor.counted(&[(0, 3), (1, 10), (2, 100), (2, 101), (1, 11)]),
+        3
+    );
+    assert_eq!(cursor.counted(&[]), 0);
 }
 
 #[test]
