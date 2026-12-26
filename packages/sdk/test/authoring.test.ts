@@ -830,3 +830,83 @@ test("a record's id that is not an id is refused by remove and by the child list
   assert.deepEqual(run((_o, ctx) => ctx.delete(once)), { ops: [{ op: "delete", model: "t:order", id: "7" }] });
   assert.equal(reads, 1);
 });
+
+// ── The user's companies above the inline bound | #325 ──
+
+/** The params of a user in `count` companies (ids 1 to `count`) as the host gives them at `inline` (docs/decisions.md 3). */
+function companyParams(count: number, inline: number, token?: string): Params {
+  const all = Array.from({ length: count }, (_, i) => String(i + 1));
+  if (token === undefined) return { ...PARAMS, companies: count <= inline ? all : null, companiesCount: count, companiesNext: count <= inline ? null : "0" };
+  // A page: at most `inline` ids above the token, keyset on id; its last id is the next token while more follow.
+  const page = all.filter((id) => BigInt(id) > BigInt(token)).slice(0, inline);
+  const last = page.at(-1);
+  return { ...PARAMS, companies: page, companiesCount: count, companiesNext: last !== undefined && last !== all.at(-1) ? last : null };
+}
+
+/** Runs `body` as an action over two records the way the host does: again with the next page for as long as it echoes the token. */
+function paged(body: (o: Record<string, unknown>, ctx: ActionCtxLike) => void, count: number, inline: number): { readonly calls: number; readonly sets: readonly unknown[] } {
+  const sets: unknown[] = [];
+  let params = companyParams(count, inline);
+  for (;;) {
+    const set = records.action((o: unknown, ctx: unknown) => body(o as Record<string, unknown>, ctx as ActionCtxLike), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft", "draft"]), params) as { companiesNext?: string };
+    sets.push(set);
+    if (set.companiesNext === undefined) return { calls: sets.length, sets };
+    assert.equal(set.companiesNext, params.companiesNext, "the write set echoes the token it was given");
+    params = companyParams(count, inline, set.companiesNext);
+  }
+}
+
+interface ActionCtxLike {
+  readonly companies: readonly string[] | null;
+  readonly companiesCount: number;
+  readonly companiesNext: string | null;
+  moreCompanies(): void;
+  message(text: string): void;
+}
+
+test("the companies of a user above ZN_COMPANIES_INLINE are null with their count, never a cut list, and an action that does not ask runs once", () => {
+  const seen: unknown[] = [];
+  const plain = paged((o, ctx) => {
+    seen.push([ctx.companies, ctx.companiesCount, ctx.companiesNext]);
+    o["state"] = "done";
+  }, 5001, 1000);
+  assert.equal(plain.calls, 1, "a module that ignores the companies never pages, so it never writes twice");
+  assert.deepEqual(seen[0], [null, 5001, "0"]);
+  assert.deepEqual(plain.sets[0], { ops: [{ op: "update", model: "t:order", id: "1", values: { state: "done" } }, { op: "update", model: "t:order", id: "2", values: { state: "done" } }] });
+  // At the bound the list is whole, with no next page; one more and it is null.
+  for (const [count, list] of [[1000, 1000], [1001, null], [0, 0]] as const) {
+    const at: unknown[] = [];
+    assert.equal(paged((_o, ctx) => at.push(ctx.companies?.length ?? null, ctx.companiesNext), count, 1000).calls, 1);
+    assert.deepEqual(at.slice(0, 2), [list, count === 1001 ? "0" : null], String(count));
+  }
+  // ZN_COMPANIES_INLINE=0: any company makes the list null.
+  assert.equal(paged((_o, ctx) => assert.equal(ctx.companies, null), 1, 0).calls, 1);
+});
+
+test("an action pages through 5,001 companies by echoing companiesNext: 7 calls, each id once and in order, and the writes of every call", () => {
+  const ids: string[] = [];
+  const { calls, sets } = paged((_o, ctx) => {
+    if (ctx.companies !== null && ctx.companiesNext !== "0") {
+      // Both records of the batch see the page; it is counted once.
+      if (ids.at(-1) !== ctx.companies.at(-1)) {
+        ids.push(...ctx.companies);
+        ctx.message(`${ctx.companies.length} of ${ctx.companiesCount}`);
+      }
+    }
+    if (ctx.companiesNext !== null) ctx.moreCompanies();
+  }, 5001, 1000);
+  assert.equal(calls, 7, "the first call, five pages of 1,000 and one of 1: at most 1 + ceil(5001 / 1000)");
+  assert.deepEqual(ids, Array.from({ length: 5001 }, (_, i) => String(i + 1)));
+  assert.deepEqual(sets.map((s) => (s as { messages?: string[] }).messages ?? []).flat(), [...Array.from({ length: 5 }, () => "1000 of 5001"), "1 of 5001"]);
+  // Asking twice in one call asks once; the token is the one the call was given.
+  assert.deepEqual(records.action((_o: unknown, ctx: unknown) => ((ctx as ActionCtxLike).moreCompanies(), (ctx as ActionCtxLike).moreCompanies()), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft", "draft"]), companyParams(5001, 1000, "1000")), { ops: [], companiesNext: "2000" });
+});
+
+test("ctx.moreCompanies() with no next page is ZN-L620, and a host sending only the whole list reads as its length with no next page", () => {
+  const run = (params: Params): unknown => records.action((_o: unknown, ctx: unknown) => (ctx as ActionCtxLike).moreCompanies(), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), params);
+  assert.throws(() => run(companyParams(3, 1000)), /ZN-L620: ctx\.moreCompanies\(\) asks for a next page of companies, and none follows/);
+  assert.throws(() => run(companyParams(5001, 1000, "5000")), /ZN-L620/);
+  const seen: unknown[] = [];
+  records.action((_o: unknown, ctx: unknown) => seen.push((ctx as ActionCtxLike).companiesCount, (ctx as ActionCtxLike).companiesNext), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS);
+  assert.deepEqual(seen, [1, null], "PARAMS lists one company and nothing more");
+});

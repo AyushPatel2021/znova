@@ -848,7 +848,7 @@ test("a failed request stops the running ones and starts no more, and a stopped 
   const stop = new AbortController();
   stop.abort();
   const call: LogicCall = { function: "spin", batch: { length: 1, cols: { code: ["A"] }, valid: {} } };
-  const params = { now: 0, today: 0, tz: "UTC", user: null, company: null, companies: [] };
+  const params = { now: 0, today: 0, tz: "UTC", user: null, company: null, companies: [], companiesCount: 0, companiesNext: null } as const;
   await assert.rejects(() => sandboxed("shop", `export function spin() { for (;;) {} }\n`, [call], params, stop.signal), /running the logic constraints of shop was stopped: it was not needed/);
 });
 
@@ -857,7 +857,7 @@ test("a data sandbox gone before it reads its request fails as that run, never a
   // child goes: killed by a 1 ms time bound before it starts reading, or killed at once by an aborted signal.
   const bundle = `export function f() { return [[]]; }\n//${"x".repeat(1024 * 1024)}\n`;
   const call: LogicCall = { function: "f", batch: { length: 1, cols: { code: ["A"] }, valid: {} } };
-  const params = { now: 0, today: 0, tz: "UTC", user: null, company: null, companies: [] };
+  const params = { now: 0, today: 0, tz: "UTC", user: null, company: null, companies: [], companiesCount: 0, companiesNext: null } as const;
   const stray: unknown[] = [];
   const keep = (error: unknown): void => {
     stray.push(error);

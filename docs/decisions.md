@@ -3412,6 +3412,42 @@ only wake a worker sooner.
     caller's roles and every module's `extend()`, which only the OpenAPI document generated per caller
     knows (section 7.1 "The OpenAPI document"), so they come from there, not from these types.
     A subpath, not the authoring index: logic never imports it, and `@znova/client` will build on it.
+  - Logic params: the user's companies (2026-12-26, #325; lead under autopilot). A call carried the whole list
+    (about 1 MB at 100,000 companies). Now `params.companies` (the SDK's `Params` and `CallCtx`) is the list,
+    lowest id first, when the user has at most `ZN_COMPANIES_INLINE` (1,000; 0 to 100,000, the setting of 7.1,
+    no new one), and `null` above it, never a cut list; `companiesCount` is the exact count and `companiesNext`
+    an opaque token of the next page (`null` when the list is whole or on its last page, `"0"` on the first
+    call above the bound). A run as a role keeps `[]`, 0 and `null`. Logic is pure and `host.read` is a stub, so
+    the page is a call the host makes again, not a read from inside one:
+    - Opt-in, the safety rule: an action asks for the next page by returning `companiesNext` unchanged in its
+      write set (`ctx.moreCompanies()` in the SDK), and is called again with the same batch and args, `companies`
+      holding up to `ZN_COMPANIES_INLINE` ids above the token (keyset on id) and `companiesNext` that page's last
+      id or `null`. A call that does not echo it ends the paging, so a module that ignores the companies runs
+      once and never writes twice. Any other value, an echo from anything but an action, or an echo while
+      `companiesNext` is `null` is `ZN-L620` (`logic.companies_page`; the SDK raises it in `moreCompanies()`).
+    - One write set: the ops and messages of every call join, applied once in the action's transaction. A `tmp`
+      label names a record of its own call (every call numbers its labels from `new1`), so the host keeps each
+      call's labels apart when it joins them.
+    - Snapshot: every page of one action reads the same sorted list, the principal's, taken when the action
+      starts, so a membership change between pages never skips or repeats an id. The rules keep reading the
+      links as they are now (the membership `EXISTS` of 7.1).
+    - Deadline and budget (rule 17): all pages run inside the action's one deadline and its fair share of
+      sandbox time; past it the action fails with the existing timeout code (`logic.timeout`, `ZN-H423`) and
+      nothing is written. A page is sliced from the principal's list in memory, so paging sends no statement;
+      the sandbox budget is 1 + ceil(count / `ZN_COMPANIES_INLINE`) calls, a budget that grows with the data and
+      is bounded by the deadline, never by a cap (`roundtrips.rs` states it with the server half). A call
+      carries at most about 20 KB of ids at the default.
+    - Defaults and checks cannot page (one call, pure). Membership belongs in a condition on `me.companies`,
+      which the query model has today: `in` / `not_in` `$ctx companies` binds the array up to the bound and
+      compiles to the membership `EXISTS` above it (7.1), one probe of the link table's key `(tenant_id, source,
+      target)`. Rules and filters take it; a `{ where }` check cannot (a database check reads the record's own
+      fields only) and a default has no condition, so they have no declarative membership test yet: its own
+      issue (#783).
+    - Built in two halves against this contract: the SDK (`logic-types.ts`, `define.ts`, the action glue in
+      `records.ts`, `data-check.ts`, `testing.ts`; tests in `authoring.test.ts` with a host emulated at 5,001
+      companies) and the server (`records/apply.rs` params, the re-call loop, the join, `ZN-L620`,
+      `zn-install`'s shipped-data params with `companiesCount: 0` and `companiesNext: null`). Until the server
+      half lands the server sends the whole list, which the glue reads as its length with no next page.
 
 - **Request keys** (`Idempotency-Key`, 2026-12-12; owner answers 2026-12-08 and 2026-12-11 A1, B1;
   design kept in the private research notes). A write repeated with the same key acts once.
@@ -10542,8 +10578,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   role keeps the array (no user; `f6-fold` turns it into `IS NOT NULL`). Proven by
   `zn-engine/tests/modules.rs` (`many_companies_compile_to_a_membership_exists`) and
   `zn-server/tests/principal.rs` (5,001 companies: sign-in, the contacts their rule grants, a
-  company joined later). Follow-ups (status): `/auth/me` and logic `params.companies` still carry
-  the whole set.
+  company joined later). `/auth/me` lists a page with its continuation; logic `params.companies` is
+  `null` above the bound with a count and a paged re-call (section 3 "No data caps", #325).
 - **Who may write the principal:** `roles`, `companies`, `active` and `login` grant access, so the
   module that declares the principal grants update on its model to administrator roles only, and keeps
   data users edit about themselves (preferences, dock, widgets) in a separate model they own. A
