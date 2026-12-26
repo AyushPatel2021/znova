@@ -6629,7 +6629,7 @@ by part 10. Nothing here is built.
   views pipeline's). Nothing else: a nested folder, another file, a sibling without its `.vue`, a link, or `views`
   not being a folder is `ZN-E519`, checked on the real folder (the precedent of `ZN-M038` for `models/`). A name
   equal to a generated view's name (11.4) may run to 70 bytes, a 63-byte entity and `_search`, so the owner can
-  always write that view. At most `MAX_VIEWS` (512) views in one module (views only: since 4.4 part 2, 2026-12-26, a patch file counts against `MAX_VIEW_PATCHES` instead, and `view-files.ts` stops counting it as a view). Reason: every view of the module set is
+  always write that view. At most `MAX_VIEWS` (512) views in one module (views only: since 4.4 part 2, 2026-12-26, a patch file counts against `MAX_VIEW_PATCHES` instead, and `view-files.ts` stops counting it as a view, because patches are bounded per module and per view on their own, apart from views). Reason: every view of the module set is
   held in the registry's memory and walked by `offered` and the screen index at each load, so the count stays
   bounded and linear; 512 is four views for each of 128 models, above any module planned, and a module that needs
   more splits in two, as 4.3 part 4 asks of apps.
@@ -7548,13 +7548,15 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
   move's slot is its mover's mark, so "A moves X out of P, B removes P" is refused in both orders: `ZN-E537` when A
   comes first, `ZN-E536` for A's move of a gone X when B does); a `set` or `unset` of a key that module wrote to a
   different value (the same value is accepted); a `move` or `wrap` of an element that module already moved or
-  wrapped; a swap whose content reuses the id of an element that module removed (the mirror of that module's remove
-  meeting the swap's live element, `ZN-E536`). A stand-in another module left by a `remove` does not refuse a
+  wrapped; a swap whose content reuses the id of an element that module removed, the remove's own target (its
+  stand-in), not an id that went below it (the mirror of that module's remove meeting the swap's live element,
+  `ZN-E536`). A stand-in another module left by a `remove` does not refuse a
   `remove` or `swap` of an ancestor: either way it stays gone. The mirror order of each is refused by `ZN-E536`
   (the target, or what holds it, went first), so a pair is accepted in both orders or refused in both. A property
   test applies random pairs of patches over random trees in both orders, descendants of removed and swapped elements
   included, and these pairs by name: a remove of a gone target beside the remove of its ancestor; a move out of P
-  beside a remove of P; a remove of a swapped element's stand-in; a swap reusing an id another module removed. It
+  beside a remove of P; a remove of a swapped element's stand-in; a swap reusing the id another module's remove
+  targeted; A removes Q (holding X), B swaps P with content reusing X (accepted in both orders, the same tree). It
   asserts each pair accepted in both orders or refused in both and, when accepted, the same live nodes and
   attributes, differing at most in the relative order of adds at one anchor.
 - **The merged tree** (`ZN-E538`): an op past `MAX_MERGED_VIEW_NODES` or `MAX_MERGED_VIEW_DEPTH` is refused there,
@@ -22448,7 +22450,7 @@ mail, its text part and its preview never disagree, and each writer has one esca
   `<z-remove block/>`, applied over the module set in dependency order like view patches; a missing block is refused (`ZN-E498`).
   Changed 2026-12-26: view patches have their own, stricter conflict rule (4.4 part 6), since set, move and wrap
   exist only there; templates adopting its refusal of a remove or swap over another unseen module's additions is a
-  follow-up.
+  follow-up (#738).
 - **Tenant overrides:** a tenant changes a mail or report with the same patch language, stored in
   `zn_template_override` (part 17) and applied after the module set's patches. Reason for patches over a stored copy
   of the whole file: a module upgrade still reaches every block the tenant did not touch. An operation whose block
