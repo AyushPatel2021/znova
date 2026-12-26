@@ -1770,8 +1770,8 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    Follow-up: `zn tenant token --reset-password` is recorded only as a warning on stderr; write a
    persistent `zn_audit` record once that table exists, and optionally a zn-auth "set by bootstrap"
    marker on the credential, so a reset is visible to the tenant's administrators.
-   Module `base` is done (row above). Its follow-ups: move the data-file checks of `modules/data_check.ts`
-   into `zn-build` or `zn check`; CI also runs `zn check` and `zn test` over modules/ through the CLI
+   Module `base` is done (row above). Its follow-ups: the data-file checks moved into `zn-build`
+   (`packages/sdk/src/data-check.ts`, logic constraints in the data sandbox `data-logic.ts`; #312, done); CI also runs `zn check` and `zn test` over modules/ through the CLI
    (`crates/zn-cli/tests/modules.rs`), next to `crates/zn-engine/tests/modules.rs` and the node:test
    logic tests; guard
    `created_by`/`updated_by` like refs now that `base:user` has read rules (background item 2): every

@@ -11,7 +11,7 @@
 // Definition code CAN reach fd 3 on older Nodes (rev40i: `new process.stdout.constructor({ fd: 3 })`
 // opens it on 26.8.2, with no `fs` and no binding; `sandbox.ts` refuses such a Node), so the result is
 // authenticated too: the parent sends a fresh random key on stdin, read here before any definition
-// loads. The Hmac object itself is made then (`keyed`): the hex key decoded by hand into a Uint8Array
+// loads. The Hmac object itself is made then (`keyed`, `sandbox-sign.ts`): the hex key decoded by hand into a Uint8Array
 // of its own (never the shared Buffer pool, which module code can read), turned into a secret
 // KeyObject, the bytes zeroed. After that only the Hmac's `update` and `digest`, taken from it before
 // any definition loads, are called (rev40j: an Hmac built in `finish` ran `Buffer.from(key)` into the
@@ -35,8 +35,6 @@
 // First: the built-ins the recorder uses are captured before anything else of the sandbox runs.
 import "./primordials.ts";
 
-import { createHmac, createSecretKey } from "node:crypto";
-import { writeSync } from "node:fs";
 import process from "node:process";
 import { setImmediate } from "node:timers";
 
@@ -49,47 +47,12 @@ import { emitTemplate, validateParts } from "./emit.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { glueStandIn } from "./glue.ts";
 import { freezeExit, impure, loadModule, sealGlobals } from "./load.ts";
+import { keyed, writeSigned } from "./sandbox-sign.ts";
 import type { CheckedFiles } from "./shadow.ts";
 import { DEFINITION_LIMITS, setDefinitionLimits } from "./snapshot.ts";
 
 const stringify = JSON.stringify;
-const encode = TextEncoder.prototype.encode.bind(new TextEncoder());
 const reallyExit = Reflect.get(process, "reallyExit") as (code: number) => never;
-const { apply } = Reflect;
-const RESULT_FD = 3;
-const HEX = "0123456789abcdef";
-const KEY_BYTES = 32;
-
-/**
- * The run's signer, made before any definition loads: the HMAC-SHA256 under the 64-hex-digit `hex`,
- * decoded by hand into bytes of their own (no Buffer, so nothing lands in the shared pool), handed to
- * `createSecretKey` (which copies them) and zeroed. `undefined` for a malformed key: nothing is signed
- * and the parent refuses the run.
- */
-function keyed(hex: unknown): ((text: string) => string) | undefined {
-  if (typeof hex !== "string" || hex.length !== 2 * KEY_BYTES) return undefined;
-  const bytes = new Uint8Array(KEY_BYTES);
-  for (let i = 0; i < KEY_BYTES; i += 1) {
-    const high = HEX.indexOf(hex.charAt(2 * i));
-    const low = HEX.indexOf(hex.charAt(2 * i + 1));
-    if (high < 0 || low < 0) {
-      bytes.fill(0);
-      return undefined;
-    }
-    bytes[i] = high * 16 + low;
-  }
-  const hmac = createHmac("sha256", createSecretKey(bytes));
-  bytes.fill(0);
-  // oxlint-disable-next-line typescript/unbound-method -- captured before module code runs, applied with a receiver
-  const update = hmac.update;
-  // oxlint-disable-next-line typescript/unbound-method -- captured before module code runs, applied with a receiver
-  const digest = hmac.digest;
-  // Called once, by `finish`, which runs its body once.
-  return (text) => {
-    apply(update, hmac, [text, "utf8"]);
-    return apply(digest, hmac, ["hex"]) as string;
-  };
-}
 
 export interface SandboxError {
   readonly reason: string;
@@ -111,16 +74,7 @@ function finish(result: { readonly template: unknown; readonly behaviour: Behavi
     } catch (error) {
       text = stringify({ error: describe(error) });
     }
-    // No signer (a malformed key): nothing is written, and the parent finds no authenticated result.
-    const bytes = sign === undefined ? new Uint8Array(0) : encode(`${sign(text)}\n${text}`);
-    let written = 0;
-    while (written < bytes.length) {
-      try {
-        written += writeSync(RESULT_FD, bytes, written, bytes.length - written);
-      } catch (error) {
-        if ((error as { code?: unknown }).code !== "EAGAIN") break;
-      }
-    }
+    writeSigned(sign, text);
   }
   return reallyExit.call(process, "error" in result ? 1 : 0);
 }
