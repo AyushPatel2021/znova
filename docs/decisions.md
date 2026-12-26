@@ -1191,11 +1191,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     polarity (2.3 "Role runs"): `$ctx companies` folds to any company, and a `$ctx user` or `$ctx company`
     condition is refused unless another branch of the filter passes (`owner.isEmpty().or(owner.is(me.user))`
     passes on an empty owner). For a portal caller (7.23) `user` and `company` are none and `companies` is
-    empty, and the filter is judged on those values: `in me.companies` fails, `isEmpty().or(...)` passes on an
-    empty field.
+    empty, and the filter is judged by the null-user rule, as for a role run: `in me.companies` fails,
+    `isEmpty().or(...)` passes on an empty field.
   - *Answer* (lead, 2026-12-26). A failure rolls the write back with `422 ZN-H950`, naming the check, its
     `message`, its `field` and the position or label of the op in the write set. It never carries a record id,
-    so no readability read is needed. A scope refusal is reported first: `ZN-H403`, and `ZN-H444` with its
+    so no readability read is needed. When several caller checks fail, it names the one at the lowest op
+    position, then the first in the model's constraint order. A scope refusal is reported first: `ZN-H403`, and `ZN-H444` with its
     follow-up read, stay as they are; only then `ZN-H950`.
   - *Statement* (rule 17; lead, 2026-12-26). A read, never a raising guard (the guard stays for attach only).
     Each `check_scopes` call that writes rows a caller check judges sends one `SELECT` more, which returns for
@@ -5367,7 +5368,7 @@ measured unless marked as a guess.
   still builds `defineModel` + `logic/` for modules not moved yet):
   - One file per model: `model("<module>:<entity>", { label, help, fields, computes, checks, suggest,
     actions })`, fields on top, behaviour below in named sections; `extend("<module>:<entity>", {...})`
-    from other modules (an override receives the original as `base`; a named logic check can be switched off; a database
+    from other modules (an override receives the original as `base`; a named logic or caller check can be switched off; a database
     check goes through the planner with its risk level, section 5).
     No decorators (the build strips types with Node's own stripper and QuickJS runs the bundle; neither
     supports decorators): the sections give the same structure in erasable TypeScript.
@@ -5691,7 +5692,7 @@ measured unless marked as a guess.
       work.
     - `follow` is checked (ZN-E231: a `ref` the model's own module declares, no cycle, at most 4 hops)
       and compiles to an `EXISTS` on the parent with the parent's rules (read for read, update for every
-      write); `extend(..., { checks: { name: false } })` switches off a logic check of the target only
+      write); `extend(..., { checks: { name: false } })` switches off a logic or caller check of the target only
       (ZN-E232), never a database constraint.
     - Not built yet, refused with ZN-M053 until they land: field-level `access.fields`, a new check on
       another module's model, an override of another module's compute (`base`), `ctx.after.job` (needs
