@@ -500,6 +500,26 @@ fn a_key_the_kind_does_not_take_or_needs_is_refused() {
 }
 
 #[test]
+fn a_grouping_on_a_kind_that_takes_none_is_one_finding() {
+    // A grouping the default grouping's rules would refuse too (a term twice, an unknown field):
+    // the kind's refusal alone, not `ZN-E518` beside it.
+    let (f, k) = only(edited(|m| {
+        set(
+            m,
+            CONTACTS,
+            "/views/2/group_by",
+            json!(["kind", "kind", "nothing"]),
+        );
+    }));
+    assert_eq!(k, key(code::VIEW_KIND, "contacts", "/views/2/group_by"));
+    assert!(
+        f.message.contains("a form view takes no group-by"),
+        "{}",
+        f.message
+    );
+}
+
+#[test]
 fn sizes_run_from_1_to_max_view_page() {
     for ok in [1, MAX_VIEW_PAGE] {
         assert_eq!(

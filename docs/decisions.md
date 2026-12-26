@@ -24491,6 +24491,25 @@ measurement asks for one).
   the release binary's inlining across crates. When the gate moves with no change to a benched path,
   re-measure through `bench-measure.yml`, and revisit `codegen-units` if that recurs. The cache key holds
   no profile, so a later `[profile.bench]` change renames it again.
+- **Heap blocks are exact** (b-flake, 2026-12-26, autopilot; #728, rule 20). The gate's heap-block check
+  stays exact (to 0.01 per iteration), so every allocation a bench makes, start-up included, must not depend
+  on timing: `tools/bench.py` subtracts a 0-iteration run from an N-iteration run, and a block made in only
+  one of the two shows up as a fraction. `zn-runtime/instantiate` read 280.08 now and then (on #714 and on
+  main after #727, run 51875831659) against 280.0: 4 blocks over its 50 iterations. The cause was the
+  compile's wait, which is start-up there: `run_bounded` waited on a `std::sync::mpsc::sync_channel`, whose
+  receiver allocates only when it finds no answer yet and blocks: its waker entry (one block a wait) and,
+  on the thread's first wait, its context, the thread handle that context holds and that handle's
+  thread-exit registration (three). Whether the compile thread answered before the caller looked was up to
+  the host's scheduler handing over valgrind's lock, so a run had 570 or 566 blocks at start-up. Measured
+  through `bench-measure.yml` with temporary probes on the branch: 270 DHAT runs of the old code all gave
+  570 at 0 iterations (the usual order, hence a rare flake); a sleep before the wait forced the other order
+  and gave 566, the 4 missing blocks being exactly those four sites; 566 against the 50-iteration run's
+  14,570 is the 280.08 seen. Now the compile thread leaves its answer in one `Arc` of a mutex and a
+  condition variable made before the thread starts (`quickjs::Answer`), and waiting on it allocates
+  nothing: 565 blocks at start-up in both orders, 14,565 at 50 iterations, 280.0 per iteration as before,
+  so the baseline is unchanged. A bench whose start-up starts a thread, waits on a channel or touches a
+  lazily made global must make it in the same way in every order; the cure for a fraction is the
+  allocation that depends on timing, never a looser check.
 
 ## 9. Repository
 

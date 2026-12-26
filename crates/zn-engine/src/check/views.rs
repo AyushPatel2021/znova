@@ -4,11 +4,12 @@
 //! (`ZN-H432` at start). The count, the ids and the model are checked when the views are stored
 //! (`registry::views`).
 //!
-//! A view with an unknown, reserved or module kind gets no other finding. Groupable is the group
-//! route's own rule ([`crate::compile::group::term`]); here the field must also be visible to the
-//! view's module (its owner's fields and the extensions of that module or of its direct
-//! dependencies). Buckets and the axis wait for the group route: VK2 (#601) and VK6 (#605) each lift
-//! their refusal.
+//! A view with an unknown, reserved or module kind gets no other finding, and a group-by on a kind
+//! that takes none is `ZN-E517` alone: the grouping rules (`ZN-E518`) run only for kinds that take
+//! it. Groupable is the group route's own rule ([`crate::compile::group::term`]); here the field
+//! must also be visible to the view's module (its owner's fields and the extensions of that module
+//! or of its direct dependencies). Buckets and the axis wait for the group route: VK2 (#601) and
+//! VK6 (#605) each lift their refusal.
 
 use super::names::list;
 use super::{Finding, code};
@@ -40,7 +41,10 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
         c.name();
         c.keys(kind);
         c.window(kind);
-        c.grouping();
+        // A kind that takes no grouping already refused it (`ZN-E517`): one cause, one code (11.7).
+        if kind.takes(ViewKey::GroupBy) {
+            c.grouping();
+        }
     }
 }
 
