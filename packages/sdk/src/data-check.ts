@@ -87,8 +87,14 @@ export interface LogicParams {
   readonly companies: readonly never[];
 }
 
-/** The bundle did not load (`error`), or for each call its violations, or `missing` when the bundle does not export the function. */
-export type LogicAnswer = { readonly error: string } | { readonly results: readonly (readonly Violation[] | "missing")[] };
+/**
+ * The bundle did not load (`error`), or for each call its violations, `missing` when the bundle does not export the
+ * function, or `threw` when the call threw or returned something other than a list.
+ */
+export type LogicAnswer = { readonly error: string } | { readonly results: readonly LogicResult[] };
+
+/** One call's answer. */
+export type LogicResult = readonly Violation[] | "missing" | { readonly threw: string };
 
 /** What the check of a build needs besides the folders. */
 export interface DataCheckOptions {
@@ -575,6 +581,10 @@ async function checkLogic(
     const fn = calls[step.call]?.function ?? "";
     if (result === "missing") {
       errors.push(`${at}: ${fn} is not exported by ${logic.file}`);
+      continue;
+    }
+    if (result !== undefined && "threw" in result) {
+      errors.push(`${step.file.where}: constraint ${step.constraint} threw (${result.threw})`);
       continue;
     }
     for (const violation of result ?? []) {
