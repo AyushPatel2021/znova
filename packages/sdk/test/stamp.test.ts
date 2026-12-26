@@ -428,18 +428,8 @@ test("a module renamed in a changed folder drops the reuse of the modules readin
 async function cli(argv: readonly string[], env: Readonly<Record<string, string | undefined>>): Promise<{ code: number; out: string; err: string }> {
   const err: string[] = [];
   const out: string[] = [];
-  // oxlint-disable-next-line typescript/unbound-method -- kept to put back
-  const realErr = process.stderr.write;
-  // oxlint-disable-next-line typescript/unbound-method -- kept to put back
-  const realOut = process.stdout.write;
-  process.stderr.write = ((chunk: string) => (err.push(String(chunk)), true)) as typeof process.stderr.write;
-  process.stdout.write = ((chunk: string) => (out.push(String(chunk)), true)) as typeof process.stdout.write;
-  try {
-    return { code: await main(argv, { env }), out: out.join(""), err: err.join("") };
-  } finally {
-    process.stderr.write = realErr;
-    process.stdout.write = realOut;
-  }
+  const code = await main(argv, { env, out: (text) => out.push(text), err: (text) => err.push(text) });
+  return { code, out: out.join(""), err: err.join("") };
 }
 
 test("zn-build prints unchanged for a reused module, builds everything with --rebuild, and warns (ZN-M123) when the cache cannot be written", async () => {
@@ -449,7 +439,7 @@ test("zn-build prints unchanged for a reused module, builds everything with --re
     const lines = async (argv: readonly string[], vars: Readonly<Record<string, string>> = env): Promise<string> => {
       const { code, out, err } = await cli(argv, vars);
       assert.equal(code, 0, err);
-      // Only the build's lines: the test runner reports through stdout too.
+      // Only the lines naming a manifest written or left unchanged.
       return (out.match(/(?:wrote|unchanged) \S*dist\/manifest\.json[^\n]*\n/g) ?? []).join("");
     };
     assert.match(await lines([one]), /^wrote .*one\/dist\/manifest\.json, .*one\/schema\.lock\.json\n$/);

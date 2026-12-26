@@ -228,6 +228,9 @@ detail" (read the matching bullet before changing a gate or when one fails).
   one `pnpm test` runs, and every module lib file, logic file and model file with functions has its test beside it.
   Vue (`vue`, `vue/*`, `@vue/*`) is imported only by the files of `VUE_IMPORT_ALLOWED` (today the view parser's
   wrapper, `packages/sdk/src/view-parse.ts`; decisions 4.2 part 11.1).
+  No `*.test.ts` assigns to a `write`, `_write` or `_writev` member or redefines or mocks `stdout` or `stderr`: it
+  would swallow the test runner's own reports (#756); CI also fails a test file whose JUnit report holds another
+  count of top-level tests than it declares (`tools/test_timings.py --counts`; a `// tests: N` line states it).
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
   `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
@@ -296,7 +299,8 @@ pnpm lint                                        TypeScript lint (after a typech
 pnpm typecheck && pnpm test                      SDK type checks (each upgrade fixture version too) and
                                                  tests (TEST_FLAGS: more node --test flags; CI adds a
                                                  JUnit report, and tools/test_timings.py prints each
-                                                 file's time from it, slowest first)
+                                                 file's time from it, slowest first; --counts fails a
+                                                 file reporting other than the tests it declares)
 pnpm build:examples [--frozen]                   rebuild spec/examples manifests
 pnpm build:upgrade [--frozen]                    rebuild the upgrade gate's fixture module
                                                  (spec/upgrade/fixture, builds every version folder)

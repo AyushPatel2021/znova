@@ -486,6 +486,13 @@ jobs:
         env:
           REPORT: ${{ runner.temp }}/typescript-tests.xml
         run: python3 tools/test_timings.py "$REPORT"
+      # Every test a file declares is in the report (tools/test_timings.py --counts, #756): a test whose report
+      # never reached the runner fails here even when nothing failed.
+      - name: every declared test reported
+        if: ${{ !cancelled() }}
+        env:
+          REPORT: ${{ runner.temp }}/typescript-tests.xml
+        run: python3 tools/test_timings.py --counts "$REPORT"
       # Every module in modules/ builds without changing its lockfile, and the committed dist/ is what
       # the build writes (zn check runs on it in the rust job: crates/zn-engine/tests/modules.rs).
       - name: modules build frozen
