@@ -799,3 +799,64 @@ fn compile_limits_are_checked_at_their_edges_and_set_once() {
     let stats = QuickJs::compile_stats().map(|s| (s.total, s.per_key));
     assert_eq!(stats, Some((8, 8)));
 }
+
+// ── One compile's answer | #728 ──
+
+fn answered(answered: super::Answered) -> String {
+    match answered {
+        super::Answered::Waiting => "waiting".to_owned(),
+        super::Answered::Done(Ok(code)) => format!("done {}", code.file()),
+        super::Answered::Done(Err(e)) => format!("failed {:?}", e.code),
+        super::Answered::Gone => "gone".to_owned(),
+    }
+}
+
+fn tiny_code() -> Bytecode {
+    Bytecode::new(QuickJs::NAME, "logic/t.ts", vec![1])
+}
+
+/// A sent answer is what the caller takes, also when it was sent before the caller waited; once taken
+/// the answer reads as gone, and the reply's own drop changes nothing.
+#[test]
+fn an_answer_sent_is_taken_once() {
+    let answer = std::sync::Arc::new(super::Answer::default());
+    super::Reply(std::sync::Arc::clone(&answer)).send(Ok(tiny_code()));
+    assert_eq!(
+        answered(answer.wait(std::time::Duration::ZERO)),
+        "done logic/t.ts"
+    );
+    assert_eq!(answered(answer.wait(std::time::Duration::ZERO)), "gone");
+}
+
+/// A reply dropped without an answer (its thread ended another way) wakes the waiting caller with gone,
+/// which `run_bounded` reports as `logic.load`.
+#[test]
+fn a_reply_dropped_unsent_wakes_the_caller_with_gone() {
+    let answer = std::sync::Arc::new(super::Answer::default());
+    let reply = super::Reply(std::sync::Arc::clone(&answer));
+    let thread = std::thread::spawn(move || drop(reply));
+    let got = answered(answer.wait(super::CompileLimits::DEFAULT.time));
+    assert_eq!(got, "gone");
+    assert!(thread.join().is_ok());
+}
+
+/// No answer within the wait is waiting (the caller's timeout); an answer that comes after is never
+/// read, so the thread that made it drops it. A failed compile is passed on as it was.
+#[test]
+fn an_answer_too_late_is_dropped_and_a_failure_is_passed_on() {
+    let answer = std::sync::Arc::new(super::Answer::default());
+    let reply = super::Reply(std::sync::Arc::clone(&answer));
+    assert_eq!(answered(answer.wait(std::time::Duration::ZERO)), "waiting");
+    reply.send(Ok(tiny_code()));
+    assert_eq!(answered(answer.wait(std::time::Duration::ZERO)), "gone");
+
+    let failed = std::sync::Arc::new(super::Answer::default());
+    super::Reply(std::sync::Arc::clone(&failed)).send(Err(crate::error::LogicError::new(
+        LogicCode::Load,
+        "a compile that failed",
+    )));
+    assert_eq!(
+        answered(failed.wait(std::time::Duration::ZERO)),
+        "failed Load"
+    );
+}
