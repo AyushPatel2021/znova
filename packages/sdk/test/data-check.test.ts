@@ -673,7 +673,7 @@ test("module code cannot write a forged result beside the real one, import a bui
   }
 });
 
-test("the built-in module and binding probes are refused by the sandbox's own seal (ZN-M034), not only by Node's permission model", async () => {
+test("the built-in module, binding, raw kill and execve probes are refused by the sandbox's own seal (ZN-M034), not only by Node's permission model", async () => {
   const constraints = [{ kind: "logic", name: "probe", function: "probe", depends: ["code"], message: "m" }];
   for (const body of ['process.getBuiltinModule("node:fs");', "process.binding('fs');", "process._kill(process.ppid, 0);", 'process.execve("/bin/true");']) {
     const bundle = `${LOGIC}export function probe(batch) {\n  try {\n    ${body}\n    return [{ row: 0, message: "reached" }];\n  } catch (error) {\n    return [{ row: 0, message: "refused: " + String(error && error.message) }];\n  }\n}\n`;
