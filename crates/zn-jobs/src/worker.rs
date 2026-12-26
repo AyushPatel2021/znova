@@ -267,7 +267,7 @@ pub(crate) struct Inner {
     /// the first such visit, doubled on each next one up to [`Config::barren_max`] ([`crate::serve`],
     /// #718). An entry is dropped `barren_max` after its skip ends, so it holds at most the tenants
     /// marked within the last two `barren_max`.
-    pub(crate) barren: std::sync::Mutex<HashMap<TenantId, crate::serve::Skip>>,
+    pub(crate) barren: std::sync::Mutex<crate::serve::Barren>,
 }
 
 /// Runs jobs of every tenant it is given. Cheap to clone; clones share one wake signal and the slots.
@@ -395,7 +395,7 @@ impl Worker {
                 cut: tokio::sync::watch::Sender::new(false),
                 metrics,
                 known,
-                barren: std::sync::Mutex::new(HashMap::new()),
+                barren: std::sync::Mutex::new(crate::serve::Barren::default()),
             }),
         })
     }

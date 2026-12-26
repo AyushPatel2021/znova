@@ -996,15 +996,22 @@ only wake a worker sooner.
   per poll per tenant for the whole grace (the review of 2026-12-26 measured 100 such tenants at
   3,340 empty leases in 52 s, 64 a second, 4 statements each, and no job ran); with the back-off such
   a tenant costs about one lease a minute after its first six. The skip ends early, and the back-off
-  starts over, when the tenant is listed with more due jobs than its barren visit saw (a job enqueued
-  for it or come due since, from any process: the listing's count is the one signal every worker
-  shares, and no wake names a tenant), and when a visit finds work. A job enqueued for such a tenant
-  waits at most the skip, and only when its count cannot rise: at the listing's cap (1,000 due jobs)
-  or when another job of the tenant left the due set at the same time (a lease by a worker that runs
-  that kind). The burial past the grace waits at most one skip too. A skip that ended is kept for one
-  `ZN_JOBS_BARREN_MAX_MS` more, so the doubling survives a due listing that reaches the tenant late
-  (round robin over many such tenants), then dropped: the map holds at most the tenants marked within
-  the last two maxima, each a few words. Statements unchanged: a skipped visit sends none, a visit the
+  starts over, when the tenant is listed with more due jobs than the fewest seen since its barren visit
+  (a job enqueued for it or come due since, from any process: the listing's count is the one signal
+  every worker shares, and no wake names a tenant; the fewest, so jobs another worker leased meanwhile
+  never hide a later enqueue, review of #726), and when a visit finds work. A tenant listed at the
+  listing's count cap (`zn_sql::across::READY_CAP`, 1,000 due jobs) is skipped one poll each time and
+  never backed off: its count cannot rise, so a job enqueued for it would otherwise wait out the whole
+  skip. Clearing such skips on an enqueue wake was weighed (review of #726) and not taken: no
+  production enqueue wakes the worker (`Worker::wake` has no caller outside the tests; polling is the
+  correctness path), so it would not reach a real enqueue, while the one-poll skip bounds every such
+  wait at a poll; the cost is the old one visit per poll for a tenant holding 1,000 or more due jobs of
+  kinds no worker here runs. A job enqueued for a backed-off tenant waits at most the skip only when
+  another job of the tenant left the due set in the same listing interval. The burial past the grace
+  waits at most one skip too. A skip that ended is kept for one `ZN_JOBS_BARREN_MAX_MS` more, so the
+  doubling survives a due listing that reaches the tenant late (round robin over many such tenants),
+  then dropped by a walk that runs at most once a poll (never on each round a job's end starts): the
+  map holds at most the tenants marked within the last two maxima and a poll, each a few words. Statements unchanged: a skipped visit sends none, a visit the
   same 4 (`tests/barren.rs`, `tests/budget.rs`). The
   due listing itself is unchanged: it cannot know which kinds the other workers run, and listing a
   tenant costs one descent. Tested: `crates/zn-jobs/tests/unhandled.rs` (the grace, both states, a
@@ -1012,7 +1019,8 @@ only wake a worker sooner.
   after the first visit send no statement; a due schedule is still ticked; a visit that finds work
   clears the skip; a tenant short of an effect slot is never skipped, so its next effect job is leased
   on the round its first one's end starts; a listing with one due job more visits it at once and the job
-  runs; the doubling, the cap and the start over in `serve/tests.rs`), `tests/logs.rs` (the line names the kinds). *Prepared lease*
+  runs; the doubling, the setting's limits, the start over, the fewest count kept, no back-off at the
+  count cap and the walk once a poll in `serve/tests.rs`), `tests/logs.rs` (the line names the kinds). *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
   of execution. Each writer connection now prepares it once and runs it on one generic plan. Measured

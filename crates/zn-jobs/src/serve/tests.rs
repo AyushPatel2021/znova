@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use zn_sql::query::TenantId;
 
+use super::{Barren, forget, mark, next_skip, skipped};
 use super::{DuePage, DueTenant, Resume, Served, advance, advance_half};
-use super::{Skip, forget, mark, next_skip, skipped};
 use crate::worker::Admit;
 
 fn t(id: i64) -> TenantId {
@@ -134,18 +134,18 @@ fn due(ready: u32) -> DueTenant {
 }
 
 /// The length of tenant 1's skip, if any.
-fn length(skips: &HashMap<TenantId, Skip>) -> Option<Duration> {
-    skips.get(&t(1)).map(|s| s.length)
+fn length(skips: &Barren) -> Option<Duration> {
+    skips.skips.get(&t(1)).map(|s| s.length)
 }
 
 #[test]
 fn repeated_barren_visits_double_the_skip_up_to_its_limit() {
-    let mut skips = HashMap::new();
+    let mut skips = Barren::default();
     let mut now = Instant::now();
     let mut seen = Vec::new();
     for _ in 0..9 {
         mark(&mut skips, &due(10), true, now, POLL, MAX);
-        let skip = skips.get(&t(1)).copied();
+        let skip = skips.skips.get(&t(1)).copied();
         seen.push(skip.map(|s| s.length.as_secs()));
         // Skipped until its end, visited at it (the next barren visit), never lost.
         let Some(skip) = skip else {
@@ -160,7 +160,7 @@ fn repeated_barren_visits_double_the_skip_up_to_its_limit() {
         ));
         assert!(!skipped(&mut skips, &due(10), skip.until));
         now = skip.until;
-        forget(&mut skips, now, MAX);
+        forget(&mut skips, now, POLL, MAX);
     }
     let doubled: Vec<Option<u64>> = [1, 2, 4, 8, 16, 32, 60, 60, 60]
         .into_iter()
@@ -179,7 +179,7 @@ fn repeated_barren_visits_double_the_skip_up_to_its_limit() {
 
 #[test]
 fn more_due_jobs_listed_end_the_skip_and_start_the_back_off_over() {
-    let mut skips = HashMap::new();
+    let mut skips = Barren::default();
     let now = Instant::now();
     for _ in 0..3 {
         mark(&mut skips, &due(10), true, now, POLL, MAX);
@@ -194,12 +194,12 @@ fn more_due_jobs_listed_end_the_skip_and_start_the_back_off_over() {
     // That visit finds nothing either: one poll again, not eight seconds.
     mark(&mut skips, &due(11), true, now, POLL, MAX);
     assert_eq!(length(&skips), Some(POLL));
-    assert_eq!(skips.get(&t(1)).map(|s| s.ready), Some(11));
+    assert_eq!(skips.skips.get(&t(1)).map(|s| s.ready), Some(11));
 }
 
 #[test]
 fn a_visit_that_finds_work_or_is_starved_is_never_skipped() {
-    let mut skips = HashMap::new();
+    let mut skips = Barren::default();
     let now = Instant::now();
     for _ in 0..4 {
         mark(&mut skips, &due(10), true, now, POLL, MAX);
@@ -225,7 +225,7 @@ fn a_visit_that_finds_work_or_is_starved_is_never_skipped() {
 
 #[test]
 fn an_ended_skip_is_kept_for_the_longest_skip_then_forgotten() {
-    let mut skips = HashMap::new();
+    let mut skips = Barren::default();
     let now = Instant::now();
     mark(&mut skips, &due(10), true, now, POLL, MAX);
     mark(&mut skips, &due(10), true, now, POLL, MAX);
@@ -234,6 +234,7 @@ fn an_ended_skip_is_kept_for_the_longest_skip_then_forgotten() {
     forget(
         &mut skips,
         until + MAX.saturating_sub(Duration::from_millis(1)),
+        POLL,
         MAX,
     );
     assert_eq!(length(&skips), Some(Duration::from_secs(2)));
@@ -242,8 +243,62 @@ fn an_ended_skip_is_kept_for_the_longest_skip_then_forgotten() {
     mark(&mut skips, &due(10), true, late, POLL, MAX);
     assert_eq!(length(&skips), Some(Duration::from_secs(4)));
     // Not visited for the longest skip after it ended: forgotten, the next one starts over.
-    forget(&mut skips, late + Duration::from_secs(4) + MAX, MAX);
-    assert!(skips.is_empty());
+    forget(&mut skips, late + Duration::from_secs(4) + MAX, POLL, MAX);
+    assert!(skips.skips.is_empty());
     mark(&mut skips, &due(10), true, late, POLL, MAX);
     assert_eq!(length(&skips), Some(POLL));
+}
+
+#[test]
+fn the_skip_keeps_the_fewest_due_jobs_seen() {
+    let mut skips = Barren::default();
+    let now = Instant::now();
+    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    // Another worker leased six of them: still skipped, the count kept lowered to four.
+    assert!(skipped(&mut skips, &due(4), now));
+    assert_eq!(skips.skips.get(&t(1)).map(|s| s.ready), Some(4));
+    // A job enqueued after that shows five, fewer than the ten of the barren visit: visited now.
+    assert!(!skipped(&mut skips, &due(5), now));
+    assert_eq!(length(&skips), None);
+}
+
+#[test]
+fn a_tenant_at_the_listings_count_cap_is_never_backed_off() {
+    let cap = zn_sql::across::READY_CAP;
+    let mut skips = Barren::default();
+    let now = Instant::now();
+    // Its count cannot rise, so a job enqueued for it must not wait out a long skip: one poll
+    // each time.
+    for _ in 0..5 {
+        mark(&mut skips, &due(cap), true, now, POLL, MAX);
+        assert_eq!(length(&skips), Some(POLL));
+    }
+    // One below the cap can still show a new job: backed off as any other, doubling from the
+    // one-poll skip the cap left (2, 4, 8 s).
+    for _ in 0..3 {
+        mark(&mut skips, &due(cap - 1), true, now, POLL, MAX);
+    }
+    assert_eq!(length(&skips), Some(Duration::from_secs(8)));
+}
+
+#[test]
+fn ended_skips_are_walked_at_most_once_a_poll() {
+    let mut skips = Barren::default();
+    let now = Instant::now();
+    // The first walk runs at once.
+    forget(&mut skips, now, POLL, MAX);
+    assert_eq!(skips.forgot, Some(now));
+    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    let gone = now + POLL + MAX;
+    // Past its end and the longest skip, but within a poll of the last walk: no walk, kept. (Far
+    // more than a poll after `now` here, so set the last walk just before.)
+    skips.forgot = gone.checked_sub(Duration::from_millis(1));
+    forget(&mut skips, gone, POLL, MAX);
+    assert_eq!(length(&skips), Some(POLL));
+    // A poll after the last walk: walked, dropped.
+    let next = gone + POLL;
+    forget(&mut skips, next, POLL, MAX);
+    assert!(skips.skips.is_empty());
+    assert_eq!(skips.forgot, Some(next));
 }
