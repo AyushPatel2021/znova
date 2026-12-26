@@ -633,7 +633,7 @@ fn a_leaf_moved_to_another_parent_during_the_walk_stays_and_its_owners_are_recom
                      JOIN pg_stat_activity b ON b.pid = ANY (pg_blocking_pids(w.pid)) \
                      WHERE w.datname = current_database() AND b.application_name = 'zn_mover') \
                      THEN RAISE EXCEPTION 'not blocked'; END IF; END $$";
-        let (deleted, moved) = tokio::join!(s.delete(ACME, MIA, "sales:shelf", 1), async {
+        let (deleted, committed) = tokio::join!(s.delete(ACME, MIA, "sales:shelf", 1), async {
             let mut blocked = false;
             for _ in 0..100_000 {
                 if watcher.script(waits).await.is_ok() {
@@ -649,7 +649,7 @@ fn a_leaf_moved_to_another_parent_during_the_walk_stays_and_its_owners_are_recom
                 Err("the delete never waited on the moved line".into())
             }
         });
-        moved?;
+        committed?;
         let (status, body) = deleted?;
         assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
         let (status, body) = s.get(ACME, MIA, "sales:order_line", 1).await?;
