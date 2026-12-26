@@ -50,7 +50,11 @@ pub struct Element {
 pub struct Directive {
     /// The name without `v-`: `if`, `bind`, `on`, `slot`.
     pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub argument: Option<String>,
     /// Modifiers in written order.
     #[serde(
@@ -59,7 +63,11 @@ pub struct Directive {
         deserialize_with = "non_empty_list"
     )]
     pub modifiers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub expression: Option<String>,
     pub line: u32,
 }
@@ -120,12 +128,18 @@ impl Serialize for Element {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawNode {
+    #[serde(default, deserialize_with = "present")]
     tag: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     text: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     interpolation: Option<String>,
     line: u32,
+    #[serde(default, deserialize_with = "present")]
     attributes: Option<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "present")]
     directives: Option<Vec<Directive>>,
+    #[serde(default, deserialize_with = "present")]
     children: Option<Vec<Node>>,
 }
 
@@ -243,6 +257,19 @@ where
         return Err(de::Error::custom("an empty map is left out"));
     }
     Ok(map)
+}
+
+/// An optional key's value, refused when written `null`: an absent key is the one form of "none",
+/// so `null` would be a second (and `"tag": null` beside a text would read as a text).
+///
+/// # Errors
+/// `null`, or the value's own errors.
+pub fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]

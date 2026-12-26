@@ -6,13 +6,20 @@
 //! A pattern is a small subset of a regular expression, matched against the whole name: literal
 //! characters, classes of characters and ranges (`[a-z0-9_]`), groups (`( )`), and `*`, `+` and `?`
 //! after a character, a class or a group. Nothing else is taken (no `.`, `|`, `^`, `$`, `\`,
-//! braces, negated classes or empty groups), so a pattern this reader takes means the same in a
-//! browser's regular expressions. It is compiled to a Thompson automaton and matched by stepping
+//! braces, negated classes or empty groups, and a `-` in a class only first, last or between the
+//! two ends of a range), so a pattern this reader takes means the same in a browser's regular
+//! expressions. It is compiled to a Thompson automaton and matched by stepping
 //! every state at once: time linear in the name times the pattern, never backtracking.
 
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Bytes of the longest name a grammar matches: a longer one matches none, so the matcher bounds
+/// its own work whatever its caller passes (rule 18). Above every name the policy names (a tag, an
+/// argument, an event, a suffix, an id of at most 63 bytes) and equal to the longest attribute
+/// value a view holds.
+pub const MAX_MATCH_BYTES: usize = super::MAX_VIEW_ATTR_BYTES;
 
 /// A compiled name grammar.
 #[derive(Clone, PartialEq, Eq)]
@@ -96,9 +103,12 @@ impl Grammar {
         &self.pattern
     }
 
-    /// Whether `name` matches the whole pattern.
+    /// Whether `name` matches the whole pattern; a name longer than [`MAX_MATCH_BYTES`] never does.
     #[must_use]
     pub fn matches(&self, name: &str) -> bool {
+        if name.len() > MAX_MATCH_BYTES {
+            return false;
+        }
         let mut current = Vec::new();
         let mut seen = vec![false; self.program.len()];
         self.close(0, &mut current, &mut seen);
@@ -240,6 +250,12 @@ impl Parser<'_> {
                 '^' if ranges.is_empty() => return Err(self.error(at, "a negated class")),
                 '[' | '\\' => return Err(self.error(at, "outside the grammar subset")),
                 '-' if ranges.is_empty() => ranges.push(('-', '-')),
+                '-' if self.chars.peek().is_some_and(|&(_, next)| next == ']') => {
+                    ranges.push(('-', '-'));
+                }
+                '-' => {
+                    return Err(self.error(at, "a hyphen in a class is only first or last"));
+                }
                 _ => {
                     if let Some(&(_, '-')) = self.chars.peek() {
                         self.chars.next();
@@ -250,6 +266,12 @@ impl Parser<'_> {
                             }
                             Some(&(end_at, end)) => {
                                 self.chars.next();
+                                if end == '-' {
+                                    return Err(self.error(
+                                        end_at,
+                                        "a hyphen in a class is only first or last",
+                                    ));
+                                }
                                 if end < c || matches!(end, '[' | '\\') {
                                     return Err(self.error(end_at, "a range out of order"));
                                 }

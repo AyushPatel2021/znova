@@ -125,3 +125,24 @@ fn a_sets_empty_lists_and_maps_are_left_out_never_written_empty() {
         assert!(error.contains("is left out"), "{ops}: {error}");
     }
 }
+
+#[test]
+fn an_optional_op_key_written_null_is_refused() {
+    for ops in [
+        r#"{"op":"move","target":"a","to":null,"place":"end","line":1}"#,
+        r#"{"op":"add","target":"a","place":null,"content":[],"line":1}"#,
+        r#"{"op":"add","target":"a","place":"index","index":null,"content":[],"line":1}"#,
+        r#"{"op":"set","target":"a","attributes":null,"line":1}"#,
+        r#"{"op":"set","target":"a","directives":null,"line":1}"#,
+        r#"{"op":"set","target":"a","unset":null,"line":1}"#,
+        r#"{"op":"add","target":"a","place":"end","content":null,"line":1}"#,
+        r#"{"op":"wrap","target":"a","with":null,"line":1}"#,
+    ] {
+        // An enum reports `null` as a missing value, the rest as a type error.
+        let error = patch(&with_ops(ops)).expect_err(ops).to_string();
+        assert!(
+            error.contains("invalid type: null") || error.contains("expected value"),
+            "{ops}: {error}"
+        );
+    }
+}

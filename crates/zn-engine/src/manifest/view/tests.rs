@@ -240,17 +240,18 @@ fn an_empty_template_or_view_patches_is_left_out_never_written_empty() {
 #[test]
 fn the_deepest_view_and_patch_parse_under_serde_json_s_recursion_stop() {
     // A view's root is at depth 1, so its template holds MAX_VIEW_DEPTH - 1 levels: 30 nested
-    // elements and the text inside them. Each level is two JSON levels (a node and its
-    // `children`), plus the manifest's own five (manifest, views, view, template, node): 67 of
-    // serde_json's 128, a margin of 61.
+    // elements and the text inside them. Each element is two JSON levels (a node and its
+    // `children`), the text one, under the manifest's own four (manifest, views, view, template):
+    // 4 + 60 + 1 = 65 of serde_json's 128, a margin of 63.
     let deepest = nested(MAX_VIEW_DEPTH - 2);
     let view = manifest_text(&format!(
         r#"[{{"id":"sales:order_form","kind":"form","model":"sales:order","template":[{deepest}]}}]"#
     ));
     let manifest: Manifest = serde_json::from_str(&view).expect("the deepest view parses");
     assert_eq!(serde_json::to_string(&manifest).expect("serializes"), view);
-    // A patch: `<patch>` at 1, its op at 2, its content from 3, so 29 nested elements and a text:
-    // under an op, `content`, `ops`, the patch and `view_patches`, 67 levels again.
+    // A patch: `<patch>` at 1, its op at 2, its content from 3, so 29 nested elements and a text
+    // under the manifest, `view_patches`, the patch, `ops`, the op and `content`: 6 + 58 + 1 = 65
+    // levels again.
     let content = nested(MAX_VIEW_DEPTH - 3);
     let patch = manifest_with_patches(
         r#"[{"id":"sales:order_form","kind":"form","model":"sales:order"}]"#,

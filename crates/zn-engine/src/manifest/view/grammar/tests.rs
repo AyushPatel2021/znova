@@ -5,48 +5,27 @@ fn grammar(pattern: &str) -> Grammar {
 }
 
 #[test]
-fn a_tag_grammar_takes_kebab_case_and_nothing_else() {
-    let tag = grammar("[a-z][a-z0-9]*(-[a-z0-9]+)*");
-    for name in [
-        "a",
-        "h1",
-        "field",
-        "action-button",
-        "mail-timeline-2",
-        "x-1-2",
-    ] {
-        assert!(tag.matches(name), "{name}");
+fn a_name_matches_only_whole() {
+    // The policy's own grammars are run over `spec/vectors/grammars.json` (`policy/tests.rs`);
+    // these patterns test the matcher alone.
+    let g = grammar("x[0-9]+(-y)?");
+    for name in ["x1", "x12-y", "x0"] {
+        assert!(g.matches(name), "{name}");
     }
-    for name in [
-        "",
-        "1a",
-        "Field",
-        "actionButton",
-        "action--button",
-        "action-",
-        "-action",
-        "a_b",
-        "a b",
-        "é",
-    ] {
-        assert!(!tag.matches(name), "{name}");
+    for name in ["", "x", "x1-", "x1-yy", "ax1", "x1 ", "X1", "x١"] {
+        assert!(!g.matches(name), "{name}");
     }
 }
 
 #[test]
-fn an_event_grammar_takes_one_colon_part() {
-    let event = grammar("[a-z][a-zA-Z0-9-]*(:[a-z][a-zA-Z0-9-]*)?");
-    for name in [
-        "click",
-        "update:modelValue",
-        "row-click",
-        "update:model-value",
-    ] {
-        assert!(event.matches(name), "{name}");
-    }
-    for name in ["update:", ":x", "a:b:c", "Click", "update:Model", "a::b"] {
-        assert!(!event.matches(name), "{name}");
-    }
+fn a_name_past_the_bound_matches_nothing() {
+    let g = grammar("[a-z]+");
+    assert!(g.matches(&"a".repeat(MAX_MATCH_BYTES)));
+    assert!(!g.matches(&"a".repeat(MAX_MATCH_BYTES + 1)));
+    // Bytes, not characters: a name of 4,095 bytes and one two-byte character is past it.
+    let any = grammar("[a-zé]+");
+    assert!(!any.matches(&format!("{}é", "a".repeat(MAX_MATCH_BYTES - 1))));
+    assert!(any.matches(&format!("{}é", "a".repeat(MAX_MATCH_BYTES - 2))));
 }
 
 #[test]
@@ -68,7 +47,7 @@ fn every_repetition_and_a_class_with_a_literal_hyphen() {
 fn a_nested_repetition_matches_in_linear_steps() {
     // A pattern a backtracking matcher takes exponential time on; stepped states never do.
     let g = grammar("(a+)+b");
-    let long = "a".repeat(10_000);
+    let long = "a".repeat(MAX_MATCH_BYTES - 1);
     assert!(!g.matches(&long));
     assert!(g.matches(&format!("{long}b")));
 }
@@ -96,6 +75,9 @@ fn a_pattern_outside_the_subset_is_refused_with_its_place() {
         ("a**", 2, "a repetition repeated"),
         ("a+?", 2, "a repetition repeated"),
         ("]", 0, "a character out of place"),
+        ("[--z]", 2, "a hyphen in a class is only first or last"),
+        ("[a-c-e]", 4, "a hyphen in a class is only first or last"),
+        ("[a--]", 3, "a hyphen in a class is only first or last"),
     ] {
         let error = Grammar::new(pattern).expect_err(pattern);
         assert_eq!((error.at, error.reason), (at, reason), "{pattern}");

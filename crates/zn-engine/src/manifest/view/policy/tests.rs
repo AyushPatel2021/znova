@@ -191,3 +191,52 @@ fn the_grammars_take_the_names_the_build_writes() {
         "the length is a bound apart"
     );
 }
+
+/// The names of `spec/vectors/grammars.json` against the policy's own grammars, the cases the SDK
+/// runs through its `RegExp` too, and the patterns outside the subset the reader refuses.
+#[test]
+fn the_grammars_take_and_refuse_the_shared_names() {
+    let text = include_str!("../../../../../../spec/vectors/grammars.json");
+    let vectors: serde_json::Value = serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}"));
+    let g = &policy().grammars;
+    let names = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n.as_str().map(str::to_owned))
+            .collect()
+    };
+    let mut seen = Vec::new();
+    for (name, grammar) in [
+        ("tag", &g.tag),
+        ("argument", &g.argument),
+        ("event", &g.event),
+        ("suffix", &g.suffix),
+        ("id", &g.id),
+    ] {
+        let cases = &vectors["grammars"][name];
+        let (accept, refuse) = (names(&cases["accept"]), names(&cases["refuse"]));
+        assert!(!accept.is_empty() && !refuse.is_empty(), "{name}: cases");
+        for n in &accept {
+            assert!(grammar.matches(n), "{name} accepts {n:?}");
+        }
+        for n in &refuse {
+            assert!(!grammar.matches(n), "{name} refuses {n:?}");
+        }
+        seen.push(name.to_owned());
+    }
+    let mut listed: Vec<String> = vectors["grammars"]
+        .as_object()
+        .map_or_else(Vec::new, |o| o.keys().cloned().collect());
+    listed.sort();
+    seen.sort();
+    assert_eq!(listed, seen, "every grammar has its cases, and no more");
+    let outside = names(&vectors["outside_subset"]);
+    assert!(!outside.is_empty(), "outside_subset holds patterns");
+    for pattern in &outside {
+        assert!(
+            Grammar::new(pattern).is_err(),
+            "{pattern:?} is outside the subset"
+        );
+    }
+}

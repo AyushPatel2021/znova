@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::template::{Directive, Element, Node, non_empty_list, non_empty_map};
+use super::template::{Directive, Element, Node, non_empty_list, non_empty_map, present};
 
 /// A patch file of a module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,13 +36,25 @@ pub struct Op {
     /// `step (" > " step)*`, a step `id` or `tag:id` (4.4 part 4).
     pub target: String,
     /// A move's destination, an id.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub to: Option<String>,
     /// An add's or a move's place.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub place: Option<Place>,
     /// With the `index` place: 0-based, counted in the patching module's perspective (4.4 part 6).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub index: Option<u32>,
     /// A set's static keys, sorted.
     #[serde(
@@ -66,10 +78,18 @@ pub struct Op {
     )]
     pub unset: Vec<String>,
     /// What an add puts in or a swap puts in place; always written on those ops.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub content: Option<Vec<Node>>,
     /// A wrap's one element, with an explicit id and no children.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub with: Option<Element>,
     pub line: u32,
 }

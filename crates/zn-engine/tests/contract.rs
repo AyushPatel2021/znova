@@ -599,7 +599,7 @@ fn the_view_vectors_entries_are_in_the_contract_s_form() {
     for case in cases {
         let name = case["name"].as_str().unwrap_or_default();
         assert!(
-            matches!(case["side"].as_str(), Some("both" | "check")),
+            matches!(case["side"].as_str(), Some("both" | "check" | "build")),
             "{name}: side"
         );
         assert!(

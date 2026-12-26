@@ -151,3 +151,23 @@ fn the_helpers_refuse_empty_and_pass_the_rest() {
     let map = non_empty_map(&mut serde_json::Deserializer::from_str(r#"{"a":"b"}"#));
     assert_eq!(map.ok().map(|m| m.len()), Some(1));
 }
+
+#[test]
+fn an_optional_key_written_null_is_refused() {
+    // `null` would be a second form of an absent key; `"tag": null` beside a text would read as
+    // a text. One case per optional key of a node and a directive.
+    for text in [
+        r#"{"tag":null,"text":"a","line":1}"#,
+        r#"{"text":null,"tag":"p","line":1}"#,
+        r#"{"interpolation":null,"text":"a","line":1}"#,
+        r#"{"tag":"p","line":1,"attributes":null}"#,
+        r#"{"tag":"p","line":1,"directives":null}"#,
+        r#"{"tag":"p","line":1,"children":null}"#,
+        r#"{"tag":"p","line":1,"directives":[{"name":"if","argument":null,"expression":"a","line":1}]}"#,
+        r#"{"tag":"p","line":1,"directives":[{"name":"if","expression":null,"line":1}]}"#,
+        r#"{"tag":"p","line":1,"directives":[{"name":"on","argument":"click","modifiers":null,"line":1}]}"#,
+    ] {
+        let error = node(text).expect_err(text).to_string();
+        assert!(error.contains("invalid type: null"), "{text}: {error}");
+    }
+}

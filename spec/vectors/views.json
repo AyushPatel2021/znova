@@ -1,5 +1,5 @@
 {
-  "description": "Shared cases of the views pipeline (docs/decisions.md 4.4 part 3): each case is a module set of view and patch files, each file with its source as the build reads it and the manifest entry the build writes for it (the entry is what a hand-edited manifest holds when the build refuses the source). The SDK runs the cases whose side is both: it parses every source, requires its tree to equal the entry when the case is ok, and requires the expected code and line when it is not. zn-engine runs every case: it adds each module's entries to its test fixtures of the same name (crates/zn-engine/tests/fixtures), runs zn check, and requires exactly the expected finding (code, module, pointer, and severity error unless the case says warning) or none. A case only zn check can judge says side check, so none is skipped silently. Runners: PR 2 (zn-engine, tests/view_vectors.rs) and PR 3 (the SDK, test/view-policy.test.ts).",
+  "description": "Shared cases of the views pipeline (docs/decisions.md 4.4 part 3): each case is a module set of view and patch files, each file with its source as the build reads it and the manifest entry the build writes for it (the entry is what a hand-edited manifest holds when the build refuses the source). The SDK runs the cases whose side is both or build: it parses every source, requires its tree to equal the entry when the case is ok, and requires the expected code and line when it is not. zn-engine runs every case whose side is both or check: it adds each module's entries to its test fixtures of the same name (crates/zn-engine/tests/fixtures), runs zn check, and requires exactly the expected finding (code, module, pointer, and severity error unless the case says warning) or none. A case only zn check can judge says side check, and one only the build can judge (a file's blocks, which the manifest never holds) says side build, so none is skipped silently. Runners: PR 2 (zn-engine, tests/view_vectors.rs) and PR 3 (the SDK, test/view-policy.test.ts).",
   "cases": [
     {
       "name": "a group of fields, a text and an interpolation",
@@ -63,32 +63,29 @@
           "files": [
             {
               "file": "views/order_form.vue",
-              "source": "<form-view model=\"sales:order\">\n  <a :href :data-url>x</a>\n</form-view>\n",
+              "source": "<form-view model=\"sales:order\">\n  <field name=\"total\" :label :data-hint/>\n</form-view>\n",
               "entry": {
                 "id": "sales:order_form",
                 "kind": "form",
                 "model": "sales:order",
                 "template": [
                   {
-                    "tag": "a",
+                    "tag": "field",
                     "line": 2,
+                    "attributes": {
+                      "name": "total"
+                    },
                     "directives": [
                       {
                         "name": "bind",
-                        "argument": "href",
-                        "expression": "href",
+                        "argument": "label",
+                        "expression": "label",
                         "line": 2
                       },
                       {
                         "name": "bind",
-                        "argument": "data-url",
-                        "expression": "dataUrl",
-                        "line": 2
-                      }
-                    ],
-                    "children": [
-                      {
-                        "text": "x",
+                        "argument": "data-hint",
+                        "expression": "dataHint",
                         "line": 2
                       }
                     ]
@@ -901,23 +898,26 @@
           "files": [
             {
               "file": "views/order_form.vue",
-              "source": "<form-view model=\"sales:order\">\n  <div :inner-h-t-m-l.camel=\"x\"></div>\n</form-view>\n",
+              "source": "<form-view model=\"sales:order\">\n  <field name=\"total\" :label.camel=\"l\"/>\n</form-view>\n",
               "entry": {
                 "id": "sales:order_form",
                 "kind": "form",
                 "model": "sales:order",
                 "template": [
                   {
-                    "tag": "div",
+                    "tag": "field",
                     "line": 2,
+                    "attributes": {
+                      "name": "total"
+                    },
                     "directives": [
                       {
                         "name": "bind",
-                        "argument": "inner-h-t-m-l",
+                        "argument": "label",
                         "modifiers": [
                           "camel"
                         ],
-                        "expression": "x",
+                        "expression": "l",
                         "line": 2
                       }
                     ]
@@ -1506,7 +1506,7 @@
     },
     {
       "name": "a patch with a script block is refused",
-      "side": "both",
+      "side": "build",
       "modules": [
         {
           "module": "sales",
@@ -1783,7 +1783,7 @@
           "files": [
             {
               "file": "views/order_form.vue",
-              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n",
+              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n    <div></div>\n  </group>\n</form-view>\n",
               "entry": {
                 "id": "sales:order_form",
                 "kind": "form",
@@ -1809,6 +1809,10 @@
                         "attributes": {
                           "name": "state"
                         }
+                      },
+                      {
+                        "tag": "div",
+                        "line": 5
                       }
                     ]
                   }
@@ -1817,7 +1821,7 @@
             },
             {
               "file": "views/order_form_more.vue",
-              "source": "<patch view=\"sales:order_form\">\n  <remove target=\"field@1\"/>\n</patch>\n",
+              "source": "<patch view=\"sales:order_form\">\n  <remove target=\"div@1\"/>\n</patch>\n",
               "entry": {
                 "id": "sales:order_form_more",
                 "view": "sales:order_form",
@@ -1825,7 +1829,7 @@
                 "ops": [
                   {
                     "op": "remove",
-                    "target": "field@1",
+                    "target": "div@1",
                     "line": 2
                   }
                 ]

@@ -7768,8 +7768,13 @@ installation. The manifest is untrusted, so `zn check` runs again everything the
   `suffix`, `id`), read by `zn_engine::manifest::view_policy` once. A grammar is a regular expression in a small
   subset (literal characters, classes with ranges, groups, `*`, `+`, `?`, matched whole) that the SDK runs as a
   `RegExp` and Rust runs through its own Thompson automaton (`manifest/view/grammar.rs`, linear in the name, never
-  backtracking), since the workspace holds no regular expression crate and a hand-written copy of each grammar in
-  Rust would be a second list; a pattern outside the subset fails the policy's read and its test.
+  backtracking). Rule 15: the workspace holds no regular expression crate, and a small linear subset over constants
+  of our own costs less than `regex` and its sub-crates, so we build it and add no dependency; a hand-written copy of
+  each grammar in Rust would be a second list. A name past `MAX_MATCH_BYTES` (4,096 bytes) matches no grammar, so the
+  matcher bounds its own input (rule 18). A pattern outside the subset fails the policy's read and its test; a `-`
+  in a class is literal only first or last (`[--z]` reads differently in the two engines, so it is refused).
+  `spec/vectors/grammars.json` holds each grammar's accepted and refused names, run by both sides against the
+  policy's patterns, and the patterns outside the subset, run by Rust.
 - **Shared vectors**: `spec/vectors/views.json`, cases of a tree, a patch or a module set with the code and pointer
   expected, or `ok`. The SDK runs the cases a build can judge, zn-engine runs every case; a case only `zn check`
   judges says so (`"side": "check"`, among them an explicit id equal to another element's naming attribute), so none
@@ -8050,7 +8055,10 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
 Frontend phase, with the design that settles "Compiled client per module set": JSON patch files
 (`views/<name>.patch.json`, which 4 "Views" also accepts); the script and style join (a reader, then a writer); the
 client compile (a module set key, an export of the merged trees from zn-engine, canonical text re-parsed equal before
-compiling, the `id`, `safeUrl` and component transforms, a cache per view, `ZN-E539`, the CSP above).
+compiling, the `id`, `safeUrl` and component transforms, a cache per view, `ZN-E539`, the CSP above). The export needs
+a flatter form than the manifest's nested `children`: a merged tree at `MAX_MERGED_VIEW_DEPTH` (64) nests about 130
+JSON levels, past serde_json's default stop of 128, so nested JSON could not be read back (nodes listed with their
+parent's index, for example).
 
 **Section 12 concepts.** Apply: caching (the merge recomputed per registry load, as fresh as every manifest fact; the
 build cache's hashes cover the policy file and the parser); monitoring (stable codes with file lines for every

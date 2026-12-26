@@ -53,19 +53,19 @@
       "value": "//evil.example/a",
       "mail": "refused",
       "app": "refused",
-      "why": "protocol-relative leaves the origin"
+      "why": "a protocol-relative link is refused"
     },
     {
       "value": "/\\evil.example",
       "mail": "refused",
       "app": "refused",
-      "why": "a backslash reads as a slash in special schemes"
+      "why": "a backslash is refused anywhere"
     },
     {
       "value": "\\\\evil.example",
       "mail": "refused",
       "app": "refused",
-      "why": "two backslashes read as //"
+      "why": "a backslash is refused anywhere"
     },
     {
       "value": "javascript:alert(1)",

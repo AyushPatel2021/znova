@@ -55,6 +55,7 @@ znova/
   spec/vectors/sequence.json                              ● shared vectors of numbered fields' formats and keys, Rust + TS (decisions 7.17)
   spec/vectors/views.json                                 ● shared cases of the views pipeline: sources, entries, expected findings (decisions 4.4 part 3)
   spec/vectors/url.json                                   ● static link cases of zn_template::url's mail and app modes (decisions 4.4 part 5)
+  spec/vectors/grammars.json                              ● names the view policy's grammars take and refuse, Rust + TS; patterns outside the subset (decisions 4.4 part 3)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
     zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
@@ -214,7 +215,7 @@ znova/
                                   `manifest/view/policy.rs` (`ViewPolicy`, the typed reader of the SDK's
                                   `view-policy.json`), `manifest/view/grammar.rs` (`Grammar`: the
                                   policy's name grammars, a regular expression subset matched by a
-                                  Thompson automaton), each with its `tests.rs` beside it; a disabled
+                                  Thompson automaton, its input bounded by `MAX_MATCH_BYTES`), each with its `tests.rs` beside it; a disabled
                                   `views/<name>.vue`, a view or a patch file, accepted by
                                   `check/local.rs` (`ZN-E185`),
                                   `view_types.rs` (the view types registry: `ViewTypes`, `ViewKind`
