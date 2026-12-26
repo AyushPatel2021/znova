@@ -51,7 +51,7 @@ test("the HTML allowlist, components and fragment templates are accepted", async
 });
 
 test("every element outside the allowlist is refused by name, and a tag in capitals", async () => {
-  const named = ["iframe", "frame", "frameset", "object", "embed", "applet", "base", "meta", "link", "script", "style", "form", "input", "textarea", "select", "button", "svg", "math", "noscript"];
+  const named = ["iframe", "frame", "frameset", "object", "embed", "applet", "base", "meta", "link", "script", "style", "form", "input", "textarea", "select", "button", "svg", "math", "noscript", "fencedframe", "portal"];
   const vue = ["component", "slot", "teleport", "keep-alive", "suspense", "transition", "transition-group"];
   for (const tag of [...named, ...vue]) {
     const message = await read(AT(`<${tag}></${tag}>`));
@@ -220,8 +220,16 @@ interface ViewCase {
   readonly name: string;
   /** Who runs it: `both` the SDK and zn check, `build` the SDK only, `check` zn check only. */
   readonly side: "both" | "build" | "check";
-  readonly modules: readonly { readonly module: string; readonly files: readonly { readonly file: string; readonly source: string; readonly entry: unknown }[] }[];
+  readonly modules: readonly { readonly module: string; readonly files: readonly ViewCaseFile[] }[];
   readonly expect: "ok" | { readonly code: string; readonly module: string; readonly line: number; readonly pointer: string; readonly severity?: "warning" };
+}
+
+/** One file of a case; `fill`, when present, is expanded by {@link expanded} before the case runs. */
+interface ViewCaseFile {
+  readonly file: string;
+  readonly source: string;
+  readonly entry: unknown;
+  readonly fill?: { readonly times: number; readonly source: string; readonly node: unknown };
 }
 
 /** What the SDK makes of one case: "ok" with every entry, or the first refusal as module, code, file and line. */
@@ -250,7 +258,7 @@ async function caseOutcome(item: ViewCase): Promise<{ readonly entries: Record<s
 
 test("the shared view cases: every case the build runs gives its entries, or its code at its line (views.json)", async () => {
   const { cases } = JSON.parse(readFileSync(join(SPEC, "vectors/views.json"), "utf8")) as { readonly cases: readonly ViewCase[] };
-  const ours = cases.filter((c) => c.side !== "check");
+  const ours = cases.filter((c) => c.side !== "check").map((c) => ({ ...c, modules: c.modules.map((m) => ({ ...m, files: m.files.map(expanded) })) }));
   assert.ok(ours.length > 0 && ours.length < cases.length, "the file holds cases for each side");
   // Every case is run and every mismatch listed at once.
   const wrong: string[] = [];
@@ -292,3 +300,37 @@ test("the shared grammar cases: each name grammar of the policy accepts and refu
   }
   assert.deepEqual(wrong, []);
 });
+
+/**
+ * A case file with its `fill` expanded, as zn-engine's runner expands it (views.json's description): the source's one
+ * {@link FILL_MARK} becomes `fill.source` repeated `fill.times` times, and the entry's one `{"fill": true}` node, in any
+ * list of nodes, becomes `fill.times` copies of `fill.node`, in place.
+ */
+function expanded(file: ViewCaseFile): ViewCaseFile {
+  const { fill } = file;
+  if (fill === undefined) return file;
+  assert.equal(file.source.split(FILL_MARK).length, 2, `${file.file}: the source holds ${FILL_MARK} once`);
+  let marks = 0;
+  const walk = (value: unknown): unknown => {
+    if (Array.isArray(value)) {
+      return value.flatMap((item: unknown) => {
+        if (!isFillMark(item)) return [walk(item)];
+        marks += 1;
+        return Array.from({ length: fill.times }, () => fill.node);
+      });
+    }
+    if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, walk(v)]));
+    return value;
+  };
+  const entry = walk(file.entry);
+  assert.equal(marks, 1, `${file.file}: the entry holds one {"fill": true} node`);
+  return { file: file.file, source: file.source.replace(FILL_MARK, fill.source.repeat(fill.times)), entry };
+}
+
+/** The text a case file's source holds where its `fill` goes. */
+const FILL_MARK = "@@fill@@";
+
+/** Whether `item` is the entry's place of a `fill`: an object of the one key `fill`, true. */
+function isFillMark(item: unknown): boolean {
+  return item !== null && typeof item === "object" && !Array.isArray(item) && Object.keys(item).length === 1 && (item as { readonly fill?: unknown }).fill === true;
+}

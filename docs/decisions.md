@@ -7793,6 +7793,10 @@ sides of its edge, by the build and by the check.
   (`<patch>` node 1 at depth 1, op elements at depth 2, their content from depth 3). A merged tree counts the view's
   root, every live node and one per stand-in and slot (part 6). Rust adds the root when it counts a manifest's
   nodes, so a file the build accepts at the edge passes the check at the same edge (a vector at 10,000 and 10,001).
+  Such a vector is kept small by a `fill` in its file (`{"times": N, "source": S, "node": NODE}`): both runners
+  replace the one `@@fill@@` of the source with S repeated N times and the one `{"fill": true}` node of the entry,
+  in any list of nodes, with N copies of NODE, in place, before the case runs (lead under autopilot, 2026-12-26:
+  the expanded cases would add about 3 MB to `views.json`).
 
 | Constant | Value | Bounds | Code | Reason |
 |---|---|---|---|---|
@@ -7879,8 +7883,9 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
   caption code dd div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i img kbd li main mark nav ol p
   pre q s section small span strong sub sup table tbody td tfoot th thead time tr u ul`. Anything else is refused,
   with a test each for `iframe`, `frame`, `frameset`, `object`, `embed`, `applet`, `base`, `meta`, `link`, `script`,
-  `style`, `form`, `input`, `textarea`, `select`, `button`, `svg`, `math`, `noscript` and Vue's `component`, `slot`,
-  `teleport`, `keep-alive`, `suspense`, `transition`. A tag with a capital is refused (write the kebab-case name).
+  `style`, `form`, `input`, `textarea`, `select`, `button`, `svg`, `math`, `noscript`, `fencedframe`, `portal` and
+  Vue's `component`, `slot`, `teleport`, `keep-alive`, `suspense`, `transition`. A tag with a capital is refused
+  (write the kebab-case name).
 - **Attributes**: the global set (`class`, `title`, `lang`, `dir`, `role`, `aria-*` and `data-*` with a suffix
   `[a-z][a-z0-9-]*`, not `data` itself), the element's own list, `id`, and a component's props. No `style` and no
   `on*` (VK1), no `is` in any form, no `srcdoc`, no `srcset`, no `ping`, no `:style` in a module view (tokens and
