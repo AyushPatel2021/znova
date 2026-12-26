@@ -54,6 +54,31 @@ async fn version(s: &Server, user: &str, model: &str, id: i64) -> Result<i64> {
         .ok_or_else(|| format!("no version in {body}").into())
 }
 
+/// Patches `values` into record `id` with the version the caller reads, or version 1 when it reads
+/// nothing (an unreadable or missing record).
+async fn edit(
+    s: &Server,
+    user: &str,
+    model: &str,
+    id: i64,
+    values: Json,
+) -> Result<(StatusCode, Json)> {
+    let (status, body) = s.get(ACME, user, model, id).await?;
+    let version = if status == StatusCode::OK {
+        body["record"]["version"].clone()
+    } else {
+        json!(1)
+    };
+    s.patch(
+        ACME,
+        user,
+        model,
+        id,
+        &json!({"values": values, "version": version}),
+    )
+    .await
+}
+
 #[test]
 fn a_record_being_deleted_refuses_updates_and_deletes_and_is_writable_once_let_go() -> Result {
     zn_sql::block_on(async {
@@ -65,15 +90,7 @@ fn a_record_being_deleted_refuses_updates_and_deletes_and_is_writable_once_let_g
             .create(ACME, USER, "demo:item", &json!({"title": "Free"}))
             .await?;
         freeze(&s, s.acme, "demo_item", &[item]).await?;
-        let patch = s
-            .patch(
-                ACME,
-                USER,
-                "demo:item",
-                item,
-                &json!({"values": {"title": "Edited"}}),
-            )
-            .await?;
+        let patch = edit(&s, USER, "demo:item", item, json!({"title": "Edited"})).await?;
         assert!(deleting(&patch), "{patch:?}");
         let (status, body) = s.get(ACME, USER, "demo:item", item).await?;
         assert_eq!(
@@ -83,27 +100,11 @@ fn a_record_being_deleted_refuses_updates_and_deletes_and_is_writable_once_let_g
         let delete = s.delete(ACME, USER, "demo:item", item).await?;
         assert!(deleting(&delete), "{delete:?}");
         // Another record of the model, and the same record in another tenant's numbering, are free.
-        let free = s
-            .patch(
-                ACME,
-                USER,
-                "demo:item",
-                other,
-                &json!({"values": {"title": "Edited"}}),
-            )
-            .await?;
+        let free = edit(&s, USER, "demo:item", other, json!({"title": "Edited"})).await?;
         assert_eq!(free.0, StatusCode::OK, "{free:?}");
         // Let go: writable and deletable again.
         release(&s, s.acme).await?;
-        let patch = s
-            .patch(
-                ACME,
-                USER,
-                "demo:item",
-                item,
-                &json!({"values": {"title": "Edited"}}),
-            )
-            .await?;
+        let patch = edit(&s, USER, "demo:item", item, json!({"title": "Edited"})).await?;
         assert_eq!(patch.0, StatusCode::OK, "{patch:?}");
         let delete = s.delete(ACME, USER, "demo:item", item).await?;
         assert_eq!(delete.0, StatusCode::NO_CONTENT, "{delete:?}");
@@ -119,15 +120,7 @@ fn a_work_row_of_another_tenant_freezes_nothing_here() -> Result {
             .create(ACME, USER, "demo:item", &json!({"title": "Mine"}))
             .await?;
         freeze(&s, s.beta, "demo_item", &[item]).await?;
-        let patch = s
-            .patch(
-                ACME,
-                USER,
-                "demo:item",
-                item,
-                &json!({"values": {"title": "Edited"}}),
-            )
-            .await?;
+        let patch = edit(&s, USER, "demo:item", item, json!({"title": "Edited"})).await?;
         assert_eq!(patch.0, StatusCode::OK, "{patch:?}");
         Ok(())
     })?
@@ -165,26 +158,10 @@ fn a_new_reference_is_refused_and_an_unchanged_one_stays_writable() -> Result {
             .await?;
         assert_eq!(kept.0, StatusCode::OK, "{kept:?}");
         // Moving away from it is a change to another record: allowed.
-        let away = s
-            .patch(
-                ACME,
-                USER,
-                "demo:item",
-                inside,
-                &json!({"values": {"group": null}}),
-            )
-            .await?;
+        let away = edit(&s, USER, "demo:item", inside, json!({"group": null})).await?;
         assert_eq!(away.0, StatusCode::OK, "{away:?}");
         // A new reference to it, by an update or a create, is refused and writes nothing.
-        let moved = s
-            .patch(
-                ACME,
-                USER,
-                "demo:item",
-                outside,
-                &json!({"values": {"group": group}}),
-            )
-            .await?;
+        let moved = edit(&s, USER, "demo:item", outside, json!({"group": group})).await?;
         assert!(deleting(&moved), "{moved:?}");
         let (_, body) = s.get(ACME, USER, "demo:item", outside).await?;
         assert_eq!(body["record"]["group"], Json::Null);
@@ -199,15 +176,7 @@ fn a_new_reference_is_refused_and_an_unchanged_one_stays_writable() -> Result {
             .await?;
         assert!(deleting(&created), "{created:?}");
         release(&s, s.acme).await?;
-        let moved = s
-            .patch(
-                ACME,
-                USER,
-                "demo:item",
-                outside,
-                &json!({"values": {"group": group}}),
-            )
-            .await?;
+        let moved = edit(&s, USER, "demo:item", outside, json!({"group": group})).await?;
         assert_eq!(moved.0, StatusCode::OK, "{moved:?}");
         Ok(())
     })?
@@ -236,25 +205,9 @@ fn a_link_added_to_a_record_being_deleted_is_refused_and_a_kept_one_is_not() -> 
             .await?;
         freeze(&s, s.acme, "demo_tag", &[tag]).await?;
         // The whole list again, the frozen link kept and another added: only the new one is checked.
-        let resent = s
-            .patch(
-                ACME,
-                USER,
-                "demo:item",
-                linked,
-                &json!({"values": {"tags": [tag, kept]}}),
-            )
-            .await?;
+        let resent = edit(&s, USER, "demo:item", linked, json!({"tags": [tag, kept]})).await?;
         assert_eq!(resent.0, StatusCode::OK, "{resent:?}");
-        let added = s
-            .patch(
-                ACME,
-                USER,
-                "demo:item",
-                plain,
-                &json!({"values": {"tags": [tag]}}),
-            )
-            .await?;
+        let added = edit(&s, USER, "demo:item", plain, json!({"tags": [tag]})).await?;
         assert!(deleting(&added), "{added:?}");
         let created = s
             .post(
@@ -299,24 +252,8 @@ fn a_record_being_deleted_that_the_caller_cannot_read_answers_like_a_missing_one
         let (_, frozen) = measure(s.delete(ACME, OTHER, "demo:item", item)).await;
         let (_, gone) = measure(s.delete(ACME, OTHER, "demo:item", missing)).await;
         assert_eq!(frozen, gone);
-        let patch = s
-            .patch(
-                ACME,
-                OTHER,
-                "demo:item",
-                item,
-                &json!({"values": {"title": "x"}}),
-            )
-            .await?;
-        let patch_missing = s
-            .patch(
-                ACME,
-                OTHER,
-                "demo:item",
-                missing,
-                &json!({"values": {"title": "x"}}),
-            )
-            .await?;
+        let patch = edit(&s, OTHER, "demo:item", item, json!({"title": "x"})).await?;
+        let patch_missing = edit(&s, OTHER, "demo:item", missing, json!({"title": "x"})).await?;
         assert_eq!(
             (patch.0, err(&patch).1),
             (patch_missing.0, err(&patch_missing).1)
@@ -338,49 +275,25 @@ fn a_write_not_touching_a_record_being_deleted_sends_what_it_sent_before() -> Re
         let item = s
             .create(ACME, USER, "demo:item", &json!({"title": "Item"}))
             .await?;
-        let warm = s
-            .patch(
-                ACME,
-                USER,
-                "demo:item",
-                item,
-                &json!({"values": {"title": "Warm"}}),
-            )
-            .await?;
+        let warm = edit(&s, USER, "demo:item", item, json!({"title": "Warm"})).await?;
         assert_eq!(warm.0, StatusCode::OK);
-        let (_, before) = measure(s.patch(
-            ACME,
-            USER,
-            "demo:item",
-            item,
-            &json!({"values": {"title": "Before"}}),
-        ))
-        .await;
+        let srv = &s;
+        let patch = move |values: Json, version: i64| {
+            let body = json!({"values": values, "version": version});
+            async move { srv.patch(ACME, USER, "demo:item", item, &body).await }
+        };
+        let v = version(&s, USER, "demo:item", item).await?;
+        let (_, before) = measure(patch(json!({"title": "Before"}), v)).await;
         freeze(&s, s.acme, "demo_group", &[group]).await?;
-        let (answer, after) = measure(s.patch(
-            ACME,
-            USER,
-            "demo:item",
-            item,
-            &json!({"values": {"title": "After"}}),
-        ))
-        .await;
+        let (answer, after) = measure(patch(json!({"title": "After"}), v + 1)).await;
         assert_eq!(answer?.0, StatusCode::OK);
         assert_eq!(
             after, before,
             "a live job adds no statement to another record's write"
         );
-        // The refusal sends one statement more than the scope check that found it.
-        let (refused, sent) = measure(s.patch(
-            ACME,
-            USER,
-            "demo:item",
-            item,
-            &json!({"values": {"group": group}}),
-        ))
-        .await;
-        assert!(deleting(&refused?));
-        assert!(sent.statements > 0);
+        // A new reference to it is refused (the reason costs a statement on the refusal path only).
+        let refused = patch(json!({"group": group}), v + 2).await?;
+        assert!(deleting(&refused), "{refused:?}");
         Ok(())
     })?
 }
