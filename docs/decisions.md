@@ -12,7 +12,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 1. What znova is: the product in short: AI-native both ways (authorable by agents, acting for users).
 - 2. Stack: the layer choices and the logic engine.
   - 2.1 Module logic engine: QuickJS runtime, tiers, call shape, deadlines, frozen realm, runtime cache, formulas, limits.
-  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted).
+  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context).
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
@@ -1155,6 +1155,77 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   - Not chosen: a page by bytes (the loader already stops at the input limit; halving covers it), or starting a
     job for every large settle (a plain update has no continuation; a delete's continuation is the cascade job
     of "Deletes too big for one request" above, #742's second half).
+- **Caller checks** (lead, 2026-12-26, #783; a contract, built in its own pull requests). A logic constraint
+  has no `$ctx` and a `{ where }` check reads only the record's own fields, so neither can say "this company is
+  one of the caller's companies" and give a message. A record rule can, but as access (`403`, no message, and an
+  old row it no longer matches cannot be updated). A caller check is a model constraint whose condition may name
+  `$ctx` and which the write path judges under the caller's context.
+  - *Shape.* In the manifest `{ "kind": "caller", "name", "filter", "message", "field"? }`
+    (`Constraint::Caller { name, filter, message, field }`). `filter` is the condition language of rules.
+    Its depends are the paths the filter reads: derived, never stored. In the SDK a `model()` check
+    `{ caller: (o, me) => o.company.isEmpty().or(o.company.in(me.companies)), message, field? }`; `defineModel`
+    gets no builder. The filter reads fields of the written row only (no other model, no `ref_many` or
+    `children`, no computed field; `ZN-E540`). It must name a `$ctx` key: `user`, `company` or `companies`
+    (`tenant` is implicit in every statement and never a key). One that names none is refused (`ZN-E541`,
+    lead, 2026-12-26), a filter of `today()` alone included: access belongs in a rule, and a message without
+    `$ctx` in a logic check. `field` is one the condition names (`ZN-E542`); `$ctx user` or `$ctx company` on a
+    model a schedule's role writes is a warning, since such a write is refused unless another branch of the
+    filter passes (`ZN-E543`). The SDK refuses the first three at authoring (`ZN-M200` to `ZN-M202`).
+  - *An extending module* (lead, 2026-12-26) switches a caller check off with `checks: { name: false }`, as it
+    can a logic check. `registry/disable.rs` changes with the engine pull request, and its text must not call a
+    caller check a database constraint.
+  - *When it runs.* On every created row. On an update or a write-set op, only for rows whose op sets a field
+    the condition names: the verdict depends on who writes, and judging untouched fields again would stop a
+    colleague with fewer companies from editing a note. A field is set when the op names it, even with the value
+    it already holds, so no old value is read (lead, 2026-12-26). System columns count when the write path sets
+    them: `created_by` and `created_at` on a create, `updated_by` and `updated_at` on every update, so a check
+    naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
+    child. Shipped data, demo data, generators and the install's recomputes have no caller, so caller checks
+    never run there. Every channel with a caller (UI, API, import, AI proposals, actions, jobs) runs them
+    through the one write path (rule 9).
+  - *Meaning* (lead, 2026-12-26). The filter is compiled by the rules' `Compiler::filter` with allowing
+    polarity, and a row fails when the result `IS NOT TRUE`. So `isNot`, `notIn` and `not` are true on an empty
+    field and pass; `is`, `in` and the ordered comparisons fail on an empty field, and a check that lets one
+    through says so (`isEmpty().or(...)`). `spec/vectors/checks.json` carries these cases.
+  - *Callers without a user* (lead, 2026-12-26). A run as a role compiles the context with the rules' role-run
+    polarity (2.3 "Role runs"): `$ctx companies` folds to any company, and a `$ctx user` or `$ctx company`
+    condition is refused unless another branch of the filter passes (`owner.isEmpty().or(owner.is(me.user))`
+    passes on an empty owner). For a portal caller (7.23) `user` and `company` are none and `companies` is
+    empty, and the filter is judged by the null-user rule, as for a role run: `in me.companies` fails,
+    `isEmpty().or(...)` passes on an empty field.
+  - *Answer* (lead, 2026-12-26). A failure rolls the write back with `422 ZN-H950`, naming the check, its
+    `message`, its `field` and the position or label of the op in the write set. It never carries a record id,
+    so no readability read is needed. When several caller checks fail, it names the one at the lowest op
+    position, then the first in the model's constraint order. A scope refusal is reported first: `ZN-H403`, and `ZN-H444` with its
+    follow-up read, stay as they are; only then `ZN-H950`.
+  - *Statement* (rule 17; lead, 2026-12-26). A read, never a raising guard (the guard stays for attach only).
+    Each `check_scopes` call that writes rows a caller check judges sends one `SELECT` more, which returns for
+    each (model, constraint) the op position of the first written row for which `(<condition>) IS NOT TRUE`
+    (`LIMIT 1` per check). It is pipelined in the same round trip as the scope aggregate and runs before any
+    delete of that call: one statement more per such call, no round trip more, and none otherwise. Nothing
+    raises, so the transaction is not aborted and the scope refusal can still be told first. `$ctx companies`
+    binds one array up to `ZN_COMPANIES_INLINE` and is the membership `EXISTS` on the user companies link above
+    it (7.1), so no larger list reaches the statement (rule 18). Only existing indexes are used: the rows by
+    their key `(tenant_id, id)`, the `EXISTS` by the link's `(tenant_id, source, target)`. The statement is
+    tenant filtered under FORCE RLS. Composing it into the scope aggregate was refused: a failure would not say
+    which check it was, and would merge a `403` with a `422`.
+  - *Defaults need no membership test.* A default has no input but the logic params, and `company` there is
+    always one of the user's companies (or null in a role run). A caller check on the same field judges
+    whatever value lands on create, from the request, a default or a compute. A membership branch in a default
+    would need the whole list, or a read before the call.
+  - *Why this form.* Not `ref(..., { mine: true })`: a fixed flag for companies only, where the condition
+    language also says "the owner is me" and "the current company". Not a host function in logic: logic is pure,
+    `host.read` is a stub, and a host call per row breaks rule 17.
+  - *Migration.* The planner renders nothing for a caller check (metadata, risk R0, no migration). One added by
+    an upgrade judges no existing row; it holds from the next write that runs it.
+  - *Toolkit* (section 12). Applies: SQL transactions (the verdict is in SQL inside the write's transaction),
+    database index (two key probes), monitoring (the meter counts the statement, `ZN-H950` in the error
+    counter), rate limiting and fair share (it rides the write's lane). Does not apply: caching (one compile,
+    bounded by the registry), queues, pub/sub, read replicas, sharding (one statement in the request's
+    transaction), idempotency keys (a refused write writes nothing).
+  - *Pull requests:* this contract; then the engine (the constraint, `zn check`, compile, vectors; the manifest
+    schema and reader) and the SDK side by side; then the server (the statement, `ZN-H950`, the job run log, tests
+    at 5,001 companies and the budgets in `roundtrips.rs`).
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -5297,7 +5368,7 @@ measured unless marked as a guess.
   still builds `defineModel` + `logic/` for modules not moved yet):
   - One file per model: `model("<module>:<entity>", { label, help, fields, computes, checks, suggest,
     actions })`, fields on top, behaviour below in named sections; `extend("<module>:<entity>", {...})`
-    from other modules (an override receives the original as `base`; a named logic check can be switched off; a database
+    from other modules (an override receives the original as `base`; a named logic or caller check can be switched off; a database
     check goes through the planner with its risk level, section 5).
     No decorators (the build strips types with Node's own stripper and QuickJS runs the bundle; neither
     supports decorators): the sections give the same structure in erasable TypeScript.
@@ -5621,7 +5692,7 @@ measured unless marked as a guess.
       work.
     - `follow` is checked (ZN-E231: a `ref` the model's own module declares, no cycle, at most 4 hops)
       and compiles to an `EXISTS` on the parent with the parent's rules (read for read, update for every
-      write); `extend(..., { checks: { name: false } })` switches off a logic check of the target only
+      write); `extend(..., { checks: { name: false } })` switches off a logic or caller check of the target only
       (ZN-E232), never a database constraint.
     - Not built yet, refused with ZN-M053 until they land: field-level `access.fields`, a new check on
       another module's model, an override of another module's compute (`base`), `ctx.after.job` (needs
