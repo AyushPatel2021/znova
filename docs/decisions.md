@@ -5419,6 +5419,11 @@ measured unless marked as a guess.
   `compile/filter.rs` and `paths.rs`, `physical::SYSTEM_COLUMNS`, `INTEGER_SYSTEM_COLUMNS`), so a
   change on either side fails CI. Reason: the engine sorts on and reads these columns, so an SDK that
   refused them made authors fall back to untyped `modelRef` or skip a valid sort.
+  `$ctx companies` (2026-12-27, #792) is a list of ids, compared with `in` or `not_in` only: the SDK refuses it
+  under another operator or as an item of a list at authoring (`ZN-M174`, in `checkCondition`, so every builder
+  and recorded condition), as the engine's compiler does for `zn check` and every request (`ZN-F207`, or
+  `ZN-F203` / `ZN-F204` for an operator the field never takes: `o.owner.gt(me.companies)` is `ZN-F203`,
+  `o.name.contains(me.companies)` `ZN-F204`).
   Compiled semantics (`zn-engine::compile`): `!=`, `not_in` and `not` are two-valued, so a row
   without a value matches them (`not` renders `(...) IS NOT TRUE`; `not_in` always adds `OR IS NULL`,
   also on required columns, which may hold nulls while a release makes them required); `in []` is false
