@@ -305,7 +305,7 @@ const NEW_CONSTRAINTS: ReadonlySet<string> = new Set(["base:company color_format
 const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention", "sequence", "brand"]);
 
 /** Versions raised since (`<module>` to `[before, now]`): the sales example gained its views (decisions 4.2 part 11.3). */
-const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = { sales: ["0.2.0", "0.2.1"] };
+const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = { sales: ["0.2.0", "0.2.2"], base: ["0.5.0", "0.5.1"] };
 
 function comparable(m: ManifestJson): unknown {
   const json = JSON.parse(JSON.stringify(m)) as Record<string, unknown> & {
