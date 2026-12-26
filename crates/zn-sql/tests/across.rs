@@ -1527,3 +1527,35 @@ async fn the_phase_key_is_per_tenant_and_shared_between_installs() -> Result {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn the_cascade_pager_lists_any_number_of_tables_in_slices() -> Result {
+    let (t, owner) = migrated().await?;
+    // 1,001 tables: tenant 3 has a job in the first slice and in the second, tenant 4 in the first,
+    // tenant 5 in the second alone (the 1,001st table).
+    owner
+        .script(&format!(
+            "{}{}{}{}",
+            cascades(3, 3, "zt_0", "walking", 1),
+            cascades(3, 3, "zt_1000", "checking", 1),
+            cascades(4, 4, "zt_500", "deleting", 1),
+            cascades(5, 5, "zt_1000", "blocked", 1),
+        ))
+        .await?;
+    let more: Vec<String> = (0..=MAX_CASCADE_MODELS)
+        .map(|n| format!("zt_{n}"))
+        .collect();
+    let ids = |v: &[i64]| v.iter().map(|t| TenantId(*t)).collect::<Vec<_>>();
+    let (paged, sent) = measure(t.db().cascade_pages(&more, 10, |_| true)).await;
+    assert_eq!(paged?, ids(&[3, 4, 5]), "each tenant once, in order");
+    Budget {
+        statements: 2,
+        round_trips: 2,
+    }
+    .check("one page in each of two slices", sent)?;
+    assert_eq!(
+        t.db().cascade_pages(&more, 10, |t| t.0 != 4).await?,
+        ids(&[3, 5])
+    );
+    Ok(())
+}

@@ -11453,7 +11453,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   test cover it like the others (re-owned, `SECURITY INVOKER`, another search path, an old signature).
   `Db::cascade_tenants(models, after, limit)` refuses a limit outside 1 to 10,000 or more than 1,000 tables with
   `ZN-S390` before anything is sent, and lists nothing for no table at no cost; `Db::cascade_pages` is the one
-  pager `Db::held_pages` uses too (generalised, not copied). Migration `sql-0012-cascade-tenants` (risk R0)
+  pager `Db::held_pages` uses too (generalised, not copied), over any number of tables: in slices of 1,000, each
+  paged alone, the tenants merged once each in tenant order (review of #768: one call for every table refused a
+  release past 1,000 tables, a data cap, rule 18; one statement more per further 1,000 tables). Migration `sql-0012-cascade-tenants` (risk R0)
   holds the definer, the check pass's scratch table `zn_cascade_value` (3b writes it) and the columns
   `zn_cascade.ahead` and `queue_job` (nullable), in the server's lists after the held listing (the definer binds
   `zn_cascade` when created). *Round trips:* one statement whatever the number of tenants while fewer than

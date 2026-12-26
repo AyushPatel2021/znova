@@ -1036,19 +1036,33 @@ impl Db {
         held_rows(&self.run_read(&st).await?)
     }
 
-    /// The tenants with a live delete job of `models` that `keep` accepts, in tenant order, by
-    /// keyset pages of `page` through [`Db::cascade_tenants`] (the pager of [`Db::held_pages`]).
+    /// The tenants with a live delete job of `models` that `keep` accepts, each once, in tenant
+    /// order, by keyset pages of `page` through [`Db::cascade_tenants`] (the pager of
+    /// [`Db::held_pages`]). Any number of tables: they are listed in slices of
+    /// [`MAX_CASCADE_MODELS`], each paged alone, and the tenants merged (rule 18: a release with
+    /// more tables is never refused for its size).
     ///
     /// # Errors
-    /// As [`Db::cascade_tenants`].
+    /// As [`Db::cascade_tenants`], but never for the number of tables.
     pub async fn cascade_pages(
         &self,
         models: &[String],
         page: u32,
-        keep: impl FnMut(TenantId) -> bool,
+        mut keep: impl FnMut(TenantId) -> bool,
     ) -> Result<Vec<TenantId>, DbError> {
-        self.tenant_pages(&Listing::Cascade(models), None, page, keep)
-            .await
+        let slice = usize::try_from(MAX_CASCADE_MODELS).unwrap_or(usize::MAX);
+        let mut found = std::collections::BTreeSet::new();
+        for models in models.chunks(slice) {
+            let listed = self
+                .tenant_pages(&Listing::Cascade(models), None, page, |_| true)
+                .await?;
+            found.extend(listed.into_iter().map(|t| t.0));
+        }
+        Ok(found
+            .into_iter()
+            .map(TenantId)
+            .filter(|t| keep(*t))
+            .collect())
     }
 }
 
