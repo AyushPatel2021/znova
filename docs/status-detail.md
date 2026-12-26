@@ -1673,10 +1673,14 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   child that imports SDK sources only and by the parser child; the sandbox only reads it (decisions 4 "The compile
   cache"; tests in `packages/sdk/test/compile-cache.test.ts`): merged (#382).
 - Deletes too big for one request (decisions 2.2 "Deletes too big for one request"): the walk in one evaluation
-  merged (#713, #721). Part 2, branch `feat/cascade-tables`: the tables `zn_cascade` and `zn_cascade_work`
+  merged (#713, #721). Part 2 merged (#730): the tables `zn_cascade` and `zn_cascade_work`
   (`sql-0011-cascade`), the transaction id in every writing transaction's opening statement, the checks for
   records being deleted composed into statements already sent, and `409 ZN-H444` (tests in
-  `crates/zn-server/tests/cascade.rs`). Left: the start, the job, the
+  `crates/zn-server/tests/cascade.rs`). Part 3a, branch `feat/cascade-3a` (the install hold): a shipped
+  reference to a record being deleted waits unrecorded; `sql-0012-cascade-tenants` (the cross-tenant listing
+  `zn_cascade_tenants`, the check pass's scratch table `zn_cascade_value`, `zn_cascade.ahead` and `queue_job`);
+  the edge key, the phase key and the foreign key action read on the migrator (tests in
+  `crates/zn-sql/tests/across.rs`). Left: the start, the job, the
   jobs route and the settings (part 3), the trash and purge on the same walk (part 4), and the install wait
   (`ZN-M096`, with the job that starts deletes). Prerequisite of part 3: no job starts until the install
   executor's recompute pages and a shipped load's own recomputes check computed references against records

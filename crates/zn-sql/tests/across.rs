@@ -18,7 +18,11 @@
 //!    answers within the reader's statement timeout;
 //! 7. the held tenants' listing answers the ids of every held tenant and nothing else, in keyset
 //!    pages over the primary key, one statement whatever the number of tenants, to the application
-//!    role only.
+//!    role only;
+//! 8. the delete jobs' listing answers the ids of the tenants with a live delete job of the named
+//!    tables and nothing else, in keyset pages by a loose index scan, one statement a page;
+//! 9. the install's keys: the edge key a delete job's start tries shared and the install holds
+//!    exclusive, each tenant's phase key, and the delete action of a foreign key.
 mod common;
 
 use std::error::Error;
@@ -26,17 +30,19 @@ use std::error::Error;
 use common::id;
 use tokio_postgres::{Client, NoTls};
 use zn_sql::across::{
-    self, DEFAULT_ACROSS_ROLE, Due, DueTenant, MAX_DEPTH_CAP, MAX_DUE_LIMIT, MAX_DUE_SCAN,
-    MAX_HELD_LIMIT, READY_CAP, Resume,
+    self, CASCADE_TENANTS_BODY, DEFAULT_ACROSS_ROLE, Due, DueTenant, MAX_CASCADE_LIMIT,
+    MAX_CASCADE_MODELS, MAX_DEPTH_CAP, MAX_DUE_LIMIT, MAX_DUE_SCAN, MAX_HELD_LIMIT, READY_CAP,
+    Resume,
 };
 use zn_sql::admin::Admin;
+use zn_sql::cascade::VALUE_TABLE;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{
     AppRole, Column, ColumnType, CreateTable, DEFINERS, DdlOp, FrameworkMigration, PrimaryKey,
     SqlType, TableColumn,
 };
-use zn_sql::query::TenantId;
-use zn_sql::{Db, TENANT_SETTING};
+use zn_sql::query::{TenantId, Verdict};
+use zn_sql::{Db, DbError, TENANT_SETTING};
 use zn_testkit::{Budget, TestDb, measure};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -46,8 +52,9 @@ fn app_role() -> Result<AppRole> {
     Ok(AppRole::new(id(&app))?)
 }
 
-/// A database with the queue tables and `sql-0001-across` applied by the migrator, as the server's
-/// start applies them, and the owner's connection.
+/// A database with the queue tables, `sql-0001-across`, the held tenants' listing, `zn_guard` and
+/// the delete jobs' tables and listing applied by the migrator, as the server's start applies them, and the
+/// owner's connection.
 async fn migrated() -> Result<(TestDb, Admin)> {
     let t = TestDb::new("sql", "SELECT 1").await?;
     let app = app_role()?;
@@ -69,6 +76,13 @@ async fn migrated() -> Result<(TestDb, Admin)> {
     })
     .await?;
     for entry in across::held_migrations(&app, &across)? {
+        m.apply(&entry).await?;
+    }
+    for entry in zn_sql::wave::framework_migrations(&app)?
+        .into_iter()
+        .chain(zn_sql::cascade::framework_migrations(&app)?)
+        .chain(zn_sql::cascade::tenant_migrations(&app, &across)?)
+    {
         m.apply(&entry).await?;
     }
     m.unlock().await?;
@@ -272,6 +286,7 @@ fn granted_columns() -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut ops = across::functions(&app_role()?, &across_role()?)?;
     ops.push(across::held_function(&app_role()?, &across_role()?)?);
+    ops.push(across::cascade_function(&app_role()?, &across_role()?)?);
     for op in ops {
         let DdlOp::Function(f) = op else {
             return Err("only functions".into());
@@ -1180,6 +1195,335 @@ async fn writers_left_out(t: &TestDb, owner: &Admin, audit: &str, other: &str) -
         check(audit, true).await?,
         other_definer("zn_t_more"),
         "a definer of any other owner"
+    );
+    Ok(())
+}
+
+// ── delete jobs listed across tenants (decisions 7.1 "Delete jobs listed across tenants") ──
+
+/// Delete jobs of `tenants` on `model` in `state`, `n` per tenant, as a job's start writes them.
+fn cascades(first: i64, last: i64, model: &str, state: &str, n: u32) -> String {
+    format!(
+        "INSERT INTO zn_cascade (tenant_id, model, state, edges) \
+         SELECT g, '{model}', '{state}', decode(repeat('ab', 32), 'hex') \
+         FROM generate_series({first}::int8, {last}::int8) AS g, generate_series(1, {n});"
+    )
+}
+
+fn names(models: &[&str]) -> Vec<String> {
+    models.iter().map(|m| (*m).to_owned()).collect()
+}
+
+fn none_sent(sent: zn_testkit::Counts, what: &str) -> Result {
+    Ok(Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check(what, sent)?)
+}
+
+#[tokio::test]
+async fn the_cascade_listing_answers_tenants_with_a_live_job_of_the_tables_one_statement_a_page()
+-> Result {
+    let (t, owner) = migrated().await?;
+    owner
+        .script(&format!(
+            "{}{}{}{}{}{}{}{}{}",
+            cascades(1, 1, "zt_a", "walking", 1),
+            cascades(2, 2, "zt_a", "done", 1),
+            cascades(3, 3, "zt_a", "refused", 1),
+            cascades(4, 4, "zt_b", "blocked", 1),
+            cascades(5, 5, "zt_c", "deleting", 1),
+            cascades(6, 6, "zt_a", "fencing", 1),
+            cascades(6, 6, "zt_a", "checking", 2),
+            cascades(6, 6, "zt_b", "deleting", 1),
+            cascades(7, 7, "zt_b", "checking", 1),
+        ))
+        .await?;
+    let db = t.db();
+    let ab = names(&["zt_a", "zt_b"]);
+    let (all, sent) = measure(db.cascade_tenants(&ab, None, 100)).await;
+    let ids = |v: &[i64]| v.iter().map(|t| TenantId(*t)).collect::<Vec<_>>();
+    assert_eq!(
+        all?,
+        ids(&[1, 4, 6, 7]),
+        "every live state, each tenant once; done, refused and other tables are not listed"
+    );
+    let one = Budget {
+        statements: 1,
+        round_trips: 1,
+    };
+    one.check("cascade_tenants at 7 tenants", sent)?;
+    assert_eq!(
+        db.cascade_tenants(&names(&["zt_c"]), None, 100).await?,
+        ids(&[5])
+    );
+    assert_eq!(
+        db.cascade_tenants(&names(&["zt_none"]), None, 100).await?,
+        ids(&[])
+    );
+    // Keyset pages: a full page means there may be more.
+    assert_eq!(db.cascade_tenants(&ab, None, 2).await?, ids(&[1, 4]));
+    assert_eq!(
+        db.cascade_tenants(&ab, Some(TenantId(4)), 2).await?,
+        ids(&[6, 7])
+    );
+    assert_eq!(
+        db.cascade_tenants(&ab, Some(TenantId(7)), 2).await?,
+        ids(&[])
+    );
+    // No table named lists nothing and sends nothing; a bound out of range sends nothing either.
+    let (empty, sent) = measure(db.cascade_tenants(&[], None, 100)).await;
+    assert_eq!(empty?, ids(&[]));
+    none_sent(sent, "no table named")?;
+    for limit in [0, MAX_CASCADE_LIMIT + 1] {
+        let (refused, sent) = measure(db.cascade_tenants(&ab, None, limit)).await;
+        assert_eq!(refused.map_err(|e| e.code()), Err("ZN-S390"));
+        none_sent(sent, "a refused limit")?;
+    }
+    let most: Vec<String> = (0..MAX_CASCADE_MODELS).map(|n| format!("zt_{n}")).collect();
+    assert_eq!(db.cascade_tenants(&most, None, 10).await?, ids(&[]));
+    let more: Vec<String> = (0..=MAX_CASCADE_MODELS)
+        .map(|n| format!("zt_{n}"))
+        .collect();
+    let (refused, sent) = measure(db.cascade_tenants(&more, None, 10)).await;
+    assert_eq!(refused.map_err(|e| e.code()), Err("ZN-S390"));
+    none_sent(sent, "too many tables")?;
+    // The pager: keyset pages in tenant order, only what the caller keeps.
+    let (paged, sent) = measure(db.cascade_pages(&ab, 2, |_| true)).await;
+    assert_eq!(paged?, ids(&[1, 4, 6, 7]));
+    Budget {
+        statements: 3,
+        round_trips: 3,
+    }
+    .check("two full pages of 2 and the empty one after", sent)?;
+    assert_eq!(
+        db.cascade_pages(&ab, 10, |t| t.0 % 2 == 0).await?,
+        ids(&[4, 6])
+    );
+    cascade_at_scale(&t, &owner, &ab).await
+}
+
+/// 10,000 more tenants with a live job, and many finished ones: the maximum page in one
+/// statement, the rest in the next, and the body reads the live index, never the whole table.
+async fn cascade_at_scale(t: &TestDb, owner: &Admin, ab: &[String]) -> Result {
+    let db = t.db();
+    let one = Budget {
+        statements: 1,
+        round_trips: 1,
+    };
+    owner
+        .script(&format!(
+            "{}{}ANALYZE zn_cascade",
+            cascades(10, 10_009, "zt_a", "walking", 1),
+            cascades(10, 10_009, "zt_a", "done", 5),
+        ))
+        .await?;
+    let (page, sent) = measure(db.cascade_tenants(ab, None, MAX_CASCADE_LIMIT)).await;
+    let page = page?;
+    one.check("cascade_tenants at 10,004 tenants", sent)?;
+    assert_eq!(page.len(), 10_000);
+    assert_eq!(page.first(), Some(&TenantId(1)));
+    assert_eq!(page.last(), Some(&TenantId(10_005)));
+    let rest = db
+        .cascade_tenants(ab, page.last().copied(), MAX_CASCADE_LIMIT)
+        .await?;
+    assert_eq!(rest.len(), 4);
+    assert_eq!(rest.last(), Some(&TenantId(10_009)));
+    // The body itself reads the live index, never a sequential scan of the table.
+    let body = CASCADE_TENANTS_BODY
+        .replace("$1", "ARRAY['zt_a', 'zt_b']")
+        .replace("$2", "NULL::int8")
+        .replace("$3", "10000")
+        .replace(';', "");
+    let c = raw(t.owner_url()).await?;
+    let plan: Vec<String> = c
+        .query(&format!("EXPLAIN {body}"), &[])
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(
+        plan.iter().all(|line| !line.contains("Seq Scan")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("zn_cascade__live__ix")),
+        "{plan:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_cascade_listing_gives_no_row_data_and_runs_for_the_app_role_only() -> Result {
+    let (t, owner) = migrated().await?;
+    owner
+        .script(&format!(
+            "{}{}",
+            cascades(1, 1, "zt_a", "walking", 1),
+            cascades(2, 2, "zt_a", "checking", 1)
+        ))
+        .await?;
+    let c = raw(t.app_url()).await?;
+    let code = |r: std::result::Result<Vec<tokio_postgres::Row>, tokio_postgres::Error>| {
+        r.err().and_then(|e| e.code().map(|s| s.code().to_owned()))
+    };
+    let call = "FROM zn_cascade_tenants(ARRAY['zt_a'], NULL, 10)";
+    for column in ["model", "state", "cursor", "starter"] {
+        let read = c.query(&format!("SELECT {column} {call}"), &[]).await;
+        assert_eq!(code(read).as_deref(), Some("42703"), "no {column}");
+    }
+    let seen: i64 = c
+        .query_one("SELECT count(*) FROM zn_cascade", &[])
+        .await?
+        .get(0);
+    assert_eq!(
+        seen, 0,
+        "without a tenant the application role reads no job"
+    );
+    // With a tenant set: its own job only, while the listing answers every tenant's id.
+    c.batch_execute(&format!("BEGIN; SET LOCAL {TENANT_SETTING} = '1'"))
+        .await?;
+    let mine: i64 = c
+        .query_one("SELECT count(*) FROM zn_cascade", &[])
+        .await?
+        .get(0);
+    let listed: i64 = c
+        .query_one(&format!("SELECT count(*) {call}"), &[])
+        .await?
+        .get(0);
+    c.batch_execute("ROLLBACK").await?;
+    assert_eq!((mine, listed), (1, 2));
+    // The limit is clamped inside the function too, whatever the caller sends.
+    let clamped: i64 = c
+        .query_one(
+            "SELECT count(*) FROM zn_cascade_tenants(ARRAY['zt_a'], NULL, 0)",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(clamped, 1, "a limit below 1 reads as 1");
+    let peer = format!("{}_peer", t.name());
+    owner
+        .script(&format!("CREATE ROLE \"{peer}\" NOLOGIN"))
+        .await?;
+    let o = raw(t.owner_url()).await?;
+    o.batch_execute(&format!("SET ROLE \"{peer}\"")).await?;
+    let refused = o.query(&format!("SELECT tenant_id {call}"), &[]).await;
+    o.batch_execute("RESET ROLE").await?;
+    owner.script(&format!("DROP ROLE \"{peer}\"")).await?;
+    assert_eq!(code(refused).as_deref(), Some("42501"), "another role");
+    Ok(())
+}
+
+// ── the install's keys (decisions 5 "The install waits for delete jobs") ──
+
+/// A delete job's start holds the edge key shared for its transaction: while the install holds it
+/// exclusive the start's guard raises `ZNV01` at once (no wait), and while a start holds it the
+/// install's try answers `false`; the install's unlock tells whether it held the key.
+#[tokio::test]
+async fn the_edge_key_stops_a_start_while_the_install_holds_it_and_the_install_waits_for_starts()
+-> Result {
+    let (t, _owner) = migrated().await?;
+    let db = t.db();
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    // A start alone takes the key shared; two starts share it.
+    let start = db.begin(TenantId(1)).await?;
+    let (held, sent) = measure(start.edge_guard(7)).await;
+    held?;
+    Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check("the start's guard", sent)?;
+    let other = db.begin(TenantId(2)).await?;
+    other.edge_guard(7).await?;
+    assert!(
+        !m.try_edge_lock().await?,
+        "a start in flight holds it shared"
+    );
+    start.commit().await?;
+    other.rollback().await?;
+    // Both ended: the install takes it, and a start's guard now refuses with its op.
+    assert!(m.try_edge_lock().await?);
+    let refused = db.begin(TenantId(1)).await?;
+    let verdict = refused.edge_guard(7).await;
+    refused.rollback().await?;
+    match verdict {
+        Err(DbError::Verdict { verdict, op, ids }) => {
+            assert_eq!(
+                (verdict, op, ids),
+                (Verdict::Missing, 7, vec![0]),
+                "the op, and id 0: no record"
+            );
+        }
+        other => return Err(format!("expected ZNV01, got {other:?}").into()),
+    }
+    assert!(m.unlock_edge().await?, "the install held it");
+    assert!(!m.unlock_edge().await?, "held no more");
+    let again = db.begin(TenantId(1)).await?;
+    again.edge_guard(7).await?;
+    again.commit().await?;
+    Ok(())
+}
+
+/// The install holds each tenant's phase key shared; a delete job moving into the phase that
+/// relies on computed values takes it exclusive for a moment, so the install's try answers
+/// `false` while one moves, and `true` for every other tenant.
+#[tokio::test]
+async fn the_phase_key_is_per_tenant_and_shared_between_installs() -> Result {
+    let (t, owner) = migrated().await?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    let peer = Migrator::connect(t.owner_url(), 2000).await?;
+    assert!(m.try_phase_shared(TenantId(1)).await?);
+    assert!(peer.try_phase_shared(TenantId(1)).await?, "shared");
+    assert!(peer.unlock_phase_shared(TenantId(1)).await?);
+    assert!(
+        !peer.unlock_phase_shared(TenantId(1)).await?,
+        "held no more"
+    );
+    assert!(m.unlock_phase_shared(TenantId(1)).await?);
+    // A job moving holds tenant 1's key exclusive: the install cannot take it, tenant 2's it can.
+    let c = raw(t.owner_url()).await?;
+    c.batch_execute(
+        "BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('zn_cascade:' || 1::text, 0))",
+    )
+    .await?;
+    assert!(!m.try_phase_shared(TenantId(1)).await?, "a job is moving");
+    assert!(m.try_phase_shared(TenantId(2)).await?);
+    assert!(m.unlock_phase_shared(TenantId(2)).await?);
+    c.batch_execute("COMMIT").await?;
+    assert!(m.try_phase_shared(TenantId(1)).await?, "it moved");
+    assert!(m.unlock_phase_shared(TenantId(1)).await?);
+    // The delete action of a foreign key, as Postgres holds it; none when it is not there.
+    let table = id(VALUE_TABLE);
+    assert_eq!(
+        m.fk_action(&table, &id("zn_cascade_value__job__fk"))
+            .await?,
+        Some('c')
+    );
+    assert_eq!(
+        m.fk_action(&table, &id("zn_cascade_value__key__pk"))
+            .await?,
+        None
+    );
+    assert_eq!(
+        m.fk_action(&id("zt_none"), &id("zt_none__a__fk")).await?,
+        None
+    );
+    owner
+        .script(
+            "ALTER TABLE zn_cascade_value DROP CONSTRAINT zn_cascade_value__job__fk, \
+             ADD CONSTRAINT zn_cascade_value__job__fk FOREIGN KEY (tenant_id, job) \
+             REFERENCES zn_cascade (tenant_id, id)",
+        )
+        .await?;
+    assert_eq!(
+        m.fk_action(&table, &id("zn_cascade_value__job__fk"))
+            .await?,
+        Some('a'),
+        "an action changed outside the planner is seen"
     );
     Ok(())
 }

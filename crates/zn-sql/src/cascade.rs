@@ -17,8 +17,8 @@
 use crate::IdentError;
 use crate::ddl::{
     AppRole, Check, Column, ColumnType, CreateTable, DdlOp, DefaultExpr, ForeignKey,
-    FrameworkMigration, Identity, Index, IndexFilter, Literal, NamedCheck, OnDelete, PartialIndex,
-    PrimaryKey, SqlText, TENANT_COLUMN, TableColumn,
+    FrameworkMigration, FunctionError, Identity, Index, IndexFilter, Literal, NamedCheck, OnDelete,
+    PartialIndex, PrimaryKey, SqlText, TENANT_COLUMN, TableColumn,
 };
 use crate::ident::Ident;
 use crate::query::{CmpOp, Col, Cond, Exists, TableRef, Value};
@@ -48,6 +48,16 @@ pub const LIVE: [&str; 5] = ["walking", "fencing", "checking", "deleting", "bloc
 pub const EDGES_BYTES: u32 = 32;
 /// Most characters of a refusal code (`ZN-H417`).
 const CODE_CHARS_MAX: u32 = 16;
+/// The advisory key a delete job's start holds shared for its transaction and the install holds
+/// exclusive around the steps that add a foreign key into a table a live job may delete from
+/// (docs/decisions.md 5 "The install waits for delete jobs"): `zn_casca` in ASCII.
+pub const EDGE_LOCK: i64 = 0x7a6e_5f63_6173_6361;
+/// The migration of part 3: the cross-tenant listing of live delete jobs, the check pass's scratch
+/// table and two columns of `zn_cascade`.
+pub const TENANTS_MIGRATION: &str = "sql-0012-cascade-tenants";
+/// The check pass's scratch values: the computed values a delete job relies on, per job, model and
+/// row, empty outside a check pass.
+pub const VALUE_TABLE: &str = "zn_cascade_value";
 /// Most bytes of a table name (Postgres keeps 63).
 const TABLE_BYTES_MAX: u32 = 63;
 
@@ -430,3 +440,124 @@ pub(crate) fn guarded_cell(w: &mut crate::render::writer::Writer, v: &Value, tar
 
 #[cfg(test)]
 mod tests;
+
+// ── part 3: the install hold (docs/decisions.md 5 "The install waits for delete jobs") ──
+
+/// The start's key statement: [`EDGE_LOCK`] tried shared for the transaction, raising `ZNV01` with
+/// op `$1` through `zn_guard` when the install holds it, so the start's pipeline stops at once (no
+/// wait, no deadlock, no lock timeout).
+const EDGE_GUARD: &str = "SELECT zn_guard(CASE WHEN pg_try_advisory_xact_lock_shared($2::int8) \
+     THEN '{}'::int8[] ELSE ARRAY[0]::int8[] END, 'ZNV01', $1::int4, 0)";
+
+impl crate::db::Tx {
+    /// Holds [`EDGE_LOCK`] shared until the transaction ends, or raises `ZNV01` with `op` (a
+    /// [`DbError::Verdict`]) when the install holds it exclusive: one statement, never a wait. A
+    /// delete job's start sends it first, so its later statements see every foreign key an
+    /// install added before it.
+    ///
+    /// # Errors
+    /// `ZN-S330` ([`DbError::Verdict`] with `op` and the one id 0, no record's; the transaction
+    /// failed) while the install holds the key;
+    /// `ZN-S321`.
+    ///
+    /// [`DbError::Verdict`]: crate::DbError::Verdict
+    pub async fn edge_guard(&self, op: u32) -> Result<(), crate::DbError> {
+        let st = crate::query::Statement {
+            sql: EDGE_GUARD.to_owned(),
+            params: vec![Some(Value::Int(i64::from(op))), Some(Value::Int(EDGE_LOCK))],
+        };
+        self.rows(self.tenant(), Ok(st)).await.map(drop)
+    }
+}
+
+/// `int4[] NULL`.
+fn ints(name: &str) -> Result<TableColumn, IdentError> {
+    column(name, ColumnType::Int4Array, false)
+}
+
+/// `zn_cascade_value`: the computed values a job's check pass relies on, per row it recomputed
+/// (`vals`, by field), the round that last made the row due and the groups (`due`) and logic
+/// constraints (`checks`) still due on it. Keyed `(tenant_id, model, id, job)` like the work rows;
+/// indexed by job and round (the pass's pages) and by job (its clean-up); its rows go with their
+/// job (`ON DELETE CASCADE`).
+fn values(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
+    let t = VALUE_TABLE;
+    let table = CreateTable {
+        table: id(t)?,
+        columns: vec![
+            column(TENANT_COLUMN, ColumnType::Bigint, true)?,
+            column("job", ColumnType::Bigint, true)?,
+            column("model", ColumnType::Text, true)?,
+            column("id", ColumnType::Bigint, true)?,
+            counter("round", 0)?,
+            ints("due")?,
+            ints("checks")?,
+            column("vals", ColumnType::Jsonb, false)?,
+        ],
+        primary_key: key(t, "key", &[TENANT_COLUMN, "model", "id", "job"])?,
+        checks: vec![table_name(t, "model")?, at_least_zero(t, "round")?],
+        app_role: app_role.clone(),
+    };
+    let fk = object(t, "job", "fk")?;
+    Ok(vec![
+        DdlOp::CreateTable(table),
+        DdlOp::CreateIndex(index(
+            t,
+            "round",
+            &[TENANT_COLUMN, "job", "round", "model", "id"],
+        )?),
+        DdlOp::CreateIndex(index(t, "job", &[TENANT_COLUMN, "job", "model", "id"])?),
+        DdlOp::AddForeignKey(ForeignKey {
+            table: id(t)?,
+            name: fk.clone(),
+            columns: vec![id(TENANT_COLUMN)?, id("job")?],
+            ref_table: id(JOB_TABLE)?,
+            ref_columns: vec![id(TENANT_COLUMN)?, id("id")?],
+            on_delete: OnDelete::Cascade,
+            replace: false,
+        }),
+        // The table is new and empty: the validation checks nothing.
+        DdlOp::ValidateConstraint {
+            table: id(t)?,
+            name: fk,
+        },
+    ])
+}
+
+/// `zn_cascade.<name> bigint NULL`: no default, so the add rewrites nothing.
+fn nullable(name: &str) -> Result<DdlOp, IdentError> {
+    Ok(DdlOp::AddColumn {
+        table: id(JOB_TABLE)?,
+        column: Column {
+            name: id(name)?,
+            ty: ColumnType::Bigint,
+            not_null: false,
+            default: None,
+        },
+    })
+}
+
+/// `sql-0012-cascade-tenants`: `zn_cascade.ahead` (the job a waiting job is behind) and
+/// `zn_cascade.queue_job` (its queue job), `zn_cascade_value`, and the listing
+/// `zn_cascade_tenants` ([`crate::across::cascade_function`]), owned by `across_role`. It binds
+/// `zn_cascade` when created, so it applies after `sql-0011-cascade`. Risk R0: two nullable
+/// columns without a default and a new, empty table.
+///
+/// # Errors
+/// Never in practice: every name and the body are constants the tests prove valid.
+pub fn tenant_migrations(
+    app_role: &AppRole,
+    across_role: &AppRole,
+) -> Result<Vec<FrameworkMigration>, FunctionError> {
+    let name = |e: IdentError| FunctionError::name(TENANTS_MIGRATION, &e);
+    let mut ops = vec![
+        nullable("ahead").map_err(name)?,
+        nullable("queue_job").map_err(name)?,
+    ];
+    ops.extend(values(app_role).map_err(name)?);
+    ops.push(crate::across::cascade_function(app_role, across_role)?);
+    Ok(vec![FrameworkMigration {
+        id: TENANTS_MIGRATION,
+        ops,
+    }])
+}
