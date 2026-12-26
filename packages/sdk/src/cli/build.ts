@@ -250,7 +250,7 @@ export async function main(
       requestBytes,
       sandboxes: wholeSetting(SANDBOXES, undefined, env),
     });
-    for (const finding of findings) process.stderr.write(`zn-build: ${finding}\n`);
+    for (const finding of findings) stderr(`zn-build: ${finding}\n`);
     return findings.length > 0 ? 1 : 0;
   } catch (error) {
     stderr(`zn-build: ${error instanceof Error ? error.message : String(error)}\n`);
