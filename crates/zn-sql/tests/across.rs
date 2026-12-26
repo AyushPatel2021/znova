@@ -85,6 +85,15 @@ async fn migrated() -> Result<(TestDb, Admin)> {
     {
         m.apply(&entry).await?;
     }
+    // The parked jobs' state and index, then their listing (#753).
+    m.apply(&FrameworkMigration {
+        id: "jobs-0010-parked",
+        ops: zn_sql::queue::parked_states()?,
+    })
+    .await?;
+    for entry in across::parked_migrations(&app, &across)? {
+        m.apply(&entry).await?;
+    }
     m.unlock().await?;
     let owner = Admin::connect(t.owner_url()).await?;
     Ok((t, owner))

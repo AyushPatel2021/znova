@@ -28,6 +28,8 @@ pub use tables::{
 // Appended: the state index leaves (#595).
 pub use requeue::REQUEUE;
 pub use tables::state_index_drop;
+// Appended: parked jobs (#753).
+pub use tables::parked_states;
 pub use tick::{
     FIRINGS, Firings, defer_due_item, defer_unknown_item, firings_item, firings_of, schedules_item,
     schedules_of, set_schedules_item, tick_item, tick_of,
@@ -37,8 +39,14 @@ pub use tick::{
 pub const JOB_TABLE: &str = "zn_job";
 /// When each schedule of the tenant fires next.
 pub const SCHEDULE_TABLE: &str = "zn_job_schedule";
-/// Job states: waiting for `run_at`, leased by a worker, finished, given up.
-pub const STATES: [&str; 4] = ["ready", "running", "done", "dead"];
+/// Job states: waiting for `run_at`, leased by a worker, finished, given up, then (`jobs-0010-parked`,
+/// #753) set aside while the tenant is suspended ([`unpark_item`] makes it `ready` again), and held
+/// by a live job until it releases it (reserved for #749, written by nothing yet). The first four
+/// are the ones `jobs-0001-queue` was released with ([`RELEASED_STATES`]).
+pub const STATES: [&str; 6] = ["ready", "running", "done", "dead", "parked", "held"];
+/// How many of [`STATES`] the check of `jobs-0001-queue` allows: a released migration builds what it
+/// was released with, and `jobs-0010-parked` widens it.
+pub const RELEASED_STATES: usize = 4;
 /// The most expired last-attempt jobs one lease buries ([`Ask::bury`], the top of `ZN_JOBS_BURY_PAGE`):
 /// a lease's burial stays a few milliseconds and its locks a bounded set however large the backlog.
 pub const BURY_MAX: u32 = 10_000;
@@ -151,6 +159,19 @@ macro_rules! unhandled {
     };
 }
 
+/// The kinds a lease parks (#753): those of `$8` (every kind the worker knows) that it does not
+/// lease now (none of `$4` and `$6`), and none at all unless `$11` (the tenant is suspended,
+/// `Ask::park`), so every other lease reads nothing here. Kinds outside `$8` are left to the burial
+/// of kinds no worker runs (`o`), so no row is in both.
+macro_rules! park_kinds {
+    () => {
+        concat!(
+            "unnest(ARRAY(SELECT e.\"kind\" FROM jsonb_array_elements_text($8::jsonb) AS e(\"kind\") ",
+            "WHERE $11::bool AND NOT $4::jsonb ? e.\"kind\" AND NOT $6::jsonb ? e.\"kind\"))"
+        )
+    };
+}
+
 /// A visit's whole lease in one statement (MR-5, docs/decisions.md 2.3): the burial of up to `$7` of
 /// the running jobs whose lease ran out on their last attempt (`x` picks them over
 /// `zn_job__last_attempt__ix`, oldest lease first and skipping rows another transaction holds, and
@@ -180,7 +201,19 @@ macro_rules! unhandled {
 /// kinds with the oldest `run_at` of each, one descent of `zn_job__kind_ready__ix` per kind and at
 /// most `$10`, only when `c` took nothing; NULL when a due one is of a kind of `$8`, when `sk` walked
 /// a kind, or when the walk reached `$10`); plain jobs first, each set in lease order (`run_at`, then
-/// `id`). A lease that took nothing answers one row with the counts and no job.
+/// `id`), and last the count of jobs it parked. A lease that took nothing answers one row with the
+/// counts and no job.
+///
+/// Under `$11` (a suspended tenant, [`Ask::park`], #753) `pk` and `pb` also park up to `$7` ready
+/// jobs and up to `$7` running jobs whose lease ran out with attempts left, of the kinds the worker
+/// knows and does not lease now ([`park_kinds`]): per kind one range of `zn_job__kind_ready__ix`
+/// and of `zn_job__kind_lease__ix` (the running branch only when `sk` walked a kind, as the lease's
+/// expired branch), skipping rows another transaction holds. A parked job keeps its attempts,
+/// payload and key, loses its lease, and keeps its `run_at` (a running one gets now), so the unpark
+/// ([`unpark_item`]) needs to know nothing of where it came from. The rows are none of `x`'s (attempts
+/// left against none), `o`'s (kinds of `$8` against none of them) and `p`'s and `f`'s (kinds outside
+/// `$4` and `$6`), so no row is in two data-modifying CTEs. Without `$11` the kinds are empty and
+/// `pk` reads nothing.
 /// Public so the plan gate (`tests/queue_plans.rs`) explains exactly this text.
 pub const LEASE: &str = concat!(
     "WITH RECURSIVE x AS MATERIALIZED (SELECT z.\"id\" FROM \"zn_job\" AS z ",
@@ -223,6 +256,22 @@ pub const LEASE: &str = concat!(
     "\"lease_until\" = NULL, \"lease_token\" = NULL, ",
     "\"last_error\" = 'ZN-J820: no worker ran this kind within the grace' ",
     "FROM o WHERE g.\"tenant_id\" = $1::int8 AND g.\"id\" = o.\"id\" RETURNING g.\"kind\"), ",
+    "pk AS MATERIALIZED ((SELECT y.\"id\" FROM ",
+    park_kinds!(),
+    " AS v(\"kind\") CROSS JOIN LATERAL (SELECT q.\"id\" FROM \"zn_job\" AS q ",
+    "WHERE q.\"tenant_id\" = $1::int8 AND q.\"state\" = 'ready' AND q.\"kind\" = v.\"kind\" ",
+    "ORDER BY q.\"run_at\", q.\"id\" LIMIT $7::int8 FOR UPDATE SKIP LOCKED) AS y LIMIT $7::int8) ",
+    "UNION ALL (SELECT y.\"id\" FROM ",
+    park_kinds!(),
+    " AS v(\"kind\") CROSS JOIN LATERAL (SELECT q.\"id\" FROM \"zn_job\" AS q ",
+    "WHERE q.\"tenant_id\" = $1::int8 AND q.\"state\" = 'running' AND q.\"kind\" = v.\"kind\" ",
+    "AND q.\"lease_until\" < now() AND q.\"attempts\" < q.\"max_attempts\" ",
+    "ORDER BY q.\"lease_until\" LIMIT $7::int8 FOR UPDATE SKIP LOCKED) AS y ",
+    "WHERE EXISTS (SELECT 1 FROM sk WHERE sk.\"kind\" IS NOT NULL) LIMIT $7::int8)), ",
+    "pb AS (UPDATE \"zn_job\" AS g SET \"state\" = 'parked', ",
+    "\"run_at\" = CASE WHEN g.\"state\" = 'running' THEN now() ELSE g.\"run_at\" END, ",
+    "\"lease_until\" = NULL, \"lease_token\" = NULL ",
+    "FROM pk WHERE g.\"tenant_id\" = $1::int8 AND g.\"id\" = pk.\"id\" RETURNING 1), ",
     "p AS MATERIALIZED (",
     candidates!("$4", "$2"),
     "), f AS MATERIALIZED (",
@@ -253,11 +302,11 @@ pub const LEASE: &str = concat!(
     "OR EXISTS (SELECT 1 FROM sk WHERE sk.\"kind\" IS NOT NULL) AS \"stop\", ",
     "extract(epoch FROM min(d.\"run_at\") FILTER (WHERE NOT $8::jsonb ? d.\"kind\") ",
     "+ make_interval(secs => $9::float8) - now()) AS \"secs\" FROM dk AS d) AS w) ",
-    "AS \"bury_in\") ",
+    "AS \"bury_in\", (SELECT count(*) FROM pb) AS \"parked\") ",
     "SELECT n.\"buried\", u.\"id\", u.\"kind\", u.\"payload\", u.\"run_as_user\", u.\"run_as_role\", ",
     "u.\"attempts\", u.\"max_attempts\", u.\"lease_token\", c.\"effect\", ",
     "greatest(0, extract(epoch FROM now() - c.\"due\") * 1000000)::int8, n.\"unhandled\", n.\"kinds\", ",
-    "n.\"bury_in\" ",
+    "n.\"bury_in\", n.\"parked\" ",
     "FROM n LEFT JOIN (u JOIN c ON c.\"id\" = u.\"id\") ON true ",
     "ORDER BY c.\"effect\", c.\"run_at\", c.\"id\""
 );
@@ -756,6 +805,11 @@ pub struct Ask<'a> {
     /// The burial of jobs of a kind no worker ran within a grace ([`Unhandled`], `ZN-J820`); `None`
     /// buries none (a caller that does not know every kind of its worker).
     pub unhandled: Option<Unhandled<'a>>,
+    /// Whether the tenant is suspended (#753): the lease also parks up to `bury` ready jobs and as
+    /// many running jobs whose lease ran out with attempts left, of the kinds of
+    /// [`Unhandled::known`] it does not lease ([`LEASE`]), so the due listing stops returning the
+    /// tenant once they are all parked. With no [`Ask::unhandled`] nothing is parked.
+    pub park: bool,
 }
 
 /// Which jobs a lease buries for having no handler (#598): those of a kind outside `known` (the
@@ -786,6 +840,8 @@ pub struct Leases {
     /// when it leased a job, when a due job is of a known kind, when a lease ran out, when the walk
     /// of the tenant's ready kinds reached its `$10` kinds, or with no grace ([`Ask::unhandled`]).
     pub bury_in: Option<std::time::Duration>,
+    /// Jobs it parked ([`Ask::park`], #753).
+    pub parked: u64,
 }
 
 /// How a leased job leaves its lease, guarded by its token ([`release_item`]).
@@ -837,7 +893,12 @@ fn lease_statement(tenant: TenantId, ask: &Ask<'_>) -> Statement {
         .unwrap_or(i64::MAX)
         .saturating_add(i64::from(KIND_WALK));
     let mut params = params;
-    params.extend([Some(Value::Json(Json::from(known))), grace, Some(int(walk))]);
+    params.extend([
+        Some(Value::Json(Json::from(known))),
+        grace,
+        Some(int(walk)),
+        Some(Value::Bool(ask.park)),
+    ]);
     statement(LEASE.to_owned(), params)
 }
 
@@ -891,6 +952,7 @@ fn leases(rows: &[Row]) -> Result<Leases, DbError> {
         unhandled: count("unhandled count", 11)?,
         unhandled_kinds: names(first.get(12))?,
         bury_in: bury_in(first)?,
+        parked: count("parked count", 14)?,
         ..Leases::default()
     };
     for r in rows {
@@ -1019,6 +1081,47 @@ fn bury_in(first: &Row) -> Result<Option<std::time::Duration>, DbError> {
     }
 }
 
+// ── a suspended tenant's jobs set aside | parked jobs (#753) ──
+
+/// Makes up to `$2` of the tenant's parked jobs `ready` again in place, keeping their `run_at`,
+/// attempts, payload and key: one range of `zn_job__parked__ix` ([`parked_states`]), skipping rows
+/// another transaction holds, and a state guard, so a second unpark of the same rows changes
+/// nothing. The candidates are read once (a materialized CTE, as the lease). Public so the plan gate
+/// (`tests/queue_plans.rs`) explains exactly this text.
+pub const UNPARK: &str = "WITH m AS MATERIALIZED (SELECT \"id\" FROM \"zn_job\" \
+     WHERE \"tenant_id\" = $1::int8 AND \"state\" = 'parked' ORDER BY \"tenant_id\" \
+     LIMIT $2::int8 FOR UPDATE SKIP LOCKED) \
+     UPDATE \"zn_job\" AS g SET \"state\" = 'ready' FROM m \
+     WHERE g.\"tenant_id\" = $1::int8 AND g.\"id\" = m.\"id\" AND g.\"state\" = 'parked'";
+
+/// One page of [`UNPARK`] for `tenant`, at most `page` jobs (kept within 1 to [`BURY_MAX`], as the
+/// burial page it is given: `ZN_JOBS_BURY_PAGE`), as a wave item answering how many it made ready
+/// ([`unparked_of`]), so the page and its `COMMIT` ride one round trip.
+#[must_use]
+pub fn unpark_item(tenant: TenantId, page: u32) -> Fixed {
+    Fixed {
+        tenant,
+        statement: statement(
+            UNPARK.to_owned(),
+            bound(vec![int(tenant.0), int(bury_page(page))]),
+        ),
+        rows: false,
+        what: "job unpark",
+        audit: None,
+    }
+}
+
+/// How many jobs an [`unpark_item`] made ready.
+///
+/// # Errors
+/// `ZN-S322` when the answer is not a row count.
+pub fn unparked_of(answer: Option<&Answer>) -> Result<u64, DbError> {
+    match answer {
+        Some(Answer::Count(n)) => Ok(*n),
+        _ => Err(DbError::Decode("the job unpark answered no count".into())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1039,14 +1142,16 @@ mod tests {
             Some(Value::Int(0)),
             Some(Value::Json(serde_json::json!([]))),
             None,
+            Some(Value::Int(0)),
         ]
     }
 
     fn nothing(buried: i64) -> Row {
-        let mut row = vec![None; 14];
+        let mut row = vec![None; 15];
         row[0] = Some(Value::Int(buried));
         row[11] = Some(Value::Int(0));
         row[12] = Some(Value::Json(serde_json::json!([])));
+        row[14] = Some(Value::Int(0));
         row
     }
 
@@ -1130,6 +1235,7 @@ mod tests {
             lease: std::time::Duration::from_millis(1500),
             bury: BURY_MAX,
             unhandled: None,
+            park: false,
         };
         let st = lease_statement(TenantId(9), &ask);
         assert_eq!(st.sql, LEASE);
@@ -1149,6 +1255,7 @@ mod tests {
                 Some(Value::Json(serde_json::json!([]))),
                 None,
                 Some(int(i64::from(KIND_WALK))),
+                Some(Value::Bool(false)),
             ])
             .collect::<Vec<_>>()
         );
@@ -1340,6 +1447,7 @@ mod tests {
                 known: &known,
                 grace: std::time::Duration::from_secs(3600),
             }),
+            park: true,
         };
         let st = lease_statement(TenantId(9), &ask);
         assert_eq!(st.sql, LEASE);
@@ -1349,9 +1457,10 @@ mod tests {
                 Some(Value::Json(serde_json::json!(["aa", "send", "work", "zz"]))),
                 Some(Value::Float(3600.0)),
                 Some(int(4 + i64::from(KIND_WALK))),
+                Some(Value::Bool(true)),
             ]
         );
-        assert_eq!(st.params.len(), 10);
+        assert_eq!(st.params.len(), 11);
     }
 
     #[test]

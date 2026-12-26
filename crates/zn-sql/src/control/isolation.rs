@@ -538,8 +538,8 @@ mod tests {
     // ── own sets | R-rights3 ──
 
     /// Every function op zn-sql builds: the cross-tenant listings, the held tenants' listing, the
-    /// wave guard, the delete jobs' listing, the host change log's trigger function and the relaxed
-    /// view's guard.
+    /// wave guard, the delete jobs' listing, the parked jobs' listing, the host change log's trigger
+    /// function and the relaxed view's guard.
     fn zn_sql_function_ops() -> Result<Vec<DdlOp>> {
         let (app, across) = (role("zn_app")?, role("zn_across")?);
         let mut ops: Vec<DdlOp> = crate::across::framework_migrations(&app, &across)?
@@ -547,6 +547,7 @@ mod tests {
             .chain(crate::across::held_migrations(&app, &across)?)
             .chain(crate::wave::framework_migrations(&app)?)
             .chain(crate::cascade::tenant_migrations(&app, &across)?)
+            .chain(crate::across::parked_migrations(&app, &across)?)
             .flat_map(|m| m.ops)
             .collect();
         ops.extend(super::super::changes::tenant_changes(&role("zn_control")?)?);

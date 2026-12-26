@@ -37,6 +37,8 @@ mod schedule;
 mod serve;
 mod sweep;
 mod worker;
+// Appended: parked jobs made due again (#753).
+mod park;
 
 use zn_engine::cron::Cron;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
@@ -76,6 +78,11 @@ pub use requeue::{
 // Appended: the back-off of a barren tenant's skip (#718).
 pub use worker::{BARREN_SKIP, MAX_BARREN_SKIP};
 pub use worker::{MAX_RELIST, RELIST_MAX};
+// Appended: parked jobs made due again (#753).
+pub use park::{
+    MAX_UNPARK_PAGES, MAX_UNPARK_PASS, UNPARK_PAGES, UNPARK_PASS, UnparkConfig, Unparked, Unparker,
+    check_unpark,
+};
 
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";
@@ -117,6 +124,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
         FrameworkMigration {
             id: "jobs-0009-drop-state-ix",
             ops: zn_sql::queue::state_index_drop()?,
+        },
+        FrameworkMigration {
+            id: "jobs-0010-parked",
+            ops: zn_sql::queue::parked_states()?,
         },
     ])
 }
@@ -160,7 +171,8 @@ mod tests {
                 ("jobs-0004-lease-kinds", 2),
                 ("jobs-0007-dead-kind", 1),
                 ("jobs-0008-running-kind", 1),
-                ("jobs-0009-drop-state-ix", 1)
+                ("jobs-0009-drop-state-ix", 1),
+                ("jobs-0010-parked", 3)
             ])
         );
         let sql: Vec<String> = list.map_or_else(
@@ -317,6 +329,48 @@ mod tests {
             drop,
             ["DROP INDEX CONCURRENTLY IF EXISTS \"zn_job__state__ix\""],
             "{drop:?}"
+        );
+    }
+
+    // ── a suspended tenant's jobs set aside | parked jobs (#753) ──
+
+    #[test]
+    fn the_parked_state_widens_the_check_then_validates_then_indexes_concurrently() {
+        let role = zn_sql::Ident::new("zn_app")
+            .ok()
+            .and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role name");
+        };
+        let list = framework_migrations(&role).unwrap_or_default();
+        let of = |id: &str| -> Vec<String> {
+            list.iter()
+                .filter(|m| m.id == id)
+                .flat_map(|m| m.ops.iter())
+                .flat_map(zn_sql::ddl::DdlOp::statements)
+                .collect()
+        };
+        let parked = of("jobs-0010-parked");
+        assert_eq!(
+            parked,
+            [
+                "ALTER TABLE \"zn_job\" DROP CONSTRAINT IF EXISTS \"zn_job__state__ck\", \
+                 ADD CONSTRAINT \"zn_job__state__ck\" CHECK (\"state\" IN (E'ready', \
+                 E'running', E'done', E'dead', E'parked', E'held')) NOT VALID",
+                "ALTER TABLE \"zn_job\" VALIDATE CONSTRAINT \"zn_job__state__ck\"",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS \"zn_job__parked__ix\" ON \"zn_job\" \
+                 (\"tenant_id\") WHERE \"state\" = E'parked'",
+            ],
+            "{parked:?}"
+        );
+        // The released queue keeps the four states it was released with.
+        let first = of("jobs-0001-queue");
+        assert!(
+            first.iter().any(|s| s.contains(
+                "CONSTRAINT \"zn_job__state__ck\" CHECK (\"state\" IN (E'ready', E'running', \
+                 E'done', E'dead'))"
+            )),
+            "{first:?}"
         );
     }
 }

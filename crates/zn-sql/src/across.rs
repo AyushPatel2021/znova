@@ -22,6 +22,11 @@
 //!   every tenant in one statement (decisions 7.1 "Held tenants listed across tenants").
 //!   [`held_migrations`] creates it (`sql-0004-held-tenants`, after the install executor's list,
 //!   which creates the table).
+//! - [`Db::parked_tenants`] (`zn_parked_tenants`): the ids of the tenants holding parked jobs (a
+//!   suspended tenant's jobs set aside, #753), nothing else, a keyset page in tenant order over
+//!   `zn_job__parked__ix`, so a worker finds the tenants to make due again without a read per tenant
+//!   (decisions 7.1 "Parked jobs listed across tenants"). [`parked_migrations`] creates it
+//!   (`sql-0015-parked-tenants`, after zn-jobs' list, which creates the index).
 //! - [`framework_migrations`]: `sql-0001-across`, the indexes and the functions, owned by the across
 //!   role (`zn_across` by default: `NOLOGIN`, never `BYPASSRLS`, never a role the application role can
 //!   switch to; [`Db::across_role`] reads what the server checks at start, `ZN-H497`, including the
@@ -903,6 +908,7 @@ impl Db {
             let rows = match listing {
                 Listing::Held => self.held_tenants(after, page).await?,
                 Listing::Cascade(models) => self.cascade_tenants(models, after, page).await?,
+                Listing::Parked => self.parked_tenants(after, page).await?,
             };
             let full = rows.len() >= page as usize;
             after = rows.last().copied();
@@ -993,6 +999,7 @@ const CASCADE: &str = "SELECT \"tenant_id\" FROM \"zn_cascade_tenants\"(\
 enum Listing<'m> {
     Held,
     Cascade(&'m [String]),
+    Parked,
 }
 
 impl Db {
@@ -1088,4 +1095,108 @@ pub fn cascade_function(app_role: &AppRole, across_role: &AppRole) -> Result<Ddl
         )?],
         (app_role, across_role),
     )
+}
+
+// ── parked jobs listed across tenants (decisions 7.1 "Parked jobs listed across tenants", #753) ──
+
+/// The listing of tenants holding parked jobs.
+pub const PARKED_TENANTS: &str = "zn_parked_tenants";
+/// The migration that creates it ([`parked_migrations`]).
+pub const PARKED_MIGRATION: &str = "sql-0015-parked-tenants";
+/// The most tenants one [`Db::parked_tenants`] call returns.
+pub const MAX_PARKED_LIMIT: u32 = 10_000;
+
+/// The body of `zn_parked_tenants(after int8, "limit" int4)`: the ids of the tenants after `after`
+/// (from the first when it is null), in tenant order, holding a parked job, at most `limit` (clamped
+/// to `1..=MAX_PARKED_LIMIT` again), and nothing else (CLAUDE.md rule 8). A loose index scan over the
+/// partial index `zn_job__parked__ix (tenant_id) WHERE state = 'parked'`: one descent per listed
+/// tenant, whatever its number of parked jobs; no other row of the queue is in the index, so with
+/// nothing parked it is one empty probe.
+pub const PARKED_TENANTS_BODY: &str = "WITH RECURSIVE walk (tenant_id) AS (
+  (SELECT j.tenant_id FROM zn_job AS j
+   WHERE j.state = 'parked' AND j.tenant_id > coalesce($1, (-9223372036854775807 - 1))
+   ORDER BY j.tenant_id LIMIT 1)
+  UNION ALL
+  SELECT (SELECT j.tenant_id FROM zn_job AS j
+          WHERE j.state = 'parked' AND j.tenant_id > w.tenant_id
+          ORDER BY j.tenant_id LIMIT 1)
+  FROM walk AS w WHERE w.tenant_id IS NOT NULL
+)
+SELECT w.tenant_id FROM walk AS w WHERE w.tenant_id IS NOT NULL
+LIMIT least(greatest($2, 1), 10000);";
+
+const PARKED: &str = "SELECT \"tenant_id\" FROM \"zn_parked_tenants\"($1::int8, $2::int4)";
+
+impl Db {
+    /// The ids of the tenants after `after` (`None`: from the first) in tenant order holding a parked
+    /// job, at most `limit`: a page; fewer than `limit` means the last. One statement on a point
+    /// reader, whatever the number of tenants or jobs; needs no tenant setting.
+    ///
+    /// # Errors
+    /// `ZN-S390` (nothing sent) when `limit` is outside `1..=`[`MAX_PARKED_LIMIT`]; `ZN-S320`,
+    /// `ZN-S321` (`42883` before `sql-0015-parked-tenants` is applied); `ZN-S322` for an answer of
+    /// another shape.
+    pub async fn parked_tenants(
+        &self,
+        after: Option<TenantId>,
+        limit: u32,
+    ) -> Result<Vec<TenantId>, DbError> {
+        bound("limit", limit, MAX_PARKED_LIMIT)?;
+        let st = Statement {
+            sql: PARKED.to_owned(),
+            params: vec![
+                after.map(|t| Value::Int(t.0)),
+                Some(Value::Int(i64::from(limit))),
+            ],
+        };
+        held_rows(&self.run_read(&st).await?)
+    }
+
+    /// The tenants holding parked jobs that `keep` accepts, in tenant order, by keyset pages of
+    /// `page` through [`Db::parked_tenants`] (the pager of [`Db::held_pages`]): one statement while a
+    /// page is not full. `keep` sees every listed tenant, so a caller may count them all and hold
+    /// only those it acts on.
+    ///
+    /// # Errors
+    /// As [`Db::parked_tenants`].
+    pub async fn parked_pages(
+        &self,
+        page: u32,
+        keep: impl FnMut(TenantId) -> bool,
+    ) -> Result<Vec<TenantId>, DbError> {
+        self.tenant_pages(&Listing::Parked, None, page, keep).await
+    }
+}
+
+/// `zn_parked_tenants`, executable by `app_role` only and owned by `across_role`, reading the
+/// queue's columns the across role may read ([`JOB_COLUMNS`]; the body reads the tenant and the
+/// state only).
+///
+/// # Errors
+/// Never in practice: every name and the body are constants the tests prove valid.
+pub fn parked_function(app_role: &AppRole, across_role: &AppRole) -> Result<DdlOp, FunctionError> {
+    definer(
+        PARKED_TENANTS,
+        &[("after", SqlType::Int8), ("limit", SqlType::Int4)],
+        &[(TENANT_COLUMN, SqlType::Int8)],
+        PARKED_TENANTS_BODY,
+        vec![read(PARKED_TENANTS, JOB_TABLE, &JOB_COLUMNS)?],
+        (app_role, across_role),
+    )
+}
+
+/// `sql-0015-parked-tenants`: the listing of tenants holding parked jobs ([`parked_function`]). It
+/// binds `zn_job` when created and walks `zn_job__parked__ix` (`jobs-0010-parked`), so it applies
+/// after zn-jobs' list. Risk R0: a new function.
+///
+/// # Errors
+/// Never in practice (see [`parked_function`]).
+pub fn parked_migrations(
+    app_role: &AppRole,
+    across_role: &AppRole,
+) -> Result<Vec<FrameworkMigration>, FunctionError> {
+    Ok(vec![FrameworkMigration {
+        id: PARKED_MIGRATION,
+        ops: vec![parked_function(app_role, across_role)?],
+    }])
 }

@@ -82,7 +82,8 @@ async fn backlog() -> Result<(TestDb, Client)> {
 /// jobs without a handler (no grace; [`unhandled`] binds one) (the statements cast every parameter,
 /// so the literals take the same types).
 fn bound(sql: &str, limit: u32, kinds: &str, effects: &str) -> String {
-    sql.replace("$10", "1000")
+    sql.replace("$11", "false")
+        .replace("$10", "1000")
         .replace("$9", "NULL")
         .replace("$8", &format!("'{kinds}'"))
         .replace("$7", "100")
@@ -478,6 +479,7 @@ async fn foreign() -> Result<(TestDb, Client)> {
 fn unhandled(limit: u32, known: &str, grace: u64, page: u32) -> String {
     bound(
         &LEASE
+            .replace("$11", "false")
             .replace("$10", "1000")
             .replace("$9", &grace.to_string())
             .replace("$8", &format!("'{known}'"))
@@ -1061,7 +1063,7 @@ fn readers() -> Vec<Reader> {
             name: "lease",
             types: "",
             sql: LEASE,
-            args: r#"1, 10, 30, '["backlog", "run:3"]', 2, '["none"]', 100, '["backlog", "run:3"]', 3600, 1000"#
+            args: r#"1, 10, 30, '["backlog", "run:3"]', 2, '["none"]', 100, '["backlog", "run:3"]', 3600, 1000, false"#
                 .to_owned(),
             reads: &["zn_job__kind_ready__ix", "zn_job__last_attempt__ix"],
         },

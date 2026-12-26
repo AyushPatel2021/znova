@@ -57,6 +57,7 @@ async fn lease(db: &Db, tenant: TenantId, n: u32) -> Result<(Tx, Leases)> {
         lease: Duration::from_secs(30),
         bury: 10,
         unhandled: None,
+        park: false,
     };
     let mut wave = Wave::new();
     let at = wave.push(Item::Fixed(queue::lease_item(tenant, &ask)));
