@@ -1821,8 +1821,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
 - Dated dependency exceptions (`check_dependency_exceptions`, decisions 10, #731), reading the index: in every
   table of `DEPENDENCIES.md` with a Verdict column, a row whose verdict starts with `exception` names its last day
   as exactly one "at most YYYY-MM-DD" in that cell, and fails from the next day (UTC), until the pin moves or the
-  row is re-decided with a new date. A verdict with no such date or two, a date that is not a day, a register with
-  no Verdict table, or an unreadable file fails; dates in other cells are not read.
+  row is re-decided with a new date; under 14 days before (`EXCEPTION_WARN_DAYS`) it prints a warning, never a
+  failure. A verdict with no such date or two, a date that is not a day, a register with no Verdict table, or an
+  unreadable file fails; dates in other cells are not read.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push

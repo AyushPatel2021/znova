@@ -4659,7 +4659,10 @@ def vue_imports_self_test() -> None:
 # cell, and fails from the next day (UTC), so every commit and CI run is red until the pin moves or the row is
 # re-decided with a new date. An exception with no such date, or with a date that is not a day, fails at once: an
 # exception without an end would never be looked at again. Dates elsewhere in a row (its purpose) are not read.
+# Under EXCEPTION_WARN_DAYS before its last day, an exception prints a warning (never a failure), so a person renews
+# or drops it before main turns red.
 EXCEPTION_DATE = re.compile(r"\bat most (\d{4}-\d{2}-\d{2})\b")
+EXCEPTION_WARN_DAYS = 14
 
 
 def table_cells(line: str) -> list[str]:
@@ -4667,8 +4670,9 @@ def table_cells(line: str) -> list[str]:
     return [c.strip() for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
 
 
-def dependency_exception_errors(text: str, today: datetime.date, name: str = "DEPENDENCIES.md") -> list[str]:
-    errors, verdict, tables = [], None, 0
+def dependency_exceptions(text: str, today: datetime.date, name: str = "DEPENDENCIES.md") -> tuple[list[str], list[str]]:
+    """The errors and the warnings of the register `text` on `today`."""
+    errors, warnings, verdict, tables = [], [], None, 0
     for n, line in enumerate(text.splitlines(), 1):
         if not line.startswith("|"):
             verdict = None
@@ -4691,12 +4695,20 @@ def dependency_exception_errors(text: str, today: datetime.date, name: str = "DE
         except ValueError:
             errors.append(f"{row} ends on {dates[0]}, which is not a day")
             continue
-        if today > last:
+        left = (last - today).days
+        if left < 0:
             errors.append(f"{row} ended on {last.isoformat()}: move the pin as its row says, or re-decide it with a new "
                           "date in decisions 10 and this row")
+        elif left < EXCEPTION_WARN_DAYS:
+            warnings.append(f"{row} ends on {last.isoformat()}, in {left} days: move the pin or re-decide it before "
+                            "then, or every commit and CI run fails from the next day")
     if tables == 0:
         errors.append(f"{name}: no table with a Verdict column, so the dated exception gate cannot check it")
-    return errors
+    return errors, warnings
+
+
+def dependency_exception_errors(text: str, today: datetime.date) -> list[str]:
+    return dependency_exceptions(text, today)[0]
 
 
 def check_dependency_exceptions(files: list[str], cwd: Path, today: datetime.date | None = None) -> list[str]:
@@ -4705,7 +4717,10 @@ def check_dependency_exceptions(files: list[str], cwd: Path, today: datetime.dat
     text = read("DEPENDENCIES.md", cwd)
     if text is None:
         return ["DEPENDENCIES.md: cannot read it from the index, so the dated exception gate cannot check it"]
-    return dependency_exception_errors(text, today or datetime.datetime.now(datetime.UTC).date())
+    errors, warnings = dependency_exceptions(text, today or datetime.datetime.now(datetime.UTC).date())
+    for w in warnings:
+        print(f"check_repo: warning: {w}", file=sys.stderr)
+    return errors
 
 
 def dependency_exceptions_self_test() -> None:
@@ -4726,6 +4741,16 @@ def dependency_exceptions_self_test() -> None:
     assert "names 2 last days" in dependency_exception_errors(twice, day("2026-01-01"))[0]
     bad = dependency_exception_errors(head + "| a | npm | p | exception (at most 2027-02-30) | none |\n", day("2026-01-01"))
     assert bad == ["DEPENDENCIES.md:5: the exception for 'a' ends on 2027-02-30, which is not a day"], bad
+    # Under 14 days before the last day a warning, never an error; 14 days before or more, nothing.
+    assert dependency_exceptions(good, day("2027-03-17")) == ([], []), "14 days before: quiet"
+    soon = dependency_exceptions(good, day("2027-03-18"))
+    assert soon == ([], ["DEPENDENCIES.md:5: the exception for 'a' ends on 2027-03-31, in 13 days: move the pin or "
+                         "re-decide it before then, or every commit and CI run fails from the next day"]), soon
+    assert dependency_exceptions(good, day("2027-03-31"))[1][0].endswith("in 0 days: move the pin or re-decide it "
+                                                                         "before then, or every commit and CI run "
+                                                                         "fails from the next day")
+    assert len(dependency_exceptions(good, day("2027-04-01"))[1]) == 0, "past its day: an error, no warning"
+    assert len(dependency_exceptions(good, day("2027-06-20"))[1]) == 1, "the second table warns too"
     other = "| Name | Kind |\n|---|---|\n| a | exception (at most 2000-01-01) |\n"
     assert dependency_exception_errors(other, day("2026-01-01")) == [
         "DEPENDENCIES.md: no table with a Verdict column, so the dated exception gate cannot check it"]
@@ -4735,7 +4760,14 @@ def dependency_exceptions_self_test() -> None:
         git("init", "-q", cwd=root)
         (root / "DEPENDENCIES.md").write_text(good)
         git("add", "DEPENDENCIES.md", cwd=root)
-        assert check_dependency_exceptions(["DEPENDENCIES.md"], root, day("2027-03-31")) == []
+        import contextlib
+        import io
+
+        printed = io.StringIO()
+        with contextlib.redirect_stderr(printed):
+            assert check_dependency_exceptions(["DEPENDENCIES.md"], root, day("2027-03-31")) == []
+        assert printed.getvalue().startswith("check_repo: warning: DEPENDENCIES.md:5: the exception for 'a' ends on "
+                                             "2027-03-31, in 0 days"), printed.getvalue()
         assert len(check_dependency_exceptions(["DEPENDENCIES.md"], root, day("2027-04-01"))) == 1
         assert check_dependency_exceptions([], root, day("2099-01-01")) == []
         git("rm", "-q", "--cached", "DEPENDENCIES.md", cwd=root)

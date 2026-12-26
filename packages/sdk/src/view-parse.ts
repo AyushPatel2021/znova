@@ -80,7 +80,7 @@ export interface ViewBounds {
 export interface ViewParseCaps {
   readonly ms: number;
   readonly heapMb: number;
-  /** The worker's start deadline (ms), when it has to start; default {@link VIEW_START_MS}. */
+  /** The worker's start deadline (ms), when it has to start; default {@link VIEW_START_MS}. For tests only: the build never sets it. */
   readonly startMs?: number;
 }
 

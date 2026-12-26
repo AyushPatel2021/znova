@@ -236,6 +236,8 @@ test("the template refuses what the guard refuses, and bindings that could set a
   // On the root, on the line it is written, and on the template block itself.
   await refused(VIEW('<list-view model="crm:lead"\n    v-pre />'), "ZN-E519", /:3: v-pre, which rule 3 refuses/, 3);
   await refused("<template v-pre>\n  <list-view model=\"crm:lead\" />\n</template>\n", "ZN-E519", /the <template> holds an attribute/, 1);
+  // Anything else in a start tag's gaps, where Vue placed nothing, is refused as syntax with its line.
+  await refused(at('<b class="a"</b>'), "ZN-E519", /:3: the start tag <b> holds "<", which the view reader cannot place/, 3);
   // A `>` or v-pre inside an attribute's value is the value's: not refused.
   assert.equal((await entry(at('<p title="a > v-pre" data-v-pre="1" />'))).kind, "list");
   // Deep in the tree, and on the root itself.

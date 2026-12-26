@@ -16,7 +16,7 @@ import { join } from "node:path";
 import process from "node:process";
 
 import { disabledNames } from "./disabled.ts";
-import { CODES, type Code, DefinitionError, isViewName, MODEL_ID, SNAKE } from "./errors.ts";
+import { BLANK, CODES, type Code, DefinitionError, isViewName, MODEL_ID, SNAKE } from "./errors.ts";
 import type { GroupTermJson, ManifestJson, ViewJson } from "./manifest.ts";
 import { boundedText } from "./template-files.ts";
 import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS } from "./view-limits.ts";
@@ -45,8 +45,6 @@ const MARKUP_KEYS: ReadonlySet<string> = new Set(["innerhtml", "outerhtml"]);
 const SIZES: Readonly<Record<string, "page" | "columns" | "lanes" | "lane_page" | "rows">> = { page: "page", columns: "columns", lanes: "lanes", "lane-page": "lane_page", rows: "rows" };
 /** Every attribute a root may hold, each at most once. */
 const ROOT_KEYS: ReadonlySet<string> = new Set(["model", "name", "label", "group-by", ...Object.keys(SIZES), "start", "end"]);
-/** Blank text: only Unicode White_Space, the set of Rust's `char::is_whitespace` that `zn check` trims, so both sides call the same label blank (JS `trim()` differs: it strips U+FEFF, not U+0085). */
-const BLANK = /^\p{White_Space}*$/u;
 
 function refuse(why: string, fix: string, code: Code): never {
   throw new DefinitionError(why, fix, code);

@@ -6644,7 +6644,8 @@ by part 10. Nothing here is built.
   `NodeTypes`, both stable since 3.4; the exception covers the three `@vue/` packages at rc.20 and ends on 2027-03-31
   or at the release of 3.6.0, whichever comes first (then 3.6.0, or the newest 3.5 if 3.6.0 is not out; decisions
   10, "Vue 3.6"); as built (#731), `tools/check_repo.py` reads the "at most YYYY-MM-DD" of every exception row of
-  `DEPENDENCIES.md` and fails from the day after it, so the date cannot pass unseen. It is called as `parse(text, {parseMode: "sfc", comments: false,
+  `DEPENDENCIES.md` and fails from the day after it, so the date cannot pass unseen; it warns under 14 days before,
+  and `docs/status.md` "Routines" carries the date. It is called as `parse(text, {parseMode: "sfc", comments: false,
   prefixIdentifiers: false})`, only from `packages/sdk/src/view-parse.ts`, which exports our own types and no Vue
   type (decisions 10's wrapper rule, for TypeScript); a `check_repo.py` gate refuses, in any other file, an import
   of `@vue/` and of `vue` or `vue/` (the `vue` package re-exports the compilers), with an allowlist entry and its
@@ -6711,7 +6712,9 @@ by part 10. Nothing here is built.
   spans and its `>`, which hold only white space and `/` otherwise; anything else there is refused as syntax. It
   reads no attribute itself, so it cannot disagree with Vue on where one ends. A view root's `label` is blank when it
   holds only Unicode White_Space, the set of Rust's `char::is_whitespace` that `zn check` trims (JavaScript's `trim()`
-  strips U+FEFF and keeps U+0085), so both sides call the same label blank (`ZN-E119`).
+  strips U+FEFF and keeps U+0085), so both sides call the same label blank (`ZN-E119`); the SDK's other blank checks
+  (`requireText`: labels and help of fields, actions, roles and schedules; the label, help and subject of mails,
+  mailboxes and reports) use the same set, `errors.ts` `BLANK`.
 
 **11.2 The root.**
 

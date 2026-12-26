@@ -12,7 +12,7 @@
 //
 // Roles without a module are the report's own module's (`user` is `sales:user`).
 
-import { CODES, DefinitionError, FUNCTION_NAME, MODEL_ID } from "./errors.ts";
+import { BLANK, CODES, DefinitionError, FUNCTION_NAME, MODEL_ID } from "./errors.ts";
 import { requireMailId, requirePath, roleId, subjectSlots } from "./mail.ts";
 import type { ReportJson } from "./manifest.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
@@ -73,7 +73,7 @@ export function report(id: string, input: ReportDef): Report {
   const module = id.slice(0, id.indexOf(":"));
   for (const key of Object.keys(def)) if (!KEYS.has(key)) bad(what, `unknown option ${JSON.stringify(key)}`, `use only ${[...KEYS].join(", ")}`);
   for (const key of ["label", "help"] as const) {
-    if (typeof def[key] !== "string" || def[key].trim() === "") bad(what, `${key} must be a non-empty string`, key === "help" ? "say what the report is for" : undefined);
+    if (typeof def[key] !== "string" || BLANK.test(def[key])) bad(what, `${key} must be a non-empty string`, key === "help" ? "say what the report is for" : undefined);
   }
   if (typeof def.model !== "string" || !MODEL_ID.test(def.model)) bad(what, `model ${JSON.stringify(def.model)} is not a model id`, 'write it as "<module>:<entity>"');
   if (def.records !== "one" && def.records !== "many") bad(what, `records ${JSON.stringify(def.records)}`, 'use "one" or "many"');

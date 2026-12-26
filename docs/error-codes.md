@@ -138,7 +138,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-E115` | Two models map to the same table name | Rename one entity |
 | `ZN-E117` | `display` names an unknown or undisplayable field | Use a stored, readable field |
 | `ZN-E118` | Default `order` names an unknown, unsortable or unstored field | Sort on a stored field of the model |
-| `ZN-E119` | A label, help, summary or message is blank; zn-build raises it for a view root's blank `label`, blank meaning only Unicode White_Space as `zn check` reads it (decisions 4.2 part 11.2) | Write a short sentence |
+| `ZN-E119` | A label, help, summary or message is blank, holding only Unicode White_Space (the same set in zn check and the SDK); zn-build raises it for a view root's blank `label` (decisions 4.2 part 11.2) | Write a short sentence |
 | `ZN-E120` | Field name is not `snake_case`, contains `__` or is over 63 bytes | Rename the field |
 | `ZN-E121` | Field name already exists on the model (own or extension) | Choose a free name |
 | `ZN-E122` | Field name is a system column, a hidden Postgres column (`xmin`, `ctid`, ...) or, on a model or an extension, the name of a member every record and action draft has in logic (`set`, `constructor`; the SDK refuses these at authoring with `ZN-M146`) | Choose another name |

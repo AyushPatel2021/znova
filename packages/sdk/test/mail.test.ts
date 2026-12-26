@@ -114,6 +114,7 @@ test("mail() refuses what zn check refuses, with ZN-M105", () => {
   const cases: readonly [string, Partial<Record<keyof MailDef | "tracking", unknown>>, RegExp, string?][] = [
     ["unknown option", { tracking: true }, /unknown option "tracking"/],
     ["blank help", { help: " " }, /help must be a non-empty string/],
+    ["White_Space help", { help: "\u0085" }, /help must be a non-empty string/],
     ["blank subject", { subject: "" }, /subject must be a non-empty string/],
     ["model", { model: "order" }, /model "order" is not a model id/],
     ["records", { records: "all" }, /records "all"/],

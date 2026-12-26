@@ -30,6 +30,7 @@ test("logic definitions reject what the engine would refuse", () => {
   const cases: readonly [() => unknown, RegExp][] = [
     [() => action({ ...ok, name: "Confirm" }), /action name "Confirm" is not snake_case/],
     [() => action({ ...ok, help: " " }), /help of action confirm must be a non-empty string/],
+    [() => action({ ...ok, label: "\u0085" }), /label of action confirm must be a non-empty string/],
     [() => action({ ...ok, function: "confirm-orders" }), /is not a function name/],
     [() => action({ ...ok, ai: "sometimes" as "auto" }), /every action declares ai/],
     [() => action({ ...ok, records: "all" as "one" }), /use "one", "many" or "none"/],
