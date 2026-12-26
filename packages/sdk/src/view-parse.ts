@@ -55,7 +55,7 @@ export interface ViewElement {
   readonly children: readonly ViewNode[];
 }
 
-/** Text between elements; `blank` when it is only white space. */
+/** Text between elements; `blank` when it is only white space as Vue reads it ({@link VUE_BLANK}). */
 export interface ViewText {
   readonly kind: "text";
   readonly line: number;
@@ -82,6 +82,12 @@ export interface ViewParseCaps {
   readonly heapMb: number;
   /** The worker's start deadline (ms), when it has to start; default {@link VIEW_START_MS}. For tests only: the build never sets it. */
   readonly startMs?: number;
+  /**
+   * For tests only (the build never sets it): once a start completes, the clock of every deadline moves on this many
+   * ms, as if the start had taken that much longer, so a test proves the start is not counted against `ms` without
+   * timing the parse (#745).
+   */
+  readonly startSkewMs?: number;
 }
 
 /**
@@ -158,6 +164,8 @@ interface Parser {
 }
 
 let running: Parser | undefined;
+/** How far `ViewParseCaps.startSkewMs` has moved the deadlines' clock on ({@link clock}); 0 outside tests. */
+let skew = 0;
 
 /** The running worker for `caps.heapMb`, started (and waited for, within `caps.startMs`, default {@link VIEW_START_MS}) when there is none. */
 function parserFor(caps: ViewParseCaps): Parser {
@@ -190,19 +198,20 @@ function parserFor(caps: ViewParseCaps): Parser {
     stop(parser);
     throw new Error(`the view parser did not start: ${failed.ok ? "an answer before any request" : failed.message}`);
   }
+  skew += caps.startSkewMs ?? 0;
   return parser;
 }
 
 /** Waits, at most `ms`, for the worker to raise its counter past what the parent last saw. */
 function answered(parser: Parser, ms: number): boolean {
-  const until = performance.now() + ms;
+  const until = clock() + ms;
   for (;;) {
     const now = Atomics.load(parser.signal, 0);
     if (now !== parser.seen) {
       parser.seen = now;
       return true;
     }
-    const left = until - performance.now();
+    const left = until - clock();
     if (left <= 0) return false;
     Atomics.wait(parser.signal, 0, parser.seen, left);
   }
@@ -298,7 +307,7 @@ function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewN
         return { kind: "element", tag: n.tag, line, attributes, directives, children };
       }
       case vue.NodeTypes.TEXT:
-        return { kind: "text", line, blank: n.content.trim() === "" };
+        return { kind: "text", line, blank: VUE_BLANK.test(n.content) };
       case vue.NodeTypes.INTERPOLATION:
         return { kind: "interpolation", line };
       default:
@@ -308,6 +317,14 @@ function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewN
   };
   return root.children.map((c) => node(c, 0));
 }
+
+/**
+ * Text Vue's compiler reads as white space only: its tokenizer's ASCII set, space, tab, line feed, form feed and
+ * carriage return. Not JavaScript's `trim()`, which also strips U+00A0 (what `&nbsp;` decodes to) and U+FEFF, which
+ * Vue keeps as text: a text node of either beside the root is a second root to Vue, so it is one here too (decisions
+ * 4.4 part 1).
+ */
+const VUE_BLANK = /^[ \t\n\f\r]*$/;
 
 /** The white space of Vue's tokenizer, which separates a start tag's name and attributes, and `/`, which it skips there. */
 const TAG_GAP = new Set(["\t", "\n", "\f", "\r", " ", "/"]);
@@ -364,4 +381,11 @@ export async function closeViewParser(): Promise<boolean> {
 /** How many stopped workers' threads have not ended yet: what {@link closeViewParser} still waits for. */
 export function viewParsersEnding(): number {
   return ending.size;
+}
+
+// ── the clock | #745 ──
+
+/** The clock of every deadline here, in ms: `performance.now()` moved on by the tests' start skew (`skew`). */
+function clock(): number {
+  return performance.now() + skew;
 }
