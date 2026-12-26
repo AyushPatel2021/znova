@@ -203,3 +203,101 @@ fn the_recursive_form_can_be_forced_on_a_walk_without_cycles() -> Result<(), Ren
     assert_eq!(declare(&q(), 3, false)?, declare_reach(&q(), 3)?);
     Ok(())
 }
+
+// ── the lock before the walk | rows attached during a walk (#741) ──
+
+#[test]
+fn the_lock_locks_each_reached_tag_once_over_the_materialized_walk() -> Result<(), RenderError> {
+    // `q`'s tree, and the same tag reached over two edges of one table (a diamond): one locked
+    // read per tag and table.
+    let mut diamond = q();
+    diamond
+        .edges
+        .push(edge(Reach::ROOT, "sales_note", "order", 2));
+    for (shape, reach, tags) in [("tree", q(), 2), ("diamond", diamond, 2)] {
+        let s = lock_reach(&reach)?;
+        assert!(
+            s.sql
+                .starts_with("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (WITH \"zn$t0\""),
+            "{shape}: {}",
+            s.sql
+        );
+        assert_eq!(
+            s.sql.matches("FOR UPDATE OF \"zn$c\"").count(),
+            tags,
+            "{shape}"
+        );
+        assert!(
+            s.sql.contains(
+                "SELECT 1 FROM (SELECT 1 FROM \"sales_order_line\" AS \"zn$c\" WHERE \
+                 \"zn$c\".\"tenant_id\" = $1::int8 AND \"zn$c\".\"id\" IN (SELECT \"id\" FROM \
+                 \"zn$w\" WHERE \"tag\" = 1) FOR UPDATE OF \"zn$c\") AS \"zn$l1\" UNION ALL \
+                 SELECT 1 FROM (SELECT 1 FROM \"sales_note\""
+            ),
+            "{shape}: {}",
+            s.sql
+        );
+        assert!(
+            s.sql.ends_with("AS \"zn$l2\") AS \"zn$l\")"),
+            "{shape}: {}",
+            s.sql
+        );
+        assert!(
+            s.sql
+                .contains(") SELECT (SELECT count(*) FROM \"zn$w\"), (SELECT count(*) FROM ("),
+            "{shape}: {}",
+            s.sql
+        );
+        // The walk's own parameters, the same as its declare's.
+        assert_eq!(s.params, declare_reach(&reach, 0)?.params, "{shape}");
+    }
+    // The recursive form forced: the walk inside is the recursive one.
+    let forced = lock(&q(), true)?;
+    assert!(
+        forced
+            .sql
+            .starts_with("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (WITH RECURSIVE"),
+        "{}",
+        forced.sql
+    );
+    // No edges: refused like the walk.
+    let empty = Reach {
+        edges: vec![],
+        ..q()
+    };
+    assert_eq!(lock_reach(&empty), Err(RenderError::Empty("reach edges")));
+    Ok(())
+}
+
+#[test]
+fn the_lock_answers_one_row_of_two_counts() {
+    let row = |cells: Vec<Option<Value>>| -> Row { cells };
+    assert_eq!(
+        reached(&[row(vec![Some(Value::Int(6)), Some(Value::Int(5))])]),
+        Ok(6)
+    );
+    for (rows, why) in [
+        (vec![], "a walk's lock that is not one row"),
+        (
+            vec![
+                row(vec![Some(Value::Int(1)), Some(Value::Int(1))]),
+                row(vec![Some(Value::Int(1)), Some(Value::Int(1))]),
+            ],
+            "a walk's lock that is not one row",
+        ),
+        (
+            vec![row(vec![Some(Value::Int(1))])],
+            "a walk's lock row that is not two counts",
+        ),
+        (
+            vec![row(vec![None, Some(Value::Int(1))])],
+            "a walk's lock row that is not two counts",
+        ),
+        (
+            vec![row(vec![Some(Value::Int(-1)), Some(Value::Int(0))])],
+            "a walk's lock counted below zero",
+        ),
+    ] {
+        assert_eq!(reached(&rows), Err(DbError::Decode(why.to_owned())));
+    }
+}

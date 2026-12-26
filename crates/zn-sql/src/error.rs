@@ -229,6 +229,11 @@ pub enum DbError {
     /// ([`crate::sequence::COUNTER_MAX`]), so the largest number a series issues or keeps is one
     /// below it; never wrapped. Nothing was committed.
     CounterMax,
+    /// `ZN-S333`: a delete's walk read other rows than its lock read, `tries` times in a row: other
+    /// transactions kept attaching rows below the delete, or moving them away, while it locked
+    /// them (docs/decisions.md 2.2 "Rows attached during a walk"). Nothing was deleted; retry
+    /// shortly.
+    Unsettled { tries: u32 },
 }
 
 impl DbError {
@@ -258,6 +263,7 @@ impl DbError {
             Self::ConcurrentLockSetting { .. } => "ZN-S397",
             Self::Series { .. } => "ZN-S353",
             Self::CounterMax => "ZN-S351",
+            Self::Unsettled { .. } => "ZN-S333",
         }
     }
 
@@ -281,9 +287,10 @@ impl DbError {
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Busy { .. } | Self::ReadLocked { .. } | Self::AnswerMemory { .. } => {
-                Some(Duration::from_secs(1))
-            }
+            Self::Busy { .. }
+            | Self::ReadLocked { .. }
+            | Self::AnswerMemory { .. }
+            | Self::Unsettled { .. } => Some(Duration::from_secs(1)),
             _ => match self.sqlstate() {
                 Some(LOCK_NOT_AVAILABLE) => Some(Duration::from_secs(1)),
                 Some(QUERY_CANCELED) => Some(Duration::from_secs(2)),
@@ -450,6 +457,11 @@ impl fmt::Display for DbError {
                 }
             ),
             Self::Series { .. } | Self::CounterMax => self.fmt_sequence(f),
+            Self::Unsettled { tries } => write!(
+                f,
+                "the rows below a delete kept changing while it locked them ({tries} walks); \
+                 nothing was deleted, retry shortly"
+            ),
         }
     }
 }

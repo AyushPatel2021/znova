@@ -310,6 +310,15 @@ impl ApiError {
                 tenant_share,
                 waited_ms,
             } => answer_memory_busy(*tenant_share, *waited_ms),
+            // Appended (#741): rows below a delete kept changing while its walk locked them.
+            DbError::Unsettled { tries } => {
+                tracing::warn!(code = code::LOCKED, tries, "a delete's walk did not settle");
+                Self::new(
+                    StatusCode::CONFLICT,
+                    code::LOCKED,
+                    "other changes kept adding or moving rows below this record; retry shortly",
+                )
+            }
             _ => Self::internal(&e.to_string()),
         }
     }

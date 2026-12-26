@@ -59,6 +59,16 @@ use crate::query::{Reach, ReachEdge, Statement, TenantId, Value};
 /// `ZN-S302` no edges; `ZN-S309` an edge leaving from a tag that is neither the root nor any edge's
 /// tag (nothing reaches it, so its rows are not in scope).
 fn walk(q: &Reach, force_recursive: bool) -> Result<Writer, RenderError> {
+    let mut w = Writer::new(q.tenant.0);
+    walk_into(&mut w, q, force_recursive)?;
+    Ok(w)
+}
+
+/// Writes the walk's text ([`walk`]) into `w`.
+///
+/// # Errors
+/// As [`walk`].
+fn walk_into(w: &mut Writer, q: &Reach, force_recursive: bool) -> Result<(), RenderError> {
     if q.edges.is_empty() {
         return Err(RenderError::Empty("reach edges"));
     }
@@ -70,12 +80,11 @@ fn walk(q: &Reach, force_recursive: bool) -> Result<Writer, RenderError> {
     {
         return Err(RenderError::UnknownAlias(format!("reach tag {}", e.from)));
     }
-    let mut w = Writer::new(q.tenant.0);
     match levels(&q.edges).filter(|_| !force_recursive) {
-        Some(order) => by_levels(&mut w, q, &order),
-        None => recursive(&mut w, q),
+        Some(order) => by_levels(w, q, &order),
+        None => recursive(w, q),
     }
-    Ok(w)
+    Ok(())
 }
 
 /// The tags in an order where each comes after every tag an edge reaches it from, the root first;
@@ -236,6 +245,8 @@ pub fn close_reach(n: u32) -> Statement {
 pub struct ReachCursor {
     tenant: TenantId,
     n: u32,
+    /// The rows the lock statement's walk read ([`lock_reach`]), the root rows included.
+    reached: u64,
 }
 
 /// `(tag, id)` of each row of a walk.
@@ -307,6 +318,7 @@ impl Tx {
                 self.close_reach(ReachCursor {
                     tenant: cursor.tenant,
                     n,
+                    reached: 0,
                 })
                 .await
             }
@@ -344,17 +356,19 @@ impl Tx {
         } else {
             None
         };
+        let lock = lock(q, force_recursive)?;
         let firsts = match parked {
-            Some(parked) => vec![close_reach(parked), declare],
-            None => vec![declare],
+            Some(parked) => vec![close_reach(parked), lock, declare],
+            None => vec![lock, declare],
         };
-        let page = self
-            .counts_then_rows(q.tenant, &firsts, &fetch_reach(n, rows))
+        let (locked, page) = self
+            .counts_then_rows(q.tenant, &firsts, firsts.len() - 2, &fetch_reach(n, rows))
             .await?;
         Ok((
             ReachCursor {
                 tenant: q.tenant,
                 n,
+                reached: reached(&locked)?,
             },
             tagged(&page)?,
         ))
@@ -368,6 +382,87 @@ fn declare(q: &Reach, n: u32, force_recursive: bool) -> Result<Statement, Render
         sql: format!("DECLARE {} NO SCROLL CURSOR FOR {sql}", cursor(n)),
         params,
     })
+}
+
+// ── the lock before the walk | rows attached during a walk (#741) ──
+
+impl ReachCursor {
+    /// The rows the lock statement's walk read, the root rows included: a walk whose cursor reads
+    /// as many read the rows the lock froze ([`lock_reach`]); one that reads another number met a
+    /// row attached below it, or moved away, while the lock ran, and is walked again.
+    #[must_use]
+    pub fn reached(&self) -> u64 {
+        self.reached
+    }
+}
+
+/// The walk's lock (docs/decisions.md 2.2 "Rows attached during a walk", #741): the walk once,
+/// materialized, and every row it reaches locked `FOR UPDATE` (the roots, which the caller locked
+/// before, aside), one locked read per reached tag; answers how many rows the walk read and how
+/// many it locked. Sent before [`declare_reach`] in its round trip: under `READ COMMITTED` the
+/// declare takes its snapshot after these locks, so a row another transaction attached below the
+/// walk before them is in the walk, one it attaches after them waits for this transaction (its key
+/// check takes `FOR KEY SHARE` on the row it hangs from), and no reached row moves away. The walk
+/// the cursor then reads names the same rows unless one changed while the lock ran, which its
+/// count shows ([`ReachCursor::reached`]).
+///
+/// ```text
+/// WITH "zn$w" ("tag", "id") AS MATERIALIZED (<the walk>)
+/// SELECT (SELECT count(*) FROM "zn$w"), (SELECT count(*) FROM (
+///   SELECT 1 FROM (SELECT 1 FROM "line" AS "zn$c" WHERE "zn$c"."tenant_id" = $1::int8
+///     AND "zn$c"."id" IN (SELECT "id" FROM "zn$w" WHERE "tag" = 1) FOR UPDATE OF "zn$c") AS "zn$l1"
+///   UNION ALL ...) AS "zn$l")
+/// ```
+///
+/// # Errors
+/// As [`declare_reach`].
+pub fn lock_reach(q: &Reach) -> Result<Statement, RenderError> {
+    lock(q, false)
+}
+
+/// The text of [`lock_reach`], the recursive form forced when `force_recursive`.
+fn lock(q: &Reach, force_recursive: bool) -> Result<Statement, RenderError> {
+    let mut w = Writer::new(q.tenant.0);
+    w.push("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (");
+    walk_into(&mut w, q, force_recursive)?;
+    w.push(") SELECT (SELECT count(*) FROM \"zn$w\"), (SELECT count(*) FROM (");
+    let mut seen = BTreeSet::new();
+    for e in &q.edges {
+        if !seen.insert((e.tag, &e.table, &e.pick)) {
+            continue;
+        }
+        if seen.len() > 1 {
+            w.push(" UNION ALL ");
+        }
+        let k = seen.len();
+        w.push("SELECT 1 FROM (SELECT 1 FROM ");
+        w.ident(&e.table);
+        w.push(" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" = ");
+        w.push(TENANT);
+        w.push(" AND \"zn$c\".");
+        w.ident(&e.pick);
+        w.push(" IN (SELECT \"id\" FROM \"zn$w\" WHERE \"tag\" = ");
+        w.push(&e.tag.to_string());
+        w.push(&format!(") FOR UPDATE OF \"zn$c\") AS \"zn$l{k}\""));
+    }
+    w.push(") AS \"zn$l\")");
+    w.finish()
+}
+
+/// The walk's count from the lock statement's one row (`count`, `locked`).
+fn reached(rows: &[Row]) -> Result<u64, DbError> {
+    match rows {
+        [row] => match row.as_slice() {
+            [Some(Value::Int(walk)), Some(Value::Int(_))] => u64::try_from(*walk)
+                .map_err(|_| DbError::Decode("a walk's lock counted below zero".to_owned())),
+            _ => Err(DbError::Decode(
+                "a walk's lock row that is not two counts".to_owned(),
+            )),
+        },
+        _ => Err(DbError::Decode(
+            "a walk's lock that is not one row".to_owned(),
+        )),
+    }
 }
 
 #[cfg(test)]

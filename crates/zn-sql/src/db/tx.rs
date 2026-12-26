@@ -497,8 +497,8 @@ impl Tx {
         self.cursors.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Runs each of `firsts` (their counts dropped) and then `last`, all sent together: one round
-    /// trip, `firsts.len() + 1` statements. The rows of `last`.
+    /// Runs each of `firsts` and then `last`, all sent together: one round trip, `firsts.len() + 1`
+    /// statements. The rows of `firsts[answer]` and of `last`; the other firsts' counts are dropped.
     ///
     /// # Errors
     /// As [`Tx::select`]; the transaction is then aborted.
@@ -506,21 +506,25 @@ impl Tx {
         &self,
         tenant: TenantId,
         firsts: &[Statement],
+        answer: usize,
         last: &Statement,
-    ) -> Result<Vec<Row>, DbError> {
+    ) -> Result<(Vec<Row>, Vec<Row>), DbError> {
         let client = self.client(tenant)?;
         let guard = Pending::arm(&self.failed);
         let mut requests: Vec<_> = firsts
             .iter()
-            .map(|st| statement(client, st, false))
+            .enumerate()
+            .map(|(i, st)| statement(client, st, i == answer))
             .collect();
         requests.push(statement(client, last, true));
         let replies = together(requests, unanswered).await;
+        let mut first = None;
         let mut rows = None;
         let mut r = Ok(());
         for (i, reply) in replies.into_iter().enumerate() {
             match reply {
                 Some(Ok(Raw::Rows(got))) if i == firsts.len() => rows = Some(got),
+                Some(Ok(Raw::Rows(got))) if i == answer => first = Some(got),
                 Some(Ok(_)) => {}
                 Some(Err(e)) => {
                     r = Err(DbError::from(e));
@@ -529,10 +533,15 @@ impl Tx {
                 None => break,
             }
         }
-        let r = match (r, rows) {
-            (Err(e), _) => Err(e),
-            (Ok(()), Some(rows)) => rows.iter().map(decode_row).collect(),
-            (Ok(()), None) => Err(DbError::Decode(
+        let decoded = |got: Vec<tokio_postgres::Row>| -> Result<Vec<Row>, DbError> {
+            got.iter().map(decode_row).collect()
+        };
+        let r = match (r, first, rows) {
+            (Err(e), _, _) => Err(e),
+            (Ok(()), Some(first), Some(rows)) => {
+                decoded(first).and_then(|f| Ok((f, decoded(rows)?)))
+            }
+            (Ok(()), _, _) => Err(DbError::Decode(
                 "statements sent together did not all answer".to_owned(),
             )),
         };

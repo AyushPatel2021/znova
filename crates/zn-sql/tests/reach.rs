@@ -175,10 +175,10 @@ async fn every_shape_is_declared_with_its_first_page_in_one_round_trip_each_row_
     for (shape, q, want) in shapes() {
         let (first, counts) = zn_sql::meter::measure(tx.declare_reach(&q, 100)).await;
         let (walk, rows) = first?;
-        // The declare and the first fetch, sent together.
+        // The lock, the declare and the first fetch, sent together.
         assert_eq!(
             (counts.statements, counts.round_trips),
-            (2, 1),
+            (3, 1),
             "{shape}: {counts}"
         );
         let got: BTreeSet<(i64, i64)> = rows.iter().copied().collect();
@@ -199,11 +199,12 @@ async fn behind_a_cursor_the_walk_is_read_page_by_page_each_row_once() -> Result
             let tx = t.db().begin(TenantId(1)).await?;
             let (done, counts) = zn_sql::meter::measure(read_all(&tx, &q, page)).await;
             let (all, fetches) = done?;
-            // The declare with the first page, one statement a page after it, and the close.
+            // The lock and the declare with the first page, one statement a page after it, and
+            // the close.
             assert_eq!(fetches as usize, n / page as usize, "{shape}, page {page}");
             assert_eq!(
                 counts.statements,
-                2 + fetches + 1,
+                3 + fetches + 1,
                 "{shape}, page {page}: {counts}"
             );
             let got: BTreeSet<(i64, i64)> = all.iter().copied().collect();
@@ -315,11 +316,12 @@ async fn a_parked_walk_is_closed_with_the_next_declare_in_its_round_trip() -> Re
     for (shape, q, want) in shapes() {
         let (next, counts) = zn_sql::meter::measure(tx.declare_reach(&q, 100)).await;
         let (walk, rows) = next?;
-        // The parked walk's close, the declare and its first page, sent together: the close of a
-        // cursor that is not open would fail the declare, so it was open and is closed now.
+        // The parked walk's close, the lock, the declare and its first page, sent together: the
+        // close of a cursor that is not open would fail the declare, so it was open and is closed
+        // now.
         assert_eq!(
             (counts.statements, counts.round_trips),
-            (3, 1),
+            (4, 1),
             "{shape}: {counts}"
         );
         let got: BTreeSet<(i64, i64)> = rows.into_iter().collect();
@@ -336,11 +338,11 @@ async fn a_parked_walk_is_closed_with_the_next_declare_in_its_round_trip() -> Re
     closed?;
     assert_eq!((counts.statements, counts.round_trips), (1, 1), "{counts}");
     let (last, counts) = zn_sql::meter::measure(tx.declare_reach(&tree(), 100)).await;
-    assert_eq!((counts.statements, counts.round_trips), (3, 1), "{counts}");
+    assert_eq!((counts.statements, counts.round_trips), (4, 1), "{counts}");
     tx.close_reach(last?.0).await?;
-    // Closed by hand, nothing is parked: the next declare is two statements.
+    // Closed by hand, nothing is parked: the next declare is three statements.
     let (after, counts) = zn_sql::meter::measure(tx.declare_reach(&tree(), 100)).await;
-    assert_eq!((counts.statements, counts.round_trips), (2, 1), "{counts}");
+    assert_eq!((counts.statements, counts.round_trips), (3, 1), "{counts}");
     tx.close_reach(after?.0).await?;
     tx.rollback().await?;
     Ok(())
@@ -390,7 +392,7 @@ async fn a_walk_parked_before_a_savepoints_rollback_is_forgotten_not_closed_agai
         let (walk, rows) = next?;
         assert_eq!(
             (counts.statements, counts.round_trips),
-            (2, 1),
+            (3, 1),
             "read {with_read}: {counts}"
         );
         assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), tree_rows());
@@ -451,10 +453,10 @@ async fn a_refused_declare_keeps_or_fails_the_transaction_as_it_should() -> Resu
     };
     assert!(tx.declare_reach(&other, 100).await.is_err());
     let (next, counts) = zn_sql::meter::measure(tx.declare_reach(&tree(), 100)).await;
-    assert_eq!((counts.statements, counts.round_trips), (3, 1), "{counts}");
+    assert_eq!((counts.statements, counts.round_trips), (4, 1), "{counts}");
     tx.park_reach(next?.0).await?;
     // It renders (the names are well formed) but the column does not exist, so Postgres refuses
-    // the declare sent in the round trip of the parked walk's close.
+    // the lock sent in the round trip of the parked walk's close.
     let broken = Reach {
         edges: vec![edge(Reach::ROOT, "walk_b", "no_such_column", 1)],
         ..tree()
@@ -655,6 +657,8 @@ async fn attach_during_the_walk(t: &TestDb, attach: &str, page: u32, after_page:
         "page {page}, attached after the first page {after_page}, T2 refused with {refused:?}: \
          the walk noted {noted:?}, the database removed or emptied {removed:?}"
     );
+    // The lock went with the declare, so T2's key check waited for T1 and gave up.
+    assert_eq!(refused.as_deref(), Some("55P03"), "page {page}");
     Ok(())
 }
 
@@ -669,5 +673,80 @@ async fn a_row_another_transaction_attaches_below_the_walk_is_noted_or_refused()
                 .map_err(|e| format!("{shape}: {e}"))?;
         }
     }
+    Ok(())
+}
+
+/// Waits until a session of `t`'s database other than `watcher`'s waits for a lock while running a
+/// walk's lock statement: polls `pg_stat_activity`, one round trip a poll, at most 100,000 polls.
+async fn lock_waits(watcher: &tokio_postgres::Client) -> Result {
+    for _ in 0..100_000 {
+        let waiting: bool = watcher
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+                 AND pid <> pg_backend_pid() AND wait_event_type = 'Lock' \
+                 AND query LIKE 'WITH \"zn$w\"%')",
+                &[],
+            )
+            .await?
+            .get(0);
+        if waiting {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+    Err("the walk's lock never waited".into())
+}
+
+#[tokio::test]
+async fn a_row_attached_while_the_lock_waits_shows_in_the_count_and_the_next_walk_settles() -> Result
+{
+    let t = TestDb::new("sql", &RACE.replace("{policy}", zn_sql::TENANT_POLICY_EXPR)).await?;
+    // T2 attaches a grandchild below child 10 (with a reference to it) and holds its key lock on
+    // child 10 open.
+    let (t2, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    let t2_conn = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    t2.batch_execute(
+        "BEGIN; INSERT INTO race_c VALUES (1, 101, 10); INSERT INTO race_d VALUES (1, 1010, 101)",
+    )
+    .await?;
+    let (watcher, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    let watcher_conn = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    // T1's lock reads the walk before T2 commits and waits on child 10; T2 commits while it waits,
+    // so the declare after it (a new snapshot) reads the grandchild the lock never counted.
+    let tx = t.db().begin(TenantId(1)).await?;
+    let q = race();
+    let (walked, committed) = tokio::join!(tx.declare_reach(&q, 100), async {
+        lock_waits(&watcher).await?;
+        t2.batch_execute("COMMIT").await?;
+        Ok::<(), Box<dyn Error>>(())
+    });
+    committed?;
+    let (walk, rows) = walked?;
+    let first: BTreeSet<(i64, i64)> = rows.iter().copied().collect();
+    assert_eq!(
+        first,
+        BTreeSet::from([(0, 1), (1, 10), (2, 100), (2, 101), (3, 1000), (3, 1010)])
+    );
+    assert_eq!(
+        walk.reached(),
+        4,
+        "the lock counted the walk before T2 committed"
+    );
+    assert_ne!(walk.reached(), rows.len() as u64);
+    tx.park_reach(walk).await?;
+    // Walked again, the lock reads what the walk reads: settled, and every row is locked now.
+    let (again, rows) = tx.declare_reach(&race(), 100).await?;
+    assert_eq!(again.reached(), rows.len() as u64);
+    assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), first);
+    tx.close_reach(again).await?;
+    tx.rollback().await?;
+    drop(t2);
+    drop(watcher);
+    t2_conn.await?;
+    watcher_conn.await?;
     Ok(())
 }

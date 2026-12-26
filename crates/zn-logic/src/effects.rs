@@ -31,6 +31,11 @@ const MAX_ROUNDS: usize = 256;
 /// `ZN_CASCADE_INLINE`'s default: the rows a delete's walk reads and notes per page.
 pub const REACH_PAGE: u32 = 10_000;
 
+/// The walks one delete makes before it gives up (`ZN-S333`): each walk after the first means
+/// another transaction attached a row below the delete, or moved one away, while its lock ran
+/// (docs/decisions.md 2.2 "Rows attached during a walk").
+pub const WALK_TRIES: u32 = 3;
+
 /// What happened to some rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -230,8 +235,15 @@ impl<'a> Effects<'a> {
     /// walk's declare, so a write set of many deletes keeps at most one finished walk open and pays
     /// no round trip to close it.
     ///
+    /// The declare's round trip first locks every row the walk reaches ([`zn_sql::render::lock_reach`]),
+    /// so a row another transaction attaches below the delete is either in the walk or waits for
+    /// this transaction (#741). A walk that reads another number of rows than its lock met a
+    /// concurrent change while the lock ran, and is walked again (a row noted twice is noted once),
+    /// at most [`WALK_TRIES`] times.
+    ///
     /// # Errors
-    /// Database errors.
+    /// Database errors; `ZN-S333` ([`zn_sql::DbError::Unsettled`]) when no walk of [`WALK_TRIES`]
+    /// read what its lock read.
     pub async fn deleting(&mut self, model: ModelRef, ids: &[i64]) -> Result<(), LogicFault> {
         if ids.is_empty() {
             return Ok(());
@@ -247,26 +259,38 @@ impl<'a> Effects<'a> {
             edges,
         };
         let page = self.reach_page.max(1);
-        let (cursor, mut rows) = self
-            .tx
-            .declare_reach(&reach, page)
-            .await
-            .map_err(LogicFault::db("walking a delete"))?;
-        loop {
-            self.noted(model, &meanings, &rows).await?;
-            if rows.len() < page as usize {
-                break;
-            }
-            rows = self
+        for _ in 0..WALK_TRIES {
+            let (cursor, mut rows) = self
                 .tx
-                .fetch_reach(&cursor, page)
+                .declare_reach(&reach, page)
                 .await
                 .map_err(LogicFault::db("walking a delete"))?;
+            let mut read = 0_u64;
+            loop {
+                read += rows.len() as u64;
+                self.noted(model, &meanings, &rows).await?;
+                if rows.len() < page as usize {
+                    break;
+                }
+                rows = self
+                    .tx
+                    .fetch_reach(&cursor, page)
+                    .await
+                    .map_err(LogicFault::db("walking a delete"))?;
+            }
+            let settled = read == cursor.reached();
+            self.tx
+                .park_reach(cursor)
+                .await
+                .map_err(LogicFault::db("walking a delete"))?;
+            if settled {
+                return Ok(());
+            }
         }
-        self.tx
-            .park_reach(cursor)
-            .await
-            .map_err(LogicFault::db("walking a delete"))
+        Err(LogicFault::Db {
+            step: "walking a delete".to_owned(),
+            error: zn_sql::DbError::Unsettled { tries: WALK_TRIES },
+        })
     }
 
     /// Sets the rows a delete's walk reads and notes per page (`ZN_CASCADE_INLINE`, at least 1).
