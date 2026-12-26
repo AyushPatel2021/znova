@@ -272,3 +272,10 @@ test("the shared view cases: every case the build runs gives its entries, or its
   assert.deepEqual(wrong, []);
 });
 
+
+test("the shared URL cases: a view's static link is accepted exactly when its app mode says ok (url.json)", () => {
+  const { cases } = JSON.parse(readFileSync(join(SPEC, "vectors/url.json"), "utf8")) as { readonly cases: readonly { readonly value: string; readonly app: "ok" | "refused"; readonly why: string }[] };
+  assert.ok(cases.some((c) => c.app === "ok") && cases.some((c) => c.app === "refused"), "the file holds both outcomes");
+  const wrong = cases.filter((c) => (appUrl(c.value) === undefined) !== (c.app === "ok")).map((c) => `${c.why}: ${JSON.stringify(c.value)} should be ${c.app}`);
+  assert.deepEqual(wrong, []);
+});
