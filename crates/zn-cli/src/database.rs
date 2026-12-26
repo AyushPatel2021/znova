@@ -37,6 +37,7 @@ const MIGRATE_OPTS: &[Opt] = &[
     Opt::value("page-budget-ms"),
     Opt::value("lock-wait-ms"),
     Opt::switch("json"),
+    Opt::value("cascade-wait-ms"),
 ];
 
 /// The server's configuration from `env`, its limits set for this process.
@@ -271,8 +272,8 @@ fn write_plan(
 /// `zn migrate`.
 ///
 /// # Errors
-/// `ZN-H430`, `ZN-H431`, `ZN-H434`, `ZN-M110`, `ZN-M131`, `ZN-M145`, database errors and the
-/// executor's `ZN-M` errors.
+/// `ZN-H430`, `ZN-H431`, `ZN-H434`, `ZN-M102`, `ZN-M110`, `ZN-M131`, `ZN-M145`, database errors
+/// and the executor's `ZN-M` errors.
 pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, CliError> {
     let a = args::parse(rest, MIGRATE_OPTS, "migrate")?;
     a.at_most(0, "migrate")?;
@@ -282,6 +283,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
     let compute = compute_ms(&a, &config)?;
     let page_budget = page_budget_ms(&a, &config)?;
     let lock_wait = lock_wait_ms(&a, &config)?;
+    let cascade_wait = cascade_wait_ms(&a, &config)?;
     let owner = owner(&config, "migrate")?;
     let modules = zn_install::load_path(&config.module_path)?;
     let json = a.switch("json");
@@ -321,6 +323,7 @@ pub async fn migrate(rest: &[String], env: &Env, io: &mut Io<'_>) -> Result<u8, 
                 compute,
                 page_budget,
                 lock_wait,
+                cascade_wait,
                 tenants: if a.switch("all-tenants") {
                     Tenants::All
                 } else {
@@ -427,6 +430,14 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
     }
     if o.skipped > 0 {
         writeln!(out, "{} tenant(s) already up to date: skipped", o.skipped)?;
+    }
+    let c = o.cascade;
+    if c.waited_ms > 0 || c.refused > 0 {
+        writeln!(
+            out,
+            "delete jobs: waited {} ms, refused {} held tenant job(s)",
+            c.waited_ms, c.refused
+        )?;
     }
     Ok(())
 }
@@ -544,9 +555,24 @@ pub fn migrate_json(applied: &[&str], dev: bool, o: &Outcome, sent: zn_obs::Stat
         "held": o.held.iter().map(|h| h.tenant.0).collect::<Vec<i64>>(),
         "holds": holds,
         "skipped": o.skipped,
+        "cascade_waited_ms": o.cascade.waited_ms,
+        "cascade_refused": o.cascade.refused,
         "statements": sent.statements,
         "round_trips": sent.round_trips,
     })
+}
+
+/// The install's wait for delete jobs of one `zn migrate`: `--cascade-wait-ms`, else
+/// `ZN_INSTALL_CASCADE_WAIT_MS` (`config`, 900,000 by default). The variable is checked even when
+/// the flag overrides it: `config` read it first.
+///
+/// # Errors
+/// `ZN-M102` when `--cascade-wait-ms` is not a whole number from 0 to 86,400,000.
+fn cascade_wait_ms(a: &args::Args, config: &Config) -> Result<zn_install::CascadeWait, CliError> {
+    a.value("cascade-wait-ms")
+        .map_or(Ok(config.install.cascade_wait), |text| {
+            Ok(zn_install::CascadeWait::parse(text)?)
+        })
 }
 
 #[cfg(test)]
@@ -662,7 +688,16 @@ mod tests {
             skipped: 0,
             registry: Registry::default(),
             partitions: zn_sql::control::migrator::Report::default(),
+            cascade: zn_install::CascadeWaits {
+                waited_ms: 1200,
+                refused: 2,
+            },
         };
+        let json = migrate_json(&[], false, &outcome, zn_obs::Stats::default());
+        assert_eq!(
+            (&json["cascade_waited_ms"], &json["cascade_refused"]),
+            (&serde_json::json!(1200), &serde_json::json!(2))
+        );
         let mut out = Vec::new();
         write_outcome(&mut out, &outcome)?;
         let text = String::from_utf8_lossy(&out);
@@ -685,6 +720,10 @@ mod tests {
                 "tenant 1 held, refused on every channel until a run moves it: ZN-M130: \
                  recomputing shop f on shop:item row 3: slow"
             ),
+            "{text}"
+        );
+        assert!(
+            text.contains("delete jobs: waited 1200 ms, refused 2 held tenant job(s)"),
             "{text}"
         );
         Ok(())

@@ -221,6 +221,7 @@ async fn an_upgrade_writes_only_what_the_tenant_left_as_shipped() -> Result {
             kept: 1,
             skipped: 0,
             retired: 1,
+            waiting: 0,
             halvings: 0
         }
     );
@@ -1013,6 +1014,7 @@ async fn shipped_records_draw_before_the_commit_and_a_release_never_moves_a_numb
             kept: 2,
             skipped: 0,
             retired: 0,
+            waiting: 0,
             halvings: 0
         }
     );
@@ -1053,20 +1055,9 @@ async fn a_record_being_deleted_reads_as_gone_to_a_shipped_load() -> Result {
     let money_table = table(&outcome, "atlas:currency")?;
     let gbp = currency(t.db(), &outcome, "gbp").await?;
     // A delete job holds `gbp` (as the job will: a job row and a work row).
-    zn_sql::admin::Admin::connect(t.owner_url())
-        .await?
-        .script(&format!(
-            "SELECT set_config('zn.tenant_id', '{tenant}', false);
-             WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges)
-                          VALUES ({tenant}, '{money_table}', 'fencing', '\\x{zero}'::bytea)
-                          RETURNING id)
-             INSERT INTO zn_cascade_work (tenant_id, model, id, job)
-               SELECT {tenant}, '{money_table}', {gbp}, id FROM job;",
-            tenant = T1.0,
-            zero = "00".repeat(32),
-        ))
-        .await?;
-    // The next release renames it: the load skips it as gone and writes nothing to it.
+    hold_in_job(&t, &money_table, gbp).await?;
+    // The next release renames it: the load skips it as gone, writes nothing to it and leaves the
+    // change waiting.
     let modules = atlas_path(&path, &money("Pound sterling", None))?;
     let report = executor
         .run(&modules, &[T1], &Options::default())
@@ -1077,6 +1068,7 @@ async fn a_record_being_deleted_reads_as_gone_to_a_shipped_load() -> Result {
         report,
         Loaded {
             skipped: 1,
+            waiting: 1,
             ..Loaded::default()
         }
     );
@@ -1085,7 +1077,8 @@ async fn a_record_being_deleted_reads_as_gone_to_a_shipped_load() -> Result {
         found.contains(&vec![Some(int(gbp)), Some(txt("Pound"))]),
         "{found:?}"
     );
-    // A new shipped record pointing at it: created, its reference left empty as for a deleted one.
+    // A new shipped record pointing at it: created, its reference left empty and its shipment of
+    // that reference unrecorded, so a later run sets it if the job lets the record go.
     let dir = path.path().join("atlas");
     write(
         &dir,
@@ -1106,6 +1099,7 @@ async fn a_record_being_deleted_reads_as_gone_to_a_shipped_load() -> Result {
         Loaded {
             created: 1,
             skipped: 1,
+            waiting: 2,
             ..Loaded::default()
         }
     );
@@ -1115,8 +1109,8 @@ async fn a_record_being_deleted_reads_as_gone_to_a_shipped_load() -> Result {
         found.contains(&vec![Some(txt("United Kingdom")), None]),
         "{found:?}"
     );
-    // The job lets it go: the next release applies its change, as the skipped one was never
-    // recorded as shipped.
+    // The job lets it go (refused): the next release applies its change, as the skipped one was
+    // never recorded as shipped, and sets the reference "uk" waited with.
     zn_sql::admin::Admin::connect(t.owner_url())
         .await?
         .script(&format!(
@@ -1132,7 +1126,7 @@ async fn a_record_being_deleted_reads_as_gone_to_a_shipped_load() -> Result {
     assert_eq!(
         report.tenants.first().map(|t| &t.data),
         Some(&Loaded {
-            updated: 1,
+            updated: 2,
             ..Loaded::default()
         })
     );
@@ -1141,6 +1135,149 @@ async fn a_record_being_deleted_reads_as_gone_to_a_shipped_load() -> Result {
         found.contains(&vec![Some(int(gbp)), Some(txt("Sterling"))]),
         "{found:?}"
     );
+    let found = rows(t.db(), T1, &countries, &["name", "currency"]).await?;
+    assert!(
+        found.contains(&vec![Some(txt("United Kingdom")), Some(int(gbp))]),
+        "{found:?}"
+    );
+    Ok(())
+}
+
+// ── A shipped reference to a record being deleted | docs/decisions.md 2.2 ──
+
+/// Puts record `id` of `table` into a live delete job of T1; returns the job's id.
+async fn hold_in_job(t: &zn_testkit::TestDb, table: &str, id: i64) -> Result<i64> {
+    let admin = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    admin
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{tenant}', false);
+             WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges)
+                          VALUES ({tenant}, '{table}', 'fencing', '\\x{zero}'::bytea)
+                          RETURNING id)
+             INSERT INTO zn_cascade_work (tenant_id, model, id, job)
+               SELECT {tenant}, '{table}', {id}, id FROM job;",
+            tenant = T1.0,
+            zero = "00".repeat(32),
+        ))
+        .await?;
+    let found = rows(t.db(), T1, "zn_cascade", &["id"]).await?;
+    match found.last().and_then(|r| r.first()) {
+        Some(Some(Value::Int(job))) => Ok(*job),
+        other => Err(format!("no job: {other:?}").into()),
+    }
+}
+
+/// The recorded shipment of country `key`'s field `stable` (its stable id), if any.
+async fn shipped_field(t: &zn_testkit::TestDb, key: &str, stable: &str) -> Result<Option<Json>> {
+    let tx = t.db().begin(T1).await?;
+    let loaded = zn_install::shipped::store::read(&tx).await?;
+    tx.rollback().await?;
+    Ok(loaded
+        .into_iter()
+        .find(|r| r.module == "atlas" && r.key == key)
+        .and_then(|r| r.shipped.get(stable).cloned()))
+}
+
+#[tokio::test]
+async fn shipped_ref_to_record_being_deleted_stays_unrecorded() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let outcome = executor
+        .run(
+            &atlas_path(&path, &money("Pound", None))?,
+            &[T1],
+            &Options::default(),
+        )
+        .await?;
+    let money_table = table(&outcome, "atlas:currency")?;
+    let countries = table(&outcome, "atlas:country")?;
+    let (gbp, usd) = (
+        currency(t.db(), &outcome, "gbp").await?,
+        currency(t.db(), &outcome, "usd").await?,
+    );
+    // Delete jobs hold `gbp` (refused later) and `usd` (deleted later).
+    let gbp_job = hold_in_job(&t, &money_table, gbp).await?;
+    let usd_job = hold_in_job(&t, &money_table, usd).await?;
+    // A new country names `gbp`; Belgium's currency moves to `usd`.
+    let dir = path.path().join("atlas");
+    let shipped_countries = json!([
+        {"key": "be", "values": {"name": "Belgium", "currency": {"$key": "atlas.usd"}}},
+        {"key": "us", "values": {"name": "United States", "currency": {"$key": "atlas.usd"}}},
+        {"key": "uk", "values": {"name": "United Kingdom", "currency": {"$key": "atlas.gbp"}}}]);
+    write(&dir, "data", "country", &shipped_countries)?;
+    let modules = path.load()?;
+    let report = executor.run(&modules, &[T1], &Options::default()).await?;
+    // "uk" is created with no currency and Belgium keeps `eur`; neither reference is recorded as
+    // shipped, and the tenant is not recorded as up to date.
+    assert_eq!(
+        report.tenants[0].data,
+        Loaded {
+            created: 1,
+            waiting: 2,
+            ..Loaded::default()
+        }
+    );
+    let eur = currency(t.db(), &outcome, "eur").await?;
+    let found = rows(t.db(), T1, &countries, &["name", "currency"]).await?;
+    assert!(
+        found.contains(&vec![Some(txt("United Kingdom")), None]),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&vec![Some(txt("Belgium")), Some(int(eur))]),
+        "{found:?}"
+    );
+    assert_eq!(shipped_field(&t, "uk", "2").await?, None);
+    assert_eq!(
+        shipped_field(&t, "be", "2").await?,
+        Some(json!({"$key": "atlas.eur"}))
+    );
+    // While the jobs live, the next run (nothing changed) moves the tenant again and waits again.
+    let again = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert_eq!((again.skipped, again.tenants.len()), (0, 1));
+    assert_eq!(again.tenants[0].data.waiting, 2);
+    // `gbp`'s job is refused (its rows go) and `usd`'s ends done (the record is gone).
+    zn_sql::admin::Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{tenant}', false);
+             DELETE FROM zn_cascade WHERE tenant_id = {tenant} AND id IN ({gbp_job}, {usd_job});
+             UPDATE {countries} SET currency = NULL WHERE tenant_id = {tenant} AND currency = {usd};
+             DELETE FROM {money_table} WHERE tenant_id = {tenant} AND id = {usd};",
+            tenant = T1.0
+        ))
+        .await?;
+    // The next run sets "uk" to `gbp` and records it; Belgium's reference names a record now gone,
+    // so the rule for an optional reference to a deleted record applies: it is emptied, and the
+    // shipment is recorded.
+    let report = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert_eq!(
+        report.tenants[0].data,
+        Loaded {
+            updated: 2,
+            ..Loaded::default()
+        }
+    );
+    let found = rows(t.db(), T1, &countries, &["name", "currency"]).await?;
+    assert!(
+        found.contains(&vec![Some(txt("United Kingdom")), Some(int(gbp))]),
+        "{found:?}"
+    );
+    assert!(
+        found.contains(&vec![Some(txt("Belgium")), None]),
+        "{found:?}"
+    );
+    assert_eq!(
+        shipped_field(&t, "uk", "2").await?,
+        Some(json!({"$key": "atlas.gbp"}))
+    );
+    assert_eq!(
+        shipped_field(&t, "be", "2").await?,
+        Some(json!({"$key": "atlas.usd"}))
+    );
+    // Now the tenant is up to date: a run with nothing changed skips it.
+    let last = executor.run(&modules, &[T1], &Options::default()).await?;
+    assert_eq!((last.skipped, last.tenants.len()), (1, 0));
     Ok(())
 }
 
