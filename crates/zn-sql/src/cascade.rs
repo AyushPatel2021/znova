@@ -371,5 +371,62 @@ pub fn free_targets(table: &Ident, ids: &[i64]) -> Result<Cond, IdentError> {
     Ok(Cond::Not(Box::new(frozen_targets(table, ids)?)))
 }
 
+// ── A create's own references, checked inside its insert ──
+
+/// The rows of an insert whose value in `column` (a reference to the model whose table is
+/// `target`) a delete job must not be deleting: the create's own defaults or computed values set
+/// it, so nobody read-checked it for the caller. Such a cell is written `CASE WHEN EXISTS (a work
+/// row for it) THEN 0 ELSE <value> END`: a record being deleted makes the insert fail its foreign
+/// key exactly as a missing one does (`23503`, no row numbered 0), in the same statement, so the
+/// caller cannot tell the two apart and a success sends nothing more (docs/decisions.md 2.2 "The
+/// answer").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsertGuard {
+    pub column: Ident,
+    pub target: Ident,
+    pub rows: Vec<bool>,
+}
+
+/// A column's guard, when it has one: the target table and the rows it guards.
+pub(crate) type GuardAt<'g> = Option<(&'g Ident, &'g [bool])>;
+
+/// Each insert column's guard: its target table and the rows it guards; `ZN-S317` for a guard of a
+/// column the insert does not write, of another number of rows, or twice.
+pub(crate) fn guard_rows<'g>(
+    columns: &[Ident],
+    rows: usize,
+    guards: &'g [InsertGuard],
+) -> Result<Vec<GuardAt<'g>>, crate::RenderError> {
+    let mut out: Vec<GuardAt<'g>> = vec![None; columns.len()];
+    for g in guards {
+        let Some(i) = columns.iter().position(|c| *c == g.column) else {
+            return Err(crate::RenderError::Guard(
+                "an insert guard of a column the insert does not write",
+            ));
+        };
+        if g.rows.len() != rows || out[i].is_some() {
+            return Err(crate::RenderError::Guard(
+                "an insert guard of another number of rows, or twice",
+            ));
+        }
+        out[i] = Some((&g.target, g.rows.as_slice()));
+    }
+    Ok(out)
+}
+
+/// The guarded cell `v` of a reference to `target`'s table (see [`InsertGuard`]).
+pub(crate) fn guarded_cell(w: &mut crate::render::writer::Writer, v: &Value, target: &Ident) {
+    w.push("CASE WHEN EXISTS (SELECT FROM ");
+    w.push("\"zn_cascade_work\" WHERE \"zn_cascade_work\".\"tenant_id\" = ");
+    w.push(crate::render::writer::TENANT);
+    w.push(" AND \"zn_cascade_work\".\"model\" = ");
+    w.value(&Value::Text(target.as_str().to_owned()));
+    w.push(" AND \"zn_cascade_work\".\"id\" = ");
+    w.value(v);
+    w.push(") THEN 0::int8 ELSE ");
+    w.value(v);
+    w.push(" END");
+}
+
 #[cfg(test)]
 mod tests;

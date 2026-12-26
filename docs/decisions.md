@@ -949,10 +949,13 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     references a request supplied (read-checked before the write) can be named: a reference a create's own
     function defaults or computed values set is checked in the same statement, and one being deleted reads as gone,
     `422 ZN-H411` as for a missing record, whether or not the caller can read it. Decided (lead, 2026-12-26): that
-    check moves into the create's own INSERT (`INSERT ... SELECT ... WHERE NOT EXISTS` a work row for such a
-    target, a form zn-sql adds), so a record being deleted fails the insert exactly as a missing one fails its
-    foreign key: the same code, body and statement count, so no timing gap (rule 19), and success paths send
-    nothing more. Until it lands, the scope check carries it and the refusal path sends one statement more. Success
+    check rides in the create's own INSERT, so a record being deleted fails the insert exactly as a missing one
+    fails its foreign key: the same code, body and statement count, so no timing gap (rule 19), and success paths
+    send nothing more. The form (`zn_sql::cascade::InsertGuard`): each such cell is written `CASE WHEN EXISTS (a
+    work row for it) THEN 0 ELSE <value> END`, so the row fails the same foreign key (`23503`, no record is
+    numbered 0) on the same path as a missing target, rather than `INSERT ... SELECT ... WHERE NOT EXISTS`, which
+    would insert fewer rows and need its own answer; it works in all three insert forms (plain, computed, numbered
+    `MERGE`). Success
     paths send what they sent (`roundtrips.rs` unchanged).
   - *Left for part 3:* the install wait (`ZN-M096`, reserved) lands with the job that starts deletes. Part 3
     starts no job until two more paths check computed references: the install executor's recompute pages and a

@@ -28,7 +28,10 @@
 //!   `audit_expire` as the test role `sales:auditor` (read and update orders, rule
 //!   `salesperson != $ctx user`); `purge_drafts` deletes its page (`purgePage`);
 //! - the compute function `picked`, the rounded sum of the amounts of a `picks` link to order lines,
-//!   for a test that adds that field (`tests/delete_walk.rs`).
+//!   for a test that adds that field (`tests/delete_walk.rs`);
+//! - the default functions `hiddenCustomer` (contact 4, which nobody reads) and `missingCustomer`
+//!   (999, no contact), for a test that makes one `sales:order.customer`'s default
+//!   (`tests/cascade.rs`).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -139,6 +142,12 @@ const __pickedF = __znRecords.frozenJson("{\"op\":\"round\",\"args\":[{\"op\":\"
 const __pickedS = __znRecords.frozenJson("[{\"k\":\"decimal\"},{\"picks\":{\"k\":\"ref_many\",\"s\":{\"amount\":{\"k\":\"decimal\"}}}}]");
 export function picked(batch) {
   return __znRecords.formula(__pickedF, "picked", __pickedS[0], __pickedS[1], batch, __znDecimal);
+}
+export function hiddenCustomer(batch, params) {
+  return __znRecords.defaults(() => 4, "customer", { k: "ref" }, batch, params);
+}
+export function missingCustomer(batch, params) {
+  return __znRecords.defaults(() => 999, "customer", { k: "ref" }, batch, params);
 }
 "#;
 

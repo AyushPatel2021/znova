@@ -213,3 +213,65 @@ fn the_states_start_walking_and_name_deleting() {
     assert_eq!(LIVE.len() + 2, STATES.len());
     assert!(!LIVE.contains(&"refused") && !LIVE.contains(&"done"));
 }
+
+fn guarded_insert(rows: usize) -> crate::query::Insert {
+    crate::query::Insert {
+        tenant: TenantId(3),
+        table: Ident::new("sales_order").unwrap(),
+        alias: Ident::new("sales_order").unwrap(),
+        columns: vec![Ident::new("customer").unwrap(), Ident::new("note").unwrap()],
+        computed: Vec::new(),
+        rows: (0..rows)
+            .map(|n| {
+                vec![
+                    Some(Value::Int(4 + i64::try_from(n).unwrap())),
+                    Some(Value::Text("x".into())),
+                ]
+            })
+            .collect(),
+        returning: vec![Ident::new("id").unwrap()],
+    }
+}
+
+fn guard(rows: Vec<bool>) -> InsertGuard {
+    InsertGuard {
+        column: Ident::new("customer").unwrap(),
+        target: Ident::new("contacts_contact").unwrap(),
+        rows,
+    }
+}
+
+#[test]
+fn a_guarded_reference_turns_into_a_missing_one_inside_the_insert() {
+    let cell = "CASE WHEN EXISTS (SELECT FROM \"zn_cascade_work\" WHERE \"zn_cascade_work\".\"tenant_id\" = $1::int8 AND \"zn_cascade_work\".\"model\" = $2::text AND \"zn_cascade_work\".\"id\" = $3::int8) THEN 0::int8 ELSE $4::int8 END";
+    // One row: the plain VALUES form.
+    let one = render::insert_with(&guarded_insert(1), &[], &[guard(vec![true])]).unwrap();
+    assert!(one.sql.contains(cell), "{}", one.sql);
+    assert_eq!(one.params[1], Some(Value::Text("contacts_contact".into())));
+    assert_eq!(one.params[2], Some(Value::Int(4)));
+    // Two rows, the second guarded only: the numbered form, one CASE.
+    let two = render::insert_with(&guarded_insert(2), &[], &[guard(vec![false, true])]).unwrap();
+    assert_eq!(
+        two.sql.matches("CASE WHEN EXISTS").count(),
+        1,
+        "{}",
+        two.sql
+    );
+    assert!(two.sql.starts_with("MERGE INTO"), "{}", two.sql);
+    // No guard: the insert as before.
+    assert_eq!(
+        render::insert_with(&guarded_insert(2), &[], &[]).unwrap(),
+        render::insert(&guarded_insert(2)).unwrap()
+    );
+    // A guard of an unwritten column, of another number of rows, or twice: ZN-S317.
+    let mut stray = guard(vec![true]);
+    stray.column = Ident::new("other").unwrap();
+    for bad in [
+        vec![stray],
+        vec![guard(vec![true, true])],
+        vec![guard(vec![true]), guard(vec![true])],
+    ] {
+        let e = render::insert_with(&guarded_insert(1), &[], &bad).unwrap_err();
+        assert_eq!(e.code(), "ZN-S317");
+    }
+}

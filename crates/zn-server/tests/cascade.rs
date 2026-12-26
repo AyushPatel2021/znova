@@ -9,7 +9,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::shop::{MIA, shop_patched};
+use common::shop::{ALICE, CURRENCY, MIA, shop_patched};
 use common::{ACME, MANAGER, OTHER, Result, Server, USER, err};
 use serde_json::{Value as Json, json};
 use zn_sql::query::TenantId;
@@ -402,6 +402,95 @@ fn a_jobs_edges_hold_exactly_32_bytes() -> Result {
             let written = s.owner(&insert("00".repeat(bytes))).await;
             assert_eq!(written.is_ok(), kept, "{bytes} bytes: {written:?}");
         }
+        Ok(())
+    })?
+}
+
+/// The shop with `sales:order.customer` defaulted by the test function `function` (its export added).
+async fn defaulted(function: &'static str) -> Result<Server> {
+    shop_patched(zn_sql::db::LOCK_CAP, &move |sales: &mut Json| {
+        sales["logic"]["exports"]
+            .as_array_mut()
+            .ok_or("no exports")?
+            .push(json!(function));
+        let exports = sales["logic"]["exports"]
+            .as_array_mut()
+            .ok_or("no exports")?;
+        exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        let order = sales["models"]
+            .as_array_mut()
+            .ok_or("no models")?
+            .iter_mut()
+            .find(|m| m["id"] == "sales:order")
+            .ok_or("no order")?;
+        let customer = order["fields"]
+            .as_array_mut()
+            .ok_or("no fields")?
+            .iter_mut()
+            .find(|f| f["name"] == "customer")
+            .ok_or("no customer")?;
+        customer["default_function"] = json!(function);
+        Ok(())
+    })
+    .await
+}
+
+/// An order created by Alice without a customer, so its default sets it.
+async fn order_by_default(s: &Server, number: &str) -> Result<(StatusCode, Json)> {
+    let values = json!({"values": {"number": number, "currency": CURRENCY}});
+    s.post(ACME, ALICE, "sales:order", "records", &values).await
+}
+
+#[test]
+fn a_default_pointing_at_a_record_being_deleted_answers_like_one_pointing_at_nothing() -> Result {
+    zn_sql::block_on(async {
+        let hidden = defaulted("hiddenCustomer").await?;
+        // Contact 4, which nobody reads: the default sets it while no job holds it.
+        let made = order_by_default(&hidden, "D1").await?;
+        assert_eq!(made.0, StatusCode::CREATED, "{made:?}");
+        freeze(&hidden, hidden.acme, "contacts_contact", &[4]).await?;
+        let missing = defaulted("missingCustomer").await?;
+        // Each refused once first, so both measure warm connections.
+        for s in [&hidden, &missing] {
+            assert_eq!(
+                order_by_default(s, "D2").await?.0,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        let (frozen, frozen_sent) = measure(order_by_default(&hidden, "D2")).await;
+        let frozen = frozen?;
+        let (gone, gone_sent) = measure(order_by_default(&missing, "D2")).await;
+        let gone = gone?;
+        assert_eq!(err(&gone).1, "ZN-H411", "{gone:?}");
+        let body = |v: &(StatusCode, Json)| -> Json {
+            let mut v = v.1.clone();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("request");
+            }
+            v
+        };
+        assert_eq!((frozen.0, body(&frozen)), (gone.0, body(&gone)));
+        assert_eq!(frozen_sent, gone_sent, "the same statements");
+        // Nothing written: D2 is not there.
+        let (_, found) = hidden
+            .post(
+                ACME,
+                MIA,
+                "sales:order",
+                "search",
+                &json!({"fields": ["number"]}),
+            )
+            .await?;
+        let numbers: Vec<&str> = found["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["number"].as_str())
+            .collect();
+        assert!(
+            numbers.contains(&"D1") && !numbers.contains(&"D2"),
+            "{found}"
+        );
         Ok(())
     })?
 }

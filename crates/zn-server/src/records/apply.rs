@@ -217,10 +217,6 @@ pub(crate) struct Writer<'a> {
     /// or changed by an update, a link added), checked together with its scopes: none may be one a
     /// delete job is deleting ([`Writer::check_scopes`], docs/decisions.md 2.2).
     targets: Mutex<Targets>,
-    /// The records a create's own defaults and computed values point at (never read-checked for
-    /// the caller): checked like [`Writer::targets`], but never named in an answer; one being
-    /// deleted reads as gone, `ZN-H411` as for a missing record.
-    derived: Mutex<Targets>,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -258,7 +254,6 @@ impl<'a> Writer<'a> {
             touched: BTreeSet::new(),
             meter,
             targets: Mutex::new(BTreeMap::new()),
-            derived: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -294,12 +289,14 @@ impl<'a> Writer<'a> {
         };
         prepare(&create, model, &mut rows).await.map_err(fault)?;
         let (numbered, due, fills) = self.numbering_rows(model, &drafts, &mut rows)?;
-        for (row, draft) in rows.iter().zip(&drafts) {
+        // Only the references the request supplied were read-checked: those are checked with the
+        // scopes and may be named; the ones the create's defaults or computes set are checked inside
+        // the insert ([`own_guards`]), failing as a missing record does.
+        for draft in &drafts {
             self.point_at_values(
                 model,
                 draft.values.iter().map(|(n, v)| (n.as_str(), v, None)),
             )?;
-            self.point_at_derived(model, row, draft);
         }
         let names: BTreeSet<&String> = rows.iter().flat_map(|r| r.values.keys()).collect();
         let mut columns = Vec::with_capacity(names.len() + 2);
@@ -335,6 +332,14 @@ impl<'a> Writer<'a> {
                     values: r.values.clone(),
                 }));
         }
+        let guards = own_guards(
+            self.state.registry(),
+            model,
+            &names,
+            &rows,
+            &drafts,
+            &columns,
+        );
         let insert = Insert {
             tenant: self.caller.tenant(),
             table: model.table.clone(),
@@ -347,7 +352,7 @@ impl<'a> Writer<'a> {
         let tx = self.tx;
         let held = self.meter.reserve(drafts.len());
         let inserted = self
-            .attached(tx.insert_filling(&insert, &fills))
+            .attached(tx.insert_guarded(&insert, &fills, &guards))
             .await?
             .map_err(|e| {
                 // Only a unique rule's index: another `23505` (a primary key, a link table) is
@@ -1026,12 +1031,7 @@ impl Writer<'_> {
     /// `ZN-H403`, `ZN-H444`, database errors.
     pub async fn check_scopes(&self, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
         let taken = self.take_targets();
-        let derived =
-            std::mem::take(&mut *self.derived.lock().unwrap_or_else(PoisonError::into_inner));
-        let targets = match (free_targets(&taken)?, free_targets(&derived)?) {
-            (Cond::True, other) | (other, Cond::True) => other,
-            (a, b) => Cond::And(vec![a, b]),
-        };
+        let targets = free_targets(&taken)?;
         if checks.is_empty() && targets != Cond::True {
             return Err(ApiError::internal(
                 "a write pointed at records but checked no scope",
@@ -1060,10 +1060,8 @@ impl Writer<'_> {
                 .await?;
             let inside = int(rows.first().and_then(|r| r.first()));
             if inside != i64::try_from(ids.len()).ok() {
-                if let Some(deleting) = self.being_deleted(model, &ids, Some(&taken)).await? {
-                    return Err(deleting);
-                }
-                return Err(self.derived_gone(model, &ids, &derived).await?);
+                let deleting = self.being_deleted(model, &ids, Some(&taken)).await?;
+                return Err(deleting.unwrap_or_else(out_of_scope));
             }
         }
         Ok(())
@@ -2193,70 +2191,46 @@ impl Writer<'_> {
         }
         self.being_deleted(model, &[id], None).await
     }
+}
 
-    /// Notes the references `row` (a create's row after its defaults and computed values) holds
-    /// that its `draft` did not supply, as derived targets ([`Writer::derived`]).
-    fn point_at_derived(&self, model: &Model, row: &NewRow, draft: &Draft<'_>) {
-        for (name, value) in &row.values {
-            let Some(Value::Int(id)) = value else {
-                continue;
-            };
-            if draft.values.contains_key(name) {
-                continue;
-            }
-            let Some(target) = model
-                .field(name)
-                .filter(|f| matches!(f.kind, FieldKind::Ref { .. }))
-                .and_then(|f| f.target)
-                .and_then(|t| self.state.registry().get(t))
-            else {
-                continue;
-            };
-            let mut derived = self.derived.lock().unwrap_or_else(PoisonError::into_inner);
-            derived.entry(target.table.clone()).or_default().insert(*id);
-        }
-    }
-
-    /// The answer of a scope check that fell short with nothing named: `422 ZN-H411` when a record
-    /// the write's own defaults or computed values point at is being deleted (it reads as gone, the
-    /// answer of a missing one, whether or not the caller can read it), else `403 ZN-H403`. One
-    /// statement when there are such references, on this path only.
-    async fn derived_gone(
-        &self,
-        model: &Model,
-        ids: &[i64],
-        derived: &Targets,
-    ) -> Result<ApiError, ApiError> {
-        if derived.is_empty() {
-            return Ok(out_of_scope());
-        }
-        let mut frozen = Vec::with_capacity(derived.len());
-        for (table, ids) in derived {
-            let ids: Vec<i64> = ids.iter().copied().collect();
-            frozen.push(zn_sql::cascade::frozen_targets(table, &ids).map_err(|e| name_error(&e))?);
-        }
-        let found = self
-            .tx
-            .select(&Select {
-                tenant: self.caller.tenant(),
-                from: root(model)?,
-                columns: vec![sys("id")?],
-                filter: Cond::And(vec![id_in(sys("id")?, ids), Cond::Or(frozen)]),
-                order: vec![],
-                limit: Some(1),
-                offset: None,
+/// The insert guards of a create's rows (`rows`, from `drafts`, writing `names` as `columns`): each
+/// reference column a create's own defaults or computed values set in some row, guarded on those
+/// rows ([`zn_sql::cascade::InsertGuard`]). A value the draft supplied is checked with the scopes.
+fn own_guards(
+    registry: &Registry,
+    model: &Model,
+    names: &BTreeSet<&String>,
+    rows: &[NewRow],
+    drafts: &[Draft<'_>],
+    columns: &[Ident],
+) -> Vec<zn_sql::cascade::InsertGuard> {
+    let mut guards = Vec::new();
+    for (name, column) in names.iter().zip(columns) {
+        let Some(target) = model
+            .field(name)
+            .filter(|f| matches!(f.kind, FieldKind::Ref { .. }))
+            .and_then(|f| f.target)
+            .and_then(|t| registry.get(t))
+        else {
+            continue;
+        };
+        let own: Vec<bool> = rows
+            .iter()
+            .zip(drafts)
+            .map(|(row, draft)| {
+                !draft.values.contains_key(*name)
+                    && matches!(row.values.get(*name), Some(Some(Value::Int(_))))
             })
-            .await?;
-        Ok(if found.is_empty() {
-            out_of_scope()
-        } else {
-            ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                code::NO_REFERENCE,
-                "a referenced record is not found",
-            )
-        })
+            .collect();
+        if own.contains(&true) {
+            guards.push(zn_sql::cascade::InsertGuard {
+                column: column.clone(),
+                target: target.table.clone(),
+                rows: own,
+            });
+        }
     }
+    guards
 }
 
 /// The records a write newly points at, by the table of their model.
