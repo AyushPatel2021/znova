@@ -520,7 +520,8 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
   } finally {
     for (const reported of reports.values()) removeCopy(reported.copy);
     // The view parser's worker, if a view started one, ends with the build: an in-process caller keeps no thread.
-    await closeViewParser();
+    // A failed close never hides the build's own error.
+    await closeViewParser().catch(() => false);
   }
 }
 

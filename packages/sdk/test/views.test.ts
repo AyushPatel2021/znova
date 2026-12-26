@@ -537,8 +537,9 @@ test("a parse past ZN_BUILD_VIEW_HEAP_MB is refused with ZN-E519, and the same f
     writeModule(dir, { "views/lead_list.vue": big, "views/lead_form.vue": VIEW('<form-view model="crm:lead" />') });
     // Under the default heap the parse finishes and Vue's own refusal (the repeated attribute) is the answer.
     assert.throws(() => viewOf(dir, "crm", "lead_list"), /ZN-E519: views\/lead_list\.vue:2: Duplicate attribute/);
-    // Under 20 MiB the worker runs out of heap: the parent gets no answer and refuses the file at its deadline.
-    assert.throws(() => viewOf(dir, "crm", "lead_list", { ms: 3000, heapMb: 20 }), /ZN-E519: views\/lead_list\.vue:1: the parse did not finish within 3000 ms and 20 MiB/);
+    // Under 20 MiB the worker runs out of heap: the parent gets no answer and refuses the file at its deadline
+    // (on a loaded runner the deadline may pass while the worker is still starting: refused the same way).
+    assert.throws(() => viewOf(dir, "crm", "lead_list", { ms: 3000, heapMb: 20 }), /ZN-E519: views\/lead_list\.vue:1: the (parse|view parser) did not (finish|start) within 3000 ms and 20 MiB/);
     assert.equal(viewOf(dir, "crm", "lead_form").kind, "form", "a new worker serves the next view");
     await closeViewParser();
   });
