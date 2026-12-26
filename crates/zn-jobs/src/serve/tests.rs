@@ -5,6 +5,7 @@ use zn_sql::query::TenantId;
 
 use super::{Barren, emptied, forget, mark, next_skip, passed, skipped, span};
 use super::{DuePage, DueTenant, Resume, Served, advance, advance_half};
+use super::{Next, Relist, RelistBudget, relist};
 use crate::worker::Admit;
 
 fn t(id: i64) -> TenantId {
@@ -287,18 +288,22 @@ fn ended_skips_are_walked_at_most_once_a_poll() {
     let mut skips = Barren::default();
     let now = Instant::now();
     // The first walk runs at once.
-    forget(&mut skips, now, POLL, MAX);
+    assert_eq!(forget(&mut skips, now, POLL, MAX), Some(0));
     assert_eq!(skips.forgot, Some(now));
     mark(&mut skips, &due(10), true, now, POLL, MAX);
     let gone = now + POLL + MAX;
     // Past its end and the longest skip, but within a poll of the last walk: no walk, kept. (Far
     // more than a poll after `now` here, so set the last walk just before.)
     skips.forgot = gone.checked_sub(Duration::from_millis(1));
-    forget(&mut skips, gone, POLL, MAX);
+    assert_eq!(
+        forget(&mut skips, gone, POLL, MAX),
+        None,
+        "no walk, no count"
+    );
     assert_eq!(length(&skips), Some(POLL));
     // A poll after the last walk: walked, dropped.
     let next = gone + POLL;
-    forget(&mut skips, next, POLL, MAX);
+    assert_eq!(forget(&mut skips, next, POLL, MAX), Some(0));
     assert!(skips.skips.is_empty());
     assert_eq!(skips.forgot, Some(next));
 }
@@ -548,4 +553,225 @@ fn a_whole_ready_half_reads_only_the_lease_halfs_range() {
         counts(&skips),
         [(1, 10), (2, 10), (3, 10), (4, 0), (5, 0), (6, 10), (7, 10)]
     );
+}
+
+#[test]
+fn the_walk_counts_the_skips_not_yet_ended() {
+    let mut skips = Barren::default();
+    let now = Instant::now();
+    // Tenant 1 skipped from now (one poll), tenant 2 skipped long ago: ended, kept until `MAX`.
+    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    skips.skips.insert(
+        2,
+        super::Skip {
+            until: now,
+            length: POLL,
+            ready: 1,
+            admit: Admit::All,
+        },
+    );
+    assert_eq!(forget(&mut skips, now, POLL, MAX), Some(1));
+    assert_eq!(
+        skips.skips.len(),
+        2,
+        "an ended skip stays until MAX past its end"
+    );
+}
+
+// ── a page of skipped tenants lists again at once (#733) ──
+
+const PAGE_POLL: Duration = Duration::from_secs(1);
+
+/// A listing of the job halves from `before` to `answer` (the same for both halves).
+fn listing(skips_only: bool, full: bool, before: Option<i64>, answer: Option<i64>) -> Relist {
+    Relist {
+        skips_only,
+        full,
+        before: [before.map(t); 2],
+        answer: [answer.map(t); 2],
+    }
+}
+
+/// The decisions for listings in a row at `now`, the cap `max`.
+fn decide(budget: &mut RelistBudget, now: Instant, max: u32, listings: &[Relist]) -> Vec<Next> {
+    listings
+        .iter()
+        .map(|r| relist(budget, Some(r), now, PAGE_POLL, max))
+        .collect()
+}
+
+#[test]
+fn a_full_page_of_skips_lists_again_and_nothing_else_does() {
+    let now = Instant::now();
+    let mut budget = RelistBudget::default();
+    assert_eq!(
+        decide(
+            &mut budget,
+            now,
+            10,
+            &[listing(true, true, None, Some(100))]
+        ),
+        [Next::Relist]
+    );
+    // A visit, a tenant at its share, a due schedule or a full break: not all skips. An empty
+    // page is never all skips either (`Relist::of`).
+    for r in [
+        listing(false, true, Some(100), Some(200)),
+        listing(true, false, Some(100), Some(150)),
+    ] {
+        let mut budget = RelistBudget::default();
+        assert_eq!(decide(&mut budget, now, 10, &[r]), [Next::Wait], "{r:?}");
+    }
+    assert_eq!(
+        relist(&mut RelistBudget::default(), None, now, PAGE_POLL, 10),
+        Next::Wait,
+        "nothing listed: an error, a timeout or no free slot"
+    );
+}
+
+#[test]
+fn a_page_short_of_the_page_size_never_lists_again() {
+    let page = DuePage {
+        tenants: (1..=99)
+            .map(|i| DueTenant {
+                tenant: t(i),
+                admit: Admit::All,
+                ready: 1,
+                schedules: 0,
+            })
+            .collect(),
+        resume: Resume::default(),
+    };
+    let short = Relist::of(Resume::default(), &page, true, 100);
+    assert!(!short.full);
+    assert!(Relist::of(Resume::default(), &page, true, 99).full);
+    // Schedule-only tenants are not job tenants.
+    let mut only = page.clone();
+    for d in &mut only.tenants {
+        d.ready = 0;
+        d.schedules = 1;
+    }
+    assert!(!Relist::of(Resume::default(), &only, true, 99).full);
+    let mut budget = RelistBudget::default();
+    assert_eq!(
+        decide(&mut budget, Instant::now(), 10, &[short]),
+        [Next::Wait]
+    );
+}
+
+#[test]
+fn the_series_stops_once_both_halves_walked_round() {
+    let now = Instant::now();
+    // From the first tenant (`None`): 1..100, 100..200, then a wrap to 50.
+    let mut budget = RelistBudget::default();
+    let got = decide(
+        &mut budget,
+        now,
+        100,
+        &[
+            listing(true, true, None, Some(100)),
+            listing(true, true, Some(100), Some(200)),
+            listing(true, true, Some(200), Some(50)),
+        ],
+    );
+    assert_eq!(got, [Next::Relist, Next::Relist, Next::Wait]);
+    // From marker 150: 150..250, then 250..160 passes 150 again.
+    let mut budget = RelistBudget::default();
+    let got = decide(
+        &mut budget,
+        now,
+        100,
+        &[
+            listing(true, true, Some(150), Some(250)),
+            listing(true, true, Some(250), Some(160)),
+        ],
+    );
+    assert_eq!(got, [Next::Relist, Next::Wait]);
+    // A wrap inside one listing (from 150 round to 140), caught by the next one: at most one
+    // listing past a full wrap.
+    let mut budget = RelistBudget::default();
+    let got = decide(
+        &mut budget,
+        now,
+        100,
+        &[
+            listing(true, true, Some(150), Some(140)),
+            listing(true, true, Some(140), Some(240)),
+        ],
+    );
+    assert_eq!(got, [Next::Relist, Next::Wait]);
+    // A `None` answer walked every id.
+    let mut budget = RelistBudget::default();
+    let got = decide(
+        &mut budget,
+        now,
+        100,
+        &[
+            listing(true, true, Some(10), Some(110)),
+            listing(true, true, Some(110), None),
+        ],
+    );
+    assert_eq!(got, [Next::Relist, Next::Wait]);
+}
+
+#[test]
+fn one_half_not_yet_round_keeps_the_series_going() {
+    let now = Instant::now();
+    let mut budget = RelistBudget::default();
+    // The lease half has no row (`None`, wrapped from the second listing); the ready half walks on.
+    let half = |before: i64, answer: i64| Relist {
+        skips_only: true,
+        full: true,
+        before: [Some(t(before)), None],
+        answer: [Some(t(answer)), None],
+    };
+    let got = decide(
+        &mut budget,
+        now,
+        100,
+        &[half(0, 100), half(100, 200), half(200, 300), half(300, 5)],
+    );
+    assert_eq!(got, [Next::Relist, Next::Relist, Next::Relist, Next::Wait]);
+}
+
+#[test]
+fn the_budget_refills_a_poll_after_its_last_refill_only() {
+    let now = Instant::now();
+    let mut budget = RelistBudget::default();
+    let walk = |i: i64| listing(true, true, Some(i * 100), Some((i + 1) * 100));
+    assert_eq!(
+        decide(&mut budget, now, 2, &[walk(0), walk(1), walk(2)]),
+        [Next::Relist, Next::Relist, Next::Capped]
+    );
+    // Calls within the poll (job ends, wakes) never refill it.
+    let soon = now + Duration::from_millis(999);
+    assert_eq!(decide(&mut budget, soon, 2, &[walk(3)]), [Next::Capped]);
+    // A poll after the refill: a new budget and a new series.
+    let later = now + PAGE_POLL;
+    assert_eq!(
+        decide(&mut budget, later, 2, &[walk(4), walk(5), walk(6)]),
+        [Next::Relist, Next::Relist, Next::Capped]
+    );
+    assert_eq!(budget.refilled, Some(later));
+    assert_eq!(budget.start, [Some(t(400)); 2]);
+}
+
+#[test]
+fn the_cap_is_checked_at_zero_one_and_ten() {
+    let now = Instant::now();
+    let walk = |i: i64| listing(true, true, Some(i * 100), Some((i + 1) * 100));
+    let run = |max: u32| {
+        let mut budget = RelistBudget::default();
+        let all: Vec<Relist> = (0..12).map(walk).collect();
+        decide(&mut budget, now, max, &all)
+    };
+    assert!(
+        run(0).iter().all(|&n| n == Next::Wait),
+        "0: off, never capped"
+    );
+    let one = run(1);
+    assert_eq!(one[..2], [Next::Relist, Next::Capped]);
+    let ten = run(10);
+    assert!(ten[..10].iter().all(|&n| n == Next::Relist), "{ten:?}");
+    assert_eq!(ten[10..], [Next::Capped, Next::Capped]);
 }

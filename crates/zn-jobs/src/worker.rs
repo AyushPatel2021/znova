@@ -101,6 +101,10 @@ pub struct Config {
     /// one poll after the first such visit, doubled on each next one up to this (#718); below the
     /// poll, one poll each time.
     pub barren_max: Duration,
+    /// Extra due listings per poll after a page of skipped tenants (`ZN_JOBS_RELIST_MAX`,
+    /// [`RELIST_MAX`] by default, 0 to [`MAX_RELIST`], `ZN-J721`; 0: none): a full page whose every
+    /// tenant was skipped lists again at once, up to one wrap of the walk (#733).
+    pub relist_max: u32,
 }
 
 impl Default for Config {
@@ -123,6 +127,7 @@ impl Default for Config {
             sweep: crate::SweepConfig::default(),
             unhandled_grace: UNHANDLED_GRACE,
             barren_max: BARREN_SKIP,
+            relist_max: RELIST_MAX,
         }
     }
 }
@@ -1264,8 +1269,8 @@ pub const MAX_UNHANDLED_GRACE: Duration = Duration::from_hours(720);
 /// `ZN-J721` unless the due page is 1 to `zn_sql::across::MAX_DUE_LIMIT` tenants, the visit bound
 /// 1 ms to [`MAX_VISIT`] (five minutes, the default lease: a bound above it no longer bounds a visit
 /// in any useful sense), the burial page 1 to `zn_sql::queue::BURY_MAX` jobs, the unhandled grace 1
-/// to 720 hours, the longest barren skip 1 ms to [`MAX_BARREN_SKIP`] and the sweep's settings in
-/// their ranges (`crate::sweep::check_sweep`).
+/// to 720 hours, the longest barren skip 1 ms to [`MAX_BARREN_SKIP`], the relist cap 0 to
+/// [`MAX_RELIST`] and the sweep's settings in their ranges (`crate::sweep::check_sweep`).
 ///
 /// # Errors
 /// `ZN-J721` naming the setting, its value and its range.
@@ -1321,6 +1326,15 @@ pub(crate) fn check_poll(config: &Config) -> Result<(), JobsError> {
             value: barren,
             min: 1,
             max: max_barren,
+        });
+    }
+    let (relist, max_relist) = (u64::from(config.relist_max), u64::from(MAX_RELIST));
+    if relist > max_relist {
+        return Err(JobsError::Poll {
+            setting: "ZN_JOBS_RELIST_MAX",
+            value: relist,
+            min: 0,
+            max: max_relist,
         });
     }
     crate::sweep::check_sweep(&config.sweep)
@@ -1783,5 +1797,39 @@ mod barren_tests {
                 "{ms}: {refused:?}"
             );
         }
+    }
+}
+
+// ── a page of skipped tenants lists again at once | relist (#733) ──
+
+/// Extra due listings per poll after a page of skipped tenants, by default (`ZN_JOBS_RELIST_MAX`):
+/// with the default page of 100, the first listing and 10 more walk 1,100 skipped tenants a poll.
+pub const RELIST_MAX: u32 = 10;
+/// The most extra due listings per poll (`ZN_JOBS_RELIST_MAX`).
+pub const MAX_RELIST: u32 = 1_000;
+
+#[cfg(test)]
+mod relist_tests {
+    use super::{Config, MAX_RELIST, RELIST_MAX, check_poll};
+
+    #[test]
+    fn the_relist_cap_is_checked_at_its_limits() {
+        let with = |n: u32| {
+            check_poll(&Config {
+                relist_max: n,
+                ..Config::default()
+            })
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(Config::default().relist_max, RELIST_MAX);
+        assert_eq!((RELIST_MAX, MAX_RELIST), (10, 1_000));
+        assert_eq!((with(0), with(MAX_RELIST)), (Ok(()), Ok(())));
+        let refused = with(MAX_RELIST + 1);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.starts_with("ZN-J721: ZN_JOBS_RELIST_MAX ") && e.contains("1000")),
+            "{refused:?}"
+        );
     }
 }
