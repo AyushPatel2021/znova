@@ -20,12 +20,11 @@ import process from "node:process";
 
 import { disabledNames } from "./disabled.ts";
 import { BLANK, CODES, type Code, DefinitionError, isViewName, MODEL_ID, SNAKE } from "./errors.ts";
-import type { GroupTermJson, ManifestJson, ViewJson } from "./manifest.ts";
+import type { GroupTermJson, ManifestJson, ViewJson, ViewPatchJson } from "./manifest.ts";
 import { boundedText } from "./template-files.ts";
-import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS } from "./view-limits.ts";
+import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEW_PATCHES, MAX_VIEWS } from "./view-limits.ts";
 import { type ViewElement, type ViewNode, parseView, type ViewParseCaps, ViewParseError } from "./view-parse.ts";
 import { patchOf } from "./view-patch.ts";
-import { type ManifestWithViews, MAX_VIEW_PATCHES, PIPELINE_WRITES, type ViewPatchJson, type ViewWithTemplate } from "./view-standin.ts";
 import { treeOf, type TreeScope } from "./view-tree.ts";
 import { type Env, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "./settings.ts";
 
@@ -101,7 +100,7 @@ export function viewFolder(dir: string): string[] {
  * `caps` (default {@link viewCaps}) and checked (codes in the header). A patch file is refused here: read it
  * with {@link viewFileOf}.
  */
-export function viewOf(dir: string, module: string, name: string, caps: ViewParseCaps = viewCaps()): ViewWithTemplate {
+export function viewOf(dir: string, module: string, name: string, caps: ViewParseCaps = viewCaps()): ViewJson {
   const read = viewFileOf(dir, module, name, caps);
   if ("ops" in read) throw new Error(`views/${name}.vue is a view patch, not a view`);
   return read;
@@ -150,15 +149,15 @@ export function groupBy(value: string, at: string): GroupTermJson[] {
 }
 
 /**
- * `manifest` with `views`: one entry per `views/<name>.vue` of the real folder `dir` that `module.disabled`
- * leaves on, sorted by id, after `patches` and before `logic`, and no key at all when there is none, so a
- * module without views writes a byte-identical manifest. Whatever the sandbox put in its place is dropped.
+ * `manifest` with `views` and `view_patches`: one entry per `views/<name>.vue` of the real folder `dir` that
+ * `module.disabled` leaves on, a view or a patch by its root, each list sorted by id, after `patches` and before
+ * `logic`, and no key at all for an empty list, so a module without views writes a byte-identical manifest. Whatever the sandbox put in its place is dropped.
  * Each file is parsed within `caps` (default {@link viewCaps}).
  */
-export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCaps = viewCaps(), writes: boolean = PIPELINE_WRITES): ManifestJson {
+export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCaps = viewCaps()): ManifestJson {
   const module = manifest.module.name;
   const off = disabledNames(manifest.module.disabled ?? [], "views");
-  const views: ViewWithTemplate[] = [];
+  const views: ViewJson[] = [];
   const patches: ViewPatchJson[] = [];
   for (const name of viewFolder(dir).filter((n) => !off.has(n))) {
     const read = viewFileOf(dir, module, name, caps);
@@ -176,27 +175,15 @@ export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCa
   const byId = (a: { readonly id: string }, b: { readonly id: string }): number => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   views.sort(byId);
   patches.sort(byId);
-  if (!writes) {
-    // STAND-IN: gone with PIPELINE_WRITES when the views contract (#710 PR 1) lands.
-    const [patch] = patches;
-    if (patch !== undefined) refuse(`views/${patch.id.slice(module.length + 1)}.vue:${patch.line}: a view patch is not written until the manifest reader takes it`, "keep the view patch out of views/ for now", CODES.notYet);
-    for (const [i, v] of views.entries()) {
-      const { template: _template, ...head } = v;
-      views[i] = head;
-    }
-  }
-  const { views: _views, logic, ...head } = manifest as ManifestWithViews;
-  const { view_patches: _patches, ...rest } = head;
-  const out: ManifestWithViews = { ...rest, ...(views.length > 0 ? { views } : {}), ...(patches.length > 0 ? { view_patches: patches } : {}), ...(logic === undefined ? {} : { logic }) };
-  // STAND-IN cast, gone with view-standin.ts when the views contract (#710 PR 1) types the keys in manifest.ts.
-  return out as ManifestJson;
+  const { views: _views, view_patches: _patches, logic, ...rest } = manifest;
+  return { ...rest, ...(views.length > 0 ? { views } : {}), ...(patches.length > 0 ? { view_patches: patches } : {}), ...(logic === undefined ? {} : { logic }) };
 }
 
 /**
  * The manifest entry of `views/<name>.vue` of module `module` in the folder `dir`, a view or a view patch by its
  * root: read, parsed within `caps` (default {@link viewCaps}) and checked (codes in the header).
  */
-export function viewFileOf(dir: string, module: string, name: string, caps: ViewParseCaps = viewCaps()): ViewWithTemplate | ViewPatchJson {
+export function viewFileOf(dir: string, module: string, name: string, caps: ViewParseCaps = viewCaps()): ViewJson | ViewPatchJson {
   const file = `views/${name}.vue`;
   const text = boundedText(dir, file, MAX_VIEW_BYTES, CODES.view, "split it: move the large script and style into the view's .ts and .css files");
   let nodes: readonly ViewNode[];

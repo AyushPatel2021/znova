@@ -10,14 +10,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
-import type { ManifestJson, ViewJson } from "../src/manifest.ts";
+import type { ManifestJson, ViewJson, ViewNodeJson } from "../src/manifest.ts";
 import { toolsHash, viewParserClosure } from "../src/stamp.ts";
 import { VIEW_HEAP_MB, VIEW_MS } from "../src/settings.ts";
 import { groupBy, viewCaps, viewFolder, viewOf, withViews } from "../src/view-files.ts";
 import { closeViewParser, VIEW_START_MS, ViewParseError, viewParsersEnding } from "../src/view-parse.ts";
-import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS } from "../src/view-limits.ts";
-// STAND-IN import, from view-limits.ts and manifest.ts when the views contract (#710 PR 1) lands.
-import { type ManifestWithViews, MAX_VIEW_PATCHES } from "../src/view-standin.ts";
+import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEW_PATCHES, MAX_VIEWS } from "../src/view-limits.ts";
 import { build, MODULE_TS, readJson, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 /** A view file whose template holds `root` (one line unless it has line breaks). */
@@ -305,11 +303,11 @@ test("a module of MAX_VIEWS views passes and one more view is refused, whatever 
     for (let i = 0; i < MAX_VIEWS; i += 1) files[`views/v${String(i).padStart(3, "0")}.vue`] = VIEW('<list-view model="crm:lead" />');
     files["views/p_one.vue"] = VIEW('<patch view="crm:v000"><remove target="name" /></patch>');
     writeModule(dir, files);
-    const out = withViews(dir, HEAD, undefined, true) as ManifestWithViews;
+    const out = withViews(dir, HEAD);
     assert.equal(out.views?.length, MAX_VIEWS);
     assert.equal(out.view_patches?.length, 1, "a patch is not counted as a view");
     writeFileSync(join(dir, "views/v512.vue"), VIEW('<list-view model="crm:lead" />'));
-    assert.throws(() => withViews(dir, HEAD, undefined, true), /ZN-E519: views\/ holds 513 views, more than 512/);
+    assert.throws(() => withViews(dir, HEAD), /ZN-E519: views\/ holds 513 views, more than 512/);
   });
 });
 
@@ -369,16 +367,16 @@ const HEAD: ManifestJson = {
 
 test("withViews writes the views sorted by id between patches and logic, and nothing without views", async () => {
   await withScratch(async (dir) => {
-    assert.equal(JSON.stringify(withViews(dir, HEAD, undefined, true)), JSON.stringify(HEAD), "a module without views writes the same bytes");
+    assert.equal(JSON.stringify(withViews(dir, HEAD)), JSON.stringify(HEAD), "a module without views writes the same bytes");
     mkdirSync(join(dir, "views"));
-    assert.equal(JSON.stringify(withViews(dir, HEAD, undefined, true)), JSON.stringify(HEAD), "an empty views/ too");
+    assert.equal(JSON.stringify(withViews(dir, HEAD)), JSON.stringify(HEAD), "an empty views/ too");
     writeModule(dir, {
       "views/lead_list.vue": VIEW('<list-view model="crm:lead" />'),
       "views/lead_board.vue": VIEW('<board-view model="crm:lead" group-by="state" />'),
       "views/a_form.vue": VIEW('<form-view model="crm:a" />'),
     });
     const sandboxSaid = { ...HEAD, views: [{ id: "crm:fake", kind: "list", model: "crm:lead" }] } as ManifestJson;
-    const out = withViews(dir, sandboxSaid, undefined, true);
+    const out = withViews(dir, sandboxSaid);
     assert.deepEqual(Object.keys(out), ["format", "module", "patches", "views", "logic"]);
     assert.deepEqual(out.views, [
       { id: "crm:a_form", kind: "form", model: "crm:a" },
@@ -386,15 +384,15 @@ test("withViews writes the views sorted by id between patches and logic, and not
       { id: "crm:lead_list", kind: "list", model: "crm:lead" },
     ]);
     const { logic: _logic, ...noLogic } = HEAD;
-    assert.deepEqual(Object.keys(withViews(dir, noLogic, undefined, true)), ["format", "module", "patches", "views"]);
-    const off = withViews(dir, { ...HEAD, module: { ...HEAD.module, disabled: ["views/lead_board.vue"] } }, undefined, true);
+    assert.deepEqual(Object.keys(withViews(dir, noLogic)), ["format", "module", "patches", "views"]);
+    const off = withViews(dir, { ...HEAD, module: { ...HEAD.module, disabled: ["views/lead_board.vue"] } });
     assert.deepEqual(
       off.views?.map((v) => v.id),
       ["crm:a_form", "crm:lead_list"],
       "a disabled view is neither parsed nor written",
     );
     writeFileSync(join(dir, "views/lead_board.vue"), "<template>broken");
-    assert.equal(withViews(dir, { ...HEAD, module: { ...HEAD.module, disabled: ["views/lead_board.vue"] } }, undefined, true).views?.length, 2, "a disabled view is never parsed");
+    assert.equal(withViews(dir, { ...HEAD, module: { ...HEAD.module, disabled: ["views/lead_board.vue"] } }).views?.length, 2, "a disabled view is never parsed");
   });
 });
 
@@ -424,16 +422,36 @@ test("a build writes the views, leaves a disabled one out and refuses a disabled
   });
 });
 
-test("the sales example holds the traced views (decisions 4.2 part 11.6)", () => {
+test("the sales example holds the traced views (decisions 4.2 part 11.6, 4.4 part 10) and sales_invoicing its patch", () => {
   const manifest = readJson(join(SPEC, "examples/sales/dist/manifest.json")) as ManifestJson;
-  assert.deepEqual(manifest.views, [
+  // Each root's declaration, the template aside (below), its last key.
+  assert.deepEqual(manifest.views?.map(({ template: _template, ...head }) => head), [
     { id: "sales:order_board", kind: "board", model: "sales:order", label: "Pipeline", group_by: ["state", "salesperson"], page: 10, lanes: 5 },
     { id: "sales:order_calendar", kind: "calendar", model: "sales:order", start: "quoted_on" },
     { id: "sales:order_form", kind: "form", model: "sales:order" },
     { id: "sales:order_list", kind: "list", model: "sales:order" },
   ]);
+  for (const view of manifest.views ?? []) assert.equal(Object.keys(view).at(-1), "template", view.id);
+  // The base view of the traces: group main holds customer and quoted_on, then tabs, tab details, lines.
+  const shape = (nodes: readonly ViewNodeJson[] | undefined): unknown => nodes?.map((n) => ("tag" in n ? [n.tag, n.attributes?.["id"] ?? n.attributes?.["name"] ?? "", shape(n.children) ?? []] : n));
+  assert.deepEqual(shape(manifest.views?.find((v) => v.id === "sales:order_form")?.template), [
+    ["group", "main", [["field", "customer", []], ["field", "quoted_on", []]]],
+    ["tabs", "", [["tab", "details", [["field", "lines", []]]]]],
+  ]);
   const keys = Object.keys(manifest);
   assert.equal(keys.indexOf("views"), keys.indexOf("logic") - 1, "views just before logic");
+  const bridge = readJson(join(SPEC, "examples/sales_invoicing/dist/manifest.json")) as ManifestJson;
+  assert.deepEqual(bridge.view_patches, [
+    {
+      id: "sales_invoicing:order_form_invoicing",
+      view: "sales:order_form",
+      line: 2,
+      ops: [
+        { op: "add", target: "lines", place: "below", content: [{ tag: "field", line: 4, attributes: { name: "invoices" } }], line: 3 },
+        { op: "set", target: "quoted_on", attributes: { readonly: "" }, line: 6 },
+      ],
+    },
+  ]);
 });
 
 // ── The tool hash ──

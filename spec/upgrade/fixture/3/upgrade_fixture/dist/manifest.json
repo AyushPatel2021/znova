@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "upgrade_fixture",
-    "version": "0.3.3",
+    "version": "0.3.4",
     "framework": "^0.1",
     "label": "Upgrade gate fixture",
     "summary": "Seeds the framework's job, hold and sequence counter tables for the upgrade gate"
@@ -219,6 +219,22 @@
       "model": "upgrade_fixture:entry",
       "group_by": [
         "kind"
+      ],
+      "template": [
+        {
+          "tag": "field",
+          "line": 3,
+          "attributes": {
+            "name": "number"
+          }
+        },
+        {
+          "tag": "field",
+          "line": 4,
+          "attributes": {
+            "name": "kind"
+          }
+        }
       ]
     }
   ],

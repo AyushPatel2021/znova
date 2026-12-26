@@ -555,7 +555,8 @@ znova/
                                   zn-template in template-limits.ts), the views zn-build reads into the
                                   manifest (view-files.ts: the folder, the blocks, the root, the group-by
                                   grammar, `withViews`; each view's template tree and its element policy,
-                                  grammars, static URLs and explicit ids in view-tree.ts, the view patches
+                                  grammars, static URLs and explicit ids in view-tree.ts, the policy
+                                  read from view-policy.json in view-policy.ts, the view patches
                                   written into `view_patches` in view-patch.ts, decisions 4.4;
                                   parsed by Vue's template parser in view-parse.ts,
                                   the only importer of Vue, in the build's parent only, inside a worker

@@ -9,8 +9,7 @@ import { test } from "node:test";
 
 import { viewFileOf, viewOf } from "../src/view-files.ts";
 import { appUrl, grammar } from "../src/view-tree.ts";
-// STAND-IN import, from view-policy.json when the views contract (#710 PR 1) lands.
-import { POLICY } from "../src/view-standin.ts";
+import { POLICY } from "../src/view-policy.ts";
 import { SPEC, withScratch, writeModule } from "./helpers.ts";
 
 /** A view file whose root holds `child` on line 3. */
@@ -280,7 +279,7 @@ test("the shared URL cases: a view's static link is accepted exactly when its ap
   assert.deepEqual(wrong, []);
 });
 
-test("the shared grammar cases: each name grammar of the policy accepts and refuses whole names as zn check does (grammars.json)", () => {
+test("the shared grammar cases: each name grammar of the policy accepts and refuses whole names as zn-engine's matcher does (grammars.json)", () => {
   const { grammars } = JSON.parse(readFileSync(join(SPEC, "vectors/grammars.json"), "utf8")) as { readonly grammars: Readonly<Record<string, { readonly accept: readonly string[]; readonly refuse: readonly string[] }>> };
   const ours: Readonly<Record<string, string>> = POLICY.grammars;
   assert.deepEqual(Object.keys(grammars).sort(), Object.keys(ours).sort(), "a case set for every grammar of the policy");

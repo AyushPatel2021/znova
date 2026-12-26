@@ -15,7 +15,9 @@
 import { CODES, DefinitionError, isViewName, SNAKE } from "./errors.ts";
 import type { ViewAttribute, ViewElement, ViewNode } from "./view-parse.ts";
 import { hyphenate } from "./view-parse.ts";
-import { MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTRS, POLICY, type ViewElementJson, type ViewNodeJson, type ViewOpJson, type ViewPatchJson, type ViewPlaceJson } from "./view-standin.ts";
+import type { ViewElementJson, ViewNodeJson, ViewOpJson, ViewPatchJson, ViewPlaceJson } from "./manifest.ts";
+import { MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTRS } from "./view-limits.ts";
+import { POLICY } from "./view-policy.ts";
 import { grammar, keysOf, treeOf, type TreeScope } from "./view-tree.ts";
 
 const PATCH_FIX = 'write the patch as <patch view="<module>:<view>"> holding only op elements: add, swap, remove, set, move and wrap';

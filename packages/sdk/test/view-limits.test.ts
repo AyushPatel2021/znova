@@ -188,18 +188,3 @@ test("the schema takes a template and view patches as the engine writes them and
   assert.deepEqual(schemas.validate("manifest.schema.json", withBoth([view], op({ op: "remove", target: "a", index: 3, content: [], line: 1 }))), []);
   assert.deepEqual(schemas.validate("manifest.schema.json", withBoth([view], [{ ...patch, ops: [] }])), []);
 });
-
-test("the policy's grammars take and refuse the shared names, as zn-engine's matcher does", () => {
-  const policy = readJson(join(REPO, "packages", "sdk", "src", "view-policy.json")) as { grammars: Record<string, string> };
-  const vectors = readJson(join(SPEC, "vectors", "grammars.json")) as {
-    grammars: Record<string, { accept: readonly string[]; refuse: readonly string[] }>;
-  };
-  assert.deepEqual(Object.keys(vectors.grammars).sort(), Object.keys(policy.grammars).sort(), "every grammar has its cases");
-  for (const [name, pattern] of Object.entries(policy.grammars)) {
-    const whole = new RegExp(`^(?:${pattern})$`);
-    const cases = vectors.grammars[name];
-    assert.ok(cases !== undefined && cases.accept.length > 0 && cases.refuse.length > 0, `${name}: cases`);
-    for (const accepted of cases.accept) assert.ok(whole.test(accepted), `${name} accepts ${JSON.stringify(accepted)}`);
-    for (const refused of cases.refuse) assert.ok(!whole.test(refused), `${name} refuses ${JSON.stringify(refused)}`);
-  }
-});

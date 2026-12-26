@@ -10,9 +10,7 @@ import { test } from "node:test";
 
 import type { ManifestJson } from "../src/manifest.ts";
 import { viewFileOf, withViews } from "../src/view-files.ts";
-import { MAX_VIEW_DEPTH, MAX_VIEW_NODES } from "../src/view-limits.ts";
-// STAND-IN import, from view-limits.ts and manifest.ts when the views contract (#710 PR 1) lands.
-import { type ManifestWithViews, MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_PATCHES } from "../src/view-standin.ts";
+import { MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PATCHES } from "../src/view-limits.ts";
 import { withScratch, writeModule } from "./helpers.ts";
 
 /** A patch file of `sales:order_form` holding `ops` from line 3. */
@@ -268,7 +266,7 @@ test("withViews writes the patches sorted by id after the views, one patch per v
       "views/order_form_delivery.vue": PATCH('<remove target="x" />'),
       "views/a_patch.vue": PATCH('<remove target="x" />', "delivery:z_form"),
     });
-    const out = withViews(dir, HEAD, undefined, true) as ManifestWithViews;
+    const out = withViews(dir, HEAD);
     assert.deepEqual(Object.keys(out), ["format", "module", "views", "view_patches", "logic"]);
     assert.deepEqual(
       out.view_patches?.map((p) => p.id),
@@ -278,21 +276,21 @@ test("withViews writes the patches sorted by id after the views, one patch per v
       out.views?.map((v) => v.id),
       ["delivery:z_form"],
     );
-    const off = withViews(dir, { ...HEAD, module: { ...HEAD.module, disabled: ["views/a_patch.vue"] } }, undefined, true) as ManifestWithViews;
+    const off = withViews(dir, { ...HEAD, module: { ...HEAD.module, disabled: ["views/a_patch.vue"] } });
     assert.deepEqual(
       off.view_patches?.map((p) => p.id),
       ["delivery:order_form_delivery"],
       "a disabled patch is neither parsed nor written",
     );
     writeModule(dir, { "views/second.vue": PATCH('<remove target="y" />') });
-    assert.throws(() => withViews(dir, HEAD, undefined, true), /ZN-E535: views\/second\.vue:2: a second patch of sales:order_form, beside views\/order_form_delivery\.vue/);
+    assert.throws(() => withViews(dir, HEAD), /ZN-E535: views\/second\.vue:2: a second patch of sales:order_form, beside views\/order_form_delivery\.vue/);
   });
   await withScratch(async (dir) => {
     const files: Record<string, string> = {};
     for (let i = 0; i < MAX_VIEW_PATCHES; i += 1) files[`views/p${String(i).padStart(3, "0")}.vue`] = PATCH('<remove target="x" />', `sales:v${i}`);
     writeModule(dir, files);
-    assert.equal((withViews(dir, HEAD, undefined, true) as ManifestWithViews).view_patches?.length, MAX_VIEW_PATCHES);
+    assert.equal((withViews(dir, HEAD)).view_patches?.length, MAX_VIEW_PATCHES);
     writeModule(dir, { "views/p512.vue": PATCH('<remove target="x" />', "sales:v512") });
-    assert.throws(() => withViews(dir, HEAD, undefined, true), /ZN-E535: views\/ holds 513 view patches, more than 512/);
+    assert.throws(() => withViews(dir, HEAD), /ZN-E535: views\/ holds 513 view patches, more than 512/);
   });
 });

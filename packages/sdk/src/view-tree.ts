@@ -11,7 +11,9 @@
 
 import { type Code, CODES, DefinitionError } from "./errors.ts";
 import { hyphenate, type ViewAttribute, type ViewDirective, type ViewElement, type ViewNode } from "./view-parse.ts";
-import { MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, MAX_VIEW_ID_BYTES, POLICY, type ViewDirectiveJson, type ViewElementJson, type ViewNodeJson } from "./view-standin.ts";
+import type { ViewDirectiveJson, ViewElementJson, ViewNodeJson } from "./manifest.ts";
+import { MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, MAX_VIEW_ID_BYTES } from "./view-limits.ts";
+import { POLICY } from "./view-policy.ts";
 
 const TAG = grammar(POLICY.grammars.tag);
 const ARGUMENT = grammar(POLICY.grammars.argument);
@@ -21,7 +23,7 @@ const ID = grammar(POLICY.grammars.id);
 const HTML: ReadonlyMap<string, ReadonlySet<string>> = new Map(Object.entries(POLICY.html).map(([tag, own]) => [tag, new Set(own)]));
 const GLOBAL: ReadonlySet<string> = new Set(POLICY.global);
 const TEXT_BINDINGS: ReadonlySet<string> = new Set(POLICY.text_bindings);
-const REFUSED_ATTRIBUTES: ReadonlySet<string> = new Set(POLICY.refused_attributes);
+const REFUSED_ATTRIBUTES: ReadonlySet<string> = new Set(POLICY.refused_attributes.map((name) => name.toLowerCase()));
 const REFUSED_TAGS: ReadonlySet<string> = new Set(POLICY.refused_tags);
 const URL_ATTRIBUTES: ReadonlySet<string> = new Set(POLICY.url_attributes);
 const URL_SCHEMES: ReadonlySet<string> = new Set(POLICY.url_schemes);

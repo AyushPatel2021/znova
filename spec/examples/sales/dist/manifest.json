@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "sales",
-    "version": "0.2.1",
+    "version": "0.2.2",
     "framework": "^0.1",
     "label": "Sales",
     "summary": "Quotations and sales orders",
@@ -642,23 +642,139 @@
         "salesperson"
       ],
       "page": 10,
-      "lanes": 5
+      "lanes": 5,
+      "template": [
+        {
+          "tag": "field",
+          "line": 3,
+          "attributes": {
+            "name": "number"
+          }
+        },
+        {
+          "tag": "field",
+          "line": 4,
+          "attributes": {
+            "name": "customer"
+          }
+        },
+        {
+          "tag": "field",
+          "line": 5,
+          "attributes": {
+            "name": "total"
+          }
+        }
+      ]
     },
     {
       "id": "sales:order_calendar",
       "kind": "calendar",
       "model": "sales:order",
-      "start": "quoted_on"
+      "start": "quoted_on",
+      "template": [
+        {
+          "tag": "field",
+          "line": 3,
+          "attributes": {
+            "name": "number"
+          }
+        },
+        {
+          "tag": "field",
+          "line": 4,
+          "attributes": {
+            "name": "customer"
+          }
+        }
+      ]
     },
     {
       "id": "sales:order_form",
       "kind": "form",
-      "model": "sales:order"
+      "model": "sales:order",
+      "template": [
+        {
+          "tag": "group",
+          "line": 3,
+          "attributes": {
+            "id": "main"
+          },
+          "children": [
+            {
+              "tag": "field",
+              "line": 4,
+              "attributes": {
+                "name": "customer"
+              }
+            },
+            {
+              "tag": "field",
+              "line": 5,
+              "attributes": {
+                "name": "quoted_on"
+              }
+            }
+          ]
+        },
+        {
+          "tag": "tabs",
+          "line": 7,
+          "children": [
+            {
+              "tag": "tab",
+              "line": 8,
+              "attributes": {
+                "id": "details"
+              },
+              "children": [
+                {
+                  "tag": "field",
+                  "line": 9,
+                  "attributes": {
+                    "name": "lines"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
     },
     {
       "id": "sales:order_list",
       "kind": "list",
-      "model": "sales:order"
+      "model": "sales:order",
+      "template": [
+        {
+          "tag": "field",
+          "line": 3,
+          "attributes": {
+            "name": "number"
+          }
+        },
+        {
+          "tag": "field",
+          "line": 4,
+          "attributes": {
+            "name": "customer"
+          }
+        },
+        {
+          "tag": "field",
+          "line": 5,
+          "attributes": {
+            "name": "state"
+          }
+        },
+        {
+          "tag": "field",
+          "line": 6,
+          "attributes": {
+            "name": "total"
+          }
+        }
+      ]
     }
   ],
   "logic": {

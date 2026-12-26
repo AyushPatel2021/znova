@@ -7,10 +7,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { viewCaps, viewOf } from "../src/view-files.ts";
-import { MAX_VIEW_DEPTH, MAX_VIEW_NODES } from "../src/view-limits.ts";
+import type { ViewNodeJson } from "../src/manifest.ts";
+import { MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, MAX_VIEW_DEPTH, MAX_VIEW_NODES } from "../src/view-limits.ts";
 import { type ViewElement, parseView } from "../src/view-parse.ts";
-// STAND-IN import, from view-limits.ts and manifest.ts when the views contract (#710 PR 1) lands.
-import { MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, POLICY, type ViewNodeJson } from "../src/view-standin.ts";
+import { POLICY } from "../src/view-policy.ts";
 import { grammar, treeOf } from "../src/view-tree.ts";
 import { withScratch, writeModule } from "./helpers.ts";
 
