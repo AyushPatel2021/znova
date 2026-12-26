@@ -601,6 +601,7 @@ def self_test() -> None:
     fixture_versions_self_test()
     test_stdout_self_test()
     note_dates_self_test()
+    test_only_forward_self_test()
     print("check_repo self-test passed")
 
 
@@ -718,9 +719,11 @@ def egress_hidden(code: str) -> list[tuple[int, str]]:
 
 
 def check_test_only(files: list[str], cwd: Path) -> list[str]:
-    """zn-testkit only as a dev-dependency, and zn-sql's test-only features only in dev-dependencies (or in
-    zn-testkit's own dependencies)."""
+    """zn-testkit only as a dev-dependency, and the test-only features (`TEST_ONLY_FEATURES`, and every feature of a
+    workspace crate that forwards one, `forwarded_test_only`) only in dev-dependencies (or in zn-testkit's own
+    dependencies), never in a crate's `default`."""
     crates, _ = rust_crates(files, cwd)
+    test_only = forwarded_test_only(crates, cwd)
     errors = []
     for d in sorted(crates):
         data = tomllib.loads(read(f"{d}/Cargo.toml", cwd) or "")
@@ -734,19 +737,23 @@ def check_test_only(files: list[str], cwd: Path) -> list[str]:
                 if name == TESTKIT:
                     errors.append(f"{d}/Cargo.toml: {TESTKIT} only as a dev-dependency")
                 features = set(spec.get("features", [])) if isinstance(spec, dict) else set()
-                for feature in sorted(features & TEST_ONLY_FEATURES.get(name, set())):
+                for feature in sorted(features & set(test_only.get(name, {}))):
                     if own != TESTKIT:
                         errors.append(f"{d}/Cargo.toml: {name} feature {feature!r} only in dev-dependencies "
-                                      f"(or through {TESTKIT})")
+                                      f"(or through {TESTKIT}){forwards(name, feature, test_only)}")
+        # `default` is on in every build that does not opt out, so it never forwards a test-only feature.
+        if own != TESTKIT and "default" in test_only.get(own, {}):
+            errors.append(f"{d}/Cargo.toml: [features] default turns on {test_only[own]['default']}, a test-only "
+                          "feature, in every normal build; forward it from a feature only dev-dependencies turn on")
     # A feature set in [workspace.dependencies] reaches every member that inherits the entry, normal
     # dependencies included, so the test-only ones are never set there.
     shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
     for key, spec in shared.items():
         name = spec.get("package", key) if isinstance(spec, dict) else key
         features = set(spec.get("features", [])) if isinstance(spec, dict) else set()
-        for feature in sorted(features & TEST_ONLY_FEATURES.get(name, set())):
+        for feature in sorted(features & set(test_only.get(name, {}))):
             errors.append(f"Cargo.toml: [workspace.dependencies] {name} feature {feature!r} reaches normal "
-                          "builds; set it only in a crate's dev-dependencies")
+                          f"builds; set it only in a crate's dev-dependencies{forwards(name, feature, test_only)}")
     return errors
 
 
@@ -5485,6 +5492,102 @@ def note_dates_self_test() -> None:
     import inspect
 
     assert "check_note_dates(files, cwd, staged, base)" in inspect.getsource(run), "run() must call check_note_dates"
+
+
+
+# ── Test-only features forwarded through [features] | #675 ──
+
+def forwarded_test_only(crates: set[str], cwd: Path) -> dict[str, dict[str, str]]:
+    """`TEST_ONLY_FEATURES` grown by every feature of a workspace crate whose `[features]` list turns one on: another
+    crate's through a dependency key (`zn-jobs/test-pass`, `jobs?/test-pass`, a renamed or inherited entry), or one
+    of its own (`deep = ["pass"]`), to a fixed point. Each crate's features map to the test-only feature they reach,
+    as `<crate>/<feature>`, so a normal build that turns the forwarding feature on is refused like the feature."""
+    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
+    found = {name: {f: f"{name}/{f}" for f in sorted(features)} for name, features in TEST_ONLY_FEATURES.items()}
+    manifests = []
+    for d in sorted(crates):
+        data = tomllib.loads(read(f"{d}/Cargo.toml", cwd) or "")
+        names = {key: real_name(key, spec, shared) for table in dependency_tables(data) for key, spec in table.items()}
+        own = data.get("package", {}).get("name", "")
+        features = {k: v for k, v in data.get("features", {}).items() if isinstance(v, list)}
+        manifests.append((own, names, features))
+    grown = True
+    while grown:
+        grown = False
+        for own, names, features in manifests:
+            mine = found.setdefault(own, {})
+            for feature, values in features.items():
+                if feature in mine:
+                    continue
+                for value in values:
+                    if not isinstance(value, str):
+                        continue
+                    dep, slash, wanted = value.partition("/")
+                    reached = found.get(names.get(dep.rstrip("?"), ""), {}).get(wanted) if slash else mine.get(dep)
+                    if reached is not None:
+                        mine[feature] = reached
+                        grown = True
+                        break
+    return found
+
+
+def forwards(name: str, feature: str, test_only: dict[str, dict[str, str]]) -> str:
+    """`, which turns on <crate>/<feature>` when `feature` of `name` is test-only by forwarding one, else nothing."""
+    reached = test_only.get(name, {}).get(feature, f"{name}/{feature}")
+    return "" if reached == f"{name}/{feature}" else f", which turns on {reached}"
+
+
+def test_only_forward_self_test() -> None:
+    manifests = {
+        # Forwards through an optional, a renamed and an inherited renamed key, and through its own feature.
+        "zn-f": '[package]\nname = "zn-f"\n\n[dependencies]\nzn-jobs = { path = "../zn-jobs", optional = true }\n'
+                'db = { path = "../zn-sql", package = "zn-sql" }\nsrv = { workspace = true }\n\n'
+                '[features]\npass = ["zn-jobs?/test-pass"]\ndeep = ["pass"]\nmeter = ["db/meter"]\n'
+                'clock = ["srv/test-clock"]\nplain = ["dep:zn-jobs", "zn-jobs/other"]\n',
+        # Turns zn-f's forwards on in a normal dependency (refused), and in dev-dependencies (allowed).
+        "zn-g": '[package]\nname = "zn-g"\n\n[dependencies]\nzn-f = { path = "../zn-f", features = ["deep", "plain"] }\n'
+                "[target.'cfg(unix)'.dependencies]\nzn-f = { path = \"../zn-f\", features = [\"meter\"] }\n\n"
+                '[dev-dependencies]\nzn-f = { path = "../zn-f", features = ["pass", "clock"] }\n\n'
+                '[features]\ntwo = ["zn-f/clock"]\n',
+        # Read before zn-g, whose feature it forwards: found on a later pass.
+        "zn-e": '[package]\nname = "zn-e"\n\n[dependencies]\nzn-g = { path = "../zn-g" }\n\n'
+                '[features]\nfar = ["zn-g/two"]\n',
+        # A default that forwards a test-only feature is on in every normal build.
+        "zn-h": '[package]\nname = "zn-h"\n\n[dependencies]\nzn-e = { path = "../zn-e" }\n\n'
+                '[features]\ndefault = ["zn-e/far"]\n',
+        # zn-testkit is only ever a dev-dependency: what it turns on reaches no normal build.
+        TESTKIT: f'[package]\nname = "{TESTKIT}"\n\n[dependencies]\nzn-f = {{ path = "../zn-f", features = ["deep"] }}\n\n'
+                 '[features]\ndefault = ["zn-f/pass"]\n',
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n\n[workspace.dependencies]\n'
+                                         'srv = { path = "crates/zn-server", package = "zn-server" }\n'
+                                         'zn-f = { path = "crates/zn-f", features = ["meter"] }\n')
+        for name, body in manifests.items():
+            (root / f"crates/{name}").mkdir(parents=True)
+            (root / f"crates/{name}/Cargo.toml").write_text(body)
+        git("add", ".", cwd=root)
+        files = git("ls-files", cwd=root).splitlines()
+        crates, _ = rust_crates(files, root)
+        test_only = forwarded_test_only(crates, root)
+        assert test_only["zn-f"] == {"pass": "zn-jobs/test-pass", "deep": "zn-jobs/test-pass", "meter": "zn-sql/meter",
+                                     "clock": "zn-server/test-clock"}, test_only["zn-f"]
+        assert test_only["zn-g"] == {"two": "zn-server/test-clock"}, test_only["zn-g"]
+        assert test_only["zn-e"] == {"far": "zn-server/test-clock"}, test_only["zn-e"]
+        assert test_only["zn-h"] == {"default": "zn-server/test-clock"}, test_only["zn-h"]
+        found = check_test_only(files, root)
+        assert found == [
+            "crates/zn-g/Cargo.toml: zn-f feature 'deep' only in dev-dependencies (or through zn-testkit), which turns "
+            "on zn-jobs/test-pass",
+            "crates/zn-g/Cargo.toml: zn-f feature 'meter' only in dev-dependencies (or through zn-testkit), which turns "
+            "on zn-sql/meter",
+            "crates/zn-h/Cargo.toml: [features] default turns on zn-server/test-clock, a test-only feature, in every "
+            "normal build; forward it from a feature only dev-dependencies turn on",
+            "Cargo.toml: [workspace.dependencies] zn-f feature 'meter' reaches normal builds; set it only in a crate's "
+            "dev-dependencies, which turns on zn-sql/meter",
+        ], found
 
 
 if __name__ == "__main__":
