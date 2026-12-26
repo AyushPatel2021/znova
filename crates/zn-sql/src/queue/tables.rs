@@ -311,3 +311,37 @@ pub fn dead_kind_index() -> Result<Vec<DdlOp>, IdentError> {
         },
     })])
 }
+
+// ── the running jobs by kind | the busy and firing probes (#717) ──
+
+/// The ops of `jobs-0008-running-kind` (#717), one partial index built concurrently:
+/// `zn_job__running_kind__ix (tenant_id, kind) WHERE state = 'running'`, which the running branch of
+/// the busy check ([`super::BUSY_KINDS`]) and of a tick's firings ([`super::FIRINGS`]) probe with
+/// `LIMIT 1`. Neither `zn_job__kind_lease__ix` (running jobs with attempts left only) nor
+/// `zn_job__running__ix` (by `lease_until`, not kind) answers that probe, so a kind with no running
+/// job walked every running row of the tenant, or the whole table (measured 122 to 161 ms, a
+/// sequential scan of 1.01M rows, beside 90,000 running jobs; 0.7 ms and 2 buffers with this index).
+/// A lease writes one index entry more.
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn running_kind_index() -> Result<Vec<DdlOp>, IdentError> {
+    let t = JOB_TABLE;
+    let running = SqlText::new(STATES[1])
+        .map(Literal::Text)
+        // Only a NUL makes a text unrenderable.
+        .ok_or(IdentError::InvalidChar('\0'))?;
+    Ok(vec![DdlOp::CreatePartialIndex(PartialIndex {
+        index: Index {
+            name: object(t, "running_kind", "ix")?,
+            table: id(t)?,
+            columns: vec![id(TENANT_COLUMN)?, id("kind")?],
+            unique: false,
+            desc_nulls_last: Vec::new(),
+        },
+        filter: IndexFilter::Equals {
+            column: id("state")?,
+            value: running,
+        },
+    })])
+}

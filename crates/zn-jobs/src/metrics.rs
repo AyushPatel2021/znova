@@ -123,9 +123,9 @@ const UNHANDLED: Family = Family {
 };
 const SKIPPED: Family = Family {
     name: "zn_jobs_visits_skipped_total",
-    help: "Listed tenants the worker did not visit because its visit within the last poll found \
-           nothing it could lease, bury or tick (jobs of kinds it does not run, or rows other \
-           workers hold).",
+    help: "Listed tenants the worker did not visit because their last visits found nothing it \
+           could lease, bury or tick (jobs of kinds it does not run, or rows other workers hold): \
+           skipped a poll, doubled per such visit up to ZN_JOBS_BARREN_MAX_MS.",
 };
 
 /// The label sets of one list of kinds, made once per process and kept (label values are
