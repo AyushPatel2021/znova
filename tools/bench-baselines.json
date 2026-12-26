@@ -1,8 +1,8 @@
 {
   "zn-engine/views_merge": {
-    "blocks": 1346632.0,
+    "blocks": 1346995.0,
     "iterations": 2,
-    "ir": 903079025.0
+    "ir": 904105048.0
   },
   "zn-obs/render": {
     "blocks": 29.0,
