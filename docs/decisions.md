@@ -24364,6 +24364,24 @@ measurement asks for one).
   (assets as one label, the entry page as another), bytes served per encoding and the share of `304` answers; the
   build records each chunk's size raw and compressed, and CI gates the entry chunk against a committed baseline
   (decisions 4.1 part 10). A CDN in front (section 12 "CDN") needs nothing more: the names are immutable.
+- **The bench profile** (lead, 2026-12-26, autopilot; #688, rule 20). The bench gate counts instructions,
+  so it needs a build that is the same from run to run, not the fastest code: `[profile.bench]` sets
+  `lto = false` and `codegen-units = 16` instead of inheriting the release profile's thin LTO and single
+  unit, which ran LTO over every dependency in each of the 8 bench binaries and made the perf job the
+  slowest job of a run (a measure step of 397 s on main, about 364 s of it building). The perf cache's key
+  is `cargo-perf-nolto-...`, so main saves dependencies built in the new profile instead of restoring the
+  old ones forever (the key holds no profile, and main restores an exact hit only). Measured through
+  `bench-measure.yml` on the branch, with no matching cache (every dependency built): measure steps of
+  315 s and 455 s (building 294 s and 417 s, valgrind 21 s and 38 s), so even cold it is no slower; the
+  warm gain is measured on main after the merge, on the second run (the first saves the cache). The counts
+  move with the profile (`zn-obs/render` -2.9 %, `zn-obs/request` +10.1 %, `zn-runtime/pool_call` +7.0 %,
+  `zn-server/layer` +8.5 %, `zn-server/listener` +11.9 %, `zn-server/line` -2.8 %, the others within
+  0.6 %; heap blocks unchanged), and `tools/bench-baselines.json` holds the mean of the two runs. Noise
+  between the two runs: at most 0.6 % (`zn-server/host`), 0.44 % for `layer`, well inside the gate's 2 %. That is noise for the same source: with 16 units and no LTO an
+  unrelated edit can move code between units and change what is inlined, and the counts no longer show
+  the release binary's inlining across crates. When the gate moves with no change to a benched path,
+  re-measure through `bench-measure.yml`, and revisit `codegen-units` if that recurs. The cache key holds
+  no profile, so a later `[profile.bench]` change renames it again.
 
 ## 9. Repository
 
