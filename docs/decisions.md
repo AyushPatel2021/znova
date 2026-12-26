@@ -8137,7 +8137,11 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    work, a swap or a key it set included, since the other order refuses that module's op on the stand-in; an
    `above` or `below` next to an element that went inside an unseen wrapper lands beside that wrapper's stand-in;
    and a `move` `above` or `below` a stand-in lands beside it as an add does, the same in either order, while
-   `start`, `end` or `index` into a stand-in and a move to a gone id stay `ZN-E536`.
+   `start`, `end` or `index` into a stand-in and a move to a gone id stay `ZN-E536`. Rule 20, measured: the bench
+   `views_merge` (a registry load of 64 views of 500 nodes and 16 patching modules of 32 ops, every view patched by
+   two) costs 903,079,025 instructions and 1,346,632 heap blocks per load in CI (`bench-measure.yml`, 2 iterations,
+   declared by the crate since one load is heavy), about 28,000 instructions and 42 blocks per node; the policy
+   writing pointers only for a problem and the depth check likewise took it down from 1,113,892,290 and 1,932,552.
 3. **TypeScript half**: `view-parse.ts` (full content, directive parts and expressions, the shorthand's expression,
    the compiler's white space), `view-tree.ts` (nodes, per-file bounds, policy, grammars, one form per key, static
    URLs, explicit ids), `view-patch.ts`, `view-files.ts` (`ZN-M053` lifted; patches counted apart from `MAX_VIEWS`),
