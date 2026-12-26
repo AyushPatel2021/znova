@@ -1783,6 +1783,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `CLOCK_BOUND_OPEN` the bounds from before the gate, each classed as a timeout proof or a speed assert (#612).
   An entry is a function, the count of bounds it holds and a reason: one more is refused, one fewer is stale.
   With `--base`, a `CLOCK_BOUND_OPEN` key or count that the base commit did not have fails: the list only shrinks.
+  Every tracked `*.test.ts` is read too (#745), with the same two lists, keyed `path::unit` (a `test(` or `it(` by
+  its title, a `function` by its name): no `assert(`, `assert.ok(` or `assert.equal`-like first argument holds a
+  measured duration under a bound, measured being `performance.now() -`, `hrtime.bigint() -`, `process.hrtime(x)`, a
+  subtraction of a start (a name the unit took from a clock read) or a name taken from one; comments, strings,
+  templates and regular expression literals are blanked first. `Date.now() - KEEP_MS` is a date and `Date.now() <
+  deadline` a hang guard, so both pass. Blind spots as in Rust, and a deadline handed to the code under test (a
+  short `ms` it must meet) is not an assertion, so review catches it.
 - RO6 gates of 2026-12-25 in `check_repo.py`, each reading the index: password literals
   (`check_password_literals`: a name holding `password` or `passwd` next to a string literal, or the path of the
   system's account or shadow file, in any tracked file, and in `.yml`, `.sh`, `.env` files and hooks an
@@ -1825,7 +1832,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   run time (`"v" + "ue"`) is not seen, since the gate reads text; review catches it. An entry whose file no longer
   imports Vue, or without a reason, fails; the client and the Vite plugin add theirs when they land.
 - Dated dependency exceptions (`check_dependency_exceptions`, decisions 10, #731), reading the index: in every
-  table of `DEPENDENCIES.md` with a Verdict column, a row whose verdict starts with `exception` names its last day
+  table of `DEPENDENCIES.md` with a Verdict column, a row whose verdict starts with `exception` (in any case, after
+  any punctuation: `Exception (...)` and `**exception**` count, #745) names its last day
   as exactly one "at most YYYY-MM-DD" in that cell, and fails from the next day (UTC), until the pin moves or the
   row is re-decided with a new date; under 14 days before (`EXCEPTION_WARN_DAYS`) it prints a warning, never a
   failure. A verdict with no such date or two, a date that is not a day, a register with no Verdict table, or an
@@ -2004,4 +2012,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged it also rebuilds every set of
   dists (modules, examples, the upgrade fixture's versions 1 to 3) with `zn-build --frozen` (the .nvmrc Node, loading nvm when PATH has another; about 2 s) and fails when a dist file
   changed, went missing or is new but is not staged: the SDK glue is copied into every bundle and `--frozen` only
-  freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk.
+  freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk. The fixture's version
+  folders are listed first (`fixture_versions`): a folder that is gone, cannot be listed or holds no version fails
+  the commit, never builds nothing and passes; `pnpm build:upgrade` (CI's frozen build) fails the same way, and
+  `check_repo.py`'s self-test runs both as written (#745).

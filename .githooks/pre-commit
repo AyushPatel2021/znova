@@ -43,6 +43,15 @@ use_pinned_node() {
   fi
   [ "$(node --version 2>/dev/null)" = "$want" ] || { echo "pre-commit: the TypeScript gates need Node $want (run nvm use)" >&2; exit 1; }
 }
+# The upgrade fixture's version folders in numeric order, listed before anything builds: a folder that is gone or
+# cannot be listed, or holds no version, fails, never builds nothing and passes (#745). check_repo.py's self-test runs
+# this function from this file.
+fixture_versions() {
+  local listed
+  listed="$(ls "$1")" || { echo "pre-commit: cannot list $1" >&2; return 1; }
+  [ -n "$listed" ] || { echo "pre-commit: $1 holds no version folder" >&2; return 1; }
+  sort -n <<<"$listed"
+}
 # TypeScript lint (decisions 9): the whole tree, about two seconds. Type-aware rules read the generated types as the
 # last `pnpm typecheck` wrote them; CI regenerates them first.
 # Lint reads the working tree, not the index.
@@ -60,9 +69,10 @@ fi
 # staged as they are on disk (a partial `git add -p` of a source can pass or fail wrongly). Deletions count too.
 if grep -qE '^(packages/sdk/src/|modules/|spec/examples/|spec/upgrade/)' <<<"$names"; then
   use_pinned_node
+  versions="$(fixture_versions "$root/spec/upgrade/fixture")" || exit 1
   (cd "$root" && node packages/sdk/src/cli/zn-build.ts --frozen modules/*/ >/dev/null \
     && node packages/sdk/src/cli/zn-build.ts --frozen spec/examples/*/ >/dev/null \
-    && for v in $(ls spec/upgrade/fixture | sort -n); do node packages/sdk/src/cli/zn-build.ts --frozen spec/upgrade/fixture/$v/*/ >/dev/null || exit 1; done) \
+    && for v in $versions; do node packages/sdk/src/cli/zn-build.ts --frozen "spec/upgrade/fixture/$v"/*/ >/dev/null || exit 1; done) \
     || { echo "pre-commit: the frozen build of modules/, spec/examples/ or spec/upgrade/ failed (node_modules installed?)" >&2; exit 1; }
   # Changed, deleted or new (untracked) dist files the index does not have: the second status column, or "??".
   status="$(cd "$root" && git status --porcelain --untracked-files=all -- 'modules/*/dist/*' 'spec/examples/*/dist/*' \

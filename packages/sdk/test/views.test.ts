@@ -179,6 +179,14 @@ test("a file holds one <template> with no attribute, at most one <script setup l
   await refused(`<template>\n  ${root}\n  ${root}\n</template>\n`, "ZN-E519", /more than the root element/, 1);
   await refused("<template>\n  just text\n</template>\n", "ZN-E519", /more than the root element/, 1);
   await refused("<template>{{ x }}</template>\n", "ZN-E519", /more than the root element/, 1);
+  // Blank beside the root is Vue's ASCII white space: U+00A0 (what &nbsp; decodes to) and U+FEFF are text Vue keeps,
+  // so a second root, written raw or as an entity, on either side of the root.
+  for (const odd of ["\u00a0", "&nbsp;", "\uFEFF", "&#xFEFF;"]) {
+    await refused(`<template>\n  ${odd}\n  ${root}\n</template>\n`, "ZN-E519", /more than the root element/, 1);
+    await refused(`<template>\n  ${root} ${odd}\n</template>\n`, "ZN-E519", /more than the root element/, 1);
+  }
+  // Each of Vue's own five is blank, around the root and as the whole text outside the blocks.
+  assert.equal((await entry(`\f\r\n<template>\t\f\r\n ${root}\r\n\t\f </template>\n`)).kind, "list");
   await refused(`<template>\n  <list-view model="crm:lead">\n</template>\n`, "ZN-E519", /Element is missing end tag/);
 });
 
@@ -510,9 +518,20 @@ test("the worker's start has its own deadline: a cold start does not count again
   assert.equal(VIEW_START_MS, 30_000);
   await withScratch(async (dir) => {
     writeModule(dir, { "views/lead_list.vue": VIEW('<list-view model="crm:lead" label="Leads"><field name="name" :label="title" /></list-view>') });
-    // Cold, at the lowest ZN_BUILD_VIEW_MS: the start (about 0.1 s) is timed by VIEW_START_MS, the parse by 100 ms.
+    // Cold, with a start that took 20 s on the deadlines' clock: past the default ZN_BUILD_VIEW_MS (10 s), within
+    // VIEW_START_MS (30 s). The start is held to VIEW_START_MS alone and the parse still has its whole ms; held to ms,
+    // or to the smaller of the two, the start would fail whatever the runner's speed, so this times nothing (#745).
+    const skewed = 20_000;
+    assert.ok(VIEW_MS.fallback < skewed && skewed < VIEW_START_MS);
     await closeViewParser();
-    assert.equal(viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.min, heapMb: VIEW_HEAP_MB.fallback }).label, "Leads");
+    assert.equal(viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.fallback, heapMb: VIEW_HEAP_MB.fallback, startSkewMs: skewed }).label, "Leads");
+    // A start past its own deadline on the same clock fails, as a plain error.
+    await closeViewParser();
+    assert.throws(
+      () => viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.fallback, heapMb: VIEW_HEAP_MB.fallback, startSkewMs: VIEW_START_MS + 1 }),
+      (e: unknown) => e instanceof Error && !(e instanceof ViewParseError) && e.message === "the view parser did not start within 30000 ms and 256 MiB",
+    );
+    assert.equal(await closeViewParser(), false, "the worker past its start window was stopped");
     // A start past its deadline is a plain error of ours, never ZN-E519 on the author's file.
     await closeViewParser();
     assert.throws(
@@ -526,7 +545,7 @@ test("the worker's start has its own deadline: a cold start does not count again
     );
     assert.equal(await closeViewParser(), false, "the worker that did not start was stopped");
     assert.equal(viewParsersEnding(), 0);
-    assert.equal(viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.min, heapMb: VIEW_HEAP_MB.fallback }).kind, "list", "the next start serves");
+    assert.equal(viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.fallback, heapMb: VIEW_HEAP_MB.fallback }).kind, "list", "the next start serves");
     await closeViewParser();
   });
 });
