@@ -28,9 +28,15 @@ pub use sequence::{
     Sequence, SequenceKind, WHEN_MAX, WIDTH_MAX,
 };
 pub use template::{Brand, Partial, Report, ReportRecords, TemplatePatch};
+pub use view::grammar::{Grammar, GrammarError};
+pub use view::patch::{Op, OpKind, Place, ViewPatch};
+pub use view::policy::{Arity, DirectivePolicy, Grammars, ViewPolicy, view_policy};
+pub use view::template::{Directive, Element, Node};
 pub use view::{
-    Axis, Bucket, GroupTerm, MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH,
-    MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS, View,
+    Axis, Bucket, GroupTerm, MAX_GROUP_DEFAULT_TERMS, MAX_MERGED_VIEW_DEPTH, MAX_MERGED_VIEW_NODES,
+    MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, MAX_VIEW_BYTES,
+    MAX_VIEW_DEPTH, MAX_VIEW_ID_BYTES, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEW_PATCHES, MAX_VIEWS,
+    View,
 };
 
 use crate::filter::Filter;
@@ -90,6 +96,15 @@ pub struct Manifest {
     /// 11). Serialized before `logic`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<View>,
+    /// View patches (`views/<name>.vue` whose root is `<patch>`), sorted by id (docs/decisions.md
+    /// 4.4 parts 1 and 6). Serialized after `views` and before `logic`; left out when empty and
+    /// refused when written empty, so a module without them writes a byte-identical manifest.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "view::template::non_empty_list"
+    )]
+    pub view_patches: Vec<ViewPatch>,
     /// The module's logic bundle, written by the build when the module has `logic/*.ts` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logic: Option<Logic>,

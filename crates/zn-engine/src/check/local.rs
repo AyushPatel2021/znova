@@ -343,6 +343,19 @@ impl Local<'_> {
                 );
             }
         }
+        // A disabled patch file writes no entry either (docs/decisions.md 4.4 part 1).
+        for (i, patch) in m.view_patches.iter().enumerate() {
+            let file = scoped(&patch.id).map(|(_, name)| format!("{DISABLED_VIEWS}/{name}.vue"));
+            if file.is_some_and(|f| disabled.contains(&f)) {
+                let message = format!("{} is in the manifest, but its file is disabled", patch.id);
+                self.error(
+                    code::DISABLED_ENTRY,
+                    format!("/view_patches/{i}"),
+                    message,
+                    rebuild,
+                );
+            }
+        }
         for (i, file) in m.logic.iter().flat_map(|l| l.files.iter()).enumerate() {
             if disabled.contains(&file.path) {
                 let message = format!("{} is in the logic bundle, but it is disabled", file.path);

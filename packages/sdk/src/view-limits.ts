@@ -13,3 +13,19 @@ export const MAX_VIEW_DEPTH = 32;
 export const MAX_GROUP_DEFAULT_TERMS = 8;
 /** The largest size a view may set (`page`, `columns`, `lanes`, `lane-page`, `rows`). */
 export const MAX_VIEW_PAGE = 10_000;
+/** Bytes of one attribute value, directive expression or interpolation's expression (decisions 4.4 part 2). */
+export const MAX_VIEW_ATTR_BYTES = 4096;
+/** Attributes and directives of one element, a `set` op's keys included. */
+export const MAX_VIEW_ATTRS = 64;
+/** Bytes of an explicit element id. */
+export const MAX_VIEW_ID_BYTES = 63;
+/** Steps of one patch target path. */
+export const MAX_TARGET_STEPS = 8;
+/** Patch files of one module, counted apart from `MAX_VIEWS`. */
+export const MAX_VIEW_PATCHES = 512;
+/** Ops of one patch file. */
+export const MAX_PATCH_OPS = 256;
+/** Nodes of a view with every patch of the module set applied. */
+export const MAX_MERGED_VIEW_NODES = 50_000;
+/** Depth of a view with every patch of the module set applied. */
+export const MAX_MERGED_VIEW_DEPTH = 64;
