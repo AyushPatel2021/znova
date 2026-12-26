@@ -555,7 +555,6 @@ impl Config {
         };
         let listen = listen_addr(&get)?;
         let (app_role, control_role, across_role, audit_role) = roles(&get)?;
-        let log = log_level(&get)?;
         let jobs = jobs_switch(&get)?;
         let writers = usize_of(number(&get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
         let scanners = usize_of(number(&get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
@@ -613,7 +612,7 @@ impl Config {
             request_timeout: request_timeout(&get)?,
             body_limit: body_limit(&get)?,
             tenant_cache: tenant_cache(&get)?,
-            log,
+            log: log_level(&get)?,
             answers: answer_budget(&get)?,
             observe: observe(&get, listen)?,
             install: install_pages(&get)?,

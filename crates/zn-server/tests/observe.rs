@@ -592,6 +592,7 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
         // Every answer written within what zn-sql counted for it.
         assert!(text.contains("zn_answer_undercounted_total 0"), "{text}");
         write_runs_scraped(&text);
+        settle_scraped(&text);
         audit_writes_scraped(&text);
         // Module logic: its series exactly when a module has logic.
         assert_eq!(
@@ -621,12 +622,6 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
                 s.state.runtime().stats().is_some(),
                 "{series}: {text}"
             );
-        }
-        // The settle pages halved, by lane, whether or not a module has logic (decisions 2.2
-        // "Settle pages").
-        for lane in ["request", "job", "install"] {
-            let series = format!("zn_settle_halvings_total{{lane=\"{lane}\"}} 0");
-            assert!(text.contains(&series), "{series}: {text}");
         }
         // The refused scrapes took nothing from the scraper's budget of 2; above it in one
         // window (60 s, so no wall-clock bound): 429 with Retry-After.
@@ -1029,5 +1024,14 @@ fn audit_writes_scraped(text: &str) {
             text.contains(&format!("zn_audit_writes_total{{kind=\"{kind}\"}} ")),
             "{kind}: {text}"
         );
+    }
+}
+
+/// The settle pages halved, by lane, whether or not a module has logic (decisions 2.2 "Settle
+/// pages"): none yet.
+fn settle_scraped(text: &str) {
+    for lane in ["request", "job", "install"] {
+        let series = format!("zn_settle_halvings_total{{lane=\"{lane}\"}} 0");
+        assert!(text.contains(&series), "{series}: {text}");
     }
 }

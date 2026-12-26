@@ -224,3 +224,124 @@ fn a_deadline_during_commit_answers_outcome_unknown_and_the_commit_finishes() ->
         Ok(())
     })?
 }
+
+// ── Settle pages past a limit | docs/decisions.md 2.2 "Settle pages" ──
+
+/// The logic pool of the halving tests: two threads, a logic input limit of 8,000 bytes (a page of
+/// ten 500-byte lines fits, twenty do not) and a call deadline of `deadline`.
+fn small_logic(deadline: Duration) -> zn_runtime::PoolConfig {
+    zn_runtime::PoolConfig {
+        threads: 2,
+        call_deadline: deadline,
+        limits: zn_runtime::Limits {
+            input_bytes: 8_000,
+            ..zn_runtime::Limits::default()
+        },
+        ..zn_runtime::PoolConfig::default()
+    }
+}
+
+#[test]
+fn input_limit_halves_and_succeeds() -> Result {
+    use common::settle::{Shape, echoing, order_with_lines, set_terms, shop_settled};
+    zn_sql::block_on(async {
+        let s = shop_settled(Shape::Echo, small_logic(Duration::from_secs(10)), 20).await?;
+        let wide = "x".repeat(500);
+        order_with_lines(&s, 1, common::shop::RICH, "old", 1, &wide).await?;
+        order_with_lines(&s, 2, common::shop::RICH, "old", 10, &wide).await?;
+        order_with_lines(&s, 3, common::shop::RICH, "old", 20, &wide).await?;
+        let (warm, _) = set_terms(&s, 1, "warm").await?;
+        assert_eq!(warm.0, StatusCode::OK, "{}", warm.1);
+        let (_, fits) = set_terms(&s, 2, "new").await?;
+        assert_eq!(s.state.runtime().settle_stats().request, 0);
+        let (answer, halved) = set_terms(&s, 3, "new").await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        assert!(echoing(&s, 3, "new", 20).await);
+        // The page of 20 failed in its load and was tried again as two pages of 10: one page of 10
+        // more (5 statements) and the failed page's read of what exists and its load, refused at
+        // its first statement; no write.
+        zn_testkit::Budget {
+            statements: fits.statements + 5 + 2,
+            round_trips: fits.round_trips + 5 + 2,
+        }
+        .check("a page over the input limit, halved", halved)?;
+        assert_eq!(s.state.runtime().settle_stats().request, 1);
+        Ok(())
+    })?
+}
+
+#[test]
+fn one_row_over_input_limit_answers_h423() -> Result {
+    use common::settle::{Shape, echoing, order_with_lines, set_terms, shop_settled};
+    zn_sql::block_on(async {
+        let s = shop_settled(Shape::Echo, small_logic(Duration::from_secs(10)), 20).await?;
+        order_with_lines(&s, 1, common::shop::RICH, "old", 1, &"x".repeat(9_000)).await?;
+        let (answer, _) = set_terms(&s, 1, "new").await?;
+        assert_eq!(
+            common::err(&answer),
+            (StatusCode::SERVICE_UNAVAILABLE, "ZN-H423", None)
+        );
+        let message = answer.1["message"].as_str().unwrap_or_default();
+        assert!(message.contains("ZN-L612"), "{message}");
+        // One row cannot halve: nothing counted, nothing written.
+        assert_eq!(s.state.runtime().settle_stats().request, 0);
+        assert!(echoing(&s, 1, "old", 1).await);
+        Ok(())
+    })?
+}
+
+/// The shop whose `echo` spins on a call of more than five rows (`slowEcho`) under a 300 ms call
+/// deadline, in pages of 10, with order 1 of ten lines: a page of 10 runs out its deadline. Order 2
+/// (one line) gets new terms first, so the module's runtime is built before any measured call.
+async fn slow() -> Result<Server> {
+    use common::settle::{Shape, order_with_lines, set_terms, shop_settled};
+    let s = shop_settled(Shape::Slow, small_logic(Duration::from_millis(300)), 10).await?;
+    order_with_lines(&s, 1, common::shop::RICH, "old", 10, "line").await?;
+    order_with_lines(&s, 2, common::shop::RICH, "old", 1, "line").await?;
+    let (warm, _) = set_terms(&s, 2, "warm").await?;
+    assert_eq!(warm.0, StatusCode::OK, "{}", warm.1);
+    Ok(s)
+}
+
+#[test]
+fn request_deadline_does_not_halve() -> Result {
+    use common::settle::{echoing, set_terms};
+    zn_sql::block_on(async {
+        let s = slow().await?;
+        // In a request the deadline is the request's, so the page is not tried again.
+        let (answer, _) = set_terms(&s, 1, "new").await?;
+        assert_eq!(
+            common::err(&answer),
+            (StatusCode::SERVICE_UNAVAILABLE, "ZN-H423", None),
+            "{}",
+            answer.1
+        );
+        let message = answer.1["message"].as_str().unwrap_or_default();
+        assert!(message.contains("ZN-L601"), "{message}");
+        assert_eq!(s.state.runtime().settle_stats().request, 0);
+        assert!(echoing(&s, 1, "old", 10).await);
+        Ok(())
+    })?
+}
+
+#[test]
+fn job_deadline_halves() -> Result {
+    use common::settle::echoing;
+    zn_sql::block_on(async {
+        let s = slow().await?;
+        // The schedule `job_terms` sets order 1's terms: its page of 10 is halved to two of five.
+        let worker = common::jobs::worker_of(&s, common::jobs::quick()).await?;
+        let job = zn_jobs::NewJob::new(
+            "sales:job_terms",
+            json!({}),
+            zn_jobs::RunAs::Role("sales:manager".into()),
+        );
+        let id = common::jobs::add(&s, &job).await?;
+        let outcomes = worker.pass(s.acme).await?.outcomes;
+        assert_eq!(outcomes, [(id, zn_jobs::Outcome::Done)], "{outcomes:?}");
+        assert!(echoing(&s, 1, "By the job", 10).await);
+        let stats = s.state.runtime().settle_stats();
+        assert_eq!((stats.job, stats.request), (1, 0), "{stats:?}");
+        Ok(())
+    })?
+}

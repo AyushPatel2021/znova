@@ -486,3 +486,222 @@ fn children_outside_the_scope_roll_the_create_back() -> Result {
         Ok(())
     })?
 }
+
+// ── Settle pages | docs/decisions.md 2.2 "Settle pages" ──
+
+/// The warm-up every measured test below starts with: order `id` (one line) gets new terms once,
+/// so each count is of warm connections and prepared statements.
+async fn warm(s: &common::Server, id: i64) -> Result {
+    common::settle::order_with_lines(s, id, RICH, "old", 1, "warm").await?;
+    let (answer, _) = common::settle::set_terms(s, id, "warm").await?;
+    assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+    Ok(())
+}
+
+#[test]
+fn settle_at_one_page_sends_todays_count() -> Result {
+    use common::settle::{PAGE, Shape, echoing, order_with_lines, set_terms, shop_settled};
+    zn_sql::block_on(async {
+        let s = shop_settled(Shape::Echo, common::settle::two_threads(), PAGE).await?;
+        warm(&s, 1).await?;
+        order_with_lines(&s, 2, RICH, "old", 10, "line").await?;
+        order_with_lines(&s, 3, RICH, "old", 11, "line").await?;
+        let (ten_answer, ten) = set_terms(&s, 2, "new").await?;
+        let (eleven_answer, eleven) = set_terms(&s, 3, "new").await?;
+        assert_eq!(
+            (ten_answer.0, eleven_answer.0),
+            (StatusCode::OK, StatusCode::OK),
+            "{} {}",
+            ten_answer.1,
+            eleven_answer.1
+        );
+        // Ten owners due fit one page: what the update sent before pages.
+        zn_testkit::Budget {
+            statements: 14,
+            round_trips: 13,
+        }
+        .check("ten owners due, one page", ten)?;
+        // One more owner is one page more: what exists, the load (the lines, then their orders:
+        // two statements), the current values, the write.
+        zn_testkit::Budget {
+            statements: ten.statements + 5,
+            round_trips: ten.round_trips + 5,
+        }
+        .check("eleven owners due, two pages", eleven)?;
+        assert!(echoing(&s, 2, "new", 10).await);
+        assert!(echoing(&s, 3, "new", 11).await);
+        Ok(())
+    })?
+}
+
+#[test]
+fn settle_pages_keep_group_order() -> Result {
+    use common::settle::{PAGE, Shape, echoing, holds, order_with_lines, set_terms, shop_settled};
+    zn_sql::block_on(async {
+        let s = shop_settled(Shape::Seen, common::settle::two_threads(), PAGE).await?;
+        warm(&s, 1).await?;
+        order_with_lines(&s, 2, RICH, "old", 10, "line").await?;
+        order_with_lines(&s, 3, RICH, "old", 25, "line").await?;
+        let (_, one_page) = set_terms(&s, 2, "new").await?;
+        let (answer, sent) = set_terms(&s, 3, "new").await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        // `seen` reads the `echo` of every line of the order, so its first page runs only after
+        // every page of `echo`: then round 1 writes the final counts and round 2, made due by the
+        // echoes, writes nothing. A `seen` page between `echo` pages would count a page of echoes
+        // and be written again in round 2, one write more per page, which the count would show.
+        // Two pages more than one page each: `echo` 5 statements a page (what exists, two loads,
+        // the current values, the write) and 2 to walk its changes back to the lines of the order,
+        // `seen` 7 in round 1 (four loads: the lines, their orders, the orders' lines in two) and
+        // 6 in round 2 (no write).
+        zn_testkit::Budget {
+            statements: one_page.statements + 2 * (5 + 2 + 7 + 6),
+            round_trips: one_page.round_trips + 2 * (5 + 2 + 7 + 6),
+        }
+        .check("25 lines, two groups in pages of 10", sent)?;
+        // The values equal a fresh recompute: every line echoes the terms, and sees all 25.
+        assert!(echoing(&s, 3, "new", 25).await);
+        assert!(
+            holds(
+                &s,
+                "(SELECT count(*) FILTER (WHERE seen = 25) = 25 FROM sales_order_line \
+                 WHERE \"order\" = 3)"
+            )
+            .await
+        );
+        Ok(())
+    })?
+}
+
+/// Contacts 5 to 23, orders 1 to 67 and products 1 to 9 for the delete trace: product 9 on one line
+/// of each of orders 1 to 60 (five orders for each of contacts 5 to 16), product 8 on one line of
+/// each of orders 61 to 66 (one for each of contacts 17 to 22), product 7 on order 67 (contact 23).
+/// Every order also has a line of product 1: each total is 3 and drops to 2 when its other line goes.
+fn trace_data(a: i64) -> String {
+    format!(
+        "INSERT INTO sales_product (tenant_id, id, name) SELECT {a}, g, 'P' || g
+           FROM generate_series(1, 9) g;
+         INSERT INTO contacts_contact (tenant_id, id, name, owner, credit_limit, balance)
+           SELECT {a}, g, 'C' || g, 1, 1000, CASE WHEN g <= 16 THEN 15 ELSE 3 END
+           FROM generate_series(5, 23) g;
+         INSERT INTO sales_order (tenant_id, id, number, customer, currency, salesperson, state,
+           total) SELECT {a}, g, 'T' || g, CASE WHEN g <= 60 THEN 5 + (g - 1) / 5 ELSE g - 44 END,
+           1, 1, 'draft', 3 FROM generate_series(1, 67) g;
+         INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount,
+           product) SELECT {a}, g, 'gone', 1, 1, 1,
+           CASE WHEN g <= 60 THEN 9 WHEN g <= 66 THEN 8 ELSE 7 END FROM generate_series(1, 67) g
+         UNION ALL SELECT {a}, g, 'kept', 1, 2, 2, 1 FROM generate_series(1, 67) g;"
+    )
+}
+
+#[test]
+fn settle_trace_product_delete() -> Result {
+    use common::settle::{PAGE, Shape, holds, shop_settled};
+    zn_sql::block_on(async {
+        let s = shop_settled(Shape::Echo, common::settle::two_threads(), PAGE).await?;
+        s.state.set_cascade_inline(100);
+        s.owner(&trace_data(s.acme.0)).await?;
+        let mia = common::shop::MIA;
+        let warm = s.delete(ACME, mia, "sales:product", 7).await?;
+        assert_eq!(warm.0, StatusCode::NO_CONTENT, "{}", warm.1);
+        // Product 8: six orders and six contacts, one page per group: what the delete sent before
+        // pages, 17 statements after the walk's: the walk, its notes, the delete; `total` 5 (what
+        // exists, two loads: the orders, then their lines; the current values, the write), the
+        // contacts reached 1, `balance` 5, the constraint 3 (what exists, two loads).
+        let (small, one_page) = zn_testkit::measure(s.delete(ACME, mia, "sales:product", 8)).await;
+        assert_eq!(small?.0, StatusCode::NO_CONTENT);
+        zn_testkit::Budget {
+            statements: 22,
+            round_trips: 20,
+        }
+        .check("a delete settling one page per group", one_page)?;
+        // Product 9: 60 lines over 60 orders, `total` then `balance` over 12 contacts and the
+        // constraint on the 60 orders, in pages of 10: 67 statements after the walk's (1 + 1 + 1 +
+        // 6 x 5 + 6 + 2 x 5 + 6 x 3), 50 more than one page per group.
+        let (large, paged) = zn_testkit::measure(s.delete(ACME, mia, "sales:product", 9)).await;
+        assert_eq!(large?.0, StatusCode::NO_CONTENT);
+        zn_testkit::Budget {
+            statements: one_page.statements + 50,
+            round_trips: one_page.round_trips + 50,
+        }
+        .check("the delete trace in pages of 10", paged)?;
+        // The values equal a fresh recompute.
+        assert!(
+            holds(
+                &s,
+                "(SELECT count(*) FILTER (WHERE total = 2) = 67 FROM sales_order)
+                 AND (SELECT count(*) FILTER (WHERE balance = 10) = 12
+                      AND count(*) FILTER (WHERE balance = 2) = 7
+                      FROM contacts_contact WHERE id >= 5)"
+            )
+            .await
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn constraint_pass_pages() -> Result {
+    use common::settle::{PAGE, Shape, shop_settled};
+    zn_sql::block_on(async {
+        let s = shop_settled(Shape::Echo, common::settle::two_threads(), PAGE).await?;
+        let a = s.acme.0;
+        // Contact 5 has one order, contact 6 ten, contact 7 25: a new credit limit makes the
+        // constraint due on each of them.
+        s.owner(&format!(
+            "INSERT INTO contacts_contact (tenant_id, id, name, owner, credit_limit)
+               SELECT {a}, g, 'C' || g, 1, 1000 FROM generate_series(5, 7) g;
+             INSERT INTO sales_order (tenant_id, id, number, customer, currency, salesperson,
+               state, total) SELECT {a}, g, 'K' || g,
+               CASE WHEN g = 1 THEN 5 WHEN g <= 11 THEN 6 ELSE 7 END, 1, 1, 'draft', 3
+               FROM generate_series(1, 36) g;"
+        ))
+        .await?;
+        let limit = |id: i64, value: &'static str| {
+            let s = &s;
+            async move {
+                let caller = "3;sales:manager,contacts:manager";
+                let (_, read) = s.get(ACME, caller, "contacts:contact", id).await?;
+                let body = json!({"values": {"credit_limit": value},
+                                  "version": read["record"]["version"].clone()});
+                let (answer, sent) =
+                    zn_testkit::measure(s.patch(ACME, caller, "contacts:contact", id, &body)).await;
+                let answer = answer?;
+                assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+                Ok::<_, Box<dyn std::error::Error>>(sent)
+            }
+        };
+        limit(5, "900").await?;
+        let ten = limit(6, "900").await?;
+        let many = limit(7, "900").await?;
+        // 25 constraint rows in pages of 10: three pages, each past the first three statements
+        // (what exists, the check's load: the orders, then their contacts).
+        zn_testkit::Budget {
+            statements: ten.statements + 2 * 3,
+            round_trips: ten.round_trips + 2 * 3,
+        }
+        .check("the constraint on 25 orders in pages of 10", many)?;
+        Ok(())
+    })?
+}
+
+#[test]
+fn update_making_250_owners_due_succeeds() -> Result {
+    use common::settle::{PAGE, Shape, echoing, order_with_lines, set_terms, shop_settled};
+    zn_sql::block_on(async {
+        let s = shop_settled(Shape::Echo, common::settle::two_threads(), PAGE).await?;
+        warm(&s, 1).await?;
+        order_with_lines(&s, 2, RICH, "old", 10, "line").await?;
+        order_with_lines(&s, 3, RICH, "old", 250, "line").await?;
+        let (_, one_page) = set_terms(&s, 2, "new").await?;
+        let (answer, paged) = set_terms(&s, 3, "new").await?;
+        assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+        // 25 pages: 24 more than one, five statements each; no data cap.
+        zn_testkit::Budget {
+            statements: one_page.statements + 24 * 5,
+            round_trips: one_page.round_trips + 24 * 5,
+        }
+        .check("250 owners due in pages of 10", paged)?;
+        assert!(echoing(&s, 3, "new", 250).await);
+        Ok(())
+    })?
+}

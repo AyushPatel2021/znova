@@ -1681,6 +1681,11 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   (`ZN-M096`, with the job that starts deletes). Prerequisite of part 3: no job starts until the install
   executor's recompute pages and a shipped load's own recomputes check computed references against records
   being deleted (decisions 2.2).
+- The recompute after a big write (issue #742; decisions 2.2 "Settle pages"). First half, branch
+  `fix/settle-pages-742`: settle pages every due group (`ZN_RECOMPUTE_PAGE`, `ZN-H508`) and halves a page past a
+  size limit by lane (`zn_logic::Halving`, `zn_settle_halvings_total`); tests in `crates/zn-server/tests/logic.rs`
+  and `limits.rs` (fixture `tests/common/settle.rs`) and `crates/zn-install/tests/shipped.rs`. Second half: a
+  delete over its inline bound starts the cascade job (cascade part 3).
 
 ## Background 1: Batch B and module base follow-ups
 

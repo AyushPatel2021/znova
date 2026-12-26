@@ -487,6 +487,7 @@ pub fn err(answer: &(StatusCode, Json)) -> (StatusCode, &str, Option<&str>) {
 
 pub mod jobs;
 pub mod serve;
+pub mod settle;
 pub mod shop;
 
 // ── renamed fields (C5b: answers counted under the names they are written with) ──
