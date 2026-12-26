@@ -15,7 +15,9 @@ use std::collections::BTreeSet;
 use std::error::Error;
 
 use common::id;
-use zn_sql::query::{Col, Cond, Reach, ReachEdge, RowLock, Select, TableRef, TenantId, Value};
+use zn_sql::query::{
+    Col, Cond, Delete, Reach, ReachEdge, RowLock, Select, TableRef, TenantId, Value,
+};
 use zn_testkit::TestDb;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -468,5 +470,204 @@ async fn a_refused_declare_keeps_or_fails_the_transaction_as_it_should() -> Resu
     assert_eq!(got, tree_rows());
     tx.close_reach(walk).await?;
     tx.rollback().await?;
+    Ok(())
+}
+
+// ── a row attached below the walk by another transaction | delete walk race (#741) ──
+
+/// Four tables with real foreign keys and forced row-level security: `race_b` cascades from
+/// `race_a`, `race_c` from `race_b` (two levels below a root), and `race_d` empties its reference to
+/// `race_c` (`SET NULL (c_id)`). Root 1 holds child 10, grandchild 100 and its reference 1000; root
+/// 2 holds child 20, grandchild 200 and its reference 2000.
+const RACE: &str = r"
+CREATE TABLE race_a (tenant_id bigint NOT NULL, id bigint NOT NULL, PRIMARY KEY (tenant_id, id));
+CREATE TABLE race_b (tenant_id bigint NOT NULL, id bigint NOT NULL, a_id bigint NOT NULL,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, a_id) REFERENCES race_a (tenant_id, id) ON DELETE CASCADE);
+CREATE TABLE race_c (tenant_id bigint NOT NULL, id bigint NOT NULL, b_id bigint NOT NULL,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, b_id) REFERENCES race_b (tenant_id, id) ON DELETE CASCADE);
+CREATE TABLE race_d (tenant_id bigint NOT NULL, id bigint NOT NULL, c_id bigint,
+  PRIMARY KEY (tenant_id, id),
+  FOREIGN KEY (tenant_id, c_id) REFERENCES race_c (tenant_id, id) ON DELETE SET NULL (c_id));
+CREATE INDEX ON race_b (tenant_id, a_id);
+CREATE INDEX ON race_c (tenant_id, b_id);
+CREATE INDEX ON race_d (tenant_id, c_id);
+ALTER TABLE race_a ENABLE ROW LEVEL SECURITY; ALTER TABLE race_a FORCE ROW LEVEL SECURITY;
+ALTER TABLE race_b ENABLE ROW LEVEL SECURITY; ALTER TABLE race_b FORCE ROW LEVEL SECURITY;
+ALTER TABLE race_c ENABLE ROW LEVEL SECURITY; ALTER TABLE race_c FORCE ROW LEVEL SECURITY;
+ALTER TABLE race_d ENABLE ROW LEVEL SECURITY; ALTER TABLE race_d FORCE ROW LEVEL SECURITY;
+CREATE POLICY tenant ON race_a USING ({policy}) WITH CHECK ({policy});
+CREATE POLICY tenant ON race_b USING ({policy}) WITH CHECK ({policy});
+CREATE POLICY tenant ON race_c USING ({policy}) WITH CHECK ({policy});
+CREATE POLICY tenant ON race_d USING ({policy}) WITH CHECK ({policy});
+INSERT INTO race_a VALUES (1, 1), (1, 2);
+INSERT INTO race_b VALUES (1, 10, 1), (1, 20, 2);
+INSERT INTO race_c VALUES (1, 100, 10), (1, 200, 20);
+INSERT INTO race_d VALUES (1, 1000, 100), (1, 2000, 200);
+";
+
+/// The delete of `race_a` row 1: `race_a` is tag 0, `race_b` 1, `race_c` 2 and the emptied `race_d`
+/// references 3.
+fn race() -> Reach {
+    Reach {
+        tenant: TenantId(1),
+        roots: vec![1],
+        edges: vec![
+            edge(Reach::ROOT, "race_b", "a_id", 1),
+            edge(1, "race_c", "b_id", 2),
+            edge(2, "race_d", "c_id", 3),
+        ],
+    }
+}
+
+/// `SELECT id FROM <table> WHERE <filter>` of tenant 1, as `zn_app`.
+fn ids_of(table: &str, filter: Cond) -> Select {
+    Select {
+        tenant: TenantId(1),
+        from: TableRef {
+            table: id(table),
+            alias: id("r"),
+        },
+        columns: vec![Col {
+            alias: id("r"),
+            column: id("id"),
+        }],
+        filter,
+        order: vec![],
+        limit: None,
+        offset: None,
+    }
+}
+
+/// Every `(tag, id)` of tenant 1 a delete of root 1 can remove or empty, as committed now: the rows
+/// of `race_a`, `race_b` and `race_c` under their tags and the `race_d` rows whose reference is set.
+async fn present(db: &zn_sql::Db) -> Result<BTreeSet<(i64, i64)>> {
+    let tx = db.begin(TenantId(1)).await?;
+    let set = Cond::IsNull {
+        col: Col {
+            alias: id("r"),
+            column: id("c_id"),
+        },
+        negated: true,
+    };
+    let mut out = BTreeSet::new();
+    for (tag, table, filter) in [
+        (0, "race_a", Cond::True),
+        (1, "race_b", Cond::True),
+        (2, "race_c", Cond::True),
+        (3, "race_d", set),
+    ] {
+        for row in tx.select(&ids_of(table, filter)).await? {
+            if let [Some(Value::Int(n))] = row.as_slice() {
+                out.insert((tag, *n));
+            }
+        }
+    }
+    tx.rollback().await?;
+    Ok(out)
+}
+
+/// How another transaction attaches a row below the walk's child 10 while the delete of root 1 is
+/// open: a new grandchild of it (with a reference to that grandchild), or root 2's grandchild 200
+/// moved under it.
+const ATTACH: [(&str, &str); 2] = [
+    (
+        "a new grandchild",
+        "INSERT INTO race_c VALUES (1, 101, 10); INSERT INTO race_d VALUES (1, 1010, 101)",
+    ),
+    (
+        "a moved grandchild",
+        "UPDATE race_c SET b_id = 10 WHERE tenant_id = 1 AND id = 200",
+    ),
+];
+
+/// T1 locks root 1, walks its delete in pages of `page` and notes every row; T2 (the owner's own
+/// session, committing at once) attaches a row below the reached child 10 once the walk is read
+/// (`after_page`: after the first page only, the rest read after T2); T1 then deletes the root and
+/// commits. What the walk noted must be exactly what the database removed or emptied: a row the
+/// cascade takes that the walk never noted keeps a stale stored compute and loses its change note.
+/// T2 either commits before T1 deletes (and the walk must have seen its row) or is refused (its
+/// key lock waits behind T1's lock past its `lock_timeout`); either way nothing goes unnoted.
+async fn attach_during_the_walk(t: &TestDb, attach: &str, page: u32, after_page: bool) -> Result {
+    let tx = t.db().begin(TenantId(1)).await?;
+    let root = Cond::In {
+        col: Col {
+            alias: id("r"),
+            column: id("id"),
+        },
+        values: vec![Value::Int(1)],
+        negated: false,
+    };
+    assert_eq!(
+        tx.select_for_update(&ids_of("race_a", root)).await?.len(),
+        1
+    );
+    let (walk, mut rows) = tx.declare_reach(&race(), page).await?;
+    let mut noted: BTreeSet<(i64, i64)> = BTreeSet::new();
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let mut attached = None;
+    loop {
+        let last = rows.len() < page as usize;
+        noted.extend(rows);
+        if after_page && attached.is_none() {
+            attached = Some(
+                owner
+                    .script(&format!("SET lock_timeout = '200ms'; {attach}"))
+                    .await,
+            );
+        }
+        if last {
+            break;
+        }
+        rows = tx.fetch_reach(&walk, page).await?;
+    }
+    tx.close_reach(walk).await?;
+    if attached.is_none() {
+        attached = Some(
+            owner
+                .script(&format!("SET lock_timeout = '200ms'; {attach}"))
+                .await,
+        );
+    }
+    let before = present(t.db()).await?;
+    let deleted = tx
+        .delete(&Delete {
+            tenant: TenantId(1),
+            from: TableRef {
+                table: id("race_a"),
+                alias: id("r"),
+            },
+            ids: vec![1],
+            filter: Cond::True,
+        })
+        .await?;
+    assert_eq!(deleted, 1);
+    tx.commit().await?;
+    let after = present(t.db()).await?;
+    let removed: BTreeSet<(i64, i64)> = before.difference(&after).copied().collect();
+    let refused = attached
+        .ok_or("never attached")?
+        .err()
+        .and_then(|e| e.sqlstate().map(str::to_owned));
+    assert_eq!(
+        noted, removed,
+        "page {page}, attached after the first page {after_page}, T2 refused with {refused:?}: \
+         the walk noted {noted:?}, the database removed or emptied {removed:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_row_another_transaction_attaches_below_the_walk_is_noted_or_refused() -> Result {
+    for (shape, attach) in ATTACH {
+        for (page, after_page) in [(100, false), (1, false), (1, true)] {
+            let t =
+                TestDb::new("sql", &RACE.replace("{policy}", zn_sql::TENANT_POLICY_EXPR)).await?;
+            attach_during_the_walk(&t, attach, page, after_page)
+                .await
+                .map_err(|e| format!("{shape}: {e}"))?;
+        }
+    }
     Ok(())
 }
