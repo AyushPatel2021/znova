@@ -627,6 +627,7 @@ Both from the measured review of 2026-12-26. #717: framework migration `jobs-000
 running branch of the busy check and of a tick's firings probes; the plan gate holds a running backlog
 (`zn-sql/tests/queue_plans.rs`: 4 to 6 buffers per busy check, 4,188 in a sequential scan without the index).
 #718: a barren tenant's skip doubles from one poll up to `ZN_JOBS_BARREN_MAX_MS` (60,000 by default), ends early when
-the due listing shows more due jobs than the barren visit saw or a visit finds work (`zn-jobs/src/serve.rs`, unit
+the due listing shows more due jobs than the fewest seen since the barren visit or a visit finds work, and never backs
+off at the listing's count cap (`zn-jobs/src/serve.rs`, unit
 tests in `serve/tests.rs`, `tests/barren.rs`). Decisions 2.3 "Leases" (*Back-off*) and the busy check's
 *Running jobs by kind*.
