@@ -1921,6 +1921,16 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   row is re-decided with a new date; under 14 days before (`EXCEPTION_WARN_DAYS`) it prints a warning, never a
   failure. A verdict with no such date or two, a date that is not a day, a register with no Verdict table, or an
   unreadable file fails; dates in other cells are not read.
+- Note dates (`check_note_dates`, RO6: a note dated the next day reached two pull requests in a row, #774 and #781),
+  reading the diff: with `--staged` or `--base`, every added line of a tracked `.md` file at the top or under
+  `docs/` (not `docs/generated/`) dates a note at most on the day it is committed. A note's date is the first
+  thing in its parentheses, or follows `owner` or `lead` and a comma there ("(owner, 2026-12-15)",
+  "(2026-12-24, #561"), also when the line wraps right after that opening. The day is today's local day with
+  `--staged`, and with `--base` the latest committer day of `base..HEAD` (an amend keeps the author day, not this
+  one), each read in the commit's own time zone. The diff uses fixed prefixes and no external differ, so a user's
+  `diff.noprefix` or `diff.mnemonicPrefix` changes nothing. A due date ("by 2027-01-09", "(until 2027-01-01)", "at
+  most 2027-03-31") is not read. A full run (no flag) has no diff and checks nothing; a `--base` that cannot be
+  diffed fails.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
