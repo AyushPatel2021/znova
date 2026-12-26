@@ -21,7 +21,7 @@
 // (`sandbox.ts`), so a forged result, or bytes written beside the real one, are refused. Everything the
 // result path needs is captured first (`writeSync`, `JSON.stringify`, the HMAC, the process's low-level
 // exit), and `process.exit` and `process.reallyExit` are replaced by functions that refuse
-// (`load.ts` `freezeExit`), so `finish` is the only way out and definitions cannot end the process
+// (`seal.ts` `freezeExit`), so `finish` is the only way out and definitions cannot end the process
 // early with a result of their own. They can still shape the CONTENT of the result (it is the module's
 // own code, and `JSON.stringify` calls methods such as `toJSON`), so the parent treats the result as
 // untrusted and re-checks it (`template.ts`).
@@ -46,8 +46,9 @@ import { disabledNames } from "./disabled.ts";
 import { emitTemplate, validateParts } from "./emit.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { glueStandIn } from "./glue.ts";
-import { freezeExit, impure, loadModule, sealGlobals } from "./load.ts";
+import { loadModule } from "./load.ts";
 import { keyed, writeSigned } from "./sandbox-sign.ts";
+import { freezeExit, impure, sealGlobals } from "./seal.ts";
 import type { CheckedFiles } from "./shadow.ts";
 import { DEFINITION_LIMITS, setDefinitionLimits } from "./snapshot.ts";
 

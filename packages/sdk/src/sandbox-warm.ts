@@ -23,6 +23,7 @@ await import("./errors.ts");
 await import("./glue.ts");
 await import("./load.ts");
 await import("./sandbox-sign.ts");
+await import("./seal.ts");
 await import("./snapshot.ts");
 // What module files import.
 await import("./index.ts");

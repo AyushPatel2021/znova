@@ -233,7 +233,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
   that does not apply is tolerated only through `audit.ignore` with a reason and a DEPENDENCIES.md line).
 - Modules (CI): every module builds with `zn-build --frozen` and matches its committed `dist/`; `zn check` and
-  `zn test` pass over all of them; shipped data is checked by `modules/data.test.ts`.
+  `zn test` pass over all of them; shipped data is checked by `zn-build`'s data check in the same build.
 - TypeScript (CI, pre-commit): `pnpm lint` (oxlint with type-aware promise rules, warnings fail) and
   `check_repo.py`'s whitespace check (decisions 9).
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans, the build-script allowlist, sources, advisories; CI also runs fmt, clippy with

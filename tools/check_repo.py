@@ -2431,8 +2431,8 @@ TOOL_TEST_STEP = re.compile(r"^\s*(?:-\s+)?run:\s+(?:(?:python3|node|bash|sh)\s+
 PRE_COMMIT = ".githooks/pre-commit"
 PRE_COMMIT_TOOLS = re.compile(r"^for tool in ((?:[^;\n]|\\\n)*); do$", re.M)
 TOOL_TEST_REASONS = {
-    "tools/base_data.py": "a generator run by hand on a downloaded, hash-pinned data set; modules/data.test.ts checks "
-                          "every file it writes",
+    "tools/base_data.py": "a generator run by hand on a downloaded, hash-pinned data set; zn-build's data check "
+                          "checks every file it writes on every build of modules/",
     "tools/formula_vectors.py": "a generator: check_vectors runs it and compares spec/vectors/formula.json byte for "
                                 "byte, and packages/sdk/test/formula-vectors.test.ts runs every vector",
     "tools/generate_vectors.py": "a generator: check_vectors runs it and compares spec/vectors/generate.json byte "
@@ -3328,7 +3328,7 @@ def module_imports_self_test() -> None:
                 'fn c() -> &\'static str { r#"modules/base"# }\n'
                 'const D: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../modules/base/dist/logic.js"));\n'
                 'const E: &str = "x/../modules/y";\n')
-    rust_good = ('//! Checked like `modules/data_check.ts` does.\n'
+    rust_good = ('//! Checked like `modules/base/module.ts` says.\n'
                  '// include_str!("../../modules/base/dist/logic.js")\n'
                  'const S: &str = "node_modules/@znova/sdk/src/cli";\n'
                  'const T: &str = "spec/examples/modules/x";\n'
@@ -3342,7 +3342,7 @@ def module_imports_self_test() -> None:
               'const r = require("@znova/base/roles");\n'
               'const p = join(root, "../../modules/base");\n')
     ts_good = ('// import x from "../../../modules/base/module.ts";\n'
-               '/* the bundle path for checkers outside the SDK (modules/data_check.ts) */\n'
+               '/* a helper beside the modules (modules/data.test.ts) */\n'
                'import { defineModule } from "./define.ts";\n'
                'import ts from "typescript";\n'
                'const dir = "node_modules/typescript";\n'
@@ -3374,7 +3374,7 @@ def module_imports_self_test() -> None:
         for module in ("base", "sales"):
             (root / f"modules/{module}").mkdir(parents=True)
             (root / f"modules/{module}/module.ts").write_text("export default {};\n")
-        (root / "modules/data_check.ts").write_text("\n")
+        (root / "modules/data.test.ts").write_text("\n")
         git("add", ".", cwd=root)
         files = git("ls-files", cwd=root).splitlines()
         found = check_module_imports(files, root)

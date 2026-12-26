@@ -8,7 +8,7 @@
 //
 // The bundle is the text the parent read and hashed against the manifest, imported here as a `data:` module; it
 // imports nothing (a hook refuses every import a `data:` module makes). Module code runs only after the signer is
-// keyed, the exits are frozen and the globals sealed (`load.ts`), so the result path is the parent's alone, and the
+// keyed, the exits are frozen and the globals sealed (`seal.ts`), so the result path is the parent's alone, and the
 // parent re-checks the result's shape anyway.
 
 // First: the built-ins the sandbox uses are captured before anything else runs.
@@ -17,9 +17,9 @@ import "./primordials.ts";
 import { registerHooks } from "node:module";
 import process from "node:process";
 
-import { freezeExit, sealGlobals } from "./load.ts";
 import type { Batch, Column, Violation } from "./logic-types.ts";
 import { keyed, writeSigned } from "./sandbox-sign.ts";
+import { freezeExit, sealGlobals } from "./seal.ts";
 
 /** A batch column on the wire: text as strings, ints and refs as decimal strings (JSON has no BigInt), bools as 0 and 1. */
 export type WireColumn = { readonly text: readonly (string | null)[] } | { readonly int: readonly string[] } | { readonly bool: readonly number[] };

@@ -1,0 +1,587 @@
+// zn-build's data check (`data-check.ts`, #312): each kind of bad shipped data file is refused (fixtures in a
+// scratch folder, so a checker that passed everything would fail here), the measured protections hold (links
+// refused, the byte limit, linear key lookups, only the hashed bundle text runs), the logic constraints run in
+// the data sandbox (`data-logic.ts`, `sandbox.ts` `logicInSandbox`) and nowhere else, and `zn-build --frozen`
+// fails a module whose shipped data breaks a check.
+
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import process from "node:process";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { checkData, checkLoaded, type DataFile, type DataRecord, type LogicAnswer, type LogicRunner, MAX_FILE_BYTES, renderDataFile } from "../src/data-check.ts";
+import type { Batch, Violation } from "../src/logic-types.ts";
+import { logicInSandbox } from "../src/sandbox.ts";
+import { MODULE_TS, withScratch, writeModule } from "./helpers.ts";
+
+/** The data sandbox with the build's default caps. */
+const sandboxed = logicInSandbox({ timeoutMs: 60_000, heapMb: 256, resultBytes: 16 * 1024 * 1024 });
+const ZN_BUILD = fileURLToPath(new URL("../src/cli/zn-build.ts", import.meta.url));
+
+/**
+ * A stand-in for the many fixture cases below, which would each start a sandbox: it imports the bundle in this
+ * process, so it only ever gets this file's own fixture text (the tests marked "in the sandbox" run the real one).
+ */
+const inProcess: LogicRunner = async (_module, bundle, calls, params): Promise<LogicAnswer> => {
+  let exports: Record<string, unknown>;
+  try {
+    exports = (await import(`data:text/javascript;charset=utf-8,${encodeURIComponent(bundle)}`)) as Record<string, unknown>;
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+  return {
+    results: calls.map((call) => {
+      const fn = exports[call.function];
+      return typeof fn === "function" ? ((fn as (batch: Batch, p: object) => Violation[])(call.batch, params)) : "missing";
+    }),
+  };
+};
+
+// ── Fixtures ──
+
+const LOGIC = [
+  "export function codeUpper(batch) {",
+  '  return batch.cols.code.flatMap((c, row) => (c !== null && c !== c.toUpperCase() ? [{ row, field: "code", message: `${c} is not upper case` }] : []));',
+  "}",
+  "export function levelOk(batch) {",
+  '  return Array.from(batch.cols.level).flatMap((l, row) => (l > 10n ? [{ row, field: "level", message: `level ${l} is above 10` }] : []));',
+  "}",
+  "",
+].join("\n");
+
+const field = (name: string, type: object, extra: object = {}): object => ({ name, stable_id: 1, label: name, help: name, type, ...extra });
+const text = (name: string, extra: object = {}): object => field(name, { kind: "string", max: 8 }, { pii: false, ...extra });
+const ref = (name: string, target: string, extra: object = {}): object => field(name, { kind: "ref", target }, extra);
+const model = (id: string, fields: readonly object[], extra: object = {}): object => ({ id, stable_id: 1, label: id, help: id, fields, ...extra });
+
+interface Variant {
+  readonly depends?: readonly string[];
+  /** Extra constraints on shop:color. */
+  readonly constraints?: readonly object[];
+}
+
+function manifest(variant: Variant): object {
+  const depends = variant.depends ?? [];
+  const color = [
+    text("code", { required: true }),
+    text("name", { required: true }),
+    field("active", { kind: "bool" }, { default: true }),
+    field("count", { kind: "int" }, { compute: { function: "codeUpper", depends: ["code"] } }),
+    ref("best", "shop:shade"),
+    field("level", { kind: "int" }),
+    field("weight", { kind: "decimal", precision: 4, scale: 2 }),
+    field("tone", { kind: "enum", values: [{ key: "warm", label: "Warm" }] }),
+    field("since", { kind: "date" }, { pii: false }),
+    field("at", { kind: "datetime" }, { pii: false }),
+  ];
+  return {
+    format: 1,
+    module: { name: "shop", version: "0.1.0", framework: "^0.1", label: "shop", summary: "shop", ...(depends.length > 0 ? { depends } : {}) },
+    models: [
+      model("shop:color", color, {
+        constraints: [
+          { kind: "unique", name: "code_unique", fields: ["code"], message: "Codes are unique" },
+          { kind: "logic", name: "code_upper", function: "codeUpper", depends: ["code"], message: "Codes are upper case" },
+          { kind: "logic", name: "level_ok", function: "levelOk", depends: ["level"], message: "Levels are at most 10" },
+          ...(variant.constraints ?? []),
+        ],
+      }),
+      model("shop:shade", [ref("color", "shop:color", { required: true }), text("name"), ref("parent", "shop:shade")]),
+      model("shop:member", [text("login", { required: true }), field("grants", { kind: "ref_many", target: "shop:grant" })]),
+      model("shop:grant", [text("key", { required: true })]),
+    ],
+    principal: { model: "shop:member", login: "login", active: "login", roles: "grants.key", company: "login", companies: "login" },
+    logic: { file: "dist/logic.js", sha256: createHash("sha256").update(LOGIC, "utf8").digest("hex"), exports: ["codeUpper", "levelOk"], files: [{ path: "logic/color.ts", line: 1 }] },
+  };
+}
+
+type Body = { model: string; records: DataRecord[] } | string;
+
+const GOOD: Record<string, Body> = {
+  "data/color.json": {
+    model: "shop:color",
+    records: [
+      { key: "red", values: { code: "RED", name: "Red", level: 3, weight: "12.50", tone: "warm", since: "2026-01-31", at: "2026-01-31T10:00:00Z" } },
+      { key: "blue", values: { code: "BLUE", name: "Blue", active: false } },
+    ],
+  },
+  "data/shade.json": { model: "shop:shade", records: [{ key: "dark_red", values: { color: { $key: "shop.red" }, name: "Dark" } }, { key: "darker_red", values: { color: { $key: "shop.red" }, parent: { $key: "shop.dark_red" } } }] },
+  "demo/shade.json": { model: "shop:shade", records: [{ key: "pale_blue", values: { color: { $key: "shop.blue" } } }] },
+};
+
+interface Setup {
+  /** `null` removes a file; a path may leave `shop/`. */
+  readonly change?: Record<string, Body | null>;
+  readonly variant?: Variant;
+  /** Symbolic links (path inside shop/ to a target path inside shop/), made after the files. */
+  readonly links?: Record<string, string>;
+  readonly extra?: (shop: string) => void;
+  readonly runLogic?: LogicRunner;
+}
+
+/**
+ * Findings for the folders of `<scratch>/modules/` (module `shop` holding GOOD with the setup's changes, and
+ * `other`), named relative to the scratch folder, so every finding reads `modules/shop/...` as in CI.
+ */
+async function findings(setup: Setup = {}): Promise<string[]> {
+  const root = mkdtempSync(join(tmpdir(), "zn-data-test-"));
+  const modules = join(root, "modules");
+  try {
+    for (const name of ["shop", "other"]) {
+      mkdirSync(join(modules, name, "dist"), { recursive: true });
+      writeFileSync(join(modules, name, "module.ts"), "");
+    }
+    writeFileSync(join(modules, "shop", "dist", "manifest.json"), JSON.stringify(manifest(setup.variant ?? {})));
+    writeFileSync(join(modules, "shop", "dist", "logic.js"), LOGIC);
+    writeFileSync(join(modules, "other", "dist", "manifest.json"), JSON.stringify({ format: 1, module: { name: "other", version: "0.1.0", framework: "^0.1", label: "o", summary: "o" } }));
+    for (const [path, body] of Object.entries({ ...GOOD, ...setup.change })) {
+      if (body === null) continue;
+      const file = join(modules, "shop", path);
+      mkdirSync(join(file, ".."), { recursive: true });
+      writeFileSync(file, typeof body === "string" ? body : renderDataFile(body.model, body.records));
+    }
+    for (const [path, target] of Object.entries(setup.links ?? {})) symlinkSync(join(modules, "shop", target), join(modules, "shop", path));
+    setup.extra?.(join(modules, "shop"));
+    const dirs = readdirSync(modules).map((name) => join(modules, name));
+    return await checkData(dirs, { runLogic: setup.runLogic ?? inProcess, base: root });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const colors = (...records: DataRecord[]): Body => ({ model: "shop:color", records });
+const shades = (...records: DataRecord[]): Body => ({ model: "shop:shade", records });
+const red = (values: Readonly<Record<string, unknown>>): DataRecord => ({ key: "red", values: { code: "RED", name: "Red", ...values } });
+
+/** A setup step: `shop`'s bundle replaced by `bundle`, with the manifest's sha256 to match. */
+const withBundle = (bundle: string) => (shop: string): void => {
+  writeFileSync(join(shop, "dist", "logic.js"), bundle);
+  const path = join(shop, "dist", "manifest.json");
+  const built = JSON.parse(readFileSync(path, "utf8")) as { logic: { sha256: string } };
+  built.logic.sha256 = createHash("sha256").update(bundle, "utf8").digest("hex");
+  writeFileSync(path, JSON.stringify(built));
+};
+
+test("the good fixture passes, in the sandbox too", async () => {
+  assert.deepEqual(await findings(), []);
+  assert.deepEqual(await findings({ runLogic: sandboxed }), []);
+});
+
+test("checkData refuses each kind of bad data file", async () => {
+  const cases: readonly [string, Record<string, Body | null>, RegExp, Variant?][] = [
+    ["forward reference", { "data/shade.json": shades({ key: "a", values: { color: { $key: "shop.red" }, parent: { $key: "shop.b" } } }, { key: "b", values: { color: { $key: "shop.red" } } }) }, /b comes later in the same file/],
+    ["cycle between files", { "data/color.json": colors(red({ best: { $key: "shop.dark_red" } })) }, /reference each other in a cycle/],
+    ["demo hides no data cycle", { "data/color.json": colors(red({ best: { $key: "shop.dark_red" } })), "demo/color.json": colors({ key: "green", values: { code: "GREEN", name: "Green" } }) }, /reference each other in a cycle/],
+    [
+      "demo cycle beside data files",
+      {
+        "demo/color.json": colors({ key: "green", values: { code: "GREEN", name: "Green", best: { $key: "shop.pale_green" } } }),
+        "demo/shade.json": shades({ key: "pale_green", values: { color: { $key: "shop.green" } } }),
+      },
+      /reference each other in a cycle/,
+    ],
+    ["principal model", { "data/member.json": { model: "shop:member", records: [{ key: "a", values: { login: "a" } }] } }, /principal or its role model/],
+    ["role model", { "data/grant.json": { model: "shop:grant", records: [{ key: "a", values: { key: "shop:user" } }] } }, /principal or its role model/],
+    ["unknown field", { "data/color.json": colors(red({ shade: "x" })) }, /has no field shade/],
+    ["system field", { "data/color.json": colors(red({ id: 4 })) }, /id is a system column/],
+    ["computed field", { "data/color.json": colors(red({ count: 1 })) }, /count is computed or secret/],
+    ["file named after another model", { "data/colors.json": colors(red({})) }, /holds shop:color; a module ships records of its own models only/],
+    ["file name not snake_case", { "data/Color.json": colors(red({})) }, /data files are <entity>.json/],
+    ["model the module lacks", { "data/thing.json": { model: "shop:thing", records: [] } }, /shop has no model shop:thing/],
+    ["another module's model", { "data/other_thing.json": { model: "other:thing", records: [] } }, /own models only/],
+    ["not JSON", { "data/color.json": "{" }, /not JSON/],
+    ["$key outside depends", { "data/shade.json": shades({ key: "a", values: { color: { $key: "other.red" } } }) }, /other.red names neither this module nor one in its depends/],
+    ["missing target", { "data/shade.json": shades({ key: "a", values: { color: { $key: "shop.green" } } }) }, /shop.green is no shop:color record/],
+    ["data into demo", { "data/shade.json": shades({ key: "a", values: { color: { $key: "shop.red" }, parent: { $key: "shop.pale_blue" } } }) }, /shop.pale_blue is no shop:shade record in modules\/shop\/data$/],
+    ["duplicate key", { "data/color.json": colors(red({}), { key: "red", values: { code: "ROSE", name: "Rose" } }) }, /key red appears twice/],
+    ["key in data and demo", { "demo/color.json": colors({ key: "red", values: { code: "ROSE", name: "Rose" } }) }, /key red is also in modules\/shop\/data\/color.json/],
+    ["unique broken", { "data/color.json": colors(red({}), { key: "rose", values: { code: "RED", name: "Rose" } }) }, /rose: breaks code_unique/],
+    ["unique broken across data and demo", { "demo/color.json": colors({ key: "rose", values: { code: "RED", name: "Rose" } }) }, /demo\/color.json rose: breaks code_unique/],
+    ["required missing", { "data/color.json": colors({ key: "red", values: { code: "RED" } }) }, /required name is missing/],
+    ["required null", { "data/color.json": colors(red({ name: null })) }, /required name is null/],
+    ["bool", { "data/color.json": colors(red({ active: "yes" })) }, /active: true or false/],
+    ["int, not run by logic", { "data/color.json": colors(red({ level: 2.5 })) }, /level: a whole number/],
+    ["decimal", { "data/color.json": colors(red({ weight: 12.5 })) }, /weight: a decimal string/],
+    ["decimal fit", { "data/color.json": colors(red({ weight: "123.4" })) }, /123.4 does not fit decimal\(4, 2\)/],
+    ["decimal scale", { "data/color.json": colors(red({ weight: "1.234" })) }, /1.234 does not fit decimal\(4, 2\)/],
+    ["enum", { "data/color.json": colors(red({ tone: "cold" })) }, /tone: one of warm/],
+    ["date", { "data/color.json": colors(red({ since: "31/01/2026" })) }, /since: an ISO date/],
+    ["datetime", { "data/color.json": colors(red({ at: "2026-01-31T10:00" })) }, /at: an ISO date-time with an offset/],
+    ["too long", { "data/color.json": colors(red({ code: "REDREDRED" })) }, /code: longer than 8 characters/],
+    ["bad key", { "data/color.json": colors({ key: "Red", values: { code: "RED", name: "Red" } }) }, /key "Red" is not snake_case/],
+    ["logic constraint", { "data/color.json": colors(red({ code: "Red" })) }, /red: breaks code_upper: Red is not upper case/],
+    ["logic constraint on an int", { "data/color.json": colors(red({ level: 11 })) }, /red: breaks level_ok: level 11 is above 10/],
+    ["constraint it cannot batch", {}, /constraint best_named depends on best.name, which the data check cannot build a batch for yet; extend column\(\) in packages\/sdk\/src\/data-check.ts/, { constraints: [{ kind: "logic", name: "best_named", function: "codeUpper", depends: ["best.name"], message: "m" }] }],
+    ["function not exported", {}, /missingFunction is not exported by dist\/logic.js/, { constraints: [{ kind: "logic", name: "gone", function: "missingFunction", depends: ["code"], message: "m" }] }],
+    ["layout", { "data/color.json": JSON.stringify({ format: 1, ...(colors(red({})) as object) }, null, 2) }, /not in the canonical layout/],
+    ["shape", { "data/color.json": '{"format": 2, "model": "shop:color", "records": []}\n' }, /a data file is/],
+    ["stale bundle", { "dist/logic.js": `${LOGIC}\n` }, /does not match the manifest's sha256/],
+    ["module not built", { "../ghost/module.ts": "" }, /modules\/ghost: not built/],
+  ];
+  for (const [name, change, expected, variant] of cases) {
+    const found = await findings({ change, ...(variant === undefined ? {} : { variant }) });
+    assert.ok(
+      found.some((f) => expected.test(f)),
+      `${name}: expected ${String(expected)} in ${JSON.stringify(found)}`,
+    );
+  }
+});
+
+test("a reference into a module listed in depends passes the visibility check", async () => {
+  const found = await findings({ change: { "data/shade.json": shades({ key: "a", values: { color: { $key: "other.red" } } }) }, variant: { depends: ["other"] } });
+  assert.deepEqual(found, ["modules/shop/data/shade.json a: other.red is no shop:color record in modules/other/data"]);
+});
+
+test("a reference into a module outside the build is left to install", async () => {
+  const root = mkdtempSync(join(tmpdir(), "zn-data-test-"));
+  try {
+    const shop = join(root, "modules", "shop");
+    mkdirSync(join(shop, "dist"), { recursive: true });
+    writeFileSync(join(shop, "module.ts"), "");
+    const built = { ...manifest({ depends: ["other"] }), logic: undefined };
+    writeFileSync(join(shop, "dist", "manifest.json"), JSON.stringify(built));
+    writeModule(shop, { "data/shade.json": renderDataFile("shop:shade", [{ key: "a", values: { color: { $key: "other.red" } } }]) });
+    assert.deepEqual(await checkData([shop], { runLogic: inProcess, base: root }), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ── Logic constraints in the data sandbox ──
+
+test("logic constraints run in the sandbox: violations on text and int columns, a missing function", async () => {
+  const found = await findings({
+    change: { "data/color.json": colors(red({ code: "Red", level: 11 }), { key: "blue", values: { code: "BLUE", name: "Blue" } }) },
+    variant: { constraints: [{ kind: "logic", name: "gone", function: "missingFunction", depends: ["code"], message: "m" }] },
+    runLogic: sandboxed,
+  });
+  assert.deepEqual(found, [
+    "modules/shop/data/color.json red: breaks code_upper: Red is not upper case",
+    "modules/shop/data/color.json red: breaks level_ok: level 11 is above 10",
+    "modules/shop: missingFunction is not exported by dist/logic.js",
+  ]);
+});
+
+test("a bundle that throws while loading is one finding, not a crash", async () => {
+  for (const runLogic of [inProcess, sandboxed]) {
+    const thrown = await findings({ extra: withBundle(`throw new Error("boom");\n${LOGIC}`), runLogic });
+    assert.deepEqual(thrown, ["modules/shop/dist/logic.js: cannot be loaded (boom)"]);
+  }
+});
+
+test("a constraint that throws, returns no list or names a row outside its batch is a finding of its file", async () => {
+  const bundle = [
+    LOGIC,
+    'export function boom() { throw new Error("no luck"); }',
+    "export function notList() { return 3; }",
+    'export function farRow(batch) { return [{ row: batch.length, message: "past the end" }]; }',
+    'export function noRow() { return [{ message: "where" }]; }',
+    "",
+  ].join("\n");
+  const constraints = ["boom", "notList", "farRow", "noRow"].map((fn) => ({ kind: "logic", name: `c_${fn}`, function: fn, depends: ["code"], message: "m" }));
+  const found = await findings({ variant: { constraints }, extra: withBundle(bundle), runLogic: sandboxed });
+  assert.deepEqual(found, [
+    "modules/shop/data/color.json: constraint c_boom threw (no luck)",
+    "modules/shop/data/color.json: constraint c_notList threw (it did not return a list of violations)",
+    "modules/shop/data/color.json: constraint c_farRow threw (it returned a violation whose row 2 is not a row of the batch (0 to 1))",
+    "modules/shop/data/color.json: constraint c_noRow threw (it returned a violation whose row undefined is not a row of the batch (0 to 1))",
+  ]);
+});
+
+test("module code in the sandbox reaches no file, environment, exit or import", async () => {
+  const probe = (body: string): string =>
+    `${LOGIC}export function probe(batch) {\n  try {\n    ${body}\n    return [{ row: 0, message: "reached" }];\n  } catch (error) {\n    return [{ row: 0, message: "refused: " + String(error && error.message) }];\n  }\n}\n`;
+  const constraints = [{ kind: "logic", name: "probe", function: "probe", depends: ["code"], message: "m" }];
+  const run = (body: string): Promise<string[]> => findings({ variant: { constraints }, extra: withBundle(probe(body)), runLogic: sandboxed });
+  // The sandbox starts with an empty environment, whatever this process holds.
+  const env = await run(`if (Object.keys(process.env).length > 0) throw new Error("the environment is visible");`);
+  assert.deepEqual(env, ["modules/shop/data/color.json red: breaks probe: reached"]);
+  for (const body of [`process.getBuiltinModule("node:fs").readFileSync("/etc/hostname", "utf8");`, "process.exit(0);", "process.reallyExit(0);", "process.binding('fs');", 'setTimeout(() => {}, 1);', 'fetch("http://127.0.0.1:9/");']) {
+    const found = await run(body);
+    assert.equal(found.length, 1, `${body}: ${found.join("\n")}`);
+    assert.match(found[0] ?? "", /^modules\/shop\/data\/color\.json red: breaks probe: refused: /, body);
+  }
+  // A static import of a built-in is refused: the bundle imports nothing.
+  const imported = await findings({ variant: { constraints }, extra: withBundle(`import { readFileSync } from "node:fs";\n${probe("readFileSync;")}`), runLogic: sandboxed });
+  assert.equal(imported.length, 1, imported.join("\n"));
+  assert.match(imported[0] ?? "", /^modules\/shop\/dist\/logic\.js: cannot be loaded \(the logic bundle imports "node:fs"\)$/);
+});
+
+test("a sandbox that runs over its time is stopped and fails the check", async () => {
+  const slow = logicInSandbox({ timeoutMs: 1000, heapMb: 256, resultBytes: 16 * 1024 * 1024 });
+  const bundle = `${LOGIC}export function spin() { for (;;) {} }\n`;
+  const constraints = [{ kind: "logic", name: "spin", function: "spin", depends: ["code"], message: "m" }];
+  await assert.rejects(() => findings({ variant: { constraints }, extra: withBundle(bundle), runLogic: slow }), /running the logic constraints of shop was stopped: it ran over 1 s \(ZN_BUILD_SANDBOX_MS\)/);
+});
+
+test("a result over the result cap is refused, never read", async () => {
+  const small = logicInSandbox({ timeoutMs: 60_000, heapMb: 256, resultBytes: 1024 });
+  const bundle = `${LOGIC}export function loud(batch) { return [{ row: 0, message: "x".repeat(4096) }]; }\n`;
+  const constraints = [{ kind: "logic", name: "loud", function: "loud", depends: ["code"], message: "m" }];
+  await assert.rejects(() => findings({ variant: { constraints }, extra: withBundle(bundle), runLogic: small }), /was stopped: it printed more than .* MB on its result channel/);
+});
+
+// ── Files read without following a link ──
+
+test("a symlinked data file is refused like a regular one is accepted", async () => {
+  assert.deepEqual(await findings(), []);
+  const linked = await findings({ change: { "data/color.json": null }, links: { "data/color.json": "demo/shade.json" } });
+  assert.ok(linked.some((e) => /data\/color\.json: ZN-M076: a data file must be a regular file/.test(e)), linked.join("\n"));
+});
+
+test("a symlinked data folder and a non-regular entry are refused", async () => {
+  const folder = await findings({ change: { "data/color.json": null, "data/shade.json": null }, links: { data: "demo" } });
+  assert.ok(folder.some((e) => /modules\/shop\/data: ZN-M076: a data folder must be a regular folder/.test(e)), folder.join("\n"));
+  const dangling = await findings({ change: { "data/color.json": null, "data/shade.json": null }, links: { data: "nowhere" } });
+  assert.ok(dangling.some((e) => /modules\/shop\/data: ZN-M076/.test(e)), dangling.join("\n"));
+  const dir = await findings({
+    extra: (shop: string): void => {
+      mkdirSync(join(shop, "data", "x.json"), { recursive: true });
+    },
+  });
+  assert.ok(dir.some((e) => /data\/x\.json: ZN-M076/.test(e)), dir.join("\n"));
+  const fifo = await findings({
+    extra: (shop: string): void => {
+      execFileSync("mkfifo", [join(shop, "data", "y.json")], { encoding: "utf8" });
+    },
+  });
+  assert.ok(fifo.some((e) => /data\/y\.json: ZN-M076/.test(e)), fifo.join("\n"));
+});
+
+test("a linked module.ts, manifest or logic bundle is refused", async () => {
+  const swap = (path: string) => (shop: string): void => {
+    rmSync(join(shop, path), { force: true });
+    symlinkSync(join(shop, "..", "other", "module.ts"), join(shop, path));
+  };
+  const module = await findings({ extra: swap("module.ts") });
+  assert.ok(module.some((e) => /modules\/shop\/module\.ts: ZN-M076/.test(e)), module.join("\n"));
+  const built = await findings({ extra: swap("dist/manifest.json") });
+  assert.ok(built.some((e) => /modules\/shop\/dist\/manifest\.json: ZN-M076/.test(e)), built.join("\n"));
+  const logic = await findings({ extra: swap("dist/logic.js") });
+  assert.ok(logic.some((e) => /modules\/shop\/dist\/logic\.js: ZN-M076/.test(e)), logic.join("\n"));
+  const dist = await findings({
+    extra: (shop: string): void => {
+      renameSync(join(shop, "dist"), join(shop, "built"));
+      symlinkSync(join(shop, "built"), join(shop, "dist"));
+    },
+  });
+  assert.ok(dist.some((e) => /modules\/shop\/dist: ZN-M076/.test(e)), dist.join("\n"));
+});
+
+test("a missing logic bundle is named, and a dist that is a file is refused", async () => {
+  const missing = await findings({
+    extra: (shop: string): void => {
+      rmSync(join(shop, "dist", "logic.js"), { recursive: true, force: true });
+    },
+  });
+  assert.ok(missing.some((e) => /modules\/shop\/dist\/logic\.js: is missing \(rebuild\)/.test(e)), missing.join("\n"));
+  const file = await findings({
+    extra: (shop: string): void => {
+      rmSync(join(shop, "dist"), { recursive: true, force: true });
+      writeFileSync(join(shop, "dist"), "");
+    },
+  });
+  assert.ok(file.some((e) => /modules\/shop\/dist: ZN-M076/.test(e)), file.join("\n"));
+});
+
+test("a stale or linked logic bundle is reported and never run", async () => {
+  const ran: string[] = [];
+  const recording: LogicRunner = (module, bundle, calls, params) => {
+    ran.push(bundle);
+    return inProcess(module, bundle, calls, params);
+  };
+  const bad = { "data/color.json": colors(red({ code: "Red" })) };
+  const stale = await findings({
+    change: bad,
+    runLogic: recording,
+    extra: (shop: string): void => {
+      writeFileSync(join(shop, "dist", "logic.js"), `${LOGIC}\n// stale\n`);
+    },
+  });
+  assert.ok(stale.some((e) => /dist\/logic\.js: does not match the manifest's sha256/.test(e)), stale.join("\n"));
+  const linked = await findings({
+    change: bad,
+    runLogic: recording,
+    extra: (shop: string): void => {
+      writeFileSync(join(shop, "elsewhere.js"), LOGIC);
+      rmSync(join(shop, "dist", "logic.js"), { recursive: true, force: true });
+      symlinkSync(join(shop, "elsewhere.js"), join(shop, "dist", "logic.js"));
+    },
+  });
+  assert.ok(linked.some((e) => /dist\/logic\.js: ZN-M076/.test(e)), linked.join("\n"));
+  assert.deepEqual(ran, []);
+  for (const found of [stale, linked]) assert.ok(!found.some((e) => /breaks code_upper/.test(e)), found.join("\n"));
+  // The happy path runs exactly the checked bundle text: the same data's violation is found.
+  const good = await findings({ change: bad, runLogic: recording });
+  assert.ok(good.some((e) => /red: breaks code_upper: Red is not upper case/.test(e)), good.join("\n"));
+  assert.deepEqual(ran, [LOGIC]);
+});
+
+// ── Limits and linear work (rule 18) ──
+
+test("a manifest that is not JSON, or a logic.file that leaves dist/, is a finding, not a crash", async () => {
+  const garbage = await findings({
+    extra: (shop: string): void => {
+      writeFileSync(join(shop, "dist", "manifest.json"), "{");
+    },
+  });
+  assert.ok(garbage.some((e) => /modules\/shop\/dist\/manifest\.json: ZN-M076: not a JSON manifest/.test(e)), garbage.join("\n"));
+  const notObject = await findings({
+    extra: (shop: string): void => {
+      writeFileSync(join(shop, "dist", "manifest.json"), "null");
+    },
+  });
+  assert.ok(notObject.some((e) => /not a JSON manifest/.test(e)), notObject.join("\n"));
+  for (const file of ["../module.ts", "dist/../module.ts", "/etc/hostname", "dist", "", "dist/", "dist/.", "dist/..", "dist/sub/logic.js", "./dist/logic.js", "dist/other.js", "dist/logic.js\u0000", "dist/logic.js/"]) {
+    const escaped = await findings({
+      extra: (shop: string): void => {
+        const path = join(shop, "dist", "manifest.json");
+        const built = JSON.parse(readFileSync(path, "utf8")) as { logic: { file: string } };
+        built.logic.file = file;
+        writeFileSync(path, JSON.stringify(built));
+      },
+    });
+    assert.ok(escaped.some((e) => /ZN-M076: logic\.file .* is not dist\/logic\.js, the one bundle file the build writes/.test(e)), `${JSON.stringify(file)}: ${escaped.join("\n")}`);
+  }
+});
+
+test("a file over the byte limit is refused with ZN-M095 and never read", async () => {
+  const big = (path: string) => (shop: string): void => writeFileSync(join(shop, path), new Uint8Array(MAX_FILE_BYTES + 1));
+  const data = await findings({ extra: big("data/color.json") });
+  assert.ok(data.some((e) => /modules\/shop\/data\/color\.json: ZN-M095: the file is larger than 33554432 bytes/.test(e)), data.join("\n"));
+  const built = await findings({ extra: big("dist/manifest.json") });
+  assert.ok(built.some((e) => /modules\/shop\/dist\/manifest\.json: ZN-M095: the file is larger than 33554432 bytes/.test(e)), built.join("\n"));
+  const bundle = await findings({ extra: big("dist/logic.js") });
+  assert.ok(bundle.some((e) => /modules\/shop\/dist\/logic\.js: ZN-M095: the file is larger than 33554432 bytes/.test(e)), bundle.join("\n"));
+  // At the limit exactly, a file is read (and fails on its own content, not the size).
+  const at = await findings({ extra: (shop: string): void => writeFileSync(join(shop, "data", "color.json"), new Uint8Array(MAX_FILE_BYTES)) });
+  assert.ok(!at.some((e) => /ZN-M095/.test(e)), at.join("\n"));
+});
+
+test("references, unique keys and load order do linear work: no key is searched for by scanning", () => {
+  const n = 20_000;
+  let reads = 0;
+  const record = (key: string, values: Record<string, unknown>): DataRecord => ({
+    get key(): string {
+      reads += 1;
+      return key;
+    },
+    values,
+  });
+  const ids = Array.from({ length: n }, (_, i) => `k${String(i)}`);
+  const unique = (id: string, fields: object[]): never => ({ id, fields, constraints: [{ kind: "unique", name: "u", fields: ["name"], message: "m" }] }) as never;
+  const colorModel = unique("shop:color", [{ name: "name", type: { kind: "string" } }]);
+  const shadeModel = unique("shop:shade", [{ name: "name", type: { kind: "string" } }, { name: "color", type: { kind: "ref", target: "shop:color" } }, { name: "parent", type: { kind: "ref", target: "shop:shade" } }]);
+  const file = (kind: string, name: string, m: never, records: DataRecord[]): DataFile => ({ module: "shop", kind, where: `modules/shop/${kind}/${name}.json`, model: m, records, clean: true });
+  const files = [
+    file("data", "color", colorModel, ids.map((k, i) => record(k, { name: `c${String(i)}` }))),
+    file("data", "shade", shadeModel, ids.map((k, i) => record(`s${k}`, { name: `s${String(i)}`, color: { $key: `shop.${k}` }, ...(i > 0 ? { parent: { $key: `shop.s${ids[i - 1] ?? ""}` } } : {}) }))),
+    file("demo", "shade", shadeModel, ids.map((k, i) => record(`d${k}`, { name: `d${String(i)}`, color: { $key: `shop.${k}` }, parent: { $key: `shop.s${k}` } }))),
+  ];
+  const errors: string[] = [];
+  checkLoaded(files, new Map([["shop", { format: 1, module: { name: "shop" } } as never]]), new Map([["shop", "modules/shop"]]), errors);
+  assert.deepEqual(errors, []);
+  // Each key is read to build an index and once more in the unique pass and the order pass: a small constant per record.
+  assert.ok(reads <= 8 * 3 * n, `${String(reads)} key reads for ${String(3 * n)} records`);
+});
+
+test("a logic.file through a symlinked folder inside dist/ is refused, never followed", async () => {
+  // O_NOFOLLOW guards only the last component: a linked subfolder holding a matching bundle would be read (review 2026-12-21).
+  const ran: string[] = [];
+  const bundle = `${LOGIC}\n// elsewhere\n`;
+  const linked = await findings({
+    change: { "data/color.json": colors(red({ code: "Red" })) },
+    runLogic: (module, text, calls, params) => {
+      ran.push(text);
+      return inProcess(module, text, calls, params);
+    },
+    extra: (shop: string): void => {
+      mkdirSync(join(shop, "elsewhere"), { recursive: true });
+      writeFileSync(join(shop, "elsewhere", "logic.js"), bundle);
+      symlinkSync(join(shop, "elsewhere"), join(shop, "dist", "sub"));
+      const path = join(shop, "dist", "manifest.json");
+      const built = JSON.parse(readFileSync(path, "utf8")) as { logic: { file: string; sha256: string } };
+      built.logic.file = "dist/sub/logic.js";
+      built.logic.sha256 = createHash("sha256").update(bundle, "utf8").digest("hex");
+      writeFileSync(path, JSON.stringify(built));
+    },
+  });
+  assert.ok(linked.some((e) => /ZN-M076: logic\.file "dist\/sub\/logic\.js" is not dist\/logic\.js, the one bundle file the build writes/.test(e)), linked.join("\n"));
+  assert.deepEqual(ran, []);
+  assert.ok(!linked.some((e) => /breaks code_upper/.test(e)), linked.join("\n"));
+});
+
+test("a symlinked module folder is refused, never followed", async () => {
+  // Every later check lstats a path below the module folder: a linked one would carry them all elsewhere (review 2026-12-22).
+  const linked = await findings({
+    extra: (shop: string): void => {
+      mkdirSync(join(shop, "..", "..", "stash"), { recursive: true });
+      renameSync(shop, join(shop, "..", "..", "stash", "shop"));
+      symlinkSync(join(shop, "..", "..", "stash", "shop"), shop);
+    },
+  });
+  assert.deepEqual(linked, ["modules/shop: ZN-M076: a symbolic link under modules/ is refused: a module must be a real folder"]);
+  // A file given beside the module folders (a test or a config file) is no module and no finding.
+  assert.deepEqual(await findings({ extra: (shop: string): void => writeFileSync(join(shop, "..", "notes.ts"), "") }), []);
+});
+
+// ── zn-build ──
+
+/**
+ * zn-build run as its own process (its output is the test runner's channel in this one), without the build cache:
+ * the exit status and stderr.
+ */
+function znBuild(argv: readonly string[]): Promise<{ code: number | null; err: string }> {
+  const env: Record<string, string> = { ZN_BUILD_CACHE: "off" };
+  for (const [name, value] of Object.entries(process.env)) if (value !== undefined && name !== "ZN_BUILD_CACHE") env[name] = value;
+  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", ZN_BUILD, ...argv], { env, stdio: ["ignore", "ignore", "pipe"] });
+  let err = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    err += chunk;
+  });
+  return new Promise((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, err }));
+  });
+}
+
+test("zn-build, also --frozen, fails a module whose shipped data breaks a check and passes it once fixed", async () => {
+  await withScratch(async (dir) => {
+    const shop = writeModule(join(dir, "shop"), {
+      "module.ts": MODULE_TS("shop"),
+      "models/color.ts": [
+        'import { f, model } from "@znova/sdk";',
+        'export const Color = model("shop:color", {',
+        '  label: "Color",',
+        '  help: "A color",',
+        "  fields: {",
+        '    code: f.string("Code").help("Code of the color").pii(false).required().max(8),',
+        "  },",
+        "  checks: {",
+        '    code_upper: { uses: (c) => [c.code], test: (c) => c.code === null || c.code === c.code.toUpperCase() || `${c.code} is not upper case`, field: "code", message: "Codes are upper case" },',
+        "  },",
+        "});",
+        "",
+      ].join("\n"),
+    });
+    const data = (code: string): void => {
+      writeModule(shop, { "data/color.json": renderDataFile("shop:color", [{ key: "red", values: { code } }]) });
+    };
+    data("Red");
+    const first = await znBuild([shop]);
+    assert.equal(first.code, 1, first.err);
+    assert.match(first.err, /^zn-build: .*shop\/data\/color\.json red: breaks code_upper: Red is not upper case$/m);
+    const frozen = await znBuild([shop, "--frozen"]);
+    assert.equal(frozen.code, 1, frozen.err);
+    assert.match(frozen.err, /breaks code_upper: Red is not upper case/);
+    data("RED");
+    const fixed = await znBuild([shop, "--frozen"]);
+    assert.deepEqual(fixed, { code: 0, err: "" });
+  });
+});

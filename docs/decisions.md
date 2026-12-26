@@ -8821,13 +8821,19 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   Base's shipped countries, currencies and languages come from Unicode CLDR (`Unicode-3.0`), so display
   names follow CLDR (for example "St. Lucia", "Côte d’Ivoire"), except the readable overrides listed in
   DEPENDENCIES.md "Data sources".
-  Data is not part of the manifest: `modules/data_check.ts` checks the files against the compiled
-  manifest and the module's logic constraints at build time, and `zn-install` (`zn_install::shipped`)
+  Data is not part of the manifest: `zn-build`'s data check (`packages/sdk/src/data-check.ts`) checks the files
+  against the compiled manifest and the module's logic constraints after every build, and `zn-install` (`zn_install::shipped`)
   runs the same checks again at install before anything is applied (`ZN-M088`), then loads per tenant
   (`ZN-M089` a broken logic constraint rolls the module's records back for that tenant, `ZN-M090` the
   database refuses a record, `ZN-M160` the database refuses a value the load's compute cascade computed);
-  moving the build-time check into `zn-build` or `zn check` is a
-  follow-up. Shipped keys are permanent: a record is never re-keyed (structure.md section 3), since a
+  the build-time check moved from a test of modules/ into `zn-build` (#312), so every module set, ours
+  or an author's, is checked by the build that makes it, and `zn-build --frozen` fails a module whose
+  shipped data breaks a check. The logic constraints run in a data sandbox (`data-logic.ts`, started by
+  `sandbox.ts` `logicInSandbox` with the evaluation sandbox's flags and limits, one process per module and
+  every constraint of the module in it, the result HMAC-signed and its shape checked) on the bundle text
+  the check hashed. Reason: the bundle is module code and the build runs it nowhere else outside a
+  sandbox; importing it into the build's own process, as the test did, would give it the build's files,
+  environment and network. Shipped keys are permanent: a record is never re-keyed (structure.md section 3), since a
   new key is a new record and the old one is retired, not renamed.
   - **A tenant's failed shipped data stops only that tenant** (lead, 2026-11-24; owner may override).
     A `ZN-M089`/`ZN-M090` for one tenant is recorded for that tenant in `zn_tenant_hold` with its code
@@ -23617,7 +23623,7 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   `snake_case` key per record, values in the record API's create encoding, references as `{"$key":
   "<module>.<key>"}` to a record of this module or of one in `depends`, `demo/` referencing `data/` and `demo/`.
   Keys live in the module's namespace: (module, model, key) is the record's stable external key, permanent as for
-  `data/`. Reason: one format, one checker (`modules/data_check.ts`, `zn_install::shipped`) and one ledger already
+  `data/`. Reason: one format, one checker (`zn-build`'s data check, `zn_install::shipped`) and one ledger already
   exist; a second format for sample records would split them for nothing.
 - **Own models only, as for `data/`.** A demo file holds records of the module's own models; a sample order of
   module `sales` points at a sample customer that the module owning the customer model ships in its own `demo/`
@@ -25065,7 +25071,7 @@ measurement asks for one).
     in error messages on purpose), `require-array-sort-compare` (string sorts), `unbound-method` in
     `packages/sdk` (intrinsics are captured unbound on purpose, the sandbox hardening), in the SDK tests
     `no-eval`, `no-implied-eval`, `no-unused-labels`, `no-meaningless-void-operator` (tests compile and probe
-    such code on purpose), and `no-misused-spread` in `modules/data_check.ts` (it counts code points, as the
+    such code on purpose), and `no-misused-spread` in `packages/sdk/src/data-check.ts` (it counts code points, as the
     database does). Scope: `packages/`, `spec/`, `modules/`; the JavaScript inside `crates/` is sandbox code
     and its hostile test inputs, not linted. Built `dist/` folders are skipped.
   - *Format.* A code formatter is not adopted: at 120 columns `oxfmt`, Prettier and Biome each rewrite about
@@ -25183,7 +25189,7 @@ measurement asks for one).
     `spec/*.schema.json`, `spec/vectors/`, the toolchain, the Cargo and pnpm lock and manifests, the workflows and
     the tools the tests call) selects every module, a core change testing everything; a change to markdown or
     `docs/` alone selects none, as the `changes` job already skips. The selection feeds `zn test`, `zn check` and
-    `modules/data.test.ts` (a `--modules` list, added to their help and docs/structure.md section 7 when built).
+    `zn-build` with its data check (a `--modules` list, added to their help and docs/structure.md section 7 when built).
     It fails toward more, never fewer: a manifest it cannot read, a path it cannot place or any error of the tool
     selects every module. The frozen dist check (`zn-build --frozen` over every module, then `git status`) keeps
     running over all of them, since it is the proof that every committed byte matches, and every push to `main`
