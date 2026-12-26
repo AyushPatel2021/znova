@@ -1120,7 +1120,9 @@ fn readers() -> Vec<Reader> {
 
 /// The plan of `reader` executed with its arguments in tenant 1's transaction under
 /// `plan_cache_mode = mode` (`force_custom_plan`: the arguments planned in as values;
-/// `force_generic_plan`: the plan a prepared statement keeps), rolled back. Not run: `EXPLAIN` only.
+/// `force_generic_plan`: the plan a prepared statement keeps), rolled back. Not run: `EXPLAIN` only,
+/// without costs, so two plans compare by their shape (nodes, indexes, conditions), never by cost
+/// and row estimates that move when the statistics do (#765).
 async fn plan_of(c: &Client, reader: &Reader, mode: &str) -> Result<String> {
     c.batch_execute("BEGIN").await?;
     c.batch_execute(&format!(
@@ -1131,7 +1133,7 @@ async fn plan_of(c: &Client, reader: &Reader, mode: &str) -> Result<String> {
     .await?;
     let rows = c
         .query(
-            &format!("EXPLAIN EXECUTE zn_t_reader({})", reader.args),
+            &format!("EXPLAIN (COSTS OFF) EXECUTE zn_t_reader({})", reader.args),
             &[],
         )
         .await;
