@@ -75,6 +75,7 @@ pub use requeue::{
 };
 // Appended: the back-off of a barren tenant's skip (#718).
 pub use worker::{BARREN_SKIP, MAX_BARREN_SKIP};
+pub use worker::{MAX_RELIST, RELIST_MAX};
 
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";

@@ -1296,7 +1296,52 @@ only wake a worker sooner.
   passed; the doubling, the setting's limits, the start over, the fewest count kept, no
   back-off at the count cap, the walk once a poll, another admission and the ranges a listing walked
   in `serve/tests.rs`), `tests/admission.rs` (backed off while held, released, the job runs within a
-  poll), `tests/logs.rs` (the line names the kinds). *Prepared lease*
+  poll), `tests/logs.rs` (the line names the kinds). *Relist* (2026-12-26, #733): a skipped tenant counts
+  as served, so the markers move past it, but a page of them used to cost a whole poll: with nothing
+  running and no wake, N skipped tenants ahead of a live one delayed its new job by about N / page
+  polls (5,000 suspended tenants with leftover jobs: about 50 s). Now, after a round, the loop lists
+  again at once (`serve::relist`) when every tenant the page listed was skipped (no visit, none at its
+  share, no full break, the page not empty), the page lists at least `ZN_JOBS_DUE_PAGE` tenants with
+  due jobs (a job half that stopped on its limit lists that many; the halves' sum can reach it with
+  neither full, which costs one listing), a job half has not yet walked round past the marker the
+  series started from (a series is the pages of skipped tenants in a row since the budget's refill or
+  since the last page with a tenant to visit; checked from its second listing, so a first listing that
+  already went round is caught by the next one: at most one listing past a full wrap), and the budget
+  has room: `ZN_JOBS_RELIST_MAX` extra listings (10 by default, 0 to
+  1,000, 0 turns it off) per poll, refilled once a poll has passed since the last refill whatever woke
+  the loop, so job ends and wakes never multiply it. An error or a timeout ends the relisting until
+  the next wake or poll. The series starts over after a page with a visit, not only at the refill
+  (built so; the design reset it at the refill alone): a fresh worker's marker is the first tenant,
+  which any walk past the last tenant passes, so a walk that visited round the end once would turn
+  the relist off for the rest of the poll, and with it the case it exists for. The wrap bounds a run
+  of skipped pages; past a visited tenant the walk is new ground, and the budget still bounds the
+  listings of a poll. The exact form (each half's stop reason on its marker row) would change the
+  reviewed cross-tenant listing and its marker shape under a rolling deploy, for one listing saved:
+  not taken. With the defaults 1 + 10 listings walk 1,100 skipped tenants a poll, so 5,000 cost about
+  5 polls instead of 50; a worker sends at most 11 due listings a poll more than the rounds job ends
+  and wakes start. Measured on the VM (2026-12-26, Postgres 18 of `dev/compose.yaml`, 5,000 tenants
+  with one ready job each, vacuumed): 11 listings at page 100, walking from the start, took 11.5 ms of
+  statement time (`EXPLAIN (ANALYZE, BUFFERS)`, about 1.1 ms and 408 buffer hits each) once warm and
+  24.7 ms on the first pass, 37 ms through `Db::due_tenants` with the round trips; under 5 % of the
+  default poll (50 ms), so 10 stays the default, a skipped tenant still sends nothing, and nothing grows with tenants per new job
+  beyond that bound. Reported: `zn_jobs_relists_total`, `zn_jobs_relist_capped_total` (the budget ran
+  out while a page was still full and under one wrap: the cap is low for the tenants skipped),
+  `zn_jobs_barren_tenants` (the skips kept, set after each listing and visit) and
+  `zn_jobs_barren_backed_off` (skips not yet ended, counted in the walk that drops ended ones, at most
+  once a poll); no tenant label. The cause of most such tenants (a suspended tenant's leftover jobs
+  stay ready for good) is a separate item; the relist bounds the delay. Tested: `serve/tests.rs` (the
+  decision: all skips, full, the wrap from a `None` and a `Some` start, inside one listing and with a
+  `None` answer, one half still walking, the refill once a poll, the cap at 0, 1 and 10, a page with
+  a visit starting the series over), `tests/barren.rs` over a round-robin walk of 250 barren
+  tenants, counted in listings and the series, never in time (a job behind them is leased in the
+  wake that finds it, its tenant on the third listing; at a cap of 1 the budget runs out after one
+  extra listing, `zn_jobs_relist_capped_total` 1, and the next wake reaches the job; 150 such tenants
+  and a cap of 100 relist once, not 100 times; a cap of 0 lists once a wake; a failed listing ends the
+  relist until the next wake; `zn_jobs_barren_tenants` reads the tenants marked), zn-sql's
+  `tests/across.rs` for the three facts of the real listing the relist reads (a short half from the
+  start answers its last tenant, a walk round from a marker without a job answers the last tenant
+  before it, a half at its limit lists exactly the limit), the setting's limits in `worker.rs` and
+  zn-server's config. *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
   of execution. Each writer connection now prepares it once and runs it on one generic plan. Measured
@@ -4885,7 +4930,7 @@ measured unless marked as a guess.
   run without prlimit, so it is Linux-only for now), a 60 s timeout, and 4 MB caps on stdout and stderr.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
   locks the process exit functions, and replaces `fetch`, `WebSocket`, `EventSource`, timers and
-  `process.getBuiltinModule`/`binding`/`dlopen`/`loadEnvFile`/`report`/`kill`/`_debugProcess`/`_debugEnd` with non-configurable
+  `process.getBuiltinModule`/`binding`/`_linkedBinding`/`dlopen`/`loadEnvFile`/`chdir`/`report`/`kill`/`_kill`/`execve`/`abort`/`_debugProcess`/`_debugEnd` with non-configurable
   throwers (`ZN-M034`); an import hook that is never removed allows only `@znova/sdk` and the copy's own
   files. The single result goes out on file descriptor 3, which definitions cannot reach; a child killed
   by a signal or over a cap has its result discarded. The parent alone writes `dist/manifest.json` and
@@ -4964,6 +5009,28 @@ measured unless marked as a guess.
   change 7.5 s on `main`, 0.55 s reused; one leaf module changed 4.6 s, 1.7 s; `modules/` (one module)
   unchanged 3.3 s, 0.38 s; parallel sandboxes alone, the five examples, 4.13 s with one sandbox, 3.61 s
   with two (same CPU time, 6.1 to 6.4 s; four gain nothing on two processors).
+  The data check is stamped too (2026-12-26, #779, lead under autopilot): since #758 every build ran the startup
+  probe and a data sandbox even when nothing changed (about 2 s of an unchanged build of `modules/base`). One stamp
+  per set of folders a build checks (`data-<SHA-256 of the sorted absolute paths>.json` in the stamp folder, each path `resolve`d as given, not its
+  real path) holds the
+  key of its last check that found nothing: the stamp format, Node's version, every file of the SDK, the check's
+  settings (`ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_DATA_ROWS`,
+  `ZN_BUILD_DATA_BYTES`, `ZN_BUILD_SANDBOXES`) and a digest `checkData` feeds with every byte it reads as it reads
+  it (each folder's path, `dist/manifest.json`, the bundle text, each data file's kind, name and text), so the key
+  is of exactly the bytes checked, never of a second read. A check whose reading and reference checks found
+  nothing and whose key matches runs no logic constraint (no probe, no sandbox); any finding, before or after the
+  logic, is never stamped and removes the stamp there was, so a bad input is checked every time and a `--rebuild`
+  that finds something leaves no clean check behind for the next build to skip on. The logic constraints are given the time: the key
+  holds the day (UTC) they are given, so a constraint on `today` is checked again each day; one comparing a value
+  with the time of day (`now`) is checked again the next day, not within it, a trade taken knowingly: install
+  checks every record again (`ZN-M088`), CI runs without a cache, and a check per build for a `now` that moves by
+  milliseconds would never be skipped. The skip also relies on the logic being pure (2.2 "No clock and no randomness
+  in logic"): the data sandbox's seal leaves `Date`, `Math.random` and `Intl` open, so a constraint that broke that
+  rule could answer otherwise on the same inputs; install runs every constraint again and refuses what fails.
+  `--rebuild` runs the check and stamps it. A data stamp no clean check wrote
+  for 30 days is pruned, so the cache does not grow with the sets a machine ever built. Measured A/B on the VM at
+  load 4 to 5, five interleaved runs of an unchanged `zn-build modules/base/`, `main` against this change in a
+  worktree each: 2.16 to 2.37 s (median 2.26) before, 0.75 to 1.07 s (median 0.97) after.
 - **The compile cache** (2026-12-22, #341; `packages/sdk/src/compile-cache.ts`, `sandbox-main.ts`,
   `sandbox-warm.ts`). Every build starts a parser child and a sandbox per module, and each stripped and
   compiled the same SDK `.ts` files again: about 0.6 s of CPU of a build's fixed cost. Node's module compile
@@ -25226,6 +25293,14 @@ measurement asks for one).
   - The queue depth: `zn_job_queue{state}` (ready, running, tenants_ready), `zn_job_queue_capped{state}`,
     `zn_job_queue_cap` and `zn_job_queue_reads_total{outcome}`, from `Db::queue_depth` (7.1) read by
     `Worker::refresh_depth`.
+  - Failures the worker logs and goes on past (2026-12-26, #665 part 1): `zn_jobs_failures_total{failure}`,
+    `visit_timed_out` (`ZN-J709`: a lease, or the wait for a writer slot, past the visit bound),
+    `due_listing` (`ZN-J718`: failed or timed out), `tick` (a schedule tick that failed or timed out, at a
+    visit or when owed), `release_at_shutdown` (`ZN-J710`: jobs cut at shutdown not given back, per tenant
+    write or the whole bound) and `record` (`ZN-J714`: an effect job's outcomes not recorded after its
+    tries), so each has something to alert on beside its log line; `zn_jobs_owed_ticks`, the tenants owed
+    a tick, set after each round (`Worker::owed_ticks` was a gauge only tests read). With them the
+    relist's series (2.3 "Leases", *Relist*). Five fixed label values, no tenant label.
   The kind label is bounded at start: the kinds the worker has handlers for (the framework's `zn.*` kinds
   first, then the rest by name; `zn_jobs::labelled`), at most `ZN_JOBS_METRIC_KINDS` (32, 1 to 64, `ZN-J721`
   in zn-jobs, `ZN-H430` at the server's start) of them, then `other` for every kind past them. The worker

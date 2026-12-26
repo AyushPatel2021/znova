@@ -114,6 +114,26 @@ export interface DataCheckOptions {
   readonly requestBytes?: number;
   /** Most requests running at once; default `ZN_BUILD_SANDBOXES`. */
   readonly sandboxes?: number;
+  /** The last clean checks (`stamp.ts` `dataCheckCache`): a check of inputs that passed before runs no logic. */
+  readonly cache?: DataCheckCache;
+  /** The time the logic constraints are given, milliseconds since the epoch; default now. A test seam. */
+  readonly now?: number;
+}
+
+/**
+ * The clean checks of earlier builds, by the digest of their inputs (`checkData`): every byte the check read (each
+ * folder's path, manifest, bundle and data files with their names) and the day the logic constraints were given.
+ */
+export interface DataCheckCache {
+  /** Whether a check of exactly these inputs found nothing before. */
+  readonly hit: (inputs: string) => boolean;
+  /** Records that the check of these inputs found nothing. */
+  readonly passed: (inputs: string) => void;
+  /**
+   * Forgets the last clean check of these folders: a check found something, so no later build may skip on an earlier
+   * clean one (a `--rebuild` that fails, or a constraint on the time that now fails on unchanged inputs).
+   */
+  readonly failed: () => void;
 }
 
 /**
@@ -129,9 +149,18 @@ export async function checkData(dirs: readonly string[], options: DataCheckOptio
   const shown = new Map<string, string>();
   const dirOf = new Map<string, string>();
   const folders = dirs.map((dir) => resolve(dir)).sort((a, b) => (basename(a) < basename(b) ? -1 : basename(a) > basename(b) ? 1 : 0));
+  // The digest of every input of the check, fed with each part as it is read (#779): the day the logic constraints
+  // are given, then each folder's path, manifest and bundle, then the data files.
+  const now = options.now ?? Date.now();
+  const inputs = createHash("sha256");
+  const feed = (...parts: readonly string[]): void => {
+    for (const part of parts) inputs.update(`${String(part.length)}\0${part}\0`, "utf8");
+  };
+  feed("day", String(dayOf(now)));
   for (const folderPath of folders) {
     const name = basename(folderPath);
     const at = relative(base, folderPath);
+    feed("folder", folderPath);
     // Every path below is checked from the module folder down: the folder itself must be a real folder, never a link.
     const folder = lstatOrUndefined(folderPath);
     if (folder?.isSymbolicLink() === true) {
@@ -174,6 +203,7 @@ export async function checkData(dirs: readonly string[], options: DataCheckOptio
       errors.push(`${at}/dist/manifest.json: ZN-M076: not a JSON manifest (${String(error)})`);
       continue;
     }
+    feed("manifest", built);
     manifests.set(name, manifest);
     shown.set(name, at);
     dirOf.set(name, folderPath);
@@ -195,16 +225,24 @@ export async function checkData(dirs: readonly string[], options: DataCheckOptio
         errors.push(`${at}/${logic.file}: ${text === null ? REFUSED : "is missing (rebuild)"}`);
         continue;
       }
+      feed("bundle", text);
       if (createHash("sha256").update(text, "utf8").digest("hex") !== logic.sha256) errors.push(`${at}/${logic.file}: does not match the manifest's sha256 (rebuild)`);
       // Only the text read and hashed here ever runs: a link or a later swap of the file is never read again.
       else bundles.set(name, text);
     }
   }
-  const files = [...manifests.keys()].flatMap((module) => KINDS.flatMap((kind) => readFiles(dirOf.get(module) ?? module, shown, module, kind, manifests, errors)));
+  const files = [...manifests.keys()].flatMap((module) => KINDS.flatMap((kind) => readFiles(dirOf.get(module) ?? module, shown, module, kind, manifests, errors, feed)));
   checkLoaded(files, manifests, shown, errors);
+  // Inputs whose check found nothing before find nothing again: the logic constraints, the costly part (the startup
+  // probe and the data sandboxes), are not run again (#779). Only a check with no finding is ever recorded.
+  const digest = inputs.digest("hex");
+  if (errors.length === 0 && options.cache?.hit(digest) === true) return errors;
+  // Any finding: the check goes on to the logic, and its end forgets the last clean check (below).
   // Every shipped record gets a stand-in id: its position among the shipped records of its model, the first holder of a key winning.
   const positions = indexKeys(files);
-  await checkLogic(options, [...manifests.keys()].map((module) => planLogic(bundles, module, files.filter((f) => f.module === module), positions, manifests, shown)), errors);
+  await checkLogic(options, [...manifests.keys()].map((module) => planLogic(bundles, module, files.filter((f) => f.module === module), positions, manifests, shown)), errors, now);
+  if (errors.length === 0) options.cache?.passed(digest);
+  else options.cache?.failed();
   return errors;
 }
 
@@ -224,7 +262,7 @@ export function checkLoaded(files: readonly DataFile[], manifests: Map<string, M
   }
 }
 
-function readFiles(moduleDir: string, shown: ReadonlyMap<string, string>, module: string, kind: string, manifests: Map<string, ManifestJson>, errors: string[]): DataFile[] {
+function readFiles(moduleDir: string, shown: ReadonlyMap<string, string>, module: string, kind: string, manifests: Map<string, ManifestJson>, errors: string[], feed: (...parts: readonly string[]) => void): DataFile[] {
   const dir = join(moduleDir, kind);
   const at = shown.get(module) ?? module;
   // Like zn-install's reader: the folder itself is not followed (a link is refused, a missing one skipped).
@@ -265,6 +303,7 @@ function readFiles(moduleDir: string, shown: ReadonlyMap<string, string>, module
       errors.push(`${where}: ZN-M076: a data file must be a regular file, not a symbolic link or anything else`);
       continue;
     }
+    feed("file", kind, name, text);
     let body: { format?: unknown; model?: unknown; records?: unknown };
     try {
       body = JSON.parse(text) as typeof body;
@@ -665,13 +704,12 @@ function sliceBatch(batch: Batch, start: number, end: number): Batch {
  * constraint order. A bundle that does not load is reported once, in place of its module's constraint findings;
  * a call cut over several requests reports its violations in row order, its rows counted from the whole batch.
  */
-async function checkLogic(options: DataCheckOptions, plans: readonly (LogicPlan | undefined)[], errors: string[]): Promise<void> {
+async function checkLogic(options: DataCheckOptions, plans: readonly (LogicPlan | undefined)[], errors: string[], now: number): Promise<void> {
   const rows = wholeSetting(DATA_ROWS, options.requestRows);
   const bytes = wholeSetting(DATA_BYTES, options.requestBytes);
   const sandboxes = wholeSetting(SANDBOXES, options.sandboxes);
   const work = plans.flatMap((plan) => (plan === undefined ? [] : requestsOf(plan.calls, rows, bytes).map((slices) => ({ plan, slices }))));
-  const now = Date.now();
-  const params: LogicParams = { now, today: Math.floor(now / 86_400_000), tz: "UTC", user: null, company: null, companies: [] };
+  const params: LogicParams = { now, today: dayOf(now), tz: "UTC", user: null, company: null, companies: [] };
   // A failed request stops the running ones (their signal aborts) and starts no more (`inTurn`).
   const answers = await inTurn(work.length, sandboxes, async (i, stopped) => {
     const item = work[i];
@@ -773,4 +811,9 @@ function readRegular(path: string): string | null | undefined | typeof TOO_BIG {
   } finally {
     closeSync(fd);
   }
+}
+
+/** The day number of `now` (milliseconds since the epoch), in UTC, as the logic constraints are given it. */
+function dayOf(now: number): number {
+  return Math.floor(now / 86_400_000);
 }

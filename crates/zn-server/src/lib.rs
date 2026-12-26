@@ -816,6 +816,7 @@ async fn job_worker(
         sweep: config.jobs_sweep,
         unhandled_grace: config.jobs_unhandled_grace,
         barren_max: config.jobs_barren_max,
+        relist_max: config.jobs_relist_max,
         ..zn_jobs::Config::default()
     };
     jobs::worker(state, db, auth, pacing)

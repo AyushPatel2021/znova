@@ -35,6 +35,7 @@ pub fn quick() -> zn_jobs::Config {
         sweep: zn_jobs::SweepConfig::default(),
         unhandled_grace: zn_jobs::UNHANDLED_GRACE,
         barren_max: zn_jobs::BARREN_SKIP,
+        relist_max: zn_jobs::RELIST_MAX,
     }
 }
 
