@@ -272,7 +272,7 @@ async fn a_tenant_backed_off_while_held_runs_its_job_within_a_poll_of_its_releas
         // skip it, backed off.
         common::skips(&w, 5.0).await?;
         assert_eq!(row(t.db(), T1, id).await?.0, "ready");
-        assert!(module.started().is_empty());
+        assert_eq!(module.started(), Vec::<i64>::new());
         // Released: listed with the same one due job under another admission, so the next round
         // visits it and the job runs, never waiting out its skip.
         listing
