@@ -52,14 +52,14 @@ pub const PHASE: [&str; 3] = ["checking", "deleting", "blocked"];
 pub const BEFORE_NO_RETURN: [&str; 3] = ["walking", "fencing", "checking"];
 /// The expression of a tenant's phase key, the tenant id bound as `$1`: a delete job entering
 /// [`PHASE`] holds it exclusive for a moment, the install's data half shared around its step. One
-/// macro, so every statement that takes or releases the key names the same key.
-#[macro_export]
-#[doc(hidden)]
+/// macro, so every statement that takes or releases the key names the same key; crate-local, so no
+/// SQL leaves zn-sql (CLAUDE.md rule 7).
 macro_rules! cascade_phase_key {
     () => {
         "hashtextextended('zn_cascade:' || $1::int8::text, 0)"
     };
 }
+pub(crate) use cascade_phase_key;
 /// Bytes of a job's `edges`, the digest of the references its walk follows (part 3's install hold
 /// compares it with a plan's).
 pub const EDGES_BYTES: u32 = 32;
@@ -69,6 +69,11 @@ const CODE_CHARS_MAX: u32 = 16;
 /// exclusive around the steps that add a foreign key into a table a live job may delete from
 /// (docs/decisions.md 5 "The install waits for delete jobs"): `zn_casca` in ASCII.
 pub const EDGE_LOCK: i64 = 0x7a6e_5f63_6173_6361;
+/// The advisory key every delete job's move into `checking` holds shared for its transaction
+/// ([`crate::db::Tx::phase_entry`]) and the install holds exclusive around a contract asked for, so
+/// no job enters the phase while a contract runs (docs/decisions.md 5 "The install waits for delete
+/// jobs"): `zn_contr` in ASCII.
+pub const CONTRACT_LOCK: i64 = 0x7a6e_5f63_6f6e_7472;
 /// The migration of part 3: the cross-tenant listing of live delete jobs, the check pass's scratch
 /// table and two columns of `zn_cascade`.
 pub const TENANTS_MIGRATION: &str = "sql-0012-cascade-tenants";
@@ -622,4 +627,42 @@ pub fn tenant_migrations(
         id: TENANTS_MIGRATION,
         ops,
     }])
+}
+
+// ── a move into checking holds back a contract (review of #768) ──
+
+/// The statement a delete job's move into `checking` sends first: [`CONTRACT_LOCK`] tried shared
+/// and the transaction tenant's phase key tried exclusive, both for the transaction, raising `ZNV01`
+/// with op `$3` through `zn_guard` when either is held (a contract running, or the install's data
+/// half on the tenant), so the move stays put and is tried again on a later visit: one statement,
+/// never a wait.
+const PHASE_ENTRY: &str = concat!(
+    "SELECT zn_guard(CASE WHEN pg_try_advisory_xact_lock_shared($2::int8) \
+     AND pg_try_advisory_xact_lock(",
+    cascade_phase_key!(),
+    ") THEN '{}'::int8[] ELSE ARRAY[0]::int8[] END, 'ZNV01', $3::int4, 0)"
+);
+
+impl crate::db::Tx {
+    /// Holds [`CONTRACT_LOCK`] shared and the transaction tenant's phase key exclusive until the
+    /// transaction ends, or raises `ZNV01` with `op` (a [`DbError::Verdict`]) when the install
+    /// holds either: one statement, never a wait. A delete job's move into `checking` sends it
+    /// first, in the same transaction as the move.
+    ///
+    /// # Errors
+    /// `ZN-S330` ([`DbError::Verdict`] with `op` and the one id 0; the transaction failed) while
+    /// the install holds a key; `ZN-S321`.
+    ///
+    /// [`DbError::Verdict`]: crate::DbError::Verdict
+    pub async fn phase_entry(&self, op: u32) -> Result<(), crate::DbError> {
+        let st = crate::query::Statement {
+            sql: PHASE_ENTRY.to_owned(),
+            params: vec![
+                Some(Value::Int(self.tenant().0)),
+                Some(Value::Int(CONTRACT_LOCK)),
+                Some(Value::Int(i64::from(op))),
+            ],
+        };
+        self.rows(self.tenant(), Ok(st)).await.map(drop)
+    }
 }

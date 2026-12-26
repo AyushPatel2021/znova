@@ -11,22 +11,23 @@
 use std::time::Duration;
 
 use super::{LOCK_POLL_FIRST, LOCK_POLL_MAX, Migrator, stmt};
-use crate::cascade::EDGE_LOCK;
+use crate::cascade::{CONTRACT_LOCK, EDGE_LOCK};
 use crate::db::{jitter, run};
 use crate::error::DbError;
 use crate::ident::Ident;
 use crate::query::{TenantId, Value};
 
+/// A session-level advisory key tried exclusive (the edge key, the contract lock).
 const TRY_EDGE: &str = "SELECT pg_try_advisory_lock($1::int8)";
 const UNLOCK_EDGE: &str = "SELECT pg_advisory_unlock($1::int8)";
 const TRY_PHASE: &str = concat!(
     "SELECT pg_try_advisory_lock_shared(",
-    crate::cascade_phase_key!(),
+    crate::cascade::cascade_phase_key!(),
     ")"
 );
 const UNLOCK_PHASE: &str = concat!(
     "SELECT pg_advisory_unlock_shared(",
-    crate::cascade_phase_key!(),
+    crate::cascade::cascade_phase_key!(),
     ")"
 );
 /// The delete action letter of foreign key `$2` on table `$1` (`a` no action, `r` restrict, `c`
@@ -121,5 +122,28 @@ impl Migrator {
             Some(Some(Value::Text(t))) => t.chars().next(),
             _ => None,
         })
+    }
+}
+
+// ── the contract lock (review of #768) ──
+
+impl Migrator {
+    /// Tries [`CONTRACT_LOCK`] exclusive at session level, without waiting: `true` when taken (held
+    /// until [`Migrator::unlock_contract`] or the connection's end). A delete job's move into
+    /// `checking` holds it shared for its transaction, so `false` means a move is in flight.
+    ///
+    /// # Errors
+    /// `ZN-S321`, `ZN-S322`.
+    pub async fn try_contract_lock(&self) -> Result<bool, DbError> {
+        self.answer(TRY_EDGE, vec![Value::Int(CONTRACT_LOCK)]).await
+    }
+
+    /// Releases [`CONTRACT_LOCK`]: `false` when this session did not hold it.
+    ///
+    /// # Errors
+    /// `ZN-S321`, `ZN-S322`.
+    pub async fn unlock_contract(&self) -> Result<bool, DbError> {
+        self.answer(UNLOCK_EDGE, vec![Value::Int(CONTRACT_LOCK)])
+            .await
     }
 }

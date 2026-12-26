@@ -16,7 +16,9 @@
 //!    tenant is passed over and the walk goes on, with one wait for the run;
 //! 5. a tenant the walk would pass over refuses a contract asked for (`zn migrate --contract`) with
 //!    `ZN-M091` naming it, before anything changes; without `--contract` the run moves the others
-//!    and ends with `ZN-M096` naming it.
+//!    and ends with `ZN-M096` naming it; a move into checking in flight (the contract lock held
+//!    shared) makes the contract wait and then refuse with `ZN-M091` naming the release, which stays
+//!    expanded and is contracted by a later run; no key is left behind.
 mod common;
 
 use std::time::Duration;
@@ -473,7 +475,7 @@ async fn a_contract_asked_for_is_refused_while_a_tenant_would_be_passed_over() -
     };
     let result = f.upgrade(&contract).await;
     assert!(
-        matches!(&result, Err(InstallError::ContractJobs { tenants }) if tenants == &[1]),
+        matches!(&result, Err(InstallError::ContractJobs { release: None, tenants }) if tenants == &[1]),
         "{result:?}"
     );
     let text = result.err().map_or_default(|e| e.to_string());
@@ -492,5 +494,46 @@ async fn a_contract_asked_for_is_refused_while_a_tenant_would_be_passed_over() -
     let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
     assert_eq!(moved, [T1], "tenant 2 moved in the run before: {outcome:?}");
     assert!(outcome.contracted.is_some(), "{outcome:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_move_into_checking_in_flight_makes_the_contract_wait_then_refuse() -> Result {
+    let f = fixture().await?;
+    let key = zn_sql::cascade::CONTRACT_LOCK;
+    f.owner
+        .script(&format!("SELECT pg_advisory_lock_shared({key})"))
+        .await?;
+    let contract = |ms| -> Result<Options> {
+        Ok(Options {
+            contract: true,
+            ..waiting(ms)?
+        })
+    };
+    let result = f.upgrade(&contract(300)?).await;
+    let release = match &result {
+        Err(InstallError::ContractJobs {
+            release: Some(release),
+            tenants,
+        }) if tenants.is_empty() => *release,
+        other => return Err(format!("{other:?}").into()),
+    };
+    f.owner
+        .script(&format!("SELECT pg_advisory_unlock_shared({key})"))
+        .await?;
+    assert!(f.probe.try_contract_lock().await?, "free after the refusal");
+    assert!(f.probe.unlock_contract().await?);
+    // Its expand steps ran and it stays expanded, as a contract not asked for: the next run asked
+    // to contract moves the tenants and contracts it.
+    let (state, _) = f.executor.installed().await?;
+    assert!(state.target.iter().any(|m| m.module.version == "1.1.0"));
+    let outcome = f.upgrade(&contract(0)?).await?;
+    assert_eq!(outcome.contracted, Some(release), "{outcome:?}");
+    assert_eq!(outcome.tenants.len(), 2, "{outcome:?}");
+    assert!(
+        f.probe.try_contract_lock().await?,
+        "free after the contract"
+    );
+    assert!(f.probe.unlock_contract().await?);
     Ok(())
 }

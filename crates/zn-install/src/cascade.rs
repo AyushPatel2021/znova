@@ -695,5 +695,98 @@ pub(crate) async fn passed_over(
     Ok(found)
 }
 
+// ── the contract lock: no job enters checking while a contract asked for runs | review of #768 ──
+
+/// What a contract asked for checks again under the contract lock: the run's tenants (`run`) with
+/// a job checking or deleting their records, over `tables` ([`passed_over`]), and how long it waits
+/// for the lock (`ZN_INSTALL_CASCADE_WAIT_MS`).
+pub(crate) struct ContractCheck<'a> {
+    pub(crate) db: &'a Db,
+    pub(crate) tables: Vec<String>,
+    pub(crate) run: &'a [TenantId],
+    pub(crate) wait: Duration,
+}
+
+/// Right before the contract of `release`: [`zn_sql::cascade::CONTRACT_LOCK`] taken exclusive on
+/// `m` (tried, polled like the drain up to the check's wait, the time on `waits`), so no delete job
+/// moves into `checking` until [`unlock_contract`], then the check of the run's tenants read again
+/// under it. `Ok`: held, the contract may run. A refusal leaves the lock free.
+///
+/// # Errors
+/// `ZN-M091` naming the release: past the wait while a move into `checking` holds the lock shared
+/// (no tenant named), or naming the tenants with such a job under it; `ZN-M080`.
+pub(crate) async fn lock_contract(
+    m: &Migrator,
+    check: &ContractCheck<'_>,
+    release: i64,
+    waits: &mut CascadeWaits,
+) -> Result<(), InstallError> {
+    let began = Instant::now();
+    let taken = take_contract(m, began + check.wait).await;
+    waits.wait(began.elapsed());
+    if !taken? {
+        return Err(InstallError::ContractJobs {
+            release: Some(release),
+            tenants: vec![],
+        });
+    }
+    let found = passed_over(check.db, &check.tables, check.run).await;
+    match found {
+        Ok(found) if found.is_empty() => Ok(()),
+        Ok(found) => {
+            unlock_contract(m).await?;
+            Err(InstallError::ContractJobs {
+                release: Some(release),
+                tenants: found.iter().map(|t| t.0).collect(),
+            })
+        }
+        Err(e) => {
+            unlock_contract_quietly(m).await;
+            Err(e)
+        }
+    }
+}
+
+/// The lock tried until `deadline`: `true` when taken.
+async fn take_contract(m: &Migrator, deadline: Instant) -> Result<bool, InstallError> {
+    let failed = || InstallError::db("taking the contract lock");
+    let mut poll = Poll::default();
+    loop {
+        if m.try_contract_lock().await.map_err(failed())? {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(poll.pause(deadline - now)).await;
+    }
+}
+
+/// Releases the contract lock after the contract, or after a step of it failed.
+///
+/// # Errors
+/// `ZN-M080`; `ZN-M079` when this connection did not hold it.
+pub(crate) async fn unlock_contract(m: &Migrator) -> Result<(), InstallError> {
+    let held = m
+        .unlock_contract()
+        .await
+        .map_err(InstallError::db("releasing the contract lock"))?;
+    if held {
+        Ok(())
+    } else {
+        Err(InstallError::Record(
+            "the contract lock was not held by this backend at its release".to_owned(),
+        ))
+    }
+}
+
+/// [`unlock_contract`] on a path that already failed, logged when it fails too.
+pub(crate) async fn unlock_contract_quietly(m: &Migrator) {
+    if let Err(error) = unlock_contract(m).await {
+        tracing::warn!(%error, "the contract lock was not released cleanly");
+    }
+}
+
 #[cfg(test)]
 mod tests;

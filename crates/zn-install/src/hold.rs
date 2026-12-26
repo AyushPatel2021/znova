@@ -745,6 +745,11 @@ impl<'a> ContractHolds<'a> {
         };
         Ok((known, blocked))
     }
+
+    /// The run's tenants (the contract lock's check reads their delete jobs again).
+    pub(crate) fn run(&self) -> &'a [TenantId] {
+        self.run
+    }
 }
 
 // ── the first hold outside a run | #698 ──

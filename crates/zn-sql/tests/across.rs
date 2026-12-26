@@ -1630,3 +1630,58 @@ async fn the_ready_half_answers_what_the_relist_reads() -> Result {
     );
     Ok(())
 }
+
+/// A delete job's move into `checking` holds the contract lock shared and its tenant's phase key
+/// exclusive for its transaction, in one statement: while the install holds the lock exclusive (a
+/// contract running) or the tenant's phase key shared (its data step) the move raises `ZNV01` at
+/// once, and while a move is in flight the install's try of the lock answers `false`.
+#[tokio::test]
+async fn a_move_into_checking_and_a_contract_keep_each_other_out() -> Result {
+    let (t, _owner) = migrated().await?;
+    let db = t.db();
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    let refused = |verdict: std::result::Result<(), DbError>| match verdict {
+        Err(DbError::Verdict { verdict, op, ids }) => {
+            (verdict, op, ids) == (Verdict::Missing, 9, vec![0])
+        }
+        _ => false,
+    };
+    // A move alone: one statement; the install can take neither key meanwhile.
+    let moving = db.begin(TenantId(1)).await?;
+    let (entered, sent) = measure(moving.phase_entry(9)).await;
+    entered?;
+    Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check("the move's entry", sent)?;
+    assert!(!m.try_contract_lock().await?, "a move in flight");
+    assert!(!m.try_phase_shared(TenantId(1)).await?, "the tenant moving");
+    // Another tenant's move shares the lock.
+    let other = db.begin(TenantId(2)).await?;
+    other.phase_entry(9).await?;
+    other.rollback().await?;
+    moving.commit().await?;
+    // The install holds the lock: a move is refused with its op.
+    assert!(m.try_contract_lock().await?);
+    let tx = db.begin(TenantId(1)).await?;
+    let verdict = tx.phase_entry(9).await;
+    tx.rollback().await?;
+    assert!(refused(verdict), "refused while a contract runs");
+    assert!(m.unlock_contract().await?, "the install held it");
+    assert!(!m.unlock_contract().await?, "held no more");
+    // The install's data half on tenant 1: its move is refused, tenant 2's goes on.
+    assert!(m.try_phase_shared(TenantId(1)).await?);
+    let tx = db.begin(TenantId(1)).await?;
+    let verdict = tx.phase_entry(9).await;
+    tx.rollback().await?;
+    assert!(refused(verdict), "refused during the tenant's data step");
+    let tx = db.begin(TenantId(2)).await?;
+    tx.phase_entry(9).await?;
+    tx.commit().await?;
+    assert!(m.unlock_phase_shared(TenantId(1)).await?);
+    let tx = db.begin(TenantId(1)).await?;
+    tx.phase_entry(9).await?;
+    tx.commit().await?;
+    Ok(())
+}

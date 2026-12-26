@@ -1232,6 +1232,7 @@ impl Executor {
             return Ok(());
         }
         Err(InstallError::ContractJobs {
+            release: None,
             tenants: waiting.iter().map(|t| t.0).collect(),
         })
     }

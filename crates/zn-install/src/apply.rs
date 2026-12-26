@@ -382,7 +382,11 @@ pub(crate) async fn schema(
                 release.id
             )));
         }
-        out.ran += run(m, &previous, Phase::Contract, gate, None).await?;
+        let check = gate
+            .contract
+            .then(|| contract_check(holds, &state, None, gate));
+        let waits = &mut out.cascade;
+        out.ran += locked(m, check.as_ref(), release.id, &previous, gate, waits).await?;
         // Forgotten first: once its contract steps ran, no server of the release before serves.
         forget_relaxed(m, release.id).await?;
         out.contracted = Some(release.id);
@@ -414,15 +418,8 @@ pub(crate) async fn schema(
     };
     out.ran += expand(m, &plan, (id, &view), gate, edges, &mut out.cascade).await?;
     (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
-    if gate.contract && !blocked {
-        set_phase(m, id, ReleasePhase::Expanded).await?;
-        out.ran += run(m, &plan, Phase::Contract, gate, None).await?;
-        forget_relaxed(m, id).await?;
-        finish(m, id, ReleasePhase::Contracted, id, &view).await?;
-        out.contracted = Some(id);
-    } else {
-        finish(m, id, ReleasePhase::Expanded, id, &view).await?;
-    }
+    let own = (gate.contract && !blocked).then(|| contract_check(holds, &state, Some(&next), gate));
+    close_own(m, (id, &view), &plan, gate, own.as_ref(), &mut out).await?;
     out.state = next;
     Ok(out)
 }
@@ -1317,6 +1314,100 @@ async fn expand(
         *cascade = e.waits();
     }
     expanded
+}
+
+// ── a contract asked for runs under the contract lock | review of #768 ──
+
+/// What a contract asked for checks under the contract lock: the run's tenants
+/// ([`crate::hold::ContractHolds::run`]) over the tables of `state` and, for the run's own release,
+/// of `next`.
+fn contract_check<'a>(
+    holds: &crate::hold::ContractHolds<'a>,
+    state: &State,
+    next: Option<&State>,
+    gate: &Gate,
+) -> crate::cascade::ContractCheck<'a> {
+    let tables: BTreeSet<String> = state
+        .tables
+        .iter()
+        .chain(next.map_or(&[][..], |n| n.tables.as_slice()))
+        .map(|t| t.table.clone())
+        .collect();
+    crate::cascade::ContractCheck {
+        db: holds.db(),
+        tables: tables.into_iter().collect(),
+        run: holds.run(),
+        wait: gate.cascade_wait,
+    }
+}
+
+/// The contract steps of `plan` (release `release`'s), under the contract lock when asked for
+/// (`check`; [`crate::cascade::lock_contract`]), which is released after them on every path.
+///
+/// # Errors
+/// `ZN-M091` from the lock; a step's error; `ZN-M079`, `ZN-M080` from the release.
+pub(crate) async fn locked(
+    m: &Migrator,
+    check: Option<&crate::cascade::ContractCheck<'_>>,
+    release: i64,
+    plan: &Plan,
+    gate: &Gate,
+    waits: &mut crate::cascade::CascadeWaits,
+) -> Result<usize, InstallError> {
+    let Some(check) = check else {
+        return run(m, plan, Phase::Contract, gate, None).await;
+    };
+    crate::cascade::lock_contract(m, check, release, waits).await?;
+    match run(m, plan, Phase::Contract, gate, None).await {
+        Ok(ran) => crate::cascade::unlock_contract(m).await.map(|()| ran),
+        Err(e) => {
+            crate::cascade::unlock_contract_quietly(m).await;
+            Err(e)
+        }
+    }
+}
+
+/// The run's own release `id` after its expand steps: contracted under the contract lock when
+/// asked for (`check`), else left `Expanded`. A refusal of the lock (`ZN-M091`) leaves it
+/// `Expanded` too, as a contract not asked for, so the next run serves it and contracts it later.
+///
+/// # Errors
+/// `ZN-M091`; a step's error; `ZN-M079`, `ZN-M080`.
+async fn close_own(
+    m: &Migrator,
+    (id, view): (i64, &View),
+    plan: &Plan,
+    gate: &Gate,
+    check: Option<&crate::cascade::ContractCheck<'_>>,
+    out: &mut Schema,
+) -> Result<(), InstallError> {
+    let Some(check) = check else {
+        return finish(m, id, ReleasePhase::Expanded, id, view).await;
+    };
+    if let Err(e) = crate::cascade::lock_contract(m, check, id, &mut out.cascade).await {
+        finish(m, id, ReleasePhase::Expanded, id, view).await?;
+        return Err(e);
+    }
+    let closed = async {
+        set_phase(m, id, ReleasePhase::Expanded).await?;
+        let ran = run(m, plan, Phase::Contract, gate, None).await?;
+        forget_relaxed(m, id).await?;
+        finish(m, id, ReleasePhase::Contracted, id, view).await?;
+        Ok::<_, InstallError>(ran)
+    }
+    .await;
+    match closed {
+        Ok(ran) => {
+            crate::cascade::unlock_contract(m).await?;
+            out.ran += ran;
+            out.contracted = Some(id);
+            Ok(())
+        }
+        Err(e) => {
+            crate::cascade::unlock_contract_quietly(m).await;
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]

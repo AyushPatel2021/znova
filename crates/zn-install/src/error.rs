@@ -195,8 +195,14 @@ pub enum InstallError {
     /// `ZN-M091`: a run asked to contract (`zn migrate --contract`) while `tenants` of the run, by
     /// id, have a delete job checking or deleting their records: the walk would pass them over, so
     /// they would not finish the data steps of the release the contract closes (docs/decisions.md 5
-    /// "The install waits for delete jobs"). Refused before the schema half, nothing changed.
-    ContractJobs { tenants: Vec<i64> },
+    /// "The install waits for delete jobs"). `release: None`: refused before the schema half, nothing
+    /// changed. `Some`: refused right before that release's contract, under the contract lock (the
+    /// tenants with such a job read again), or past `ZN_INSTALL_CASCADE_WAIT_MS` while a job's move
+    /// into `checking` holds the lock (no tenant named); its contract steps did not run.
+    ContractJobs {
+        release: Option<i64>,
+        tenants: Vec<i64>,
+    },
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -419,7 +425,9 @@ impl fmt::Display for InstallError {
             | Self::ReleaseText { .. }
             | Self::ReleaseNotNow { .. } => self.fmt_hold(f),
             Self::DeleteJobs { .. } => self.fmt_delete_jobs(f),
-            Self::ContractJobs { tenants } => Self::fmt_contract_jobs(f, tenants),
+            Self::ContractJobs { release, tenants } => {
+                Self::fmt_contract_jobs(f, *release, tenants)
+            }
         }
     }
 }
@@ -692,7 +700,11 @@ impl InstallError {
 
     /// The text of a contract refused for delete jobs (`ZN-M091`): the first tenants by id, then
     /// how many more.
-    fn fmt_contract_jobs(f: &mut fmt::Formatter<'_>, tenants: &[i64]) -> fmt::Result {
+    fn fmt_contract_jobs(
+        f: &mut fmt::Formatter<'_>,
+        release: Option<i64>,
+        tenants: &[i64],
+    ) -> fmt::Result {
         let named = tenants
             .iter()
             .take(DELETE_JOBS_NAMED)
@@ -705,13 +717,30 @@ impl InstallError {
         } else {
             String::new()
         };
-        write!(
-            f,
-            "the contract cannot run while tenant(s) {named}{more} have delete jobs checking or \
-             deleting their records (their data steps would be passed over); nothing was \
-             changed. Run zn migrate --contract again once their delete jobs end (GET \
-             /api/v1/jobs/{{id}}), or run without --contract: the tenants then move once their \
-             jobs end and the contract runs on a later run"
+        match release {
+            None => write!(
+                f,
+                "the contract cannot run while tenant(s) {named}{more} have delete jobs checking \
+                 or deleting their records (their data steps would be passed over); nothing was \
+                 changed"
+            )?,
+            Some(release) if tenants.is_empty() => write!(
+                f,
+                "the contract of release {release} cannot run while a delete job moves into its \
+                 checking phase (the contract lock stayed held past \
+                 ZN_INSTALL_CASCADE_WAIT_MS); its contract steps did not run"
+            )?,
+            Some(release) => write!(
+                f,
+                "the contract of release {release} cannot run while tenant(s) {named}{more} have \
+                 delete jobs checking or deleting their records (their data steps would be \
+                 passed over); its contract steps did not run"
+            )?,
+        }
+        f.write_str(
+            ". Run zn migrate --contract again once their delete jobs end (GET \
+             /api/v1/jobs/{id}), or run without --contract: the tenants then move once their \
+             jobs end and the contract runs on a later run",
         )
     }
 }
@@ -1186,6 +1215,7 @@ mod tests {
     fn a_contract_refused_for_delete_jobs_names_the_first_tenants() {
         let text = |n: i64| {
             InstallError::ContractJobs {
+                release: None,
                 tenants: (1..=n).collect(),
             }
             .to_string()

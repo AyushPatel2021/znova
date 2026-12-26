@@ -342,3 +342,132 @@ async fn a_contract_reads_one_listing_per_slice_and_a_tenant_listed_once_each() 
     count(1 + 2).check("two tenants of the run listed", sent)?;
     Ok(())
 }
+
+// ── the contract lock | review of #768 ──
+
+/// Whether a session other than `probe`'s holds the contract lock now.
+async fn contract_held(
+    probe: &zn_sql::control::Migrator,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let free = probe.try_contract_lock().await?;
+    if free {
+        assert!(probe.unlock_contract().await?);
+    }
+    Ok(!free)
+}
+
+#[tokio::test]
+async fn the_contract_lock_checks_again_under_it_and_is_free_after_every_path() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, m, probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let run = [TenantId(1), TenantId(2)];
+    let check = |wait_ms: u64| super::ContractCheck {
+        db: t.db(),
+        tables: vec!["zt_head".to_owned()],
+        run: &run,
+        wait: std::time::Duration::from_millis(wait_ms),
+    };
+    let mut waits = super::CascadeWaits::default();
+    // No job: the try and the check again (one listing), then held until the release.
+    let (taken, sent) =
+        zn_testkit::measure(super::lock_contract(&m, &check(0), 5, &mut waits)).await;
+    taken?;
+    zn_testkit::Budget {
+        statements: 2,
+        round_trips: 2,
+    }
+    .check("the lock and its check", sent)?;
+    assert!(contract_held(&probe).await?, "held for the contract");
+    let (released, sent) = zn_testkit::measure(super::unlock_contract(&m)).await;
+    released?;
+    zn_testkit::Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check("the release", sent)?;
+    assert!(!contract_held(&probe).await?, "free after the contract");
+    assert!(super::unlock_contract(&m).await.is_err(), "held no more");
+    // The run's first check found nothing; a job then enters checking: the check under the lock
+    // sees it and refuses, the lock free.
+    assert_eq!(
+        super::passed_over(t.db(), &check(0).tables, &run).await?,
+        []
+    );
+    job(&owner, 1, "checking").await?;
+    let refused = super::lock_contract(&m, &check(0), 5, &mut waits).await;
+    assert!(
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants }) if tenants == &[1]),
+        "{refused:?}"
+    );
+    assert!(!contract_held(&probe).await?, "free after the refusal");
+    // A move into checking in flight holds the lock shared: the try waits, then refuses naming
+    // the release and no tenant, the time waited counted; the lock is free once the move ends.
+    let key = zn_sql::cascade::CONTRACT_LOCK;
+    owner
+        .script(&format!("SELECT pg_advisory_lock_shared({key})"))
+        .await?;
+    let refused = super::lock_contract(&m, &check(200), 5, &mut waits).await;
+    assert!(
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants }) if tenants.is_empty()),
+        "{refused:?}"
+    );
+    assert!(waits.waited_ms > 0, "{waits:?}");
+    owner
+        .script(&format!("SELECT pg_advisory_unlock_shared({key})"))
+        .await?;
+    assert!(!contract_held(&probe).await?, "free after the deadline");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_contract_step_that_fails_releases_the_contract_lock() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, m, probe) = database().await?;
+    let run = [TenantId(1)];
+    let check = super::ContractCheck {
+        db: t.db(),
+        tables: vec!["zt_head".to_owned()],
+        run: &run,
+        wait: std::time::Duration::ZERO,
+    };
+    // One contract step adding a foreign key into a table that does not exist: it fails under the
+    // lock.
+    let plan = zn_schema::Plan {
+        lock_timeout_ms: zn_schema::LOCK_TIMEOUT_MS,
+        steps: vec![zn_schema::Step {
+            op: zn_sql::ddl::DdlOp::AddForeignKey(fk(OnDelete::Cascade, false)),
+            stage: zn_schema::Stage::ForeignKey,
+            phase: zn_schema::Phase::Contract,
+            risk: zn_schema::Risk::R0,
+            subject: "zt:line.head".to_owned(),
+            reason: "a reference".to_owned(),
+        }],
+        catalog: vec![],
+        warnings: vec![],
+        disabled: vec![],
+    };
+    let gate = crate::apply::Gate {
+        allowed: zn_schema::Risk::R3,
+        approved: None,
+        contract: true,
+        downgrade: false,
+        retry: crate::apply::Retry {
+            attempts: 1,
+            ..crate::apply::Retry::DEFAULT
+        },
+        numbers_held: vec![],
+        relax_wait: std::time::Duration::ZERO,
+        #[cfg(feature = "test-clock")]
+        relax_sleep: crate::apply::RelaxSleep::Wall,
+        statement: zn_sql::partition::StatementLimit::default(),
+        cascade_wait: std::time::Duration::ZERO,
+    };
+    let mut waits = super::CascadeWaits::default();
+    let ran = crate::apply::locked(&m, Some(&check), 5, &plan, &gate, &mut waits).await;
+    assert!(ran.is_err(), "{ran:?}");
+    assert!(!contract_held(&probe).await?, "free after a failed step");
+    assert!(m.try_contract_lock().await?);
+    assert!(m.unlock_contract().await?);
+    Ok(())
+}
