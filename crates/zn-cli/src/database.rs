@@ -431,6 +431,14 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
     if o.skipped > 0 {
         writeln!(out, "{} tenant(s) already up to date: skipped", o.skipped)?;
     }
+    let c = o.cascade;
+    if c.waited_ms > 0 || c.refused > 0 {
+        writeln!(
+            out,
+            "delete jobs: waited {} ms, refused {} held tenant job(s)",
+            c.waited_ms, c.refused
+        )?;
+    }
     Ok(())
 }
 
@@ -547,6 +555,8 @@ pub fn migrate_json(applied: &[&str], dev: bool, o: &Outcome, sent: zn_obs::Stat
         "held": o.held.iter().map(|h| h.tenant.0).collect::<Vec<i64>>(),
         "holds": holds,
         "skipped": o.skipped,
+        "cascade_waited_ms": o.cascade.waited_ms,
+        "cascade_refused": o.cascade.refused,
         "statements": sent.statements,
         "round_trips": sent.round_trips,
     })
@@ -678,7 +688,16 @@ mod tests {
             skipped: 0,
             registry: Registry::default(),
             partitions: zn_sql::control::migrator::Report::default(),
+            cascade: zn_install::CascadeWaits {
+                waited_ms: 1200,
+                refused: 2,
+            },
         };
+        let json = migrate_json(&[], false, &outcome, zn_obs::Stats::default());
+        assert_eq!(
+            (&json["cascade_waited_ms"], &json["cascade_refused"]),
+            (&serde_json::json!(1200), &serde_json::json!(2))
+        );
         let mut out = Vec::new();
         write_outcome(&mut out, &outcome)?;
         let text = String::from_utf8_lossy(&out);
@@ -701,6 +720,10 @@ mod tests {
                 "tenant 1 held, refused on every channel until a run moves it: ZN-M130: \
                  recomputing shop f on shop:item row 3: slow"
             ),
+            "{text}"
+        );
+        assert!(
+            text.contains("delete jobs: waited 1200 ms, refused 2 held tenant job(s)"),
             "{text}"
         );
         Ok(())

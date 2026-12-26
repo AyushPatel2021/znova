@@ -61,7 +61,7 @@ use zn_sql::query::TenantId;
 #[cfg(feature = "test-clock")]
 pub use apply::RelaxSleep;
 pub use apply::{Retry, plan_sha256};
-pub use cascade::CascadeWait;
+pub use cascade::{CascadeWait, CascadeWaits};
 pub use error::{InstallError, RelaxCause};
 pub use fit::{Behind, Fit, fit};
 pub use hold::{Hold, Release, Released, held};
@@ -238,6 +238,9 @@ pub struct Outcome {
     /// What the run's partition step did: pending detaches finished, partitions and indexes made,
     /// and the steps that failed without failing the run (docs/decisions.md 7.7 "As built").
     pub partitions: zn_sql::control::migrator::Report,
+    /// What the run's waits for delete jobs cost, both halves (docs/decisions.md 5 "The install
+    /// waits for delete jobs").
+    pub cascade: CascadeWaits,
 }
 
 /// Applies module installs and upgrades: DDL on the owner connection, data as the application role.
@@ -382,6 +385,7 @@ impl Executor {
                 reports: Vec::new(),
                 held: Vec::new(),
                 holds,
+                cascade: cascade::CascadeWaits::default(),
             }
         } else {
             let plan = Plan::new(&registry);
@@ -434,6 +438,7 @@ impl Executor {
             skipped,
             registry,
             partitions,
+            cascade: schema.cascade.and(moved.cascade),
         })
     }
 
@@ -462,6 +467,7 @@ impl Executor {
             reports: Vec::with_capacity(todo.len()),
             held: Vec::new(),
             holds: Vec::new(),
+            cascade: cascade::CascadeWaits::default(),
         };
         let walked = self
             .walk(m, context, (todo, numbered), &mut before, &mut moved)
@@ -510,6 +516,7 @@ impl Executor {
             ));
         };
         let mut poll = zn_sql::control::migrator::Poll::default();
+        let began = tokio::time::Instant::now();
         while !waiting.is_empty() {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -527,6 +534,7 @@ impl Executor {
             }
             waiting = still;
         }
+        moved.cascade.wait(began.elapsed());
         if waiting.is_empty() {
             return Ok(());
         }
@@ -871,6 +879,8 @@ struct Moved {
     reports: Vec<TenantReport>,
     held: Vec<Hold>,
     holds: Vec<Hold>,
+    /// What the data half's waits for delete jobs cost.
+    cascade: cascade::CascadeWaits,
 }
 
 /// The logic runtime of the data steps: each bundle compiled once (off the async reactor) and loaded
@@ -1183,7 +1193,7 @@ impl Executor {
         moved: &mut Moved,
     ) -> Result<bool, InstallError> {
         let held = before.contains_key(&tenant);
-        if !cascade::try_enter(m, &self.db, tenant, held).await? {
+        if !cascade::try_enter(m, &self.db, tenant, held, &mut moved.cascade).await? {
             return Ok(false);
         }
         let stepped = self

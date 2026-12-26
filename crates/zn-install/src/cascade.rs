@@ -254,6 +254,7 @@ pub(crate) struct EdgeHold<'a> {
     steps: EdgeSteps,
     wait: Duration,
     held: bool,
+    waits: CascadeWaits,
 }
 
 impl<'a> EdgeHold<'a> {
@@ -263,7 +264,13 @@ impl<'a> EdgeHold<'a> {
             steps,
             wait,
             held: false,
+            waits: CascadeWaits::default(),
         }
+    }
+
+    /// What its waits cost so far.
+    pub(crate) fn waits(&self) -> CascadeWaits {
+        self.waits
     }
 
     pub(crate) fn first(&self) -> usize {
@@ -315,11 +322,14 @@ impl<'a> EdgeHold<'a> {
 
     /// Right before the first step: the edge key, then the listing again, whose snapshot comes
     /// after every start that held the key ended; live jobs started since the pre-check are
-    /// drained in phase. The key stays held until [`EdgeHold::release`].
+    /// drained in phase. The key stays held until [`EdgeHold::release`]. A refusal here says the
+    /// phase ran in part: the release is recorded before its first step, so the next run resumes
+    /// it, also when the first trigger is the phase's first step.
     ///
     /// # Errors
     /// As [`EdgeHold::precheck`], the key released first.
-    pub(crate) async fn take(&mut self, m: &Migrator, in_part: bool) -> Result<(), InstallError> {
+    pub(crate) async fn take(&mut self, m: &Migrator) -> Result<(), InstallError> {
+        let in_part = true;
         let deadline = Instant::now() + self.wait;
         let taken = self.lock(m, deadline, in_part).await;
         let drained = match taken {
@@ -405,6 +415,20 @@ impl<'a> EdgeHold<'a> {
         deadline: Instant,
         in_part: bool,
     ) -> Result<(), InstallError> {
+        let began = Instant::now();
+        let drained = self.drained(m, listed, deadline, in_part).await;
+        self.waits.wait(began.elapsed());
+        drained
+    }
+
+    /// [`EdgeHold::drain`]'s body, timed by it.
+    async fn drained(
+        &mut self,
+        m: &Migrator,
+        listed: Vec<TenantId>,
+        deadline: Instant,
+        in_part: bool,
+    ) -> Result<(), InstallError> {
         let held = self.breaker(&listed).await?;
         self.lock(m, deadline, in_part).await?;
         let mut listed = if held.is_empty() {
@@ -447,7 +471,7 @@ impl<'a> EdgeHold<'a> {
     /// The breaker: the held tenants among `listed` (one listing per page of held tenants) have
     /// their jobs of the steps' root tables that deleted nothing yet refused, one statement each;
     /// answers the held ones.
-    async fn breaker(&self, listed: &[TenantId]) -> Result<HashSet<TenantId>, InstallError> {
+    async fn breaker(&mut self, listed: &[TenantId]) -> Result<HashSet<TenantId>, InstallError> {
         let among: HashSet<TenantId> = listed.iter().copied().collect();
         let held = self
             .db
@@ -455,7 +479,8 @@ impl<'a> EdgeHold<'a> {
             .await
             .map_err(InstallError::db("listing the held tenants"))?;
         for &tenant in &held {
-            refuse(self.db, tenant, &BEFORE_NO_RETURN, Some(&self.steps.models)).await?;
+            let n = refuse(self.db, tenant, &BEFORE_NO_RETURN, Some(&self.steps.models)).await?;
+            self.waits.refused(n);
         }
         Ok(held.into_iter().collect())
     }
@@ -468,7 +493,7 @@ async fn refuse(
     tenant: TenantId,
     states: &[&str],
     models: Option<&[String]>,
-) -> Result<(), InstallError> {
+) -> Result<usize, InstallError> {
     let failed = || InstallError::db("refusing a held tenant's delete jobs");
     let tx = db.begin(tenant).await.map_err(failed())?;
     let refused = tx.refuse_jobs(states, models, REFUSED_BY).await;
@@ -489,7 +514,7 @@ async fn refuse(
             "a held tenant's delete jobs were refused: they cannot move while it is held"
         );
     }
-    Ok(())
+    Ok(ids.len())
 }
 
 // ── the data half ──
@@ -547,6 +572,7 @@ pub(crate) async fn try_enter(
     db: &Db,
     tenant: TenantId,
     held: bool,
+    waits: &mut CascadeWaits,
 ) -> Result<bool, InstallError> {
     let taken = m
         .try_phase_shared(tenant)
@@ -557,7 +583,10 @@ pub(crate) async fn try_enter(
     }
     let checked = if held {
         match has_job(db, tenant, &[CHECKING]).await {
-            Ok(true) => refuse(db, tenant, &[CHECKING], None).await.map(|()| true),
+            Ok(true) => refuse(db, tenant, &[CHECKING], None).await.map(|n| {
+                waits.refused(n);
+                true
+            }),
             Ok(false) => Ok(true),
             Err(e) => Err(e),
         }
@@ -597,6 +626,41 @@ pub(crate) async fn leave(m: &Migrator, tenant: TenantId) -> Result<(), InstallE
 pub(crate) async fn leave_quietly(m: &Migrator, tenant: TenantId) {
     if let Err(error) = leave(m, tenant).await {
         tracing::warn!(tenant = tenant.0, %error, "the tenant's delete phase key was not released cleanly");
+    }
+}
+
+// ── what the waits cost | rule 20 (review of #768) ──
+
+/// What a run's waits for delete jobs cost (rule 20), on its [`crate::Outcome`] and in `zn migrate
+/// --json`: the time spent waiting, in both halves, and the jobs it refused (a held tenant's jobs
+/// that deleted nothing yet).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CascadeWaits {
+    /// Milliseconds spent waiting for delete jobs: the schema half's drains and the data half's
+    /// wait for the tenants passed over.
+    pub waited_ms: u64,
+    /// Delete jobs refused with `ZN-M096`.
+    pub refused: u64,
+}
+
+impl CascadeWaits {
+    pub(crate) fn wait(&mut self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        self.waited_ms = self.waited_ms.saturating_add(ms);
+    }
+
+    pub(crate) fn refused(&mut self, n: usize) {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        self.refused = self.refused.saturating_add(n);
+    }
+
+    /// Both together.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            waited_ms: self.waited_ms.saturating_add(other.waited_ms),
+            refused: self.refused.saturating_add(other.refused),
+        }
     }
 }
 

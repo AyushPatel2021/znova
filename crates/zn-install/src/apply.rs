@@ -148,6 +148,8 @@ pub struct Schema {
     /// the run planned without the builds and recorded no release for them (docs/decisions.md 7.17
     /// part 4).
     pub repeats: Option<Repeats>,
+    /// What the waits for delete jobs cost in the schema half.
+    pub cascade: crate::cascade::CascadeWaits,
 }
 
 /// The tenants whose rows repeat the numbers of a numbered field, each with how many, by tenant id
@@ -330,6 +332,7 @@ pub(crate) async fn schema(
         older: false,
         numbered: r.numbered.settled,
         repeats: None,
+        cascade: crate::cascade::CascadeWaits::default(),
     };
     if serves_as_is(&r, &state, target, gate)? {
         out.older = true;
@@ -395,7 +398,7 @@ pub(crate) async fn schema(
     }
     // A foreign key into a table a live delete job may delete from waits for the job, before the
     // release is recorded (docs/decisions.md 5 "The install waits for delete jobs").
-    let mut edges = prechecked(m, &plan, &state, holds.db(), gate).await?;
+    let edges = prechecked(m, &plan, &state, holds.db(), gate).await?;
     let mut next = state.next(target, retired, &plan.catalog);
     // As the older framework recorded it (none), so its contract plans again without them.
     next.path_indexes = next.path_indexes.take().filter(|_| !older_expanding);
@@ -409,8 +412,7 @@ pub(crate) async fn schema(
             .await
             .map_err(InstallError::db("recording the schema release"))?,
     };
-    relax(m, &plan, id, &view, gate).await?;
-    out.ran += run(m, &plan, Phase::Expand, gate, edges.as_mut()).await?;
+    out.ran += expand(m, &plan, (id, &view), gate, edges, &mut out.cascade).await?;
     (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
     if gate.contract && !blocked {
         set_phase(m, id, ReleasePhase::Expanded).await?;
@@ -560,7 +562,7 @@ async fn run(
         if let Some(e) = edges.as_deref_mut()
             && i == e.first()
         {
-            e.take(m, i > 0).await?;
+            e.take(m).await?;
         }
         match apply(m, step, gate).await {
             Ok(applied) => ran += usize::from(applied),
@@ -1297,6 +1299,24 @@ async fn prechecked<'d>(
     let mut hold = crate::cascade::EdgeHold::new(db, steps, gate.cascade_wait);
     hold.precheck(m).await?;
     Ok(Some(hold))
+}
+
+/// Release `id`'s relaxes ([`relax`]), then its expand steps ([`run`]) under `edges`, with what
+/// the waits cost put in `cascade` whether the steps succeed or not.
+async fn expand(
+    m: &Migrator,
+    plan: &Plan,
+    (id, view): (i64, &View),
+    gate: &Gate,
+    mut edges: Option<crate::cascade::EdgeHold<'_>>,
+    cascade: &mut crate::cascade::CascadeWaits,
+) -> Result<usize, InstallError> {
+    relax(m, plan, id, view, gate).await?;
+    let expanded = run(m, plan, Phase::Expand, gate, edges.as_mut()).await;
+    if let Some(e) = &edges {
+        *cascade = e.waits();
+    }
+    expanded
 }
 
 #[cfg(test)]

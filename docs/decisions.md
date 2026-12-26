@@ -9614,7 +9614,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     snapshot comes after every start that held the key ended; jobs started meanwhile are drained in phase), and
     released right after the last trigger step commits; a failed step, a refusal and the connection's end release
     it too, and a release that finds the key not held is `ZN-M079`. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
-    to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`) the key is released and the run
+    to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`; per wait point: the drain, each
+    retake of the key before the first trigger step, and the data half's one wait for the run, so a run waits at
+    most a few times that, never once per tenant) the key is released and the run
     refuses with `ZN-M096`: the tenant ids (the first ten, then how many more), the constraint names and whether
     the phase ran in part.
   - *The breaker.* The worker never moves a held tenant's jobs, so they could never end. The held tenants among the
