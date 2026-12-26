@@ -3525,8 +3525,8 @@ only wake a worker sooner.
       which the query model has today: `in` / `not_in` `$ctx companies` binds the array up to the bound and
       compiles to the membership `EXISTS` above it (7.1), one probe of the link table's key `(tenant_id, source,
       target)`. Rules and filters take it; a `{ where }` check cannot (a database check reads the record's own
-      fields only) and a default has no condition, so they have no declarative membership test yet: its own
-      issue (#783).
+      fields only), so a write-time membership test with a message is a caller check (2.2 "Caller checks",
+      #783, built in its own pull requests), and a default needs none (2.2).
     - Built in two halves against this contract: the SDK (`logic-types.ts`, `define.ts`, the action glue in
       `records.ts`, `data-check.ts`, `testing.ts`; tests in `authoring.test.ts` with a host emulated at 5,001
       companies) and the server (`records/apply.rs` params, the re-call loop, the join, `ZN-L620` and `ZN-L621`
