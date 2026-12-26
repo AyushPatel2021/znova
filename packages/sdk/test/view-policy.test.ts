@@ -58,6 +58,8 @@ test("every element outside the allowlist is refused by name, and a tag in capit
   }
   // Native tags of Vue's lists that are not in the allowlist (an SVG `g`, `video`, `dialog`) are refused too.
   await refusedAll([
+    // A Vue built-in outside the named list is refused as Vue reads it.
+    ["<base-transition />", /the element <base-transition>/],
     ["<g />", /the element <g>/],
     ["<video />", /the element <video>/],
     ["<dialog />", /the element <dialog>/],
