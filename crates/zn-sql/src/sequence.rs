@@ -1051,7 +1051,31 @@ impl crate::Tx {
             return self.insert(q).await;
         }
         let rows = self
-            .rows(q.tenant, crate::render::insert_with(q, fill))
+            .rows(q.tenant, crate::render::insert_with(q, fill, &[]))
+            .await?;
+        if q.returning.is_empty() {
+            return Ok(rows);
+        }
+        crate::db::in_insert_order(rows, q.rows.len())
+    }
+
+    /// [`crate::Tx::insert_filling`] with the reference cells `guard` names checked against the records being
+    /// deleted inside the insert ([`crate::cascade::InsertGuard`]).
+    ///
+    /// # Errors
+    /// As [`crate::Tx::insert_filling`]; `ZN-S317` a malformed guard; `23503` (a database error) when a
+    /// guarded reference names a record being deleted, as for a missing one.
+    pub async fn insert_guarded(
+        &self,
+        q: &crate::query::Insert,
+        fill: &[InsertFill],
+        guard: &[crate::cascade::InsertGuard],
+    ) -> Result<Vec<crate::Row>, crate::DbError> {
+        if guard.is_empty() {
+            return self.insert_filling(q, fill).await;
+        }
+        let rows = self
+            .rows(q.tenant, crate::render::insert_with(q, fill, guard))
             .await?;
         if q.returning.is_empty() {
             return Ok(rows);

@@ -82,6 +82,8 @@ test("report() refuses what zn check refuses, with ZN-E499", () => {
     ["bad customize role", { customize: ["Lead Manager"] }, /customize role 0 "Lead Manager" is not a role/],
     ["language", { language: "Owner.Language" }, /language "Owner\.Language" is not a field path/],
     ["blank filename", { filename: " " }, /filename must be a non-empty string/],
+    // Blank is Unicode White_Space, as zn check's Rust trim reads it (JavaScript's trim() keeps U+0085).
+    ["White_Space filename", { filename: "\u0085" }, /filename must be a non-empty string/],
     ["filename brace", { filename: "Lead {name" }, /has a "\{" that starts no slot/],
     ["long filename", { filename: "x".repeat(MAX_FILENAME_BYTES + 1) }, /filename is 201 bytes long, more than 200/],
     ["long filename in bytes", { filename: "é".repeat(MAX_FILENAME_BYTES / 2 + 1) }, /filename is 202 bytes long/],

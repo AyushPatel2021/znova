@@ -195,6 +195,13 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: NUMBERED_MIGRATION,
             ops: zn_sql::control::migrator::release_numbered_column()?,
         },
+        // Every write to a module table and every shipped load checks that its records are not
+        // being deleted by a delete job, so the delete jobs' tables come before any plan does
+        // (docs/decisions.md 2.2 "Deletes too big for one request").
+        FrameworkMigration {
+            id: zn_sql::cascade::MIGRATION,
+            ops: zn_sql::cascade::tables(app_role)?,
+        },
     ])
 }
 
@@ -486,7 +493,8 @@ mod tests {
                 "install-0006-hold-release",
                 "install-0007-relaxed",
                 "files-0001-tables",
-                "install-0008-numbered"
+                "install-0008-numbered",
+                "sql-0011-cascade"
             ]
         );
         let relaxed: Vec<String> = lists[6].ops.iter().flat_map(DdlOp::statements).collect();

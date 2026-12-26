@@ -65,6 +65,9 @@ pub struct Effects<'a> {
     dues: Dues<ModelRef>,
     /// Rows a delete's walk reads and notes per page ([`Effects::reach_page`]).
     reach_page: u32,
+    /// Whether a recompute's write refuses a computed reference newly pointing at a record a delete
+    /// job is deleting ([`Effects::frozen_refs`]).
+    frozen_refs: bool,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -176,6 +179,7 @@ impl<'a> Effects<'a> {
             params,
             dues: Dues::default(),
             reach_page: REACH_PAGE,
+            frozen_refs: false,
         }
     }
 
@@ -512,7 +516,9 @@ impl<'a> Effects<'a> {
             return Ok(Vec::new());
         }
         let changed: Vec<i64> = rows.iter().map(|r| r.0).collect();
-        self.tx
+        let (filter, targets) = self.free_refs(model, &columns, &rows, &current)?;
+        let written = self
+            .tx
             .update(&Update {
                 tenant: self.tx.tenant(),
                 from: TableRef {
@@ -522,11 +528,22 @@ impl<'a> Effects<'a> {
                 columns,
                 computed: Vec::new(),
                 rows,
-                filter: Cond::True,
+                filter: filter.clone(),
                 old: Vec::new(),
             })
             .await
             .map_err(LogicFault::db(format!("writing {}", model.id)))?;
+        // A row left out points at a record being deleted, or was deleted meanwhile by another
+        // transaction (a silent skip, as without the check): one statement, on this path only, tells.
+        if let Some(target) = targets
+            && usize::try_from(written).ok() != Some(changed.len())
+            && self.frozen_now(model, &changed, filter).await?
+        {
+            return Err(LogicFault::Deleting {
+                model: model.id.clone(),
+                target,
+            });
+        }
         Ok(changed)
     }
 
@@ -805,6 +822,131 @@ fn next_tag(meanings: &[Meaning]) -> Result<i64, LogicFault> {
     tag_number(meanings.len().saturating_sub(1))
 }
 
+// ── Computed references to records being deleted | docs/decisions.md 2.2 "Deletes too big for one request" ──
+
+impl Effects<'_> {
+    /// From now on a recompute's write refuses a computed reference it newly points at a record a
+    /// delete job is deleting ([`LogicFault::Deleting`]): the check rides in the write's own filter,
+    /// no statement more. The server's writers set it; the install executor's loads do not (they
+    /// read such a record as gone, `zn_install`'s shipped data).
+    pub fn frozen_refs(&mut self) {
+        self.frozen_refs = true;
+    }
+
+    /// The filter of a recompute's write of `rows` (values in `columns` order) over `current`: that
+    /// no reference column it changes points at a record being deleted, with the target model of
+    /// the first such column, or `TRUE` and `None` when there is nothing to check (also while
+    /// [`Effects::frozen_refs`] is off).
+    fn free_refs(
+        &self,
+        model: &Model,
+        columns: &[Ident],
+        rows: &[(i64, Vec<Option<Value>>)],
+        current: &HashMap<i64, Vec<Option<Value>>>,
+    ) -> Result<(Cond, Option<String>), LogicFault> {
+        if !self.frozen_refs {
+            return Ok((Cond::True, None));
+        }
+        ref_checks(self.registry, model, columns, rows, current)
+    }
+}
+
+impl Effects<'_> {
+    /// Whether a recompute's write of rows `ids` of `model`, filtered by `free` (its
+    /// [`Effects::free_refs`]), fell short because a record it points at is being deleted: one of
+    /// the rows still exists and `free` does not hold.
+    async fn frozen_now(&self, model: &Model, ids: &[i64], free: Cond) -> Result<bool, LogicFault> {
+        let found = self
+            .tx
+            .select(&Select {
+                tenant: self.tx.tenant(),
+                from: TableRef {
+                    table: model.table.clone(),
+                    alias: ident(ROOT_ALIAS)?,
+                },
+                columns: vec![col(&ident("id")?)?],
+                filter: Cond::And(vec![
+                    Cond::In {
+                        col: col(&ident("id")?)?,
+                        values: ids.iter().map(|&i| Value::Int(i)).collect(),
+                        negated: false,
+                    },
+                    Cond::Not(Box::new(free)),
+                ]),
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await
+            .map_err(LogicFault::db(format!("reading {}", model.id)))?;
+        Ok(!found.is_empty())
+    }
+}
+
+/// [`Effects::free_refs`] once it is on: one probe per reference column of `model` among `columns`
+/// whose new targets are not empty, over the table of the column's target model.
+fn ref_checks(
+    registry: &Registry,
+    model: &Model,
+    columns: &[Ident],
+    rows: &[(i64, Vec<Option<Value>>)],
+    current: &HashMap<i64, Vec<Option<Value>>>,
+) -> Result<(Cond, Option<String>), LogicFault> {
+    let mut checks = Vec::new();
+    let mut first = None;
+    for (i, column) in columns.iter().enumerate() {
+        let Some(target) = model
+            .fields()
+            .iter()
+            .find(|f| f.column() == Some(column))
+            .filter(|f| matches!(f.kind, FieldKind::Ref { .. }))
+            .and_then(|f| f.target)
+            .and_then(|t| registry.get(t))
+        else {
+            continue;
+        };
+        let ids = new_targets(rows, current, i);
+        if ids.is_empty() {
+            continue;
+        }
+        checks.push(
+            zn_sql::cascade::free_targets(&target.table, &ids).map_err(|e| LogicFault::Value {
+                model: model.id.clone(),
+                field: column.as_str().to_owned(),
+                message: e.to_string(),
+            })?,
+        );
+        first.get_or_insert_with(|| target.id.clone());
+    }
+    Ok(match checks.len() {
+        0 => (Cond::True, None),
+        _ => (Cond::And(checks), first),
+    })
+}
+
+/// The distinct ids column `i` of `rows` newly points at: a value that differs from the row's
+/// `current` one (an unchanged reference is never checked).
+fn new_targets(
+    rows: &[(i64, Vec<Option<Value>>)],
+    current: &HashMap<i64, Vec<Option<Value>>>,
+    i: usize,
+) -> Vec<i64> {
+    let ids: BTreeSet<i64> = rows
+        .iter()
+        .filter_map(|(id, next)| {
+            let Some(Some(Value::Int(t))) = next.get(i) else {
+                return None;
+            };
+            let old = current
+                .get(id)
+                .and_then(|now| now.get(i))
+                .and_then(Option::as_ref);
+            (old != Some(&Value::Int(*t))).then_some(*t)
+        })
+        .collect();
+    ids.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1030,5 +1172,67 @@ mod tests {
             )
         );
         Ok(())
+    }
+
+    // ── Records being deleted ──
+
+    #[test]
+    fn a_recompute_checks_the_reference_columns_it_changes_against_their_target() {
+        let reg = walk_registry();
+        let part = reg.model("walk:part").unwrap_or_else(|| panic!("no part"));
+        let head = reg.model("walk:head").unwrap_or_else(|| panic!("no head"));
+        let line = reg.model("walk:line").unwrap_or_else(|| panic!("no line"));
+        let cols = ["title", "head", "line"].map(|c| ident(c).unwrap_or_else(|e| panic!("{e}")));
+        let int = |i: i64| Some(Value::Int(i));
+        let rows = vec![(1, vec![Some(Value::Text("t".into())), int(10), int(20)])];
+        let checks = |current: &HashMap<i64, Vec<Option<Value>>>| {
+            ref_checks(&reg, part, &cols, &rows, current).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let probe = |table: &Ident, id: i64| {
+            zn_sql::cascade::free_targets(table, &[id]).unwrap_or_else(|e| panic!("{e}"))
+        };
+        // Both references new: both probed, the first target named.
+        assert_eq!(
+            checks(&HashMap::new()),
+            (
+                Cond::And(vec![probe(&head.table, 10), probe(&line.table, 20)]),
+                Some("walk:head".to_owned())
+            )
+        );
+        // The head unchanged: only the line is probed, and named.
+        let kept = HashMap::from([(1, vec![None, int(10), None])]);
+        assert_eq!(
+            checks(&kept),
+            (
+                Cond::And(vec![probe(&line.table, 20)]),
+                Some("walk:line".to_owned())
+            )
+        );
+        // Nothing changed: nothing to check. A text column is never a reference.
+        let same = HashMap::from([(1, vec![None, int(10), int(20)])]);
+        assert_eq!(checks(&same), (Cond::True, None));
+    }
+
+    #[test]
+    fn only_a_reference_a_recompute_changes_is_checked() {
+        let int = |i: i64| Some(Value::Int(i));
+        let rows = vec![
+            (1, vec![int(10), Some(Value::Text("x".into()))]),
+            (2, vec![int(20), None]),
+            (3, vec![int(30), None]),
+            (4, vec![None, None]),
+            (5, vec![int(10), None]),
+        ];
+        let current = HashMap::from([
+            (1, vec![int(11), None]),
+            (2, vec![int(20), None]),
+            (3, vec![None, None]),
+            (4, vec![int(40), None]),
+        ]);
+        // 1 moved, 2 unchanged, 3 newly set, 4 cleared, 5 not read before; 10 counted once.
+        assert_eq!(new_targets(&rows, &current, 0), [10, 30]);
+        // A column holding no ids, and one past the row, give none.
+        assert_eq!(new_targets(&rows, &current, 1), Vec::<i64>::new());
+        assert_eq!(new_targets(&rows, &current, 2), Vec::<i64>::new());
     }
 }

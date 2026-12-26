@@ -32,6 +32,10 @@ pub enum LogicFault {
         limit: u64,
         read: u64,
     },
+    /// A recompute of `model` would newly point a computed reference at a record of `target` that a
+    /// delete job is deleting (docs/decisions.md 2.2 "Deletes too big for one request"; the server
+    /// answers `409 ZN-H444`). Nothing was written.
+    Deleting { model: String, target: String },
 }
 
 impl LogicFault {
@@ -59,6 +63,10 @@ impl fmt::Display for LogicFault {
             Self::Budget { model, limit, read } => {
                 write!(f, "{model}: {}", over_input(*limit, *read))
             }
+            Self::Deleting { model, target } => write!(
+                f,
+                "{model}: a computed reference would point at a record of {target} that is being deleted"
+            ),
         }
     }
 }
