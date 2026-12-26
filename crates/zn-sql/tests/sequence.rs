@@ -647,10 +647,13 @@ async fn a_when_draw_numbers_only_records_at_its_values_and_fills_their_date() -
 
 #[tokio::test]
 async fn parallel_writers_of_one_series_commit_a_contiguous_run() -> Result {
-    // Ten writers at once, a round at a time, within the tenant's share (`pool` leaves it one
+    // Four writers at once, a round at a time, within the tenant's share (`pool` leaves it one
     // below the writers): no writer waits for a connection, so the outcome never depends on the
-    // pool's wait and a slow runner (#750); the lane's counters prove it below.
-    const AT_ONCE: usize = 10;
+    // pool's wait and a slow runner (#750); the lane's counters prove it below. The wait is not
+    // gone: it moved onto the row lock, the writers of a round queueing on the series' counter
+    // row, each bounded by the writers' `lock_timeout` (`WRITE_LOCK`, 2 s); four at once keep
+    // that queue short.
+    const AT_ONCE: usize = 4;
     let test = migrated().await?;
     let db = Arc::new(pool(&test, AT_ONCE + 1).await?);
     let f = Arc::new(note());

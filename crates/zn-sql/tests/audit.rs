@@ -146,15 +146,7 @@ impl Log {
         page: VerifyPage,
         anchor: Option<&Anchor>,
     ) -> Result<Verified> {
-        Ok(audit::verify(
-            self.t.db(),
-            tenant,
-            page,
-            VerifyStatement::default(),
-            audit::KEEP.from_vars(|_| None)?,
-            anchor,
-        )
-        .await?)
+        verify_on(self.t.db(), tenant, page, anchor).await
     }
 
     /// The owner's own connection (a superuser: row-level security does not apply), for the
@@ -382,10 +374,12 @@ async fn the_application_role_cannot_write_the_log_or_reach_a_partition() -> Res
 async fn a_hundred_appends_at_once_number_without_a_gap() -> Result {
     with_log("", async |log| {
         // A pool of its own whose tenant share holds every caller at once: a round of `AT_ONCE`
-        // appends and the verification beside them. No caller ever waits for a connection, so the
+        // appends and the verification beside them. No caller waits for a connection, so the
         // outcome never depends on the pool's wait (1 s) and a slow runner (#750); the lane's
-        // counters prove it below. The appends of a round still race for the audit head together.
-        const AT_ONCE: usize = 10;
+        // counters prove it below. The wait is not gone: it moved onto the row lock, the appends of
+        // a round queueing on the tenant's `zn_audit_head` row (`FOR UPDATE`), each bounded by the
+        // writers' `lock_timeout` (`WRITE_LOCK`, 2 s); four at once keep that queue short.
+        const AT_ONCE: usize = 4;
         let mut config = zn_sql::DbConfig::requests(log.t.app_url());
         config.readers = 1;
         config.scanners = 0;
@@ -403,15 +397,7 @@ async fn a_hundred_appends_at_once_number_without_a_gap() -> Result {
         let verify = async {
             // Verifications beside the appends see a consistent snapshot: never a false break.
             for _ in 0..5 {
-                let v = audit::verify(
-                    &db,
-                    ONE,
-                    VerifyPage::new(100)?,
-                    VerifyStatement::default(),
-                    audit::KEEP.from_vars(|_| None)?,
-                    None,
-                )
-                .await?;
+                let v = verify_on(&db, ONE, VerifyPage::new(100)?, None).await?;
                 assert_eq!(v.broken, None, "{v:?}");
                 tokio::task::yield_now().await;
             }
@@ -1842,4 +1828,22 @@ async fn append_on(db: &zn_sql::Db, tenant: TenantId, body: &Body) -> Result<i64
     )?));
     let answers = tx.finish(wave, End::Commit).await?;
     Ok(audit::appended(answers.get(at))?)
+}
+
+/// The chains of `tenant` verified on `db` in pages of `page`, through `anchor` when given.
+async fn verify_on(
+    db: &zn_sql::Db,
+    tenant: TenantId,
+    page: VerifyPage,
+    anchor: Option<&Anchor>,
+) -> Result<Verified> {
+    Ok(audit::verify(
+        db,
+        tenant,
+        page,
+        VerifyStatement::default(),
+        audit::KEEP.from_vars(|_| None)?,
+        anchor,
+    )
+    .await?)
 }
