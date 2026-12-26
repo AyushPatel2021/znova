@@ -46,7 +46,7 @@ znova/
   tools/generate_vectors.py                               ● regenerates spec/vectors/generate.json (check_repo)
   tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job and bench-measure.yml)
   tools/push_crates.py                                    ● the crates the pre-push hook lints (RO6)
-  tools/test_timings.py                                   ● each TypeScript test file's time, slowest first (CI)
+  tools/test_timings.py                                   ● each TypeScript test file's time, slowest first; --counts: every declared test reported (CI)
   tools/pnpm/                                             ● the pnpm CI installs (npm ci; lockfile pins every tarball)
   .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories); ○ nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
@@ -854,7 +854,9 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 halvings (a page past the logic deadline or
                                                 memory limit) and
                                                 second tries (a page of one row), pages
-                                                over the page budget,
+                                                over the page budget, its shipped data's
+                                                settle halvings (decisions 2.2 "Settle
+                                                pages"),
                                                 each tenant held with its install error, and
                                                 how many tenants were already up to date;
                                                 a release making columns nullable records
@@ -1362,6 +1364,9 @@ ZN_CASCADE_INLINE 10000 or ZN_LOCK_CAP if
 lower (1 to ZN_LOCK_CAP; the ids a delete's
 walk reads and notes per page, a walk
 reaching more read page by page);
+settle, decisions 2.2 "Settle pages":
+ZN_RECOMPUTE_PAGE 1000 (1 to 10000, ZN-H508;
+the due ids per settle page);
 install, decisions 5 "Recompute pages":
 ZN_INSTALL_PAGE_ROWS 2000 (1 to 10000,
 ZN-M110; zn migrate --page-rows),
@@ -1842,6 +1847,25 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   nested under `lib/` or `logic/` is refused. No file needs an allowlist: every one that exists has its test.
   `spec/` is not gated, since `pnpm test` runs no test there. A script whose globs cannot be read, with an unquoted `**` or with a
   partly quoted word, fails.
+- Test reports reach the runner (#756). Under `node --test` each test file reports to the runner over its own
+  stdout, so a test that replaces the writer loses reports, pass or fail (stamp.test.ts declared 14 tests and
+  reported 13). `check_repo.py` `check_test_stdout`, reading the index: since a stream reaches a test under many
+  names (an alias, a destructured binding, a cast, `process["stdout"]`), no tracked `*.test.ts` assigns to any
+  member named `write`, `_write` or `_writev` (through `.name`, also `||=`, `&&=`, `??=`, a quoted computed key, or
+  inside a destructuring or parenthesized target such as `[s.write] = [f]`), calls `Reflect.set`,
+  `Reflect.defineProperty`, `Object.defineProperty`, `defineProperties`, `mock.method` or `spyOn` with arguments
+  that name `stdout` or `stderr` or a quoted writer name, or hands `stdout` or `stderr` to `Object.assign`.
+  Comments, strings and templates are blanked first (a call's arguments are read whole), so a child script's text
+  passes. No allowlist: a test captures through a writer the command takes (zn-build's `main` takes `out` and
+  `err`) or runs it in a child process. Blind spot: a helper module outside `*.test.ts` that patches the stream.
+  In CI, the TypeScript job's step "every declared test reported" runs `tools/test_timings.py --counts` on Node's
+  JUnit report, also after a failed run: each tracked `*.test.ts` must report exactly the top-level tests it
+  declares (a literal `test(`, `it(`, `describe(` or `suite(` call, `.only`, `.skip`, `.todo` too, outside every
+  bracket, on blanked text); a file missing from the report reports none. A file that makes top-level tests in a
+  loop or a helper states its count on a line of its own, `// tests: N`. Blind spots of the literal count, each
+  seen as a difference so the file states its count: a top-level `function test(...)` helper counts its
+  declaration, `if (cond) test(...)` counts though it may not run, and a test called through an aliased import is
+  not counted. Today every file reports exactly what it declares, with no stated count.
 - Vue imports (`check_vue_imports`, decisions 4.2 part 11.1), reading the index: no tracked `.ts`, `.mts`, `.cts`,
   `.js`, `.mjs`, `.cjs` or `.vue` file names `vue`, `vue/...` or `@vue/...` in an import form (`from`, `import "..."`,
   a dynamic `import()`, `require()`, the call of a call's result such as `createRequire(url)("vue")`, or any call

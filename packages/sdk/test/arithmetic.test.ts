@@ -369,18 +369,8 @@ async function run(argv: readonly string[], given: { readonly parser?: string } 
   const bounds = { ...given, env: { ...process.env, ZN_BUILD_CACHE: "off" } };
   const err: string[] = [];
   const out: string[] = [];
-  // oxlint-disable-next-line typescript/unbound-method -- kept to put back
-  const realErr = process.stderr.write;
-  // oxlint-disable-next-line typescript/unbound-method -- kept to put back
-  const realOut = process.stdout.write;
-  process.stderr.write = ((chunk: string) => (err.push(String(chunk)), true)) as typeof process.stderr.write;
-  process.stdout.write = ((chunk: string) => (out.push(String(chunk)), true)) as typeof process.stdout.write;
-  try {
-    return { code: await main(argv, bounds), out: out.join(""), err: err.join("") };
-  } finally {
-    process.stderr.write = realErr;
-    process.stdout.write = realOut;
-  }
+  const code = await main(argv, { ...bounds, out: (text) => out.push(text), err: (text) => err.push(text) });
+  return { code, out: out.join(""), err: err.join("") };
 }
 
 test("the build confirms hints against the manifest, prints them on stderr, and writes the same bytes and exit status as without them", async () => {
