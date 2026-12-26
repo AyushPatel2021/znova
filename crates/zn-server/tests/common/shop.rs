@@ -36,8 +36,9 @@
 //!   (`tests/cascade.rs`);
 //! - the compute functions `echo` (a line's copy of its order's terms; `slowEcho` spins on more than
 //!   five rows), `seen` (how many lines of a line's order echo its terms) and `balance` (a contact's
-//!   rounded sum of its orders' totals), and `jobTerms` (sets order 1's terms), for the settle page
-//!   tests that add those fields (`tests/common/settle.rs`).
+//!   rounded sum of its orders' totals), `jobTerms` (sets order 1's terms) and the constraint
+//!   function `lineFits` (no line breaks it), for the settle page tests that add those fields
+//!   (`tests/common/settle.rs`).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -186,6 +187,9 @@ export function balance(batch) {
 }
 export function jobTerms() {
   return { ops: [{ op: "update", model: "sales:order", id: "1", values: { terms: "By the job" } }] };
+}
+export function lineFits() {
+  return [];
 }
 "#;
 

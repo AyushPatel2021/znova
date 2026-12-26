@@ -3,8 +3,10 @@
 //! sizes a line's input), optionally a stored count of the lines of the same order that echo its
 //! terms (`seen`, a second group reading the first one's output on other rows), a product each line
 //! may belong to (`sales:product`, `cascade`), a stored sum of a contact's order totals (`balance`)
-//! and the schedule `job_terms`, which sets order 1's terms (`jobTerms`). Settle pages are 10 ids
-//! unless a test says otherwise, so the fixtures stay small.
+//! and the schedule `job_terms`, which sets order 1's terms (`jobTerms`); optionally a logic
+//! constraint on the lines that reads their `echo` and `description` and never breaks (`lineFits`),
+//! so a test sizes the constraint pass's input too. Settle pages are 10 ids unless a test says
+//! otherwise, so the fixtures stay small.
 #![allow(dead_code, reason = "each test file uses a different subset")]
 
 use serde_json::{Value as Json, json};
@@ -25,6 +27,8 @@ pub enum Shape {
     Seen,
     /// `echo` through `slowEcho`, which spins on a call of more than five rows.
     Slow,
+    /// `echo`, and the constraint `line_fits` on the lines (`lineFits`).
+    Checked,
 }
 
 /// The sales manifest with the fields, model, access and schedule of `shape`.
@@ -55,6 +59,14 @@ pub fn settled(sales: &mut Json, shape: Shape) -> Result {
                     "readonly": true,
                     "compute": {"function": "seen", "depends": ["order.terms", "order.lines.echo"],
                                 "store": true}}));
+            }
+            if shape == Shape::Checked {
+                let check = json!({"kind": "logic", "name": "line_fits", "function": "lineFits",
+                    "depends": ["echo", "description"], "message": "The line fits"});
+                match m["constraints"].as_array_mut() {
+                    Some(list) => list.push(check),
+                    None => m["constraints"] = json!([check]),
+                }
             }
         }
     }
@@ -94,6 +106,7 @@ pub fn settled(sales: &mut Json, shape: Shape) -> Result {
         json!("balance"),
         json!("echo"),
         json!("jobTerms"),
+        json!("lineFits"),
         json!("seen"),
         json!("slowEcho"),
     ]);
