@@ -1,6 +1,6 @@
 //! Each view file's tree on its own (docs/decisions.md 4.4 parts 2, 4, 5 and 7), what the build
 //! checks too, run again here because the manifest is untrusted (4.2 part 11.5): the per-file bounds
-//! (`ZN-E519`), the element policy of every element (`views::policy`: `ZN-E519` forms, `ZN-E530`,
+//! (`ZN-E519`, an interpolation's expression past `MAX_VIEW_ATTR_BYTES` too), the element policy of every element (`views::policy`: `ZN-E519` forms, `ZN-E530`,
 //! `ZN-E531`, `ZN-E532` for a bound reference, `ZN-E533` an explicit id), the ids of the file with
 //! their clashes (`ZN-E533`, the later element blamed), the children a component takes (`ZN-E531`),
 //! and the sibling rules a file keeps (`ZN-E530`): a `v-else` or `v-else-if` follows a `v-if` or
@@ -12,7 +12,9 @@
 use std::collections::{HashMap, HashSet};
 
 use super::{Finding, code};
-use crate::manifest::{Element, MAX_VIEW_DEPTH, MAX_VIEW_NODES, Node, view_policy};
+use crate::manifest::{
+    Element, MAX_VIEW_ATTR_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, Node, view_policy,
+};
 use crate::registry::{Registry, View};
 use crate::view_components::{Children, Components};
 use crate::views::ids::{IdKind, file_ids};
@@ -227,11 +229,24 @@ impl<I: Iterator<Item = crate::views::ids::ElementId>> Walk<'_, '_, I> {
                     self.error(code::VIEW_COMPONENT, at.clone(), message, fix);
                 }
             }
-            if let Node::Element(e) = node {
-                if self.top {
-                    self.siblings(nodes, k, e, &at, parent);
+            match node {
+                Node::Element(e) => {
+                    if self.top {
+                        self.siblings(nodes, k, e, &at, parent);
+                    }
+                    self.element(e, &at);
                 }
-                self.element(e, &at);
+                Node::Interpolation { interpolation, .. }
+                    if interpolation.len() > MAX_VIEW_ATTR_BYTES =>
+                {
+                    let message = format!(
+                        "the interpolation holds an expression of {} bytes, more than {MAX_VIEW_ATTR_BYTES}",
+                        interpolation.len()
+                    );
+                    let fix = "move the expression into a computed value of the view";
+                    self.error(self.policy.bound, at, message, fix);
+                }
+                Node::Text { .. } | Node::Interpolation { .. } => {}
             }
         }
     }

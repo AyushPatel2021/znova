@@ -1258,7 +1258,9 @@ impl Merger<'_, '_> {
 
     /// The ids of added `content`: an id live in the merged tree is `ZN-E533`, unless it goes with a
     /// swap (`below`); an id a module M does not build on removed is that module's work (`ZN-E537`).
-    /// An element with no id is not addressable (`ZN-E534`, a warning). Whether the op may go on.
+    /// An element the op adds at the top of its content with no id is not addressable (`ZN-E534`, a
+    /// warning); its descendants come and go with it, so they are not named again. Whether the op
+    /// may go on.
     fn content_ids(
         &mut self,
         m: usize,
@@ -1268,16 +1270,19 @@ impl Merger<'_, '_> {
     ) -> bool {
         let module = self.module_name(m);
         let mut fresh: HashSet<String> = HashSet::new();
-        let mut todo: Vec<(&Node, String)> = content
+        let mut todo: Vec<(&Node, String, bool)> = content
             .iter()
             .enumerate()
-            .map(|(k, n)| (n, format!("{pointer}/{k}")))
+            .map(|(k, n)| (n, format!("{pointer}/{k}"), true))
             .collect();
         if pointer.ends_with("/with") {
-            todo = content.iter().map(|n| (n, pointer.to_owned())).collect();
+            todo = content
+                .iter()
+                .map(|n| (n, pointer.to_owned(), true))
+                .collect();
         }
         let mut ok = true;
-        while let Some((node, at_ptr)) = todo.pop() {
+        while let Some((node, at_ptr, top)) = todo.pop() {
             let Node::Element(e) = node else {
                 continue;
             };
@@ -1285,9 +1290,12 @@ impl Merger<'_, '_> {
                 e.children
                     .iter()
                     .enumerate()
-                    .map(|(k, c)| (c, format!("{at_ptr}/children/{k}"))),
+                    .map(|(k, c)| (c, format!("{at_ptr}/children/{k}"), false)),
             );
             let Some(id) = added_id(e, self.ctx.components) else {
+                if !top {
+                    continue;
+                }
                 self.out.findings.push(
                     Finding::warning(
                         code::VIEW_FRAGILE,

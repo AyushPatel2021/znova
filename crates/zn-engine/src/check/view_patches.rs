@@ -2,7 +2,8 @@
 //! `check::view_tree`:
 //!
 //! 1. each patch file on its own (`ZN-E535`): its ops (none, or more than `MAX_PATCH_OPS`), the keys
-//!    each op takes, the target and `to` grammar, the per-file bounds counted as 4.4 part 2 says, the
+//!    each op takes, each value's bound (`target`, `to`, every `unset` key) before the target and
+//!    `to` grammar, the per-file bounds counted as 4.4 part 2 says, the
 //!    keys a `set` may not write, a wrap's one element; and its content through the element policy
 //!    (`check::view_tree::content`);
 //! 2. each view whose file is clean merged with every clean patch of it in module order
@@ -21,8 +22,8 @@ use std::collections::{HashMap, HashSet};
 use super::view_tree::{content, element, too_deep};
 use super::{Finding, code};
 use crate::manifest::{
-    FieldKind, MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTRS, MAX_VIEW_NODES, Op, OpKind, Place,
-    ViewPolicy, view_policy,
+    FieldKind, MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS,
+    MAX_VIEW_NODES, Op, OpKind, Place, ViewPolicy, view_policy,
 };
 use crate::registry::{Model, ModelRef, Registry, ViewPatch};
 use crate::view_components::{Components, PropKind, Scope as ChildScope};
@@ -189,7 +190,36 @@ fn op_shape(
     op: &Op,
     findings: &mut Vec<Finding>,
 ) -> bool {
+    // Every value of the op is bounded before any grammar reads it (the build's order), and an op
+    // with a value past its bound is judged no further.
+    let values = [("/target".to_owned(), op.target.as_str())]
+        .into_iter()
+        .chain(op.to.as_deref().map(|to| ("/to".to_owned(), to)))
+        .chain(
+            op.unset
+                .iter()
+                .enumerate()
+                .map(|(u, key)| (format!("/unset/{u}"), key.as_str())),
+        );
     let mut clean = true;
+    for (key, value) in values {
+        if value.len() > MAX_VIEW_ATTR_BYTES {
+            clean = refuse(
+                findings,
+                module,
+                format!("{at}{key}"),
+                format!(
+                    "{} holds {} bytes, more than {MAX_VIEW_ATTR_BYTES}",
+                    &key[1..],
+                    value.len()
+                ),
+                "target the element by its id, or through fewer ancestors",
+            );
+        }
+    }
+    if !clean {
+        return false;
+    }
     if let Some(content) = &op.content
         && let Some(deep) = too_deep(content, &format!("{at}/content"), 3)
     {

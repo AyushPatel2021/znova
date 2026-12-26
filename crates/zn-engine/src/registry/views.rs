@@ -11,7 +11,7 @@ use super::build::{Builder, origin};
 use super::{ModelRef, Origin, Registry};
 use crate::check::names::{is_blank, is_snake, is_view_name};
 use crate::check::{Finding, code};
-use crate::manifest::{self, MAX_VIEW_PATCHES, MAX_VIEWS, Manifest};
+use crate::manifest::{self, MAX_VIEW_ATTR_BYTES, MAX_VIEW_PATCHES, MAX_VIEWS, Manifest};
 use crate::view_components::Components;
 use crate::view_types::{Place, ViewTypes};
 use crate::views::merge::{self, Merged};
@@ -326,7 +326,8 @@ impl Registry {
 
 impl Builder<'_> {
     /// The view patches of `m`: at most [`MAX_VIEW_PATCHES`], ids `<module>:<file name>` sorted and
-    /// unique and no view's, one per view (`ZN-E535`); the view a written view of the module or of
+    /// unique and no view's, one per view, the view's name at most `MAX_VIEW_ATTR_BYTES` (`ZN-E535`);
+    /// the view a written view of the module or of
     /// one it depends on (`ZN-E536`).
     fn view_patches(&mut self, m: &Manifest) {
         let module = m.module.name.as_str();
@@ -352,6 +353,21 @@ impl Builder<'_> {
             let at = format!("/view_patches/{i}");
             let mut ok = self.patch_id(m, &p.id, &at, previous);
             previous = Some(&p.id);
+            if p.view.len() > MAX_VIEW_ATTR_BYTES {
+                self.findings.push(
+                    Finding::error(
+                        code::VIEW_PATCH,
+                        module,
+                        format!("{at}/view"),
+                        format!(
+                            "the patched view's name holds {} bytes, more than {MAX_VIEW_ATTR_BYTES}",
+                            p.view.len()
+                        ),
+                    )
+                    .fix("patch a written view by <module>:<name>"),
+                );
+                continue;
+            }
             if patched.contains(&p.view.as_str()) {
                 ok = false;
                 self.findings.push(
