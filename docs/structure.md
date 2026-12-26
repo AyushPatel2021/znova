@@ -535,9 +535,14 @@ znova/
                                   generate-counter.ts, the value function and
                                   the `generators` helper for `fn` recipes in generate-value.ts) and the template files zn-build writes into the
                                   manifest (template-files.ts; the contract limits it shares with
-                                  zn-template in template-limits.ts), the manifest's views and the
-                                  limits it shares with zn-engine's `manifest/view.rs`
-                                  (view-limits.ts, decisions 4.2 part 11), and
+                                  zn-template in template-limits.ts), the views zn-build reads into the
+                                  manifest (view-files.ts: the folder, the blocks, the root, the group-by
+                                  grammar, `withViews`; parsed by Vue's template parser in view-parse.ts,
+                                  the only importer of Vue, in the build's parent only, inside a worker
+                                  thread of its own with a deadline and a heap limit
+                                  (`ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`); the contract
+                                  limits it shares with zn-engine's `manifest/view.rs` in
+                                  view-limits.ts; decisions 4.2 part 11), and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
                                   `@znova/sdk/decimal` (exact decimal arithmetic on text or parsed values, inlined into bundles),
                                   `@znova/sdk/testing` (model test helpers, inlined into test modules;
@@ -578,8 +583,8 @@ retire once none uses them.
 modules/<name>/
   module.ts                 defineModule({ name, version, framework, depends, capabilities, public,
                             disabled }); disabled: files switched off while debugging, e.g.
-                            ["models/order_line.ts"]: not loaded, tables and data kept, a dev build
-                            (decisions 5)
+                            ["models/order_line.ts", "views/order_board.vue"]: not loaded (a view not
+                            built into the manifest), tables and data kept, a dev build (decisions 5)
   roles.ts                  defineRoles({ user: { label, help }, manager: { ..., implies: ["user"] } }):
                             the module's roles, ids <name>:<role>
   models/                   only snake_case .ts files and their .test.ts, directly here (ZN-M038, decisions 4)
@@ -604,7 +609,11 @@ modules/<name>/
                             kind keys?> (kinds and keys: decisions 4.2 part 11), our components + free
                             HTML + Vue syntax; one <template>, small <script setup lang="ts">/<style
                             scoped> inline, large ones in <name>.ts / <name>.css beside it; nothing
-                            else in views/ (ZN-E519)
+                            else in views/ (ZN-E519); <name> snake_case of at most 63 bytes (70 for a
+                            generated view's name, <entity>_list/_form/_search); at most 512 views.
+                            zn-build reads each with Vue's template parser and writes its root
+                            declaration into the manifest's `views` (VK1; the tree with the views
+                            pipeline)
     <name>.vue              or a patch: <patch view="<module>:<view>"> with add/swap/remove/set/move/
                             wrap on element ids (decisions 4 "Views"; with the views pipeline, ZN-M053
                             until then)
@@ -1005,7 +1014,7 @@ next to `zn` (above its binary, or in the repository it was built in; never one 
 on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
 `$NVM_DIR`'s, `~/.nvm` by default), passing it only `PATH`, `HOME`, `NVM_DIR`, `ZN_NODE`, `ZN_LOG`,
 `ZN_MODULE_PATH`, `TMPDIR`, `XDG_CACHE_HOME`, `ZN_BUILD_DEFINITION_DEPTH`, `ZN_BUILD_DEFINITION_NODES`,
-`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS` and `ZN_BUILD_CHECK_REQUEST_MS` (as
+`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS` and `ZN_BUILD_VIEW_HEAP_MB` (as
 `zn help build` lists them); `zn check` runs no Node.js. `zn check` points each finding at the source file and line
 (`check/locate.rs`: the model, security or principal file, a view's `views/<name>.vue` at its root attribute, else
 the line in `dist/manifest.json`).
@@ -1041,7 +1050,8 @@ built in the same run; a folder given twice, one module twice or a cycle is `ZN-
 neither among the folders nor built on the module path `ZN-M121`, both before anything is written, and
 `--rename` / `--retire` take one folder. Up to `ZN_BUILD_SANDBOXES` folders are evaluated at once
 (default: the processors Node may use, at most 4). A module whose inputs are all as at its last build
-(its folder but `dist/`, the SDK, the `spec/` schemas, Node, TypeScript, the definition limits, and the
+(its folder but `dist/`, the SDK, the `spec/` schemas, Node, TypeScript, the view parser's packages (every
+package of `@vue/compiler-dom`'s resolved closure, by manifest hash and real path), the definition limits, and the
 manifests and lockfiles of the modules it reads) and whose files are what that build wrote is reused and printed as `unchanged`
 (`packages/sdk/src/stamp.ts`, decisions 4 "Build cache and parallel sandboxes"); the record of the last
 build lives in `ZN_BUILD_CACHE` (default `$XDG_CACHE_HOME/znova/zn-build`, else
@@ -1051,7 +1061,7 @@ the sandbox only reads, pruned after 30 idle days: decisions 4
 "The compile cache"), never in the
 repository, and CI sets it `off`, so CI always builds; a cache folder another user could write to is not
 used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`,
-`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
+`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
 `ZN-M123`, a setting out of range `ZN-M122`. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
@@ -1114,7 +1124,12 @@ data/ and demo/ are not copied or counted),
 ZN_BUILD_SANDBOX_MS 60000 (1000..3600000),
 ZN_BUILD_SANDBOX_HEAP_MB 256 (64..4096),
 ZN_BUILD_RESULT_BYTES 16777216
-(1048576..268435456), ZN_BUILD_CACHE
+(1048576..268435456), ZN_BUILD_VIEW_MS 10000
+(Vue's parse of one view file, in a worker
+thread; past it the file is ZN-E519;
+100..3600000), ZN_BUILD_VIEW_HEAP_MB 256 (that
+worker's heap, 64..4096; both read by zn-build,
+the pnpm builds and `zn build`), ZN_BUILD_CACHE
 ($XDG_CACHE_HOME/znova/zn-build, else
 ~/.cache/znova/zn-build; off, or an
 absolute path; ZN-M122; CI: off; its
@@ -1601,8 +1616,28 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   unless the password is a placeholder (`p`, `pw`, `pass`, `secret`,
   `x...`, `*...`, `{...}`, `$VAR`, `%s`) or the host is reserved (`example`, `example.com`, `.net`, `.org`,
   `*.example`, `*.test`, `*.invalid`, the documentation address ranges); reported as file and line only, never
-  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes are caught quoted (after
-  whitespace or at the start of a line) or unquoted inside a tag that opens on the same line. A check whose grep cannot run (exit above 1)
+  the text; the self-test builds every trigger at run time); rule 3's `.vue` attributes (`v-html`, an innerHTML or
+  outerHTML binding with `:`, `v-bind:`, `.` or `^`, and `style` or an `on` attribute, also behind the runtime's `^`) are caught
+  quoted (after whitespace or at the start of a line) or unquoted inside a tag that opens on the same line (the
+  innerHTML and outerHTML pattern, `(:|v-bind:|\.|\^)(inner|outer)-?html\b`, matches anywhere in a `.vue` file, so it
+  refuses a script line such as `el.innerHTML = ...` too, not only a binding); a known
+  limit: a `style` or `on` attribute whose `=` or unquoted value is on a later line is not seen there (in a module
+  view the build still refuses it, ZN-E519). The bindings of
+  decisions 4.2 part 11.1, which could set an `on` key or `innerHTML` at run time: a binding of an `on` key
+  followed by a letter (`:onclick`, `v-bind:onClick`, `.onclick`, `^onclick`, any case) in every `.vue` file, and a
+  `v-bind` with no argument (`v-bind="obj"`), a dynamic argument (`:[name]`), a `^` attribute or `v-pre` (under which
+  a binding's form is a plain attribute) in `modules/` and `spec/` only (core components forward props with
+  `v-bind="forwarded"`). With them, in every `.vue` file, a plain `innerHTML` or `outerHTML` attribute (any case,
+  `inner-html` too; hardening of the refused attribute forms): `<[a-z][^>]*\s(inner|outer)-?html(?![\w-])` in a tag,
+  `^\s*(inner|outer)-?html\s*(=|$)` on its own line. Each is caught inside a tag on one line (`<[a-z][^>]*\s(:|v-bind:|\.|\^)on[a-z]`,
+  `<[a-z][^>]*\sv-bind\s*=`, `<[a-z][^>]*\s(:|v-bind:)\[`, `<[a-z][^>]*\s(\^[\w-]|v-pre\b)`) or on its own line, Vue's
+  one-attribute-per-line layout (`^\s*(:|v-bind:|\.|\^)on[a-z][\w-]*\s*(=|$)`, the `=` on that line or the next, or
+  none; `^\s*v-bind\s*(=|$)`; `^\s*(:|v-bind:)\[`; `^\s*(\^[\w-]|v-pre\b)`), the line forms only between a file's
+  top-level `<template>` (indented or not) and its `</template>` (read from the index with `git show`, nested
+  `<template>` elements counted), so script lines such as `  .once(handler)`, `  .onerror = f` or `  :[c]` never count
+  (a text line inside the template that starts like a line form is refused too);
+  self-tested in both layouts, with those script lines passing, in a core component passing, and as "the .vue binding
+  check" with a broken `git grep`. A check whose grep cannot run (exit above 1)
   fails the guard, never reads as clean (self-tested with a broken grep and with a `git` whose grep fails, each `git grep` check by name).
   A refused word is never printed, so it cannot reach a public log (#676): a content or `.vue` hit is file and line,
   a path holding the word is named by its place in `git ls-files`, and any hit line that holds the word is withheld.
@@ -1767,6 +1802,15 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   nested under `lib/` or `logic/` is refused. No file needs an allowlist: every one that exists has its test.
   `spec/` is not gated, since `pnpm test` runs no test there. A script whose globs cannot be read, with an unquoted `**` or with a
   partly quoted word, fails.
+- Vue imports (`check_vue_imports`, decisions 4.2 part 11.1), reading the index: no tracked `.ts`, `.mts`, `.cts`,
+  `.js`, `.mjs`, `.cjs` or `.vue` file names `vue`, `vue/...` or `@vue/...` in an import form (`from`, `import "..."`,
+  a dynamic `import()`, `require()`, the call of a call's result such as `createRequire(url)("vue")`, or any call
+  whose one argument is the name, such as `load("vue")` after `const load = createRequire(url)`), comments
+  removed, unless it is in `VUE_IMPORT_ALLOWED` with its reason: today only `packages/sdk/src/view-parse.ts`, the
+  view parser's wrapper, which exports our own types (decisions 10's wrapper rule). A package name as data (the tool
+  hash's `packageFolder(root, "@vue/compiler-dom")`, a test fixture) is not an import. A known limit: a name built at
+  run time (`"v" + "ue"`) is not seen, since the gate reads text; review catches it. An entry whose file no longer
+  imports Vue, or without a reason, fails; the client and the Vite plugin add theirs when they land.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
@@ -1849,7 +1893,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   without one, on a count above or below its budget, or on a read of 100 records sending more than a
   read of one.
 - Rule 20 (CI): the `perf` job runs every bench binary (`[[bench]] harness = false`, iterations as its
-  argument) under valgrind through `tools/bench.py check`: instructions per iteration above
+  argument; built in the `bench` profile, no LTO and 16 code generation units, decisions 8 "The bench
+  profile") under valgrind through `tools/bench.py check`: instructions per iteration above
   `tools/bench-baselines.json` by 2 % or below it by 5 % fail, heap blocks per iteration exact, a bench
   without a baseline or a baseline without a bench fails. `tools/check_repo.py` fails on a reporting
   method outside tests (`pub fn x(&self) -> XStats`, a `pub fn x(&self)` whose return type holds an `XStat` or

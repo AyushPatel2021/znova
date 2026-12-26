@@ -31,12 +31,14 @@ import { requireDisabledFiles, requireGeneratorFiles, requireModelFiles } from "
 import { GENERATORS_FILE, readGenerators } from "./generator.ts";
 import { requireMailFiles } from "./mail-files.ts";
 import { requireReportFiles, withTemplateFiles } from "./template-files.ts";
+import { withViews } from "./view-files.ts";
+import { closeViewParser, type ViewParseCaps } from "./view-parse.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
 import { glue, visibleFields } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
 import { checkOutputs, type Output, writeOutputs } from "./outputs.ts";
 import { buildLimits, bundleOf, type ReportBounds, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
-import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, wholeSetting } from "./settings.ts";
+import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "./settings.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
 import { cacheUsable, ownHash, pruneStamps, readStamp, removeStamp, type Stamp, STAMP_FORMAT, sha256Hex, toolsHash, treeHash, writeStamp } from "./stamp.ts";
 import { checkManifest, currentOf, functionReferences, type LogicResult, numberTemplate, readLogic, readTemplate, type Template } from "./template.ts";
@@ -75,6 +77,9 @@ export interface BuildOptions {
   readonly sandboxMs?: number;
   readonly sandboxHeapMb?: number;
   readonly resultBytes?: number;
+  /** The parse of each view file: its time (ms) and its worker's heap (MiB); default `ZN_BUILD_VIEW_MS` and `ZN_BUILD_VIEW_HEAP_MB`. */
+  readonly viewMs?: number;
+  readonly viewHeapMb?: number;
   /** Called with each problem of the cache (ZN-M123, a warning): the build goes on and builds the module. */
   readonly onWarning?: (warning: BuildWarning) => void;
   /**
@@ -145,7 +150,7 @@ interface Finished {
 }
 
 /** Writes one evaluated folder, whose dependencies in the same run are written already. */
-function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: Given): Finished {
+function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: Given, views: ViewParseCaps): Finished {
   const { dir, modulePath, template } = pending;
   let readManifests = false;
   const manifestsOf: typeof dependencyManifests = (...args) => {
@@ -187,8 +192,8 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
       CODES.lockStale,
     );
   }
-  // The template files' texts come from the real folder, never from the sandbox.
-  const numbered = withTemplateFiles(dir, numberTemplate(template, lock, owners));
+  // The template files' texts and the views come from the real folder, never from the sandbox.
+  const numbered = withViews(dir, withTemplateFiles(dir, numberTemplate(template, lock, owners)), views);
   // Paths through a dependency's relations reach a disabled extension's field too: read their manifests.
   const dependencies = template.disabled.length === 0 ? [] : manifestsOf(dir, template.depends, modulePath, given);
   requireNoDisabledReferences(numbered, template.disabled, kept, dependencies);
@@ -439,6 +444,8 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
     sandboxHeapMb: wholeSetting(SANDBOX_HEAP_MB, options.sandboxHeapMb),
     resultBytes: wholeSetting(RESULT_BYTES, options.resultBytes),
   };
+  // Read with the others, so a setting out of range is refused before anything is copied or started.
+  const views: ViewParseCaps = { ms: wholeSetting(VIEW_MS, options.viewMs), heapMb: wholeSetting(VIEW_HEAP_MB, options.viewHeapMb) };
   // One warning per build: a cache that cannot be used fails the same way for every module.
   let warned = false;
   const warn = (warning: BuildWarning): void => {
@@ -504,7 +511,7 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
     });
     const results: BuildResult[] = [];
     for (const next of buildOrder(nodes)) {
-      const result = next.kind === "reused" ? reuse(next, given) : finishAndStamp(next, { decisions, frozen: options.frozen === true, given, cache, decided, warn });
+      const result = next.kind === "reused" ? reuse(next, given) : finishAndStamp(next, { decisions, frozen: options.frozen === true, given, cache, decided, warn, views });
       options.onBuilt?.(result);
       results.push(result);
     }
@@ -512,6 +519,9 @@ export async function buildMany(options: BuildManyOptions): Promise<BuildResult[
     return results;
   } finally {
     for (const reported of reports.values()) removeCopy(reported.copy);
+    // The view parser's worker, if a view started one, ends with the build: an in-process caller keeps no thread.
+    // A failed close never hides the build's own error.
+    await closeViewParser().catch(() => false);
   }
 }
 
@@ -704,6 +714,7 @@ interface Run {
   readonly cache: string | undefined;
   readonly decided: boolean;
   readonly warn: (warning: BuildWarning) => void;
+  readonly views: ViewParseCaps;
 }
 
 /**
@@ -725,7 +736,7 @@ function finishAndStamp(node: Built, run: Run): BuildResult {
       // A lockfile that does not read: the build refuses it with the reason.
     }
   }
-  const finished = finish(node, run.decisions, run.frozen, run.given);
+  const finished = finish(node, run.decisions, run.frozen, run.given, run.views);
   if (cache === undefined) return finished.result;
   const { result } = finished;
   if (before === undefined || node.own === undefined || result.lockChanged) {

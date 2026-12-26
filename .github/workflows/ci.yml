@@ -591,10 +591,11 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-perf-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          # The key names the bench profile ("nolto"): rename it when [profile.bench] changes (decisions 8).
+          key: cargo-perf-nolto-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           # A pull request may start from an older entry of the same toolchain; main restores an exact hit
           # only, so a saved entry never carries the leftovers of the one before (the cache stays bounded).
-          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-perf-trim-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
+          restore-keys: ${{ github.ref != 'refs/heads/main' && format('cargo-perf-nolto-{0}-{1}-', runner.os, hashFiles('rust-toolchain.toml')) || '' }}
       - name: valgrind (Ubuntu package, a CI tool never linked or shipped)
         # Usually 18 s, once 536 s on a slow mirror (#532): each apt call is bounded and the pair is tried three
         # times with a longer wait each time (it has hung once, exit 124). The same step is in bench-measure.yml.
@@ -648,7 +649,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-perf-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-perf-nolto-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
 
   # RO2, the upgrade test (docs/decisions.md 5 "RO2 gate"): the release before (the first parent of the commit
   # checked out: on a pull request the merge commit GitHub builds, so main's tip) migrated and seeded with its own

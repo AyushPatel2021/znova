@@ -734,26 +734,65 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   alone, like the executor's: no user edited that record. Deletes recompute what pointed at the
   deleted rows too: a path ending in a relation is watched for deletes of what it reaches, and
   before a delete the server notes every row the database will delete with it (`on_delete:
-  cascade`, recursively) and every reference it will empty (`set_null`). That walk is one recursive
-  statement over every edge (2026-12-25; `zn_sql::query::Reach`): each model the delete reaches and
-  each emptied reference is a tag, `UNION` keeps each (tag, row) once, so a row two paths reach
-  counts once and a cycle in the data ends, and every edge filters on the tenant. It is read capped
-  at `ZN_CASCADE_INLINE` + 1 rows (default 10,000, or `ZN_LOCK_CAP` when lower; 1 to `ZN_LOCK_CAP`);
-  a walk that reaches more runs again behind a transaction cursor (`DECLARE ... NO SCROLL CURSOR`,
-  `FETCH FORWARD`, then `CLOSE`) and is noted page by page, so at most a page of the walk's ids is
-  held at a time, nothing is left out at any size, and the walk is evaluated once (keyset pages
-  would re-run the recursion per page). The transaction numbers its cursors, so two walks never
-  share one. This replaces the per-edge, per-level walk. The edges come from the plan's incoming
-  references (`zn_logic::plan::Plan::incoming`, worked out once per installation). `restrict`
-  references are left to the database, which refuses the delete; `ref_many` link rows are not
-  walked, since a deleted row's own note already makes due every owner reading through a link (its
-  watch walks back over the link table while the link rows are still there; `tests/delete_walk.rs`
-  proves it with a stored sum over a link to rows a cascade two levels down deletes). A delete
-  reaching more than a page sends the declare, one fetch per page and the close more (tested in
-  `zn-server` `tests/delete_walk.rs`). Measured (2026-12-26, Postgres 18, `work_mem` 4 MB): a walk
-  reaching 1,100,001 rows over two levels reads its first page of 10,000 in 0.39 s and all of it in
-  4.4 s; the backend peaks at 88 MB, the `UNION`'s set of rows seen (about 80 bytes a row), which
-  the close frees before the recomputes. The update notes include
+  cascade`, recursively) and every reference it will empty (`set_null`). That walk is one statement
+  over every edge (2026-12-25, revised 2026-12-26; `zn_sql::query::Reach`): each model the delete
+  reaches and each emptied reference is a tag, and every edge filters on the tenant. Two forms,
+  picked from the edges. When no tag reaches itself (a tree, or a diamond where two paths meet),
+  one plain `WITH` holds a CTE per tag in level order, each a semi-join of its table on the tags it
+  is reached from: one join per edge, planned as a whole (an index probe for a few rows, a hash join
+  for many, spilling to disk past `work_mem`); only a tag reached over several edges dedups (the
+  `UNION` of them). When an edge leads back (a model referencing itself, or a loop of models), it is
+  `WITH RECURSIVE` with `UNION`, so a cycle in the data ends. Either runs behind a transaction cursor
+  (`DECLARE ... NO SCROLL CURSOR`) sent together with its first `FETCH FORWARD` of
+  `ZN_CASCADE_INLINE` rows (default 10,000, or `ZN_LOCK_CAP` when lower; 1 to `ZN_LOCK_CAP`): one
+  round trip and one evaluation for a small walk; a walk longer than a page is noted page by page,
+  so at most a page of the walk's ids is held at a time, nothing is left out at any size, and
+  nothing is evaluated twice (keyset pages would re-run the walk per page). A finished walk still
+  holds its executor state on the server (the CTEs' stored rows, hash tables) until its cursor
+  closes, so it is parked on the transaction (`Tx::park_reach`) and its `CLOSE` rides in the round
+  trip of the next walk's declare: a write set of many deletes keeps at most one finished walk open
+  and pays no round trip to close it, and the transaction's end closes the last. A rollback to a
+  savepoint forgets the parked walk (the rollback closed it if it was declared after the savepoint;
+  one declared before stays open to the transaction's end). The transaction numbers its cursors, so
+  two walks never share one. This
+  replaces the per-edge, per-level walk and the capped read run again behind a cursor of the first
+  version. The edges come from the plan's incoming references (`zn_logic::plan::Plan::incoming`,
+  worked out once per installation). `restrict` references are left to the database, which refuses
+  the delete; `ref_many` link rows are not walked, since a deleted row's own note already makes due
+  every owner reading through a link (its watch walks back over the link table while the link rows
+  are still there; `tests/delete_walk.rs` proves it with a stored sum over a link to rows a cascade
+  two levels down deletes). Statements: every delete sends one more than before, the declare riding
+  in the first fetch's round trip (the delete routes' budgets in `roundtrips.rs`, the purge pages'
+  in `role_runs.rs` and a fallen-back run's extra in `write_runs.rs` rose by one statement, none by a
+  round trip), because one declare and fetch evaluate the walk once where the capped read and its
+  cursor could evaluate it twice; a later walk of the same transaction sends one more again, the
+  parked walk's close, in the same round trip, which frees what that walk holds on the server
+  without a round trip of its own; past a page, one fetch per page and no close. Measured
+  (2026-12-26, Postgres 18, `work_mem` 4 MB, a three-level cascade with a `set_null` edge, half of
+  each table reached), database time, each form through its cursor as the server runs it
+  (`DECLARE`, then pages of 10,000 to the end, read with `MOVE`; in brackets read with `FETCH`, the
+  rows also sent to a client and dropped):
+
+  | Rows reached | Per-edge, per-level (before) | Recursive form | Level form |
+  |---|---|---|---|
+  | 122,001 | 51 to 68 ms, plus the ids sent back and forth | 280 to 320 ms (330 to 360 ms) | 49 to 76 ms (148 to 164 ms) |
+  | 1,220,001 | about 0.5 s, plus the ids sent back and forth | 2.8 to 3.1 s (4.5 to 4.8 s) | 0.88 to 1.1 s (2.6 to 2.8 s) |
+
+  The before column is its statements alone; with the ids' round trips the system review measured
+  120 ms and 2.15 s. A cursor is planned for its first tenth of rows (`cursor_tuple_fraction` 0.1),
+  which can trade hash joins for index probes: `EXPLAIN DECLARE` shows the same plan at 0.1 and at 1
+  for both sizes (hash semi-joins over the tables, an index probe only for the roots' first level),
+  and the times at 1 are the same, so the walk sets nothing. A small walk over big tables is where a
+  cursor plan matters most, and it keeps the probes: 10 roots against children tables of 1,000,000 rows
+  each (two levels, 110 rows reached) plan as index probes per level at 0.1 and at 1, and the declare
+  with its first fetch takes about 1.3 ms of database time (240 buffers, 2026-12-26). Backend memory at 1,220,001 rows: 22 MB for the level form (its CTEs spill to
+  disk), 97 MB for the recursive one (the `UNION`'s set of rows seen, about 80 bytes a row, freed by
+  the close). The level form is a single evaluation at about the earlier walk's speed; the
+  recursive form, used only for cycles, is about three times slower at this size and holds the set
+  of rows seen while it runs. Accepted trade-off: one self-referencing model anywhere in a walk's
+  edges makes the whole walk recursive, not only the part that cycles, so such a walk pays the
+  recursive form's time and memory; splitting a walk into its acyclic and cyclic parts is left until a
+  measured walk needs it. The update notes include
   `version`, `updated_at` and `updated_by`, and a create's own computes reading system columns run
   again after the insert. Recomputes run in rounds (everything due, each model's groups in
   dependency order), at most 256. A value the database itself refuses after a recompute (a check
@@ -766,8 +805,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   the rules, answer `ZN-H423` carrying `logic.contract`; broken constraints answer `422 ZN-H422`
   with every violation (`{model, constraint, record, field?, message}`, only `{model, constraint,
   message}` for a row the caller cannot read).
-  - *Toolkit* of the delete walk (rule 21, section 12). Applies: round trips (one statement whatever
-    the depth); database index (each edge probe uses the planner's `(tenant_id, fk)` index); paging (a
+  - *Toolkit* of the delete walk (rule 21, section 12). Applies: round trips (one evaluation whatever
+    the depth, declared with its first page in one round trip, a finished walk closed in the next
+    one's round trip); database index (each edge probe uses the planner's `(tenant_id, fk)` index); paging (a
     cursor evaluated once, not keyset pages); limits (the page is an operator setting, the data never
     capped); timeouts (each statement runs under the writer lane's `statement_timeout`, the fetch loop
     under the request deadline); rate limit (the delete routes' write allowance); monitoring (no new
@@ -6355,8 +6395,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
 Switching kinds brings back each kind's own setup without a saved view: a calendar opens in the mode the user left,
 a chart in its type with its measures, a timeline at its zoom, a pivot with its measures, and a screen in the view the
 user last picked (4.3 part 6). All of it is kept in the user's layout (4.1 part 2, part 8 above) beside the columns
-and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are reserved for `zn check` in
-`docs/error-codes.md` (`ZN-E515` and `ZN-E516` named here, `ZN-E517`-`ZN-E519` by part 11); the layout's write needs
+and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are reserved for `zn check` and zn-build
+in `docs/error-codes.md` (`ZN-E515` and `ZN-E516` named here, `ZN-E517`-`ZN-E519` by part 11); the layout's write needs
 no new code.
 
 - **Where it lives.** The layout keeps one entry per main view, keyed by the view's name (part 8), and a view has
@@ -6490,8 +6530,8 @@ by part 10. Nothing here is built.
   (#642), part 10's `mode`, `zoom`, `type` and measures (#627 build step 1, `ZN-E515`, `ZN-E516`), the
   declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
   5) and the part kinds (4.1 steps 2 and 3). Reason: one manifest change now for every root key already decided,
-  and the tree once something reads it, so its shape is designed against its readers. The views pipeline has no
-  issue yet; the lead files it.
+  and the tree once something reads it, so its shape is designed against its readers. The views pipeline is
+  #710.
 
 **11.1 The files and the parse.**
 
@@ -6512,18 +6552,37 @@ by part 10. Nothing here is built.
 - The parse is Vue's own template parser, `@vue/compiler-dom` (4 "Views" decided Vue's compiler; this is its
   template parser alone, without the script and style compilers), added by the TypeScript pull request with its
   `DEPENDENCIES.md` row, pinned exactly to the version the client will use, under decisions 10's dated exception
-  while Vue 3.6 is a release candidate. It brings six packages with it (`@vue/compiler-core`, `@vue/shared`,
-  `@babel/parser`, `entities`, `estree-walker`, `source-map-js`, read on the registry for 3.6.0-rc.21); the row
-  names each with its licence (MIT, BSD-2-Clause or BSD-3-Clause, each checked against decisions 10's allowlist)
-  and counts all seven against the resolved dependency budget (decisions 10 "Register"). It is called as `parse(text, {parseMode: "sfc", comments: false,
+  while Vue 3.6 is a release candidate. It brings nine packages with it (`@vue/compiler-core`, `@vue/shared`,
+  `@babel/parser`, `entities`, `estree-walker`, `source-map-js`, and through `@babel/parser` `@babel/types` with
+  `@babel/helper-string-parser` and `@babel/helper-validator-identifier`); the register names each with its
+  licence (MIT, BSD-2-Clause or BSD-3-Clause, each checked against decisions 10's allowlist) and counts all ten
+  against the resolved dependency budget (decisions 10 "Register"). As built (#600, the TypeScript pull request,
+  2026-12-26): 3.6.0-rc.20, the newest release candidate outside the 7-day cooldown (rc.21 was published the
+  day before); the design read the closure as seven, but `@babel/parser` brings `@babel/types` and its two helpers,
+  so the resolved closure is ten, and a test keeps it equal to the register's rows. The only API used is `parse` and
+  `NodeTypes`, both stable since 3.4; the exception covers the three `@vue/` packages at rc.20 and ends on 2027-03-31
+  or at the release of 3.6.0, whichever comes first (then 3.6.0, or the newest 3.5 if 3.6.0 is not out; decisions
+  10, "Vue 3.6"). It is called as `parse(text, {parseMode: "sfc", comments: false,
   prefixIdentifiers: false})`, only from `packages/sdk/src/view-parse.ts`, which exports our own types and no Vue
   type (decisions 10's wrapper rule, for TypeScript); a `check_repo.py` gate refuses, in any other file, an import
   of `@vue/` and of `vue` or `vue/` (the `vue` package re-exports the compilers), with an allowlist entry and its
   reason, self-tested; the client and the Vite plugin add their own entries when they land. `prefixIdentifiers: false` keeps every expression
-  as text, so no expression parser runs. A parser error is `ZN-E519` with its line. The build cache's tool hash
-  adds the `package.json` hash and real path of every package of the parser's resolved closure (the seven above),
+  as text, so no expression parser runs. A parser error is `ZN-E519` with its line. As built (hardening of the view
+  parse bounds), the parse runs in a worker thread of `view-parse.ts` with a heap limit, `ZN_BUILD_VIEW_HEAP_MB`
+  (256 MiB, 64 to 4096), and a deadline per file, `ZN_BUILD_VIEW_MS` (10 s, 100 ms to 1 h); a parse not done in
+  time is stopped and the file is `ZN-E519`. Reason: the file's bytes bound its size, not the parser's time or
+  memory; rule 18 asks a timeout of every such boundary. The parent waits on a shared counter, so the build stays
+  synchronous; one worker serves the build, and a new one starts after a stop. As built, the worker starts with an
+  empty environment (rule 11), the build stops it when it ends (`closeViewParser`), so an in-process caller keeps no
+  thread, and a worker that cannot load Vue says so at once, a plain internal error, never a refusal of the view. A
+  worker past its heap ends without an answer, so the deadline bounds that case too: a test refuses a file whose tree
+  needs more than 48 MiB under a 20 MiB heap, the same file parsing under the default. The build cache's tool hash
+  adds the `package.json` hash and real path of every package of the parser's resolved closure (the ten above),
   as it does for TypeScript, so a new version of any of them (a lockfile bump of `entities`, which decodes the
-  template's entities, included) rebuilds every module. Reason for Vue's parser over a scanner of ours: the root and its attributes must be read exactly as
+  template's entities, included) rebuilds every module. As built, the closure is walked at run time from
+  `@vue/compiler-dom`'s `dependencies` (and installed `optionalDependencies`), each resolved from its package's
+  real folder as Node resolves it (`stamp.ts` `viewParserClosure`), so a package the parser gains later joins the
+  hash without a list to keep; a dependency that resolves nowhere is hashed as missing. Reason for Vue's parser over a scanner of ours: the root and its attributes must be read exactly as
   Vue will compile them; a second reader of the same text is a parse differential, where what is checked is not
   what runs.
 - A file's blocks: exactly one `<template>` with no attribute (no `lang`, no `src`), at most one `<script setup
@@ -6550,7 +6609,13 @@ by part 10. Nothing here is built.
   the last two apply to `.vue` files under `modules/` and `spec/` only, where module views live, because core
   components may forward props with `v-bind="forwarded"`, the idiom of Reka UI, which decisions 10 allows inside
   core components. Reason: a module from outside never brings the client a form the repository refuses. The full
-  element and attribute policy over the tree stays the views pipeline's.
+  element and attribute policy over the tree stays the views pipeline's. As built (refused attribute forms): the build
+  also refuses a plain attribute whose name starts with `^`, `.`, `:`, `@`, `#` or `v-`, which Vue's runtime may
+  still read as a binding (the form Vue reads as text under `v-pre`, and the runtime's `^` prefix); the guard adds
+  `^` and `.` to its `on` and innerHTML patterns, refuses a `^` attribute and `v-pre` in `modules/` and `spec/`,
+  takes a line form whose `=` is on the next line, and reads a `<template>` block that is indented. As built
+  (hardening of the refused attribute forms): the build and the guard also refuse a plain `innerHTML` or `outerHTML`
+  attribute (any case, with `-`) and an `outerHTML` binding.
 
 **11.2 The root.**
 
@@ -24312,6 +24377,24 @@ measurement asks for one).
   (assets as one label, the entry page as another), bytes served per encoding and the share of `304` answers; the
   build records each chunk's size raw and compressed, and CI gates the entry chunk against a committed baseline
   (decisions 4.1 part 10). A CDN in front (section 12 "CDN") needs nothing more: the names are immutable.
+- **The bench profile** (lead, 2026-12-26, autopilot; #688, rule 20). The bench gate counts instructions,
+  so it needs a build that is the same from run to run, not the fastest code: `[profile.bench]` sets
+  `lto = false` and `codegen-units = 16` instead of inheriting the release profile's thin LTO and single
+  unit, which ran LTO over every dependency in each of the 8 bench binaries and made the perf job the
+  slowest job of a run (a measure step of 397 s on main, about 364 s of it building). The perf cache's key
+  is `cargo-perf-nolto-...`, so main saves dependencies built in the new profile instead of restoring the
+  old ones forever (the key holds no profile, and main restores an exact hit only). Measured through
+  `bench-measure.yml` on the branch, with no matching cache (every dependency built): measure steps of
+  315 s and 455 s (building 294 s and 417 s, valgrind 21 s and 38 s), so even cold it is no slower; the
+  warm gain is measured on main after the merge, on the second run (the first saves the cache). The counts
+  move with the profile (`zn-obs/render` -2.9 %, `zn-obs/request` +10.1 %, `zn-runtime/pool_call` +7.0 %,
+  `zn-server/layer` +8.5 %, `zn-server/listener` +11.9 %, `zn-server/line` -2.8 %, the others within
+  0.6 %; heap blocks unchanged), and `tools/bench-baselines.json` holds the mean of the two runs. Noise
+  between the two runs: at most 0.6 % (`zn-server/host`), 0.44 % for `layer`, well inside the gate's 2 %. That is noise for the same source: with 16 units and no LTO an
+  unrelated edit can move code between units and change what is inlined, and the counts no longer show
+  the release binary's inlining across crates. When the gate moves with no change to a benched path,
+  re-measure through `bench-measure.yml`, and revisit `codegen-units` if that recurs. The cache key holds
+  no profile, so a later `[profile.bench]` change renames it again.
 
 ## 9. Repository
 
@@ -24519,7 +24602,7 @@ Settled by this review:
 | File checks and sanitisers (2026-12-20) | Our own type sniffing, image header readers and zip central directory reader (small, fixture tested); `miniz_oxide` to inflate archive entries with a counter; `html5ever` to parse inbound HTML into a `rich` tree (a standard HTML parser; our own HTML parser never; `ammonia` dropped when `rich` replaced `rich_text`, 7.12); `roxmltree` (DTD refused by default) under our own SVG allowlist; image decoders (`png`, `zune-jpeg`, `image-webp`, `gif`) only in the isolated preview worker; the scanner (`clamd`) is an operator service, never linked. Each gets its register row when its pull request lands. Section 7.8 |
 | Import and export formats (2026-12-21) | Our own CSV reader and writer, text encodings (UTF-8, UTF-16, Windows-1252, ISO-8859-1), CRC-32, zip writer, XLSX reader and writer and a bounded XML pull reader with no DTD code, in `zn-formats` beside 7.8's zip reader; `miniz_oxide` to inflate and deflate. Three reasoned exceptions to the 300-line rule, like SigV4: the XML reader (about 350 lines, a parser of untrusted input; `quick-xml` with default features off is the fallback), the XLSX reader (about 600 lines over our zip and XML readers; the only crate is rejected below) and the XLSX writer with the streamed zip writer (about 450 lines together, a guess; its state must survive between job runs, which no crate's writer offers); `calamine` rejected (monthly breaking releases, its own `zip` and `quick-xml`, checks we could not prove behind its API); `csv` not needed for a reader of about 200 lines. Section 3.1 "Dependencies" |
 | Headless UI library | Reka UI, used only inside core components |
-| Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |
+| Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register. As built (2026-12-26, #600): `@vue/compiler-dom`, `@vue/compiler-core` and `@vue/shared` at 3.6.0-rc.20; the only API used is `parse` and `NodeTypes`, both stable since 3.4, so the exception ends on 2027-03-31 or at the release of 3.6.0, whichever comes first: then the pin moves to 3.6.0, or, if it is not out, to the newest 3.5 release, which has both (section 4.2 part 11.1) |
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
 | rustls in zn-sql (2026-11-26) | TLS to Postgres (7.3): `zn-sql` uses the egress TLS stack (rustls, tokio-rustls, rustls-platform-verifier; rcgen in its tests) directly as the driver's connector, so the database client stays in one crate; no new crate |
 | `tracing`, `tracing-subscriber` | Logs to stderr now; the OpenTelemetry export (section 8) plugs into the same subscriber later |

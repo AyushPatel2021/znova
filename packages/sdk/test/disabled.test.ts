@@ -34,8 +34,14 @@ test("defineModule checks the disabled entries and sorts them", () => {
   const def = { name: "crm", version: "0.1.0", framework: "^0.1", label: "CRM", summary: "Leads" };
   assert.deepEqual(defineModule(def).disabled, []);
   assert.deepEqual(defineModule({ ...def, disabled: ["models/lead.ts", "logic/lead.ts"] }).disabled, ["logic/lead.ts", "models/lead.ts"]);
-  assert.throws(() => defineModule({ ...def, disabled: ["views/order.ts"] }), /ZN-M041: disabled of crm names "views\/order\.ts", but views\/ is not a folder the build loads/);
-  assert.throws(() => defineModule({ ...def, disabled: ["models/Lead.ts"] }), /ZN-M041: [^]*not a snake_case \.ts file in models\/ or logic\//);
+  assert.throws(() => defineModule({ ...def, disabled: ["reports/sheet.ts"] }), /ZN-M041: disabled of crm names "reports\/sheet\.ts", but reports\/ is not a folder the build loads/);
+  assert.throws(() => defineModule({ ...def, disabled: ["models/Lead.ts"] }), /ZN-M041: [^]*not a snake_case \.ts file in models\/ or logic\/, or a view's \.vue file in views\//);
+  // A view (decisions 4.2 part 11.3): views/<name>.vue, its name a view's file name, up to 70 bytes for a generated view's.
+  assert.deepEqual(defineModule({ ...def, disabled: ["views/lead_board.vue"] }).disabled, ["views/lead_board.vue"]);
+  assert.deepEqual(defineModule({ ...def, disabled: [`views/${"a".repeat(63)}_search.vue`] }).disabled, [`views/${"a".repeat(63)}_search.vue`]);
+  for (const entry of ["views/order.ts", "views/Lead.vue", `views/${"a".repeat(64)}.vue`, `views/${"a".repeat(64)}_search.vue`, "views/lead__board.vue", "views/a/b.vue"]) {
+    assert.throws(() => defineModule({ ...def, disabled: [entry] }), /ZN-M041: [^]*a view's \.vue file in views\//, entry);
+  }
   assert.throws(() => defineModule({ ...def, disabled: ["models/../lead.ts"] }), /ZN-M041/);
   assert.throws(() => defineModule({ ...def, disabled: ["models/lead.ts", "models/lead.ts"] }), /ZN-M041: disabled of crm lists a file twice/);
   assert.throws(() => requireDisabled("crm", "models/lead.ts"), /ZN-M041: disabled of crm must be a list/);

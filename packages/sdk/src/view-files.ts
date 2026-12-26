@@ -1,0 +1,297 @@
+// Views (decisions 4.2 part 11): `views/<name>.vue`, one view each, read by the build's parent from the real
+// module folder, never by definition code. At VK1 the build writes each view's root declaration into the
+// manifest (its id, kind, model, label, default grouping and kind keys) and walks the template tree only for
+// its bounds and the forms rule 3 refuses; the tree itself comes with the views pipeline. What needs the
+// installation (whether a kind exists and takes a key, a field's kind and visibility) is `zn check`'s.
+//
+//   views/<name>.vue    <template> holding one root, at most one <script setup lang="ts">, one <style scoped>
+//   views/<name>.ts     optional, the view's large script (rule 3)
+//   views/<name>.css    optional, the view's large style (rule 3)
+//
+// Codes: ZN-E519 the folder, the file, the blocks, the root and the tree; ZN-E518 the default grouping;
+// ZN-E517 a malformed kind key; ZN-E119 a blank label; ZN-M053 a view patch (`<patch>`), not built yet.
+
+import { lstatSync, readdirSync, type Stats } from "node:fs";
+import { join } from "node:path";
+import process from "node:process";
+
+import { disabledNames } from "./disabled.ts";
+import { CODES, type Code, DefinitionError, isViewName, MODEL_ID, SNAKE } from "./errors.ts";
+import type { GroupTermJson, ManifestJson, ViewJson } from "./manifest.ts";
+import { boundedText } from "./template-files.ts";
+import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS } from "./view-limits.ts";
+import { type ViewElement, type ViewNode, parseView, type ViewParseCaps, ViewParseError } from "./view-parse.ts";
+import { type Env, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "./settings.ts";
+
+const FOLDER_FIX = "keep only <name>.vue files in views/, each with an optional <name>.ts and <name>.css beside it, named in snake_case";
+const BLOCKS_FIX = 'write one <template> holding the root, at most one <script setup lang="ts"> and at most one <style scoped>, and nothing else';
+const ROOT_FIX = 'write the root as <kind-view model="<module>:<entity>">, e.g. <list-view model="sales:order">, or <module-name-view> for a kind a module declares';
+const GROUP_FIX = 'write group-by as field names of the view\'s model separated by ",", e.g. group-by="state, salesperson"';
+const SIZE_FIX = `write a whole number from 1 to ${MAX_VIEW_PAGE}, without a sign or a leading zero`;
+/** `<kind>-view`: a framework kind. */
+const FRAMEWORK_ROOT = /^([a-z][a-z0-9]*)-view$/;
+/** `<module>-<name>-view`: a kind a module declares; module names hold no `-`, so the first `-` splits. */
+const MODULE_ROOT = /^([a-z][a-z0-9_]*)-([a-z][a-z0-9_]*)-view$/;
+/** A field name of the view's model: `snake_case` (4 "Names", the manifest schema's `snake`), never a path. */
+const FIELD = SNAKE;
+/** A group term as written: `field` or `field:bucket`, the field `snake_case`. */
+const TERM = /^([a-z][a-z0-9]*(?:_[a-z0-9]+)*)(?::(day|week|month|quarter|year))?$/;
+type Bucket = NonNullable<Exclude<GroupTermJson, string>["bucket"]>;
+/** A size: a decimal integer with no sign and no leading zero; its range is checked after. */
+const SIZE = /^[1-9][0-9]{0,4}$/;
+/** The keys that set an element's markup, lowercased and without `-`: refused as a plain attribute and as a binding. */
+const MARKUP_KEYS: ReadonlySet<string> = new Set(["innerhtml", "outerhtml"]);
+/** The kind keys that are sizes, as written on the root and as the manifest names them. */
+const SIZES: Readonly<Record<string, "page" | "columns" | "lanes" | "lane_page" | "rows">> = { page: "page", columns: "columns", lanes: "lanes", "lane-page": "lane_page", rows: "rows" };
+/** Every attribute a root may hold, each at most once. */
+const ROOT_KEYS: ReadonlySet<string> = new Set(["model", "name", "label", "group-by", ...Object.keys(SIZES), "start", "end"]);
+
+function refuse(why: string, fix: string, code: Code): never {
+  throw new DefinitionError(why, fix, code);
+}
+
+/**
+ * The names of the `.vue` files of the module folder `dir`'s `views/`, sorted: [] when there is no
+ * `views/`. Checked on the real folder: `views` is a folder, not a link; it holds only regular files, each a
+ * `<name>.vue` or the `<name>.ts` or `<name>.css` of one beside it, every name a view's file name
+ * (`isViewName`); at most {@link MAX_VIEWS} views. Anything else is ZN-E519.
+ */
+export function viewFolder(dir: string): string[] {
+  const root = join(dir, "views");
+  let stat: Stats;
+  try {
+    stat = lstatSync(root);
+  } catch {
+    return [];
+  }
+  if (!stat.isDirectory()) refuse("views is not a folder", FOLDER_FIX, CODES.view);
+  const files = readdirSync(root).sort();
+  const views = files.filter((f) => f.endsWith(".vue")).map((f) => f.slice(0, -".vue".length));
+  if (views.length > MAX_VIEWS) {
+    refuse(`views/ holds ${views.length} views, more than ${MAX_VIEWS}`, `keep at most ${MAX_VIEWS} views in one module: move some to a module of their own`, CODES.view);
+  }
+  const names = new Set(views);
+  for (const file of files) {
+    if (!lstatSync(join(root, file)).isFile()) refuse(`views/${file} is not a regular file`, FOLDER_FIX, CODES.view);
+    const dot = file.lastIndexOf(".");
+    const name = dot < 0 ? "" : file.slice(0, dot);
+    const extension = dot < 0 ? "" : file.slice(dot);
+    if (![".vue", ".ts", ".css"].includes(extension) || !isViewName(name)) {
+      refuse(`views/${file} is not a <name>.vue, <name>.ts or <name>.css file with a snake_case name of at most 63 bytes`, FOLDER_FIX, CODES.view);
+    }
+    if (!names.has(name)) refuse(`views/${file} has no views/${name}.vue beside it`, FOLDER_FIX, CODES.view);
+  }
+  return views;
+}
+
+/**
+ * The manifest entry of `views/<name>.vue` of module `module` in the folder `dir`: read, parsed within
+ * `caps` (default {@link viewCaps}) and checked (codes in the header).
+ */
+export function viewOf(dir: string, module: string, name: string, caps: ViewParseCaps = viewCaps()): ViewJson {
+  const file = `views/${name}.vue`;
+  const text = boundedText(dir, file, MAX_VIEW_BYTES, CODES.view, "split it: move the large script and style into the view's .ts and .css files");
+  let nodes: readonly ViewNode[];
+  try {
+    nodes = parseView(text, { nodes: MAX_VIEW_NODES, depth: MAX_VIEW_DEPTH }, caps);
+  } catch (error) {
+    if (!(error instanceof ViewParseError)) throw error;
+    const fix =
+      error.why === "syntax"
+        ? "write the file as a Vue single file component"
+        : error.why === "time"
+          ? `simplify the view, or raise ${VIEW_MS.name} or ${VIEW_HEAP_MB.name}`
+          : "split the view, or move repeated markup into a component";
+    return refuse(`${file}:${error.line}: ${error.message}`, fix, CODES.view);
+  }
+  const root = rootOf(file, nodes);
+  refuseForms(file, root);
+  return declaration(file, module, name, root);
+}
+
+/**
+ * The terms of a root's `group-by` (decisions 4.2 part 11.2): `terms`, then optionally `|` and the
+ * columns' terms; a term is `field` or `field:bucket`; spaces only around `,` and `|` and at the ends. A
+ * plain term is its field name, any other the object form, so each term has one form. ZN-E518 for a
+ * malformed value, more than {@link MAX_GROUP_DEFAULT_TERMS} terms or one twice, and, until the group route
+ * takes them, a bucket (VK2, #601) or a `|` (VK6, #605). `at` names the file and line in a message.
+ */
+export function groupBy(value: string, at: string): GroupTermJson[] {
+  const bad = (why: string, fix: string = GROUP_FIX): never => refuse(`${at}: group-by ${why}`, fix, CODES.viewGroup);
+  if (value.trim() === "") return bad("is empty", "leave group-by out for no default grouping");
+  const axes = value.split("|");
+  if (axes.length > 2) return bad("holds more than one |", 'write at most one "|", between the rows\' terms and the columns\' terms');
+  const terms: { readonly field: string; readonly bucket: string | undefined; readonly columns: boolean; readonly text: string }[] = [];
+  for (const [i, part] of axes.entries()) {
+    const columns = i === 1;
+    if (part.trim() === "") {
+      if (columns) return bad('has no term after "|"', 'write the columns\' terms after "|", or leave the "|" out');
+      continue;
+    }
+    for (const piece of part.split(",")) {
+      const text = piece.trim();
+      if (text === "") return bad("has an empty term");
+      const match = TERM.exec(text);
+      if (match === null || match[1] === undefined) {
+        return bad(text.includes(".") ? `term "${text}" is a path; a term names a field of the view's model` : `term "${text}" is not a field name, or a field name and a bucket after ":" with no space`);
+      }
+      terms.push({ field: match[1], bucket: match[2], columns, text });
+    }
+  }
+  if (terms.length > MAX_GROUP_DEFAULT_TERMS) return bad(`holds ${terms.length} terms, more than ${MAX_GROUP_DEFAULT_TERMS}`, `keep at most ${MAX_GROUP_DEFAULT_TERMS} terms in a default grouping`);
+  const seen = new Set<string>();
+  for (const t of terms) {
+    const key = `${t.field}:${t.bucket ?? ""}`;
+    if (seen.has(key)) return bad(`holds "${t.text}" twice`, "write each term once");
+    seen.add(key);
+  }
+  const bucketed = terms.find((t) => t.bucket !== undefined);
+  if (bucketed !== undefined) return bad(`term "${bucketed.text}" has a bucket, which the group route does not take yet: lifted by VK2 (#601)`, "group by the field itself until then");
+  if (axes.length === 2) return bad('splits rows from columns with "|", which the group route does not take yet: lifted by VK6 (#605)', 'leave the "|" out until then');
+  return terms.map((t): GroupTermJson => (t.bucket === undefined && !t.columns ? t.field : { field: t.field, ...(t.bucket === undefined ? {} : { bucket: t.bucket as Bucket }), ...(t.columns ? { axis: "columns" as const } : {}) }));
+}
+
+/**
+ * `manifest` with `views`: one entry per `views/<name>.vue` of the real folder `dir` that `module.disabled`
+ * leaves on, sorted by id, after `patches` and before `logic`, and no key at all when there is none, so a
+ * module without views writes a byte-identical manifest. Whatever the sandbox put in its place is dropped.
+ * Each file is parsed within `caps` (default {@link viewCaps}).
+ */
+export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCaps = viewCaps()): ManifestJson {
+  const module = manifest.module.name;
+  const off = disabledNames(manifest.module.disabled ?? [], "views");
+  const views = viewFolder(dir)
+    .filter((name) => !off.has(name))
+    .map((name) => viewOf(dir, module, name, caps))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const { views: _views, logic, ...head } = manifest;
+  return { ...head, ...(views.length > 0 ? { views } : {}), ...(logic === undefined ? {} : { logic }) };
+}
+
+/** The root of a parsed file: its blocks checked, and the one element of its template. */
+function rootOf(file: string, nodes: readonly ViewNode[]): ViewElement {
+  const at = (line: number): string => `${file}:${line}`;
+  let template: ViewElement | undefined;
+  let script = false;
+  let style = false;
+  for (const node of nodes) {
+    if (node.kind === "text" && node.blank) continue;
+    if (node.kind !== "element") refuse(`${at(node.line)}: text outside a block`, BLOCKS_FIX, CODES.view);
+    const attributes = node.attributes.map((a) => (a.value === undefined ? a.name : `${a.name}=${a.value}`)).sort();
+    const exactly = (want: readonly string[]): boolean => node.directives.length === 0 && JSON.stringify(attributes) === JSON.stringify(want);
+    if (node.tag === "template") {
+      if (template !== undefined) refuse(`${at(node.line)}: a second <template>`, BLOCKS_FIX, CODES.view);
+      if (!exactly([])) refuse(`${at(node.line)}: the <template> holds an attribute`, "write <template> with no attribute: no lang, no src", CODES.view);
+      template = node;
+    } else if (node.tag === "script") {
+      if (script) refuse(`${at(node.line)}: a second <script>`, BLOCKS_FIX, CODES.view);
+      if (!exactly(["lang=ts", "setup"])) refuse(`${at(node.line)}: the <script> is not <script setup lang="ts">`, BLOCKS_FIX, CODES.view);
+      script = true;
+    } else if (node.tag === "style") {
+      if (style) refuse(`${at(node.line)}: a second <style>`, BLOCKS_FIX, CODES.view);
+      if (!exactly(["scoped"])) refuse(`${at(node.line)}: the <style> is not <style scoped>`, BLOCKS_FIX, CODES.view);
+      style = true;
+    } else {
+      refuse(`${at(node.line)}: a <${node.tag}> block`, BLOCKS_FIX, CODES.view);
+    }
+  }
+  if (template === undefined) return refuse(`${file}: no <template>`, BLOCKS_FIX, CODES.view);
+  const roots = template.children.filter((c) => !(c.kind === "text" && c.blank));
+  const [root] = roots;
+  if (roots.length !== 1 || root?.kind !== "element") {
+    return refuse(`${at(template.line)}: the <template> holds ${roots.length === 0 ? "nothing" : "more than the root element"}`, "write exactly one root element in the <template>", CODES.view);
+  }
+  return root;
+}
+
+/**
+ * Refuses, with ZN-E519 and the line, what `tools/guard.sh` refuses in the repository's own `.vue` files, the
+ * bindings that could set an `on` key, `innerHTML` or `outerHTML` at run time, a plain attribute named with a
+ * binding's prefix (`^`, `.`, `:`, `@`, `#`, `v-`), which the runtime may still read as a binding, and a plain
+ * `innerHTML` or `outerHTML` attribute (any case, with any `-`).
+ */
+function refuseForms(file: string, element: ViewElement): void {
+  const no = (line: number, what: string, fix: string): never => refuse(`${file}:${line}: ${what}, which rule 3 refuses`, fix, CODES.view);
+  const listener = "listen with @ or v-on, e.g. @click";
+  for (const a of element.attributes) {
+    // A plain attribute with a binding's prefix (one Vue read as text, as under v-pre) is never written as text.
+    if (/^([\^.:@#]|v-)/i.test(a.name)) return no(a.line, `the plain attribute ${a.name}, named with a binding's prefix`, "write plain attributes without a prefix, and bindings and listeners outside v-pre");
+    if (a.name.toLowerCase() === "style") return no(a.line, "a style attribute", "style through the view's <style scoped> or .css file, with tokens");
+    if (/^on[a-z]/i.test(a.name)) return no(a.line, `an ${a.name} attribute`, listener);
+    if (MARKUP_KEYS.has(a.name.toLowerCase().replaceAll("-", ""))) return no(a.line, `the plain attribute ${a.name}, an innerHTML or outerHTML attribute`, "show the value with a field or a component");
+  }
+  for (const d of element.directives) {
+    if (d.name === "html") return no(d.line, "v-html", "show the value with a field or a component");
+    if (d.name !== "bind") continue;
+    if (d.argument === undefined) return no(d.line, `${d.raw} with no argument`, "bind each attribute by name, e.g. :label");
+    if (d.dynamic) return no(d.line, `${d.raw}, a binding with a dynamic argument`, "bind each attribute by name, e.g. :label");
+    if (MARKUP_KEYS.has(d.argument.toLowerCase().replaceAll("-", ""))) return no(d.line, `${d.raw}, an innerHTML or outerHTML binding`, "show the value with a field or a component");
+    if (/^on[a-z]/i.test(d.argument)) return no(d.line, `${d.raw}, a binding of an on key`, listener);
+  }
+  for (const child of element.children) if (child.kind === "element") refuseForms(file, child);
+}
+
+/** The manifest entry the root declares: its tag the kind, its static attributes the keys. */
+function declaration(file: string, module: string, name: string, root: ViewElement): ViewJson {
+  const at = (line: number): string => `${file}:${line}`;
+  if (root.tag === "patch") {
+    return refuse(`${at(root.line)}: a view patch (<patch>) is not built yet`, "keep the view patch out of views/ until view patches are built (the views pipeline)", CODES.notYet);
+  }
+  const framework = FRAMEWORK_ROOT.exec(root.tag);
+  const declared = framework === null ? MODULE_ROOT.exec(root.tag) : null;
+  const kind = framework?.[1] ?? (declared === null ? undefined : `${declared[1]}:${declared[2]}`);
+  if (kind === undefined) refuse(`${at(root.line)}: the root <${root.tag}> is not a view`, ROOT_FIX, CODES.view);
+  const [directive] = root.directives;
+  if (directive !== undefined) refuse(`${at(directive.line)}: ${directive.raw} on the root, which takes static attributes only`, 'write each root attribute as name="value"', CODES.view);
+  const values = new Map<string, { readonly value: string | undefined; readonly line: number }>();
+  for (const a of root.attributes) {
+    if (!ROOT_KEYS.has(a.name)) refuse(`${at(a.line)}: the root holds the attribute ${a.name}`, `write only ${[...ROOT_KEYS].join(", ")} on the root`, CODES.view);
+    if (values.has(a.name)) refuse(`${at(a.line)}: the root holds ${a.name} twice`, "write each attribute once", CODES.view);
+    values.set(a.name, { value: a.value, line: a.line });
+  }
+  const model = values.get("model");
+  if (model === undefined) refuse(`${at(root.line)}: the root has no model`, ROOT_FIX, CODES.view);
+  if (model.value === undefined || !MODEL_ID.test(model.value)) refuse(`${at(model.line)}: model ${JSON.stringify(model.value ?? "")} is not a model id`, 'write it as "<module>:<entity>", e.g. "sales:order"', CODES.view);
+  const written = values.get("name");
+  if (written !== undefined && written.value !== name) {
+    refuse(`${at(written.line)}: name ${JSON.stringify(written.value ?? "")} is not the file's name, ${name}`, `write name="${name}", or leave it out: a view's name is its file's`, CODES.view);
+  }
+  const label = values.get("label");
+  if (label !== undefined && (label.value === undefined || label.value.trim() === "")) refuse(`${at(label.line)}: label is blank`, "write a short label, or leave it out", CODES.blank);
+  const group = values.get("group-by");
+  const sizes: Partial<Record<"page" | "columns" | "lanes" | "lane_page" | "rows", number>> = {};
+  for (const [key, json] of Object.entries(SIZES)) {
+    const size = values.get(key);
+    if (size === undefined) continue;
+    const value = size.value ?? "";
+    if (!SIZE.test(value) || Number(value) > MAX_VIEW_PAGE) refuse(`${at(size.line)}: ${key} ${JSON.stringify(value)} is not a size from 1 to ${MAX_VIEW_PAGE}`, SIZE_FIX, CODES.viewKey);
+    sizes[json] = Number(value);
+  }
+  const field = (key: "start" | "end"): string | undefined => {
+    const written = values.get(key);
+    if (written === undefined) return undefined;
+    if (written.value === undefined || !FIELD.test(written.value)) refuse(`${at(written.line)}: ${key} ${JSON.stringify(written.value ?? "")} is not a field name`, `name a date or datetime field of the view's model, e.g. ${key}="quoted_on"`, CODES.viewKey);
+    return written.value;
+  };
+  const start = field("start");
+  const end = field("end");
+  return {
+    id: `${module}:${name}`,
+    kind,
+    model: model.value,
+    ...(label?.value === undefined ? {} : { label: label.value }),
+    ...(group === undefined ? {} : { group_by: groupBy(group.value ?? "", at(group.line)) }),
+    ...(sizes.page === undefined ? {} : { page: sizes.page }),
+    ...(sizes.columns === undefined ? {} : { columns: sizes.columns }),
+    ...(sizes.lanes === undefined ? {} : { lanes: sizes.lanes }),
+    ...(sizes.lane_page === undefined ? {} : { lane_page: sizes.lane_page }),
+    ...(sizes.rows === undefined ? {} : { rows: sizes.rows }),
+    ...(start === undefined ? {} : { start }),
+    ...(end === undefined ? {} : { end }),
+  };
+}
+
+/** The caps of the parse of each view file: `ZN_BUILD_VIEW_MS` and `ZN_BUILD_VIEW_HEAP_MB` of `env`, or their defaults; ZN-M122 out of range. */
+export function viewCaps(env: Env = process.env): ViewParseCaps {
+  return { ms: wholeSetting(VIEW_MS, undefined, env), heapMb: wholeSetting(VIEW_HEAP_MB, undefined, env) };
+}

@@ -76,6 +76,13 @@ print_stdout = "warn"
 lto = "thin"
 codegen-units = 1
 
+# The bench gate counts instructions, so it needs a stable build, not the fastest one: without LTO and
+# with parallel code generation the perf job builds its bench binaries in a fraction of the time
+# (decisions 8, "The bench profile").
+[profile.bench]
+lto = false
+codegen-units = 16
+
 # Argon2id is ~30x slower unoptimised; password tests and local servers would crawl.
 [profile.dev.package.argon2]
 opt-level = 3

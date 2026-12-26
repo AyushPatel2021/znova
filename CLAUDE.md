@@ -197,7 +197,8 @@ Enforced now. How each gate checks, its exact triggers and allowlists: `docs/str
 detail" (read the matching bullet before changing a gate or when one fails).
 - `tools/guard.sh` (pre-commit, commit-msg, CI; `--history` checks every commit message after `HISTORY_FROM`, the
   last commit before three words were banned, up to HEAD): rules 1, 3 (file
-  types), no embedded repositories, no leftover temporary debug mark in a comment, and rule 11 (secret-shaped
+  types and `.vue` attributes and bindings: no binding of an `on*` key anywhere, no argument-less or dynamic
+  `v-bind`, `^` attribute or `v-pre` in module views; decisions 4.2 part 11.1), no embedded repositories, no leftover temporary debug mark in a comment, and rule 11 (secret-shaped
   strings in every indexed file and commit message, reported as file and line only, never the text), and no
   co-author trailer line in a commit message (`--msg`, `--history`; #564). A check whose
   grep cannot run fails the guard, never reads as clean. Banned list: `config/banned-terms.b64`, never decoded
@@ -216,12 +217,15 @@ detail" (read the matching bullet before changing a gate or when one fails).
   wall-clock bound asserted in a Rust test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN` the older ones
   (#612) and only shrinks), and a tracked Python file that imports `decimal` installs a context trapping Inexact and
   Rounded. Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
-  `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`, `DECIMAL_CONTEXT_ALLOWED`)
+  `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`, `DECIMAL_CONTEXT_ALLOWED`,
+  `VUE_IMPORT_ALLOWED`)
   entry needs its reason, and a stale entry fails. Also: build scripts only from an allowlist (a workspace crate with
   one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s `[bans.build] allow-build-scripts`, whose every name is in
   `Cargo.lock`), rule 5 (no non-test framework code under `crates/` or `packages/sdk/src` reads or imports a path into
   `modules/` or depends on a module) and rule 2 (no version label for znova in any tracked text). Every `*.test.ts` is
   one `pnpm test` runs, and every module lib file, logic file and model file with functions has its test beside it.
+  Vue (`vue`, `vue/*`, `@vue/*`) is imported only by the files of `VUE_IMPORT_ALLOWED` (today the view parser's
+  wrapper, `packages/sdk/src/view-parse.ts`; decisions 4.2 part 11.1).
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
   `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
