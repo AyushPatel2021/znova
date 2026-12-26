@@ -46,7 +46,7 @@ znova/
   tools/generate_vectors.py                               ● regenerates spec/vectors/generate.json (check_repo)
   tools/bench.py  tools/bench-baselines.json              ● instruction and allocation gates (valgrind, CI perf job and bench-measure.yml)
   tools/push_crates.py                                    ● the crates the pre-push hook lints (RO6)
-  tools/test_timings.py                                   ● each TypeScript test file's time, slowest first (CI)
+  tools/test_timings.py                                   ● each TypeScript test file's time, slowest first; --counts: every declared test reported (CI)
   tools/pnpm/                                             ● the pnpm CI installs (npm ci; lockfile pins every tarball)
   .githooks/  .github/workflows/                          ● hooks; ci, scan (daily advisories); ○ nightly, release
   dev/compose.yaml                                        ● local Postgres 18, Valkey, NATS
@@ -1822,6 +1822,19 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   nested under `lib/` or `logic/` is refused. No file needs an allowlist: every one that exists has its test.
   `spec/` is not gated, since `pnpm test` runs no test there. A script whose globs cannot be read, with an unquoted `**` or with a
   partly quoted word, fails.
+- Test reports reach the runner (#756). Under `node --test` each test file reports to the runner over its own
+  stdout, so a test that replaces the writer loses reports, pass or fail (stamp.test.ts declared 14 tests and
+  reported 13). `check_repo.py` `check_test_stdout`, reading the index: no tracked `*.test.ts` assigns to
+  `process.stdout.write` or `process.stderr.write` (also through a bare `stdout` or `stderr` name, a computed key
+  or `||=`, `&&=`, `??=`) or hands either stream to `mock.method`, `spyOn`, `Object.defineProperty`,
+  `defineProperties` or `Object.assign`; comments, strings and templates are blanked first, so a child script's
+  text passes. No allowlist: a test captures through a writer the command takes (zn-build's `main` takes `out` and
+  `err`) or runs it in a child process. Blind spot: a helper module outside `*.test.ts` that patches the stream.
+  In CI, the TypeScript job's step "every declared test reported" runs `tools/test_timings.py --counts` on Node's
+  JUnit report, also after a failed run: each tracked `*.test.ts` must report at least as many top-level tests
+  as it declares (a literal `test(`, `it(`, `describe(` or `suite(` call, `.only`, `.skip`, `.todo` too, outside
+  every bracket, on blanked text); a file missing from the report reports none. Tests made in a loop or a helper
+  are not declared, so a lost report among them is not seen; today every file reports exactly what it declares.
 - Vue imports (`check_vue_imports`, decisions 4.2 part 11.1), reading the index: no tracked `.ts`, `.mts`, `.cts`,
   `.js`, `.mjs`, `.cjs` or `.vue` file names `vue`, `vue/...` or `@vue/...` in an import form (`from`, `import "..."`,
   a dynamic `import()`, `require()`, the call of a call's result such as `createRequire(url)("vue")`, or any call
