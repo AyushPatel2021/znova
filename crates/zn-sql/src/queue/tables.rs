@@ -103,6 +103,8 @@ fn job(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
         unique: true,
         desc_nulls_last: Vec::new(),
     };
+    // Released with `jobs-0001-queue`, so built still; `jobs-0009-drop-state-ix` drops it (#595,
+    // [`state_index_drop`]).
     let due = Index {
         name: object(t, "state", "ix")?,
         table: id(t)?,
@@ -344,4 +346,25 @@ pub fn running_kind_index() -> Result<Vec<DdlOp>, IdentError> {
             value: running,
         },
     })])
+}
+
+// ── the state index leaves | drop the state index (#595) ──
+
+/// The ops of `jobs-0009-drop-state-ix` (#595), the contract that ends `zn_job__state__ix
+/// (tenant_id, state, run_at)` of `jobs-0001-queue`, dropped concurrently (`IF EXISTS`, so a second
+/// run and a fresh install, where `jobs-0001-queue` still builds it on the empty table, end alike).
+/// No statement reads it: each state's readers have their own partial index (the ready ones
+/// `zn_job__kind_ready__ix` and `zn_job__ready__ix`, the running ones `zn_job__running_kind__ix`,
+/// `zn_job__kind_lease__ix`, `zn_job__last_attempt__ix` and `zn_job__running__ix`, the finished ones
+/// `zn_job__finished__ix` and `zn_job__dead_kind__ix`), and the rest probe the primary key
+/// (`tests/queue_plans.rs` proves each plan with the index still in place). It held every row and
+/// every state change wrote an entry into it: 45 to 51 MB at 1M jobs, scanned 10 times against
+/// 10,236 on the running index (the reviews of 2026-12-24 and 2026-12-25b).
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn state_index_drop() -> Result<Vec<DdlOp>, IdentError> {
+    Ok(vec![DdlOp::DropIndex {
+        name: object(JOB_TABLE, "state", "ix")?,
+    }])
 }

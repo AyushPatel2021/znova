@@ -113,6 +113,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
             id: "jobs-0008-running-kind",
             ops: zn_sql::queue::running_kind_index()?,
         },
+        FrameworkMigration {
+            id: "jobs-0009-drop-state-ix",
+            ops: zn_sql::queue::state_index_drop()?,
+        },
     ])
 }
 
@@ -154,7 +158,8 @@ mod tests {
                 ("jobs-0003-purge", 1),
                 ("jobs-0004-lease-kinds", 2),
                 ("jobs-0007-dead-kind", 1),
-                ("jobs-0008-running-kind", 1)
+                ("jobs-0008-running-kind", 1),
+                ("jobs-0009-drop-state-ix", 1)
             ])
         );
         let sql: Vec<String> = list.map_or_else(
@@ -283,6 +288,32 @@ mod tests {
                     && s.contains("(\"tenant_id\", \"kind\")")
                     && s.contains("WHERE \"state\" = E'running'")),
             "{running:?}"
+        );
+    }
+
+    // ── the state index leaves | drop the state index (#595) ──
+
+    #[test]
+    fn the_state_index_is_dropped_concurrently_and_only_it() {
+        let role = zn_sql::Ident::new("zn_app")
+            .ok()
+            .and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role name");
+        };
+        let drop: Vec<String> = framework_migrations(&role).map_or_else(
+            |_| Vec::new(),
+            |l| {
+                l[6].ops
+                    .iter()
+                    .flat_map(zn_sql::ddl::DdlOp::statements)
+                    .collect()
+            },
+        );
+        assert_eq!(
+            drop,
+            ["DROP INDEX CONCURRENTLY IF EXISTS \"zn_job__state__ix\""],
+            "{drop:?}"
         );
     }
 }

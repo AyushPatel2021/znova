@@ -904,7 +904,8 @@ only wake a worker sooner.
 
 - **The queue is a tenant table**, `zn_job` (framework migration `jobs-0001-queue`, owned by zn-jobs,
   applied after zn-install's list): `tenant_id`-led keys (`(tenant_id, id)` primary key, a unique
-  `(tenant_id, idempotency_key)`, an index on `(tenant_id, state, run_at)`), FORCE RLS, DML granted to
+  `(tenant_id, idempotency_key)`, and `(tenant_id, state, run_at)` until `jobs-0009-drop-state-ix` dropped it,
+  *The state index leaves* below), FORCE RLS, DML granted to
   the application role. Columns: `kind` (which handler runs it), `payload` (JSON), `run_as_user` or
   `run_as_role` (one of them, or neither for a framework job), `for_user` (planned with D3, section 2.3
   "External calls in a business flow": the queuing user of a `zn.call_as` job, only beside
@@ -1655,6 +1656,27 @@ only wake a worker sooner.
     lease's plans and their gates are unchanged (the running kinds' walk and the expired branch keep
     `zn_job__kind_lease__ix`, whose `attempts` condition the new index lacks). The cost: a lease writes one index entry
     more (a finish leaves the partial index); the statements and their counts are unchanged.
+    *The state index leaves* (2026-12-26, #595; framework migration `jobs-0009-drop-state-ix`, a contract
+    step, risk R0: `DROP INDEX CONCURRENTLY IF EXISTS`, no rewrite, no data change, so `SYNC_VERSION` stays):
+    `zn_job__state__ix (tenant_id, state, run_at)` of `jobs-0001-queue` is dropped. No statement reads it:
+    each state's readers have their own partial index (the ready jobs `zn_job__kind_ready__ix` and
+    `zn_job__ready__ix`, the running ones `zn_job__running_kind__ix`, `zn_job__kind_lease__ix`,
+    `zn_job__last_attempt__ix` and `zn_job__running__ix`, the finished ones `zn_job__finished__ix` and
+    `zn_job__dead_kind__ix`) and the rest probe the primary key, while it held every row and every
+    state change wrote an entry into it (45 to 51 MB at 1M jobs, scanned 10 times against 10,236 on the
+    running index; the reviews of 2026-12-24 and 2026-12-25b). Its last reader, the running branch of the
+    busy check, moved to `zn_job__running_kind__ix` with `jobs-0008-running-kind` (#717), the expand
+    half that shipped first, so the release before already plans without it (section 5: release N works
+    against schema N-1 and N). `jobs-0001-queue` keeps building it, since a released migration never
+    changes; a fresh install builds it on the empty table and drops it at once, so both paths end with
+    the same schema (the RO2 gate's check). Plan gate (`queue_plans.rs`, every state in one tenant beside
+    fifty small ones, the index still in place): the busy check, a tick's firings, the lease, the
+    give-back, the purge, the requeue's two picks and its update, the queue depth and the due listing,
+    each under a custom and a generic plan, read their own indexes and never this one, and every plan is
+    the same after the drop; the guarded ends of a lease name their row by the primary key. Upgrade test:
+    zn-jobs `tests/queue.rs` (only the drop pending over the release before with data, every job kept, a
+    worker runs the ready job, a second run applies nothing). The statements and their counts are unchanged;
+    a lease, an end and an enqueue each write one index entry fewer.
   - *Round trips* (rule 17, `crates/zn-jobs/tests/budget.rs`): a visit with no job sends 9
     statements in 4 round trips (9 in 6 before #664; the tick's transaction with its lock, schedules and
     deferrals, 5 in 2, 5 in 4 before; then the lease's transaction, 4 in 2: its `BEGIN` with the tenant and the one lease statement
