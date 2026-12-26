@@ -1656,8 +1656,9 @@ only wake a worker sooner.
     does a give-back of 10 or 40 leased jobs by their tokens (#663), there and beside 200,000
     running jobs of its tenant, where its plan is shown to probe the primary key per listed job,
     never the tenant's running set.
-    *Running jobs by kind* (2026-12-26, #717; framework migration `jobs-0008-running-kind`, risk R0, an
-    expand step built concurrently, no rewrite, no data change, so `SYNC_VERSION` stays): the running
+    *Running jobs by kind* (2026-12-26, #717; framework migration `jobs-0008-running-kind`, risk R1 (an
+    index build over existing rows, section 5 "Planner risk"), an expand step built concurrently, no
+    rewrite, no data change, so `SYNC_VERSION` stays): the running
     branch of the busy check and of a tick's firings probes `zn_job__running_kind__ix (tenant_id, kind)
     WHERE state = 'running'`. Neither `zn_job__kind_lease__ix` (attempts left only) nor
     `zn_job__running__ix` (by `lease_until`) answers `state = 'running' AND kind = k`, so a kind with no
@@ -1672,7 +1673,8 @@ only wake a worker sooner.
     `zn_job__kind_lease__ix`, whose `attempts` condition the new index lacks). The cost: a lease writes one index entry
     more (a finish leaves the partial index); the statements and their counts are unchanged.
     *The state index leaves* (2026-12-26, #595; framework migration `jobs-0009-drop-state-ix`, a contract
-    step, risk R0: `DROP INDEX CONCURRENTLY IF EXISTS`, no rewrite, no data change, so `SYNC_VERSION` stays):
+    step, risk R1 (an index drop over existing rows, section 5 "Planner risk"): `DROP INDEX
+    CONCURRENTLY IF EXISTS`, no rewrite, no data change, so `SYNC_VERSION` stays):
     `zn_job__state__ix (tenant_id, state, run_at)` of `jobs-0001-queue` is dropped. No statement reads it:
     each state's readers have their own partial index (the ready jobs `zn_job__kind_ready__ix` and
     `zn_job__ready__ix`, the running ones `zn_job__running_kind__ix`, `zn_job__kind_lease__ix`,

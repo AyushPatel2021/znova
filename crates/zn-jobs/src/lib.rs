@@ -304,8 +304,10 @@ mod tests {
         let drop: Vec<String> = framework_migrations(&role).map_or_else(
             |_| Vec::new(),
             |l| {
-                l[6].ops
-                    .iter()
+                // By id: jobs-0005 and jobs-0006 are reserved and land later, so positions move.
+                l.iter()
+                    .filter(|m| m.id == "jobs-0009-drop-state-ix")
+                    .flat_map(|m| m.ops.iter())
                     .flat_map(zn_sql::ddl::DdlOp::statements)
                     .collect()
             },
