@@ -817,7 +817,8 @@ capability, which then lands in the framework first, for every module.
 zn new module <name> [--depends a,b] [--dir P]  scaffold module.ts and models/
 zn new model <module>:<entity> [--dir M]        models/<entity>.ts (model()) and models/<entity>.test.ts
 zn build [dir...] [zn-build options]            the SDK's zn-build: manifest, logic bundle, lockfile;
-                                                many folders build in dependency order
+                                                many folders build in dependency order; then the
+                                                shipped data of each is checked (fails on a finding)
 zn check [dir...] [--json]                      engine checks plus the bundle loaded in QuickJS:
                                                 every finding with code, file, line, fix
 zn test [dir] [--json]                          model, lib and logic tests in QuickJS against the
