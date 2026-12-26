@@ -3,13 +3,15 @@
 //! or a wake starts, skip it until the next poll, sending no statement; a due schedule is still
 //! ticked at once, a visit that finds work clears the skip, and a tenant whose visit got no effect
 //! slot is never skipped (rv659: its next effect job is leased on the round the first one's end
-//! starts), nor is one whose lease timed out (rv659b). Counted in the statements the loop sends,
-//! visits and skipped visits, never in time.
+//! starts), nor is one whose lease timed out (rv659b), and a listing with more due jobs than its
+//! barren visit saw (a job enqueued since) visits it at once (#718; the doubling of the skip is
+//! proved in `src/serve/tests.rs`). Counted in the statements the loop sends, visits and skipped
+//! visits, never in time.
 
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::effect::{Plan, Units, add_units, keyer, units_table};
@@ -25,13 +27,15 @@ use zn_testkit::{Counts, measure};
 /// tick).
 const LEASE_STATEMENTS: u32 = 4;
 
-/// Lists T1 as due on every round (ten jobs, and a due schedule while `schedule` is set or for the
-/// next `once` listings), and counts its listings.
+/// Lists T1 as due on every round (ten jobs and `more`, and a due schedule while `schedule` is set
+/// or for the next `once` listings), and counts its listings.
 #[derive(Default)]
 struct Listed {
     listings: AtomicUsize,
     schedule: AtomicBool,
     once: AtomicUsize,
+    /// Due jobs listed beyond the ten (#718: a job enqueued since the barren visit).
+    more: AtomicU32,
 }
 
 impl Due for Listed {
@@ -50,7 +54,7 @@ impl Due for Listed {
             tenants: vec![DueTenant {
                 tenant: T1,
                 admit: Admit::All,
-                ready: 10,
+                ready: 10 + self.more.load(Ordering::SeqCst),
                 schedules,
             }],
             resume: zn_jobs::Resume::default(),
@@ -308,6 +312,59 @@ async fn a_visit_whose_lease_timed_out_is_never_skipped() -> common::Result {
         }
         let last = row(t.db(), T1, id).await?;
         Err(format!("the job never ran once the lock was gone: {last:?}").into())
+    };
+    Box::pin(serve_while(&worker, &listed, Box::pin(drive))).await?;
+    Ok(())
+}
+
+// ── a listing with more due jobs ends the skip | back-off (#718) ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_enqueued_for_a_skipped_tenant_ends_its_skip() -> common::Result {
+    let t = database().await?;
+    let tx = t.db().begin(T1).await?;
+    for _ in 0..10 {
+        let job = NewJob::new("gone:kind", nothing(), RunAs::Role("test:worker".into()));
+        enqueue(&tx, &job).await?.ok_or("the key was taken")?;
+    }
+    tx.commit().await?;
+    // A poll of an hour and a longest skip of an hour: without the listing's count the job below
+    // would wait an hour.
+    let mut config = quick();
+    config.poll = Duration::from_hours(1);
+    config.barren_max = zn_jobs::MAX_BARREN_SKIP;
+    let handlers = Handlers::new().with("work", Recorder::new(Act::Succeed));
+    let worker = Worker::new(t.db().clone(), handlers, vec![], config)?;
+    let listed = Listed::default();
+    let drive = async {
+        rounds(&worker, &listed, 5).await?;
+        assert_eq!(
+            visits(&worker, &listed)?,
+            1.0,
+            "skipped after its first visit"
+        );
+        // A job it runs is enqueued; the listing shows one due job more (no due schedule).
+        let tx = t.db().begin(T1).await?;
+        let work = NewJob::new("work", nothing(), RunAs::Role("test:worker".into()));
+        let id = enqueue(&tx, &work).await?.ok_or("the key was taken")?;
+        tx.commit().await?;
+        listed.more.store(1, Ordering::SeqCst);
+        let before = listed.listings.load(Ordering::SeqCst);
+        rounds(&worker, &listed, before + 12).await?;
+        // That listing visits it and leases the job (the skip cleared), the next visits too and
+        // finds nothing, and from then on it is skipped again.
+        assert_eq!(
+            visits(&worker, &listed)?,
+            3.0,
+            "the first visit, the one the count started, and the one after it"
+        );
+        for _ in 0..2000 {
+            if row(t.db(), T1, id).await?.0 == "done" {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Err("the job enqueued for the skipped tenant never ran".into())
     };
     Box::pin(serve_while(&worker, &listed, Box::pin(drive))).await?;
     Ok(())

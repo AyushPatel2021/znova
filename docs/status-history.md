@@ -633,3 +633,15 @@ model offers in the registry (`crates/zn-engine/src/registry/views.rs`), the gro
 `ZN-E517` to `ZN-E519` (`crates/zn-engine/src/check/views.rs`, 11.5), proved in `crates/zn-engine/tests/views.rs` over
 `crates/zn-engine/tests/fixtures/views.json` (a view of a kind not built is never offered:
 `crates/zn-engine/src/registry/views/tests.rs`); `zn check` points a view's finding at its `views/<name>.vue`.
+
+## Jobs: the running-kind index and the barren back-off (#717, #718, 2026-12-26)
+
+Both from the measured review of 2026-12-26. #717: framework migration `jobs-0008-running-kind` adds
+`zn_job__running_kind__ix (tenant_id, kind) WHERE state = 'running'` (`zn_sql::queue::running_kind_index`), which the
+running branch of the busy check and of a tick's firings probes; the plan gate holds a running backlog
+(`zn-sql/tests/queue_plans.rs`: 4 to 6 buffers per busy check, 4,188 in a sequential scan without the index).
+#718: a barren tenant's skip doubles from one poll up to `ZN_JOBS_BARREN_MAX_MS` (60,000 by default), ends early when
+the due listing shows more due jobs than the fewest seen since the barren visit or a visit finds work, and never backs
+off at the listing's count cap (`zn-jobs/src/serve.rs`, unit
+tests in `serve/tests.rs`, `tests/barren.rs`). Decisions 2.3 "Leases" (*Back-off*) and the busy check's
+*Running jobs by kind*.
