@@ -7,6 +7,9 @@
 //! `/rules/<i>` are the `access` section of their model's file (else `security.ts`); `/principal` is the
 //! principal model's file; `/views/<i>` is `views/<name>.vue`, at the root attribute the pointer
 //! names as written (`group_by` is `group-by`, `lane_page` is `lane-page`), else the root's line;
+//! `/views/<i>/template/...` and `/view_patches/<i>/...` are `views/<name>.vue` at the deepest line
+//! the manifest records along the pointer (an element's, a directive's or an op's), or the line of
+//! the attribute the pointer ends in when it follows that element within a few lines;
 //! `/logic/exports/<i>` is the section entry a generated name
 //! (`<module>$<entity>$<section>$<name>`) stands for, or the file declaring that function. In that
 //! file the line is the one declaring the deepest named node on the pointer (a field, constraint,
@@ -83,7 +86,11 @@ fn source(dir: &Path, manifest: &Value, segments: &[String]) -> Option<Place> {
             format!("models/{}.ts", entity(model)?)
         }
         "logic" => return logic(dir, manifest, segments),
+        "views" if segments.get(2).is_some_and(|s| s == "template") => {
+            return tree(dir, manifest, item("id")?.as_str()?, segments);
+        }
         "views" => return view(dir, item("id")?.as_str()?, segments),
+        "view_patches" => return tree(dir, manifest, item("id")?.as_str()?, segments),
         _ => return None,
     };
     let text = std::fs::read_to_string(dir.join(&file)).ok()?;
@@ -424,4 +431,44 @@ fn opens_tag(line: &str, name: &str) -> bool {
     line.strip_prefix('<')
         .and_then(|rest| rest.strip_prefix(name))
         .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '>', '/']))
+}
+
+// ── View trees and view patches (docs/decisions.md 4.4) ──
+
+/// `/views/<i>/template/...` or `/view_patches/<i>/...` of the view or patch `id`: its file
+/// `views/<name>.vue`, at the deepest `line` the manifest records along the pointer, then the line
+/// of the attribute the pointer ends in (`.../attributes/<name>`) when it is written within
+/// [`KEY_WINDOW`] lines of that element. `None` when the file is not there or no line is recorded.
+fn tree(dir: &Path, manifest: &Value, id: &str, segments: &[String]) -> Option<Place> {
+    // Only a file name reaches the folder: a malformed id never names a path.
+    let name = entity(id).filter(|n| crate::scaffold::is_snake(n))?;
+    let file = format!("views/{name}.vue");
+    let text = std::fs::read_to_string(dir.join(&file)).ok()?;
+    let mut node = manifest;
+    let mut deepest: Option<u64> = None;
+    for segment in segments {
+        let Some(next) = (match index(segment) {
+            Some(i) => node.get(i),
+            None => node.get(segment.as_str()),
+        }) else {
+            break;
+        };
+        node = next;
+        if let Some(line) = node.get("line").and_then(Value::as_u64) {
+            deepest = Some(line);
+        }
+    }
+    let at = usize::try_from(deepest?).ok()?.checked_sub(1)?;
+    let lines: Vec<&str> = text.lines().collect();
+    let attribute = match segments {
+        [.., parent, key] if parent == "attributes" => Some(key.as_str()),
+        _ => None,
+    };
+    let line = attribute
+        .and_then(|key| find_attribute(&lines, key, at, KEY_WINDOW))
+        .unwrap_or(at);
+    Some(Place {
+        file,
+        line: u32::try_from(line + 1).ok(),
+    })
 }

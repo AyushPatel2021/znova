@@ -1647,7 +1647,8 @@ a finished item moves to `docs/status-history.md`.
       `views/ids.rs`, `views/policy.rs`, `views/merge.rs`, `view_components.rs`, `check/view_tree.rs` and
       `check/view_patches.rs` after `check::views`, patches stored by `registry::views`; tests
       `tests/view_vectors.rs` (every `both` and `check` case of `views.json`) and `tests/view_patches.rs` (the five
-      traces of 4.4 part 10, each op, place, conflict and refusal).
+      traces of 4.4 part 10, each op, place, conflict and refusal); `zn check`'s file and line for a template or
+      patch pointer (`check/locate.rs`); the `views_merge` bench (`crates/zn-engine/benches/views_merge.rs`).
     - PR 3, TypeScript half, beside PR 2 on disjoint files: the full parse, `view-tree.ts`, `view-patch.ts`,
       `view-files.ts` (`ZN-M053` lifted), the examples (full templates, a patch in `sales_invoicing`), the upgrade
       fixture's template in `/2` and `/3`, the rule 20 measurements of 4.4 part 9.

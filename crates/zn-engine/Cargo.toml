@@ -13,3 +13,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 zn-sql = { path = "../zn-sql" }
 zn-template = { path = "../zn-template" }
+
+# Instruction and allocation benches (tools/bench.py runs them under valgrind): `<bench> <iterations>`.
+[[bench]]
+name = "views_merge"
+harness = false

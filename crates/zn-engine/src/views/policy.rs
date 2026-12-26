@@ -459,11 +459,10 @@ impl<'a> Policy<'a> {
 
     /// A key the policy refuses on every element.
     fn refused(&self, name: &str, at: &str) -> Option<Problem> {
-        let lower = name.to_ascii_lowercase();
         self.rules
             .refused_attributes
             .iter()
-            .any(|r| r.to_ascii_lowercase() == lower)
+            .any(|r| r.eq_ignore_ascii_case(name))
             .then(|| {
                 problem(
                     code::VIEW_POLICY,
