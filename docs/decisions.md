@@ -9615,7 +9615,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     released right after the last trigger step commits; a failed step, a refusal and the connection's end release
     it too, and a release that finds the key not held is `ZN-M079`. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
     to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`; per wait point: the drain, each
-    retake of the key before the first trigger step, and the data half's one wait for the run, so a run waits at
+    retake of the key before the first trigger step, a new target's wait before it contracts the pending release,
+    and the data half's one wait for the run, so a run waits at
     most a few times that, never once per tenant) the key is released and the run
     refuses with `ZN-M096`: the tenant ids (the first ten, then how many more), the constraint names and whether
     the phase ran in part.
@@ -9633,9 +9634,17 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     back every tenant after it, run after run). The tenants passed over are tried again after the walk's first
     pass, polled like the drain, in one wait for the whole run (`ZN_INSTALL_CASCADE_WAIT_MS` from the end of the
     first pass), so N waiting tenants cost one wait, not N; those still waiting at its end are left unmoved, their
-    targets not recorded, so every later run visits them (like a tenant a crash stopped: not held, so they hold
-    back no contract, which runs in the schema half before the walk), and the run ends with `ZN-M096` naming
-    them, after recording the tenants it moved. **A held tenant never
+    targets not recorded, so every later run visits them (like a tenant a crash stopped, but not held, so they
+    are served), and the run ends with `ZN-M096` naming them, after recording the tenants it moved. **Such a
+    tenant holds back the contract** (review of #768): it has not finished the data steps of the release the
+    contract closes, like a held one, and the contract runs in the schema half before the walk. So a run that
+    would contract (the same condition as the holds', `apply::held_back`, after them) lists the tenants with a
+    live job of an installed table (`zn_cascade_tenants`, slices of 1,000 tables) and reads each listed one's jobs
+    in `checking`, `deleting` or `blocked` (`cascade::contract_held`). A contract asked for (`Options::contract`)
+    is held back at once and runs on a later run; a new target, which contracts the pending release first, waits
+    for those jobs within the same wait setting (one more wait point) and past it refuses with `ZN-M096` naming
+    the release and the tenants, nothing of it applied. A job that enters the phase after this read is passed
+    over like any other (the window is the schema half; it is the crash case). **A held tenant never
     waits:** its jobs in `deleting` or `blocked` stay and resume after the move (it is a stated case: the run
     succeeds, then the job finishes), its `checking` jobs are refused (their check pass read data the step
     changes), and `walking` and `fencing` jobs wait and check the moved data (refusing them would fail deletes for
@@ -9650,8 +9659,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     one read and one try and unlock per poll, a held tenant with a `checking` job one refusal. The per-tenant budget
     of a run (`tests/skip.rs`, `PER_TENANT`) rose from 18 statements in 14 round trips to 21 in 17, and the held
     tenant run of `tests/release.rs` from 55 in 47 to 58 in 50, for this reason. The data half's +3 is measured
-    by those two tests; the schema half's counts follow from its code (one statement per call above) and no
-    route or install test pins them yet.
+    by those two tests; the schema half's (0 without a trigger; 4 in 4 with one and no live job) by
+    `cascade/tests.rs`. A run that would contract and is not held back by a hold: one listing per 1,000
+    installed tables (none for a first install) and one read per tenant listed; per poll the same.
   - *Tests* (zn-install `tests/cascade_hold.rs`; the keys in zn-sql `tests/across.rs`): every live state holds and
     `ZN-M096` names the tenant and the key with nothing recorded; a job of a root that cannot reach the table, a
     finished or refused job and a plan without such a key hold nothing; the breaker refuses a held tenant's job
@@ -9659,7 +9669,11 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     meanwhile is refused with `ZNV01`, and the run ends when the job does; no edge key is left after success or a
     refusal; the data half waits for `checking`, `deleting` and `blocked`, never for a held tenant, whose
     `checking` job is refused; a session holding the phase key keeps the step out until the wait ends, with no lock
-    error and no hang.
+    error and no hang; a waiting tenant is passed over and tenants after it move, with one wait for the run; a
+    tenant the walk would pass over holds back a contract asked for and makes a new target wait (then `ZN-M096`
+    naming the release). Unit tests (`cascade/tests.rs`, Postgres): the schema half's counts, the edge key free
+    after a step that fails after the take, and the phase key free after a moved, a held, a passed-over and a
+    failed tenant. zn-sql `tests/across.rs`: the pager over 1,001 tables in slices.
   - *Not built here:* the comparison of a job's edges with `pg_constraint` (its start and the worker's adoption)
     needs a new condition of the query model and comes with them in part 3b.
 

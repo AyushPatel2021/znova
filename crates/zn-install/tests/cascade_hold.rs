@@ -12,7 +12,10 @@
 //! 4. the data half: a tenant with a job checking or deleting its records waits (with no wait left,
 //!    `ZN-M096` and nothing of the tenant changed); a held tenant never waits: its job in `deleting`
 //!    stays and the tenant moves, its job in `checking` is refused; a session holding the tenant's
-//!    phase key keeps the step out until the wait ends, with no hang and no lock error.
+//!    phase key keeps the step out until the wait ends, with no hang and no lock error; a waiting
+//!    tenant is passed over and the walk goes on, with one wait for the run;
+//! 5. a tenant the walk would pass over holds back a contract asked for, and a new target waits for
+//!    its jobs before it contracts the pending release, then refuses with `ZN-M096` naming it.
 mod common;
 
 use std::time::Duration;
@@ -101,6 +104,11 @@ struct Fixture {
 }
 
 async fn fixture() -> Result<Fixture> {
+    fixture_contracted(true).await
+}
+
+/// The fixture, its release contracted when `contract`, else left pending.
+async fn fixture_contracted(contract: bool) -> Result<Fixture> {
     let (t, executor) = database().await?;
     let path = common::ModulePath::new()?;
     let outcome = executor
@@ -109,7 +117,7 @@ async fn fixture() -> Result<Fixture> {
             &BOTH,
             &Options {
                 // Contracted, so a held tenant holds back no contract of the release before.
-                contract: true,
+                contract,
                 ..Options::default()
             },
         )
@@ -454,5 +462,59 @@ async fn a_waiting_tenant_is_passed_over_and_the_walk_goes_on() -> Result {
     let outcome = f.executor.run(&modules, &BOTH, &waiting(0)?).await?;
     let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
     assert_eq!(moved, [T2], "tenant 1 moved inside the wait: {outcome:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tenant_the_walk_would_pass_over_holds_back_the_contract() -> Result {
+    let f = fixture_contracted(false).await?;
+    let job = f.job(T1, &f.other, "deleting").await?;
+    // A new target contracts the pending release first: with no wait left, ZN-M096 for tenant 1,
+    // nothing of the new release applied.
+    let result = f.upgrade(&waiting(0)?).await;
+    let pending = match &result {
+        Err(InstallError::DeleteJobs {
+            tenants,
+            steps,
+            contract: Some(release),
+            ..
+        }) if tenants == &[1] && steps.is_empty() => *release,
+        other => return Err(format!("{other:?}").into()),
+    };
+    let text = result.err().map_or_default(|e| e.to_string());
+    assert!(
+        text.starts_with(&format!(
+            "ZN-M096: release {pending} cannot be contracted while tenant(s) 1"
+        )),
+        "{text}"
+    );
+    let (state, _) = f.executor.installed().await?;
+    assert!(state.target.iter().any(|m| m.module.version == "1.0.0"));
+    // The job ends inside the wait: the contract runs, then the release.
+    let finish = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.set_state(T1, job, "done").await
+    };
+    let options = waiting(1_500)?;
+    let (outcome, finished) = tokio::join!(f.upgrade(&options), finish);
+    finished?;
+    let outcome = outcome?;
+    assert_eq!(outcome.contracted, Some(pending), "{outcome:?}");
+    assert!(outcome.cascade.waited_ms > 0, "{:?}", outcome.cascade);
+    let notes = outcome.release.ok_or("no release")?;
+    // Its own contract asked for: held back at once while a tenant's job checks its records,
+    // and run by the next run once the job ends.
+    let checking = f.job(T2, &f.other, "checking").await?;
+    let contract = |ms| -> Result<Options> {
+        Ok(Options {
+            contract: true,
+            ..waiting(ms)?
+        })
+    };
+    let held = f.upgrade(&contract(0)?).await?;
+    assert_eq!(held.contracted, None, "{held:?}");
+    f.set_state(T2, checking, "done").await?;
+    let ran = f.upgrade(&contract(0)?).await?;
+    assert_eq!(ran.contracted, Some(notes), "{ran:?}");
     Ok(())
 }

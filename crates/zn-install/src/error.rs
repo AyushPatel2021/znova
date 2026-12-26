@@ -180,13 +180,16 @@ pub enum InstallError {
     /// are the tenants with such a job, by id; `stuck`, those of them held with a job past its
     /// point of no return (`deleting` or `blocked`), which cannot move until the tenant does.
     /// `steps` are the foreign keys the schema half would add (constraint names; empty: the data
-    /// half, before a tenant's data step), `in_part` whether the phase ran in part. Tenant ids and
+    /// half, before a tenant's data step), `in_part` whether the phase ran in part. `contract`: the
+    /// release whose contract a new target would run first, held back by `tenants`' jobs checking
+    /// or deleting their records (their data steps would be passed over). Tenant ids and
     /// constraint names only, never a value.
     DeleteJobs {
         tenants: Vec<i64>,
         stuck: Vec<i64>,
         steps: Vec<String>,
         in_part: bool,
+        contract: Option<i64>,
     },
     /// `ZN-M102`: the install's wait for delete jobs (`ZN_INSTALL_CASCADE_WAIT_MS`, `zn migrate
     /// --cascade-wait-ms`) is not a whole number of milliseconds from [`crate::CascadeWait::MIN_MS`]
@@ -633,6 +636,7 @@ impl InstallError {
             stuck,
             steps,
             in_part,
+            contract,
         } = self
         else {
             return Ok(());
@@ -649,7 +653,15 @@ impl InstallError {
                 _ => named,
             }
         };
-        if steps.is_empty() {
+        if let Some(release) = contract {
+            write!(
+                f,
+                "release {release} cannot be contracted while tenant(s) {} have delete jobs \
+                 checking or deleting their records (their data steps would be passed over); \
+                 nothing of the new release was applied",
+                first(tenants)
+            )?;
+        } else if steps.is_empty() {
             write!(
                 f,
                 "tenant(s) {} have delete jobs checking or deleting their records, so their data \
@@ -1146,8 +1158,30 @@ mod tests {
                 stuck: vec![],
                 steps: vec![],
                 in_part: false,
+                contract: None,
             },
             InstallError::CascadeWaitMs { given: "x".into() },
         ]
+    }
+
+    #[test]
+    fn delete_jobs_holding_back_a_contract_name_the_release() {
+        let text = InstallError::DeleteJobs {
+            tenants: vec![1, 2],
+            stuck: vec![],
+            steps: vec![],
+            in_part: false,
+            contract: Some(3),
+        }
+        .to_string();
+        assert!(
+            text.starts_with("ZN-M096: release 3 cannot be contracted while tenant(s) 1, 2 have"),
+            "{text}"
+        );
+        assert!(
+            text.contains("nothing of the new release was applied"),
+            "{text}"
+        );
+        assert!(text.contains("Run zn migrate again"), "{text}");
     }
 }

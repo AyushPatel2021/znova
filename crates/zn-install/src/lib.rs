@@ -543,6 +543,7 @@ impl Executor {
             stuck: vec![],
             steps: vec![],
             in_part: false,
+            contract: None,
         })
     }
 
