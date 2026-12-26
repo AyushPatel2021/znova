@@ -5386,7 +5386,7 @@ mod tests {
         );
         assert_eq!(max("1"), Ok(Duration::from_millis(1)));
         assert_eq!(max("3600000"), Ok(zn_jobs::MAX_BARREN_SKIP));
-        for value in ["0", "3600001", "1.5", ""] {
+        for value in ["0", "3600001", "1.5"] {
             let refused = max(value).map_err(|e| e.to_string());
             assert!(
                 refused

@@ -1602,7 +1602,9 @@ only wake a worker sooner.
     (`queue_plans.rs`, 90,000 running jobs of ten kinds, one on its last attempt, 210,000 ready): the
     busy check reads 4 to 6 buffers (0.1 ms) for a kind with no job, a running kind, the last attempt
     and the ready kind, and each firing 6 (24 to 46 for the one that enqueues); without the index the
-    first was a sequential scan of 4,188 buffers (33 ms). The cost: a lease writes one index entry
+    first was a sequential scan of 4,188 buffers (33 ms). The lease fixtures hold the index too, and the
+    lease's plans and their gates are unchanged (the running kinds' walk and the expired branch keep
+    `zn_job__kind_lease__ix`, whose `attempts` condition the new index lacks). The cost: a lease writes one index entry
     more (a finish leaves the partial index); the statements and their counts are unchanged.
   - *Round trips* (rule 17, `crates/zn-jobs/tests/budget.rs`): a visit with no job sends 9
     statements in 4 round trips (9 in 6 before #664; the tick's transaction with its lock, schedules and

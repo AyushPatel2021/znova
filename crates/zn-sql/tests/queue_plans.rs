@@ -544,7 +544,8 @@ async fn a_backlog_of_kinds_no_worker_runs_never_slows_a_lease() -> Result {
     Ok(())
 }
 
-/// A database with the queue (`jobs-0001-queue`, `jobs-0002-lease`, `jobs-0004-lease-kinds`) and
+/// A database with the queue (`jobs-0001-queue`, `jobs-0002-lease`, `jobs-0004-lease-kinds`,
+/// `jobs-0008-running-kind`: its plans must not move to the running-kind index) and
 /// `sql-0001-across`, as the server's start applies them, holding what `insert` loads, vacuumed.
 async fn queue_with(insert: &str) -> Result<(TestDb, Client)> {
     let t = TestDb::new("sqlplan", "SELECT 1").await?;
@@ -567,6 +568,10 @@ async fn queue_with(insert: &str) -> Result<(TestDb, Client)> {
         (
             "jobs-0004-lease-kinds",
             zn_sql::queue::lease_kind_indexes()?,
+        ),
+        (
+            "jobs-0008-running-kind",
+            zn_sql::queue::running_kind_index()?,
         ),
     ] {
         m.apply(&FrameworkMigration { id, ops }).await?;
