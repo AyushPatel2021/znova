@@ -7930,7 +7930,8 @@ installation. The manifest is untrusted, so `zn check` runs again everything the
   "Views"); else `<tag>@<n>`, its rank among the file's elements of that tag with no id of the first two kinds.
   Computed in zn-engine only (`views/ids.rs`).
 - An element a patch adds gets its explicit `id` or its naming attribute, never a positional id; one with neither is
-  not addressable (`ZN-E534` names it). Reason: a positional id from a patch would collide with the base's numbering
+  not addressable (`ZN-E534` names it at the top of an op's content or a wrap's `with`; its descendants come and go
+  with it and are not named again, so a large block warns once). Reason: a positional id from a patch would collide with the base's numbering
   and depend on the order.
 - Ids are unique among the live elements of the merged tree: a duplicate in one file, or an element a patch adds whose
   id is live, is `ZN-E533`. An id in the gone map (part 6) may be reused by a swap's content.
@@ -8014,7 +8015,12 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
     records who did it; every element below it leaves the live map for the gone map. A swap's content may reuse those
     gone ids, not the swapped element's own.
   - **Slots**: a moved element leaves a slot at its old place, which renders nothing and records the mover. A `move`
-    whose `to` is a stand-in or a gone id is refused (`ZN-E536`).
+    whose `to` is a gone id, or that goes `start`, `end` or `index` into a stand-in, is refused (`ZN-E536`; in the
+    other order the remove meeting the moved element is `ZN-E537`). A `move` `above` or `below` a stand-in lands
+    beside it, as an add does (trace 2), in either order (amended at build, lead under autopilot, 2026-12-26, #710).
+    Reason: one rule for adds and moves, order independence proven by the property test, and refusing it would need
+    a conflict class that also refuses the add pair trace 2 accepts, for no safety gain: the moved element stays
+    visible beside an element that renders nothing.
   - **The perspective of M**: paths, `index` places and the anchor of an `above` or `below` are judged against the
     tree as built by the modules M builds on, stand-ins and slots counted. An element moved by a module M does not
     build on is, for M, at its slot (the moves of one element form a chain each building on the last, or the second
@@ -8029,7 +8035,7 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
     module order lands nearest it: the one thing the order between unseen modules decides.
 - **Refusals at an op** (`ZN-E536`, naming the patch, file and line that made it so): an id no element has; a gone id
   ("`quoted_on` went when `slim` removed `main`"); a stand-in targeted by `set`, `move`, `wrap`, `swap` or an add
-  inside it; a `move` to a stand-in or a gone id; a target added by a module M does not build on; a path that fails in
+  inside it; a `move` into a stand-in or to a gone id; a target added by a module M does not build on; a path that fails in
   M's perspective; an add inside, or a move into, a component that takes no children; an `index` past the count; a
   move into its own subtree. A `remove` whose target is a removed element's stand-in or a gone id is accepted and
   changes nothing (both modules want it gone); a `remove` of a swapped element's stand-in by a module that does not
@@ -8107,7 +8113,17 @@ kind version mismatch, 11.4). The SDK raises `ZN-E530`, `ZN-E533` and `ZN-E535`,
 lists `v-html` and `v-pre` among the refused directives so the policy reads whole, but a form `ZN-E519` refuses is
 refused with `ZN-E519` by the build and by `zn check`, never `ZN-E530`, and its row in `docs/error-codes.md` stays as
 it is. Pointers: `/views/<i>/template/<j>/children/<k>`
-and `/view_patches/<i>/ops/<j>`.
+and `/view_patches/<i>/ops/<j>`. *As built* (PR 2, 2026-12-26, #710, lead under autopilot): the sibling rules (a
+`v-else` chain, a `v-slot` template's place) are `ZN-E530` within one file and `ZN-E538` once merged, a merged break
+blamed at the op that caused it; a reference prop (`name`, `widget`, `action`, `roles`, `view`) is static, a bound one
+`ZN-E532`; a tag with no component or allowed element, a prop a component does not take, a required prop missing and
+a child it does not take are `ZN-E531`. Every value is bounded at `MAX_VIEW_ATTR_BYTES` before any grammar reads it:
+an attribute, a directive's expression and an interpolation (`ZN-E519` in a view, `ZN-E535` in a patch's content, at
+the attribute, the directive or the node), an op's `target`, `to` and each `unset` key (`ZN-E535` at the key, the op
+judged no further, so no `ZN-E536` follows) and a patch's view name (`ZN-E535` at `/view_patches/<i>/view`). A `set`
+counts its attributes, directives and `unset` keys against `MAX_VIEW_ATTRS`, the target apart, and `unset` is a set
+of keys (a repeated key is not refused). The shared vectors pin each pointer both sides give (part 3); a vector file
+may write a long case compactly with `fill`, which both runners expand first (its header).
 
 **9. Round trips, limits, security, measurement.**
 
