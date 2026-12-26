@@ -14,6 +14,7 @@ use zn_engine::compile::{Compiler, Ctx, Date};
 use zn_engine::manifest::Constraint;
 use zn_engine::physical::Catalog;
 use zn_engine::registry::Registry;
+use zn_sql::query::Cond;
 
 const CONTACTS: usize = 0;
 const SALES: usize = 1;
@@ -91,7 +92,8 @@ fn each_check_vector_gives_exactly_its_findings() {
 fn each_meaning_vector_is_a_clean_caller_check_for_every_caller() {
     let v = vectors();
     let list = cases(&v, "meaning");
-    assert!(list.len() >= 20, "the vectors lost cases");
+    assert!(list.len() >= 25, "the vectors lost cases");
+    let mut folded = 0;
     for case in list {
         let name = case["name"].as_str().unwrap_or_default();
         let constraint = json!({"kind": "caller", "name": "vector", "filter": case["filter"],
@@ -108,12 +110,39 @@ fn each_meaning_vector_is_a_clean_caller_check_for_every_caller() {
         };
         // A portal caller (7.23) has no context of its own yet; the server half judges it.
         let callers = [user_ctx(7), Ctx::role_run(1, Date::UNIX_EPOCH)];
+        let mut conds = Vec::new();
         for ctx in &callers {
             let mut compiler = Compiler::new(&reg, ctx);
-            if let Err(e) = compiler.filter(model.handle(), filter, "vectors") {
-                panic!("{name}: does not compile for {ctx:?}: {e:?}");
+            match compiler.filter(model.handle(), filter, "vectors") {
+                Ok(cond) => conds.push(cond),
+                Err(e) => panic!("{name}: does not compile for {ctx:?}: {e:?}"),
             }
         }
+        // Under a role run a `$ctx user` or `$ctx company` condition folds to false whatever the row,
+        // as a negation of one does: a case that fails is `Cond::False`, one that passes (another
+        // branch) is not.
+        if case["caller"]["kind"] == "role_run" && names_person(&case["filter"]) {
+            let passes = case["passes"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("{name}: passes"));
+            assert_eq!(conds[1] == Cond::False, !passes, "{name}: {:?}", conds[1]);
+            folded += usize::from(!passes);
+        }
+    }
+    assert_eq!(folded, 4, "the role run cases folding to false");
+}
+
+/// Whether a filter names `$ctx user` or `$ctx company` anywhere.
+fn names_person(filter: &Json) -> bool {
+    match filter {
+        Json::Object(o) => {
+            matches!(
+                o.get("$ctx").and_then(Json::as_str),
+                Some("user" | "company")
+            ) || o.values().any(names_person)
+        }
+        Json::Array(items) => items.iter().any(names_person),
+        _ => false,
     }
 }
 
@@ -267,7 +296,10 @@ fn nightly() -> Json {
 }
 
 fn role_run_warnings(filter: &Json) -> Vec<(String, String)> {
-    let mut m = all_json();
+    role_run_warnings_in(all_json(), filter)
+}
+
+fn role_run_warnings_in(mut m: Vec<Json>, filter: &Json) -> Vec<(String, String)> {
     m[SALES]["schedules"] = json!([nightly()]);
     m[SALES]["models"][1]["constraints"]
         .as_array_mut()
@@ -320,4 +352,101 @@ fn a_schedule_whose_role_does_not_write_the_model_is_not_warned() {
         .filter(|f| f.code == code::CALLER_ROLE_RUN)
         .collect();
     assert_eq!(warned, vec![]);
+}
+
+#[test]
+fn each_runs_vector_says_whether_a_write_runs_the_check() {
+    let v = vectors();
+    let list = cases(&v, "runs");
+    assert!(list.len() >= 12, "the vectors lost cases");
+    for case in list {
+        let name = case["name"].as_str().unwrap_or_default();
+        let constraint = json!({"kind": "caller", "name": "vector", "filter": case["filter"],
+            "message": "Not for you"});
+        // Each is a clean caller check of the vectors' model.
+        assert_eq!(judged(module_with(&v, &constraint)), Vec::new(), "{name}");
+        let check: Constraint =
+            serde_json::from_value(constraint).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let create = match case["op"].as_str() {
+            Some("create") => true,
+            Some("update") => false,
+            other => panic!("{name}: op {other:?}"),
+        };
+        let sets: Vec<&str> = case["sets"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: sets"))
+            .iter()
+            .filter_map(Json::as_str)
+            .collect();
+        let runs = case["runs"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("{name}: runs"));
+        assert_eq!(check.caller_runs(create, &sets), runs, "{name}");
+    }
+    // Never for any other kind, whatever the write.
+    let logic: Constraint = serde_json::from_value(json!({"kind": "logic", "name": "within",
+        "function": "f", "depends": ["owner"], "message": "No"}))
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!logic.caller_runs(true, &["owner"]));
+    assert!(!logic.caller_runs(false, &["owner"]));
+}
+
+#[test]
+fn a_caller_check_carrying_depends_is_refused() {
+    let v = vectors();
+    let constraint = json!({"kind": "caller", "name": "own_company",
+        "filter": ["company", "in", {"$ctx": "companies"}], "message": "Pick one of your companies",
+        "depends": ["company"]});
+    // The depends are derived, never stored: the key is unknown to the caller kind.
+    match serde_json::from_value::<Constraint>(constraint.clone()) {
+        Ok(c) => panic!("a caller check with depends was read: {c:?}"),
+        Err(e) => assert!(e.to_string().contains("depends"), "{e}"),
+    }
+    let module = module_with(&v, &constraint);
+    if let Ok(m) = serde_json::from_value::<zn_engine::manifest::Manifest>(module) {
+        panic!("a manifest with it was read: {:?}", m.models[0].constraints);
+    }
+}
+
+/// The fixtures with sales:order updated, never created, by every role.
+fn update_only() -> Vec<Json> {
+    let mut m = all_json();
+    for a in m[SALES]["access"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("sales has access"))
+        .iter_mut()
+        .filter(|a| a["model"] == "sales:order")
+    {
+        a["create"] = json!(false);
+    }
+    m
+}
+
+#[test]
+fn a_role_that_only_updates_is_warned_only_when_an_update_runs_the_check() {
+    let warned = vec![("sales".to_owned(), "/schedules/0/run_as".to_owned())];
+    // created_by is set on a create alone, so an update never runs a check reading only it.
+    let mine = json!(["created_by", "=", {"$ctx": "user"}]);
+    assert_eq!(role_run_warnings_in(update_only(), &mine), vec![]);
+    assert_eq!(
+        role_run_warnings_in(
+            update_only(),
+            &json!({"or": [["created_by", "=", null], ["created_at", "=", null], mine]})
+        ),
+        vec![]
+    );
+    // A field an op can name, or one the write path sets on every update, lets an update run it.
+    assert_eq!(
+        role_run_warnings_in(
+            update_only(),
+            &json!({"and": [mine, ["state", "=", "draft"]]})
+        ),
+        warned
+    );
+    assert_eq!(
+        role_run_warnings_in(update_only(), &json!(["updated_by", "=", {"$ctx": "user"}])),
+        warned
+    );
+    // A role that creates is warned whatever the check reads.
+    assert_eq!(role_run_warnings(&mine), warned);
 }

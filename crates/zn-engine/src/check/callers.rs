@@ -9,13 +9,13 @@
 //! - `ZN-E542`: its `field` is one the condition names and one a write sets: a declared field that is
 //!   not readonly, computed or numbered, never a system column;
 //! - `ZN-E543` (a warning): it names `$ctx user` or `$ctx company` on a model a schedule's role may
-//!   create or update, and a role run has neither, so that write is refused unless another branch of
-//!   the filter passes.
+//!   create, or update when an update can run the check, and a role run has neither, so that write is
+//!   refused unless another branch of the filter passes.
 
 use super::filters::{check_ctx, compile};
 use super::{Finding, code};
 use crate::filter::{CtxKey, Filter, FilterValue};
-use crate::manifest::{Constraint, FieldKind};
+use crate::manifest::{Constraint, FieldKind, UPDATE_SETS};
 use crate::physical::SYSTEM_COLUMNS;
 use crate::registry::{Model, Operation, Registry, Schedule};
 
@@ -76,14 +76,17 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
         }
     }
     // The checks a role run cannot pass by the caller alone, gathered once for every schedule.
-    let person: Vec<(&Model, &str, &'static str)> = reg
+    let person: Vec<Person<'_>> = reg
         .models()
         .iter()
         .flat_map(|m| {
             m.constraints.iter().filter_map(move |c| match c {
-                Constraint::Caller { name, filter, .. } => {
-                    person_key(filter).map(|key| (m, name.as_str(), key))
-                }
+                Constraint::Caller { name, filter, .. } => person_key(filter).map(|key| Person {
+                    model: m,
+                    name,
+                    key,
+                    on_update: on_update(c),
+                }),
                 _ => None,
             })
         })
@@ -241,18 +244,22 @@ fn field_named(
 }
 
 /// `ZN-E543`: each caller check naming `$ctx user` or `$ctx company` on a model the schedule's role may
-/// create or update. A role run has no user and no current company (decisions 2.3 "Role runs"), so
-/// such a condition is refused unless another branch passes. One warning per model and check.
-fn role_run(
-    reg: &Registry,
-    s: &Schedule,
-    person: &[(&Model, &str, &'static str)],
-    findings: &mut Vec<Finding>,
-) {
+/// create, or update when an update can run the check (`Person::on_update`). A role run has no user and
+/// no current company (decisions 2.3 "Role runs"), so such a condition is refused unless another
+/// branch passes. One warning per model and check.
+fn role_run(reg: &Registry, s: &Schedule, person: &[Person<'_>], findings: &mut Vec<Finding>) {
     let role = reg.role_at(s.run_as).map_or("", |r| r.id.as_str());
     let roles = reg.role_set([role]);
-    for &(model, name, key) in person {
-        if !(model.allows(&roles, Operation::Create) || model.allows(&roles, Operation::Update)) {
+    for &Person {
+        model,
+        name,
+        key,
+        on_update,
+    } in person
+    {
+        if !(model.allows(&roles, Operation::Create)
+            || on_update && model.allows(&roles, Operation::Update))
+        {
             continue;
         }
         findings.push(
@@ -291,4 +298,23 @@ fn person_key(filter: &Filter) -> Option<&'static str> {
         Filter::Not(inner) => person_key(inner),
         Filter::Cond(c) => key(&c.value),
     }
+}
+
+/// A caller check a role run cannot pass by the caller alone: its model, its name, the `$ctx` key it
+/// names (`user` or `company`) and whether an update can run it.
+#[derive(Clone, Copy)]
+struct Person<'r> {
+    model: &'r Model,
+    name: &'r str,
+    key: &'static str,
+    on_update: bool,
+}
+
+/// Whether some update can run the caller check `c`: its filter reads a field an op can name (any
+/// but a system column) or one the write path sets on every update (`UPDATE_SETS`). A check that
+/// reads only `created_by`, `created_at` or other system columns runs on a create alone.
+fn on_update(c: &Constraint) -> bool {
+    c.caller_depends()
+        .iter()
+        .any(|p| !SYSTEM_COLUMNS.contains(p) || UPDATE_SETS.contains(p))
 }

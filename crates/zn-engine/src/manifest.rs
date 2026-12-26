@@ -175,7 +175,7 @@ pub struct ModelExtension {
     pub target: String,
     /// Fields this module adds; their stable ids come from this module's lockfile.
     pub fields: Vec<Field>,
-    /// Logic constraints of the target this module switches off, by name, sorted.
+    /// Logic or caller checks of the target this module switches off, by name, sorted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disable: Vec<String>,
 }
@@ -398,9 +398,10 @@ pub enum Constraint {
         message: String,
     },
     /// A condition on the written row that names the caller (`$ctx user`, `company` or `companies`),
-    /// judged under the caller's context on every created row and on an update that sets a field it
-    /// names (docs/decisions.md 2.2 "Caller checks"). Its depends are the paths `filter` reads, derived
-    /// ([`Constraint::caller_depends`]), never stored. No database object: the planner renders nothing.
+    /// judged under the caller's context on every created row and on an update when the op or the write
+    /// path sets a path it reads (docs/decisions.md 2.2 "Caller checks"). Its depends are the paths
+    /// `filter` reads, derived ([`Constraint::caller_depends`]), never stored. No database object: the
+    /// planner renders nothing.
     Caller {
         name: String,
         filter: Filter,
@@ -415,6 +416,10 @@ pub enum Constraint {
 /// `zn check`): one text, so the two never drift.
 pub const CHECK_UNPLANNED_FIX: &str =
     "enforce it in a constraint function in logic until the planner renders filter checks";
+
+/// The system columns the write path sets on every update, whatever the op names (decisions 2.2
+/// "Caller checks", "When it runs").
+pub const UPDATE_SETS: [&str; 2] = ["updated_by", "updated_at"];
 
 impl Constraint {
     /// Whether the schema planner can render this constraint today. A `where` check cannot until the
@@ -436,8 +441,9 @@ impl Constraint {
     }
 
     /// A caller check's depends: the distinct paths its filter reads, in the order it first reads
-    /// them. A field is set by a write when the op names it, so an update runs the check exactly when
-    /// it sets one of these (decisions 2.2 "Caller checks", "When it runs"). Empty for any other kind.
+    /// them. An update runs the check exactly when the op or the write path sets one of these
+    /// ([`Constraint::caller_runs`]; decisions 2.2 "Caller checks", "When it runs"). Empty for any
+    /// other kind.
     #[must_use]
     pub fn caller_depends(&self) -> Vec<&str> {
         let Self::Caller { filter, .. } = self else {
@@ -457,6 +463,21 @@ impl Constraint {
             }
         }
         out
+    }
+
+    /// Whether a write runs this caller check (decisions 2.2 "Caller checks", "When it runs"): on
+    /// every created row; on an update only when the op or the write path sets a path the filter
+    /// reads. `sets` holds the fields the op names, one it sets to the value it already holds included
+    /// (no old value is read); the write path adds [`UPDATE_SETS`] to every update, while `created_by`
+    /// and `created_at` are set only on a create. Never for any other kind.
+    #[must_use]
+    pub fn caller_runs(&self, create: bool, sets: &[&str]) -> bool {
+        matches!(self, Self::Caller { .. })
+            && (create
+                || self
+                    .caller_depends()
+                    .iter()
+                    .any(|p| sets.contains(p) || UPDATE_SETS.contains(p)))
     }
 }
 
