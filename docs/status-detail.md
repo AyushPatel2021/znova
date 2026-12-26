@@ -1643,7 +1643,9 @@ a finished item moves to `docs/status-history.md`.
       and entry with the expected finding (its format in its description).
     - PR 2, Rust half: ids, policy, the merge (stand-ins, the gone map, slots, the perspective), the components
       registry, the app mode of `zn_template::url`, the tree and patch checks,
-      `locate.rs`, the `views_merge` bench; merged before PR 3.
+      `locate.rs`, the `views_merge` bench; merged before PR 3. Building (branch `feat/views-check-710`):
+      `views/ids.rs`, `views/policy.rs`, `views/merge.rs`, `view_components.rs`, `check/view_tree.rs` and
+      `check/view_patches.rs` after `check::views`, patches stored by `registry::views`.
     - PR 3, TypeScript half, beside PR 2 on disjoint files: the full parse, `view-tree.ts`, `view-patch.ts`,
       `view-files.ts` (`ZN-M053` lifted), the examples (full templates, a patch in `sales_invoicing`), the upgrade
       fixture's template in `/2` and `/3`, the rule 20 measurements of 4.4 part 9.

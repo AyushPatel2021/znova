@@ -37,6 +37,9 @@ mod templates;
 mod accounts;
 // Appended: views against the registry (docs/decisions.md 4.2 part 11.5).
 mod views;
+// Appended: view trees, view patches and the merged trees (docs/decisions.md 4.4).
+mod view_patches;
+mod view_tree;
 
 use serde::Serialize;
 
@@ -270,6 +273,30 @@ pub mod code {
     /// The view itself: its file, folder or root (raised by the build), the count, its id, its model,
     /// or a generated view's name used for another model or kind.
     pub const VIEW: &str = "ZN-E519";
+    // The views pipeline (docs/decisions.md 4.4 part 8): view templates and patches.
+    /// The element policy: an element, attribute, URL, directive, argument or modifier refused, a
+    /// name outside its grammar, two forms of one key, a broken `v-else` chain or `v-slot` place.
+    pub const VIEW_POLICY: &str = "ZN-E530";
+    /// A component: unknown, a prop it does not take or lacks, children it does not take.
+    pub const VIEW_COMPONENT: &str = "ZN-E531";
+    /// A reference (a field, widget, action, role or view) unknown, of another model, bound, or not
+    /// visible to the module that wrote it.
+    pub const VIEW_REFERENCE: &str = "ZN-E532";
+    /// An id: malformed, bound, or twice in a file or among the merged tree's live ids.
+    pub const VIEW_ID: &str = "ZN-E533";
+    /// Warning: an element reached by a repeated name, a position or an index place, or added with
+    /// no id.
+    pub const VIEW_FRAGILE: &str = "ZN-E534";
+    /// A patch file: its id, view key, ops, op keys, target grammar, place and index, counts, bounds,
+    /// set keys, wrap content.
+    pub const VIEW_PATCH: &str = "ZN-E535";
+    /// A patch target: the view, a missing, gone or stand-in element, a move to one, an element of a
+    /// module not built on, a failed path, a leaf, an index past the count, a move into itself.
+    pub const PATCH_TARGET: &str = "ZN-E536";
+    /// A conflict between modules that do not build on each other.
+    pub const PATCH_CONFLICT: &str = "ZN-E537";
+    /// The merged tree: past its bounds, or breaking a single file's rule.
+    pub const MERGED_VIEW: &str = "ZN-E538";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -370,6 +397,8 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     indexes::check(manifests, &mut findings);
     accounts::check(&registry, &mut findings);
     views::check(&registry, &mut findings);
+    let clean_views = view_tree::check(&registry, &mut findings);
+    view_patches::check(&registry, &clean_views, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();
     (registry, findings)

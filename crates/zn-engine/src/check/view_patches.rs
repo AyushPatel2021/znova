@@ -1,0 +1,631 @@
+//! View patches and the merged trees (docs/decisions.md 4.4 parts 2, 6 and 7), run after
+//! `check::view_tree`:
+//!
+//! 1. each patch file on its own (`ZN-E535`): its ops (none, or more than `MAX_PATCH_OPS`), the keys
+//!    each op takes, the target and `to` grammar, the per-file bounds counted as 4.4 part 2 says, the
+//!    keys a `set` may not write, a wrap's one element; and its content through the element policy
+//!    (`check::view_tree::content`);
+//! 2. each view whose file is clean merged with every clean patch of it in module order
+//!    (`views::merge`: `ZN-E533`, `ZN-E534`, `ZN-E536`-`ZN-E538`);
+//! 3. the references of each merged tree (`ZN-E532`), each judged against the module that wrote it:
+//!    the element's origin, or for a key a `set` wrote, its setter. A `field` names a field of the
+//!    model in scope (the view's, or the target of a scoping `field` on a `children` or `ref_many`
+//!    field) that the module sees; a `widget` fits the field's kind; an `action-button` names an
+//!    action of the model in scope the module sees; a `role-only` names roles the module sees; a
+//!    `part` names a view the module sees.
+//!
+//! A view without patches is merged too (it is itself), so its references are checked the same way.
+
+use std::collections::{HashMap, HashSet};
+
+use super::view_tree::{content, too_deep};
+use super::{Finding, code};
+use crate::manifest::{
+    FieldKind, MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTRS, MAX_VIEW_NODES, Node, Op, OpKind,
+    Place, ViewPolicy, view_policy,
+};
+use crate::registry::{Model, ModelRef, Registry, ViewPatch};
+use crate::view_components::{Components, PropKind, Scope as ChildScope};
+use crate::views::merge::{self, Base, Context, Kind, Merged, State, node_count};
+use crate::views::policy::{Policy, escape, hyphenate, is_reference};
+
+pub(super) fn check(reg: &Registry, clean_views: &HashSet<String>, findings: &mut Vec<Finding>) {
+    let Ok(rules) = view_policy() else {
+        // `check::view_tree` reported it on every view with a template.
+        return;
+    };
+    let components = Components::framework_once();
+    let policy = Policy {
+        rules,
+        components,
+        bound: code::VIEW_PATCH,
+    };
+    let mut by_view: HashMap<&str, Vec<&ViewPatch>> = HashMap::new();
+    for p in reg.view_patches() {
+        if shape(&policy, rules, p, findings) {
+            by_view.entry(p.declared.view.as_str()).or_default().push(p);
+        }
+    }
+    let closure = Closure::new(reg);
+    let builds_on = |m: &str, other: &str| closure.builds_on(m, other);
+    let ctx = Context {
+        components,
+        builds_on: &builds_on,
+        policy: Some(Policy {
+            bound: code::VIEW_PATCH,
+            ..policy
+        }),
+    };
+    for v in reg.views() {
+        if !clean_views.contains(v.id()) {
+            continue;
+        }
+        let patches: Vec<merge::Patch<'_>> = by_view
+            .get(v.id())
+            .into_iter()
+            .flatten()
+            .map(|p| merge::Patch {
+                module: &p.origin.module,
+                pointer: &p.origin.pointer,
+                declared: &p.declared,
+            })
+            .collect();
+        let base = Base {
+            module: &v.origin.module,
+            pointer: &v.origin.pointer,
+            template: &v.declared.template,
+        };
+        let merged = merge::merge(base, &patches, &ctx);
+        let stopped = merged.stopped;
+        findings.extend(merged.findings.iter().cloned());
+        if !stopped {
+            References {
+                reg,
+                components,
+                merged: &merged,
+                findings: &mut *findings,
+            }
+            .walk(merged.root(), Some(v.model));
+        }
+    }
+}
+
+/// Which modules each module builds on: itself and every module it depends on, directly or not.
+struct Closure {
+    under: HashMap<String, HashSet<String>>,
+}
+
+impl Closure {
+    fn new(reg: &Registry) -> Self {
+        let mut under: HashMap<String, HashSet<String>> = HashMap::new();
+        // Install order: every module after its dependencies, so theirs are complete.
+        for m in reg.modules() {
+            let mut set = HashSet::new();
+            for d in &m.depends {
+                set.insert(d.clone());
+                if let Some(deeper) = under.get(d) {
+                    set.extend(deeper.iter().cloned());
+                }
+            }
+            under.insert(m.name.clone(), set);
+        }
+        Self { under }
+    }
+
+    fn builds_on(&self, m: &str, other: &str) -> bool {
+        m == other || self.under.get(m).is_some_and(|s| s.contains(other))
+    }
+}
+
+/// A patch file on its own; whether it is clean.
+fn shape(
+    policy: &Policy<'_>,
+    rules: &ViewPolicy,
+    p: &ViewPatch,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let module = p.origin.module.as_str();
+    let base = p.origin.pointer.as_str();
+    let ops = &p.declared.ops;
+    let mut clean = true;
+    if ops.is_empty() {
+        return refuse(
+            findings,
+            module,
+            format!("{base}/ops"),
+            "the patch has no op".to_owned(),
+            "write an op in the <patch>, or delete the file",
+        );
+    }
+    if ops.len() > MAX_PATCH_OPS {
+        return refuse(
+            findings,
+            module,
+            format!("{base}/ops"),
+            format!("the patch has {} ops, more than {MAX_PATCH_OPS}", ops.len()),
+            "split the view, or patch fewer elements",
+        );
+    }
+    // The file's nodes: `<patch>`, each op element, its content (a wrap's element included).
+    let nodes = 1
+        + ops.len()
+        + ops
+            .iter()
+            .map(|o| {
+                o.content.iter().flatten().map(node_count).sum::<usize>()
+                    + usize::from(o.with.is_some())
+            })
+            .sum::<usize>();
+    if nodes > MAX_VIEW_NODES {
+        return refuse(
+            findings,
+            module,
+            format!("{base}/ops"),
+            format!("the patch file has {nodes} nodes with its root, more than {MAX_VIEW_NODES}"),
+            "split the patch's content into a component",
+        );
+    }
+    for (j, op) in ops.iter().enumerate() {
+        let at = format!("{base}/ops/{j}");
+        if let Some(content) = &op.content
+            && let Some(deep) = too_deep(content, &format!("{at}/content"), 3)
+        {
+            clean = refuse(
+                findings,
+                module,
+                deep,
+                "the patch file is deeper than its bound with its root".to_owned(),
+                "flatten the content, or move a part into a component",
+            );
+            continue;
+        }
+        for (key, why) in misfits(op) {
+            clean = refuse(
+                findings,
+                module,
+                format!("{at}{key}"),
+                why,
+                "write only the keys this op takes",
+            );
+        }
+        for (key, value) in [
+            ("target", Some(op.target.as_str())),
+            ("to", op.to.as_deref()),
+        ] {
+            if let Some(value) = value
+                && let Some(why) = target_problem(rules, value)
+            {
+                clean = refuse(
+                    findings,
+                    module,
+                    format!("{at}/{key}"),
+                    why,
+                    "write step > step, each step id or tag:id, e.g. main > tab:details",
+                );
+            }
+        }
+        if op.op == OpKind::Set {
+            for (key, why) in set_keys(rules, op) {
+                clean = refuse(
+                    findings,
+                    module,
+                    format!("{at}{key}"),
+                    why,
+                    "write only keys a set may change: attributes, bindings, events, v-if, v-show",
+                );
+            }
+        }
+        if op.op == OpKind::Wrap
+            && let Some(with) = &op.with
+        {
+            if !with.attributes.contains_key("id") || !with.children.is_empty() {
+                clean = refuse(
+                    findings,
+                    module,
+                    format!("{at}/with"),
+                    "a wrap's element needs an explicit id and no children".to_owned(),
+                    "write <wrap target=\"...\"><group id=\"...\"/></wrap>",
+                );
+            } else if !content(
+                policy,
+                module,
+                &[Node::Element(with.clone())],
+                &format!("{at}/with"),
+                findings,
+            ) {
+                clean = false;
+            }
+        }
+        if let Some(nodes) = &op.content
+            && !content(policy, module, nodes, &format!("{at}/content"), findings)
+        {
+            clean = false;
+        }
+    }
+    clean
+}
+
+/// The keys of `op` that do not fit it, and what it lacks, each as a pointer suffix and why.
+fn misfits(op: &Op) -> Vec<(String, String)> {
+    let name = match op.op {
+        OpKind::Add => "an add",
+        OpKind::Swap => "a swap",
+        OpKind::Remove => "a remove",
+        OpKind::Set => "a set",
+        OpKind::Move => "a move",
+        OpKind::Wrap => "a wrap",
+    };
+    let takes = |key: &str| match op.op {
+        OpKind::Add => matches!(key, "place" | "index" | "content"),
+        OpKind::Swap => key == "content",
+        OpKind::Remove => false,
+        OpKind::Set => matches!(key, "attributes" | "directives" | "unset"),
+        OpKind::Move => matches!(key, "to" | "place" | "index"),
+        OpKind::Wrap => key == "with",
+    };
+    let present = [
+        ("to", op.to.is_some()),
+        ("place", op.place.is_some()),
+        ("index", op.index.is_some()),
+        ("attributes", !op.attributes.is_empty()),
+        ("directives", !op.directives.is_empty()),
+        ("unset", !op.unset.is_empty()),
+        ("content", op.content.is_some()),
+        ("with", op.with.is_some()),
+    ];
+    let mut out: Vec<(String, String)> = present
+        .iter()
+        .filter(|&&(key, here)| here && !takes(key))
+        .map(|&(key, _)| (format!("/{key}"), format!("{name} takes no {key}")))
+        .collect();
+    let indexed = op.place == Some(Place::Index);
+    if takes("index") && op.index.is_some() && !indexed {
+        out.push((
+            "/index".to_owned(),
+            "an index without the index place".to_owned(),
+        ));
+    }
+    let lacks: Vec<&str> = match op.op {
+        OpKind::Add => [
+            ("place", op.place.is_none()),
+            ("content", op.content.is_none()),
+        ]
+        .iter()
+        .filter(|(_, l)| *l)
+        .map(|(k, _)| *k)
+        .collect(),
+        OpKind::Swap if op.content.is_none() => vec!["content"],
+        OpKind::Move => [("to", op.to.is_none()), ("place", op.place.is_none())]
+            .iter()
+            .filter(|(_, l)| *l)
+            .map(|(k, _)| *k)
+            .collect(),
+        OpKind::Wrap if op.with.is_none() => vec!["with"],
+        OpKind::Set
+            if op.attributes.is_empty() && op.directives.is_empty() && op.unset.is_empty() =>
+        {
+            vec!["a key to write or unset"]
+        }
+        _ => Vec::new(),
+    };
+    if !lacks.is_empty() {
+        out.push((
+            String::new(),
+            format!("{name} needs {}", lacks.join(" and ")),
+        ));
+    }
+    if takes("index") && indexed && op.index.is_none() {
+        out.push((String::new(), "the index place needs an index".to_owned()));
+    }
+    if takes("content") && op.content.as_ref().is_some_and(Vec::is_empty) {
+        out.push(("/content".to_owned(), format!("{name} with nothing in it")));
+    }
+    out
+}
+
+/// Why `target` is not `step (" > " step)*` of at most `MAX_TARGET_STEPS`, a step `id`,
+/// `id@<n>` or `tag:id`.
+fn target_problem(rules: &ViewPolicy, target: &str) -> Option<String> {
+    let steps: Vec<&str> = target.split(" > ").collect();
+    if steps.len() > MAX_TARGET_STEPS {
+        return Some(format!(
+            "the target has {} steps, more than {MAX_TARGET_STEPS}",
+            steps.len()
+        ));
+    }
+    for step in steps {
+        let (tag, id) = match step.split_once(':') {
+            Some((tag, id)) => (Some(tag), id),
+            None => (None, step),
+        };
+        if tag.is_some_and(|t| !rules.grammars.tag.matches(t)) {
+            return Some(format!("the step {step:?} names no tag"));
+        }
+        let (name, n) = match id.split_once('@') {
+            Some((name, n)) => (name, Some(n)),
+            None => (id, None),
+        };
+        let numbered = n.is_none_or(|n| {
+            !n.is_empty()
+                && !n.starts_with('0')
+                && n.chars().all(|c| c.is_ascii_digit())
+                && n.len() <= 9
+        });
+        let named =
+            rules.grammars.id.matches(name) || (n.is_some() && rules.grammars.tag.matches(name));
+        if !named || !numbered {
+            return Some(format!("the step {step:?} is not an id, id@<n> or tag:id"));
+        }
+    }
+    None
+}
+
+/// The keys a `set` may not write: `id`, the policy's `set_refused`, a directive other than a
+/// binding, a listener, `v-if` and `v-show`, a key not in its kebab-case form, and more keys than
+/// `MAX_VIEW_ATTRS`.
+fn set_keys(rules: &ViewPolicy, op: &Op) -> Vec<(String, String)> {
+    let refused = |key: &str| key == "id" || rules.set_refused.iter().any(|r| r == key);
+    let mut out = Vec::new();
+    let n = op.attributes.len() + op.directives.len() + op.unset.len();
+    if n > MAX_VIEW_ATTRS {
+        out.push((
+            String::new(),
+            format!("the set writes {n} keys, more than {MAX_VIEW_ATTRS}"),
+        ));
+    }
+    for name in op.attributes.keys() {
+        let at = format!("/attributes/{}", escape(name));
+        if refused(name) {
+            out.push((at, format!("a set may not write {name}")));
+        } else if hyphenate(name) != *name {
+            out.push((at, format!("the key {name} is not in its kebab-case form")));
+        }
+    }
+    for (k, d) in op.directives.iter().enumerate() {
+        let at = format!("/directives/{k}");
+        let argument = d.argument.as_deref().unwrap_or_default();
+        match d.name.as_str() {
+            "bind" | "on" if refused(argument) => {
+                out.push((at, format!("a set may not write {argument}")))
+            }
+            "bind" | "on" if hyphenate(argument) != argument => {
+                out.push((
+                    at,
+                    format!("the key {argument} is not in its kebab-case form"),
+                ));
+            }
+            "bind" | "on" | "if" | "show" => {}
+            other => out.push((at, format!("a set may not write v-{other}"))),
+        }
+    }
+    for (u, key) in op.unset.iter().enumerate() {
+        let at = format!("/unset/{u}");
+        let bare = key.strip_prefix('@').unwrap_or(key);
+        if refused(bare) {
+            out.push((at, format!("a set may not unset {key}")));
+        } else if hyphenate(bare) != bare || bare.is_empty() {
+            out.push((at, format!("the key {key} is not in its kebab-case form")));
+        }
+    }
+    out
+}
+
+/// The references of a merged tree (`ZN-E532`).
+struct References<'a, 'f> {
+    reg: &'a Registry,
+    components: &'a Components,
+    merged: &'a Merged,
+    findings: &'f mut Vec<Finding>,
+}
+
+impl References<'_, '_> {
+    /// The children of `ix`, read against `model` (`None` when a scoping field did not resolve: its
+    /// children are not judged again).
+    fn walk(&mut self, ix: usize, model: Option<ModelRef>) {
+        for &c in self.merged.children(ix) {
+            let Some(node) = self.merged.node(c) else {
+                continue;
+            };
+            let Kind::Element(e) = &node.kind else {
+                continue;
+            };
+            match e.state {
+                State::Removed(_) => continue,
+                State::Swapped(_) => {
+                    self.walk(c, model);
+                    continue;
+                }
+                State::Live => {}
+            }
+            let mut inner = model;
+            if let (Some(component), Some(model)) = (self.components.get(&e.tag), model) {
+                for prop in component.props.iter().filter(|p| is_reference(p.kind)) {
+                    let Some((key, written)) =
+                        e.attributes.iter().find(|(k, _)| hyphenate(k) == prop.name)
+                    else {
+                        continue;
+                    };
+                    let (module, pointer) = match &written.by {
+                        Some(by) => (self.merged.module(by.module).to_owned(), by.pointer.clone()),
+                        None => (
+                            self.merged.module(node.origin).to_owned(),
+                            format!("{}/attributes/{}", node.pointer, escape(key)),
+                        ),
+                    };
+                    let field = e.attributes.get("name").map(|w| w.value.as_str());
+                    if let Some((message, fix)) =
+                        self.judge(prop.kind, &written.value, &module, model, field)
+                    {
+                        self.findings.push(
+                            Finding::error(code::VIEW_REFERENCE, &module, pointer, message)
+                                .fix(fix),
+                        );
+                    }
+                }
+                if component.scope == ChildScope::FieldTarget {
+                    inner = e
+                        .attributes
+                        .get("name")
+                        .and_then(|w| self.reg.get(model)?.field(&w.value))
+                        .and_then(|f| match f.kind {
+                            FieldKind::Children { .. } | FieldKind::RefMany { .. } => f.target,
+                            _ => Some(model),
+                        });
+                }
+            }
+            self.walk(c, inner);
+        }
+    }
+
+    /// Why `value` of a reference prop of `kind`, written by `module`, does not hold.
+    fn judge(
+        &self,
+        kind: PropKind,
+        value: &str,
+        module: &str,
+        model: ModelRef,
+        field: Option<&str>,
+    ) -> Option<(String, String)> {
+        let reg = self.reg;
+        let m = reg.get(model)?;
+        let sees = |owner: &str| reg.sees(module, owner);
+        match kind {
+            PropKind::Field => match m.field(value) {
+                None => Some((
+                    format!("{:?} has no field {value:?}", m.id),
+                    format!(
+                        "use a field of {} {module} sees: {}",
+                        m.id,
+                        visible_fields(reg, m, module)
+                    ),
+                )),
+                Some(f) if !sees(&f.origin.module) => Some((
+                    format!(
+                        "{value:?} is a field of {:?}, which {module} does not see",
+                        f.origin.module
+                    ),
+                    format!(
+                        "add {:?} to {module}'s depends, or use a field it sees",
+                        f.origin.module
+                    ),
+                )),
+                Some(_) => None,
+            },
+            PropKind::Widget => {
+                let Some(w) = self.components.widget(value) else {
+                    let names: Vec<&str> = self
+                        .components
+                        .widgets()
+                        .iter()
+                        .map(|w| w.name.as_str())
+                        .collect();
+                    return Some((
+                        format!("no widget {value:?}"),
+                        format!("use one of: {}", names.join(", ")),
+                    ));
+                };
+                let f = m.field(field?)?;
+                (!w.fits(&f.kind)).then(|| {
+                    (
+                        format!(
+                            "the widget {value:?} does not show a {} field",
+                            crate::view_components::kind_name(&f.kind)
+                        ),
+                        format!(
+                            "use one of: {}",
+                            self.components.widgets_for(&f.kind).join(", ")
+                        ),
+                    )
+                })
+            }
+            PropKind::Action => match m.actions.iter().find(|a| a.name == value) {
+                None => Some((
+                    format!("{:?} has no action {value:?}", m.id),
+                    format!(
+                        "use one of: {}",
+                        super::names::list(
+                            m.actions
+                                .iter()
+                                .filter(|a| sees(&a.origin.module))
+                                .map(|a| a.name.as_str())
+                        )
+                    ),
+                )),
+                Some(a) if !sees(&a.origin.module) => Some((
+                    format!(
+                        "the action {value:?} is {:?}'s, which {module} does not see",
+                        a.origin.module
+                    ),
+                    format!("add {:?} to {module}'s depends", a.origin.module),
+                )),
+                Some(_) => None,
+            },
+            PropKind::Roles => {
+                let mut any = false;
+                for id in value.split_whitespace() {
+                    any = true;
+                    match reg.role(id).and_then(|r| reg.role_at(r)) {
+                        None => {
+                            return Some((
+                                format!("no role {id:?}"),
+                                "name roles by <module>:<name>, separated by spaces".to_owned(),
+                            ));
+                        }
+                        Some(r) if !sees(&r.origin.module) => {
+                            return Some((
+                                format!(
+                                    "the role {id:?} is {:?}'s, which {module} does not see",
+                                    r.origin.module
+                                ),
+                                format!("add {:?} to {module}'s depends", r.origin.module),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                (!any).then(|| {
+                    (
+                        "roles names no role".to_owned(),
+                        "name roles by <module>:<name>, separated by spaces".to_owned(),
+                    )
+                })
+            }
+            PropKind::View => match reg.view(value) {
+                None => Some((
+                    format!("no view {value:?}"),
+                    "name a written view by <module>:<name>".to_owned(),
+                )),
+                Some(v) if !sees(&v.origin.module) => Some((
+                    format!(
+                        "the view {value:?} is {:?}'s, which {module} does not see",
+                        v.origin.module
+                    ),
+                    format!("add {:?} to {module}'s depends", v.origin.module),
+                )),
+                Some(_) => None,
+            },
+            PropKind::Text | PropKind::Flag | PropKind::Url => None,
+        }
+    }
+}
+
+fn visible_fields(reg: &Registry, m: &Model, module: &str) -> String {
+    super::names::list(
+        m.fields()
+            .iter()
+            .filter(|f| reg.sees(module, &f.origin.module))
+            .map(|f| f.name.as_str()),
+    )
+}
+
+/// A `ZN-E535` finding; always `false`, for "the patch is not clean".
+fn refuse(
+    findings: &mut Vec<Finding>,
+    module: &str,
+    at: String,
+    message: String,
+    fix: &str,
+) -> bool {
+    findings.push(Finding::error(code::VIEW_PATCH, module, at, message).fix(fix));
+    false
+}
