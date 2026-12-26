@@ -702,6 +702,7 @@ async fn run(
     state.set_audit_body(config.audit.body);
     state.set_writes(writes::Writes::new(config.writes));
     state.set_cascade_inline(config.cascade_inline);
+    state.set_recompute_page(config.recompute_page);
     state.set_in_flight(
         inflight::InFlight::new(config.listeners.in_flight()).map_err(|e| {
             StartError::Config(config::ConfigError {

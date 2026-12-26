@@ -38,6 +38,10 @@ pub const REACH_PAGE: u32 = 10_000;
 /// milliseconds can unsettle it, and a pause would hold those locks longer for nothing.
 pub const WALK_TRIES: u32 = 3;
 
+/// `ZN_RECOMPUTE_PAGE`'s default: the due ids one settle page recomputes or checks
+/// (docs/decisions.md 2.2 "Settle pages").
+pub const RECOMPUTE_PAGE: u32 = 1_000;
+
 /// What happened to some rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
@@ -75,6 +79,12 @@ pub struct Effects<'a> {
     /// Whether a recompute's write refuses a computed reference newly pointing at a record a delete
     /// job is deleting ([`Effects::frozen_refs`]).
     frozen_refs: bool,
+    /// Due ids per settle page ([`Effects::recompute_page`]).
+    page: u32,
+    /// Which lane a settle page's halving counts under ([`Effects::halving`]).
+    halving: Halving,
+    /// Settle pages this write tried again at half their ids ([`Effects::halvings`]).
+    halvings: u64,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -187,6 +197,9 @@ impl<'a> Effects<'a> {
             dues: Dues::default(),
             reach_page: REACH_PAGE,
             frozen_refs: false,
+            page: RECOMPUTE_PAGE,
+            halving: Halving::Request,
+            halvings: 0,
         }
     }
 
@@ -414,7 +427,7 @@ impl<'a> Effects<'a> {
     }
 
     /// The ids among `ids` of rows of `model` that exist.
-    async fn existing(&self, model: &Model, ids: &BTreeSet<i64>) -> Result<Vec<i64>, LogicFault> {
+    async fn existing(&self, model: &Model, ids: &[i64]) -> Result<Vec<i64>, LogicFault> {
         let id = ident("id")?;
         let rows = self
             .tx
@@ -427,7 +440,7 @@ impl<'a> Effects<'a> {
                 columns: vec![col(&id)?],
                 filter: Cond::In {
                     col: col(&id)?,
-                    values: ints(ids),
+                    values: ids.iter().map(|&i| Value::Int(i)).collect(),
                     negated: false,
                 },
                 order: vec![],
@@ -440,7 +453,10 @@ impl<'a> Effects<'a> {
     }
 
     /// Runs every due recompute until nothing changes, then every due logic constraint; returns the
-    /// rows that break one.
+    /// rows that break one. Each group's due ids go in pages of [`Effects::recompute_page`] ids, every
+    /// page of a group before the next group; a page over a size limit is tried again at half its
+    /// ids ([`Effects::halving`]), so no number of due rows is refused for its size alone
+    /// (docs/decisions.md 2.2 "Settle pages").
     ///
     /// # Errors
     /// A logic failure (frames mapped), a returned value that does not fit its field
@@ -473,30 +489,72 @@ impl<'a> Effects<'a> {
                 let Some(group) = self.plan.computes(m).get(g) else {
                     continue;
                 };
-                let ids = self.existing(model, &ids).await?;
-                let changed = self.recompute(model, group, &ids).await?;
-                let fields = group.fields.iter().cloned().collect();
-                self.note(m, &changed, &Change::Fields(fields)).await?;
+                let ids: Vec<i64> = ids.into_iter().collect();
+                let mut pages = Pager::new(&ids, self.page);
+                while let Some(page) = pages.next() {
+                    let live = self.existing(model, page).await?;
+                    match self.recompute(model, group, &live).await {
+                        Ok(changed) => {
+                            pages.done();
+                            let fields = group.fields.iter().cloned().collect();
+                            self.note(m, &changed, &Change::Fields(fields)).await?;
+                        }
+                        Err(fault) => self.halve(&mut pages, live.len(), fault)?,
+                    }
+                }
             }
         }
         let mut broken = Vec::new();
         for ((m, c), ids) in std::mem::take(&mut self.dues.constraints) {
             let model = model_of(self.registry, m)?;
-            let ids = self.existing(model, &ids).await?;
-            broken.extend(self.check(model, c, &ids).await?);
+            let ids: Vec<i64> = ids.into_iter().collect();
+            let mut pages = Pager::new(&ids, self.page);
+            while let Some(page) = pages.next() {
+                let live = self.existing(model, page).await?;
+                match self.check(model, c, &live).await {
+                    Ok(found) => {
+                        pages.done();
+                        broken.extend(found);
+                    }
+                    Err(fault) => {
+                        self.halve(&mut pages, live.len(), PageFault::Unwritten(fault))?;
+                    }
+                }
+            }
         }
         Ok(broken)
     }
 
-    /// Recomputes `group` for `ids` and writes the values that changed; returns those rows.
+    /// Recomputes `group` for `ids` and writes the values that changed; returns those rows. A
+    /// fault names whether it came before the page's `UPDATE` or after it ([`PageFault`]).
     async fn recompute(
         &self,
         model: &Model,
         group: &Group,
         ids: &[i64],
-    ) -> Result<Vec<i64>, LogicFault> {
-        if ids.is_empty() {
+    ) -> Result<Vec<i64>, PageFault> {
+        let (columns, rows, current) = self
+            .computed(model, group, ids)
+            .await
+            .map_err(PageFault::Unwritten)?;
+        if rows.is_empty() {
             return Ok(Vec::new());
+        }
+        self.write(model, columns, rows, &current)
+            .await
+            .map_err(PageFault::Written)
+    }
+
+    /// The values `group` computes for `ids` that differ from the stored ones: the group's
+    /// columns, those rows with their new values, and the stored values. Writes nothing.
+    async fn computed(
+        &self,
+        model: &Model,
+        group: &Group,
+        ids: &[i64],
+    ) -> Result<Computed, LogicFault> {
+        if ids.is_empty() {
+            return Ok((Vec::new(), Vec::new(), HashMap::new()));
         }
         let tree = Tree::of(group.depends.iter().map(String::as_str));
         let batch = self.loader().load(model, ids, &tree, false).await?;
@@ -541,11 +599,20 @@ impl<'a> Effects<'a> {
                 rows.push((id, next));
             }
         }
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
+        Ok((columns, rows, current))
+    }
+
+    /// Writes `rows` (values in `columns` order) over their stored values `current`; returns the
+    /// rows written.
+    async fn write(
+        &self,
+        model: &Model,
+        columns: Vec<Ident>,
+        rows: Vec<(i64, Vec<Option<Value>>)>,
+        current: &HashMap<i64, Vec<Option<Value>>>,
+    ) -> Result<Vec<i64>, LogicFault> {
         let changed: Vec<i64> = rows.iter().map(|r| r.0).collect();
-        let (filter, targets) = self.free_refs(model, &columns, &rows, &current)?;
+        let (filter, targets) = self.free_refs(model, &columns, &rows, current)?;
         let written = self
             .tx
             .update(&Update {
@@ -976,6 +1043,155 @@ fn new_targets(
     ids.into_iter().collect()
 }
 
+// ── Settle pages | docs/decisions.md 2.2 "Settle pages" ──
+
+/// Where a write runs, which its settle halvings count under (rule 20): the server reports the
+/// request and job lanes (`zn_settle_halvings_total`), the install its own report. Which faults
+/// halve does not depend on the lane ([`halves`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Halving {
+    /// A request (the default).
+    #[default]
+    Request,
+    /// A job's write (a schedule's page).
+    Job,
+    /// The install's shipped load.
+    Install,
+}
+
+/// A settle page's fault, by whether the page's `UPDATE` had run.
+#[derive(Debug)]
+enum PageFault {
+    /// Before the write (the load, the call, the read of the stored values, or a check, which
+    /// writes nothing): a smaller page may succeed.
+    Unwritten(LogicFault),
+    /// The write or after it: the page's rows may hold their new values, so a smaller page would
+    /// find them unchanged and never mark what depends on them due. Never halved.
+    Written(LogicFault),
+}
+
+/// Whether a settle page that failed with `fault` is tried again at half its ids, `room` telling
+/// whether the deadline of the request or job the write runs within is still ahead (always on
+/// the install, which runs within none). A fault of size always halves: the logic input limit
+/// (`ZN-L612`), the answer memory (`ZN-S335`) and the engine's memory (`ZN-L602`). The call's
+/// deadline (`ZN-L601`, or `ZN-L609` when the caller's own timer at the same instant answers
+/// first) halves only while there is room: a call cut at the request's own deadline leaves none,
+/// so no smaller page could finish either; one cut at the shorter logic deadline
+/// (`ZN_LOGIC_DEADLINE_MS`) inside a longer request does. Nothing else halves, and nothing after
+/// a page's write.
+fn halves(fault: &PageFault, room: bool) -> bool {
+    let PageFault::Unwritten(fault) = fault else {
+        return false;
+    };
+    match fault {
+        LogicFault::Budget { .. }
+        | LogicFault::Db {
+            error: zn_sql::DbError::AnswerMemory { .. },
+            ..
+        } => true,
+        LogicFault::Logic { error, .. } => match error.code {
+            LogicCode::InputBudget | LogicCode::Memory => true,
+            LogicCode::Timeout | LogicCode::Expired => room,
+            _ => false,
+        },
+        LogicFault::Db { .. } | LogicFault::Value { .. } | LogicFault::Deleting { .. } => false,
+    }
+}
+
+impl PageFault {
+    fn into_fault(self) -> LogicFault {
+        match self {
+            Self::Unwritten(f) | Self::Written(f) => f,
+        }
+    }
+}
+
+/// A group's computed page before its write: the columns, the rows whose values changed (values
+/// in column order) and the stored values of the page.
+type Computed = (
+    Vec<Ident>,
+    Vec<(i64, Vec<Option<Value>>)>,
+    HashMap<i64, Vec<Option<Value>>>,
+);
+
+/// The pages of one group's due ids (sorted): `size` ids at a time, smaller once a page is halved,
+/// and kept that small for the rest of the group.
+struct Pager<'i> {
+    ids: &'i [i64],
+    start: usize,
+    size: usize,
+}
+
+impl<'i> Pager<'i> {
+    fn new(ids: &'i [i64], size: u32) -> Self {
+        Self {
+            ids,
+            start: 0,
+            size: usize::try_from(size.max(1)).unwrap_or(usize::MAX),
+        }
+    }
+
+    /// The page to run now, `None` once every id ran.
+    fn next(&self) -> Option<&'i [i64]> {
+        let ids = self.ids;
+        let rest = ids.get(self.start..).filter(|r| !r.is_empty())?;
+        rest.get(..self.size.min(rest.len()))
+    }
+
+    /// The page from [`Pager::next`] ran: the next one starts after it.
+    fn done(&mut self) {
+        let ran = self.size.min(self.ids.len().saturating_sub(self.start));
+        self.start += ran;
+    }
+
+    /// Halves the pages after a page whose `live` ids (those that still exist) failed: `false`
+    /// when it held one live row or none, which no smaller page can help.
+    fn halve(&mut self, live: usize) -> bool {
+        if live <= 1 {
+            return false;
+        }
+        let ran = self.size.min(self.ids.len().saturating_sub(self.start));
+        self.size = (ran / 2).max(1);
+        true
+    }
+}
+
+impl Effects<'_> {
+    /// Sets the due ids one settle page recomputes or checks (`ZN_RECOMPUTE_PAGE`, at least 1).
+    pub fn recompute_page(&mut self, rows: u32) {
+        self.page = rows.max(1);
+    }
+
+    /// Sets the lane this write's settle halvings count under: where it runs.
+    pub fn halving(&mut self, lane: Halving) {
+        self.halving = lane;
+    }
+
+    /// The settle pages this write tried again at half their ids so far (the install reports them
+    /// per tenant, a job on its line).
+    #[must_use]
+    pub fn halvings(&self) -> u64 {
+        self.halvings
+    }
+
+    /// After a settle page failed with `fault`: `Ok` when the page is tried again at half its ids
+    /// (counted, rule 20), else the fault. Only a fault before the page's `UPDATE` halves
+    /// ([`halves`]), so nothing written is ever tried again.
+    fn halve(
+        &mut self,
+        pages: &mut Pager<'_>,
+        live: usize,
+        fault: PageFault,
+    ) -> Result<(), LogicFault> {
+        if halves(&fault, crate::runtime::deadline_ahead()) && pages.halve(live) {
+            self.runtime.halved(self.halving);
+            self.halvings += 1;
+            return Ok(());
+        }
+        Err(fault.into_fault())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1263,5 +1479,115 @@ mod tests {
         // A column holding no ids, and one past the row, give none.
         assert_eq!(new_targets(&rows, &current, 1), Vec::<i64>::new());
         assert_eq!(new_targets(&rows, &current, 2), Vec::<i64>::new());
+    }
+
+    /// The pages of a group: `size` ids at a time in order, the last one shorter, and smaller for
+    /// the rest of the group once one is halved.
+    #[test]
+    fn a_group_runs_in_pages_and_halves_down_to_one_row() {
+        let ids: Vec<i64> = (1..=25).collect();
+        let mut pages = Pager::new(&ids, 10);
+        let mut ran = Vec::new();
+        while let Some(page) = pages.next() {
+            ran.push(page.to_vec());
+            pages.done();
+        }
+        assert_eq!(
+            ran.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![10, 10, 5]
+        );
+        assert_eq!(ran.concat(), ids);
+        // A page of 10 halves to 5, then to 2, then to 1, and a page of one live row cannot.
+        let mut pages = Pager::new(&ids, 10);
+        assert!(pages.halve(10));
+        assert_eq!(pages.next().map(<[i64]>::len), Some(5));
+        assert!(pages.halve(5));
+        assert_eq!(pages.next(), Some(&ids[..2]));
+        assert!(pages.halve(2));
+        assert_eq!(pages.next(), Some(&ids[..1]));
+        assert!(!pages.halve(1));
+        assert!(!pages.halve(0));
+        pages.done();
+        // The rest of the group stays at the halved size.
+        assert_eq!(pages.next(), Some(&ids[1..2]));
+        // A page whose ids are mostly gone halves on what it held, not what lived.
+        let mut pages = Pager::new(&ids, 10);
+        pages.done();
+        pages.done();
+        assert_eq!(pages.next().map(<[i64]>::len), Some(5));
+        assert!(pages.halve(3));
+        assert_eq!(pages.next(), Some(&ids[20..22]));
+        // Nothing due, and a size of 0 read as 1.
+        assert_eq!(Pager::new(&[], 10).next(), None);
+        assert_eq!(Pager::new(&ids, 0).next(), Some(&ids[..1]));
+    }
+
+    /// Faults of size halve; the deadline only while the request's or job's own is ahead; nothing
+    /// else halves, and no fault after a page's write (else the rows it wrote would read unchanged
+    /// on the retry and what depends on them would never be due).
+    #[test]
+    fn which_faults_halve() {
+        let logic = |code| LogicFault::Logic {
+            module: "m".into(),
+            function: "f".into(),
+            error: LogicError::new(code, "x"),
+        };
+        let budget = || LogicFault::Budget {
+            model: "m".into(),
+            limit: 1,
+            read: 2,
+        };
+        let memory = || LogicFault::Db {
+            step: "s".into(),
+            error: zn_sql::DbError::AnswerMemory {
+                tenant_share: false,
+                waited_ms: 0,
+            },
+        };
+        for room in [true, false] {
+            for size in [
+                budget(),
+                memory(),
+                logic(LogicCode::InputBudget),
+                logic(LogicCode::Memory),
+            ] {
+                let shown = size.to_string();
+                assert!(halves(&PageFault::Unwritten(size), room), "{shown}");
+            }
+            for deadline in [LogicCode::Timeout, LogicCode::Expired] {
+                assert_eq!(
+                    halves(&PageFault::Unwritten(logic(deadline)), room),
+                    room,
+                    "{deadline:?}"
+                );
+            }
+            for other in [
+                logic(LogicCode::Error),
+                logic(LogicCode::Contract),
+                LogicFault::Db {
+                    step: "s".into(),
+                    error: zn_sql::DbError::Decode("x".into()),
+                },
+                LogicFault::Value {
+                    model: "m".into(),
+                    field: "f".into(),
+                    message: "x".into(),
+                },
+            ] {
+                let shown = other.to_string();
+                assert!(!halves(&PageFault::Unwritten(other), room), "{shown}");
+            }
+            // After the write (the read behind a short write answering `ZN-S335`, say): never.
+            for after in [
+                memory(),
+                budget(),
+                logic(LogicCode::Timeout),
+                logic(LogicCode::Memory),
+            ] {
+                let shown = after.to_string();
+                assert!(!halves(&PageFault::Written(after), room), "{shown}");
+            }
+        }
+        assert_eq!(Halving::default(), Halving::Request);
     }
 }

@@ -592,6 +592,7 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
         // Every answer written within what zn-sql counted for it.
         assert!(text.contains("zn_answer_undercounted_total 0"), "{text}");
         write_runs_scraped(&text);
+        settle_scraped(&text);
         audit_writes_scraped(&text);
         // Module logic: its series exactly when a module has logic.
         assert_eq!(
@@ -1024,4 +1025,17 @@ fn audit_writes_scraped(text: &str) {
             "{kind}: {text}"
         );
     }
+}
+
+/// The settle pages halved, by lane, whether or not a module has logic (decisions 2.2 "Settle
+/// pages"): none yet. The install's are in its own report, never a server series.
+fn settle_scraped(text: &str) {
+    for lane in ["request", "job"] {
+        let series = format!("zn_settle_halvings_total{{lane=\"{lane}\"}} 0");
+        assert!(text.contains(&series), "{series}: {text}");
+    }
+    assert!(
+        !text.contains("zn_settle_halvings_total{lane=\"install\"}"),
+        "{text}"
+    );
 }

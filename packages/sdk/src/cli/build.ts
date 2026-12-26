@@ -159,19 +159,31 @@ function renameKeys(spec: string): [string, string] {
 
 /**
  * The CLI; `bounds` is for tests: another parser script for the check of the module files (`shadow.ts`),
- * and the environment the settings are read from (`settings.ts`).
+ * the environment the settings are read from (`settings.ts`), and the writers of its standard output and
+ * error. A test captures through `out` and `err`, never by replacing `process.stdout.write`: under
+ * `node --test` the test file reports to the runner over its stdout, and a replaced writer swallows those
+ * reports (#756).
  */
-export async function main(argv: readonly string[], bounds: { readonly parser?: string; readonly env?: Env } = {}): Promise<number> {
+export async function main(
+  argv: readonly string[],
+  bounds: { readonly parser?: string; readonly env?: Env; readonly out?: (text: string) => void; readonly err?: (text: string) => void } = {},
+): Promise<number> {
+  const stdout = bounds.out ?? ((text: string): void => {
+    process.stdout.write(text);
+  });
+  const stderr = bounds.err ?? ((text: string): void => {
+    process.stderr.write(text);
+  });
   try {
     const args = parseArgs(argv);
     if (args === undefined) {
-      process.stdout.write(HELP);
+      stdout(HELP);
       return 0;
     }
     // Each module is reported as soon as it is written, so a later failure still shows what was.
     const report = (result: BuildResult): void => {
-      for (const note of result.notes) process.stdout.write(`${note}\n`);
-      for (const warning of result.warnings) process.stderr.write(`zn-build: ${warningText(warning)}\n`);
+      for (const note of result.notes) stdout(`${note}\n`);
+      for (const warning of result.warnings) stderr(`zn-build: ${warningText(warning)}\n`);
       const shown = (path: string): string => relative(process.cwd(), path);
       const written = [
         result.manifestPath,
@@ -179,10 +191,10 @@ export async function main(argv: readonly string[], bounds: { readonly parser?: 
         ...(result.generatorsPath === undefined ? [] : [result.generatorsPath]),
         ...(result.lockChanged ? [result.lockPath] : []),
       ];
-      process.stdout.write(`${result.reused ? "unchanged" : "wrote"} ${written.map(shown).join(", ")}\n`);
+      stdout(`${result.reused ? "unchanged" : "wrote"} ${written.map(shown).join(", ")}\n`);
     };
     const warn = (warning: BuildWarning): void => {
-      process.stderr.write(`zn-build: ${warningText(warning)}\n`);
+      stderr(`zn-build: ${warningText(warning)}\n`);
     };
     const env = bounds.env ?? process.env;
     const cache = cacheFolder(env);
@@ -211,7 +223,7 @@ export async function main(argv: readonly string[], bounds: { readonly parser?: 
     });
     return 0;
   } catch (error) {
-    process.stderr.write(`zn-build: ${error instanceof Error ? error.message : String(error)}\n`);
+    stderr(`zn-build: ${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
 }

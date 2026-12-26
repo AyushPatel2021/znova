@@ -238,6 +238,7 @@ impl<'a> Writer<'a> {
             params.clone(),
         );
         effects.reach_page(state.cascade_inline());
+        effects.recompute_page(state.recompute_page());
         effects.frozen_refs();
         Self {
             state,
@@ -2297,6 +2298,22 @@ fn every_target_checked(checks: usize, targets: &Cond) -> Result<(), ApiError> {
         ));
     }
     Ok(())
+}
+
+// ── Settle pages (docs/decisions.md 2.2 "Settle pages") ──
+
+impl Writer<'_> {
+    /// Marks this write as a job's: its settle halvings count under the job lane
+    /// (`zn_settle_halvings_total{lane="job"}`).
+    pub fn in_job(&mut self) {
+        self.effects.halving(zn_logic::Halving::Job);
+    }
+
+    /// The settle pages this write tried again at half their ids so far.
+    #[must_use]
+    pub fn halvings(&self) -> u64 {
+        self.effects.halvings()
+    }
 }
 
 #[cfg(test)]

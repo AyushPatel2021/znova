@@ -112,6 +112,9 @@ pub struct Loaded {
     pub skipped: u64,
     /// Keys that left the files (their records stay).
     pub retired: u64,
+    /// Settle pages of the load's computes and constraints tried again at half their ids
+    /// (docs/decisions.md 2.2 "Settle pages"): many mean `ZN_INSTALL_PAGE_ROWS` is too large.
+    pub halvings: u64,
 }
 
 impl Loaded {
@@ -121,6 +124,7 @@ impl Loaded {
         self.kept += other.kept;
         self.skipped += other.skipped;
         self.retired += other.retired;
+        self.halvings += other.halvings;
     }
 }
 

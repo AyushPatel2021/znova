@@ -21,7 +21,7 @@
 //! refused at once (`logic.late`, `ZN-L611`) (audit 2.3). A request's calls so share its budget.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -108,6 +108,8 @@ pub struct Runtime {
     /// `None` only for [`Runtime::empty`], which has no bundles either.
     pool: Option<Pool<QuickJs>>,
     bundles: HashMap<String, Bundle>,
+    /// Settle pages tried again at half their ids, by lane ([`Runtime::settle_stats`]).
+    halvings: Halvings,
 }
 
 fn fault(module: &str, function: &str, error: LogicError) -> LogicFault {
@@ -168,6 +170,7 @@ impl Runtime {
         Ok(Self {
             pool: Some(pool),
             bundles: compiled,
+            halvings: Halvings::default(),
         })
     }
 
@@ -178,6 +181,7 @@ impl Runtime {
         Self {
             pool: None,
             bundles: HashMap::new(),
+            halvings: Halvings::default(),
         }
     }
 
@@ -364,6 +368,20 @@ pub async fn within<F: Future>(deadline: Instant, work: F) -> F::Output {
     REQUEST_DEADLINE.scope(deadline, work).await
 }
 
+/// Whether the deadline of the request or job the running task serves ([`within`]) is still
+/// ahead; `true` outside any (the install). A settle page cut at a call's deadline halves only
+/// then (docs/decisions.md 2.2 "Settle pages").
+pub(crate) fn deadline_ahead() -> bool {
+    deadline_ahead_at(Instant::now())
+}
+
+/// [`deadline_ahead`] at `now`.
+fn deadline_ahead_at(now: Instant) -> bool {
+    REQUEST_DEADLINE
+        .try_with(|request| now < *request)
+        .unwrap_or(true)
+}
+
 /// The deadline of a call submitted now: `own` from now, or the request's deadline if earlier.
 fn deadline_for(own: Duration) -> Instant {
     let own = Instant::now() + own;
@@ -473,6 +491,48 @@ impl Runtime {
         self.pool
             .as_ref()
             .map_or(Duration::ZERO, |p| p.config().load_backoff)
+    }
+}
+
+// ── Settle halvings | docs/decisions.md 2.2 "Settle pages" ──
+
+/// Settle pages of the server's lanes tried again at half their ids since the process started
+/// (rule 20; the server's metrics listener reads it as `zn_settle_halvings_total`). The install's
+/// halvings are reported by the install itself, per tenant ([`crate::Effects::halvings`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SettleStats {
+    pub request: u64,
+    pub job: u64,
+}
+
+/// The counters behind [`SettleStats`].
+#[derive(Debug, Default)]
+struct Halvings {
+    request: AtomicU64,
+    job: AtomicU64,
+}
+
+impl Runtime {
+    /// Counts one settle page of `lane` tried again at half its ids (the install's are counted by
+    /// its own report, not here).
+    pub(crate) fn halved(&self, lane: crate::effects::Halving) {
+        use crate::effects::Halving;
+        let counter = match lane {
+            Halving::Request => &self.halvings.request,
+            Halving::Job => &self.halvings.job,
+            Halving::Install => return,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Settle pages of the server's lanes tried again at half their ids (rule 20).
+    #[must_use]
+    pub fn settle_stats(&self) -> SettleStats {
+        let read = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        SettleStats {
+            request: read(&self.halvings.request),
+            job: read(&self.halvings.job),
+        }
     }
 }
 
@@ -917,5 +977,32 @@ mod tests {
         reply.taken(at);
         reply.taken(now);
         assert_eq!(taken.get(), Some(&at), "the first take is kept");
+    }
+
+    /// Each server lane's halvings are counted apart, from zero; the install's are not counted here.
+    #[test]
+    fn settle_halvings_count_by_lane() {
+        use crate::effects::Halving;
+        let r = Runtime::empty();
+        assert_eq!(r.settle_stats(), SettleStats::default());
+        r.halved(Halving::Request);
+        r.halved(Halving::Job);
+        r.halved(Halving::Job);
+        r.halved(Halving::Install);
+        assert_eq!(r.settle_stats(), SettleStats { request: 1, job: 2 });
+    }
+
+    /// The deadline is ahead outside any request, and inside one until it passes.
+    #[tokio::test]
+    async fn the_deadline_is_ahead_until_it_passes() {
+        let now = Instant::now();
+        assert!(deadline_ahead_at(now), "outside a request");
+        let until = now + Duration::from_secs(60);
+        within(until, async {
+            assert!(deadline_ahead_at(now));
+            assert!(!deadline_ahead_at(until), "spent at the deadline");
+            assert!(!deadline_ahead_at(until + Duration::from_millis(1)));
+        })
+        .await;
     }
 }
