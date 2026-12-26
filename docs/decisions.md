@@ -6958,7 +6958,7 @@ by part 10. Nothing here is built.
   model, label, default grouping and kind keys (11.2). It does not write the template tree (the root's children) yet:
   that comes with the views pipeline and its readers (the tree checks of 4 "Views": fields, widgets, actions and
   patch targets; patches; the client compile and the open item "Compiled client per module set"), as one more
-  optional key, `template`, under 11.3's rule for new keys. Also not in VK1: a view's default order and filter
+  optional key, `template`, under 11.3's rule for new keys (written since 4.4 PR 3). Also not in VK1: a view's default order and filter
   (#642), part 10's `mode`, `zoom`, `type` and measures (#627 build step 1, `ZN-E515`, `ZN-E516`), the
   declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
   5) and the part kinds (4.1 steps 2 and 3). Reason: one manifest change now for every root key already decided,
@@ -7776,7 +7776,7 @@ sides of its edge, by the build and by the check.
 |---|---|---|---|---|
 | `MAX_VIEW_NODES`, `MAX_VIEW_DEPTH` | 10,000, 32 (VK1) | one view file's tree; one patch file's tree with its ops and content | `ZN-E519` (view), `ZN-E535` (patch) | as VK1 |
 | `MAX_VIEW_ATTR_BYTES` | 4,096 | one attribute value or directive expression, in bytes | `ZN-E519` / `ZN-E535` | a longer expression belongs in the view's script |
-| `MAX_VIEW_ATTRS` | 64 | attributes and directives of one element, a `set` op included | `ZN-E519` / `ZN-E535` | above any component's props |
+| `MAX_VIEW_ATTRS` | 64 | attributes and directives of one element; a `set` op's keys (attributes, directives and `unset` keys, its target apart) | `ZN-E519` / `ZN-E535` | above any component's props |
 | `MAX_VIEW_ID_BYTES` | 63 | an explicit id, `[a-z][a-z0-9_]*` | `ZN-E533` | the name grammar of 4 "Names"; no `@`, `:` or `>`, which targets use |
 | `MAX_TARGET_STEPS` | 8 | steps of one target path | `ZN-E535` | deeper than any nesting a target needs to assert |
 | `MAX_VIEW_PATCHES` | 512 | patch files of one module, counted apart from `MAX_VIEWS` | `ZN-E535` | the reason of `MAX_VIEWS`: walked at every load |
@@ -8107,7 +8107,7 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    code and line; each bound at its edge; each refused element, attribute, modifier and URL form beside accepted
    ones; text and interpolations kept; the tree equal to the template compiled alone; sorted output, and a module
    without templates or patches byte-identical; `--frozen` over the examples.
-   As built (lead under autopilot, 2026-12-27, each choice where part 5 left a gap, so the build and `zn check` read
+   As built (lead under autopilot, 2026-12-26, each choice where part 5 left a gap, so the build and `zn check` read
    alike):
    - `key` is a global attribute, static or bound; an explicit `id` is static only (`:id` is `ZN-E533`), since a
      patch target must be known at build.
@@ -8126,6 +8126,12 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    - A name grammar refuses a name over `MAX_VIEW_ATTR_BYTES` before its pattern runs, as zn-engine's
      `MAX_MATCH_BYTES` (`grammars.json` holds a 4,097-byte name). The policy is read once from `view-policy.json`
      (`view-policy.ts`); `refused_attributes` is compared without case.
+   - An attribute's refusal names its element's line, since the manifest keeps no line per attribute (a directive
+     keeps its own), so the build and `zn check` name the same line; a second element with an explicit id is blamed
+     at its line.
+   - An op's own values (`<patch view>`, `target`, `to`, `place`, `index`, `unset`) are bounded by
+     `MAX_VIEW_ATTR_BYTES` before any grammar reads them (`ZN-E535`). A `set` counts its keys as the manifest holds
+     them, as `zn check` does: attributes, directives and `unset` keys, the target apart, at most `MAX_VIEW_ATTRS`.
 
 Frontend phase, with the design that settles "Compiled client per module set": JSON patch files
 (`views/<name>.patch.json`, which 4 "Views" also accepts); the script and style join (a reader, then a writer); the

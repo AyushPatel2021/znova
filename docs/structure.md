@@ -636,11 +636,10 @@ modules/<name>/
                             else in views/ (ZN-E519); <name> snake_case of at most 63 bytes (70 for a
                             generated view's name, <entity>_list/_form/_search); at most 512 views.
                             zn-build reads each with Vue's template parser and writes its root
-                            declaration into the manifest's `views` (VK1; the tree with the views
-                            pipeline)
+                            declaration and its tree into the manifest's `views` (VK1; decisions 4.4)
     <name>.vue              or a patch: <patch view="<module>:<view>"> with add/swap/remove/set/move/
-                            wrap on element ids (decisions 4 "Views"; with the views pipeline, ZN-M053
-                            until then)
+                            wrap on element ids, written into the manifest's `view_patches` (decisions
+                            4.4 part 6; refusals ZN-E535); at most 512 patches, one per view
   menus.ts                  navigation entries; also feed the command registry
   sequences.ts  schedules.ts  hooks.ts                    only when used; a schedule names an
                                                           exported function of a model or lib file

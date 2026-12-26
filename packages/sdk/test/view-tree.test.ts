@@ -136,11 +136,12 @@ test("the same-name shorthand, alone or long, gives the same tree as the explici
   }
 });
 
-test("the node count with the root is the parse's: a template of MAX_VIEW_NODES - 1 nodes is the edge", async () => {
-  const wide = (n: number): string => `<template><form-view model="crm:lead">${"<b>x</b>".repeat((n - 1) / 2)}</form-view></template>`;
-  const tree = await template(wide(MAX_VIEW_NODES - 1));
+test("the node count with the root is the parse's: a template of MAX_VIEW_NODES nodes passes and one more is refused", async () => {
+  // `n` nodes with the root: pairs of an element and its text, and one bare element when the rest is odd.
+  const wide = (n: number): string => `<template><form-view model="crm:lead">${"<b>x</b>".repeat(Math.floor((n - 1) / 2))}${(n - 1) % 2 === 1 ? "<i />" : ""}</form-view></template>`;
+  const tree = await template(wide(MAX_VIEW_NODES));
   const count = (nodes: readonly ViewNodeJson[]): number => nodes.reduce((sum, n) => sum + 1 + ("children" in n && n.children !== undefined ? count(n.children) : 0), 0);
-  assert.equal(count(tree ?? []) + 1, MAX_VIEW_NODES - 1, "text nodes count, and the root makes one more");
+  assert.equal(count(tree ?? []) + 1, MAX_VIEW_NODES, "text nodes count, and the root makes one more");
   assert.match(await refusal(wide(MAX_VIEW_NODES + 1)), /^ZN-E519: views\/lead_form\.vue:1: the template holds more than 10000 nodes/);
 });
 
