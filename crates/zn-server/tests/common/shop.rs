@@ -33,7 +33,12 @@
 //!   id, for a test that adds that stored computed reference (`tests/cascade.rs`);
 //! - the default functions `hiddenCustomer` (contact 4, which nobody reads) and `missingCustomer`
 //!   (999, no contact), for a test that makes one `sales:order.customer`'s default
-//!   (`tests/cascade.rs`).
+//!   (`tests/cascade.rs`);
+//! - the compute functions `echo` (a line's copy of its order's terms; `slowEcho` spins on more than
+//!   five rows), `seen` (how many lines of a line's order echo its terms) and `balance` (a contact's
+//!   rounded sum of its orders' totals), `jobTerms` (sets order 1's terms) and the constraint
+//!   function `lineFits` (no line breaks it), for the settle page tests that add those fields
+//!   (`tests/common/settle.rs`).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -157,6 +162,34 @@ export function hiddenCustomer(batch, params) {
 }
 export function missingCustomer(batch, params) {
   return __znRecords.defaults(() => 999, "customer", { k: "ref" }, batch, params);
+}
+const __echoS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"terms\":{\"k\":\"text\"}}},\"description\":{\"k\":\"text\"}}");
+export function echo(batch) {
+  return __znRecords.compute((r) => r.order === null ? null : r.order.terms, "echo", { k: "text" }, __echoS, batch);
+}
+export function slowEcho(batch) {
+  if (batch.length > 5) { for (;;) {} }
+  return echo(batch);
+}
+const __seenS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"terms\":{\"k\":\"text\"},\"lines\":{\"k\":\"children\",\"s\":{\"echo\":{\"k\":\"text\"}}}}}}");
+export function seen(batch) {
+  return __znRecords.compute((r) => {
+    if (r.order === null) return null;
+    let n = 0;
+    for (const l of r.order.lines) if (l.echo === r.order.terms) n += 1;
+    return n;
+  }, "seen", { k: "int" }, __seenS, batch);
+}
+const __balanceF = __znRecords.frozenJson("{\"op\":\"round\",\"args\":[{\"op\":\"sum\",\"path\":\"orders\",\"of\":{\"field\":\"total\"}}],\"scale\":2}");
+const __balanceS = __znRecords.frozenJson("[{\"k\":\"decimal\"},{\"orders\":{\"k\":\"children\",\"s\":{\"total\":{\"k\":\"money\"}}}}]");
+export function balance(batch) {
+  return __znRecords.formula(__balanceF, "balance", __balanceS[0], __balanceS[1], batch, __znDecimal);
+}
+export function jobTerms() {
+  return { ops: [{ op: "update", model: "sales:order", id: "1", values: { terms: "By the job" } }] };
+}
+export function lineFits() {
+  return [];
 }
 "#;
 

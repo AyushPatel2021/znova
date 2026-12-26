@@ -112,8 +112,16 @@ ZN_BUILD_SANDBOX_HEAP_MB (default 256, 64 to 4096), ZN_BUILD_RESULT_BYTES (defau
 1048576 to 268435456), ZN_BUILD_CHECK_MS (the parser's time per folder, default 30000, 1000 to
 3600000), ZN_BUILD_CHECK_REQUEST_MS (its wait for each compiler answer, default 10000, 100 to
 3600000), ZN_BUILD_VIEW_MS (Vue's parse of one view file, default 10000, 100 to 3600000),
-ZN_BUILD_VIEW_HEAP_MB (that parse's heap, default 256, 64 to 4096) and ZN_BUILD_CACHE (a value
-out of range is ZN-M122). Exits with zn-build's status.
+ZN_BUILD_VIEW_HEAP_MB (that parse's heap, default 256, 64 to 4096), ZN_BUILD_DATA_ROWS (rows per
+request of the data check's logic constraints, default 10000, 1 to 10000000), ZN_BUILD_DATA_BYTES
+(bytes of values per such request, default 8388608, 1 to 268435456) and ZN_BUILD_CACHE (a value out
+of range is ZN-M122). Exits with zn-build's status.
+
+After the build, zn-build checks the shipped records of each folder (data/*.json, demo/*.json)
+against its manifest without a database: file layout, fields and values, keys and references,
+unique and logic constraints (the logic ones in sandboxes, a module's rows over as many requests as
+they take). Each finding is one \"zn-build: <file>: <problem>\" line on stderr, and any finding
+makes the exit status 1. Install checks the same again (ZN-M088).
 
 zn-build's output passes through: its warnings (ZN-M111, a get compute that is only decimal
 arithmetic and could be a formula that runs in SQL) on stderr; they change neither the manifest
@@ -220,7 +228,7 @@ Prints the release recorded, the steps run and what each tenant's data steps did
 pages: how many, the longest page and compute call, the lock retries, the halvings of a page whose
 compute ran past the logic deadline or memory limit, the second tries of a page of one row, the
 pages over the page budget, the times the rows grew back and the pages cancelled by their statement
-bound), each
+bound, and the settle pages of its shipped data tried again at half their ids), each
 tenant held (its shipped data failed, ZN-M089/ZN-M090, the database refused its computed values,
 ZN-M160, or one row alone ran a compute past that
 deadline or memory limit, ZN-M130) with the install error, and how many tenants were already up to

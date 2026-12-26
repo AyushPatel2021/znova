@@ -228,12 +228,15 @@ detail" (read the matching bullet before changing a gate or when one fails).
   one `pnpm test` runs, and every module lib file, logic file and model file with functions has its test beside it.
   Vue (`vue`, `vue/*`, `@vue/*`) is imported only by the files of `VUE_IMPORT_ALLOWED` (today the view parser's
   wrapper, `packages/sdk/src/view-parse.ts`; decisions 4.2 part 11.1).
+  No `*.test.ts` assigns to a `write`, `_write` or `_writev` member or redefines or mocks `stdout` or `stderr`: it
+  would swallow the test runner's own reports (#756); CI also fails a test file whose JUnit report holds another
+  count of top-level tests than it declares (`tools/test_timings.py --counts`; a `// tests: N` line states it).
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
   `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory
   that does not apply is tolerated only through `audit.ignore` with a reason and a DEPENDENCIES.md line).
 - Modules (CI): every module builds with `zn-build --frozen` and matches its committed `dist/`; `zn check` and
-  `zn test` pass over all of them; shipped data is checked by `modules/data.test.ts`.
+  `zn test` pass over all of them; shipped data is checked by `zn-build`'s data check in the same build.
 - TypeScript (CI, pre-commit): `pnpm lint` (oxlint with type-aware promise rules, warnings fail) and
   `check_repo.py`'s whitespace check (decisions 9).
 - `cargo deny check` (CI): licences, bans, wrappers, feature bans, the build-script allowlist, sources, advisories; CI also runs fmt, clippy with
@@ -296,7 +299,8 @@ pnpm lint                                        TypeScript lint (after a typech
 pnpm typecheck && pnpm test                      SDK type checks (each upgrade fixture version too) and
                                                  tests (TEST_FLAGS: more node --test flags; CI adds a
                                                  JUnit report, and tools/test_timings.py prints each
-                                                 file's time from it, slowest first)
+                                                 file's time from it, slowest first; --counts fails a
+                                                 file reporting other than the tests it declares)
 pnpm build:examples [--frozen]                   rebuild spec/examples manifests
 pnpm build:upgrade [--frozen]                    rebuild the upgrade gate's fixture module
                                                  (spec/upgrade/fixture, builds every version folder)

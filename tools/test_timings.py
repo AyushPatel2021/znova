@@ -11,17 +11,42 @@ run one after another in the file's own process, so it leaves out only the proce
 Limits: the report is Node's own output, read with the standard library's parser; an element without a
 readable `time` or `file` is refused with a message (exit 1), never counted as zero.
 
-`--self-test` checks the sums, the order and the refusals on made-up reports.
+`--counts REPORT` instead compares each tracked `*.test.ts` file's declared tests with the top-level tests the
+report holds for it, and fails (exit 1) on any difference (#756): a test whose report never reached the runner
+(a test that swallowed the file's stdout lost one this way) is caught even when nothing failed. A declared test
+is a literal `test(`, `it(`, `describe(` or `suite(` call (`.only`, `.skip`, `.todo` too) at the top level of the
+file, outside every bracket, read on the text with comments, strings and templates blanked (check_repo's
+`blank_ts`). A file that makes top-level tests in a loop or a helper states the count it expects on a line of
+its own, `// tests: N`, which replaces the literal count (two such lines are refused). A tracked test file
+missing from the report reports none. Blind spots of the literal count: a top-level `function test(...)` helper
+counts its own declaration as a test; `if (cond) test(...)` counts though it may not run; and a test called
+through an aliased import (`import { test as check }`) is not counted. Each shows up as a difference, so such a
+file states its count; a lost report hides only where two of these happen to cancel out, or behind a wrong
+stated count.
+
+`--self-test` checks the sums, the order, the refusals and the count comparison on made-up reports.
 """
 
 from __future__ import annotations
 
 import os
+import re
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check_repo import blank_ts  # noqa: E402  (beside this file, not an installed package)
+
+# A literal test call: the name, not after `.` or another name character (`t.test(` is a subtest).
+# A stated count, for a file that makes top-level tests in a loop or a helper: a line of its own.
+COUNT_LINE = re.compile(r"^// tests: (\d+)$", re.M)
+GAP = "top-level tests, the report holds"
+GAP_HINT = ("(a test's report never reached the runner, or the file makes tests in a loop or a helper: state the "
+            "count on a line `// tests: N`)")
+TEST_CALL = re.compile(r"(?<![\w$.])(?:test|it|describe|suite)\s*(?:\.\s*(?:only|skip|todo)\s*)?\(")
 
 
 def timings(report: str) -> list[tuple[str, float, int]]:
@@ -88,6 +113,28 @@ def self_test() -> None:
             assert message in str(error), (bad, error)
         else:
             raise AssertionError(f"accepted {bad}")
+    # Declared tests: top-level literal calls only, never in a bracket, a comment, a string or a template.
+    source = ('import { test, describe } from "node:test";\n'
+              'test("a", () => { t.test("inner"); test("nested"); });\n'
+              "test.skip('b', () => {});\ndescribe(\"c\", () => { it(\"d\", () => {}); });\n"
+              "for (const x of xs) {\n  test(`e ${x}`, () => {});\n}\n"
+              "// test(\"commented\")\nconst text = `\ntest(\"in a template\")\n`;\nconst s = \"test(1)\";\n"
+              "await test (\"f\", async () => {});\nlatest(1); contest(2); it.todo(\"g\"); runner.test(\"h\");\n")
+    assert declared(source) == 5, declared(source)
+    assert declared(source + "// tests: 9\n") == 9 and declared("  // tests: 9\ntest(1);\n") == 1
+    try:
+        declared("// tests: 1\n// tests: 2\n")
+    except ValueError as error:
+        assert "two `// tests: N` lines" in str(error), error
+    else:
+        raise AssertionError("accepted two count lines")
+    with_files = {"a.test.ts": 3, "b.test.ts": 2, "c.test.ts": 1, "d.test.ts": 0}
+    reported = [(f"{REPO}/a.test.ts", 1.0, 3), (f"{REPO}/b.test.ts", 1.0, 1), (f"{REPO}/c.test.ts", 1.0, 4)]
+    assert count_gaps(reported, with_files) == [f"b.test.ts: declares 2 {GAP} 1 {GAP_HINT}",
+                                                f"c.test.ts: declares 1 {GAP} 4 {GAP_HINT}"], \
+        count_gaps(reported, with_files)
+    assert count_gaps(reported[:2], {"c.test.ts": 1, "a.test.ts": 3}) == [f"c.test.ts: declares 1 {GAP} 0 {GAP_HINT}"], \
+        count_gaps(reported[:2], {"c.test.ts": 1})
     print("test_timings self-test: ok")
 
 
@@ -95,10 +142,12 @@ def main() -> None:
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return
-    if len(sys.argv) != 2:
-        print("usage: tools/test_timings.py REPORT.xml | --self-test", file=sys.stderr)
+    counts = sys.argv[1:2] == ["--counts"]
+    args = sys.argv[2:] if counts else sys.argv[1:]
+    if len(args) != 1:
+        print("usage: tools/test_timings.py [--counts] REPORT.xml | --self-test", file=sys.stderr)
         sys.exit(2)
-    path = sys.argv[1]
+    path = args[0]
     if not os.path.isfile(path):
         print(f"test_timings: no report at {path} (did the tests run?)", file=sys.stderr)
         sys.exit(1)
@@ -107,7 +156,52 @@ def main() -> None:
     except (ValueError, ET.ParseError) as error:
         print(f"test_timings: {path}: {error}", file=sys.stderr)
         sys.exit(1)
+    if counts:
+        listing = subprocess.run(["git", "ls-files", "-z", "--", "*.test.ts"], cwd=REPO, capture_output=True,
+                                 text=True, check=False)
+        listed = [f for f in listing.stdout.split("\0") if f]
+        if listing.returncode != 0 or not listed:
+            print(f"test_timings: cannot list test files ({listing.stderr.strip() or 'none tracked'})", file=sys.stderr)
+            sys.exit(1)
+        try:
+            gaps = count_gaps(rows, {f: declared((REPO / f).read_text(encoding="utf-8")) for f in listed})
+        except (OSError, ValueError) as error:
+            print(f"test_timings: {error}", file=sys.stderr)
+            sys.exit(1)
+        for gap in gaps:
+            print(f"test_timings: {gap}", file=sys.stderr)
+        if gaps:
+            sys.exit(1)
+        print(f"every one of the {len(listed)} test files reports exactly the tests it declares")
+        return
     print(render(rows))
+
+
+def declared(text: str) -> int:
+    """The count `text` (a test file) states on a `// tests: N` line, else how many literal test calls it makes at
+    its top level, outside every bracket."""
+    stated = COUNT_LINE.findall(text)
+    if len(stated) > 1:
+        raise ValueError("a test file has two `// tests: N` lines")
+    if stated:
+        return int(stated[0])
+    code = blank_ts(text)
+    depth, depths = 0, []
+    for ch in code:
+        depths.append(depth)
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+    return sum(1 for m in TEST_CALL.finditer(code) if depths[m.start()] == 0)
+
+
+def count_gaps(rows: list[tuple[str, float, int]], files: dict[str, int]) -> list[str]:
+    """Each file of `files` (path relative to the repository: declared tests) whose report in `rows` holds another
+    count."""
+    reported = {relative(f): count for f, _, count in rows}
+    return [f"{f}: declares {n} {GAP} {reported.get(f, 0)} {GAP_HINT}" for f, n in sorted(files.items())
+            if reported.get(f, 0) != n]
 
 
 if __name__ == "__main__":

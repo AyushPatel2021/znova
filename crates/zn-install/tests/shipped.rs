@@ -220,7 +220,8 @@ async fn an_upgrade_writes_only_what_the_tenant_left_as_shipped() -> Result {
             updated: 1,
             kept: 1,
             skipped: 0,
-            retired: 1
+            retired: 1,
+            halvings: 0
         }
     );
     let chf = currency(t.db(), &outcome, "chf").await?;
@@ -1011,7 +1012,8 @@ async fn shipped_records_draw_before_the_commit_and_a_release_never_moves_a_numb
             updated: 1,
             kept: 2,
             skipped: 0,
-            retired: 0
+            retired: 0,
+            halvings: 0
         }
     );
     assert_eq!(
@@ -1138,6 +1140,94 @@ async fn a_record_being_deleted_reads_as_gone_to_a_shipped_load() -> Result {
     assert!(
         found.contains(&vec![Some(int(gbp)), Some(txt("Sterling"))]),
         "{found:?}"
+    );
+    Ok(())
+}
+
+// ── Settle pages | docs/decisions.md 2.2 "Settle pages" ──
+
+/// Writes `people` and `shop` (V1) with `orders` shipped orders, each with one shipped line of
+/// amount `n` (its number), and loads them; no data files when `orders` is 0.
+fn shop_shipping(path: &common::ModulePath, orders: u32) -> Result<Vec<Module>> {
+    path.write(&people(), None, Some(&empty_lock()))?;
+    let dir = path.write(
+        &common::shop(common::Shop::V1),
+        Some(common::LOGIC),
+        Some(&common::shop_lock(common::Shop::V1)),
+    )?;
+    if orders == 0 {
+        return path.load();
+    }
+    std::fs::create_dir_all(dir.join("data"))?;
+    let order: Vec<Json> = (1..=orders)
+        .map(|n| json!({"key": format!("o{n}"), "values": {"number": format!("O{n}")}}))
+        .collect();
+    let line: Vec<Json> = (1..=orders)
+        .map(|n| {
+            json!({"key": format!("l{n}"),
+                   "values": {"order": {"$key": format!("shop.o{n}")}, "amount": format!("{n}")}})
+        })
+        .collect();
+    for (entity, records) in [("order", order), ("line", line)] {
+        let body = json!({"format": 1, "model": format!("shop:{entity}"), "records": records});
+        std::fs::write(dir.join(format!("data/{entity}.json")), body.to_string())?;
+    }
+    path.load()
+}
+
+#[tokio::test]
+async fn shipped_load_settle_pages() -> Result {
+    // 25 shipped lines make 25 orders' totals due: three settle pages of 10 (the install's
+    // `ZN_INSTALL_PAGE_ROWS`), two more than one page of 1,000. Each further page sends the read
+    // of what exists, the load (two statements: the orders, their lines), the read of the
+    // current values and the `UPDATE`. The modules are installed first without data, so the
+    // measured run loads the data alone: a fresh install's recompute of `total` pages too.
+    let paged = |rows: u64| -> Result<Options> {
+        Ok(Options {
+            page_rows: zn_install::PageRows::new(rows)?,
+            ..Options::default()
+        })
+    };
+    let path = common::ModulePath::new()?;
+    let bare = shop_shipping(&path, 0)?;
+    let (t, executor) = database().await?;
+    let (_t2, other) = database().await?;
+    for (install, rows) in [(&executor, 10), (&other, 1_000)] {
+        let first = install.run(&bare, &[T1], &paged(rows)?).await?;
+        assert_eq!(first.tenants[0].data, Loaded::default());
+    }
+    let modules = shop_shipping(&path, 25)?;
+    let (outcome, in_pages) =
+        zn_testkit::measure(Box::pin(executor.run(&modules, &[T1], &paged(10)?))).await;
+    let outcome = outcome?;
+    assert_eq!(outcome.tenants[0].data.created, 50);
+    assert_eq!(outcome.tenants[0].recomputed, 0, "{:?}", outcome.tenants);
+    let (one, one_page) =
+        zn_testkit::measure(Box::pin(other.run(&modules, &[T1], &paged(1_000)?))).await;
+    assert_eq!(one?.tenants[0].data.created, 50);
+    assert_eq!(
+        in_pages.statements,
+        one_page.statements + 2 * 5,
+        "three settle pages of the 25 orders"
+    );
+    let mut totals: Vec<Option<Value>> = rows(t.db(), T1, "shop_order", &["total"])
+        .await?
+        .into_iter()
+        .map(|mut r| r.remove(0))
+        .collect();
+    totals.sort_by_key(|v| format!("{v:?}"));
+    let mut expected: Vec<Option<Value>> = (1..=25)
+        .map(|n| Some(common::dec(&format!("{n}.00"))))
+        .collect();
+    expected.sort_by_key(|v| format!("{v:?}"));
+    assert_eq!(totals, expected, "every total recomputed");
+    // A second run changes nothing: the tenant is up to date.
+    let again = executor.run(&modules, &[T1], &paged(10)?).await?;
+    assert_eq!(
+        (again.tenants.len(), again.skipped),
+        (0, 1),
+        "{:?}",
+        again.tenants
     );
     Ok(())
 }

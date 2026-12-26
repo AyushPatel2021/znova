@@ -86,6 +86,8 @@ struct Inner {
     /// The rows a delete's walk reads per page ([`AppState::set_cascade_inline`]); the default
     /// until set.
     cascade_inline: OnceLock<u32>,
+    /// The due ids per settle page ([`AppState::set_recompute_page`]); the default until set.
+    recompute_page: OnceLock<u32>,
 }
 
 impl AppState {
@@ -153,6 +155,7 @@ impl AppState {
                 audit_body: OnceLock::new(),
                 writes: OnceLock::new(),
                 cascade_inline: OnceLock::new(),
+                recompute_page: OnceLock::new(),
             }),
         }
     }
@@ -576,6 +579,27 @@ impl AppState {
             .inner
             .cascade_inline
             .get_or_init(|| zn_logic::effects::REACH_PAGE)
+    }
+
+    // ── Settle pages (docs/decisions.md 2.2 "Settle pages") ──
+
+    /// Sets `ZN_RECOMPUTE_PAGE`, the due ids one settle page recomputes or checks; as
+    /// [`AppState::set_reads`], only the first call counts and it must come before the first
+    /// request.
+    pub fn set_recompute_page(&self, rows: u32) {
+        if self.inner.recompute_page.set(rows.max(1)).is_err() {
+            tracing::warn!("the settle page was already fixed; the later one is ignored");
+        }
+    }
+
+    /// The due ids one settle page recomputes or checks ([`zn_logic::effects::RECOMPUTE_PAGE`]
+    /// unless set first).
+    #[must_use]
+    pub fn recompute_page(&self) -> u32 {
+        *self
+            .inner
+            .recompute_page
+            .get_or_init(|| zn_logic::effects::RECOMPUTE_PAGE)
     }
 }
 

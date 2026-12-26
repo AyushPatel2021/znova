@@ -265,9 +265,32 @@ impl ModuleSchedule {
         // A schedule's own role run is no person's: its page charges nobody's allowance
         // (docs/decisions.md 8 "Writes per principal").
         let bill = Bill::exempt(Exempt::RoleRun);
-        let ran = schedule::run(&self.state, tx, &caller, s, after, &bill.meter())
-            .await
-            .map_err(|e| failure(&e))?;
+        let mut halvings = 0;
+        let ran = schedule::run(
+            &self.state,
+            tx,
+            &caller,
+            s,
+            after,
+            &bill.meter(),
+            &mut halvings,
+        )
+        .await
+        .map_err(|e| {
+            // Halved pages are forgotten across retries: the line tells an operator to lower
+            // `ZN_RECOMPUTE_PAGE` (docs/decisions.md 2.2 "Settle pages").
+            if halvings > 0 {
+                tracing::warn!(
+                    tenant = job.tenant.0,
+                    job = job.id,
+                    schedule = %s.id,
+                    settle_halvings = halvings,
+                    code = %e.code,
+                    "schedule page failed after halving settle pages"
+                );
+            }
+            failure(&e)
+        })?;
         drop(bill);
         if let Some(last) = ran.next_after {
             let next = NewJob::new(
@@ -285,9 +308,11 @@ impl ModuleSchedule {
         let joined = ran.messages.join("\n");
         tracing::info!(
             tenant = job.tenant.0,
+            job = job.id,
             schedule = %s.id,
             read = ran.read,
             more = ran.next_after.is_some(),
+            settle_halvings = halvings,
             messages = ran.messages.len(),
             messages_digest = %digest(&joined),
             "schedule ran"

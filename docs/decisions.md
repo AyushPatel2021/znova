@@ -840,6 +840,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   record changed) reports only the manifest `message`, with no row id or data (rule 9). `depends` may
   not be empty (`ZN-E137`): such a rule could read nothing and would never be checked again. A logic
   constraint added by an upgrade does not validate existing rows; it holds from the next write of each.
+  The makeup of a batch is not part of the contract (the write path hands over only the rows a write
+  changed, and install halves a page that is too big), so a constraint judges each row on its own and
+  cutting a batch cannot change its answer (zn-build's data check relies on it, section 5 "Shipped data").
 - **Actions:** `actions: [{ name, label, help, function, ai, records, roles?, reads? }]` on a model.
   `ai` is required (`auto`, `confirm`, `never`; section 6). `records`: `one` (exactly one id), `many`
   (1 to 1,000 ids), `none` (an empty batch, model-level; `reads` refused, `ZN-E137`). The batch holds
@@ -969,6 +972,75 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     starts no job until two more paths check computed references: the install executor's recompute pages and a
     shipped load's own recomputes write computed references without `Effects::frozen_refs` today (harmless while
     no job can exist). The job's `cursor` gets an octet bound when part 3 defines its shape.
+- **Settle pages** (2026-12-26, #742; lead under autopilot). Before, `Effects::settle` took every due owner of a
+  group as one batch (one read of what exists, one load, one call, one read of the current values, one
+  `UPDATE`), so a write that made many owners due, a delete's cascade above all, failed on its size alone with
+  `ZN-L612` (logic input) or `ZN-L601` (deadline), both `503 ZN-H423`: a data cap (CLAUDE.md rule 18).
+  - *The rule.* Each due group's ids, sorted, go in pages of `ZN_RECOMPUTE_PAGE` ids (1,000 by default, 1 to
+    10,000, else `ZN-H508` at start). Per page: the read of what exists, the load, the call, the read of the
+    current values, the `UPDATE` of what changed, then the note of the page's changed rows. Every page of a
+    group finishes before the next group starts, so a round keeps its dependency order; a round still runs
+    everything due now, and what a page changes is due in the next round (`MAX_ROUNDS` as before). The
+    constraint pass pages the same way (the read of what exists and the check per page).
+  - *Halving* (as the install's recompute pages, section 5 "A page past the deadline"): a page over a limit is
+    tried again at half its ids, down to one row, and the rest of the group keeps the smaller size. Which faults
+    halve is the same on every lane (`zn_logic::effects::halves`):
+
+    | Fault | Halves |
+    |---|---|
+    | `ZN-L612` input limit, `ZN-S335` answer memory, `ZN-L602` engine memory | always |
+    | `ZN-L601` deadline, `ZN-L609` expired | while the deadline of the request or job the write runs within (`zn_logic::runtime::within`) is still ahead; the install runs within none, so always |
+    | anything else | never |
+
+    `ZN-L609` counts as the deadline too: a call cut at its deadline answers `ZN-L601`, but the caller's own
+    timer ends at the same instant and wins the race now and then. A call gets the earlier of its own deadline
+    (`ZN_LOGIC_DEADLINE_MS`) and the request's. When the request's came first (`ZN_REQUEST_TIMEOUT_MS` at most the
+    logic deadline), the cut leaves no room, no smaller page could finish, and the request answers as before.
+    When the logic deadline came first (the request timeout goes up to 600 s), a smaller page may finish, so it
+    halves: answering at once would refuse a page that fits at half its size, a data cap (review of #760).
+  - *Only before the write.* A fault halves only before the page's `UPDATE` (`PageFault::Unwritten`): in the
+    load, the call or the read of the current values, and anywhere in a constraint page, which writes nothing. A
+    fault in the `UPDATE` or after it (the read behind a short write that tells a frozen reference,
+    `frozen_now`) answers as before (`PageFault::Written`): the page's rows may already hold their new values, so
+    a smaller page would read them as unchanged and never mark what depends on them due, leaving stored computes
+    stale without a word. Nothing written is tried again, so nothing is taken back. The read of what exists,
+    before the page, is outside halving on purpose: a `ZN-S335` there answers at once, since that read is ids
+    only. A page of one row still over a limit answers as before (`ZN-H423` on the record API): one record's
+    input or memory, not the data's size.
+  - *Reported* (rule 20). The request and job halvings are `zn_settle_halvings_total{lane}` (`request`, `job`;
+    no tenant label); a schedule's page puts its halvings on the job's line (`settle_halvings`, with the job id
+    and the schedule), and a failed attempt that halved logs them too, so an operator can lower
+    `ZN_RECOMPUTE_PAGE`. Installs run in `zn migrate`, not the server, so the server has no install series: the
+    shipped load's halvings are per tenant (`Loaded::halvings`), on the install's "tenant data steps done" line
+    and in `zn migrate`'s printout.
+  - *Accepted bound.* A job's halved page size lives only in its attempt: a retry starts again at
+    `ZN_RECOMPUTE_PAGE`, so an attempt cut at the logic deadline may spend up to about log2 of the page size
+    halvings, each up to that deadline (about 10 x 10 s at the defaults), until the attempt's own deadline stops
+    it. Accepted: the attempts are bounded and backed off, each by its deadline, and the job's line tells the
+    operator to lower the page; carrying the size across attempts would need state per job for a rare case.
+  - *Who sets what.* The server sets the page size on every `Writer` (`AppState::recompute_page`, fixed before
+    the first request like `ZN_CASCADE_INLINE`); a schedule's page marks its writer as a job's (`Writer::in_job`,
+    its halvings counted on the job lane). The shipped load takes the install's recompute page size
+    (`ZN_INSTALL_PAGE_ROWS`) and the install lane, with no setting of its own; the data half writes the same
+    values, only in pages, so `SYNC_VERSION` stays.
+  - *Statements* (rule 17). At or under one page per group every count is exactly what it was, so no route
+    budget moves. Each further recompute page of a group costs three statements and its load's (the read of what
+    exists, the load, which sends about a statement per level of the group's `depends` tree, the read of the
+    current values, the `UPDATE`), then the note's walk back from the rows it changed to what depends on them (a
+    statement per hop, when something does), and one runtime call; each further constraint page one statement
+    and its load's; all inside the caller's one transaction. A halving adds the halves' statements and the failed
+    page's statements up to its fault, nothing else. Traced (`tests/logic.rs`, `settle_trace_product_delete`): a
+    product deleted with 60 lines over 60 orders, `total` due on each order (a load of two statements: the
+    orders, their lines) then a stored sum of the totals on 12 contacts (two: the contacts, their orders), and a
+    logic constraint on the orders (two: the orders, their contacts), at pages of 10: 67 statements after the
+    walk's, 1 (the walk) + 1 (its notes) + 1 (the delete) + 6 x 5 (`total`: what exists, two loads, the current
+    values, the write) + 6 x 1 (each `total` page's walk back to the contacts) + 2 x 5 (`balance`) + 6 x 3 (the
+    constraint: what exists, two loads), where one page per group sends 17 (3 + 5 + 1 + 5 + 3). In
+    `settle_pages_keep_group_order` an `echo` page's walk back is two statements (to the order, then its lines).
+    The design's first count (53) took every load as one statement and left out the walk back.
+  - Not chosen: a page by bytes (the loader already stops at the input limit; halving covers it), or starting a
+    job for every large settle (a plain update has no continuation; a delete's continuation is the cascade job
+    of "Deletes too big for one request" above, #742's second half).
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -8845,13 +8917,30 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   Base's shipped countries, currencies and languages come from Unicode CLDR (`Unicode-3.0`), so display
   names follow CLDR (for example "St. Lucia", "Côte d’Ivoire"), except the readable overrides listed in
   DEPENDENCIES.md "Data sources".
-  Data is not part of the manifest: `modules/data_check.ts` checks the files against the compiled
-  manifest and the module's logic constraints at build time, and `zn-install` (`zn_install::shipped`)
+  Data is not part of the manifest: `zn-build`'s data check (`packages/sdk/src/data-check.ts`) checks the files
+  against the compiled manifest and the module's logic constraints after every build, and `zn-install` (`zn_install::shipped`)
   runs the same checks again at install before anything is applied (`ZN-M088`), then loads per tenant
   (`ZN-M089` a broken logic constraint rolls the module's records back for that tenant, `ZN-M090` the
   database refuses a record, `ZN-M160` the database refuses a value the load's compute cascade computed);
-  moving the build-time check into `zn-build` or `zn check` is a
-  follow-up. Shipped keys are permanent: a record is never re-keyed (structure.md section 3), since a
+  the build-time check moved from a test of modules/ into `zn-build` (#312), so every module set, ours
+  or an author's, is checked by the build that makes it, and `zn-build --frozen` fails a module whose
+  shipped data breaks a check. The logic constraints run in data sandboxes (`data-logic.ts` through
+  `sandbox-main.ts`, started by `sandbox.ts` `logicInSandbox` with the evaluation sandbox's flags and limits,
+  the compile cache read only, the result HMAC-signed and its shape checked) on the bundle text the check
+  hashed. Reason: the bundle is module code and the build runs it nowhere else outside a sandbox; importing
+  it into the build's own process, as the test did, would give it the build's files, environment and
+  network. Bounded requests (security review of #758, 2026-12-26; rules 18 and 20): a module's calls go
+  over as many requests as its rows take, each of at most `ZN_BUILD_DATA_ROWS` rows and
+  `ZN_BUILD_DATA_BYTES` bytes of values, one row at least, a call cut between rows where a limit falls
+  (`data-check.ts` `requestsOf`), each request in a sandbox of its own and up to `ZN_BUILD_SANDBOXES` at
+  once; one request per module held every batch at once, so large shipped data would run the sandbox out
+  of heap and many violations past `ZN_BUILD_RESULT_BYTES`, refusing data for its size. Cutting a batch
+  changes no finding, because a logic constraint judges each row on its own: the write path hands it only
+  the rows a write changed (section 4 "Logic constraints"). A bundle that does not load is reported once
+  per module however many requests found it. Results are not cached between builds: the constraints read
+  `now` and `today`, which no build cache can prove unchanged, so a cached pass could hide a date-bound
+  violation; the speed comes from the compile cache and the parallel requests instead (`base`, the one
+  module with logic constraints over shipped data, measured in #758). Shipped keys are permanent: a record is never re-keyed (structure.md section 3), since a
   new key is a new record and the old one is retired, not renamed.
   - **A tenant's failed shipped data stops only that tenant** (lead, 2026-11-24; owner may override).
     A `ZN-M089`/`ZN-M090` for one tenant is recorded for that tenant in `zn_tenant_hold` with its code
@@ -23641,7 +23730,7 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   `snake_case` key per record, values in the record API's create encoding, references as `{"$key":
   "<module>.<key>"}` to a record of this module or of one in `depends`, `demo/` referencing `data/` and `demo/`.
   Keys live in the module's namespace: (module, model, key) is the record's stable external key, permanent as for
-  `data/`. Reason: one format, one checker (`modules/data_check.ts`, `zn_install::shipped`) and one ledger already
+  `data/`. Reason: one format, one checker (`zn-build`'s data check, `zn_install::shipped`) and one ledger already
   exist; a second format for sample records would split them for nothing.
 - **Own models only, as for `data/`.** A demo file holds records of the module's own models; a sample order of
   module `sales` points at a sample customer that the module owning the customer model ships in its own `demo/`
@@ -25089,7 +25178,7 @@ measurement asks for one).
     in error messages on purpose), `require-array-sort-compare` (string sorts), `unbound-method` in
     `packages/sdk` (intrinsics are captured unbound on purpose, the sandbox hardening), in the SDK tests
     `no-eval`, `no-implied-eval`, `no-unused-labels`, `no-meaningless-void-operator` (tests compile and probe
-    such code on purpose), and `no-misused-spread` in `modules/data_check.ts` (it counts code points, as the
+    such code on purpose), and `no-misused-spread` in `packages/sdk/src/data-check.ts` (it counts code points, as the
     database does). Scope: `packages/`, `spec/`, `modules/`; the JavaScript inside `crates/` is sandbox code
     and its hostile test inputs, not linted. Built `dist/` folders are skipped.
   - *Format.* A code formatter is not adopted: at 120 columns `oxfmt`, Prettier and Biome each rewrite about
@@ -25207,7 +25296,7 @@ measurement asks for one).
     `spec/*.schema.json`, `spec/vectors/`, the toolchain, the Cargo and pnpm lock and manifests, the workflows and
     the tools the tests call) selects every module, a core change testing everything; a change to markdown or
     `docs/` alone selects none, as the `changes` job already skips. The selection feeds `zn test`, `zn check` and
-    `modules/data.test.ts` (a `--modules` list, added to their help and docs/structure.md section 7 when built).
+    `zn-build` with its data check (a `--modules` list, added to their help and docs/structure.md section 7 when built).
     It fails toward more, never fewer: a manifest it cannot read, a path it cannot place or any error of the tool
     selects every module. The frozen dist check (`zn-build --frozen` over every module, then `git status`) keeps
     running over all of them, since it is the proof that every committed byte matches, and every push to `main`
