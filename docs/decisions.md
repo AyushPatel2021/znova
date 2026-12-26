@@ -8350,12 +8350,14 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    and a `move` `above` or `below` a stand-in lands beside it as an add does, the same in either order, while
    `start`, `end` or `index` into a stand-in and a move to a gone id stay `ZN-E536`. Rule 20, measured: the bench
    `views_merge` (a registry load of 64 views of 500 nodes and 16 patching modules of 32 ops, every view patched by
-   two) costs 904,105,048 instructions and 1,346,995 heap blocks per load in CI (`bench-measure.yml`, 2 iterations,
+   two) costs 903,709,850 instructions and 1,346,355 heap blocks per load in CI (`bench-measure.yml`, 2 iterations,
    declared by the crate since one load is heavy; the framework's components and the view policy, read once a
    process, are read before the timed loads), about 28,000 instructions and 42 blocks per node; the zn check value
    bounds raised it from 903,079,025 and 1,346,632, the one-pass sibling rules and the read-once parts outside the
    loop took 277 blocks and about 0.2 million instructions back off (two CI runs of one commit differ by about 0.1
-   million instructions, never by a block); the policy
+   million instructions, never by a block), and writing a value's pointer only when it is refused (a clean op
+   allocates nothing in the value bounds, a `set`'s attributes and expressions included) took 640 blocks and about
+   0.4 million instructions more; the policy
    writing pointers only for a problem and the depth check likewise took it down from 1,113,892,290 and 1,932,552.
 3. **TypeScript half**: `view-parse.ts` (full content, directive parts and expressions, the shorthand's expression,
    the compiler's white space), `view-tree.ts` (nodes, per-file bounds, policy, grammars, one form per key, static
