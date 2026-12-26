@@ -952,7 +952,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     `409 ZN-H444` naming it, else `403 ZN-H403` as before. A delete that misses its record sends the same
     statement (after the guard's, when there is one), so a delete of a record the caller cannot read answers
     exactly like a missing one and sends the same statements; a missing record's delete therefore sends one
-    statement more than before. A computed reference's refusal names neither the record nor its model. Only the
+    statement more than before (five in four round trips, pinned with a `zn_testkit::Budget` in
+    `tests/cascade.rs`). A computed reference's refusal names neither the record nor its model. Only the
     references a request supplied (read-checked before the write) can be named: a reference a create's own
     function defaults or computed values set is checked in the same statement, and one being deleted reads as gone,
     `422 ZN-H411` as for a missing record, whether or not the caller can read it. Decided (lead, 2026-12-26): that

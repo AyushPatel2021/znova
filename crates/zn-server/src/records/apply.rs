@@ -1032,11 +1032,7 @@ impl Writer<'_> {
     pub async fn check_scopes(&self, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
         let taken = self.take_targets();
         let targets = free_targets(&taken)?;
-        if checks.is_empty() && targets != Cond::True {
-            return Err(ApiError::internal(
-                "a write pointed at records but checked no scope",
-            ));
-        }
+        every_target_checked(checks.len(), &targets)?;
         for ((model, scope), ids) in scope_groups(checks) {
             // The ids are distinct (`scope_groups`), so all are inside when the count matches: one
             // row back whatever their number. Nothing written or newly pointed at may be a record a
@@ -2291,6 +2287,18 @@ fn being_deleted_computed() -> ApiError {
     .fix("wait until the delete finishes, then repeat the change")
 }
 
+/// A `500` when a write noted references it newly points at (`targets`, not `TRUE`) but has no
+/// scope check (`checks` of them) for them to ride in: a write path that forgot its check, never a
+/// caller's doing.
+fn every_target_checked(checks: usize, targets: &Cond) -> Result<(), ApiError> {
+    if checks == 0 && *targets != Cond::True {
+        return Err(ApiError::internal(
+            "a write pointed at records but checked no scope",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -2692,5 +2700,32 @@ mod tests {
         };
         let timeout = wave(other.clone(), Some(1));
         assert_eq!(now_failed(&timeout, Some(0)), ApiError::db(&other));
+    }
+
+    /// Targets without a scope check to ride in are a `500`; no targets, or a check, pass.
+    #[test]
+    fn targets_without_a_scope_check_are_an_internal_error() {
+        use zn_sql::Ident;
+        use zn_sql::query::Cond;
+
+        let noted = std::collections::BTreeMap::from([(
+            Ident::new("demo_group").unwrap_or_else(|e| panic!("{e}")),
+            std::collections::BTreeSet::from([4]),
+        )]);
+        let targets = super::free_targets(&noted).unwrap_or_else(|e| panic!("{}", e.message));
+        assert_ne!(targets, Cond::True);
+        let refused = super::every_target_checked(0, &targets).err();
+        assert_eq!(
+            refused.as_ref().map(|e| (e.status, e.code)),
+            Some((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                crate::error::code::INTERNAL
+            ))
+        );
+        assert!(super::every_target_checked(1, &targets).is_ok());
+        assert!(super::every_target_checked(0, &Cond::True).is_ok());
+        let none = super::free_targets(&std::collections::BTreeMap::new())
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(none, Cond::True);
     }
 }

@@ -13,7 +13,7 @@ use common::shop::{ALICE, CURRENCY, MIA, shop_patched};
 use common::{ACME, MANAGER, OTHER, Result, Server, USER, err};
 use serde_json::{Value as Json, json};
 use zn_sql::query::TenantId;
-use zn_testkit::measure;
+use zn_testkit::{Budget, measure};
 
 /// Marks records `ids` of the model stored in `table` as being deleted by a new job of `tenant`, as
 /// the delete job does (one job row, one work row per record).
@@ -256,6 +256,13 @@ fn a_record_being_deleted_that_the_caller_cannot_read_answers_like_a_missing_one
         let (_, frozen) = measure(s.delete(ACME, OTHER, "demo:item", item)).await;
         let (_, gone) = measure(s.delete(ACME, OTHER, "demo:item", missing)).await;
         assert_eq!(frozen, gone);
+        // Pinned: a delete missing its record sends five statements in four round trips, the
+        // being-deleted read one of them (one more than before, decisions 2.2 "The answer").
+        Budget {
+            statements: 5,
+            round_trips: 4,
+        }
+        .check("a delete missing its record", gone)?;
         let patch = edit(&s, OTHER, "demo:item", item, json!({"title": "x"})).await?;
         let patch_missing = edit(&s, OTHER, "demo:item", missing, json!({"title": "x"})).await?;
         assert_eq!(
