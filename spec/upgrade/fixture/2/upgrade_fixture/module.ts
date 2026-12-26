@@ -4,7 +4,7 @@ import { defineModule } from "@znova/sdk";
 // gate's job only, never shipped.
 export default defineModule({
   name: "upgrade_fixture",
-  version: "0.2.3",
+  version: "0.2.4",
   framework: "^0.1",
   label: "Upgrade gate fixture",
   summary: "Seeds the framework's job, hold and sequence counter tables for the upgrade gate",

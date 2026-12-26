@@ -41,6 +41,13 @@ export interface ViewDirective {
   readonly argument: string | undefined;
   /** Whether the argument is dynamic (`:[name]`). */
   readonly dynamic: boolean;
+  /** The modifiers in written order, as Vue read them (`.x` reads as `prop`; a slot's dots stay in its argument). */
+  readonly modifiers: readonly string[];
+  /**
+   * The expression as Vue compiles it, entities decoded; for a same-name shorthand (`:label` with no value) the
+   * camelized argument Vue compiles for it (`:data-url` is `dataUrl`); undefined when none is written or made.
+   */
+  readonly expression: string | undefined;
   readonly line: number;
 }
 
@@ -48,6 +55,10 @@ export interface ViewElement {
   readonly kind: "element";
   /** As written. */
   readonly tag: string;
+  /** Whether Vue reads the tag as a native element (HTML, SVG or MathML), not a component. */
+  readonly native: boolean;
+  /** Whether Vue reads the tag as one of its own built-in components or outlets (`component`, `slot`, `teleport`, ...). */
+  readonly builtin: boolean;
   readonly line: number;
   readonly attributes: readonly ViewAttribute[];
   readonly directives: readonly ViewDirective[];
@@ -60,12 +71,16 @@ export interface ViewText {
   readonly kind: "text";
   readonly line: number;
   readonly blank: boolean;
+  /** The text as Vue's template compile sees it: entities decoded, white space condensed as the compiler does by default. */
+  readonly content: string;
 }
 
 /** An interpolation, `{{ ... }}`. */
 export interface ViewInterpolation {
   readonly kind: "interpolation";
   readonly line: number;
+  /** The expression between the delimiters, trimmed and decoded as Vue compiles it. */
+  readonly expression: string;
 }
 
 export type ViewNode = ViewElement | ViewText | ViewInterpolation;
@@ -101,16 +116,22 @@ export const VIEW_START_MS = 30_000;
 
 type Why = "syntax" | "nodes" | "depth" | "time";
 
-/** Why a file does not parse: Vue's parser refused it, the tree is past a bound, or the parse did not finish within its caps (`time`, line 1); `line` is where. */
+/**
+ * Why a file does not parse: Vue's parser refused it, the tree is past a bound, or the parse did not finish within
+ * its caps (`time`, line 1); `line` is where. `root` is the tag of the template block's first element when a bound
+ * stopped the walk inside it, so the caller can tell a view from a patch (`<patch>`) without reading the text again.
+ */
 export class ViewParseError extends Error {
   readonly why: Why;
   readonly line: number;
+  readonly root: string | undefined;
 
-  constructor(why: Why, line: number, message: string) {
+  constructor(why: Why, line: number, message: string, root?: string) {
     super(message);
     this.name = "ViewParseError";
     this.why = why;
     this.line = line;
+    this.root = root;
   }
 }
 
@@ -120,14 +141,22 @@ function compiler(): typeof Vue {
 }
 
 /**
- * The top-level nodes of the single file `text`: its blocks (`<template>`, `<script>`, `<style>`, or any
- * other element) and any text beside them. Throws {@link ViewParseError} for a parser error (the first
- * one), a tree inside a `<template>` block past `bounds` (the walk stops at the bound, so it never goes
- * deeper than `bounds.depth + 1`), or a parse that does not finish within `caps`.
+ * How a text is read: `sfc`, a single file (its blocks); `template`, a template's content alone, as Vue's DOM
+ * compiler reads a template string (its HTML mode), so a test proves a file's tree equals its template compiled
+ * alone (decisions 4.4 part 1).
  */
-export function parseView(text: string, bounds: ViewBounds, caps: ViewParseCaps): readonly ViewNode[] {
+export type ViewParseMode = "sfc" | "template";
+
+/**
+ * The top-level nodes of the single file `text`: its blocks (`<template>`, `<script>`, `<style>`, or any
+ * other element) and any text beside them; in `template` mode the nodes of the template content `text`, its
+ * top-level nodes at depth 1. Throws {@link ViewParseError} for a parser error (the first one), a tree inside a
+ * `<template>` block past `bounds` (the walk stops at the bound, so it never goes deeper than
+ * `bounds.depth + 1`), or a parse that does not finish within `caps`.
+ */
+export function parseView(text: string, bounds: ViewBounds, caps: ViewParseCaps, mode: ViewParseMode = "sfc"): readonly ViewNode[] {
   const parser = parserFor(caps);
-  parser.port.postMessage({ text, bounds } satisfies Request);
+  parser.port.postMessage({ text, bounds, mode } satisfies Request);
   if (!answered(parser, caps.ms)) {
     stop(parser);
     throw new ViewParseError("time", 1, `the parse did not finish within ${caps.ms} ms and ${caps.heapMb} MiB`);
@@ -139,7 +168,7 @@ export function parseView(text: string, bounds: ViewBounds, caps: ViewParseCaps)
   }
   if (answer.ok) return answer.nodes;
   if (answer.why === undefined) throw new Error(`the view parser failed: ${answer.message}`);
-  throw new ViewParseError(answer.why, answer.line, answer.message);
+  throw new ViewParseError(answer.why, answer.line, answer.message, answer.root);
 }
 
 // ── the worker | decisions 4.2 part 11.1 ──
@@ -149,10 +178,11 @@ const ROLE = "zn-view-parse";
 interface Request {
   readonly text: string;
   readonly bounds: ViewBounds;
+  readonly mode: ViewParseMode;
 }
 
 /** The worker's answer: the nodes, a refusal (`why`), or a failure of the worker itself (no `why`). */
-type Answer = { readonly ok: true; readonly nodes: readonly ViewNode[] } | { readonly ok: false; readonly why: Why | undefined; readonly line: number; readonly message: string };
+type Answer = { readonly ok: true; readonly nodes: readonly ViewNode[] } | { readonly ok: false; readonly why: Why | undefined; readonly line: number; readonly message: string; readonly root?: string };
 
 interface Parser {
   readonly worker: Worker;
@@ -252,19 +282,19 @@ function serve(signal: Int32Array, port: MessagePort): void {
   let vue: typeof Vue;
   try {
     vue = compiler();
-    walk(vue, WARM_UP, { nodes: 16, depth: 4 });
+    walk(vue, WARM_UP, { nodes: 16, depth: 4 }, "sfc");
   } catch (error) {
     port.postMessage({ ok: false, why: undefined, line: 1, message: error instanceof Error ? error.message : String(error) } satisfies Answer);
     raise();
     return;
   }
   port.on("message", (value) => {
-    const { text, bounds } = value as Request;
+    const { text, bounds, mode } = value as Request;
     let answer: Answer;
     try {
-      answer = { ok: true, nodes: walk(vue, text, bounds) };
+      answer = { ok: true, nodes: walk(vue, text, bounds, mode) };
     } catch (error) {
-      answer = error instanceof ViewParseError ? { ok: false, why: error.why, line: error.line, message: error.message } : { ok: false, why: undefined, line: 1, message: error instanceof Error ? error.message : String(error) };
+      answer = error instanceof ViewParseError ? { ok: false, why: error.why, line: error.line, message: error.message, ...(error.root === undefined ? {} : { root: error.root }) } : { ok: false, why: undefined, line: 1, message: error instanceof Error ? error.message : String(error) };
     }
     port.postMessage(answer);
     raise();
@@ -273,10 +303,10 @@ function serve(signal: Int32Array, port: MessagePort): void {
 }
 
 /** The parse and the walk of {@link parseView}, inside the worker. */
-function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewNode[] {
+function walk(vue: typeof Vue, text: string, bounds: ViewBounds, mode: ViewParseMode): readonly ViewNode[] {
   let error: Vue.CompilerError | undefined;
   const root = vue.parse(text, {
-    parseMode: "sfc",
+    parseMode: mode === "sfc" ? "sfc" : "html",
     comments: false,
     prefixIdentifiers: false,
     onError: (e) => {
@@ -285,12 +315,15 @@ function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewN
   });
   if (error !== undefined) throw new ViewParseError("syntax", error.loc?.start.line ?? 1, error.message);
   let nodes = 0;
+  // The tag of the template block's first element, for a refusal at a bound (`ViewParseError.root`).
+  let first: string | undefined;
   const node = (n: Vue.TemplateChildNode, depth: number): ViewNode => {
     const line = n.loc.start.line;
+    if (depth === 1 && first === undefined && n.type === vue.NodeTypes.ELEMENT) first = n.tag;
     if (depth > 0) {
       nodes += 1;
-      if (nodes > bounds.nodes) throw new ViewParseError("nodes", line, `the template holds more than ${bounds.nodes} nodes`);
-      if (depth > bounds.depth) throw new ViewParseError("depth", line, `the template nests deeper than ${bounds.depth} levels`);
+      if (nodes > bounds.nodes) throw new ViewParseError("nodes", line, `the template holds more than ${bounds.nodes} nodes`, first);
+      if (depth > bounds.depth) throw new ViewParseError("depth", line, `the template nests deeper than ${bounds.depth} levels`, first);
     }
     switch (n.type) {
       case vue.NodeTypes.ELEMENT: {
@@ -301,7 +334,10 @@ function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewN
             attributes.push({ name: p.name, value: p.value?.content, line: p.loc.start.line });
           } else {
             const arg = p.arg?.type === vue.NodeTypes.SIMPLE_EXPRESSION ? p.arg : undefined;
-            directives.push({ name: p.name, raw: p.rawName ?? p.name, argument: p.arg === undefined ? undefined : (arg?.content ?? ""), dynamic: p.arg !== undefined && arg?.isStatic !== true, line: p.loc.start.line });
+            const dynamic = p.arg !== undefined && arg?.isStatic !== true;
+            const written = p.exp?.type === vue.NodeTypes.SIMPLE_EXPRESSION ? p.exp.content : undefined;
+            const modifiers = p.modifiers.map((m) => m.content);
+            directives.push({ name: p.name, raw: p.rawName ?? p.name, argument: p.arg === undefined ? undefined : (arg?.content ?? ""), dynamic, modifiers, expression: written ?? shorthand(p.name, arg, dynamic), line: p.loc.start.line });
           }
         }
         const pre = vPre(text, n);
@@ -309,18 +345,20 @@ function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewN
         // Only a template block's tree is read; another block's text is not a tree.
         const walk = depth > 0 || n.tag === "template";
         const children = walk ? n.children.map((c) => node(c, depth + 1)) : [];
-        return { kind: "element", tag: n.tag, line, attributes, directives, children };
+        const native = n.tagType === vue.ElementTypes.ELEMENT || n.tagType === vue.ElementTypes.TEMPLATE ? vue.parserOptions.isNativeTag?.(n.tag) === true : false;
+        const builtin = n.tagType === vue.ElementTypes.SLOT || n.tag === "component" || vue.isCoreComponent(n.tag) !== undefined || vue.parserOptions.isBuiltInComponent?.(n.tag) !== undefined;
+        return { kind: "element", tag: n.tag, native, builtin, line, attributes, directives, children };
       }
       case vue.NodeTypes.TEXT:
-        return { kind: "text", line, blank: VUE_BLANK.test(n.content) };
+        return { kind: "text", line, blank: VUE_BLANK.test(n.content), content: n.content };
       case vue.NodeTypes.INTERPOLATION:
-        return { kind: "interpolation", line };
+        return { kind: "interpolation", line, expression: n.content.type === vue.NodeTypes.SIMPLE_EXPRESSION ? n.content.content : "" };
       default:
         // The parse alone makes no other node kind (comments are off); anything else is refused as syntax.
         throw new ViewParseError("syntax", line, "the template holds a node the view reader does not know");
     }
   };
-  return root.children.map((c) => node(c, 0));
+  return root.children.map((c) => node(c, mode === "sfc" ? 0 : 1));
 }
 
 /**
@@ -355,7 +393,7 @@ function vPre(text: string, element: Vue.ElementNode): ViewDirective | undefined
     let line = element.loc.start.line;
     for (let i = text.indexOf("\n", start); i !== -1 && i < from; i = text.indexOf("\n", i + 1)) line += 1;
     if (!V_PRE.test(raw)) throw new ViewParseError("syntax", line, `the start tag <${element.tag}> holds ${JSON.stringify(raw)}, which the view reader cannot place`);
-    return { name: "pre", raw, argument: undefined, dynamic: false, line };
+    return { name: "pre", raw, argument: undefined, dynamic: false, modifiers: [], expression: undefined, line };
   };
   for (const p of element.props) {
     for (; at < p.loc.start.offset; at += 1) if (!TAG_GAP.has(text.charAt(at))) return found(at);
@@ -395,4 +433,27 @@ export function viewParsersEnding(): number {
 /** The clock of every deadline here, in ms: `performance.now()` moved on by the tests' start skew (`skew`). */
 function clock(): number {
   return performance.now() + skew;
+}
+
+// ── the same-name shorthand | decisions 4.4 part 1 ──
+
+/**
+ * The expression Vue's compile gives a same-name shorthand (`:label` with no value, compiler-core's
+ * `transformVBindShorthand`): the static argument camelized, when its first character may start an identifier
+ * (or is `-`); undefined for any other directive, a dynamic argument, or none.
+ */
+function shorthand(name: string, arg: Vue.SimpleExpressionNode | undefined, dynamic: boolean): string | undefined {
+  if (name !== "bind" || arg === undefined || dynamic) return undefined;
+  const camel = camelize(arg.content);
+  return /^[A-Za-z_$\u00a0-\uffff-]/.test(camel) ? camel : undefined;
+}
+
+/** Vue's `camelize` (`@vue/shared`): every `-` and the word character after it become that character upper-cased. */
+export function camelize(text: string): string {
+  return text.replace(/-(\w)/g, (_, c: string) => c.toUpperCase());
+}
+
+/** Vue's `hyphenate` (`@vue/shared`): an upper-case letter not at a word start becomes `-` and the letter lower-cased. */
+export function hyphenate(text: string): string {
+  return text.replace(/\B([A-Z])/g, "-$1").toLowerCase();
 }

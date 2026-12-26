@@ -554,7 +554,11 @@ znova/
                                   manifest (template-files.ts; the contract limits it shares with
                                   zn-template in template-limits.ts), the views zn-build reads into the
                                   manifest (view-files.ts: the folder, the blocks, the root, the group-by
-                                  grammar, `withViews`; parsed by Vue's template parser in view-parse.ts,
+                                  grammar, `withViews`; each view's template tree and its element policy,
+                                  grammars, static URLs and explicit ids in view-tree.ts, the policy
+                                  read from view-policy.json in view-policy.ts, the view patches
+                                  written into `view_patches` in view-patch.ts, decisions 4.4;
+                                  parsed by Vue's template parser in view-parse.ts,
                                   the only importer of Vue, in the build's parent only, inside a worker
                                   thread of its own with a deadline and a heap limit
                                   (`ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`; its start
@@ -632,11 +636,10 @@ modules/<name>/
                             else in views/ (ZN-E519); <name> snake_case of at most 63 bytes (70 for a
                             generated view's name, <entity>_list/_form/_search); at most 512 views.
                             zn-build reads each with Vue's template parser and writes its root
-                            declaration into the manifest's `views` (VK1; the tree with the views
-                            pipeline)
+                            declaration and its tree into the manifest's `views` (VK1; decisions 4.4)
     <name>.vue              or a patch: <patch view="<module>:<view>"> with add/swap/remove/set/move/
-                            wrap on element ids (decisions 4 "Views"; with the views pipeline, ZN-M053
-                            until then)
+                            wrap on element ids, written into the manifest's `view_patches` (decisions
+                            4.4 part 6; refusals ZN-E535); at most 512 patches, one per view
   menus.ts                  navigation entries; also feed the command registry
   sequences.ts  schedules.ts  hooks.ts                    only when used; a schedule names an
                                                           exported function of a model or lib file
