@@ -17,6 +17,8 @@
 //!   prop (a field, widget, action, roles, a view) must be static, so `zn check` can judge it
 //!   (`ZN-E532`).
 
+use std::borrow::Cow;
+
 use zn_template::url::{Mode, static_url};
 
 use crate::check::code;
@@ -92,13 +94,16 @@ impl<'a> Policy<'a> {
                 "move the values into the view's script, or split the element",
             ));
         }
+        // Each problem's pointer is written only when there is one: most elements have none.
         for (name, value) in &element.attributes {
-            if let Some(p) = self.attribute(what, &element.tag, name, value, scope) {
+            if let Some(mut p) = self.attribute(what, &element.tag, name, value, scope) {
+                p.at = format!("/attributes/{}", escape(name));
                 problems.push(p);
             }
         }
         for (k, d) in element.directives.iter().enumerate() {
-            if let Some(p) = self.directive(what, &element.tag, k, d, scope) {
+            if let Some(mut p) = self.directive(what, &element.tag, d, scope) {
+                p.at = format!("/directives/{k}");
                 problems.push(p);
             }
         }
@@ -188,7 +193,8 @@ impl<'a> Policy<'a> {
         value: &str,
         scope: Scope,
     ) -> Option<Problem> {
-        let at = format!("/attributes/{}", escape(name));
+        // The caller writes the pointer.
+        let at = String::new();
         if let Some((message, fix)) = static_form(name) {
             return Some(problem(code::VIEW, at, message, fix));
         }
@@ -231,15 +237,9 @@ impl<'a> Policy<'a> {
     }
 
     /// The problem of one directive, when it has one.
-    fn directive(
-        &self,
-        what: What<'_>,
-        tag: &str,
-        k: usize,
-        d: &Directive,
-        scope: Scope,
-    ) -> Option<Problem> {
-        let at = format!("/directives/{k}");
+    fn directive(&self, what: What<'_>, tag: &str, d: &Directive, scope: Scope) -> Option<Problem> {
+        // The caller writes the pointer.
+        let at = String::new();
         let shown = shown(d);
         if let Some((message, fix)) = directive_form(d, &shown) {
             return Some(problem(code::VIEW, at, message, fix));
@@ -534,7 +534,7 @@ impl<'a> Policy<'a> {
                 ))
             }
             What::Component(c) => {
-                if c.prop(&hyphenate(name)).is_some() {
+                if c.prop(&hyphenated(name)).is_some() {
                     return Ok(());
                 }
                 let props: Vec<&str> = c.props.iter().map(|p| p.name.as_str()).collect();
@@ -559,31 +559,31 @@ impl<'a> Policy<'a> {
     /// Two keys of one element equal after Vue's normalising (camelCase and kebab-case name one
     /// prop), or a static attribute beside a binding of the same key, except `class`.
     fn one_form(element: &Element, problems: &mut Vec<Problem>) {
-        let mut seen: Vec<(String, bool)> = Vec::new();
-        let mut keys: Vec<(String, String, bool)> = element
+        // Each key with whether it is bound and where it is written: an attribute's name or a
+        // directive's index; the pointer is written only for a clash.
+        let mut seen: Vec<(Cow<'_, str>, bool)> = Vec::new();
+        let attributes = element
             .attributes
             .keys()
-            .map(|name| {
-                (
-                    hyphenate(name),
-                    format!("/attributes/{}", escape(name)),
-                    false,
-                )
-            })
-            .collect();
-        keys.extend(element.directives.iter().enumerate().map(|(k, d)| {
-            (
-                directive_key(d),
-                format!("/directives/{k}"),
-                d.name == "bind",
-            )
-        }));
-        for (key, at, bound) in keys {
+            .map(|name| (hyphenated(name), false, Ok(name.as_str())));
+        let directives = element
+            .directives
+            .iter()
+            .enumerate()
+            .map(|(k, d)| (Cow::Owned(directive_key(d)), d.name == "bind", Err(k)));
+        for (key, bound, written) in attributes.chain(directives).collect::<Vec<_>>() {
             let clash = seen
                 .iter()
                 .any(|(k, b)| *k == key && !(key == "class" && *b != bound));
-            seen.push((key.clone(), bound));
-            if clash && !problems.iter().any(|p| p.at == at) {
+            if !clash {
+                seen.push((key, bound));
+                continue;
+            }
+            let at = match written {
+                Ok(name) => format!("/attributes/{}", escape(name)),
+                Err(k) => format!("/directives/{k}"),
+            };
+            if !problems.iter().any(|p| p.at == at) {
                 problems.push(problem(
                     code::VIEW_POLICY,
                     at,
@@ -631,9 +631,9 @@ pub fn escape(segment: &str) -> String {
 
 /// The rule 3 form of a static attribute (`ZN-E519`), when it is one.
 fn static_form(name: &str) -> Option<(String, String)> {
-    let lower = name.to_ascii_lowercase();
-    let listener = "listen with @ or v-on, e.g. @click".to_owned();
-    if lower.starts_with(['^', '.', ':', '@', '#']) || lower.starts_with("v-") {
+    if name.starts_with(['^', '.', ':', '@', '#'])
+        || name.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("v-"))
+    {
         return Some((
             format!(
                 "the plain attribute {name}, named with a binding's prefix, which rule 3 refuses"
@@ -641,16 +641,16 @@ fn static_form(name: &str) -> Option<(String, String)> {
             "write plain attributes without a prefix".to_owned(),
         ));
     }
-    if lower == "style" {
+    if name.eq_ignore_ascii_case("style") {
         return Some((
             "a style attribute, which rule 3 refuses".to_owned(),
             "style through the view's <style scoped> or .css file, with tokens".to_owned(),
         ));
     }
-    if is_on_key(&lower) {
+    if is_on_key(name) {
         return Some((
             format!("an {name} attribute, which rule 3 refuses"),
-            listener,
+            "listen with @ or v-on, e.g. @click".to_owned(),
         ));
     }
     if is_markup_key(name) {
@@ -683,7 +683,7 @@ fn directive_form(d: &Directive, shown: &str) -> Option<(String, String)> {
                 format!("{shown}, an innerHTML or outerHTML binding, which rule 3 refuses"),
                 content,
             )),
-            Some(a) if is_on_key(&a.to_ascii_lowercase()) => Some((
+            Some(a) if is_on_key(a) => Some((
                 format!("{shown}, a binding of an on key, which rule 3 refuses"),
                 "listen with @ or v-on, e.g. @click".to_owned(),
             )),
@@ -693,21 +693,31 @@ fn directive_form(d: &Directive, shown: &str) -> Option<(String, String)> {
     }
 }
 
-/// `on` followed by a letter, compared lowercase.
-fn is_on_key(lower: &str) -> bool {
-    lower
-        .strip_prefix("on")
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|c| c.is_ascii_lowercase())
+/// `on` followed by a letter, in any case.
+fn is_on_key(name: &str) -> bool {
+    name.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on"))
+        && name[2..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
 }
 
 fn is_markup_key(name: &str) -> bool {
-    let folded: String = name
-        .chars()
-        .filter(|&c| c != '-')
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    MARKUP_KEYS.contains(&folded.as_str())
+    let folded = || {
+        name.chars()
+            .filter(|&c| c != '-')
+            .map(|c| c.to_ascii_lowercase())
+    };
+    MARKUP_KEYS.iter().any(|k| folded().eq(k.chars()))
+}
+
+/// [`hyphenate`] without a copy when there is no uppercase letter to change.
+fn hyphenated(name: &str) -> Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(hyphenate(name))
+    } else {
+        Cow::Borrowed(name)
+    }
 }
 
 /// Vue's white space (its tokenizer's ASCII set), never JavaScript's `trim()`.
@@ -740,7 +750,7 @@ fn holds_key(element: &Element, prop: &str) -> bool {
 
 fn prop_kind(what: What<'_>, name: &str) -> Option<PropKind> {
     match what {
-        What::Component(c) => c.prop(&hyphenate(name)).map(|p| p.kind),
+        What::Component(c) => c.prop(&hyphenated(name)).map(|p| p.kind),
         What::Html(_) | What::Template => None,
     }
 }
