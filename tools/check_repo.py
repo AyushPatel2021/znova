@@ -4831,9 +4831,11 @@ TS_REGEX_WORDS = {"return", "typeof", "case", "do", "else", "in", "of", "new", "
                   "yield", "await"}
 
 
-def blank_ts(code: str) -> str:
+def blank_ts(code: str, comments: list[tuple[int, int]] | None = None) -> str:
     """TypeScript with comments and string, template (their `${}` code too) and regular expression literals each
-    turned into spaces, newlines kept, so offsets and line numbers stay true. An unterminated one runs to the end."""
+    turned into spaces, newlines kept, so offsets and line numbers stay true. An unterminated one runs to the end.
+    `comments`, when given, gets each comment's (start, end): a reader that needs real comments only (not text
+    inside a string or a template that looks like one) takes them from there (#761)."""
     out, n = list(code), len(code)
 
     def blank(a: int, b: int) -> None:
@@ -4893,11 +4895,15 @@ def blank_ts(code: str) -> str:
                 j = code.find("\n", i)
                 j = n if j < 0 else j
                 blank(i, j)
+                if comments is not None:
+                    comments.append((i, j))
                 i = j
             elif code.startswith("/*", i):
                 j = code.find("*/", i + 2)
                 j = n if j < 0 else j + 2
                 blank(i, j)
+                if comments is not None:
+                    comments.append((i, j))
                 i = j
             elif c == "/" and (last == "" or last in TS_REGEX_AFTER or last in TS_REGEX_WORDS) \
                     and (j := regex_end(i)) is not None:
@@ -5016,6 +5022,11 @@ def ts_clock_bounds_self_test() -> None:
             "const n = 10 / 2; const k = n / 5; assert.ok(n < 6); });\n")
     blank = blank_ts(good)
     assert len(blank) == len(good) and blank.count("\n") == good.count("\n"), "self-test: blank_ts keeps offsets"
+    # Each real comment's span, line and block, never a string or template that looks like one (#761).
+    spans: list[tuple[int, int]] = []
+    sample = 'a(); // one\nconst s = "// no"; /* two */ const t = `/* no */`;\n'
+    blank_ts(sample, spans)
+    assert [sample[a:b] for a, b in spans] == ["// one", "/* two */"], spans
     assert "10 / 2" in blank and "n / 5" in blank and "assert.ok(performance" not in blank.split("\n", 2)[1], blank
     found = [(code_line(bad, at), unit, kind) for at, unit, kind in ts_clock_bounds(blank_ts(bad), bad)]
     assert found == [(1, "a", "test"), (5, "b", "test"), (8, "c", "test"), (9, "d", "test"), (10, "e", "fn"),
@@ -5107,9 +5118,20 @@ def fixture_versions_self_test() -> None:
 # `_writev`: through `.name` (also `||=`, `&&=`, `??=`), a quoted computed key, or inside a destructuring or
 # parenthesized target (`[s.write] = [f]`, `(s.write) = f`). Nor may it call `Reflect.set`, `Reflect.defineProperty`, `Object.defineProperty`,
 # `defineProperties`, `mock.method` or `spyOn` with arguments that name `stdout` or `stderr` or a quoted writer name,
-# or hand `stdout` or `stderr` to `Object.assign`. Read on blanked code (comments, strings and templates are
-# spaces), so a child script's text that writes to its own stdout passes; a call's arguments are read whole, so a
-# quoted name counts there. No allowlist: capture through a writer the command takes, or run it in a child process.
+# or hand `stdout` or `stderr` to `Object.assign`, nor pass `Object.assign`, `Object.defineProperties`,
+# `Object.defineProperty`, `Object.setPrototypeOf` or `Reflect.setPrototypeOf` (or a bare `assign`, taken from Object
+# by destructuring; never another object's `.assign`) an object literal holding a writer key at its own top level or in
+# a `...{ }` spread there: unquoted (`write:`, the shorthand `{ write }`, a method, accessor, async or generator
+# method), quoted or computed (`["write"]`), so an alias handed over with the key is caught too (#761). A call whose
+# target (first argument) is fresh (`{`, `[`, `new ...`) replaces nothing and passes, and so does a writer key nested
+# in a value or a writer name as a value (#764); `Object.assign(config, { write: false })` is refused, since the
+# gate cannot tell a config from a stream. Read on blanked code (comments, strings and templates are spaces), so a
+# child script's text that writes to its own stdout passes. Blind spots: an object built first and handed over
+# (`const o = { write }; Object.assign(s, o)`), `Object["assign"]`, an aliased `Object.assign`, a key held in a
+# variable (`{ [k]: f }`), a target reached through a literal (`[process.stdout][0]`, `{ s: process.stdout }.s`),
+# `new Proxy(...)`, `Object?.assign`, a parenthesised or conditional argument (`(c ? s : t)`, `({ write })`); the
+# exact-count CI step ("every declared test reported") backs them up. No allowlist:
+# capture through a writer the command takes, or run it in a child process.
 TEST_STDOUT = ("a test replaces a stream's writer (process.stdout.write, stderr.write, a write, _write or _writev "
                "member), which swallows the test runner's own reports over the file's stdout: pass the command a "
                "writer or run it in a child process (#756)")
@@ -5121,18 +5143,79 @@ TEST_STDOUT_QUOTED = re.compile(rf"^\s*([\"'`]){TEST_WRITER}\1\s*$")
 TEST_STDOUT_DEFINE = re.compile(r"(?<![\w$])(?:Reflect\s*\.\s*(?:set|defineProperty)|defineProperty|defineProperties"
                                 r"|method|spyOn)\s*\(")
 TEST_STDOUT_NAMED = re.compile(rf"(?<![\w$])(?:stdout|stderr)(?![\w$])|([\"'`]){TEST_WRITER}\1")
+# `Object.assign`, `Object.defineProperties`, `Object.defineProperty`, `Object.setPrototypeOf` or
+# `Reflect.setPrototypeOf`, or a bare `assign` (taken from Object by destructuring); never another object's `.assign`.
+TEST_STDOUT_OBJECT = re.compile(r"(?<![\w$])(?:(?:Object|Reflect)\s*\.\s*(?:assign|defineProperties|defineProperty"
+                                r"|setPrototypeOf)|assign)\s*\(")
+# A writer key at the start of an object literal's entry, read on the original text: a method (generic ones too),
+# accessor, async or generator method, plain, shorthand, quoted or computed (`["write"]`) key. TEST_WRITER's own
+# `(?![\w$])` keeps a longer name (`writer`) out, so nothing after the key is read.
+TEST_STDOUT_ENTRY = re.compile(r"\s*(?:(?:get|set|async)\b\s*)?(?:\*\s*)?(\[\s*)?([\"'`]?)"
+                               rf"{TEST_WRITER}\2(?(1)\s*\])")
 TEST_STDOUT_HAND = re.compile(r"(?<![\w$])assign\s*\(\s*(?:(?<![\w$])process\s*\.\s*)?(?:stdout|stderr)(?![\w$])"
                               r"(?!\s*[.\[(])")
 
 
+def top_level_parts(code: str, open_at: int, close_at: int) -> list[tuple[int, int]]:
+    """The (start, end) of each comma-separated part between the bracket at `open_at` and its closing one at
+    `close_at`, split only at the commas outside every inner bracket (`code` blanked, so every bracket counts)."""
+    parts, depth, start = [], 0, open_at + 1
+    for k in range(open_at + 1, close_at):
+        c = code[k]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            parts.append((start, k))
+            start = k + 1
+    parts.append((start, close_at))
+    return parts
+
+
+def literal_writer_key(text: str, code: str, open_at: int) -> bool:
+    """Whether the object literal opening at `open_at` holds a writer key at its own top level, or in a `...{ }`
+    spread there (one spread deep each): never a key of an object nested in a value. `code` is blanked; `text` is
+    the original with only its comments blanked, so a quoted key reads as written and a comment hides nothing."""
+    for a, b in top_level_parts(code, open_at, closing(code, open_at)):
+        lead = len(code[a:b]) - len(code[a:b].lstrip())
+        spread = re.match(r"\.\.\.\s*\{", code[a + lead:b])
+        if spread and literal_writer_key(text, code, a + lead + spread.end() - 1):
+            return True
+        # A part starts after a `{` or `,` of code, so its first token is code or a string in key position.
+        if TEST_STDOUT_ENTRY.match(text[a:b]):
+            return True
+    return False
+
+
 def test_stdout_hits(original: str) -> list[int]:
     """The offsets in a test file's text where it replaces a stream's writer (see TEST_STDOUT)."""
-    code = blank_ts(original)
+    comments: list[tuple[int, int]] = []
+    code = blank_ts(original, comments)
+    text = list(original)
+    for a, b in comments:
+        for k in range(a, b):
+            if text[k] != "\n":
+                text[k] = " "
+    uncommented = "".join(text)
     hits = {m.start() for p in (TEST_STDOUT_ASSIGN, TEST_STDOUT_HAND) for m in p.finditer(code)}
     hits |= {m.start() for m in TEST_STDOUT_KEY.finditer(code)
              if TEST_STDOUT_QUOTED.match(original[m.start(1):m.end(1)])}
     hits |= {m.start() for m in TEST_STDOUT_DEFINE.finditer(code)
              if TEST_STDOUT_NAMED.search(original[m.end():closing(code, m.end() - 1)])}
+    for m in TEST_STDOUT_OBJECT.finditer(code):
+        before = code[:m.start()].rstrip()
+        if not m.group(0).startswith(("Object", "Reflect")) and before.endswith("."):
+            continue  # another object's own `.assign(`
+        args = top_level_parts(code, m.end() - 1, closing(code, m.end() - 1))
+        target = code[args[0][0]:args[0][1]].strip()
+        # A fresh target (`{`, `[` or `new ...`) cannot be a stream that exists: nothing is replaced.
+        if not target or target[0] in "{[" or re.match(r"new(?![\w$])", target):
+            continue
+        for a, b in args[1:]:
+            lead = len(code[a:b]) - len(code[a:b].lstrip())
+            if code[a + lead:a + lead + 1] == "{" and literal_writer_key(uncommented, code, a + lead):
+                hits.add(m.start())
     # A destructuring or parenthesized target: an enclosing bracket that an `=` follows (`[s.write] = [f]`).
     groups, stack = [], []
     for k, c in enumerate(code):
@@ -5150,7 +5233,9 @@ def test_stdout_hits(original: str) -> list[int]:
 def check_test_stdout(files: list[str], cwd: Path) -> list[str]:
     errors = []
     for f, original in read_many([f for f in files if f.endswith(TEST_FILE_SUFFIX)], cwd).items():
-        errors += [f"{f}:{code_line(original, at)}: {TEST_STDOUT}" for at in test_stdout_hits(original)]
+        # One finding per line, however many forms on it match.
+        lines = sorted({code_line(original, at) for at in test_stdout_hits(original)})
+        errors += [f"{f}:{line}: {TEST_STDOUT}" for line in lines]
     return errors
 
 
@@ -5181,7 +5266,26 @@ def test_stdout_self_test() -> None:
            "({ a: o.write } = parts);\n"
            "Reflect.defineProperty(s, '_writev', { value: fake });\n"
            'mock.method(s, "write");\n'
-           "(s.write) = fake;\n")
+           "(s.write) = fake;\n"
+           "const t = process.stdout; Object.assign(t, { write: fake });\n"
+           "Object.defineProperties(s, { write: { value: fake } });\n"
+           "Object.assign(s, { write });\n"
+           "Object.assign(s, { a: 1, _writev(c) { return true; } });\n"
+           "Object.assign(s, { get _write() { return fake; } });\n"
+           'Object.assign(s, { "write": fake });\n'
+           # A generator method, setPrototypeOf, a bare assign taken from Object, a spread, a computed key, a
+           # commented key, an async method, a later source, and an ambiguous `write: false` (#764).
+           "Object.assign(s, { *write(c) {} });\n"
+           "Object.setPrototypeOf(s, { write: fake });\n"
+           "Reflect.setPrototypeOf(s, { _writev: fake });\n"
+           "const { assign } = Object; assign(s, { write: fake });\n"
+           "Object.assign(s, { a: 1, ...{ write: fake } });\n"
+           'Object.assign(s, { ["write"]: fake });\n'
+           "Object.assign(s, { /* c */ write: fake });\n"
+           "Object.assign(s, { async _write(c) {} });\n"
+           "Object.assign(s, {}, { write: fake });\n"
+           "Object.assign(config, { write: false });\n"
+           "Object.assign(s, { write<T>(c: T) { return true; } });\n")
     good = ("process.stdout.write(text);\n"
             "if (process.stdout.write === real) {}\n"
             "const write = process.stdout.write.bind(process.stdout);\n"
@@ -5198,9 +5302,30 @@ def test_stdout_self_test() -> None:
             'Object.defineProperty(target, "name", { value: 1 });\n'
             "mock.method(clock, 'now');\n"
             "if (x.write == y) {}\n"
-            "rewrite = 1; obj.writes = 2;\n")
+            "rewrite = 1; obj.writes = 2;\n"
+            "Object.assign(opts, { writer: 1, rewrite: 2, writes });\n"
+            "Object.defineProperties(o, { name: { value: 1 } });\n"
+            "Object.assign(target, { out: (t) => write(t), err: write });\n"
+            "Object.defineProperty(o, 'name', { value: 'overwrite' });\n"
+            # Ordinary code the widened gate refused (#764): a quoted writer name as a value, a writer key deeper
+            # than the literal's own top level, a fresh target, another object's `.assign`, a commented key.
+            "Object.assign(target, { mode: 'write' });\n"
+            "Object.assign(target, { run: () => { write(t); } });\n"
+            "Object.assign(target, f(a, write(t)));\n"
+            "Object.defineProperty(o, 'x', { value: () => { lines.push(1), write(2); } });\n"
+            "Object.assign(out, { stream: new Writable({ write(chunk, enc, cb) { cb(); } }) });\n"
+            "Object.defineProperty(s, 'x', { value: { write: fake } });\n"
+            "Object.assign({}, base, { write: true });\n"
+            "Object.assign([], { write: 1 });\n"
+            "Object.assign(new Writable(), { write: fake });\n"
+            "form.assign({ write: true });\n"
+            "form . assign(s, { write: true });\n"
+            'Object.assign(t, { label: "write", n: `_write` });\n'
+            "Object.assign(t, { /* write: */ a: 1 });\n"
+            "Object.assign(t, { writer, rewrite: 1, [key]: 2 });\n")
+    every = list(range(1, len(bad.splitlines()) + 1))
     found = sorted({code_line(bad, at) for at in test_stdout_hits(bad)})
-    assert found == list(range(1, 27)), found
+    assert found == every, found
     assert test_stdout_hits(good) == [], [code_line(good, at) for at in test_stdout_hits(good)]
     for line in bad.splitlines():
         assert test_stdout_hits(line + "\n"), f"self-test: missed alone: {line}"
@@ -5215,7 +5340,7 @@ def test_stdout_self_test() -> None:
         (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
         git("add", "Cargo.toml", "packages", cwd=root)
         errors = check_test_stdout(git("ls-files", cwd=root).splitlines(), root)
-        assert errors == [f"packages/a/test/bad.test.ts:{n}: {TEST_STDOUT}" for n in range(1, 27)], errors
+        assert errors == [f"packages/a/test/bad.test.ts:{n}: {TEST_STDOUT}" for n in every], errors
         assert any(e == f"packages/a/test/bad.test.ts:4: {TEST_STDOUT}" for e in run(root, staged=False)), \
             "self-test: run skips the gate"
     assert "check_test_stdout(files, cwd)" in inspect.getsource(run), "run() must call check_test_stdout"
