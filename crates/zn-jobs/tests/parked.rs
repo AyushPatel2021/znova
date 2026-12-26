@@ -138,7 +138,7 @@ async fn suspend_parks_then_listing_skips() -> common::Result {
     // A page of each per lease: 1,000 ready and both running, then 1,000, then the last 500.
     let first = worker.pass_admitted(T1, Admit::Suspended).await?;
     assert_eq!((first.parked, first.expired), (1002, 1), "{first:?}");
-    assert!(first.outcomes.is_empty());
+    assert_eq!(first.outcomes, [] as [(i64, Outcome); 0]);
     assert_eq!(
         worker.pass_admitted(T1, Admit::Suspended).await?.parked,
         1000
