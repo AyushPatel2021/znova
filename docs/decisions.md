@@ -8207,8 +8207,12 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    attribute would be lost. A reference prop (`name`, `widget`, `action`, `roles`, `view`) is static, a bound one is
    `ZN-E532`; `role-only`'s `roles` are space-separated ids, each visible to the module that wrote them. A wrong child
    tag or a missing required prop is `ZN-E531`, content an op puts into a component that takes none is `ZN-E536`.
-   The registry stores the patches at load (`Registry::view_patches`, in install order then by id) and offers
-   `Registry::merged(id)` and `Registry::builds_on` to tools and tests. Every view whose file is clean is merged,
+   The registry stores the patches at load (`Registry::view_patches`, in install order then by id) and builds the one
+   builds-on relation the merge reads, each module's direct and indirect dependencies, once in install order and only
+   when a module patches a view. `Registry::merged(id)` merges exactly as `zn check` does (one function): under the
+   element policy, a patch file refused on its own left out, `None` for a view whose file is refused, so it never
+   returns a tree `zn check` did not judge. The merged sibling rules take one pass over each parent's children,
+   carrying whether a chain is open and the latest op before, never a search per `v-else`. Every view whose file is clean is merged,
    patched or not, and one walk of the merged tree judges each reference against the module that wrote it (a key a
    `set` wrote by the setter's module, any other by the node's origin), with a `children` or `ref_many` field's
    target as the scope inside it. `zn check` points a template or patch pointer at `views/<name>.vue`, at the deepest

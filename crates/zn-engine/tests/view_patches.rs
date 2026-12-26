@@ -1920,3 +1920,66 @@ fn an_added_element_without_an_id_is_named_once_at_the_top_of_its_content() {
         Vec::<Finding>::new()
     );
 }
+
+// ── a long v-if chain, judged in one pass over each parent's children ──
+
+#[test]
+fn a_long_v_else_if_chain_keeps_its_findings() {
+    const LINKS: usize = 4_000;
+    let link = |i: usize, name: &str| {
+        let mut d = json!({"name": name, "line": 3});
+        if name != "else" {
+            d["expression"] = json!("a");
+        }
+        json!({"tag": "p", "line": 3, "attributes": {"id": format!("c{i}")}, "directives": [d]})
+    };
+    let mut template: Vec<Json> = (0..LINKS)
+        .map(|i| link(i, if i == 0 { "if" } else { "else-if" }))
+        .collect();
+    template.push(link(LINKS, "else"));
+    let mut m = base();
+    m[SALES]["views"][0]["template"] = json!(template);
+    let div = |id: &str| json!({"tag": "div", "line": 3, "attributes": {"id": id}});
+    let found = |patches: Vec<Json>| -> Vec<(&'static str, String, String)> {
+        let mut all = m.clone();
+        all.extend(patches);
+        check(&all.into_iter().map(manifest).collect::<Vec<_>>())
+            .into_iter()
+            .map(|f| (f.code, f.module, f.pointer))
+            .collect()
+    };
+    // Untouched, every link follows the one before it.
+    assert_eq!(found(vec![]), vec![]);
+    // A removed link leaves a stand-in, which breaks nothing; nor does an add after the v-else.
+    let last = format!("c{LINKS}");
+    assert_eq!(
+        found(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([remove("c2000"), add(&last, "below", &[div("tail")])]),
+        )]),
+        vec![]
+    );
+    // An element added inside the chain breaks only the link after it, each blamed on its add.
+    assert_eq!(
+        found(vec![
+            patcher(
+                "aone",
+                &["sales"],
+                &[],
+                &json!([add("c1000", "below", &[div("x")])])
+            ),
+            patcher(
+                "btwo",
+                &["sales"],
+                &[],
+                &json!([remove("c3000"), add("c3998", "below", &[div("y")])]),
+            ),
+        ]),
+        vec![
+            key(code::MERGED_VIEW, "aone", "/view_patches/0/ops/0"),
+            key(code::MERGED_VIEW, "btwo", "/view_patches/0/ops/1"),
+        ]
+    );
+}
