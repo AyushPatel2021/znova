@@ -96,6 +96,7 @@ jobs:
           cp "$(build)" "$RUNNER_TEMP/new"
           git fetch --depth=1 origin "$PROBE_BASE"
           git show "$PROBE_BASE:crates/zn-runtime/src/quickjs/mod.rs" > crates/zn-runtime/src/quickjs/mod.rs
+          git show "$PROBE_BASE:crates/zn-runtime/src/quickjs/tests.rs" > crates/zn-runtime/src/quickjs/tests.rs
           cp "$(build)" "$RUNNER_TEMP/old"
           for code in old new; do
             for q in 100000 1000000000; do
