@@ -1235,7 +1235,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     condition naming `me.tenant` alone is refused too; `ZN-M202` also refuses a `field` that is not a string.
     An extension's `checks: { name: false }` needed no change (the SDK cannot see the target's checks; the engine
     resolves the name). The manifest schema's `caller` branch comes with the engine pull request, so until it
-    lands a module declaring a caller check builds no manifest; no example or module declares one yet.
+    lands a module declaring a caller check builds no manifest; no example or module declares one yet, and the
+    end-to-end build test (a module with a caller check through zn-build) lands with that pull request.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
