@@ -71,6 +71,18 @@ fn each_check_vector_gives_exactly_its_findings() {
             .collect();
         assert_eq!(judged(module_with(&v, &case["constraint"])), want, "{name}");
     }
+    // The vectors name the codes zn check raises, each at least once.
+    let mut named: Vec<&str> = list
+        .iter()
+        .flat_map(|c| c["findings"].as_array().into_iter().flatten())
+        .filter_map(|f| f[0].as_str())
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    assert_eq!(
+        named,
+        [code::CALLER_READ, code::CALLER_CONTEXT, code::CALLER_FIELD]
+    );
     // The module itself, without a caller check, is clean.
     assert_eq!(judged(v["module"].clone()), Vec::new());
 }
