@@ -192,36 +192,12 @@ fn op_shape(
     op: &Op,
     findings: &mut Vec<Finding>,
 ) -> bool {
-    // Every value of the op is bounded before any grammar reads it (the build's order), and an op
-    // with a value past its bound is judged no further.
-    let values = [("/target".to_owned(), op.target.as_str())]
-        .into_iter()
-        .chain(op.to.as_deref().map(|to| ("/to".to_owned(), to)))
-        .chain(
-            op.unset
-                .iter()
-                .enumerate()
-                .map(|(u, key)| (format!("/unset/{u}"), key.as_str())),
-        );
-    let mut clean = true;
-    for (key, value) in values {
-        if value.len() > MAX_VIEW_ATTR_BYTES {
-            clean = refuse(
-                findings,
-                module,
-                format!("{at}{key}"),
-                format!(
-                    "{} holds {} bytes, more than {MAX_VIEW_ATTR_BYTES}",
-                    &key[1..],
-                    value.len()
-                ),
-                "target the element by its id, or through fewer ancestors",
-            );
-        }
-    }
-    if !clean {
+    // Every value of the op is bounded before any grammar or target resolution reads it (the build's
+    // order, decisions 4.4 part 2), and an op with a value past its bound is judged no further.
+    if !values_bounded(module, at, op, findings) {
         return false;
     }
+    let mut clean = true;
     if let Some(content) = &op.content
         && let Some(deep) = too_deep(content, &format!("{at}/content"), 3)
     {
@@ -683,4 +659,60 @@ fn refuse(
 ) -> bool {
     findings.push(Finding::error(code::VIEW_PATCH, module, at, message).fix(fix));
     false
+}
+
+/// Whether every value of an op is within `MAX_VIEW_ATTR_BYTES`: `target`, `to`, each `unset` key, and a
+/// `set`'s attribute values and directive expressions; one `ZN-E535` finding per value past it.
+fn values_bounded(module: &str, at: &str, op: &Op, findings: &mut Vec<Finding>) -> bool {
+    let path = "target the element by its id, or through fewer ancestors";
+    let script = "move the value into the view's script";
+    let values = [("/target".to_owned(), "target", op.target.as_str(), path)]
+        .into_iter()
+        .chain(
+            op.to
+                .as_deref()
+                .map(|to| ("/to".to_owned(), "to", to, path)),
+        )
+        .chain(op.unset.iter().enumerate().map(|(u, key)| {
+            (
+                format!("/unset/{u}"),
+                "an unset key",
+                key.as_str(),
+                "unset the attribute by its name",
+            )
+        }))
+        .chain(op.attributes.iter().map(|(name, value)| {
+            (
+                format!("/attributes/{}", escape(name)),
+                name.as_str(),
+                value.as_str(),
+                script,
+            )
+        }))
+        .chain(op.directives.iter().enumerate().filter_map(|(k, d)| {
+            d.expression.as_deref().map(|e| {
+                (
+                    format!("/directives/{k}"),
+                    "an expression",
+                    e,
+                    "move the expression into the view's script",
+                )
+            })
+        }));
+    let mut clean = true;
+    for (key, what, value, fix) in values {
+        if value.len() > MAX_VIEW_ATTR_BYTES {
+            clean = refuse(
+                findings,
+                module,
+                format!("{at}{key}"),
+                format!(
+                    "{what} holds {} bytes, more than {MAX_VIEW_ATTR_BYTES}",
+                    value.len()
+                ),
+                fix,
+            );
+        }
+    }
+    clean
 }

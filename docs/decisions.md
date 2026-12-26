@@ -8050,8 +8050,8 @@ installation. The manifest is untrusted, so `zn check` runs again everything the
   "Views"); else `<tag>@<n>`, its rank among the file's elements of that tag with no id of the first two kinds.
   Computed in zn-engine only (`views/ids.rs`).
 - An element a patch adds gets its explicit `id` or its naming attribute, never a positional id; one with neither is
-  not addressable (`ZN-E534` names it at the top of an op's content or a wrap's `with`; its descendants come and go
-  with it and are not named again, so a large block warns once). Reason: a positional id from a patch would collide with the base's numbering
+  not addressable (`ZN-E534` names it at the top of an op's content or a wrap's `with`; the descendants of any added
+  element come and go with it and are not named again, so a large block warns once). Reason: a positional id from a patch would collide with the base's numbering
   and depend on the order.
 - Ids are unique among the live elements of the merged tree: a duplicate in one file, or an element a patch adds whose
   id is live, is `ZN-E533`. An id in the gone map (part 6) may be reused by a swap's content.

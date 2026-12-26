@@ -1113,6 +1113,16 @@ fn each_refusal_of_a_patch_entry_in_the_registry() {
             .any(|f| f.code == code::VIEW_PATCH && f.pointer == "/view_patches"),
         "{found:#?}"
     );
+    // At the bound the count is accepted: each patch after the first names the view again (its own
+    // "two files" finding at `/view_patches/<i>/view`), never the list.
+    let mut full = patcher("extra", &["sales"], &[], &Json::Null);
+    full["view_patches"] = json!(many[..MAX_VIEW_PATCHES]);
+    let found = run(vec![full]);
+    assert!(
+        found.iter().all(|f| f.pointer != "/view_patches"),
+        "{found:#?}"
+    );
+    assert_eq!(found.len(), MAX_VIEW_PATCHES - 1, "one per repeated view");
 }
 
 #[test]
@@ -1670,7 +1680,9 @@ fn the_patch_files_own_bounds_at_their_edges() {
 fn each_value_of_an_op_at_its_bound() {
     let one = |ops: Json| run(vec![patcher("extra", &["sales"], &["note"], &ops)]);
     let long = "a".repeat(MAX_VIEW_ATTR_BYTES + 1);
-    // Bounded before the grammar reads it, and judged no further: one finding each, no ZN-E536.
+    // Bounded before the grammar reads it, and judged no further: one finding each, no ZN-E536. A set's
+    // attribute value and expression name a target that does not resolve, so the bound is proven to
+    // come before target resolution (a later bound would add the target's own finding).
     for (op, pointer) in [
         (remove(&long), "/view_patches/0/ops/0/target"),
         (
@@ -1680,6 +1692,15 @@ fn each_value_of_an_op_at_its_bound() {
         (
             json!({"op": "set", "target": "customer", "unset": ["help", long], "line": 3}),
             "/view_patches/0/ops/0/unset/1",
+        ),
+        (
+            json!({"op": "set", "target": "nowhere", "attributes": {"label": long}, "line": 3}),
+            "/view_patches/0/ops/0/attributes/label",
+        ),
+        (
+            json!({"op": "set", "target": "nowhere", "line": 3,
+                "directives": [{"name": "if", "expression": long, "line": 3}]}),
+            "/view_patches/0/ops/0/directives/0",
         ),
     ] {
         let found = one(json!([op]));
@@ -1701,13 +1722,27 @@ fn each_value_of_an_op_at_its_bound() {
         one(json!([{"op": "set", "target": "customer", "unset": [at_bound], "line": 3}])),
         Vec::<Finding>::new()
     );
-    // The patched view's name.
-    let mut named = patcher("extra", &["sales"], &[], &json!([remove("customer")]));
-    named["view_patches"][0]["view"] = json!(long);
+    // A set's attribute value and directive expression at the bound are kept.
     assert_eq!(
-        only(vec![named]),
-        key(code::VIEW_PATCH, "extra", "/view_patches/0/view")
+        one(
+            json!([{"op": "set", "target": "customer", "attributes": {"label": at_bound}, "line": 3}])
+        ),
+        Vec::<Finding>::new()
     );
+    assert_eq!(
+        one(json!([{"op": "set", "target": "customer", "line": 3,
+            "directives": [{"name": "if", "expression": at_bound, "line": 3}]}])),
+        Vec::<Finding>::new()
+    );
+    // A `to` at the bound is read by its grammar, as a target is.
+    let found = one(
+        json!([{"op": "move", "target": "customer", "to": at_bound, "place": "end", "line": 3}]),
+    );
+    let [f] = found.as_slice() else {
+        panic!("one finding: {found:#?}");
+    };
+    assert_eq!(f.pointer, "/view_patches/0/ops/0/to");
+    assert!(!f.message.contains("bytes"), "{}", f.message);
     // An interpolation in added content.
     let holding = |n: usize| {
         json!([add(
@@ -1982,4 +2017,34 @@ fn a_long_v_else_if_chain_keeps_its_findings() {
             key(code::MERGED_VIEW, "btwo", "/view_patches/0/ops/1"),
         ]
     );
+}
+
+#[test]
+fn the_patched_view_name_at_its_bound() {
+    let long = "a".repeat(MAX_VIEW_ATTR_BYTES + 1);
+    let at_bound = "a".repeat(MAX_VIEW_ATTR_BYTES);
+    // The patched view's name: past the bound refused for its length, at it looked up (no such view).
+    let named = |name: &str| {
+        let mut m = patcher("extra", &["sales"], &[], &json!([remove("customer")]));
+        m["view_patches"][0]["view"] = json!(name);
+        run(vec![m])
+    };
+    let found = named(&long);
+    let [f] = found.as_slice() else {
+        panic!("one finding: {found:#?}");
+    };
+    assert_eq!(
+        (f.code, f.pointer.as_str()),
+        (code::VIEW_PATCH, "/view_patches/0/view")
+    );
+    assert!(f.message.contains("bytes"), "{}", f.message);
+    let found = named(&at_bound);
+    let [f] = found.as_slice() else {
+        panic!("one finding: {found:#?}");
+    };
+    assert_eq!(
+        (f.code, f.pointer.as_str()),
+        (code::PATCH_TARGET, "/view_patches/0/view")
+    );
+    assert!(!f.message.contains("bytes"), "{}", f.message);
 }
