@@ -345,3 +345,139 @@ pub async fn with_audit(test: impl AsyncFnOnce(&TestDb) -> Result) -> Result {
     ran?;
     Ok(dropped?)
 }
+
+// ── the real due listing, admission switched, for the barren skip's tests (#732) ──
+
+/// Applies the cross-tenant listings (`zn_due_tenants`, owned by the across role) to `t`, as the
+/// server's migrator does at start.
+pub async fn across(t: &TestDb) -> Result {
+    let across = AppRole::new(Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?;
+    let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    let app = AppRole::new(Ident::new("zn_app")?)?;
+    for migration in zn_sql::across::framework_migrations(&app, &across)? {
+        m.apply(&migration).await?;
+    }
+    m.unlock().await?;
+    Ok(())
+}
+
+/// The real due listing (`zn_due_tenants`, its full window), every tenant under framework work only
+/// while `held` is set (as the server answers for a held or suspended tenant, or for every tenant
+/// while its admission view is stale), counting its listings.
+pub struct Listing {
+    db: Db,
+    pub held: std::sync::atomic::AtomicBool,
+    pub listings: AtomicUsize,
+}
+
+impl Listing {
+    pub fn new(db: &Db, held: bool) -> Self {
+        Self {
+            db: db.clone(),
+            held: std::sync::atomic::AtomicBool::new(held),
+            listings: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl zn_jobs::Due for Listing {
+    async fn due(
+        &self,
+        after: zn_jobs::Resume,
+        limit: u32,
+    ) -> std::result::Result<zn_jobs::DuePage, zn_sql::DbError> {
+        self.listings.fetch_add(1, Ordering::SeqCst);
+        let admit = if self.held.load(Ordering::SeqCst) {
+            zn_jobs::Admit::FrameworkOnly
+        } else {
+            zn_jobs::Admit::All
+        };
+        let due = self
+            .db
+            .due_tenants(after, limit, zn_sql::across::MAX_DUE_SCAN)
+            .await?;
+        Ok(zn_jobs::DuePage {
+            tenants: due
+                .tenants
+                .iter()
+                .map(|d| zn_jobs::DueTenant {
+                    tenant: d.tenant,
+                    admit,
+                    ready: d.ready,
+                    schedules: d.schedules,
+                })
+                .collect(),
+            resume: due.resume,
+        })
+    }
+}
+
+/// The value of the series `series` of `worker` (0 when absent).
+pub fn sample(worker: &zn_jobs::Worker, series: &str) -> f64 {
+    let mut out = String::new();
+    zn_obs::text::render(worker.registry(), &[], &mut out);
+    out.lines()
+        .find_map(|l| l.strip_prefix(series)?.strip_prefix(' '))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0.0)
+}
+
+/// Wakes the loop of `worker` until `listings` reaches `n`; a hang guard of 2,000 tries.
+pub async fn rounds(worker: &zn_jobs::Worker, listings: &AtomicUsize, n: usize) -> Result {
+    for _ in 0..2000 {
+        if listings.load(Ordering::SeqCst) >= n {
+            return Ok(());
+        }
+        worker.wake();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Err(format!("only {} listings of {n}", listings.load(Ordering::SeqCst)).into())
+}
+
+/// Wakes the loop of `worker` until job `id` of `tenant` is done; a hang guard of 2,000 tries.
+pub async fn done(worker: &zn_jobs::Worker, db: &Db, tenant: TenantId, id: i64) -> Result {
+    for _ in 0..2000 {
+        if row(db, tenant, id).await?.0 == "done" {
+            return Ok(());
+        }
+        worker.wake();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Err(format!("job {id} never ran: {:?}", row(db, tenant, id).await?).into())
+}
+
+/// Serves `due` with `worker`, counting what the loop's own task sends, while `drive` runs; then
+/// stops.
+pub async fn serve_while(
+    worker: &zn_jobs::Worker,
+    due: &impl zn_jobs::Due,
+    drive: impl Future<Output = Result>,
+) -> Result<zn_testkit::Counts> {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let driving = async {
+        let driven = drive.await;
+        let _ = stop.send(());
+        driven
+    };
+    let serving = zn_testkit::measure(worker.serve(due, async {
+        drop(stopped.await);
+    }));
+    let (driven, ((), sent)) = tokio::join!(driving, serving);
+    driven.map(|()| sent)
+}
+
+/// Wakes the loop of `worker` until it skipped a barren tenant's visit `n` times in all; a hang
+/// guard of 2,000 tries.
+pub async fn skips(worker: &zn_jobs::Worker, n: f64) -> Result {
+    let skipped = || sample(worker, "zn_jobs_visits_skipped_total");
+    for _ in 0..2000 {
+        if skipped() >= n {
+            return Ok(());
+        }
+        worker.wake();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Err(format!("only {} skipped visits of {n}", skipped()).into())
+}

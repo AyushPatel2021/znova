@@ -999,7 +999,14 @@ only wake a worker sooner.
   starts over, when the tenant is listed with more due jobs than the fewest seen since its barren visit
   (a job enqueued for it or come due since, from any process: the listing's count is the one signal
   every worker shares, and no wake names a tenant; the fewest, so jobs another worker leased meanwhile
-  never hide a later enqueue, review of #726), and when a visit finds work. A tenant listed at the
+  never hide a later enqueue, review of #726), when it is listed under another admission than its
+  barren visit's (#732: released, reactivated, or every tenant once a stale admission view is read again,
+  when jobs it could not run may run; a barren visit under another admission starts the back-off over
+  too), and when a visit finds work. A listing whose two job halves both walk past the tenant without
+  listing it with a due job (no ready job due, no lease expired: the count is their sum) lowers the
+  fewest to 0 (#732), so a job enqueued after its due jobs all left the set (leased by another worker,
+  say) still reads as more; the skips are kept in tenant order and a listing reads only those inside the
+  range its ready half walked (at most two ranges), sending nothing. A tenant listed at the
   listing's count cap (`zn_sql::across::READY_CAP`, 1,000 due jobs) is skipped one poll each time and
   never backed off: its count cannot rise, so a job enqueued for it would otherwise wait out the whole
   skip. Clearing such skips on an enqueue wake was weighed (review of #726) and not taken: no
@@ -1007,7 +1014,8 @@ only wake a worker sooner.
   correctness path), so it would not reach a real enqueue, while the one-poll skip bounds every such
   wait at a poll; the cost is the old one visit per poll for a tenant holding 1,000 or more due jobs of
   kinds no worker here runs. A job enqueued for a backed-off tenant waits at most the skip only when
-  another job of the tenant left the due set in the same listing interval. The burial past the grace
+  as many of its due jobs left the set before the walk next reached it (between two listings that
+  walked past it), so the count it is listed with never rose above the fewest. The burial past the grace
   waits at most one skip too. A skip that ended is kept for one `ZN_JOBS_BARREN_MAX_MS` more, so the
   doubling survives a due listing that reaches the tenant late (round robin over many such tenants),
   then dropped by a walk that runs at most once a poll (never on each round a job's end starts): the
@@ -1019,8 +1027,11 @@ only wake a worker sooner.
   after the first visit send no statement; a due schedule is still ticked; a visit that finds work
   clears the skip; a tenant short of an effect slot is never skipped, so its next effect job is leased
   on the round its first one's end starts; a listing with one due job more visits it at once and the job
-  runs; the doubling, the setting's limits, the start over, the fewest count kept, no back-off at the
-  count cap and the walk once a poll in `serve/tests.rs`), `tests/logs.rs` (the line names the kinds). *Prepared lease*
+  runs; with the real listing, a job enqueued for a backed-off tenant runs at once, also after its due
+  jobs all left the set; the doubling, the setting's limits, the start over, the fewest count kept, no
+  back-off at the count cap, the walk once a poll, another admission and the ranges a listing walked
+  in `serve/tests.rs`), `tests/admission.rs` (backed off while held, released, the job runs within a
+  poll), `tests/logs.rs` (the line names the kinds). *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
   of execution. Each writer connection now prepares it once and runs it on one generic plan. Measured

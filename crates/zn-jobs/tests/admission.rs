@@ -244,3 +244,44 @@ async fn a_job_runs_as_a_user_only_when_its_kind_loads_the_user_again() -> commo
     assert_eq!(compose_runs.started(), [composed]);
     Ok(())
 }
+
+// ── a release ends the barren skip of a held tenant (#732) ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_backed_off_while_held_runs_its_job_within_a_poll_of_its_release() -> common::Result
+{
+    let t = database().await?;
+    common::across(&t).await?;
+    let module = Recorder::new(Act::Succeed);
+    // A poll of an hour and a longest skip of an hour: only wakes start rounds, and a job its skip
+    // held back would wait an hour.
+    let mut config = quick();
+    config.poll = std::time::Duration::from_hours(1);
+    config.barren_max = zn_jobs::MAX_BARREN_SKIP;
+    let w = Worker::new(
+        t.db().clone(),
+        Handlers::new().with(MODULE, module.clone()),
+        vec![],
+        config,
+    )?;
+    let job = NewJob::new(MODULE, nothing(), RunAs::Role("test:worker".into()));
+    let id = add(&t, T1, &job).await?;
+    let listing = common::Listing::new(t.db(), true);
+    let drive = async {
+        // Held: nothing leases its module job, so its first visit is barren and the rounds after it
+        // skip it, backed off.
+        common::skips(&w, 5.0).await?;
+        assert_eq!(row(t.db(), T1, id).await?.0, "ready");
+        assert!(module.started().is_empty());
+        // Released: listed with the same one due job under another admission, so the next round
+        // visits it and the job runs, never waiting out its skip.
+        listing
+            .held
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        common::done(&w, t.db(), T1, id).await?;
+        assert_eq!(module.started(), [id]);
+        Ok(())
+    };
+    Box::pin(common::serve_while(&w, &listing, Box::pin(drive))).await?;
+    Ok(())
+}
