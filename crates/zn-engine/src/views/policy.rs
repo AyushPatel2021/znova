@@ -21,7 +21,8 @@ use zn_template::url::{Mode, static_url};
 
 use crate::check::code;
 use crate::manifest::{
-    Arity, Directive, Element, MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, MAX_VIEW_ID_BYTES, ViewPolicy,
+    Arity, Directive, DirectivePolicy, Element, MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS,
+    MAX_VIEW_ID_BYTES, ViewPolicy,
 };
 use crate::view_components::{Component, Components, PropKind};
 
@@ -115,7 +116,7 @@ impl<'a> Policy<'a> {
                 "give the <template> one of v-if, v-else-if, v-else, v-for or v-slot, or write its children without it",
             ));
         }
-        self.one_form(element, &mut problems);
+        Self::one_form(element, &mut problems);
         if scope == Scope::Element
             && let What::Component(c) = what
         {
@@ -285,6 +286,28 @@ impl<'a> Policy<'a> {
                 "a <template> carries v-if, v-else-if, v-else, v-for, v-slot and :key only",
             );
         }
+        if let Some(p) = self.parts(rule, d, &shown, &at) {
+            return Some(p);
+        }
+        self.uses(what, tag, d, &shown, &at, scope)
+    }
+
+    /// A directive's argument, modifiers and expression against its rule.
+    fn parts(
+        &self,
+        rule: &DirectivePolicy,
+        d: &Directive,
+        shown: &str,
+        at: &str,
+    ) -> Option<Problem> {
+        let refuse = |message: String, fix: &str| {
+            Some(problem(
+                code::VIEW_POLICY,
+                at.to_owned(),
+                message,
+                fix.to_owned(),
+            ))
+        };
         match (rule.argument, d.argument.as_deref()) {
             (Arity::None, Some(_)) => {
                 return refuse(
@@ -344,6 +367,28 @@ impl<'a> Policy<'a> {
             }
             _ => {}
         }
+        None
+    }
+
+    /// What a directive does on this element: a binding's key, `v-slot` and `v-model` where they
+    /// apply.
+    fn uses(
+        &self,
+        what: What<'_>,
+        tag: &str,
+        d: &Directive,
+        shown: &str,
+        at: &str,
+        scope: Scope,
+    ) -> Option<Problem> {
+        let refuse = |message: String, fix: &str| {
+            Some(problem(
+                code::VIEW_POLICY,
+                at.to_owned(),
+                message,
+                fix.to_owned(),
+            ))
+        };
         match d.name.as_str() {
             "bind" => {
                 let argument = d.argument.as_deref().unwrap_or_default();
@@ -353,21 +398,21 @@ impl<'a> Policy<'a> {
                     }
                     return Some(problem(
                         code::VIEW_ID,
-                        at,
+                        at.to_owned(),
                         "a bound id: an element's id is its address in the tree".to_owned(),
                         "write the id as a static id=\"...\"".to_owned(),
                     ));
                 }
-                if let Some(p) = self.refused(argument, &at) {
+                if let Some(p) = self.refused(argument, at) {
                     return Some(p);
                 }
-                if let Err(p) = self.allows(what, tag, argument, true, &at) {
+                if let Err(p) = self.allows(what, tag, argument, true, at) {
                     return Some(p);
                 }
                 if let Some(kind) = prop_kind(what, argument).filter(|k| is_reference(*k)) {
                     return Some(problem(
                         code::VIEW_REFERENCE,
-                        at,
+                        at.to_owned(),
                         format!(
                             "{shown} binds a {} reference, which zn check cannot see",
                             reference_name(kind)
@@ -512,7 +557,7 @@ impl<'a> Policy<'a> {
 
     /// Two keys of one element equal after Vue's normalising (camelCase and kebab-case name one
     /// prop), or a static attribute beside a binding of the same key, except `class`.
-    fn one_form(&self, element: &Element, problems: &mut Vec<Problem>) {
+    fn one_form(element: &Element, problems: &mut Vec<Problem>) {
         let mut seen: Vec<(String, bool)> = Vec::new();
         let mut keys: Vec<(String, String, bool)> = element
             .attributes

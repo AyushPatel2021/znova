@@ -8,7 +8,7 @@ fn nodes(value: serde_json::Value) -> Vec<Node> {
     serde_json::from_value(value).unwrap_or_else(|e| panic!("nodes: {e}"))
 }
 
-fn element(value: serde_json::Value) -> Element {
+fn element(value: &serde_json::Value) -> Element {
     match nodes(json!([value])).pop() {
         Some(Node::Element(e)) => e,
         other => panic!("not an element: {other:?}"),
@@ -71,7 +71,7 @@ fn an_explicit_id_wins_over_a_naming_value_and_an_empty_value_names_nothing() {
 #[test]
 fn an_added_element_has_its_explicit_id_or_its_naming_value_or_none() {
     let c = Components::framework();
-    let explicit = element(json!({"tag": "div", "line": 3, "attributes": {"id": "box"}}));
+    let explicit = element(&json!({"tag": "div", "line": 3, "attributes": {"id": "box"}}));
     assert_eq!(
         added_id(&explicit, &c),
         Some(ElementId {
@@ -79,15 +79,15 @@ fn an_added_element_has_its_explicit_id_or_its_naming_value_or_none() {
             kind: IdKind::Explicit
         })
     );
-    let named = element(json!({"tag": "field", "line": 3, "attributes": {"name": "total"}}));
+    let named = element(&json!({"tag": "field", "line": 3, "attributes": {"name": "total"}}));
     assert_eq!(
         added_id(&named, &c).map(|i| (i.id, i.kind)),
         Some(("total".to_owned(), IdKind::Named))
     );
-    let none = element(json!({"tag": "div", "line": 3}));
+    let none = element(&json!({"tag": "div", "line": 3}));
     assert_eq!(added_id(&none, &c), None);
     assert_eq!(naming_value(&none, &c), None);
-    let unnamed_field = element(json!({"tag": "field", "line": 3}));
+    let unnamed_field = element(&json!({"tag": "field", "line": 3}));
     assert_eq!(naming_value(&unnamed_field, &c), None);
 }
 

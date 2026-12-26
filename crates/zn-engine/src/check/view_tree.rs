@@ -146,6 +146,27 @@ pub(crate) fn too_deep(nodes: &[Node], pointer: &str, depth: usize) -> Option<St
     None
 }
 
+/// One element a patch adds on its own at `pointer` (a wrap's `with`), as [`content`] checks each.
+pub(super) fn element(
+    policy: &Policy<'_>,
+    module: &str,
+    e: &Element,
+    pointer: &str,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let mut walk = Walk {
+        policy,
+        module,
+        findings,
+        ids: None::<std::vec::IntoIter<crate::views::ids::ElementId>>,
+        seen: HashMap::new(),
+        clean: true,
+        top: false,
+    };
+    walk.element(e, pointer);
+    walk.clean
+}
+
 struct Walk<'a, 'f, I> {
     policy: &'a Policy<'a>,
     module: &'a str,

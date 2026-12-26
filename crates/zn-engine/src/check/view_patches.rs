@@ -18,11 +18,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::view_tree::{content, too_deep};
+use super::view_tree::{content, element, too_deep};
 use super::{Finding, code};
 use crate::manifest::{
-    FieldKind, MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTRS, MAX_VIEW_NODES, Node, Op, OpKind,
-    Place, ViewPolicy, view_policy,
+    FieldKind, MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTRS, MAX_VIEW_NODES, Op, OpKind, Place,
+    ViewPolicy, view_policy,
 };
 use crate::registry::{Model, ModelRef, Registry, ViewPatch};
 use crate::view_components::{Components, PropKind, Scope as ChildScope};
@@ -166,81 +166,96 @@ fn shape(
         );
     }
     for (j, op) in ops.iter().enumerate() {
-        let at = format!("{base}/ops/{j}");
-        if let Some(content) = &op.content
-            && let Some(deep) = too_deep(content, &format!("{at}/content"), 3)
+        if !op_shape(
+            policy,
+            rules,
+            module,
+            &format!("{base}/ops/{j}"),
+            op,
+            findings,
+        ) {
+            clean = false;
+        }
+    }
+    clean
+}
+
+/// One op of a patch on its own; whether it is clean.
+fn op_shape(
+    policy: &Policy<'_>,
+    rules: &ViewPolicy,
+    module: &str,
+    at: &str,
+    op: &Op,
+    findings: &mut Vec<Finding>,
+) -> bool {
+    let mut clean = true;
+    if let Some(content) = &op.content
+        && let Some(deep) = too_deep(content, &format!("{at}/content"), 3)
+    {
+        return refuse(
+            findings,
+            module,
+            deep,
+            "the patch file is deeper than its bound with its root".to_owned(),
+            "flatten the content, or move a part into a component",
+        );
+    }
+    for (key, why) in misfits(op) {
+        clean = refuse(
+            findings,
+            module,
+            format!("{at}{key}"),
+            why,
+            "write only the keys this op takes",
+        );
+    }
+    for (key, value) in [
+        ("target", Some(op.target.as_str())),
+        ("to", op.to.as_deref()),
+    ] {
+        if let Some(value) = value
+            && let Some(why) = target_problem(rules, value)
         {
             clean = refuse(
                 findings,
                 module,
-                deep,
-                "the patch file is deeper than its bound with its root".to_owned(),
-                "flatten the content, or move a part into a component",
+                format!("{at}/{key}"),
+                why,
+                "write step > step, each step id or tag:id, e.g. main > tab:details",
             );
-            continue;
         }
-        for (key, why) in misfits(op) {
+    }
+    if op.op == OpKind::Set {
+        for (key, why) in set_keys(rules, op) {
             clean = refuse(
                 findings,
                 module,
                 format!("{at}{key}"),
                 why,
-                "write only the keys this op takes",
+                "write only keys a set may change: attributes, bindings, events, v-if, v-show",
             );
         }
-        for (key, value) in [
-            ("target", Some(op.target.as_str())),
-            ("to", op.to.as_deref()),
-        ] {
-            if let Some(value) = value
-                && let Some(why) = target_problem(rules, value)
-            {
-                clean = refuse(
-                    findings,
-                    module,
-                    format!("{at}/{key}"),
-                    why,
-                    "write step > step, each step id or tag:id, e.g. main > tab:details",
-                );
-            }
-        }
-        if op.op == OpKind::Set {
-            for (key, why) in set_keys(rules, op) {
-                clean = refuse(
-                    findings,
-                    module,
-                    format!("{at}{key}"),
-                    why,
-                    "write only keys a set may change: attributes, bindings, events, v-if, v-show",
-                );
-            }
-        }
-        if op.op == OpKind::Wrap
-            && let Some(with) = &op.with
-        {
-            if !with.attributes.contains_key("id") || !with.children.is_empty() {
-                clean = refuse(
-                    findings,
-                    module,
-                    format!("{at}/with"),
-                    "a wrap's element needs an explicit id and no children".to_owned(),
-                    "write <wrap target=\"...\"><group id=\"...\"/></wrap>",
-                );
-            } else if !content(
-                policy,
-                module,
-                &[Node::Element(with.clone())],
-                &format!("{at}/with"),
+    }
+    if op.op == OpKind::Wrap
+        && let Some(with) = &op.with
+    {
+        if !with.attributes.contains_key("id") || !with.children.is_empty() {
+            clean = refuse(
                 findings,
-            ) {
-                clean = false;
-            }
-        }
-        if let Some(nodes) = &op.content
-            && !content(policy, module, nodes, &format!("{at}/content"), findings)
-        {
+                module,
+                format!("{at}/with"),
+                "a wrap's element needs an explicit id and no children".to_owned(),
+                "write <wrap target=\"...\"><group id=\"...\"/></wrap>",
+            );
+        } else if !element(policy, module, with, &format!("{at}/with"), findings) {
             clean = false;
         }
+    }
+    if let Some(nodes) = &op.content
+        && !content(policy, module, nodes, &format!("{at}/content"), findings)
+    {
+        clean = false;
     }
     clean
 }
@@ -386,7 +401,7 @@ fn set_keys(rules: &ViewPolicy, op: &Op) -> Vec<(String, String)> {
         let argument = d.argument.as_deref().unwrap_or_default();
         match d.name.as_str() {
             "bind" | "on" if refused(argument) => {
-                out.push((at, format!("a set may not write {argument}")))
+                out.push((at, format!("a set may not write {argument}")));
             }
             "bind" | "on" if hyphenate(argument) != argument => {
                 out.push((
@@ -511,33 +526,7 @@ impl References<'_, '_> {
                 )),
                 Some(_) => None,
             },
-            PropKind::Widget => {
-                let Some(w) = self.components.widget(value) else {
-                    let names: Vec<&str> = self
-                        .components
-                        .widgets()
-                        .iter()
-                        .map(|w| w.name.as_str())
-                        .collect();
-                    return Some((
-                        format!("no widget {value:?}"),
-                        format!("use one of: {}", names.join(", ")),
-                    ));
-                };
-                let f = m.field(field?)?;
-                (!w.fits(&f.kind)).then(|| {
-                    (
-                        format!(
-                            "the widget {value:?} does not show a {} field",
-                            crate::view_components::kind_name(&f.kind)
-                        ),
-                        format!(
-                            "use one of: {}",
-                            self.components.widgets_for(&f.kind).join(", ")
-                        ),
-                    )
-                })
-            }
+            PropKind::Widget => self.widget(value, m, field),
             PropKind::Action => match m.actions.iter().find(|a| a.name == value) {
                 None => Some((
                     format!("{:?} has no action {value:?}", m.id),
@@ -560,36 +549,7 @@ impl References<'_, '_> {
                 )),
                 Some(_) => None,
             },
-            PropKind::Roles => {
-                let mut any = false;
-                for id in value.split_whitespace() {
-                    any = true;
-                    match reg.role(id).and_then(|r| reg.role_at(r)) {
-                        None => {
-                            return Some((
-                                format!("no role {id:?}"),
-                                "name roles by <module>:<name>, separated by spaces".to_owned(),
-                            ));
-                        }
-                        Some(r) if !sees(&r.origin.module) => {
-                            return Some((
-                                format!(
-                                    "the role {id:?} is {:?}'s, which {module} does not see",
-                                    r.origin.module
-                                ),
-                                format!("add {:?} to {module}'s depends", r.origin.module),
-                            ));
-                        }
-                        Some(_) => {}
-                    }
-                }
-                (!any).then(|| {
-                    (
-                        "roles names no role".to_owned(),
-                        "name roles by <module>:<name>, separated by spaces".to_owned(),
-                    )
-                })
-            }
+            PropKind::Roles => self.roles(value, module),
             PropKind::View => match reg.view(value) {
                 None => Some((
                     format!("no view {value:?}"),
@@ -606,6 +566,69 @@ impl References<'_, '_> {
             },
             PropKind::Text | PropKind::Flag | PropKind::Url => None,
         }
+    }
+
+    /// Why a widget does not hold: unknown, or not fitting the element's field.
+    fn widget(&self, value: &str, m: &Model, field: Option<&str>) -> Option<(String, String)> {
+        let Some(w) = self.components.widget(value) else {
+            let names: Vec<&str> = self
+                .components
+                .widgets()
+                .iter()
+                .map(|w| w.name.as_str())
+                .collect();
+            return Some((
+                format!("no widget {value:?}"),
+                format!("use one of: {}", names.join(", ")),
+            ));
+        };
+        let f = m.field(field?)?;
+        (!w.fits(&f.kind)).then(|| {
+            (
+                format!(
+                    "the widget {value:?} does not show a {} field",
+                    crate::view_components::kind_name(&f.kind)
+                ),
+                format!(
+                    "use one of: {}",
+                    self.components.widgets_for(&f.kind).join(", ")
+                ),
+            )
+        })
+    }
+
+    /// Why a list of roles does not hold for `module`: empty, a role unknown or not seen.
+    fn roles(&self, value: &str, module: &str) -> Option<(String, String)> {
+        let reg = self.reg;
+        let sees = |owner: &str| reg.sees(module, owner);
+        let mut any = false;
+        for id in value.split_whitespace() {
+            any = true;
+            match reg.role(id).and_then(|r| reg.role_at(r)) {
+                None => {
+                    return Some((
+                        format!("no role {id:?}"),
+                        "name roles by <module>:<name>, separated by spaces".to_owned(),
+                    ));
+                }
+                Some(r) if !sees(&r.origin.module) => {
+                    return Some((
+                        format!(
+                            "the role {id:?} is {:?}'s, which {module} does not see",
+                            r.origin.module
+                        ),
+                        format!("add {:?} to {module}'s depends", r.origin.module),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        (!any).then(|| {
+            (
+                "roles names no role".to_owned(),
+                "name roles by <module>:<name>, separated by spaces".to_owned(),
+            )
+        })
     }
 }
 

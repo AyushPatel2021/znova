@@ -104,7 +104,7 @@ pub struct Widget {
 /// Every component and widget a view may use.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Components {
-    components: Vec<Component>,
+    entries: Vec<Component>,
     index: HashMap<String, usize>,
     widgets: Vec<Widget>,
     widget_index: HashMap<String, usize>,
@@ -220,35 +220,7 @@ impl Components {
             },
             component("parts", Vec::new(), only("part")),
         ];
-        let widget = |name: &str, kinds: &[&str]| Widget {
-            name: name.to_owned(),
-            version: 1,
-            kinds: kinds.iter().map(|&k| k.to_owned()).collect(),
-        };
-        let widgets = vec![
-            widget("text", &["string", "email", "phone", "url"]),
-            widget("textarea", &["text", "string"]),
-            widget("rich_text", &["rich_text"]),
-            widget("email", &["email"]),
-            widget("phone", &["phone"]),
-            widget("link", &["url"]),
-            widget("checkbox", &["bool"]),
-            widget("switch", &["bool"]),
-            widget("number", &["int", "decimal"]),
-            widget("money", &["money"]),
-            widget("date", &["date"]),
-            widget("date_short", &["date"]),
-            widget("datetime", &["datetime"]),
-            widget("select", &["enum"]),
-            widget("radio", &["enum"]),
-            widget("badge", &["enum"]),
-            widget("ref", &["ref"]),
-            widget("tags", &["ref_many"]),
-            widget("list", &["children", "ref_many"]),
-            widget("json", &["json"]),
-            widget("file", &["file"]),
-            widget("image", &["file"]),
-        ];
+        let widgets = framework_widgets();
         let index = components
             .iter()
             .enumerate()
@@ -260,7 +232,7 @@ impl Components {
             .map(|(i, w)| (w.name.clone(), i))
             .collect();
         Self {
-            components,
+            entries: components,
             index,
             widgets,
             widget_index,
@@ -270,12 +242,12 @@ impl Components {
     /// Every component, framework first.
     #[must_use]
     pub fn components(&self) -> &[Component] {
-        &self.components
+        &self.entries
     }
 
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Component> {
-        self.index.get(name).and_then(|&i| self.components.get(i))
+        self.index.get(name).and_then(|&i| self.entries.get(i))
     }
 
     /// Every widget.
@@ -331,4 +303,37 @@ pub fn kind_name(kind: &FieldKind) -> &'static str {
         FieldKind::Json => "json",
         FieldKind::File { .. } => "file",
     }
+}
+
+/// The framework's widgets per field kind, the first listing a kind being its default.
+fn framework_widgets() -> Vec<Widget> {
+    let widget = |name: &str, kinds: &[&str]| Widget {
+        name: name.to_owned(),
+        version: 1,
+        kinds: kinds.iter().map(|&k| k.to_owned()).collect(),
+    };
+    vec![
+        widget("text", &["string", "email", "phone", "url"]),
+        widget("textarea", &["text", "string"]),
+        widget("rich_text", &["rich_text"]),
+        widget("email", &["email"]),
+        widget("phone", &["phone"]),
+        widget("link", &["url"]),
+        widget("checkbox", &["bool"]),
+        widget("switch", &["bool"]),
+        widget("number", &["int", "decimal"]),
+        widget("money", &["money"]),
+        widget("date", &["date"]),
+        widget("date_short", &["date"]),
+        widget("datetime", &["datetime"]),
+        widget("select", &["enum"]),
+        widget("radio", &["enum"]),
+        widget("badge", &["enum"]),
+        widget("ref", &["ref"]),
+        widget("tags", &["ref_many"]),
+        widget("list", &["children", "ref_many"]),
+        widget("json", &["json"]),
+        widget("file", &["file"]),
+        widget("image", &["file"]),
+    ]
 }

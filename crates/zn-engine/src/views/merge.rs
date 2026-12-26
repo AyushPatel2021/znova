@@ -143,6 +143,9 @@ enum KeyValue {
     Unset,
 }
 
+/// A key a `set` writes: its key, its pointer, its value, the directive or the attribute name.
+type SetKey = (String, String, KeyValue, Option<Directive>, Option<String>);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KeyMark {
     op: OpRef,
@@ -448,7 +451,7 @@ impl Merger<'_, '_> {
         let origin = op.patch + 1;
         let mut placed = Vec::with_capacity(content.len());
         for (k, node) in content.iter().enumerate() {
-            let ix = self.insert_tree(node, parent, origin, format!("{pointer}/{k}"), op);
+            let ix = self.insert_tree(node, parent, origin, &format!("{pointer}/{k}"), op);
             placed.push(ix);
         }
         if let Some(p) = self.out.nodes.get_mut(parent) {
@@ -466,10 +469,10 @@ impl Merger<'_, '_> {
         node: &Node,
         parent: usize,
         origin: usize,
-        pointer: String,
+        pointer: &str,
         op: OpRef,
     ) -> usize {
-        let ix = self.push(node, parent, origin, pointer.clone(), Some(op));
+        let ix = self.push(node, parent, origin, pointer.to_owned(), Some(op));
         self.count += 1;
         if let Node::Element(e) = node {
             if let Some(id) = added_id(e, self.ctx.components) {
@@ -480,7 +483,7 @@ impl Merger<'_, '_> {
                 self.out.live.insert(id.id, ix);
             }
             for (k, child) in e.children.iter().enumerate() {
-                self.insert_tree(child, ix, origin, format!("{pointer}/children/{k}"), op);
+                self.insert_tree(child, ix, origin, &format!("{pointer}/children/{k}"), op);
             }
         }
         ix
@@ -520,126 +523,16 @@ impl Merger<'_, '_> {
         let last = *steps.last()?;
         let pointer = format!("{}/{key}", self.op_pointer(at));
         let module = self.module_name(m);
-        let removing = op.op == OpKind::Remove && key == "target";
         if self.broken.contains(last.id) {
             self.mark_broken(op);
             return None;
         }
         let Some(&ix) = self.out.live.get(last.id) else {
-            if let Some(g) = self.gone.get(last.id) {
-                if removing {
-                    return None;
-                }
-                let message = format!(
-                    "{:?} went when {} {} {:?} ({})",
-                    last.id,
-                    self.module_name(g.op.patch + 1),
-                    self.verb(g.op),
-                    g.holder,
-                    self.op_place(g.op)
-                );
-                let fix = if self.sees(m, g.op.patch + 1) {
-                    "drop this op: the module it builds on took the element out"
-                } else {
-                    "target an element that stays, or depend on that module and drop this op"
-                };
-                self.refuse(code::PATCH_TARGET, &module, pointer, message, fix);
-            } else {
-                let message = format!("no element has the id {:?} in this view", last.id);
-                self.refuse(
-                    code::PATCH_TARGET,
-                    &module,
-                    pointer,
-                    message,
-                    "target an element's id, name or tag:id as the view's file writes it",
-                );
-            }
-            self.mark_broken(op);
+            self.missing(at, m, op, last.id, key);
             return None;
         };
-        let (tag, origin, state) = {
-            let n = self.out.nodes.get(ix)?;
-            let Kind::Element(e) = &n.kind else {
-                return None;
-            };
-            (e.tag.clone(), n.origin, e.state)
-        };
-        if let Some(t) = last.tag
-            && t != tag
-        {
-            let message = format!("{:?} is a <{tag}>, not a <{t}>", last.id);
-            self.refuse(
-                code::PATCH_TARGET,
-                &module,
-                pointer,
-                message,
-                "write the element's own tag before its id",
-            );
-            self.mark_broken(op);
+        if !self.fits(at, m, op, ix, last, key) {
             return None;
-        }
-        if !self.sees(m, origin) {
-            let message = format!(
-                "{:?} was added by {}, which {module} does not build on",
-                last.id,
-                self.module_name(origin)
-            );
-            let fix = format!(
-                "add {} to {module}'s depends, or target an element of a module it builds on",
-                self.module_name(origin)
-            );
-            self.refuse(code::PATCH_TARGET, &module, pointer, message, &fix);
-            self.mark_broken(op);
-            return None;
-        }
-        let next_to = matches!(op.place, Some(Place::Above | Place::Below)) && key == "target";
-        match state {
-            State::Live => {}
-            State::Removed(_) if removing => return None,
-            State::Swapped(by) if removing => {
-                if !self.sees(m, by.patch + 1) {
-                    let message = format!(
-                        "removes {:?}, which {} swapped ({}): its content would go",
-                        last.id,
-                        self.module_name(by.patch + 1),
-                        self.op_place(by)
-                    );
-                    let fix = format!(
-                        "depend on {} to remove what it put there, or leave the element",
-                        self.module_name(by.patch + 1)
-                    );
-                    self.refuse(
-                        code::PATCH_CONFLICT,
-                        &module,
-                        self.op_pointer(at),
-                        message,
-                        &fix,
-                    );
-                    return None;
-                }
-            }
-            State::Removed(_) | State::Swapped(_) if op.op == OpKind::Add && next_to => {}
-            State::Removed(by) | State::Swapped(by) => {
-                let message = format!(
-                    "{:?} was {} by {}'s patch {}",
-                    last.id,
-                    if matches!(state, State::Removed(_)) {
-                        "removed"
-                    } else {
-                        "swapped"
-                    },
-                    self.module_name(by.patch + 1),
-                    self.op_place(by)
-                );
-                let fix = if key == "to" {
-                    "move it next to an element that stays"
-                } else {
-                    "drop this op, or add next to the element instead"
-                };
-                self.refuse(code::PATCH_TARGET, &module, pointer, message, fix);
-                self.mark_broken(op);
-                return None;
-            }
         }
         if steps.len() > 1 && !self.path_holds(m, ix, &steps) {
             let message =
@@ -671,6 +564,137 @@ impl Merger<'_, '_> {
             );
         }
         Some(ix)
+    }
+
+    /// A target no live element has: gone (nothing to do for a remove) or unknown, `ZN-E536`.
+    fn missing(&mut self, at: OpRef, m: usize, op: &Op, id: &str, key: &str) {
+        let pointer = format!("{}/{key}", self.op_pointer(at));
+        let module = self.module_name(m);
+        let removing = op.op == OpKind::Remove && key == "target";
+        if let Some(g) = self.gone.get(id) {
+            if removing {
+                return;
+            }
+            let message = format!(
+                "{:?} went when {} {} {:?} ({})",
+                id,
+                self.module_name(g.op.patch + 1),
+                self.verb(g.op),
+                g.holder,
+                self.op_place(g.op)
+            );
+            let fix = if self.sees(m, g.op.patch + 1) {
+                "drop this op: the module it builds on took the element out"
+            } else {
+                "target an element that stays, or depend on that module and drop this op"
+            };
+            self.refuse(code::PATCH_TARGET, &module, pointer, message, fix);
+        } else {
+            let message = format!("no element has the id {id:?} in this view");
+            self.refuse(
+                code::PATCH_TARGET,
+                &module,
+                pointer,
+                message,
+                "target an element's id, name or tag:id as the view's file writes it",
+            );
+        }
+        self.mark_broken(op);
+    }
+
+    /// Whether the live element `ix` a target found may take the op: its tag as the step says, of a
+    /// module M builds on, not a stand-in (unless the op is a remove or an add next to it).
+    fn fits(&mut self, at: OpRef, m: usize, op: &Op, ix: usize, last: Step<'_>, key: &str) -> bool {
+        let pointer = format!("{}/{key}", self.op_pointer(at));
+        let module = self.module_name(m);
+        let removing = op.op == OpKind::Remove && key == "target";
+        let (tag, origin, state) = {
+            let Some(n) = self.out.nodes.get(ix) else {
+                return false;
+            };
+            let Kind::Element(e) = &n.kind else {
+                return false;
+            };
+            (e.tag.clone(), n.origin, e.state)
+        };
+        if let Some(t) = last.tag
+            && t != tag
+        {
+            let message = format!("{:?} is a <{tag}>, not a <{t}>", last.id);
+            self.refuse(
+                code::PATCH_TARGET,
+                &module,
+                pointer,
+                message,
+                "write the element's own tag before its id",
+            );
+            self.mark_broken(op);
+            return false;
+        }
+        if !self.sees(m, origin) {
+            let message = format!(
+                "{:?} was added by {}, which {module} does not build on",
+                last.id,
+                self.module_name(origin)
+            );
+            let fix = format!(
+                "add {} to {module}'s depends, or target an element of a module it builds on",
+                self.module_name(origin)
+            );
+            self.refuse(code::PATCH_TARGET, &module, pointer, message, &fix);
+            self.mark_broken(op);
+            return false;
+        }
+        let next_to = matches!(op.place, Some(Place::Above | Place::Below)) && key == "target";
+        match state {
+            State::Live => {}
+            State::Removed(_) if removing => return false,
+            State::Swapped(by) if removing => {
+                if !self.sees(m, by.patch + 1) {
+                    let message = format!(
+                        "removes {:?}, which {} swapped ({}): its content would go",
+                        last.id,
+                        self.module_name(by.patch + 1),
+                        self.op_place(by)
+                    );
+                    let fix = format!(
+                        "depend on {} to remove what it put there, or leave the element",
+                        self.module_name(by.patch + 1)
+                    );
+                    self.refuse(
+                        code::PATCH_CONFLICT,
+                        &module,
+                        self.op_pointer(at),
+                        message,
+                        &fix,
+                    );
+                    return false;
+                }
+            }
+            State::Removed(_) | State::Swapped(_) if op.op == OpKind::Add && next_to => {}
+            State::Removed(by) | State::Swapped(by) => {
+                let message = format!(
+                    "{:?} was {} by {}'s patch {}",
+                    last.id,
+                    if matches!(state, State::Removed(_)) {
+                        "removed"
+                    } else {
+                        "swapped"
+                    },
+                    self.module_name(by.patch + 1),
+                    self.op_place(by)
+                );
+                let fix = if key == "to" {
+                    "move it next to an element that stays"
+                } else {
+                    "drop this op, or add next to the element instead"
+                };
+                self.refuse(code::PATCH_TARGET, &module, pointer, message, fix);
+                self.mark_broken(op);
+                return false;
+            }
+        }
+        true
     }
 
     fn remove(&mut self, at: OpRef, m: usize, t: usize) -> Flow {
@@ -727,66 +751,9 @@ impl Merger<'_, '_> {
         let Some(place) = op.place else {
             return Flow::Go;
         };
-        let module = self.module_name(m);
-        let (parent, index) = match place {
-            Place::Above | Place::Below => {
-                let anchor = self.anchor(m, t);
-                let Some(parent) = self.out.nodes.get(anchor).and_then(|n| n.parent) else {
-                    return Flow::Go;
-                };
-                let i = self
-                    .children_of(parent)
-                    .iter()
-                    .position(|&c| c == anchor)
-                    .unwrap_or(0);
-                (parent, if place == Place::Above { i } else { i + 1 })
-            }
-            Place::Start | Place::End | Place::Index => {
-                if self.refuse_leaf(at, m, t, "target") {
-                    self.mark_broken(op);
-                    return Flow::Go;
-                }
-                let i = match place {
-                    Place::Start => 0,
-                    Place::End => self.children_of(t).len(),
-                    _ => {
-                        let want = op.index.unwrap_or(0) as usize;
-                        let units = self.units(m, t);
-                        let pointer = format!("{}/index", self.op_pointer(at));
-                        if want > units.len() {
-                            let message = format!(
-                                "index {want} is past the {} children {module} sees in {:?}",
-                                units.len(),
-                                self.el(t).and_then(|e| e.id.clone()).unwrap_or_default()
-                            );
-                            self.refuse(
-                                code::PATCH_TARGET,
-                                &module,
-                                pointer,
-                                message,
-                                "place next to a named child instead (above or below)",
-                            );
-                            self.mark_broken(op);
-                            return Flow::Go;
-                        }
-                        self.out.findings.push(
-                            Finding::warning(
-                                code::VIEW_FRAGILE,
-                                &module,
-                                pointer,
-                                "an index place counts children, which moves when the view changes",
-                            )
-                            .fix("place next to a named child instead (above or below)"),
-                        );
-                        match (units.get(want), units.last()) {
-                            (Some(&u), _) => u,
-                            (None, Some(&u)) => u + 1,
-                            (None, None) => 0,
-                        }
-                    }
-                };
-                (t, i)
-            }
+        let Some((parent, index)) = self.place(at, m, op, t, place, "target") else {
+            self.mark_broken(op);
+            return Flow::Go;
         };
         let pointer = format!("{}/content", self.op_pointer(at));
         if !self.children_fit(m, parent, content, &pointer)
@@ -809,8 +776,7 @@ impl Merger<'_, '_> {
         if !self.keys_fit(m, op, t, &base) {
             return;
         }
-        let mut keys: Vec<(String, String, KeyValue, Option<Directive>, Option<String>)> =
-            Vec::new();
+        let mut keys: Vec<SetKey> = Vec::new();
         for (name, value) in &op.attributes {
             keys.push((
                 hyphenate(name),
@@ -931,51 +897,9 @@ impl Merger<'_, '_> {
             );
             return Flow::Go;
         }
-        let inside = matches!(place, Place::Start | Place::End | Place::Index);
-        if inside && self.refuse_leaf(at, m, dest, "to") {
-            return Flow::Go;
-        }
         // The new place, judged with the element still where it is.
-        let (parent, index_hint) = if inside {
-            let i = match place {
-                Place::Start => Some(0),
-                Place::End => None,
-                _ => {
-                    let want = op.index.unwrap_or(0) as usize;
-                    let units = self.units(m, dest);
-                    if want > units.len() {
-                        let message = format!(
-                            "index {want} is past the {} children {module} sees",
-                            units.len()
-                        );
-                        self.refuse(
-                            code::PATCH_TARGET,
-                            &module,
-                            format!("{}/index", self.op_pointer(at)),
-                            message,
-                            "place next to a named child instead (above or below)",
-                        );
-                        return Flow::Go;
-                    }
-                    Some(match (units.get(want), units.last()) {
-                        (Some(&u), _) => u,
-                        (None, Some(&u)) => u + 1,
-                        (None, None) => 0,
-                    })
-                }
-            };
-            (dest, i)
-        } else {
-            let anchor = self.anchor(m, dest);
-            let Some(parent) = self.out.nodes.get(anchor).and_then(|n| n.parent) else {
-                return Flow::Go;
-            };
-            let i = self
-                .children_of(parent)
-                .iter()
-                .position(|&c| c == anchor)
-                .unwrap_or(0);
-            (parent, Some(if place == Place::Above { i } else { i + 1 }))
+        let Some((parent, index)) = self.place(at, m, op, dest, place, "to") else {
+            return Flow::Go;
         };
         if !self.child_fits(parent, e) {
             let message = format!(
@@ -1023,7 +947,7 @@ impl Merger<'_, '_> {
             n.parent = Some(parent);
         }
         if let Some(p) = self.out.nodes.get_mut(parent) {
-            let i = index_hint.unwrap_or(p.children.len()).min(p.children.len());
+            let i = index.min(p.children.len());
             p.children.insert(i, e);
         }
         if let Some(el) = self.el_mut(e) {
@@ -1116,7 +1040,7 @@ impl Merger<'_, '_> {
             .iter()
             .position(|&c| c == e)
             .unwrap_or(0);
-        let w = self.insert_tree(&wrapper, parent, m, pointer, at);
+        let w = self.insert_tree(&wrapper, parent, m, &pointer, at);
         if let Some(p) = self.out.nodes.get_mut(parent) {
             p.children.pop();
             if let Some(c) = p.children.get_mut(i) {
@@ -1133,6 +1057,78 @@ impl Merger<'_, '_> {
             el.wrap = Some(at);
         }
         Flow::Go
+    }
+
+    /// Where content placed by `op` in or next to `t` goes, as its parent and the index among the
+    /// parent's children: next to `t` where M sees it (`above`, `below`), or inside it (`start`,
+    /// `end`, `index` counted as M sees `t`'s children, with a `ZN-E534` warning). `None` when
+    /// refused: a leaf (`ZN-E536` at `key`), an index past the count.
+    fn place(
+        &mut self,
+        at: OpRef,
+        m: usize,
+        op: &Op,
+        t: usize,
+        place: Place,
+        key: &str,
+    ) -> Option<(usize, usize)> {
+        let module = self.module_name(m);
+        Some(match place {
+            Place::Above | Place::Below => {
+                let anchor = self.anchor(m, t);
+                let parent = self.out.nodes.get(anchor).and_then(|n| n.parent)?;
+                let i = self
+                    .children_of(parent)
+                    .iter()
+                    .position(|&c| c == anchor)
+                    .unwrap_or(0);
+                (parent, if place == Place::Above { i } else { i + 1 })
+            }
+            Place::Start | Place::End | Place::Index => {
+                if self.refuse_leaf(at, m, t, key) {
+                    return None;
+                }
+                let i = match place {
+                    Place::Start => 0,
+                    Place::End => self.children_of(t).len(),
+                    _ => {
+                        let want = op.index.unwrap_or(0) as usize;
+                        let units = self.units(m, t);
+                        let pointer = format!("{}/index", self.op_pointer(at));
+                        if want > units.len() {
+                            let message = format!(
+                                "index {want} is past the {} children {module} sees in {:?}",
+                                units.len(),
+                                self.el(t).and_then(|e| e.id.clone()).unwrap_or_default()
+                            );
+                            self.refuse(
+                                code::PATCH_TARGET,
+                                &module,
+                                pointer,
+                                message,
+                                "place next to a named child instead (above or below)",
+                            );
+                            return None;
+                        }
+                        self.out.findings.push(
+                            Finding::warning(
+                                code::VIEW_FRAGILE,
+                                &module,
+                                pointer,
+                                "an index place counts children, which moves when the view changes",
+                            )
+                            .fix("place next to a named child instead (above or below)"),
+                        );
+                        match (units.get(want), units.last()) {
+                            (Some(&u), _) => u,
+                            (None, Some(&u)) => u + 1,
+                            (None, None) => 0,
+                        }
+                    }
+                };
+                (t, i)
+            }
+        })
     }
 
     // ── checks the ops share ──
@@ -1730,16 +1726,14 @@ impl Merger<'_, '_> {
         let culprit = culprit
             .or_else(|| self.el(ix).and_then(|e| e.moves.last().map(|mv| mv.op)))
             .or_else(|| op_of(ix));
-        match culprit {
-            Some(op) => (self.module_name(op.patch + 1), self.op_pointer(op)),
-            None => {
-                let n = self.out.nodes.get(ix);
-                (
-                    self.module_name(n.map_or(0, |n| n.origin)),
-                    n.map_or_else(String::new, |n| n.pointer.clone()),
-                )
-            }
+        if let Some(op) = culprit {
+            return (self.module_name(op.patch + 1), self.op_pointer(op));
         }
+        let n = self.out.nodes.get(ix);
+        (
+            self.module_name(n.map_or(0, |n| n.origin)),
+            n.map_or_else(String::new, |n| n.pointer.clone()),
+        )
     }
 
     // ── findings ──
