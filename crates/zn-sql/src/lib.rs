@@ -73,3 +73,5 @@ pub mod audit;
 pub mod sequence;
 // Appended: fixed text for a task that did not finish (CLAUDE.md rule 11).
 pub mod task;
+// Appended: deletes too big for one request, their tables and checks (docs/decisions.md 2.2).
+pub mod cascade;

@@ -104,9 +104,20 @@ pub fn scoped_aggregate(q: &Aggregate) -> Result<Statement, RenderError> {
 }
 
 /// The simple-protocol text that opens a write transaction for `tenant`. The tenant is an integer, so
-/// writing it into the text cannot inject anything.
+/// writing it into the text cannot inject anything. The opening statement also takes the
+/// transaction's id (`pg_current_xact_id()`), so every later statement of a writing transaction,
+/// whose snapshot is taken after it, runs with an id: a delete job's fence waits for every
+/// transaction that could have checked its records before they froze (docs/decisions.md 2.2
+/// "Deletes too big for one request"), at no statement more.
 #[must_use]
 pub fn begin(tenant: TenantId) -> String {
+    format!("{}, pg_current_xact_id()", begin_read(tenant))
+}
+
+/// [`begin`] without the transaction id: the opening of a read-only transaction, which never
+/// writes and so never needs one.
+#[must_use]
+pub fn begin_read(tenant: TenantId) -> String {
     format!(
         "BEGIN; SELECT set_config('{TENANT_SETTING}', '{}', true)",
         tenant.0

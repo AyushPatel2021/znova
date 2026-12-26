@@ -320,7 +320,20 @@ impl Opening {
     /// # Errors
     /// `ZN-S326` for a bound above [`MAX_BOUND`].
     pub(crate) fn begin(&self, tenant: TenantId) -> Result<String, DbError> {
-        let mut text = render::begin(tenant);
+        self.bounds(render::begin(tenant))
+    }
+
+    /// [`Opening::begin`] for a read-only transaction: the opening without the transaction id
+    /// ([`render::begin_read`]).
+    ///
+    /// # Errors
+    /// As [`Opening::begin`].
+    pub(crate) fn begin_read(&self, tenant: TenantId) -> Result<String, DbError> {
+        self.bounds(render::begin_read(tenant))
+    }
+
+    /// `text` with each bound appended to its `SELECT`.
+    fn bounds(&self, mut text: String) -> Result<String, DbError> {
         for (name, value) in [
             ("statement_timeout", self.statement),
             ("lock_timeout", self.lock),
@@ -1026,11 +1039,21 @@ mod tests {
         assert_eq!(
             long.begin(t).ok().as_deref(),
             Some(
+                "BEGIN; SELECT set_config('zn.tenant_id', '7', true), pg_current_xact_id(), \
+                 set_config('statement_timeout', '290000', true), \
+                 set_config('lock_timeout', '5000', true)"
+            )
+        );
+        // A read-only opening carries the same bounds and no transaction id.
+        assert_eq!(
+            long.begin_read(t).ok().as_deref(),
+            Some(
                 "BEGIN; SELECT set_config('zn.tenant_id', '7', true), \
                  set_config('statement_timeout', '290000', true), \
                  set_config('lock_timeout', '5000', true)"
             )
         );
+        assert_eq!(Opening::default().begin_read(t), Ok(render::begin_read(t)));
         // Never 0, which would switch the bound off.
         let zero = Opening {
             statement: Some(Duration::ZERO),

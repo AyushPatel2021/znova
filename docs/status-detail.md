@@ -1647,6 +1647,13 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
 - SDK build fixed cost (issue #341): a Node compile cache under `ZN_BUILD_CACHE/compile/<checkout>`, filled by a warm-up
   child that imports SDK sources only and by the parser child; the sandbox only reads it (decisions 4 "The compile
   cache"; tests in `packages/sdk/test/compile-cache.test.ts`): merged (#382).
+- Deletes too big for one request (decisions 2.2 "Deletes too big for one request"): the walk in one evaluation
+  merged (#713, #721). Part 2, branch `feat/cascade-tables`: the tables `zn_cascade` and `zn_cascade_work`
+  (`sql-0011-cascade`), the transaction id in every writing transaction's opening statement, the checks for
+  records being deleted composed into statements already sent, and `409 ZN-H444`. Left: the start, the job, the
+  jobs route and the settings (part 3), the trash and purge on the same walk (part 4), and the hold of an install
+  run whose plan adds a reference into a model while a job is live (needs the cross-tenant listing to tell that
+  kind from a hold, decisions 7.1).
 
 ## Background 1: Batch B and module base follow-ups
 
