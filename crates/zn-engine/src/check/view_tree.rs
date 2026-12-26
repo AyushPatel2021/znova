@@ -132,18 +132,35 @@ pub(super) fn content(
 /// The pointer of the first node deeper than [`MAX_VIEW_DEPTH`], `depth` being the level of `nodes`.
 #[must_use]
 pub(crate) fn too_deep(nodes: &[Node], pointer: &str, depth: usize) -> Option<String> {
-    for (k, node) in nodes.iter().enumerate() {
-        let at = format!("{pointer}/{k}");
-        if depth > MAX_VIEW_DEPTH {
-            return Some(at);
+    // The indices down to the node, written as a pointer only when one is too deep.
+    fn first(nodes: &[Node], depth: usize, path: &mut Vec<usize>) -> bool {
+        for (k, node) in nodes.iter().enumerate() {
+            path.push(k);
+            if depth > MAX_VIEW_DEPTH {
+                return true;
+            }
+            if let Node::Element(e) = node
+                && first(&e.children, depth + 1, path)
+            {
+                return true;
+            }
+            path.pop();
         }
-        if let Node::Element(e) = node
-            && let Some(deeper) = too_deep(&e.children, &format!("{at}/children"), depth + 1)
-        {
-            return Some(deeper);
-        }
+        false
     }
-    None
+    let mut path = Vec::new();
+    if !first(nodes, depth, &mut path) {
+        return None;
+    }
+    let mut at = pointer.to_owned();
+    for (i, k) in path.iter().enumerate() {
+        if i > 0 {
+            at.push_str("/children");
+        }
+        at.push('/');
+        at.push_str(&k.to_string());
+    }
+    Some(at)
 }
 
 /// One element a patch adds on its own at `pointer` (a wrap's `with`), as [`content`] checks each.
