@@ -124,6 +124,11 @@ test("a root with no children writes no template, nor one holding only blank tex
   assert.deepEqual(await template('<template><form-view model="crm:lead">Leads</form-view></template>'), [{ text: "Leads", line: 1 }]);
 });
 
+test("empty collections are left out, and an empty expression is written as it is", async () => {
+  assert.deepEqual(await template(FILE('<field @click="" />')), [{ tag: "field", line: 3, directives: [{ name: "on", argument: "click", expression: "", line: 3 }] }]);
+  assert.deepEqual(await template(FILE("<b></b>")), [{ tag: "b", line: 3 }], "no attributes, directives or children keys");
+});
+
 test("the same-name shorthand, alone or long, gives the same tree as the explicit binding", async () => {
   const explicit = await template(FILE('<a :href="href">x</a><field :data-url="dataUrl" />'));
   for (const short of ['<a :href>x</a><field :data-url />', '<a v-bind:href>x</a><field v-bind:data-url />']) {

@@ -13,11 +13,11 @@ import { type Code, CODES, DefinitionError } from "./errors.ts";
 import { hyphenate, type ViewAttribute, type ViewDirective, type ViewElement, type ViewNode } from "./view-parse.ts";
 import { MAX_VIEW_ATTR_BYTES, MAX_VIEW_ATTRS, MAX_VIEW_ID_BYTES, POLICY, type ViewDirectiveJson, type ViewElementJson, type ViewNodeJson } from "./view-standin.ts";
 
-const TAG = new RegExp(POLICY.grammars.tag);
-const ARGUMENT = new RegExp(POLICY.grammars.argument);
-const EVENT = new RegExp(POLICY.grammars.event);
-const SUFFIX = new RegExp(POLICY.grammars.suffix);
-const ID = new RegExp(POLICY.grammars.id);
+const TAG = grammar(POLICY.grammars.tag);
+const ARGUMENT = grammar(POLICY.grammars.argument);
+const EVENT = grammar(POLICY.grammars.event);
+const SUFFIX = grammar(POLICY.grammars.suffix);
+const ID = grammar(POLICY.grammars.id);
 const HTML: ReadonlyMap<string, ReadonlySet<string>> = new Map(Object.entries(POLICY.html).map(([tag, own]) => [tag, new Set(own)]));
 const GLOBAL: ReadonlySet<string> = new Set(POLICY.global);
 const TEXT_BINDINGS: ReadonlySet<string> = new Set(POLICY.text_bindings);
@@ -268,4 +268,9 @@ function trimControls(value: string): string {
   while (from < to && value.charCodeAt(from) <= 0x20) from += 1;
   while (to > from && value.charCodeAt(to - 1) <= 0x20) to -= 1;
   return value.slice(from, to);
+}
+
+/** A name grammar of the policy as a regular expression matching a whole name (decisions 4.4 part 5). */
+export function grammar(source: string): RegExp {
+  return new RegExp(`^(?:${source})$`);
 }

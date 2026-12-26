@@ -108,6 +108,7 @@ export interface ViewPolicy {
   readonly directives: Readonly<Record<string, DirectivePolicy>>;
   /** Keys a `set` op may not write. */
   readonly set_refused: readonly string[];
+  /** Name grammars: regular expressions of a small subset (literals, classes with ranges, groups, `*` `+` `?`; no alternation, backreference or flag), each matching a whole name. */
   readonly grammars: { readonly tag: string; readonly argument: string; readonly event: string; readonly suffix: string; readonly id: string };
 }
 
@@ -221,10 +222,10 @@ export const POLICY: ViewPolicy = {
   },
   set_refused: ["id", "for", "slot", "else", "else-if", "model"],
   grammars: {
-    tag: "^[a-z][a-z0-9]*(-[a-z0-9]+)*$",
-    argument: "^[a-z][a-zA-Z0-9-]*$",
-    event: "^(update:)?[a-z][a-zA-Z0-9-]*$",
-    suffix: "^[a-z][a-z0-9-]*$",
-    id: "^[a-z][a-z0-9_]*$",
+    tag: "[a-z][a-z0-9]*(-[a-z0-9]+)*",
+    argument: "[a-z][a-zA-Z0-9-]*",
+    event: "[a-z][a-zA-Z0-9-]*(:[a-z][a-zA-Z0-9-]*)?",
+    suffix: "[a-z][a-z0-9-]*",
+    id: "[a-z][a-z0-9_]*",
   },
 };

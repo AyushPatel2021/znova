@@ -16,7 +16,7 @@ import { CODES, DefinitionError, isViewName, SNAKE } from "./errors.ts";
 import type { ViewAttribute, ViewElement, ViewNode } from "./view-parse.ts";
 import { hyphenate } from "./view-parse.ts";
 import { MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_ATTRS, POLICY, type ViewElementJson, type ViewNodeJson, type ViewOpJson, type ViewPatchJson, type ViewPlaceJson } from "./view-standin.ts";
-import { keysOf, treeOf, type TreeScope } from "./view-tree.ts";
+import { grammar, keysOf, treeOf, type TreeScope } from "./view-tree.ts";
 
 const PATCH_FIX = 'write the patch as <patch view="<module>:<view>"> holding only op elements: add, swap, remove, set, move and wrap';
 const TARGET_FIX = 'write a target as an id, or steps separated by " > ", each an id or <tag>:<id>, e.g. target="main > customer"';
@@ -35,8 +35,8 @@ const STEP = /^(?:([a-z][a-z0-9]*(?:-[a-z0-9]+)*):)?((?:[a-z][a-z0-9_]*|[a-z][a-
 /** An `index`: a decimal with no sign and no leading zero, of at most nine digits. */
 const INDEX = /^(?:0|[1-9][0-9]{0,8})$/;
 const SET_REFUSED: ReadonlySet<string> = new Set(POLICY.set_refused);
-const ARGUMENT = new RegExp(POLICY.grammars.argument);
-const EVENT = new RegExp(POLICY.grammars.event);
+const ARGUMENT = grammar(POLICY.grammars.argument);
+const EVENT = grammar(POLICY.grammars.event);
 
 function refuse(why: string, fix: string): never {
   throw new DefinitionError(why, fix, CODES.viewPatch);
