@@ -81,17 +81,19 @@ jobs:
       - name: probe instantiate heap blocks
         env:
           ZN_BENCH_JOBS: 4
-          PROBE_ZERO: "24"
-          PROBE_FIFTY: "6"
+          PROBE_ZERO: "240"
+          PROBE_FIFTY: "4"
         run: |
           set -euo pipefail
           cargo bench --workspace --benches --no-run --locked --message-format=json -j 4 > "$RUNNER_TEMP/cargo.json"
           exe=$(jq -r 'select(.reason=="compiler-artifact" and .executable != null and .target.name=="instantiate") | .executable' "$RUNNER_TEMP/cargo.json" | tail -1)
           echo "exe: $exe"
           out="$RUNNER_TEMP/probe"; mkdir -p "$out"
-          for i in $(seq 1 "$PROBE_ZERO"); do valgrind --quiet --tool=dhat --dhat-out-file="$out/zero-$i.json" "$exe" 0; done
+          # Four at once, so the runner's scheduler hands valgrind's lock over the way a busy perf job does.
+          seq 1 "$PROBE_ZERO" | xargs -P 4 -I{} valgrind --quiet --tool=dhat --dhat-out-file="$out/zero-{}.json" "$exe" 0
           for i in $(seq 1 "$PROBE_FIFTY"); do valgrind --quiet --tool=dhat --dhat-out-file="$out/fifty-$i.json" "$exe" 50; done
-          for f in "$out"/*.json; do echo "$(basename "$f") $(jq '[.pps[].tbk]|add' "$f")"; done | sort -V | tee "$out/totals.txt"
+          for f in "$out"/*.json; do echo "$(basename "$f") $(jq '[.pps[].tbk]|add' "$f")"; done | sort -V > "$out/totals.txt"
+          awk '{print substr($1,1,4), $2}' "$out/totals.txt" | sort | uniq -c
       # actions/upload-artifact v7.0.2, pinned by commit SHA
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
