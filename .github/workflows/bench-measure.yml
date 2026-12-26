@@ -77,23 +77,34 @@ jobs:
             sudo dpkg --configure -a
           done
       - run: cargo fetch --locked
-      # TEMPORARY (#728): repeated DHAT runs of zn-runtime/instantiate to find the nondeterministic blocks.
+      # TEMPORARY (#728): DHAT runs of zn-runtime/instantiate, the base's code against this branch's, at the
+      # default scheduling quantum and at one so long that the compile thread runs to its end in one turn
+      # (the other order of the compile thread and the caller).
       - name: probe instantiate heap blocks
         env:
           ZN_BENCH_JOBS: 4
-          PROBE_ZERO: "240"
-          PROBE_FIFTY: "4"
+          PROBE_ZERO: "24"
+          PROBE_FIFTY: "2"
+          PROBE_BASE: 852c304979263fbd64824bcb23ecd7d10d012e9a
         run: |
           set -euo pipefail
-          cargo bench --workspace --benches --no-run --locked --message-format=json -j 4 > "$RUNNER_TEMP/cargo.json"
-          exe=$(jq -r 'select(.reason=="compiler-artifact" and .executable != null and .target.name=="instantiate") | .executable' "$RUNNER_TEMP/cargo.json" | tail -1)
-          echo "exe: $exe"
           out="$RUNNER_TEMP/probe"; mkdir -p "$out"
-          # Four at once, so the runner's scheduler hands valgrind's lock over the way a busy perf job does.
-          seq 1 "$PROBE_ZERO" | xargs -P 4 -I{} valgrind --quiet --tool=dhat --dhat-out-file="$out/zero-{}.json" "$exe" 0
-          for i in $(seq 1 "$PROBE_FIFTY"); do valgrind --quiet --tool=dhat --dhat-out-file="$out/fifty-$i.json" "$exe" 50; done
+          build() {
+            cargo bench --workspace --benches --no-run --locked --message-format=json -j 4 > "$RUNNER_TEMP/cargo.json"
+            jq -r 'select(.reason=="compiler-artifact" and .executable != null and .target.name=="instantiate") | .executable' "$RUNNER_TEMP/cargo.json" | tail -1
+          }
+          cp "$(build)" "$RUNNER_TEMP/new"
+          git fetch --depth=1 origin "$PROBE_BASE"
+          git show "$PROBE_BASE:crates/zn-runtime/src/quickjs/mod.rs" > crates/zn-runtime/src/quickjs/mod.rs
+          cp "$(build)" "$RUNNER_TEMP/old"
+          for code in old new; do
+            for q in 100000 1000000000; do
+              seq 1 "$PROBE_ZERO" | xargs -P 4 -I{} valgrind --quiet --tool=dhat --scheduling-quantum=$q --dhat-out-file="$out/$code-q$q-zero-{}.json" "$RUNNER_TEMP/$code" 0
+              for i in $(seq 1 "$PROBE_FIFTY"); do valgrind --quiet --tool=dhat --scheduling-quantum=$q --dhat-out-file="$out/$code-q$q-fifty-$i.json" "$RUNNER_TEMP/$code" 50; done
+            done
+          done
           for f in "$out"/*.json; do echo "$(basename "$f") $(jq '[.pps[].tbk]|add' "$f")"; done | sort -V > "$out/totals.txt"
-          awk '{print substr($1,1,4), $2}' "$out/totals.txt" | sort | uniq -c
+          sed -E 's/-[0-9]+\.json / /' "$out/totals.txt" | sort | uniq -c
       # actions/upload-artifact v7.0.2, pinned by commit SHA
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
