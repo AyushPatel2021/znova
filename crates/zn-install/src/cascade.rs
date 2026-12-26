@@ -298,6 +298,7 @@ impl<'a> EdgeHold<'a> {
             stuck: stuck.iter().map(|t| t.0).collect(),
             steps: self.steps.names.clone(),
             in_part,
+            waited_ms: 0,
         }
     }
 
@@ -711,13 +712,20 @@ pub(crate) struct ContractCheck<'a> {
 }
 
 /// Right before the contract of `release`: [`zn_sql::cascade::CONTRACT_LOCK`] taken exclusive on
-/// `m` (tried, polled like the drain up to the check's wait, the time on `waits`), so no delete job
-/// moves into `checking` until [`unlock_contract`], then the check of the run's tenants read again
-/// under it. `Ok`: held, the contract may run. A refusal leaves the lock free.
+/// `m` (tried, polled like the drain up to the check's wait), so no delete job moves into
+/// `checking` until [`unlock_contract`], then the check of the run's tenants read again under it.
+/// For the pending release's contract a new target runs first ([`ContractCheck::new_target`]),
+/// tenants found are waited for (#793): the lock freed, then taken, listed and freed again, polled
+/// like the drain, until none is found or the same wait runs out, so one tenant's delete job that
+/// ends within it no longer refuses the deploy. A contract asked for refuses at once (running
+/// without `--contract` is its way out). One wait point: the time spent, from the first try, goes
+/// on `waits` (the run's schema half's) on every path, and a refusal reports them all (#793).
+/// `Ok`: held, the contract may run. A refusal leaves the lock free.
 ///
 /// # Errors
 /// `ZN-M091` naming the release: past the wait while a move into `checking` holds the lock shared
-/// (no tenant named), or naming the tenants with such a job under it; `ZN-M080`.
+/// (the tenants of the last check named, none before one), or naming the tenants with such a job
+/// under it; `ZN-M080`.
 pub(crate) async fn lock_contract(
     m: &Migrator,
     check: &ContractCheck<'_>,
@@ -725,30 +733,58 @@ pub(crate) async fn lock_contract(
     waits: &mut CascadeWaits,
 ) -> Result<(), InstallError> {
     let began = Instant::now();
-    let taken = take_contract(m, began + check.wait).await;
+    let held = hold_contract(m, check, release, began + check.wait).await;
     waits.wait(began.elapsed());
-    if !taken? {
-        return Err(InstallError::ContractJobs {
-            release: Some(release),
-            tenants: vec![],
-            new_target: check.new_target,
-        });
-    }
-    let found = passed_over(check.db, &check.tables, check.run).await;
-    match found {
-        Ok(found) if found.is_empty() => Ok(()),
-        Ok(found) => {
-            unlock_contract(m).await?;
-            Err(InstallError::ContractJobs {
-                release: Some(release),
-                tenants: found.iter().map(|t| t.0).collect(),
-                new_target: check.new_target,
-            })
+    held.map_err(|e| e.with_waits(*waits))
+}
+
+/// [`lock_contract`]'s body, timed by it.
+async fn hold_contract(
+    m: &Migrator,
+    check: &ContractCheck<'_>,
+    release: i64,
+    deadline: Instant,
+) -> Result<(), InstallError> {
+    let refused = |found: &[TenantId]| InstallError::ContractJobs {
+        release: Some(release),
+        tenants: found.iter().map(|t| t.0).collect(),
+        new_target: check.new_target,
+        waited_ms: 0,
+    };
+    let (start, mut logged) = (Instant::now(), None::<Instant>);
+    let mut poll = Poll::default();
+    let mut found = Vec::new();
+    loop {
+        if !take_contract(m, deadline).await? {
+            return Err(refused(&found));
         }
-        Err(e) => {
-            unlock_contract_quietly(m).await;
-            Err(e)
+        found = match passed_over(check.db, &check.tables, check.run).await {
+            Ok(found) => found,
+            Err(e) => {
+                unlock_contract_quietly(m).await;
+                return Err(e);
+            }
+        };
+        if found.is_empty() {
+            return Ok(());
         }
+        unlock_contract(m).await?;
+        let now = Instant::now();
+        if !check.new_target || now >= deadline {
+            return Err(refused(&found));
+        }
+        let due = logged.map_or(start + LOG_FIRST, |at| at + LOG_EVERY);
+        if now >= due {
+            logged = Some(now);
+            tracing::warn!(
+                release,
+                tenants = found.len(),
+                first = found.first().map_or(0, |t| t.0),
+                waited_ms = now.duration_since(start).as_millis(),
+                "waiting for delete jobs before the contract a new target runs first"
+            );
+        }
+        tokio::time::sleep(poll.pause(deadline - now)).await;
     }
 }
 

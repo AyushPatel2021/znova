@@ -398,7 +398,7 @@ async fn the_contract_lock_checks_again_under_it_and_is_free_after_every_path() 
     job(&owner, 1, "checking").await?;
     let refused = super::lock_contract(&m, &check(0), 5, &mut waits).await;
     assert!(
-        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: false }) if tenants == &[1]),
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: false, .. }) if tenants == &[1]),
         "{refused:?}"
     );
     assert!(!contract_held(&probe).await?, "free after the refusal");
@@ -409,7 +409,7 @@ async fn the_contract_lock_checks_again_under_it_and_is_free_after_every_path() 
     };
     let refused = super::lock_contract(&m, &first, 5, &mut waits).await;
     assert!(
-        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: true }) if tenants == &[1]),
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: true, .. }) if tenants == &[1]),
         "{refused:?}"
     );
     assert!(!contract_held(&probe).await?, "free after that refusal too");
@@ -421,7 +421,7 @@ async fn the_contract_lock_checks_again_under_it_and_is_free_after_every_path() 
         .await?;
     let refused = super::lock_contract(&m, &check(200), 5, &mut waits).await;
     assert!(
-        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: false }) if tenants.is_empty()),
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: false, .. }) if tenants.is_empty()),
         "{refused:?}"
     );
     assert!(waits.waited_ms > 0, "{waits:?}");
@@ -545,5 +545,94 @@ async fn the_expand_adds_its_waits_to_the_contract_locks_wait_before_it() -> Tes
         },
         "both waits kept"
     );
+    Ok(())
+}
+
+// ── the contract a new target runs first waits for the jobs it finds (#793) ──
+
+#[tokio::test]
+async fn a_new_targets_contract_waits_for_a_job_that_ends_and_an_asked_one_never_waits()
+-> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, m, probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let run = [TenantId(1)];
+    let check = |new_target: bool| super::ContractCheck {
+        db: t.db(),
+        tables: vec!["zt_head".to_owned()],
+        run: &run,
+        wait: std::time::Duration::from_secs(60),
+        new_target,
+    };
+    job(&owner, 1, "checking").await?;
+    // Asked for: refused at the first check, however long the wait: the try, the listing, the
+    // tenant's read and the release, then no poll.
+    let mut waits = super::CascadeWaits::default();
+    let (refused, sent) =
+        zn_testkit::measure(super::lock_contract(&m, &check(false), 5, &mut waits)).await;
+    assert!(
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: false, .. }) if tenants == &[1]),
+        "{refused:?}"
+    );
+    zn_testkit::Budget {
+        statements: 4,
+        round_trips: 4,
+    }
+    .check("a contract asked for, one check", sent)?;
+    assert!(!contract_held(&probe).await?, "free after the refusal");
+    // A new target: the lock freed between polls, so the job's end commits; then taken, checked
+    // and held for the contract, the time on the waits.
+    let finish = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        owner
+            .script(
+                "SELECT set_config('zn.tenant_id', '1', false); \
+                 UPDATE zn_cascade SET state = 'done' WHERE tenant_id = 1",
+            )
+            .await
+    };
+    let mut waits = super::CascadeWaits::default();
+    let first = check(true);
+    let (held, finished) = tokio::join!(super::lock_contract(&m, &first, 5, &mut waits), finish);
+    finished?;
+    held?;
+    assert!(contract_held(&probe).await?, "held for the contract");
+    assert!(waits.waited_ms >= 300, "{waits:?}");
+    super::unlock_contract(&m).await?;
+    assert!(!contract_held(&probe).await?, "free after the contract");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_targets_contract_refuses_a_job_outliving_the_wait_with_the_lock_free() -> TestResult
+{
+    use zn_sql::query::TenantId;
+    let (t, m, probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let run = [TenantId(1)];
+    let check = super::ContractCheck {
+        db: t.db(),
+        tables: vec!["zt_head".to_owned()],
+        run: &run,
+        wait: std::time::Duration::from_millis(300),
+        new_target: true,
+    };
+    job(&owner, 1, "deleting").await?;
+    let mut waits = super::CascadeWaits::default();
+    let (refused, sent) =
+        zn_testkit::measure(super::lock_contract(&m, &check, 5, &mut waits)).await;
+    assert!(
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: true, .. }) if tenants == &[1]),
+        "{refused:?}"
+    );
+    assert!(waits.waited_ms >= 300, "{waits:?}");
+    // Each poll: the try, the listing, the tenant's read and the release; at least the first and
+    // the one at the deadline.
+    assert!(
+        sent.statements >= 8 && sent.statements % 4 == 0,
+        "{} statements",
+        sent.statements
+    );
+    assert!(!contract_held(&probe).await?, "free after the refusal");
     Ok(())
 }
