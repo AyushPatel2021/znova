@@ -724,6 +724,8 @@ def check_test_only(files: list[str], cwd: Path) -> list[str]:
     dependencies), never in a crate's `default`."""
     crates, _ = rust_crates(files, cwd)
     test_only = forwarded_test_only(crates, cwd)
+    # An entry inherited from [workspace.dependencies] (`workspace = true`) takes that entry's `package`.
+    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
     errors = []
     for d in sorted(crates):
         data = tomllib.loads(read(f"{d}/Cargo.toml", cwd) or "")
@@ -733,7 +735,7 @@ def check_test_only(files: list[str], cwd: Path) -> list[str]:
             tables += [target.get("dependencies", {}), target.get("build-dependencies", {})]
         for table in tables:
             for key, spec in table.items():
-                name = spec.get("package", key) if isinstance(spec, dict) else key
+                name = real_name(key, spec, shared)
                 if name == TESTKIT:
                     errors.append(f"{d}/Cargo.toml: {TESTKIT} only as a dev-dependency")
                 features = set(spec.get("features", [])) if isinstance(spec, dict) else set()
@@ -747,7 +749,6 @@ def check_test_only(files: list[str], cwd: Path) -> list[str]:
                           "feature, in every normal build; forward it from a feature only dev-dependencies turn on")
     # A feature set in [workspace.dependencies] reaches every member that inherits the entry, normal
     # dependencies included, so the test-only ones are never set there.
-    shared = tomllib.loads(read("Cargo.toml", cwd) or "").get("workspace", {}).get("dependencies", {})
     for key, spec in shared.items():
         name = spec.get("package", key) if isinstance(spec, dict) else key
         features = set(spec.get("features", [])) if isinstance(spec, dict) else set()
@@ -5555,6 +5556,9 @@ def test_only_forward_self_test() -> None:
         # A default that forwards a test-only feature is on in every normal build.
         "zn-h": '[package]\nname = "zn-h"\n\n[dependencies]\nzn-e = { path = "../zn-e" }\n\n'
                 '[features]\ndefault = ["zn-e/far"]\n',
+        # Inherited renamed entries: a forward, the switch itself and zn-testkit, each refused in a normal build.
+        "zn-i": '[package]\nname = "zn-i"\n\n[dependencies]\nff = { workspace = true, features = ["pass"] }\n'
+                'srv = { workspace = true, features = ["test-clock"] }\nkit = { workspace = true }\n',
         # zn-testkit is only ever a dev-dependency: what it turns on reaches no normal build.
         TESTKIT: f'[package]\nname = "{TESTKIT}"\n\n[dependencies]\nzn-f = {{ path = "../zn-f", features = ["deep"] }}\n\n'
                  '[features]\ndefault = ["zn-f/pass"]\n',
@@ -5564,7 +5568,9 @@ def test_only_forward_self_test() -> None:
         git("init", "-q", cwd=root)
         (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n\n[workspace.dependencies]\n'
                                          'srv = { path = "crates/zn-server", package = "zn-server" }\n'
-                                         'zn-f = { path = "crates/zn-f", features = ["meter"] }\n')
+                                         'zn-f = { path = "crates/zn-f", features = ["meter"] }\n'
+                                         'ff = { path = "crates/zn-f", package = "zn-f" }\n'
+                                         'kit = { path = "crates/zn-testkit", package = "zn-testkit" }\n')
         for name, body in manifests.items():
             (root / f"crates/{name}").mkdir(parents=True)
             (root / f"crates/{name}/Cargo.toml").write_text(body)
@@ -5585,6 +5591,10 @@ def test_only_forward_self_test() -> None:
             "on zn-sql/meter",
             "crates/zn-h/Cargo.toml: [features] default turns on zn-server/test-clock, a test-only feature, in every "
             "normal build; forward it from a feature only dev-dependencies turn on",
+            "crates/zn-i/Cargo.toml: zn-f feature 'pass' only in dev-dependencies (or through zn-testkit), which turns "
+            "on zn-jobs/test-pass",
+            "crates/zn-i/Cargo.toml: zn-server feature 'test-clock' only in dev-dependencies (or through zn-testkit)",
+            "crates/zn-i/Cargo.toml: zn-testkit only as a dev-dependency",
             "Cargo.toml: [workspace.dependencies] zn-f feature 'meter' reaches normal builds; set it only in a crate's "
             "dev-dependencies, which turns on zn-sql/meter",
         ], found
