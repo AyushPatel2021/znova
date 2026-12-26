@@ -98,6 +98,7 @@ fn every_index_and_the_foreign_key_lead_with_the_tenant() {
         names,
         [
             "zn_cascade__deleting__ix",
+            "zn_cascade__live__ix",
             "zn_cascade_work__job__ix",
             "zn_cascade_work__ready__ix",
         ]
@@ -106,6 +107,7 @@ fn every_index_and_the_foreign_key_lead_with_the_tenant() {
     let sql = sql();
     for part in [
         "ON \"zn_cascade\" (\"tenant_id\") WHERE \"state\" = E'deleting'",
+        "ON \"zn_cascade\" (\"tenant_id\", \"model\") WHERE \"state\" IN (E'walking', E'fencing', E'checking', E'deleting', E'blocked')",
         "ON \"zn_cascade_work\" (\"tenant_id\", \"job\", \"model\", \"id\")",
         "(\"tenant_id\", \"job\", \"model\", \"id\") WHERE \"blockers\" = 0",
     ] {
@@ -123,6 +125,7 @@ fn the_checks_bound_states_counts_and_names() {
         "CONSTRAINT \"zn_cascade__fence_xid__ck\" CHECK (\"fence_xid\" >= 0)",
         "CONSTRAINT \"zn_cascade__deleted__ck\" CHECK (\"deleted\" >= 0)",
         "CONSTRAINT \"zn_cascade__code__ck\" CHECK (char_length(\"code\") <= 16)",
+        "CONSTRAINT \"zn_cascade__edges__ck\" CHECK (octet_length(\"edges\") = 32)",
         "CONSTRAINT \"zn_cascade_work__model__ck\" CHECK (octet_length(\"model\") BETWEEN 1 AND 63)",
         "CONSTRAINT \"zn_cascade_work__round__ck\" CHECK (\"round\" >= 0)",
         "CONSTRAINT \"zn_cascade_work__blockers__ck\" CHECK (\"blockers\" >= 0)",
@@ -132,6 +135,7 @@ fn the_checks_bound_states_counts_and_names() {
     // Counted by the check pass: unknown until then.
     assert!(sql.contains("\"blockers\" bigint"), "{sql}");
     assert!(!sql.contains("\"blockers\" bigint NOT NULL"), "{sql}");
+    assert!(sql.contains("\"edges\" bytea NOT NULL"), "{sql}");
 }
 
 #[test]
@@ -204,4 +208,8 @@ fn the_states_start_walking_and_name_deleting() {
     assert_eq!(STATES[0], "walking");
     assert!(STATES.contains(&DELETING));
     assert!(STATES.contains(&"fencing"));
+    // The live states are every state but the two ends.
+    assert!(LIVE.iter().all(|s| STATES.contains(s)));
+    assert_eq!(LIVE.len() + 2, STATES.len());
+    assert!(!LIVE.contains(&"refused") && !LIVE.contains(&"done"));
 }

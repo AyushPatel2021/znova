@@ -25,13 +25,17 @@ async fn freeze(s: &Server, tenant: TenantId, table: &str, ids: &[i64]) -> Resul
         .collect();
     s.owner(&format!(
         "SELECT set_config('zn.tenant_id', '{t}', false);
-         WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state) VALUES ({t}, '{table}', 'fencing')
+         WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges)
+                      VALUES ({t}, '{table}', 'fencing', '\\x{EDGES}'::bytea)
                       RETURNING id)
          INSERT INTO zn_cascade_work (tenant_id, model, id, job) VALUES {};",
         values.join(", ")
     ))
     .await
 }
+
+/// A job's `edges`: 32 zero bytes, in hex.
+const EDGES: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Every job of `tenant` let go, its work rows with it (the foreign key cascades).
 async fn release(s: &Server, tenant: TenantId) -> Result {
@@ -378,6 +382,26 @@ fn a_run_of_a_write_set_is_refused_by_any_record_being_deleted() -> Result {
         release(&s, s.acme).await?;
         let done = run(&s, &gone).await?;
         assert_eq!(done.0, StatusCode::OK, "{done:?}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_jobs_edges_hold_exactly_32_bytes() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let t = s.acme.0;
+        let insert = |hex: String| {
+            format!(
+                "SELECT set_config('zn.tenant_id', '{t}', false);
+                 INSERT INTO zn_cascade (tenant_id, model, state, edges)
+                   VALUES ({t}, 'demo_item', 'refused', '\\x{hex}'::bytea);"
+            )
+        };
+        for (bytes, kept) in [(31, false), (32, true), (33, false)] {
+            let written = s.owner(&insert("00".repeat(bytes))).await;
+            assert_eq!(written.is_ok(), kept, "{bytes} bytes: {written:?}");
+        }
         Ok(())
     })?
 }

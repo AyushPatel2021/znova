@@ -903,9 +903,11 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   the trash and purge on the same walk in part 4), is inert until a job exists:
   - *Tables* (framework migration `sql-0011-cascade`, risk R0: new, empty tables; listed with zn-install's
     migrations, since every write to a module table and every shipped load reads it, so it exists before any
-    plan). `zn_cascade (tenant_id, id, model, starter, state, round, fence_xid, cursor, deleted, code,
+    plan). `zn_cascade (tenant_id, id, model, starter, state, round, fence_xid, cursor, deleted, code, edges,
     created_at, updated_at)`, keyed `(tenant_id, id)`, with a partial index `(tenant_id) WHERE state =
-    'deleting'`; `state` is one of `walking`, `fencing`, `checking`, `deleting`, `blocked`, `refused`, `done`;
+    'deleting'` and, for part 3's install hold, `edges` (`bytea NOT NULL`, exactly 32 bytes: the digest of the
+    references the job's walk follows) and the partial index `zn_cascade__live__ix (tenant_id, model) WHERE
+    state IN ('walking', 'fencing', 'checking', 'deleting', 'blocked')`; `state` is one of `walking`, `fencing`, `checking`, `deleting`, `blocked`, `refused`, `done`;
     `model` is the root model's table. `zn_cascade_work (tenant_id, model, id, job, round, blockers)`, keyed
     `(tenant_id, model, id, job)` (the checks' prefix, so two jobs reaching one record are harmless), with
     `(tenant_id, job, model, id)` for the job's own rows and its foreign key, and the same columns `WHERE
@@ -945,10 +947,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     exactly like a missing one and sends the same statements; a missing record's delete therefore sends one
     statement more than before. A computed reference's refusal names neither the record nor its model. Success
     paths send what they sent (`roundtrips.rs` unchanged).
-  - *Left for part 3:* the hold of an install run whose plan adds a reference into a model while a job is live
-    (`ZN-M096`, reserved). The cross-tenant hold listing (7.1) returns tenant ids only, which the server and the
-    job worker refuse, and the hold table keeps one row per tenant, so a live job cannot be listed there without
-    a reviewed change to that listing; it is made with the start, where jobs first exist.
+  - *Left for part 3:* the install wait (`ZN-M096`, reserved) lands with the job that starts deletes. Part 3
+    starts no job until two more paths check computed references: the install executor's recompute pages and a
+    shipped load's own recomputes write computed references without `Effects::frozen_refs` today (harmless while
+    no job can exist). The job's `cursor` gets an octet bound when part 3 defines its shape.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 

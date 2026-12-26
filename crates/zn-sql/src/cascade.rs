@@ -40,6 +40,12 @@ pub const STATES: [&str; 7] = [
 pub const DELETING: &str = "deleting";
 /// The alias of the work table inside a check, distinct from every alias the compiler writes.
 pub const ALIAS: &str = "zn_cw";
+/// The states of a live job (not refused, not done): the partial index `(tenant_id, model) WHERE
+/// state IN (...)` finds a tenant's live jobs for part 3's install hold.
+pub const LIVE: [&str; 5] = ["walking", "fencing", "checking", "deleting", "blocked"];
+/// Bytes of a job's `edges`, the digest of the references its walk follows (part 3's install hold
+/// compares it with a plan's).
+pub const EDGES_BYTES: u32 = 32;
 /// Most characters of a refusal code (`ZN-H417`).
 const CODE_CHARS_MAX: u32 = 16;
 /// Most bytes of a table name (Postgres keeps 63).
@@ -132,7 +138,8 @@ fn index(table: &str, subject: &str, columns: &[&str]) -> Result<Index, IdentErr
 
 /// `zn_cascade`: the job's root model (its table), who started it, its state and walk round, the
 /// fence's snapshot bound (an `xid8` value, kept as `bigint`: the epoch keeps it far below 2^63),
-/// its resume cursor, the rows deleted so far and the code of a refusal.
+/// its resume cursor, the rows deleted so far, the code of a refusal and the digest of the
+/// references its walk follows (`edges`, exactly [`EDGES_BYTES`]).
 fn jobs(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
     let t = JOB_TABLE;
     let table = CreateTable {
@@ -152,6 +159,7 @@ fn jobs(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
             column("cursor", ColumnType::Jsonb, false)?,
             counter("deleted", 0)?,
             column("code", ColumnType::Text, false)?,
+            column("edges", ColumnType::Bytea, true)?,
             stamp("created_at")?,
             stamp("updated_at")?,
         ],
@@ -177,6 +185,15 @@ fn jobs(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
                     max: CODE_CHARS_MAX,
                 },
             )?,
+            named(
+                t,
+                "edges",
+                Check::Octets {
+                    column: id("edges")?,
+                    min: EDGES_BYTES,
+                    max: EDGES_BYTES,
+                },
+            )?,
         ],
         app_role: app_role.clone(),
     };
@@ -187,7 +204,17 @@ fn jobs(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
             value: Literal::Text(SqlText::new(DELETING).ok_or(IdentError::Empty)?),
         },
     });
-    Ok(vec![DdlOp::CreateTable(table), deleting])
+    let live = DdlOp::CreatePartialIndex(PartialIndex {
+        index: index(t, "live", &[TENANT_COLUMN, "model"])?,
+        filter: IndexFilter::OneOf {
+            column: id("state")?,
+            values: LIVE
+                .iter()
+                .map(|s| SqlText::new(s).map(Literal::Text).ok_or(IdentError::Empty))
+                .collect::<Result<_, _>>()?,
+        },
+    });
+    Ok(vec![DdlOp::CreateTable(table), deleting, live])
 }
 
 /// `zn_cascade_work`: a record (its model's table and id) a job is deleting, the walk round that

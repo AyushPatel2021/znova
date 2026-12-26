@@ -1652,9 +1652,10 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   (`sql-0011-cascade`), the transaction id in every writing transaction's opening statement, the checks for
   records being deleted composed into statements already sent, and `409 ZN-H444` (tests in
   `crates/zn-server/tests/cascade.rs`). Left: the start, the job, the
-  jobs route and the settings (part 3), the trash and purge on the same walk (part 4), and the hold of an install
-  run whose plan adds a reference into a model while a job is live (needs the cross-tenant listing to tell that
-  kind from a hold, decisions 7.1).
+  jobs route and the settings (part 3), the trash and purge on the same walk (part 4), and the install wait
+  (`ZN-M096`, with the job that starts deletes). Prerequisite of part 3: no job starts until the install
+  executor's recompute pages and a shipped load's own recomputes check computed references against records
+  being deleted (decisions 2.2).
 
 ## Background 1: Batch B and module base follow-ups
 
