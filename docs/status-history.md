@@ -569,14 +569,18 @@ the job is `ready` again after the wait with its attempt given back (`Worker::re
 `crates/zn-jobs/tests/budget.rs` (a waiting job costs what a failed one does). Decisions 2.3 "Effect jobs",
 *A plain handler waits too*.
 
-Hardening, eighth pass (2026-12-25): a delete's walk is one recursive statement over every edge (`zn_sql::query::Reach`,
-`render/reach.rs`), each reached row once (a diamond once, a cycle in the data ends), read capped up to
-`ZN_CASCADE_INLINE` ids and past it page by page from a cursor of the transaction, noted page by page
-(`zn_logic::effects::Effects::deleting`) and closed, so no more than a page of the walk's ids is held at a time and
-nothing is left out at any size; it replaces the per-edge, per-level walk (decisions 2.2 "On the write path, as built";
-`zn-sql/tests/reach.rs`; `zn-server/tests/delete_walk.rs`: a page of exactly the rows reached sends what the default
-sends, one row more adds the declare, two fetches and the close, every row reached is recomputed at every page size,
-and rows a cascade deletes two levels down make owners due through a `children` relation and a `ref_many` link).
+Hardening, eighth pass (2026-12-25): a delete's walk is one statement over every edge (`zn_sql::query::Reach`,
+`render/reach.rs`): a CTE per tag in level order, one join per edge, when no tag reaches itself, else `WITH RECURSIVE`
+with `UNION`; each reached row once (a diamond once, a cycle in the data ends). It runs behind a cursor of the
+transaction declared together with its first page of `ZN_CASCADE_INLINE` rows (one round trip, one evaluation), is
+noted page by page (`zn_logic::effects::Effects::deleting`), and then parked, its close riding in the next walk's
+declare (at most one finished walk open per transaction, no round trip to close it), so no more than a page
+of the walk's ids is held at a time and nothing is left out at any size; it replaces the per-edge, per-level walk, at
+about its speed (decisions 2.2 "On the write path, as built", with the measured table; every delete one statement
+more in the same round trips; `zn-sql/tests/reach.rs`; `zn-server/tests/delete_walk.rs`: a page one row larger
+than the walk sends what the default sends, a full or overflowing first page reads on, every row reached
+is recomputed at every page size, rows a cascade deletes two levels down make owners due through a `children`
+relation and a `ref_many` link, and a write set of deletes on several models closes each walk with the next).
 
 ## Views in the manifest: the contract (#600 PR 1, 2026-12-26)
 

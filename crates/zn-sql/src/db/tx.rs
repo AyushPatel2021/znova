@@ -1,6 +1,6 @@
 //! Write transactions on a leased connection.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio_postgres::Client;
@@ -8,7 +8,8 @@ use tokio_postgres::error::{Severity, SqlState};
 
 use super::lane::{Pooled, Share};
 use super::read::{Decoder, Fit, Sink};
-use super::{Leased, Opening, ReadRows, Row, execute, run, stream_raw};
+use super::wave::{Raw, statement, together, unanswered};
+use super::{Leased, Opening, ReadRows, Row, decode_row, execute, run, stream_raw};
 use crate::audit::Kind;
 use crate::error::{DbError, RenderError};
 use crate::meter;
@@ -41,6 +42,9 @@ pub struct Tx {
     /// Cursors numbered so far (`Tx::next_cursor`), so two walks of one transaction never share a
     /// name.
     pub(super) cursors: AtomicU32,
+    /// The walk parked to be closed with the next declare (`Tx::park`): `0` none, `n + 1` cursor
+    /// `n`.
+    pub(super) parked: AtomicU64,
 }
 
 pub(super) async fn begin(
@@ -97,6 +101,7 @@ async fn open(lane: Arc<Leased>, tenant: TenantId, begin: String) -> Result<Tx, 
         audits: Mutex::new(Vec::new()),
         _share: share,
         cursors: AtomicU32::new(0),
+        parked: AtomicU64::new(0),
     })
 }
 
@@ -491,6 +496,68 @@ impl Tx {
     pub(crate) fn next_cursor(&self) -> u32 {
         self.cursors.fetch_add(1, Ordering::Relaxed)
     }
+
+    /// Runs each of `firsts` (their counts dropped) and then `last`, all sent together: one round
+    /// trip, `firsts.len() + 1` statements. The rows of `last`.
+    ///
+    /// # Errors
+    /// As [`Tx::select`]; the transaction is then aborted.
+    pub(crate) async fn counts_then_rows(
+        &self,
+        tenant: TenantId,
+        firsts: &[Statement],
+        last: &Statement,
+    ) -> Result<Vec<Row>, DbError> {
+        let client = self.client(tenant)?;
+        let guard = Pending::arm(&self.failed);
+        let mut requests: Vec<_> = firsts
+            .iter()
+            .map(|st| statement(client, st, false))
+            .collect();
+        requests.push(statement(client, last, true));
+        let replies = together(requests, unanswered).await;
+        let mut rows = None;
+        let mut r = Ok(());
+        for (i, reply) in replies.into_iter().enumerate() {
+            match reply {
+                Some(Ok(Raw::Rows(got))) if i == firsts.len() => rows = Some(got),
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    r = Err(DbError::from(e));
+                    break;
+                }
+                None => break,
+            }
+        }
+        let r = match (r, rows) {
+            (Err(e), _) => Err(e),
+            (Ok(()), Some(rows)) => rows.iter().map(decode_row).collect(),
+            (Ok(()), None) => Err(DbError::Decode(
+                "statements sent together did not all answer".to_owned(),
+            )),
+        };
+        let r = self.lane.seen(ended(r));
+        guard.settle(r.is_ok());
+        r
+    }
+
+    /// Parks finished walk `n`, to be closed with the next declare ([`Tx::take_parked`]); the walk
+    /// parked before, if any.
+    pub(crate) fn park(&self, n: u32) -> Option<u32> {
+        unpark(self.parked.swap(u64::from(n) + 1, Ordering::Relaxed))
+    }
+
+    /// The parked walk, which the caller now closes; none parked after.
+    pub(crate) fn take_parked(&self) -> Option<u32> {
+        unpark(self.parked.swap(0, Ordering::Relaxed))
+    }
+
+    /// Forgets the parked walk without closing it: a rollback to a savepoint closes a cursor
+    /// declared after it, so a later `CLOSE` could name a cursor that is gone. One declared before
+    /// the savepoint then stays open until the transaction ends.
+    pub(super) fn forget_parked(&self) {
+        self.parked.store(0, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Tx {
@@ -624,6 +691,11 @@ pub(crate) fn by_id(rows: Vec<Row>) -> Result<Vec<Row>, DbError> {
         .collect::<Result<Vec<_>, _>>()?;
     keyed.sort_unstable_by_key(|(id, _)| *id);
     Ok(keyed.into_iter().map(|(_, r)| r).collect())
+}
+
+/// The walk number a [`Tx::parked`] value holds.
+fn unpark(v: u64) -> Option<u32> {
+    v.checked_sub(1).and_then(|n| u32::try_from(n).ok())
 }
 
 #[cfg(test)]
@@ -782,5 +854,13 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_parked_value_holds_one_walk_or_none() {
+        assert_eq!(unpark(0), None);
+        assert_eq!(unpark(1), Some(0));
+        assert_eq!(unpark(u64::from(u32::MAX) + 1), Some(u32::MAX));
+        assert_eq!(unpark(u64::from(u32::MAX) + 2), None);
     }
 }
