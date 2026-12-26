@@ -5097,35 +5097,65 @@ def fixture_versions_self_test() -> None:
             (root / "log").read_text()
 
 
-
 # ── Test files keep their stdout | #756 ──
 
 # Under `node --test` each test file runs in its own process and reports every test to the runner over that
 # process's stdout. A test that replaces `process.stdout.write` (or `process.stderr.write`) to capture a command's
 # output swallows any report still buffered, so the runner never counts that test, pass or fail: stamp.test.ts
-# declared 14 tests and reported 13. A `*.test.ts` may not assign to either writer, through `process.` or a bare
-# `stdout`/`stderr` name taken from it, with `.write` or a computed key (`["write"]`), nor hand either stream to
-# `mock.method`, `spyOn`, `Object.defineProperty`/`defineProperties` or `Object.assign`. Read on blanked code
-# (comments, strings and templates are spaces), so a child script's text that writes to its own stdout passes.
-# No allowlist: capture through a writer the command takes, or run it in a child process.
-TEST_STDOUT = ("a test replaces process.stdout.write or process.stderr.write, which swallows the test runner's own "
-               "reports over the file's stdout: pass the command a writer or run it in a child process (#756)")
-TEST_STDOUT_ASSIGN = re.compile(r"(?:(?<![\w$])process\s*\.\s*|(?<![\w$.]))(?:stdout|stderr)\s*"
-                                r"(?:\.\s*write|\[\s*\])\s*(?:\?\?|\|\||&&)?=(?![=>])")
-TEST_STDOUT_HAND = re.compile(r"(?<![\w$])(?:method|spyOn|defineProperty|defineProperties|assign)\s*\(\s*"
-                              r"(?:(?<![\w$])process\s*\.\s*)?(?:stdout|stderr)(?![\w$])(?!\s*[.\[(])")
+# declared 14 tests and reported 13. Since a stream reaches a test under many names (an alias, a destructured
+# binding, a cast, `process["stdout"]`), a `*.test.ts` may not assign to any member named `write`, `_write` or
+# `_writev`: through `.name` (also `||=`, `&&=`, `??=`), a quoted computed key, or inside a destructuring or
+# parenthesized target (`[s.write] = [f]`, `(s.write) = f`). Nor may it call `Reflect.set`, `Reflect.defineProperty`, `Object.defineProperty`,
+# `defineProperties`, `mock.method` or `spyOn` with arguments that name `stdout` or `stderr` or a quoted writer name,
+# or hand `stdout` or `stderr` to `Object.assign`. Read on blanked code (comments, strings and templates are
+# spaces), so a child script's text that writes to its own stdout passes; a call's arguments are read whole, so a
+# quoted name counts there. No allowlist: capture through a writer the command takes, or run it in a child process.
+TEST_STDOUT = ("a test replaces a stream's writer (process.stdout.write, stderr.write, a write, _write or _writev "
+               "member), which swallows the test runner's own reports over the file's stdout: pass the command a "
+               "writer or run it in a child process (#756)")
+TEST_WRITER = r"(?:write|_write|_writev)(?![\w$])"
+TEST_STDOUT_ASSIGN = re.compile(rf"\.\s*{TEST_WRITER}\s*(?:\?\?|\|\||&&)?=(?![=>])")
+TEST_STDOUT_MEMBER = re.compile(rf"\.\s*{TEST_WRITER}(?!\s*\()")
+TEST_STDOUT_KEY = re.compile(r"\[(\s*)\]\s*(?:\?\?|\|\||&&)?=(?![=>])")
+TEST_STDOUT_QUOTED = re.compile(rf"^\s*([\"'`]){TEST_WRITER}\1\s*$")
+TEST_STDOUT_DEFINE = re.compile(r"(?<![\w$])(?:Reflect\s*\.\s*(?:set|defineProperty)|defineProperty|defineProperties"
+                                r"|method|spyOn)\s*\(")
+TEST_STDOUT_NAMED = re.compile(rf"(?<![\w$])(?:stdout|stderr)(?![\w$])|([\"'`]){TEST_WRITER}\1")
+TEST_STDOUT_HAND = re.compile(r"(?<![\w$])assign\s*\(\s*(?:(?<![\w$])process\s*\.\s*)?(?:stdout|stderr)(?![\w$])"
+                              r"(?!\s*[.\[(])")
+
+
+def test_stdout_hits(original: str) -> list[int]:
+    """The offsets in a test file's text where it replaces a stream's writer (see TEST_STDOUT)."""
+    code = blank_ts(original)
+    hits = {m.start() for p in (TEST_STDOUT_ASSIGN, TEST_STDOUT_HAND) for m in p.finditer(code)}
+    hits |= {m.start() for m in TEST_STDOUT_KEY.finditer(code)
+             if TEST_STDOUT_QUOTED.match(original[m.start(1):m.end(1)])}
+    hits |= {m.start() for m in TEST_STDOUT_DEFINE.finditer(code)
+             if TEST_STDOUT_NAMED.search(original[m.end():closing(code, m.end() - 1)])}
+    # A destructuring or parenthesized target: an enclosing bracket that an `=` follows (`[s.write] = [f]`).
+    groups, stack = [], []
+    for k, c in enumerate(code):
+        if c in "([{":
+            stack.append(k)
+        elif c in ")]}" and stack:
+            groups.append((stack.pop(), k))
+    for m in TEST_STDOUT_MEMBER.finditer(code):
+        if any(a < m.start() < b and re.match(r"\s*=(?![=>])", code[b + 1:b + 8])
+               for a, b in groups):
+            hits.add(m.start())
+    return sorted(hits)
 
 
 def check_test_stdout(files: list[str], cwd: Path) -> list[str]:
     errors = []
     for f, original in read_many([f for f in files if f.endswith(TEST_FILE_SUFFIX)], cwd).items():
-        code = blank_ts(original)
-        hits = sorted({m.start() for pattern in (TEST_STDOUT_ASSIGN, TEST_STDOUT_HAND) for m in pattern.finditer(code)})
-        errors += [f"{f}:{code_line(code, at)}: {TEST_STDOUT}" for at in hits]
+        errors += [f"{f}:{code_line(original, at)}: {TEST_STDOUT}" for at in test_stdout_hits(original)]
     return errors
 
 
 def test_stdout_self_test() -> None:
+    import inspect
     bad = ("process.stdout.write = ((c: string) => true) as typeof process.stdout.write;\n"
            "  process.stderr.write = fake;\n"
            "globalThis.process.stdout.write=fake;\n"
@@ -5135,25 +5165,45 @@ def test_stdout_self_test() -> None:
            't.mock.method(process.stdout, "write", () => true);\n'
            "Object.defineProperty(process.stderr, 'write', { value: fake });\n"
            "Object.assign(stdout, { write: fake });\n"
-           "spyOn( process.stdout , 'write');\n")
+           "spyOn( process.stdout , 'write');\n"
+           "(process.stdout as any).write = fake;\n"
+           "process.stdout!.write = fake;\n"
+           "const s = process.stdout; s.write = fake;\n"
+           "const { stdout: o } = process; o.write = fake;\n"
+           'process["stdout"].write = fake;\n'
+           'Reflect.set(process.stdout, "write", fake);\n'
+           'Object.defineProperty(process, "stdout", { value: fakeStream });\n'
+           "process.stdout._write = fake;\n"
+           "[process.stdout.write] = [fake];\n"
+           "child.stdout.write = fake;\n"
+           "s._writev &&= fake;\n"
+           "s[`_write`] = fake;\n"
+           "({ a: o.write } = parts);\n"
+           "Reflect.defineProperty(s, '_writev', { value: fake });\n"
+           'mock.method(s, "write");\n'
+           "(s.write) = fake;\n")
     good = ("process.stdout.write(text);\n"
             "if (process.stdout.write === real) {}\n"
             "const write = process.stdout.write.bind(process.stdout);\n"
-            "child.stdout.write = fake;\n"
             "const out = { write: (t: string) => lines.push(t) };\n"
             "await main(argv, { out: (t) => o.push(t), err: (t) => e.push(t) });\n"
             "// process.stdout.write = fake;\n"
             'const script = "process.stdout.write = fake;";\n'
             "const code = `process.stderr.write = ${x};`;\n"
-            "mock.method(process.stdout.columns, 'x');\n"
             "Object.assign(stdoutLines, { a: 1 });\n"
-            "const stdout = spawnSync(cmd).stdout;\n")
-    bad_code, good_code = blank_ts(bad), blank_ts(good)
-    found = sorted({code_line(bad_code, m.start()) for p in (TEST_STDOUT_ASSIGN, TEST_STDOUT_HAND)
-                    for m in p.finditer(bad_code)})
-    assert found == list(range(1, 11)), found
-    missed = [m.group(0) for p in (TEST_STDOUT_ASSIGN, TEST_STDOUT_HAND) for m in p.finditer(good_code)]
-    assert missed == [], missed
+            "const stdout = spawnSync(cmd).stdout;\n"
+            'rows["name"] = 1; rows["writer"] = 2;\n'
+            "const [w] = [s.write];\n"
+            "const writer = (t: string) => { lines.push(t); };\n"
+            'Object.defineProperty(target, "name", { value: 1 });\n'
+            "mock.method(clock, 'now');\n"
+            "if (x.write == y) {}\n"
+            "rewrite = 1; obj.writes = 2;\n")
+    found = sorted({code_line(bad, at) for at in test_stdout_hits(bad)})
+    assert found == list(range(1, 27)), found
+    assert test_stdout_hits(good) == [], [code_line(good, at) for at in test_stdout_hits(good)]
+    for line in bad.splitlines():
+        assert test_stdout_hits(line + "\n"), f"self-test: missed alone: {line}"
     # Through the gate, as run() calls it: only `*.test.ts` files are read, each finding names its line.
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -5165,10 +5215,9 @@ def test_stdout_self_test() -> None:
         (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
         git("add", "Cargo.toml", "packages", cwd=root)
         errors = check_test_stdout(git("ls-files", cwd=root).splitlines(), root)
-        assert errors == [f"packages/a/test/bad.test.ts:{n}: {TEST_STDOUT}" for n in range(1, 11)], errors
+        assert errors == [f"packages/a/test/bad.test.ts:{n}: {TEST_STDOUT}" for n in range(1, 27)], errors
         assert any(e == f"packages/a/test/bad.test.ts:4: {TEST_STDOUT}" for e in run(root, staged=False)), \
             "self-test: run skips the gate"
-    import inspect
     assert "check_test_stdout(files, cwd)" in inspect.getsource(run), "run() must call check_test_stdout"
 
 

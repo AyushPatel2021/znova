@@ -1824,17 +1824,23 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   partly quoted word, fails.
 - Test reports reach the runner (#756). Under `node --test` each test file reports to the runner over its own
   stdout, so a test that replaces the writer loses reports, pass or fail (stamp.test.ts declared 14 tests and
-  reported 13). `check_repo.py` `check_test_stdout`, reading the index: no tracked `*.test.ts` assigns to
-  `process.stdout.write` or `process.stderr.write` (also through a bare `stdout` or `stderr` name, a computed key
-  or `||=`, `&&=`, `??=`) or hands either stream to `mock.method`, `spyOn`, `Object.defineProperty`,
-  `defineProperties` or `Object.assign`; comments, strings and templates are blanked first, so a child script's
-  text passes. No allowlist: a test captures through a writer the command takes (zn-build's `main` takes `out` and
+  reported 13). `check_repo.py` `check_test_stdout`, reading the index: since a stream reaches a test under many
+  names (an alias, a destructured binding, a cast, `process["stdout"]`), no tracked `*.test.ts` assigns to any
+  member named `write`, `_write` or `_writev` (through `.name`, also `||=`, `&&=`, `??=`, a quoted computed key, or
+  inside a destructuring or parenthesized target such as `[s.write] = [f]`), calls `Reflect.set`,
+  `Reflect.defineProperty`, `Object.defineProperty`, `defineProperties`, `mock.method` or `spyOn` with arguments
+  that name `stdout` or `stderr` or a quoted writer name, or hands `stdout` or `stderr` to `Object.assign`.
+  Comments, strings and templates are blanked first (a call's arguments are read whole), so a child script's text
+  passes. No allowlist: a test captures through a writer the command takes (zn-build's `main` takes `out` and
   `err`) or runs it in a child process. Blind spot: a helper module outside `*.test.ts` that patches the stream.
   In CI, the TypeScript job's step "every declared test reported" runs `tools/test_timings.py --counts` on Node's
-  JUnit report, also after a failed run: each tracked `*.test.ts` must report at least as many top-level tests
-  as it declares (a literal `test(`, `it(`, `describe(` or `suite(` call, `.only`, `.skip`, `.todo` too, outside
-  every bracket, on blanked text); a file missing from the report reports none. Tests made in a loop or a helper
-  are not declared, so a lost report among them is not seen; today every file reports exactly what it declares.
+  JUnit report, also after a failed run: each tracked `*.test.ts` must report exactly the top-level tests it
+  declares (a literal `test(`, `it(`, `describe(` or `suite(` call, `.only`, `.skip`, `.todo` too, outside every
+  bracket, on blanked text); a file missing from the report reports none. A file that makes top-level tests in a
+  loop or a helper states its count on a line of its own, `// tests: N`. Blind spots of the literal count, each
+  seen as a difference so the file states its count: a top-level `function test(...)` helper counts its
+  declaration, `if (cond) test(...)` counts though it may not run, and a test called through an aliased import is
+  not counted. Today every file reports exactly what it declares, with no stated count.
 - Vue imports (`check_vue_imports`, decisions 4.2 part 11.1), reading the index: no tracked `.ts`, `.mts`, `.cts`,
   `.js`, `.mjs`, `.cjs` or `.vue` file names `vue`, `vue/...` or `@vue/...` in an import form (`from`, `import "..."`,
   a dynamic `import()`, `require()`, the call of a call's result such as `createRequire(url)("vue")`, or any call
