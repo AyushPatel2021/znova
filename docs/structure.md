@@ -1834,7 +1834,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   member named `write`, `_write` or `_writev` (through `.name`, also `||=`, `&&=`, `??=`, a quoted computed key, or
   inside a destructuring or parenthesized target such as `[s.write] = [f]`), calls `Reflect.set`,
   `Reflect.defineProperty`, `Object.defineProperty`, `defineProperties`, `mock.method` or `spyOn` with arguments
-  that name `stdout` or `stderr` or a quoted writer name, or hands `stdout` or `stderr` to `Object.assign`.
+  that name `stdout` or `stderr` or a quoted writer name, hands `stdout` or `stderr` to `Object.assign`, or passes
+  `Object.assign`, `Object.defineProperties` or `Object.defineProperty` a writer key (`write:`, the shorthand
+  `{ write }`, a method or accessor, or quoted), so an alias handed over with the key is caught too (#761).
   Comments, strings and templates are blanked first (a call's arguments are read whole), so a child script's text
   passes. No allowlist: a test captures through a writer the command takes (zn-build's `main` takes `out` and
   `err`) or runs it in a child process. Blind spot: a helper module outside `*.test.ts` that patches the stream.
@@ -1842,7 +1844,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   JUnit report, also after a failed run: each tracked `*.test.ts` must report exactly the top-level tests it
   declares (a literal `test(`, `it(`, `describe(` or `suite(` call, `.only`, `.skip`, `.todo` too, outside every
   bracket, on blanked text); a file missing from the report reports none. A file that makes top-level tests in a
-  loop or a helper states its count on a line of its own, `// tests: N`. Blind spots of the literal count, each
+  loop or a helper states its count on a line of its own, `// tests: N`: only a real comment counts (never the
+  same text in a template or a string), and a stated count equal to the literal count is refused (#761). Blind spots of the literal count, each
   seen as a difference so the file states its count: a top-level `function test(...)` helper counts its
   declaration, `if (cond) test(...)` counts though it may not run, and a test called through an aliased import is
   not counted. Today every file reports exactly what it declares, with no stated count.
