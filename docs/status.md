@@ -108,6 +108,9 @@ frontend exists, and are listed here before the backend is declared done:
 
 A hidden `ref` target reads as empty or null on every channel. Open follow-ups: hidden targets into one null group,
 `created_by` guards (detail: Engine contract).
+Caller checks (#783; decisions 2.2 "Caller checks"): the engine half (`Constraint::Caller`, the schema's `caller`
+branch, `zn check` `ZN-E540` to `ZN-E543` in `check/callers.rs`, `spec/vectors/checks.json`) is in review; the
+server half (the statement, `ZN-H950`) follows.
 
 ## Tooling, private research, release checklist
 

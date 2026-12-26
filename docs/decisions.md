@@ -1226,6 +1226,22 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   - *Pull requests:* this contract; then the engine (the constraint, `zn check`, compile, vectors; the manifest
     schema and reader) and the SDK side by side; then the server (the statement, `ZN-H950`, the job run log, tests
     at 5,001 companies and the budgets in `roundtrips.rs`).
+  - *As built, the engine half* (2026-12-27, #783). `Constraint::Caller { name, filter, message, field }` in the
+    manifest and the `caller` branch of `spec/manifest.schema.json`; `Constraint::caller_depends` derives the
+    depends (the distinct paths the filter reads, in reading order) and `Constraint::name` names any kind.
+    `check/callers.rs` runs after every other check: the filter type-checked by the rules' `Compiler::filter`, as
+    a record rule's, and `ZN-E540` (a path through a reference, a `ref_many` or `children` field, a computed field;
+    the compiler's own refusal of a path `ZN-E540` refused is dropped, one mistake one finding), `ZN-E541` (no
+    caller key, at the filter; every `$ctx tenant`, at its value, in a list or beside a branch naming the caller
+    too), `ZN-E542` (`field` not named by the condition, or a system column, readonly, computed or numbered: a
+    field the user edits) and the warning `ZN-E543` at a schedule's `run_as` for each caller check naming
+    `$ctx user` or `$ctx company` on a model its role may create or update, whether or not another branch
+    passes (the checks gathered once, then matched per schedule). The privacy check judges a caller check's
+    filter as a record rule's (`ZN-E262`); the planner renders nothing (R0); `registry/disable.rs` switches a
+    caller check off like a logic check and names both in its texts. `spec/vectors/checks.json` holds the
+    refusals (`check`, each with every finding) and the meaning (`meaning`: a filter, a row, a caller of kind
+    user, role run or portal, and whether it passes) for the SDK and the server half to share; `zn check` passes
+    every meaning case, and each compiles for a user and a role run. `ZN-E544` stays free.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 

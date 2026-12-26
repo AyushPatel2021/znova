@@ -397,6 +397,18 @@ pub enum Constraint {
         depends: Vec<String>,
         message: String,
     },
+    /// A condition on the written row that names the caller (`$ctx user`, `company` or `companies`),
+    /// judged under the caller's context on every created row and on an update that sets a field it
+    /// names (docs/decisions.md 2.2 "Caller checks"). Its depends are the paths `filter` reads, derived
+    /// ([`Constraint::caller_depends`]), never stored. No database object: the planner renders nothing.
+    Caller {
+        name: String,
+        filter: Filter,
+        message: String,
+        /// The field a failure points the user at: one `filter` names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+    },
 }
 
 /// The fix text of a check constraint the planner cannot render (`ZN-M060` at install, `ZN-E335` in
@@ -410,6 +422,41 @@ impl Constraint {
     #[must_use]
     pub const fn planner_renders(&self) -> bool {
         !matches!(self, Self::Check { .. })
+    }
+
+    /// The constraint's name, unique on its model.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Unique { name, .. }
+            | Self::Check { name, .. }
+            | Self::Logic { name, .. }
+            | Self::Caller { name, .. } => name,
+        }
+    }
+
+    /// A caller check's depends: the distinct paths its filter reads, in the order it first reads
+    /// them. A field is set by a write when the op names it, so an update runs the check exactly when
+    /// it sets one of these (decisions 2.2 "Caller checks", "When it runs"). Empty for any other kind.
+    #[must_use]
+    pub fn caller_depends(&self) -> Vec<&str> {
+        let Self::Caller { filter, .. } = self else {
+            return Vec::new();
+        };
+        let mut out: Vec<&str> = Vec::new();
+        let mut todo = vec![filter];
+        while let Some(f) = todo.pop() {
+            match f {
+                Filter::And(items) | Filter::Or(items) => todo.extend(items.iter().rev()),
+                Filter::Not(inner) => todo.push(inner),
+                Filter::Cond(c) => {
+                    if !out.contains(&c.path.as_str()) {
+                        out.push(&c.path);
+                    }
+                }
+            }
+        }
+        out
     }
 }
 

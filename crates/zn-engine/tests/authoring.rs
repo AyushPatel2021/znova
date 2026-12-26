@@ -10,7 +10,6 @@ use common::{all_json, handle, manifest, scoped};
 use serde_json::{Value as Json, json};
 use zn_engine::check::{check, code};
 use zn_engine::compile::MAX_FOLLOW;
-use zn_engine::manifest::Constraint;
 use zn_engine::physical::Catalog;
 use zn_engine::registry::{Operation, Registry};
 
@@ -278,11 +277,7 @@ fn disable_switches_a_logic_check_off() {
         order
             .constraints
             .iter()
-            .map(|c| match c {
-                Constraint::Unique { name, .. }
-                | Constraint::Check { name, .. }
-                | Constraint::Logic { name, .. } => name.clone(),
-            })
+            .map(|c| c.name().to_owned())
             .collect()
     };
     assert_eq!(
