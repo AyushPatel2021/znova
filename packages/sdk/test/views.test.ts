@@ -518,11 +518,20 @@ test("the worker's start has its own deadline: a cold start does not count again
   assert.equal(VIEW_START_MS, 30_000);
   await withScratch(async (dir) => {
     writeModule(dir, { "views/lead_list.vue": VIEW('<list-view model="crm:lead" label="Leads"><field name="name" :label="title" /></list-view>') });
-    // Cold, with a start that took an hour on the deadlines' clock, past any ZN_BUILD_VIEW_MS: the start is timed by
-    // VIEW_START_MS alone, so the parse still has its whole ms. Counted against the parse, the start would refuse the
-    // file whatever the runner's speed, so this times nothing (#745).
+    // Cold, with a start that took 20 s on the deadlines' clock: past the default ZN_BUILD_VIEW_MS (10 s), within
+    // VIEW_START_MS (30 s). The start is held to VIEW_START_MS alone and the parse still has its whole ms; held to ms,
+    // or to the smaller of the two, the start would fail whatever the runner's speed, so this times nothing (#745).
+    const skewed = 20_000;
+    assert.ok(VIEW_MS.fallback < skewed && skewed < VIEW_START_MS);
     await closeViewParser();
-    assert.equal(viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.fallback, heapMb: VIEW_HEAP_MB.fallback, startSkewMs: VIEW_MS.max }).label, "Leads");
+    assert.equal(viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.fallback, heapMb: VIEW_HEAP_MB.fallback, startSkewMs: skewed }).label, "Leads");
+    // A start past its own deadline on the same clock fails, as a plain error.
+    await closeViewParser();
+    assert.throws(
+      () => viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.fallback, heapMb: VIEW_HEAP_MB.fallback, startSkewMs: VIEW_START_MS + 1 }),
+      (e: unknown) => e instanceof Error && !(e instanceof ViewParseError) && e.message === "the view parser did not start within 30000 ms and 256 MiB",
+    );
+    assert.equal(await closeViewParser(), false, "the worker past its start window was stopped");
     // A start past its deadline is a plain error of ours, never ZN-E519 on the author's file.
     await closeViewParser();
     assert.throws(

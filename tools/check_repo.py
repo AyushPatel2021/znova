@@ -1042,6 +1042,7 @@ def check_clock_bounds(files: list[str], cwd: Path, allowed: dict[str, tuple[int
         test_mods += [f"{stem}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
     errors = clock_open_grown(files, cwd, base) if base else []
     matches: dict[str, list[str]] = {}
+    kinds: dict[str, str] = {}  # how a finding names its unit: `fn` (Rust, a TypeScript function) or `test`
     for f, code in blank.items():
         whole = any(f.startswith(f"{d}/tests/") for d in crates) \
             or any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods)
@@ -1056,14 +1057,15 @@ def check_clock_bounds(files: list[str], cwd: Path, allowed: dict[str, tuple[int
     # TypeScript tests (#745): every `*.test.ts`, read whole.
     for f, original in read_many([f for f in files if f.endswith(TEST_FILE_SUFFIX)], cwd).items():
         code = blank_ts(original)
-        for at, unit in ts_clock_bounds(code, original):
+        for at, unit, kind in ts_clock_bounds(code, original):
             matches.setdefault(f"{f}::{unit}", []).append(f"{f}:{code.count(chr(10), 0, at) + 1}")
+            kinds[f"{f}::{unit}"] = kind
     for key, lines in matches.items():
         count = allowed[key][0] if key in allowed else 0
         if len(lines) > count:
             function = key.split("::")[1]
             also = f"; its entry covers {count} of the {len(lines)} in this function" if count else ""
-            errors += [f"{line}: {CLOCK_BOUND}{also} (fn {function})" for line in lines]
+            errors += [f"{line}: {CLOCK_BOUND}{also} ({kinds.get(key, 'fn')} {function})" for line in lines]
     for key, (count, _) in sorted(allowed.items()) if listed else []:
         if len(matches.get(key, [])) < count:
             errors.append(f"{key}: a stale CLOCK_BOUND_ALLOWED or CLOCK_BOUND_OPEN entry in tools/check_repo.py: it "
@@ -4954,32 +4956,33 @@ def ts_measured_names(body: str) -> tuple[set[str], set[str]]:
     return names, starts
 
 
-def ts_clock_bounds(code: str, original: str) -> list[tuple[int, str]]:
-    """(offset, unit) of each assertion of an upper bound in blanked `code` of a test file whose text is `original`."""
-    units: list[tuple[int, int, str]] = []
+def ts_clock_bounds(code: str, original: str) -> list[tuple[int, str, str]]:
+    """(offset, unit, kind) of each assertion of an upper bound in blanked `code` of a test file whose text is
+    `original`: kind `test` for a `test(` or `it(` unit (its title), `fn` for a function or the top level."""
+    units: list[tuple[int, int, str, str]] = []
     for u in TS_UNIT.finditer(code):
         open_at = u.end() - 1
         if u.group(1):
             body_at = top_end(code, closing(code, open_at) + 1, "{;")
             if body_at >= len(code) or code[body_at] != "{":
                 continue
-            units.append((body_at, closing(code, body_at), u.group(1)))
+            units.append((body_at, closing(code, body_at), u.group(1), "fn"))
         else:
             title = re.match(r"\s*([\"'`])((?:\\.|(?!\1).)*)\1", original[open_at + 1:])
             name = title.group(2) if title else f"test at line {code.count(chr(10), 0, open_at) + 1}"
-            units.append((open_at, closing(code, open_at), name))
-    found: dict[int, str] = {}
+            units.append((open_at, closing(code, open_at), name, "test"))
+    found: dict[int, tuple[str, str]] = {}
     seen: dict[tuple[int, int], tuple[set[str], set[str]]] = {}
     for a in TS_ASSERT.finditer(code):
         inside = [u for u in units if u[0] < a.start() <= u[1]]
-        start, end, unit = max(inside) if inside else (0, len(code), "(top level)")
+        start, end, unit, kind = max(inside) if inside else (0, len(code), "(top level)", "fn")
         if (start, end) not in seen:
             seen[(start, end)] = ts_measured_names(code[start:end + 1])
         names, starts = seen[(start, end)]
         condition = code[a.end():top_end(code, a.end(), ",")]
         if upper_bound(condition, names, lambda e, m: ts_measured(e, m, starts)):
-            found[a.start()] = unit
-    return sorted(found.items())
+            found[a.start()] = (unit, kind)
+    return [(at, unit, kind) for at, (unit, kind) in sorted(found.items())]
 
 
 def ts_clock_bounds_self_test() -> None:
@@ -5013,8 +5016,9 @@ def ts_clock_bounds_self_test() -> None:
     blank = blank_ts(good)
     assert len(blank) == len(good) and blank.count("\n") == good.count("\n"), "self-test: blank_ts keeps offsets"
     assert "10 / 2" in blank and "n / 5" in blank and "assert.ok(performance" not in blank.split("\n", 2)[1], blank
-    found = [(code_line(bad, at), unit) for at, unit in ts_clock_bounds(blank_ts(bad), bad)]
-    assert found == [(1, "a"), (5, "b"), (8, "c"), (9, "d"), (10, "e"), (14, "f"), (16, "g"), (17, "h")], found
+    found = [(code_line(bad, at), unit, kind) for at, unit, kind in ts_clock_bounds(blank_ts(bad), bad)]
+    assert found == [(1, "a", "test"), (5, "b", "test"), (8, "c", "test"), (9, "d", "test"), (10, "e", "fn"),
+                     (14, "f", "test"), (16, "g", "test"), (17, "h", "test")], found
     assert ts_clock_bounds(blank, good) == [], ts_clock_bounds(blank, good)
     # Through the gate, as run() calls it: a test file's bound is refused, keyed by its title, and an entry covers it.
     with tempfile.TemporaryDirectory() as tmp:
@@ -5029,7 +5033,8 @@ def ts_clock_bounds_self_test() -> None:
         files = git("ls-files", cwd=root).splitlines()
         errors = check_clock_bounds(files, root, {})
         assert len(errors) == 8 and all(e.startswith("packages/a/test/bad.test.ts:") for e in errors), errors
-        assert errors[0] == f"packages/a/test/bad.test.ts:1: {CLOCK_BOUND} (fn a)", errors[0]
+        assert errors[0] == f"packages/a/test/bad.test.ts:1: {CLOCK_BOUND} (test a)", errors[0]
+        assert f"packages/a/test/bad.test.ts:10: {CLOCK_BOUND} (fn e)" in errors, errors
         listed = check_clock_bounds(files, root, {"packages/a/test/bad.test.ts::b": (1, "hang guard"),
                                                   "packages/a/test/good.test.ts::a": (1, "r")})
         assert not any(":5:" in e for e in listed) and len(listed) == 8, listed

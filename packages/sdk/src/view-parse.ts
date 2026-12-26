@@ -83,9 +83,10 @@ export interface ViewParseCaps {
   /** The worker's start deadline (ms), when it has to start; default {@link VIEW_START_MS}. For tests only: the build never sets it. */
   readonly startMs?: number;
   /**
-   * For tests only (the build never sets it): once a start completes, the clock of every deadline moves on this many
-   * ms, as if the start had taken that much longer, so a test proves the start is not counted against `ms` without
-   * timing the parse (#745).
+   * For tests only (the build never sets it): when the worker says ready, the clock of every deadline moves on this
+   * many ms, as if the start had taken that much longer, inside the start's window (held to `startMs`, a start past
+   * it fails), so a test proves the start is held to its own deadline, not to `ms`, without timing the parse (#745).
+   * {@link closeViewParser} sets the clock back.
    */
   readonly startSkewMs?: number;
 }
@@ -171,6 +172,7 @@ let skew = 0;
 function parserFor(caps: ViewParseCaps): Parser {
   if (running !== undefined && running.heapMb === caps.heapMb) return running;
   if (running !== undefined) stop(running);
+  const began = clock();
   const signal = new Int32Array(new SharedArrayBuffer(4));
   const { port1, port2 } = new MessageChannel();
   const worker = new Worker(new URL(import.meta.url), {
@@ -187,18 +189,21 @@ function parserFor(caps: ViewParseCaps): Parser {
   const parser: Parser = { worker, port: port1, signal, heapMb: caps.heapMb, seen: 0 };
   running = parser;
   const startMs = caps.startMs ?? VIEW_START_MS;
-  if (!answered(parser, startMs)) {
+  const late = (): Error => {
     stop(parser);
     // The start reads no view: a slow one is ours, never the file's (decisions 4.2 part 11.1).
-    throw new Error(`the view parser did not start within ${startMs} ms and ${caps.heapMb} MiB`);
-  }
+    return new Error(`the view parser did not start within ${startMs} ms and ${caps.heapMb} MiB`);
+  };
+  if (!answered(parser, startMs)) throw late();
+  // A tests' skew lands inside the start's window: the start is held to startMs, never to the per-file ms.
+  skew += caps.startSkewMs ?? 0;
+  if (clock() - began > startMs) throw late();
   // A worker that could not load the compiler says so before its signal: a failure of ours, never the view's.
   const failed = receiveMessageOnPort(parser.port)?.message as Answer | undefined;
   if (failed !== undefined) {
     stop(parser);
     throw new Error(`the view parser did not start: ${failed.ok ? "an answer before any request" : failed.message}`);
   }
-  skew += caps.startSkewMs ?? 0;
   return parser;
 }
 
@@ -373,6 +378,8 @@ if (!isMainThread && data?.role === ROLE && data.signal instanceof Int32Array &&
 export async function closeViewParser(): Promise<boolean> {
   const parser = running;
   if (parser !== undefined) stop(parser);
+  // No worker runs and no deadline is pending: a tests' skew ends with the build.
+  skew = 0;
   // Promise.all takes the set's promises at once; each leaves the set only once it has settled.
   await Promise.all(ending);
   return parser !== undefined;
