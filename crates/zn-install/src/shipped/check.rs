@@ -1,11 +1,12 @@
 //! Checks shipped data files against the target registry before anything is applied, the way
-//! `modules/data_check.ts` checks them at build time: one own model per file, named after it; never
-//! the principal or its role model; records `{ "key", "values" }` with `snake_case` keys unique per
-//! model across `data/` and `demo/`; known fields the module declares, never system, computed,
-//! secret, `children` or `file` fields, with values in the record API's create encoding; required
-//! fields given unless they have a default; `$key` references to this module or one in its `depends`
-//! that resolve to an earlier record of the same file or to a file that loads first (`demo/` may also
-//! reference `demo/`); unique constraints kept (defaults included); no cycle between files.
+//! zn-build's data check (`packages/sdk/src/data-check.ts`) checks them at build time: one own
+//! model per file, named after it; never the principal or its role model; records
+//! `{ "key", "values" }` with `snake_case` keys unique per model across `data/` and `demo/`; known
+//! fields the module declares, never system, computed, secret, `children` or `file` fields, with
+//! values in the record API's create encoding; required fields given unless they have a default;
+//! `$key` references to this module or one in its `depends` that resolve to an earlier record of
+//! the same file or to a file that loads first (`demo/` may also reference `demo/`); unique
+//! constraints kept (defaults included); no cycle between files.
 //!
 //! Not checked here: the one-record-per-line layout (a build concern: `serde_json` keeps no key order
 //! to compare against) and logic constraints, which run on the loaded rows through `zn-logic`.

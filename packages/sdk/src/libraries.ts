@@ -19,7 +19,7 @@ import { blankComments } from "./scan.ts";
 /**
  * Specifier to the file in this folder; each is erasable TypeScript with no imports. The paths are
  * computed when this file loads: the sandbox bundles logic after module code ran, and a module could
- * have changed what `URL` answers by then had it not been frozen (`load.ts` `sealGlobals`).
+ * have changed what `URL` answers by then had it not been frozen (`seal.ts` `sealGlobals`).
  */
 const LIBRARIES: ReadonlyMap<string, string> = new Map(
   [
