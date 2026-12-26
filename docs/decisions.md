@@ -1309,7 +1309,10 @@ only wake a worker sooner.
   already went round is caught by the next one: at most one listing past a full wrap), and the budget
   has room: `ZN_JOBS_RELIST_MAX` extra listings (10 by default, 0 to
   1,000, 0 turns it off) per poll, refilled once a poll has passed since the last refill whatever woke
-  the loop, so job ends and wakes never multiply it. An error or a timeout ends the relisting until
+  the loop, so job ends and wakes never multiply it, and only on a chain's first decision after the
+  loop's wait (#772): a chain whose listings each take a poll or longer never crosses a refill, so one
+  chain is at most `ZN_JOBS_RELIST_MAX` extra listings and one wrap, and the loop waits before the
+  next (the rate bound alone would have held, but a chain could then run on past it in one burst). An error or a timeout ends the relisting until
   the next wake or poll. The series starts over after a page with a visit, not only at the refill
   (built so; the design reset it at the refill alone): a fresh worker's marker is the first tenant,
   which any walk past the last tenant passes, so a walk that visited round the end once would turn
@@ -1323,12 +1326,13 @@ only wake a worker sooner.
   with one ready job each, vacuumed): 11 listings at page 100, walking from the start, took 11.5 ms of
   statement time (`EXPLAIN (ANALYZE, BUFFERS)`, about 1.1 ms and 408 buffer hits each) once warm and
   24.7 ms on the first pass, 37 ms through `Db::due_tenants` with the round trips; under 5 % of the
-  default poll (50 ms), so 10 stays the default, a skipped tenant still sends nothing, and nothing grows with tenants per new job
+  default 1 s poll (50 ms), so 10 stays the default, a skipped tenant still sends nothing, and nothing grows with tenants per new job
   beyond that bound. Reported: `zn_jobs_relists_total`, `zn_jobs_relist_capped_total` (the budget ran
   out while a page was still full and under one wrap: the cap is low for the tenants skipped),
   `zn_jobs_barren_tenants` (the skips kept, set after each listing and visit) and
   `zn_jobs_barren_backed_off` (skips not yet ended, counted in the walk that drops ended ones, at most
-  once a poll); no tenant label. The cause of most such tenants (a suspended tenant's leftover jobs
+  once a poll, and set with `zn_jobs_barren_tenants` from the same map, never above it: #772); no tenant
+  label. The cause of most such tenants (a suspended tenant's leftover jobs
   stay ready for good) is a separate item; the relist bounds the delay. Tested: `serve/tests.rs` (the
   decision: all skips, full, the wrap from a `None` and a `Some` start, inside one listing and with a
   `None` answer, one half still walking, the refill once a poll, the cap at 0, 1 and 10, a page with
@@ -25269,10 +25273,11 @@ measurement asks for one).
     `visit_timed_out` (`ZN-J709`: a lease, or the wait for a writer slot, past the visit bound),
     `due_listing` (`ZN-J718`: failed or timed out), `tick` (a schedule tick that failed or timed out, at a
     visit or when owed), `release_at_shutdown` (`ZN-J710`: jobs cut at shutdown not given back, per tenant
-    write or the whole bound) and `record` (`ZN-J714`: an effect job's outcomes not recorded after its
-    tries), so each has something to alert on beside its log line; `zn_jobs_owed_ticks`, the tenants owed
+    write or the whole bound), `record` (`ZN-J714`: an effect job's outcomes not recorded after its
+    tries) and `visit_failed` (a visit's lease or commit failed with a database error, logged as "job visit
+    failed"; #772), so each has something to alert on beside its log line; `zn_jobs_owed_ticks`, the tenants owed
     a tick, set after each round (`Worker::owed_ticks` was a gauge only tests read). With them the
-    relist's series (2.3 "Leases", *Relist*). Five fixed label values, no tenant label.
+    relist's series (2.3 "Leases", *Relist*). Six fixed label values, no tenant label.
   The kind label is bounded at start: the kinds the worker has handlers for (the framework's `zn.*` kinds
   first, then the rest by name; `zn_jobs::labelled`), at most `ZN_JOBS_METRIC_KINDS` (32, 1 to 64, `ZN-J721`
   in zn-jobs, `ZN-H430` at the server's start) of them, then `other` for every kind past them. The worker

@@ -59,6 +59,7 @@ const FAILURES: &[&str] = &[
     "tick",
     "release_at_shutdown",
     "record",
+    "visit_failed",
 ];
 
 /// Bounds of a job's run time, in seconds (a lease is five minutes by default).
@@ -292,6 +293,8 @@ pub(crate) enum Failure {
     ReleaseAtShutdown,
     /// `ZN-J714`: an effect job's outcomes could not be recorded.
     Record,
+    /// A visit's lease or its commit failed (a database error, "job visit failed"; #772).
+    VisitFailed,
 }
 
 impl Metrics {
@@ -596,6 +599,7 @@ mod tests {
             Failure::Tick,
             Failure::ReleaseAtShutdown,
             Failure::Record,
+            Failure::VisitFailed,
         ] {
             m.failed(f);
         }
@@ -623,6 +627,7 @@ mod tests {
             "zn_jobs_failures_total{failure=\"tick\"} 1\n",
             "zn_jobs_failures_total{failure=\"release_at_shutdown\"} 1\n",
             "zn_jobs_failures_total{failure=\"record\"} 1\n",
+            "zn_jobs_failures_total{failure=\"visit_failed\"} 1\n",
             "zn_jobs_owed_ticks 3\n",
             "zn_job_retries_total{kind=\"other\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"5\"} 1\n",

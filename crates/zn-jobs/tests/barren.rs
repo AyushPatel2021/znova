@@ -526,6 +526,11 @@ impl Due for Ring {
 
 /// The live tenant of the relist tests, after every barren one in the walk.
 const LIVE: zn_sql::query::TenantId = zn_sql::query::TenantId(5000);
+/// Statements of one visit of a barren tenant (rule 17: its lease, and nothing more while it is
+/// skipped, also while the loop relists).
+const VISIT: u32 = 4;
+/// Statements of the live tenant's visit and of its job.
+const LIVE_VISIT: u32 = 8;
 
 /// A worker with an hour's poll (only wakes start rounds, and the relist budget never refills) and
 /// `relist` extra listings a poll.
@@ -606,7 +611,12 @@ async fn a_new_job_behind_skipped_tenants_is_leased_in_the_wake_that_finds_it() 
         assert!(sample(&worker, "zn_jobs_visits_skipped_total") >= skipped + 299.0);
         Ok(())
     };
-    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    assert_eq!(
+        sent.statements,
+        250 * VISIT + LIVE_VISIT,
+        "the marking and the live visit only: a skipped tenant sends nothing"
+    );
     Ok(())
 }
 
@@ -632,7 +642,12 @@ async fn at_the_cap_the_next_wake_goes_on_where_the_relist_stopped() -> common::
         assert_eq!(sample(&worker, "zn_jobs_relists_total"), 1.0);
         Ok(())
     };
-    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    assert_eq!(
+        sent.statements,
+        250 * VISIT + LIVE_VISIT,
+        "the marking and the live visit only: a skipped tenant sends nothing"
+    );
     Ok(())
 }
 
@@ -658,7 +673,12 @@ async fn the_relist_stops_after_one_wrap_and_is_off_at_zero() -> common::Result 
         assert_eq!(sample(&worker, "zn_jobs_relist_capped_total"), 0.0);
         Ok(())
     };
-    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    assert_eq!(
+        sent.statements,
+        150 * VISIT,
+        "the marking only: the relist sends nothing"
+    );
     // Off: each wake lists once.
     let worker = relisting(&t, 0)?;
     let ring = Ring::new(150, None);
@@ -671,7 +691,12 @@ async fn the_relist_stops_after_one_wrap_and_is_off_at_zero() -> common::Result 
         assert_eq!(sample(&worker, "zn_jobs_relist_capped_total"), 0.0);
         Ok(())
     };
-    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    assert_eq!(
+        sent.statements,
+        150 * VISIT,
+        "the marking only, with the relist off"
+    );
     Ok(())
 }
 
@@ -705,6 +730,11 @@ async fn a_listing_that_fails_ends_the_relist_until_the_next_wake() -> common::R
         assert_eq!(failed, 1.0, "the failed listing is counted once");
         Ok(())
     };
-    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    assert_eq!(
+        sent.statements,
+        250 * VISIT,
+        "the marking only: the relist and the failed listing send nothing"
+    );
     Ok(())
 }

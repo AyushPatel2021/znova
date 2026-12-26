@@ -592,11 +592,13 @@ fn listing(skips_only: bool, full: bool, before: Option<i64>, answer: Option<i64
     }
 }
 
-/// The decisions for listings in a row at `now`, the cap `max`.
+/// The decisions for listings in a row at `now`, the cap `max`: one chain, the first decision right
+/// after the loop's wait.
 fn decide(budget: &mut RelistBudget, now: Instant, max: u32, listings: &[Relist]) -> Vec<Next> {
     listings
         .iter()
-        .map(|r| relist(budget, Some(r), now, PAGE_POLL, max))
+        .enumerate()
+        .map(|(i, r)| relist(budget, Some(r), now, PAGE_POLL, max, i == 0))
         .collect()
 }
 
@@ -623,7 +625,7 @@ fn a_full_page_of_skips_lists_again_and_nothing_else_does() {
         assert_eq!(decide(&mut budget, now, 10, &[r]), [Next::Wait], "{r:?}");
     }
     assert_eq!(
-        relist(&mut RelistBudget::default(), None, now, PAGE_POLL, 10),
+        relist(&mut RelistBudget::default(), None, now, PAGE_POLL, 10, true),
         Next::Wait,
         "nothing listed: an error, a timeout or no free slot"
     );
@@ -806,4 +808,33 @@ fn a_page_with_a_visit_starts_the_series_over() {
     assert_eq!(got, [Next::Wait, Next::Relist, Next::Relist, Next::Wait]);
     assert_eq!(budget.start, [Some(t(50)); 2]);
     assert_eq!(budget.used, 3, "one budget for the poll across both series");
+}
+
+#[test]
+fn a_chain_never_crosses_a_refill() {
+    let now = Instant::now();
+    let mut budget = RelistBudget::default();
+    let walk = |i: i64| listing(true, true, Some(i * 100), Some((i + 1) * 100));
+    assert_eq!(
+        relist(&mut budget, Some(&walk(0)), now, PAGE_POLL, 2, true),
+        Next::Relist
+    );
+    // Its listings took longer than the poll: the chain goes on with the budget it had, and is
+    // capped instead of refilled (#772).
+    let late = now + PAGE_POLL * 2;
+    assert_eq!(
+        relist(&mut budget, Some(&walk(1)), late, PAGE_POLL, 2, false),
+        Next::Relist
+    );
+    assert_eq!(
+        relist(&mut budget, Some(&walk(2)), late, PAGE_POLL, 2, false),
+        Next::Capped
+    );
+    assert_eq!(budget.refilled, Some(now));
+    // The first decision after the next wait refills it.
+    assert_eq!(
+        relist(&mut budget, Some(&walk(3)), late, PAGE_POLL, 2, true),
+        Next::Relist
+    );
+    assert_eq!(budget.refilled, Some(late));
 }
