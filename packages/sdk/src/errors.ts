@@ -112,6 +112,12 @@ export const CODES = {
   view: "ZN-E519",
   /** A view root's `label` is blank. */
   blank: "ZN-E119",
+  /** A caller check reads past the written row: another model, a `ref_many` or `children` field, or a computed field. */
+  callerRead: "ZN-M200",
+  /** A caller check's condition names none of `me.user`, `me.company` and `me.companies`. */
+  callerContext: "ZN-M201",
+  /** A caller check's `field` is not one its condition names. */
+  callerField: "ZN-M202",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

@@ -18,7 +18,8 @@
 
 import { chainComputed, chainDef, chainType, type FieldChain, isChain } from "./chain.ts";
 import { type EntryJson, functionName } from "./behaviour.ts";
-import { type ConditionOf, isCondition, recordCondition } from "./condition.ts";
+import { callerConstraint } from "./caller.ts";
+import { type CallerConditionOf, type ConditionOf, isCondition, recordCondition } from "./condition.ts";
 import { CODES, DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
 import type { ComputeOptions, FieldDef } from "./fields.ts";
 import type { FilterJson } from "./filter.ts";
@@ -95,6 +96,17 @@ export type CheckEntry<F> =
   | { readonly unique: readonly Names<F>[]; readonly message: string }
   /** Every record satisfies the condition (same-record fields only; a database check). */
   | { readonly where: ConditionOf<F>; readonly message: string }
+  /**
+   * Every row the caller creates, or updates in a field the condition names, satisfies the condition, judged
+   * under the caller's context (decisions 2.2 "Caller checks"): the written row's own stored fields against
+   * `me.user`, `me.company` or `me.companies`. A failure is refused with `message`.
+   */
+  | {
+      readonly caller: CallerConditionOf<F>;
+      readonly message: string;
+      /** The field a failure points the user at: one the condition names. */
+      readonly field?: Names<F>;
+    }
   /** Run in the sandbox for each record: `true` passes, `false` fails with `message`, a string fails with it. */
   | {
       readonly uses: Uses<F>;
@@ -273,7 +285,7 @@ export interface ExtendSections<F extends ChainFields, T extends string> {
   readonly fields?: F;
   readonly computes?: { readonly [K in Computed<F>]: ComputeEntry<FieldsOf<T> & F, K> };
   readonly defaults?: { readonly [K in Names<F>]?: DefaultEntry<F, K> };
-  /** `name: false` switches off a named logic check of the model. */
+  /** `name: false` switches off a named logic or caller check of the model. */
   readonly checks?: { readonly [name: string]: false };
   readonly access?: Omit<AccessSection<FieldsOf<T> & F>, "follow">;
 }
@@ -323,7 +335,7 @@ export function model<const F extends ChainFields>(id: string, input: ModelSecti
   const names = Object.keys(def.fields);
   const entries: EntryJson[] = [];
   const fields = fieldDefs(id, def.fields, def.computes, def.defaults, entries, true);
-  const constraints = checksOf(id, names, def.checks ?? {}, entries);
+  const constraints = checksOf(id, def.fields, def.checks ?? {}, entries);
   const actions = actionsOf(id, names, def.actions ?? {}, entries);
   suggestions(id, names, def.suggest ?? {}, entries);
   const caps = def.capabilities;
@@ -451,21 +463,24 @@ function functionFor(model: string, kind: "compute" | "default" | "check" | "act
 
 // ── checks ──
 
-function checksOf(id: string, names: readonly string[], checks: { readonly [name: string]: unknown }, entries: EntryJson[]): Constraint<Fields>[] {
+function checksOf(id: string, chains: ChainFields, checks: { readonly [name: string]: unknown }, entries: EntryJson[]): Constraint<Fields>[] {
+  const names = Object.keys(chains);
   const out: Constraint<Fields>[] = [];
   for (const [name, raw] of Object.entries(checks)) {
     requireSnake(`check of ${id}`, name);
     // Each option read once: what is checked is what is recorded.
-    const { message, unique: keys, where, test, batch: batchFn, uses: usesLambda, field } = raw as Record<string, unknown>;
+    const { message, unique: keys, where, caller, test, batch: batchFn, uses: usesLambda, field } = raw as Record<string, unknown>;
     requireText(`message of check ${name} of ${id}`, message);
-    const given: Record<string, unknown> = { unique: keys, where, test, batch: batchFn };
+    const given: Record<string, unknown> = { unique: keys, where, caller, test, batch: batchFn };
     const forms = Object.keys(given).filter((key) => given[key] !== undefined);
-    if (forms.length !== 1) throw fail(`check ${name} of ${id} has ${forms.length === 0 ? "no form" : `${forms.join(" and ")}`}`, "give exactly one of unique, where, test or batch");
+    if (forms.length !== 1) throw fail(`check ${name} of ${id} has ${forms.length === 0 ? "no form" : `${forms.join(" and ")}`}`, "give exactly one of unique, where, caller, test or batch");
     if (keys !== undefined) {
       out.push(unique<Fields>(name, keys as readonly string[], message));
     } else if (where !== undefined) {
       const filter = recordCondition(`check ${name} of ${id}`, where, names);
       out.push(check<Fields>(name, { ast: filter }, message));
+    } else if (caller !== undefined) {
+      out.push({ json: callerConstraint(id, name, caller, message, field, chains) });
     } else {
       const batch = batchFn !== undefined;
       if (typeof (batch ? batchFn : test) !== "function") throw fail(`check ${name} of ${id}: ${batch ? "batch" : "test"} is not a function`);

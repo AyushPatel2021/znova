@@ -1226,6 +1226,16 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   - *Pull requests:* this contract; then the engine (the constraint, `zn check`, compile, vectors; the manifest
     schema and reader) and the SDK side by side; then the server (the statement, `ZN-H950`, the job run log, tests
     at 5,001 companies and the budgets in `roundtrips.rs`).
+  - *As built, the SDK half* (2026-12-27, #783). `packages/sdk/src/caller.ts` records the `caller` lambda with the
+    rules' recorder (`condition.ts`) and returns the constraint, keys in the contract's order; `model()`'s checks
+    take it as a fifth form beside `unique`, `where`, `test` and `batch` (exactly one per check). Its lambda is
+    typed `CallerConditionOf<F>`: the record holds the model's own stored fields and system columns, a `ref` is
+    its id with no path through it, and `ref_many`, `children` and computed fields are absent, so the editor
+    refuses what `ZN-M200` refuses. `ZN-M201` counts only the keys `user`, `company` and `companies`, so a
+    condition naming `me.tenant` alone is refused too; `ZN-M202` also refuses a `field` that is not a string.
+    An extension's `checks: { name: false }` needed no change (the SDK cannot see the target's checks; the engine
+    resolves the name). The manifest schema's `caller` branch comes with the engine pull request, so until it
+    lands a module declaring a caller check builds no manifest; no example or module declares one yet.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 

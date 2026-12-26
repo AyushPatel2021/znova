@@ -538,7 +538,8 @@ znova/
     zn-ai/  zn-formats/   ○
 
   packages/                     TypeScript
-    sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), field
+    sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), caller
+                                  checks (caller.ts, decisions 2.2), field
                                   chains (chain.ts), conditions, formulas, roles, the filter AST, logic
                                   bundle and generated glue (`zn-build`, bundle.ts, glue.ts; its outputs
                                   written whole into real folders only, outputs.ts), the records
