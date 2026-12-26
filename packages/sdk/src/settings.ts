@@ -62,9 +62,9 @@ export const SANDBOX_HEAP_MB: WholeSetting = { name: "ZN_BUILD_SANDBOX_HEAP_MB",
 /** Most bytes a sandbox may send as its result (`sandbox.ts`); default 16 MB, 1 MB to 256 MB (one JSON string). */
 export const RESULT_BYTES: WholeSetting = { name: "ZN_BUILD_RESULT_BYTES", fallback: 16 * 1024 * 1024, min: 1024 * 1024, max: 256 * 1024 * 1024 };
 /**
- * How long Vue's parser may take over one view file, in milliseconds (`view-parse.ts`, which also gives its
- * worker this long to start); a parse not done in time is stopped and the file refused (ZN-E519). Default
- * 10 s, 100 ms to 1 h.
+ * How long Vue's parser may take over one view file, in milliseconds (`view-parse.ts`; its worker's start has
+ * its own deadline, `VIEW_START_MS`, so this times the parse alone); a parse not done in time is stopped and
+ * the file refused (ZN-E519). Default 10 s, 100 ms to 1 h.
  */
 export const VIEW_MS: WholeSetting = { name: "ZN_BUILD_VIEW_MS", fallback: 10_000, min: 100, max: 3_600_000 };
 /** V8's old-space size, in MiB, of the worker thread that parses the view files (`view-parse.ts`); default 256, 64 to 4096. */

@@ -83,8 +83,9 @@ result (default 16777216, 1048576 to 268435456); a value out of range is ZN-M122
 
 Vue's parser reads each view file (views/*.vue) in a worker thread that may take ZN_BUILD_VIEW_MS
 milliseconds per file (default 10000, 100 to 3600000) and hold ZN_BUILD_VIEW_HEAP_MB MiB of heap
-(default 256, 64 to 4096); a parse not done in time is stopped and the file refused (ZN-E519). A value
-out of range is ZN-M122.
+(default 256, 64 to 4096); a parse not done in time is stopped and the file refused (ZN-E519). The
+worker's start has its own deadline of 30 s, and a start past it is an internal error, never a refusal
+of the view. A value out of range is ZN-M122.
 
 Each definition may nest at most ZN_BUILD_DEFINITION_DEPTH objects and arrays deep (default 64, at
 most 1000) and hold at most ZN_BUILD_DEFINITION_NODES values (default 100000, a shared object counted

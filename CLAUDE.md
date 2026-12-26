@@ -216,7 +216,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   manifest, `Cargo.lock` naming the dependencies of each member's manifest, one row per error code and no upper
   wall-clock bound asserted in a Rust test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN` the older ones
   (#612) and only shrinks), and a tracked Python file that imports `decimal` installs a context trapping Inexact and
-  Rounded. Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
+  Rounded, and a dated exception row of `DEPENDENCIES.md` ("at most YYYY-MM-DD") fails once its day has passed.
+  Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
   `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`, `DECIMAL_CONTEXT_ALLOWED`,
   `VUE_IMPORT_ALLOWED`)
   entry needs its reason, and a stale entry fails. Also: build scripts only from an allowlist (a workspace crate with
