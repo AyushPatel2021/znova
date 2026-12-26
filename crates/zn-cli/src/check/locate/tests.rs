@@ -294,3 +294,57 @@ fn view_pointers_find_the_root_attribute_as_written() {
     assert_eq!(find_attribute(&["  data-page=\"1\""], "page", 0, 1), None);
     assert_eq!(find_attribute(&["page=\"1\""], "page", 0, 1), Some(0));
 }
+
+#[test]
+fn the_template_is_found_outside_script_and_style_and_single_quotes_count() {
+    // A script block above the template whose text starts a line with `<template`, and a style
+    // block likewise: neither is the template.
+    let lines = [
+        "<script setup lang=\"ts\">",
+        "const shown = `",
+        "<template><list-view model=\"x:y\" /></template>",
+        "`;",
+        "</script>",
+        "<style scoped>",
+        "<template-like {}",
+        "</style>",
+        "<template>",
+        "  <list-view model='sales:order'",
+        "    group-by='state'",
+        "  />",
+        "</template>",
+    ];
+    assert_eq!(template_line(&lines), Some(8));
+    // A block opened and closed on one line, then the template.
+    assert_eq!(
+        template_line(&["<style scoped>.a {}</style>", "<template>"]),
+        Some(1)
+    );
+    // A tag that only starts with the name is no template; none at all gives none.
+    assert_eq!(template_line(&["<templates>", "<template >"]), Some(1));
+    assert_eq!(template_line(&["<script>", "<template>"]), None);
+    assert!(opens_tag("<template", "template"));
+    assert!(opens_tag("<template/>", "template"));
+    assert!(opens_tag("<script\tsetup>", "script"));
+    assert!(!opens_tag("template", "template"));
+    // Single-quoted attributes, and no quote at all, which is not an attribute value.
+    assert_eq!(find_attribute(&lines, "group-by", 9, 4), Some(10));
+    assert_eq!(find_attribute(&["  page='2'"], "page", 0, 1), Some(0));
+    assert_eq!(find_attribute(&["  page=2"], "page", 0, 1), None);
+
+    let s = Scratch::new("locate-view-script");
+    let views = s.path().join("views");
+    if let Err(e) = std::fs::create_dir_all(&views)
+        .and_then(|()| std::fs::write(views.join("order_list.vue"), lines.join("\n")))
+    {
+        panic!("{e}");
+    }
+    let text = "{\"views\": [{\"id\": \"sales:order_list\"}]}";
+    let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let at = |line| Place {
+        file: "views/order_list.vue".to_owned(),
+        line: Some(line),
+    };
+    assert_eq!(place(s.path(), &value, text, "/views/0/group_by/0"), at(11));
+    assert_eq!(place(s.path(), &value, text, "/views/0/kind"), at(10));
+}

@@ -40,7 +40,10 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
         c.name();
         c.keys(kind);
         c.window(kind);
-        c.grouping();
+        // A kind that takes no grouping already refused it (`ZN-E517`): one cause, one code (11.7).
+        if kind.takes(ViewKey::GroupBy) {
+            c.grouping();
+        }
     }
 }
 
