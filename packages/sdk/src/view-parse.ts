@@ -141,14 +141,22 @@ function compiler(): typeof Vue {
 }
 
 /**
- * The top-level nodes of the single file `text`: its blocks (`<template>`, `<script>`, `<style>`, or any
- * other element) and any text beside them. Throws {@link ViewParseError} for a parser error (the first
- * one), a tree inside a `<template>` block past `bounds` (the walk stops at the bound, so it never goes
- * deeper than `bounds.depth + 1`), or a parse that does not finish within `caps`.
+ * How a text is read: `sfc`, a single file (its blocks); `template`, a template's content alone, as Vue's DOM
+ * compiler reads a template string (its HTML mode), so a test proves a file's tree equals its template compiled
+ * alone (decisions 4.4 part 1).
  */
-export function parseView(text: string, bounds: ViewBounds, caps: ViewParseCaps): readonly ViewNode[] {
+export type ViewParseMode = "sfc" | "template";
+
+/**
+ * The top-level nodes of the single file `text`: its blocks (`<template>`, `<script>`, `<style>`, or any
+ * other element) and any text beside them; in `template` mode the nodes of the template content `text`, its
+ * top-level nodes at depth 1. Throws {@link ViewParseError} for a parser error (the first one), a tree inside a
+ * `<template>` block past `bounds` (the walk stops at the bound, so it never goes deeper than
+ * `bounds.depth + 1`), or a parse that does not finish within `caps`.
+ */
+export function parseView(text: string, bounds: ViewBounds, caps: ViewParseCaps, mode: ViewParseMode = "sfc"): readonly ViewNode[] {
   const parser = parserFor(caps);
-  parser.port.postMessage({ text, bounds } satisfies Request);
+  parser.port.postMessage({ text, bounds, mode } satisfies Request);
   if (!answered(parser, caps.ms)) {
     stop(parser);
     throw new ViewParseError("time", 1, `the parse did not finish within ${caps.ms} ms and ${caps.heapMb} MiB`);
@@ -170,6 +178,7 @@ const ROLE = "zn-view-parse";
 interface Request {
   readonly text: string;
   readonly bounds: ViewBounds;
+  readonly mode: ViewParseMode;
 }
 
 /** The worker's answer: the nodes, a refusal (`why`), or a failure of the worker itself (no `why`). */
@@ -273,17 +282,17 @@ function serve(signal: Int32Array, port: MessagePort): void {
   let vue: typeof Vue;
   try {
     vue = compiler();
-    walk(vue, WARM_UP, { nodes: 16, depth: 4 });
+    walk(vue, WARM_UP, { nodes: 16, depth: 4 }, "sfc");
   } catch (error) {
     port.postMessage({ ok: false, why: undefined, line: 1, message: error instanceof Error ? error.message : String(error) } satisfies Answer);
     raise();
     return;
   }
   port.on("message", (value) => {
-    const { text, bounds } = value as Request;
+    const { text, bounds, mode } = value as Request;
     let answer: Answer;
     try {
-      answer = { ok: true, nodes: walk(vue, text, bounds) };
+      answer = { ok: true, nodes: walk(vue, text, bounds, mode) };
     } catch (error) {
       answer = error instanceof ViewParseError ? { ok: false, why: error.why, line: error.line, message: error.message, ...(error.root === undefined ? {} : { root: error.root }) } : { ok: false, why: undefined, line: 1, message: error instanceof Error ? error.message : String(error) };
     }
@@ -294,10 +303,10 @@ function serve(signal: Int32Array, port: MessagePort): void {
 }
 
 /** The parse and the walk of {@link parseView}, inside the worker. */
-function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewNode[] {
+function walk(vue: typeof Vue, text: string, bounds: ViewBounds, mode: ViewParseMode): readonly ViewNode[] {
   let error: Vue.CompilerError | undefined;
   const root = vue.parse(text, {
-    parseMode: "sfc",
+    parseMode: mode === "sfc" ? "sfc" : "html",
     comments: false,
     prefixIdentifiers: false,
     onError: (e) => {
@@ -349,7 +358,7 @@ function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewN
         throw new ViewParseError("syntax", line, "the template holds a node the view reader does not know");
     }
   };
-  return root.children.map((c) => node(c, 0));
+  return root.children.map((c) => node(c, mode === "sfc" ? 0 : 1));
 }
 
 /**
