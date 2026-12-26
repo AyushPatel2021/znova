@@ -370,11 +370,12 @@ function recordId(record: Base): bigint {
 
 /**
  * The context of defaults, checks and actions; computes get none (decisions 2.1). A host that sends only the
- * whole list (no `companiesCount`) is read as the list with its length and no next page.
+ * whole list (no `companiesCount`) is read as the list with its length and no next page; params without a list
+ * (a host's own calls) as no companies.
  */
 function callCtx(params: Params): Record<string, unknown> {
   const { companies } = params;
-  const count = (params as { readonly companiesCount?: number }).companiesCount ?? (companies === null ? 0 : companies.length);
+  const count = (params as { readonly companiesCount?: number }).companiesCount ?? (isArray(companies) ? companies.length : 0);
   const next = (params as { readonly companiesNext?: string | null }).companiesNext ?? null;
   return { now: params.now, today: params.today, tz: params.tz, user: params.user, company: params.company, companies, companiesCount: count, companiesNext: next };
 }

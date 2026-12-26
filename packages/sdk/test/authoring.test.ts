@@ -909,4 +909,8 @@ test("ctx.moreCompanies() with no next page is ZN-L620, and a host sending only 
   const seen: unknown[] = [];
   records.action((_o: unknown, ctx: unknown) => seen.push((ctx as ActionCtxLike).companiesCount, (ctx as ActionCtxLike).companiesNext), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), PARAMS);
   assert.deepEqual(seen, [1, null], "PARAMS lists one company and nothing more");
+  // Params without a list (a host's own calls, as zn-runtime's conformance suite makes) read as no companies.
+  const bare: unknown[] = [];
+  records.action((_o: unknown, ctx: unknown) => bare.push((ctx as ActionCtxLike).companiesCount, (ctx as ActionCtxLike).companiesNext), false, "t:order", ORDER_READS, ORDER_FIELDS, orders(["draft"]), { now: 0 } as unknown as Params);
+  assert.deepEqual(bare, [0, null]);
 });
