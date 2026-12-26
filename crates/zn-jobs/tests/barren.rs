@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::effect::{Plan, Units, add_units, keyer, units_table};
-use common::{Act, Recorder, T1, database, nothing, quick, row, sample, serve_while};
+use common::{Act, Recorder, T1, T2, database, nothing, quick, row, sample, serve_while};
 use tokio::sync::Notify;
 use zn_jobs::{Admit, Due, DuePage, DueTenant, Handlers, NewJob, RunAs, Worker, enqueue};
 use zn_sql::DbError;
@@ -381,6 +381,58 @@ async fn with_the_real_listing_a_job_enqueued_for_a_backed_off_tenant_runs_at_on
         // the none the listings saw since, so it runs at once too.
         let second = add().await?;
         common::done(&worker, t.db(), T1, second).await?;
+        Ok(())
+    };
+    Box::pin(serve_while(&worker, &listing, Box::pin(drive))).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn with_a_page_of_one_the_walk_round_to_its_marker_empties_a_tenant_it_passed()
+-> common::Result {
+    let t = database().await?;
+    common::across(&t).await?;
+    // Two tenants with ten due jobs each of a kind no handler runs, listed one per half a round.
+    for tenant in [T1, T2] {
+        let tx = t.db().begin(tenant).await?;
+        for _ in 0..10 {
+            let job = NewJob::new("gone:kind", nothing(), RunAs::Role("test:worker".into()));
+            enqueue(&tx, &job).await?.ok_or("the key was taken")?;
+        }
+        tx.commit().await?;
+    }
+    let mut config = quick();
+    config.poll = Duration::from_hours(1);
+    config.barren_max = zn_jobs::MAX_BARREN_SKIP;
+    config.due_page = 1;
+    let handlers = Handlers::new().with("work", Recorder::new(Act::Succeed));
+    let worker = Worker::new(t.db().clone(), handlers, vec![], config)?;
+    let listing = common::Listing::new(t.db(), false);
+    let owner = Admin::connect(t.owner_url()).await?;
+    let drive = async {
+        // Both visited once, round robin, then skipped.
+        common::skips(&worker, 6.0).await?;
+        // Another worker leases T1's ten jobs. The ready half now holds T2 alone: its cursor is past
+        // T1 (at T2), so each walk wraps round to T2, its own marker, passing T1; the lease half
+        // walks T1's running jobs, none expired. T1 drops to no due job.
+        owner
+            .script(
+                "UPDATE zn_job SET state = 'running', attempts = 1, lease_token = 'other', \
+                 lease_until = now() + interval '1 hour' WHERE kind = 'gone:kind' \
+                 AND tenant_id = 1",
+            )
+            .await?;
+        let before = listing.listings.load(Ordering::SeqCst);
+        common::rounds(&worker, &listing.listings, before + 4).await?;
+        // A job enqueued for T1 is one due job, more than none: it runs at once, while T2 stays
+        // skipped (its ten jobs listed every round).
+        let tx = t.db().begin(T1).await?;
+        let work = NewJob::new("work", nothing(), RunAs::Role("test:worker".into()));
+        let id = enqueue(&tx, &work).await?.ok_or("the key was taken")?;
+        tx.commit().await?;
+        common::done(&worker, t.db(), T1, id).await?;
+        let skipped = sample(&worker, "zn_jobs_visits_skipped_total");
+        common::skips(&worker, skipped + 3.0).await?;
         Ok(())
     };
     Box::pin(serve_while(&worker, &listing, Box::pin(drive))).await?;

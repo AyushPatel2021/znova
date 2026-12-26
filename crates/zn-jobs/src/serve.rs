@@ -498,7 +498,8 @@ pub(crate) struct Skip {
 #[derive(Debug, Default)]
 pub(crate) struct Barren {
     /// By tenant id, in order, so a listing reads only the skips in the range it walked
-    /// ([`emptied`]).
+    /// ([`emptied`]); keyed by the id itself, since `zn_sql`'s `TenantId` has no order (a shared
+    /// type, left as it is).
     pub(crate) skips: BTreeMap<i64, Skip>,
     /// When [`forget`] last dropped the ended skips: it walks the map at most once a poll.
     pub(crate) forgot: Option<Instant>,
@@ -600,8 +601,10 @@ pub(crate) fn mark(
 /// due listing's count is their sum) keeps 0 as its fewest count, so a job enqueued or come due for
 /// it later shows as more and ends the skip. Without it a tenant whose due jobs all left the set
 /// (leased by another worker, say) is never listed, keeps its old count, and a later job waits out
-/// the whole skip. It reads only the skips in the range the ready half walked (two at most, the
-/// map in tenant order), never the whole map, and sends nothing.
+/// the whole skip. It reads only the skips inside the narrower of the two halves' walked ranges
+/// (either bounds the answer: a tenant must be in both), at most two ranges of the map in tenant
+/// order, and sends nothing; it reads the whole map only when both halves walked every id (each
+/// found no row of its state, or fewer tenants than its page and went round to its marker).
 pub(crate) fn emptied(barren: &mut Barren, before: Resume, page: &DuePage) {
     let listed: HashSet<i64> = page
         .tenants
@@ -609,17 +612,37 @@ pub(crate) fn emptied(barren: &mut Barren, before: Resume, page: &DuePage) {
         .filter(|d| d.ready > 0)
         .map(|d| d.tenant.0)
         .collect();
-    for range in walked(before.ready, page.resume.ready)
-        .into_iter()
-        .flatten()
-    {
+    let ready = (before.ready, page.resume.ready);
+    let leases = (before.leases, page.resume.leases);
+    let (walk, other) = if span(leases.0, leases.1) < span(ready.0, ready.1) {
+        (leases, ready)
+    } else {
+        (ready, leases)
+    };
+    for range in walked(walk.0, walk.1).into_iter().flatten() {
         for (&id, skip) in barren.skips.range_mut(range) {
-            if skip.ready > 0
-                && !listed.contains(&id)
-                && passed(before.leases, page.resume.leases, id)
-            {
+            if skip.ready > 0 && !listed.contains(&id) && passed(other.0, other.1, id) {
                 skip.ready = 0;
             }
+        }
+    }
+}
+
+/// How many tenant ids the half that started after `before` and stopped at `answer` walked past
+/// ([`walked`]): every id (2^64) when it found no tenant or went round to its marker.
+fn span(before: Option<TenantId>, answer: Option<TenantId>) -> u128 {
+    const ALL: u128 = 1 << 64;
+    let from = |b: Option<TenantId>| b.map_or(i128::from(i64::MIN) - 1, |b| i128::from(b.0));
+    match answer {
+        None => ALL,
+        Some(a) => {
+            let width = i128::from(a.0) - from(before);
+            let width = if width > 0 || before.is_none() {
+                width
+            } else {
+                width + ALL.cast_signed()
+            };
+            width.unsigned_abs()
         }
     }
 }

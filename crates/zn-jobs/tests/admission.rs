@@ -248,8 +248,8 @@ async fn a_job_runs_as_a_user_only_when_its_kind_loads_the_user_again() -> commo
 // ── a release ends the barren skip of a held tenant (#732) ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_tenant_backed_off_while_held_runs_its_job_within_a_poll_of_its_release() -> common::Result
-{
+async fn a_tenant_backed_off_while_held_runs_its_job_on_the_next_round_after_its_release()
+-> common::Result {
     let t = database().await?;
     common::across(&t).await?;
     let module = Recorder::new(Act::Succeed);

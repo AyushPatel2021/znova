@@ -1006,7 +1006,10 @@ only wake a worker sooner.
   listing it with a due job (no ready job due, no lease expired: the count is their sum) lowers the
   fewest to 0 (#732), so a job enqueued after its due jobs all left the set (leased by another worker,
   say) still reads as more; the skips are kept in tenant order and a listing reads only those inside the
-  range its ready half walked (at most two ranges), sending nothing. A tenant listed at the
+  narrower of the two halves' walked ranges (a tenant must be in both; at most two ranges), sending
+  nothing, so a ready half that found no row or went round to its marker does not walk the whole map
+  on the rounds a job's end starts; only a listing whose two halves both walked every id (each found
+  fewer tenants than its page, or none) reads every skip (review of #740). A tenant listed at the
   listing's count cap (`zn_sql::across::READY_CAP`, 1,000 due jobs) is skipped one poll each time and
   never backed off: its count cannot rise, so a job enqueued for it would otherwise wait out the whole
   skip. Clearing such skips on an enqueue wake was weighed (review of #726) and not taken: no
@@ -1028,7 +1031,8 @@ only wake a worker sooner.
   clears the skip; a tenant short of an effect slot is never skipped, so its next effect job is leased
   on the round its first one's end starts; a listing with one due job more visits it at once and the job
   runs; with the real listing, a job enqueued for a backed-off tenant runs at once, also after its due
-  jobs all left the set; the doubling, the setting's limits, the start over, the fewest count kept, no
+  jobs all left the set, and with a page of one the walk round to its marker empties a tenant it
+  passed; the doubling, the setting's limits, the start over, the fewest count kept, no
   back-off at the count cap, the walk once a poll, another admission and the ranges a listing walked
   in `serve/tests.rs`), `tests/admission.rs` (backed off while held, released, the job runs within a
   poll), `tests/logs.rs` (the line names the kinds). *Prepared lease*

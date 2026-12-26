@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use zn_sql::query::TenantId;
 
-use super::{Barren, emptied, forget, mark, next_skip, passed, skipped};
+use super::{Barren, emptied, forget, mark, next_skip, passed, skipped, span};
 use super::{DuePage, DueTenant, Resume, Served, advance, advance_half};
 use crate::worker::Admit;
 
@@ -514,4 +514,38 @@ fn a_half_walks_past_the_ids_of_its_order() {
     assert_eq!(walked(Some(5), Some(1)), [i64::MIN + 1, 1, 9, i64::MAX]);
     assert_eq!(walked(Some(5), Some(5)), ids, "round to its marker");
     assert_eq!(walked(Some(i64::MAX), Some(1)), [i64::MIN + 1, 1]);
+    // Its span, the ids it walked past: emptied() reads the narrower half's.
+    let all: u128 = 1 << 64;
+    let spans = |before: Option<i64>, answer: Option<i64>| span(before.map(t), answer.map(t));
+    assert_eq!(spans(None, None), all);
+    assert_eq!(spans(Some(3), None), all);
+    assert_eq!(spans(Some(5), Some(5)), all, "round to its marker");
+    assert_eq!(spans(Some(3), Some(9)), 6);
+    assert_eq!(spans(None, Some(i64::MIN)), 1);
+    assert_eq!(spans(None, Some(i64::MAX)), all);
+    assert_eq!(spans(Some(5), Some(1)), all - 4);
+    assert_eq!(spans(Some(i64::MAX), Some(i64::MIN)), 1);
+}
+
+#[test]
+fn a_whole_ready_half_reads_only_the_lease_halfs_range() {
+    let now = Instant::now();
+    let tenants = [1, 2, 3, 4, 5, 6, 7];
+    // No ready row anywhere (the ready half walked every id); the lease half walked after 3 to 5.
+    let mut skips = backed_off(&tenants, now);
+    let before = Resume {
+        ready: Some(t(6)),
+        leases: Some(t(3)),
+        schedules: None,
+    };
+    let resume = Resume {
+        ready: None,
+        leases: Some(t(5)),
+        schedules: None,
+    };
+    emptied(&mut skips, before, &page(&[], resume));
+    assert_eq!(
+        counts(&skips),
+        [(1, 10), (2, 10), (3, 10), (4, 0), (5, 0), (6, 10), (7, 10)]
+    );
 }
