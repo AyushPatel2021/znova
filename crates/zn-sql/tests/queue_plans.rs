@@ -9,7 +9,9 @@
 //! ([`PER_BURIED`] per job), never the backlog, and its candidates read none of them; a give-back
 //! of leased jobs beside them probes the primary key per job. With 100,000
 //! due jobs of kinds no worker runs (#598), a lease of another kind reads in proportion to its limit,
-//! and one past the grace buries a page of each state and reads in proportion to it.
+//! and one past the grace buries a page of each state and reads in proportion to it. The parked
+//! state (`jobs-0010-parked`, #753) moves none of these plans, its index serves the unpark and the
+//! parked tenants' listing, and its check is validated while a writer's transaction stays open.
 mod common;
 
 use std::error::Error;
@@ -1409,5 +1411,49 @@ async fn the_parked_index_serves_the_unpark_and_moves_no_other_plan() -> Result 
             .is_some_and(|code| code == "23514"),
         "an unknown state is refused"
     );
+    Ok(())
+}
+
+/// `jobs-0010-parked` validates its widened check while writers write: the validation's lock
+/// (`SHARE UPDATE EXCLUSIVE`) neither waits on a transaction inserting into the queue nor makes it
+/// wait, and the same transaction may add a parked row after it. The lock timeout is a hang guard.
+#[tokio::test]
+async fn jobs_0010_validates_with_writers() -> Result {
+    let (t, c, m) = every_state().await?;
+    m.unlock().await?;
+    let statements: Vec<String> = zn_sql::queue::parked_states()?
+        .iter()
+        .flat_map(zn_sql::ddl::DdlOp::statements)
+        .collect();
+    let [widen, validate, _index] = statements.as_slice() else {
+        return Err(format!("three statements expected: {statements:?}").into());
+    };
+    c.batch_execute(widen).await?;
+    let (writer, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    writer
+        .batch_execute(
+            "BEGIN; INSERT INTO zn_job (tenant_id, kind, payload, max_attempts) \
+             VALUES (1, 'during', '{}', 3)",
+        )
+        .await?;
+    c.batch_execute("SET lock_timeout = '30s'").await?;
+    c.batch_execute(validate).await?;
+    writer
+        .batch_execute(
+            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state) \
+             VALUES (1, 'during', '{}', 3, 'parked'); COMMIT",
+        )
+        .await?;
+    let validated: bool = c
+        .query_one(
+            "SELECT convalidated FROM pg_constraint WHERE conname = 'zn_job__state__ck'",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(validated, "the check is validated");
     Ok(())
 }
