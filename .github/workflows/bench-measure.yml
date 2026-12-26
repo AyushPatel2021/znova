@@ -45,9 +45,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: cargo-perf-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-perf-nolto-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           # Nothing is saved here, so an older entry of the same toolchain is always fine.
-          restore-keys: cargo-perf-trim-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+          restore-keys: cargo-perf-nolto-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
       - name: valgrind (Ubuntu package, a CI tool never linked or shipped)
         # Usually 18 s, once 536 s on a slow mirror (#532): each apt call is bounded and the pair is tried three
         # times with a longer wait each time (it has hung once, exit 124). The same step is in ci.yml's perf job.

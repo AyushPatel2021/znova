@@ -311,9 +311,10 @@ export function requireDisabledFiles(dir: string, module: string, disabled: read
     const path = join(dir, entry);
     if (existsSync(path) && lstatSync(path).isFile()) continue;
     const folder = entry.slice(0, entry.indexOf("/"));
+    const extension = folder === "views" ? ".vue" : ".ts";
     const files = existsSync(join(dir, folder))
       ? readdirSync(join(dir, folder))
-          .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
+          .filter((f) => f.endsWith(extension) && !f.endsWith(".test.ts"))
           .sort()
           .map((f) => `${folder}/${f}`)
       : [];

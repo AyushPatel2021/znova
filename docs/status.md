@@ -115,6 +115,10 @@ Node is pinned in `.nvmrc`; CI is GitHub-hosted only; research lives in a privat
 status-detail.md, Tooling and Release checklist.
 TypeScript lint and whitespace gates are in (#467); a code formatter waits for the client (decisions 11).
 The SDK parser's answer caps count bytes, not string length (#468).
+zn-build reads `views/` (VK1, #600; decisions 4.2 part 11): each view's root declaration into the manifest, parsed by
+Vue's template parser (`@vue/compiler-dom`, ten packages with its closure) in the build's parent only (`view-parse.ts`,
+the one importer, held so by `check_repo.py`'s Vue import gate); the guard refuses `on` bindings in every `.vue` file and
+argument-less or dynamic `v-bind` in module views.
 
 ## Waiting on the owner
 

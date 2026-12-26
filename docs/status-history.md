@@ -596,7 +596,7 @@ registry) follow.
 
 `writes::class` takes a `HEAD` as its `GET`, as `observe::route_id` does, so a `HEAD` on a record path spends no
 write token and still answers at a spent allowance (`crates/zn-server/src/writes/tests.rs`). A write set that
-creates or updates a record and then deletes it checks that record's scope just before its delete, as it stands
+creates or updates a record and then deletes it checks that record's scope before the first delete of its run, as it stands
 then, instead of after the write, when it is gone and was counted out of scope (`403 ZN-H403` for any model):
 `records/ops.rs` `Checks` and `check_before_delete`. A create or update that left the caller's scope still answers
 `ZN-H403` in op order, and a delete after an update out of the delete scope answers as a missing record. Hardening of
@@ -604,3 +604,12 @@ the write-then-delete check: a scope that reads a stored compute keeps its check
 (`reads_stored`, `AppState::stored_computes`), and the statement counts are pinned. Tests in
 `actions.rs`, `audit_users.rs` and `write_runs.rs`; decisions 2.3 "Writes in runs", *A record written then deleted
 in one set*.
+
+## The bench profile without LTO (#688, 2026-12-26)
+
+The perf job's bench binaries build in a `[profile.bench]` with no LTO and 16 code generation units instead of the
+release profile's thin LTO and single unit, and its cargo cache key moved to `cargo-perf-nolto-...` so main saves
+dependencies built that way. The counts moved with the profile and `tools/bench-baselines.json` holds the mean of
+two `bench-measure.yml` runs (noise at most 0.6 %). Cold, with every dependency built, the measure step took 315 s
+and 455 s against 397 s warm on main; the warm time is measured on main after the merge (decisions 8 "The bench
+profile").

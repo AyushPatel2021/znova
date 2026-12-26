@@ -87,34 +87,7 @@ export function templateFolder(dir: string, folder: "partials" | "patches"): str
 
 /** The text of a template file: at most `limit` bytes of UTF-8, judged on the open file before it is read, and never read past `limit + 1` bytes. */
 export function templateText(dir: string, file: string, limit: number): string {
-  let fd: number;
-  try {
-    fd = openSync(join(dir, file), constants.O_RDONLY | constants.O_NOFOLLOW);
-  } catch {
-    return refuse(`${file} could not be opened without following a link`, "keep template files as plain files in the module folder", CODES.templateMarkup);
-  }
-  const fix = "split it into partials, or move repeated markup into one";
-  let bytes: Uint8Array;
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) refuse(`${file} is not a regular file`, "keep template files as plain files in the module folder", CODES.templateMarkup);
-    if (stat.size > limit) refuse(`${file} is ${stat.size} bytes, more than ${limit}`, fix, CODES.templateMarkup);
-    // The size is the file's when it was judged; it may grow (or report 0, like a kernel file), so the
-    // read stops one byte past the limit.
-    const buffer = new Uint8Array(limit + 1);
-    let read = 0;
-    for (let n = -1; n !== 0 && read < buffer.length; read += n) n = readSync(fd, buffer, read, buffer.length - read, read);
-    if (read > limit) refuse(`${file} holds more than ${limit} bytes`, fix, CODES.templateMarkup);
-    bytes = buffer.subarray(0, read);
-  } finally {
-    closeSync(fd);
-  }
-  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) refuse(`${file} starts with a byte order mark`, "save it as UTF-8 without a byte order mark", CODES.templateMarkup);
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    return refuse(`${file} is not UTF-8`, "save it as UTF-8", CODES.templateMarkup);
-  }
+  return boundedText(dir, file, limit, CODES.templateMarkup, "split it into partials, or move repeated markup into one");
 }
 
 /** The part after the colon of a `<module>:<name>` id. */
@@ -177,5 +150,41 @@ export function requireReportFiles(dir: string, module: string, reports: readonl
       "a definition changed what the build reports; remove the code that does it",
       CODES.evaluation,
     );
+  }
+}
+
+/**
+ * The text of a file the build reads from the real module folder (a template file, a view): a regular file
+ * opened without following a link, at most `limit` bytes of UTF-8 with no byte order mark, judged on the
+ * open file before it is read, and never read past `limit + 1` bytes. A refusal is `code`, with `largeFix`
+ * for a file over `limit`.
+ */
+export function boundedText(dir: string, file: string, limit: number, code: Code, largeFix: string): string {
+  let fd: number;
+  try {
+    fd = openSync(join(dir, file), constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch {
+    return refuse(`${file} could not be opened without following a link`, "keep it as a plain file in the module folder", code);
+  }
+  let bytes: Uint8Array;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) refuse(`${file} is not a regular file`, "keep it as a plain file in the module folder", code);
+    if (stat.size > limit) refuse(`${file} is ${stat.size} bytes, more than ${limit}`, largeFix, code);
+    // The size is the file's when it was judged; it may grow (or report 0, like a kernel file), so the
+    // read stops one byte past the limit.
+    const buffer = new Uint8Array(limit + 1);
+    let read = 0;
+    for (let n = -1; n !== 0 && read < buffer.length; read += n) n = readSync(fd, buffer, read, buffer.length - read, read);
+    if (read > limit) refuse(`${file} holds more than ${limit} bytes`, largeFix, code);
+    bytes = buffer.subarray(0, read);
+  } finally {
+    closeSync(fd);
+  }
+  if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) refuse(`${file} starts with a byte order mark`, "save it as UTF-8 without a byte order mark", code);
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return refuse(`${file} is not UTF-8`, "save it as UTF-8", code);
   }
 }

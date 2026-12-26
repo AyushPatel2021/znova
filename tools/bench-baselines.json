@@ -2,41 +2,41 @@
   "zn-obs/render": {
     "blocks": 29.0,
     "iterations": 50,
-    "ir": 1534103.4
+    "ir": 1489827.4
   },
   "zn-obs/request": {
     "blocks": 0.0,
     "iterations": 10000,
-    "ir": 2623.6
+    "ir": 2889.8
   },
   "zn-runtime/instantiate": {
     "blocks": 280.0,
     "iterations": 50,
-    "ir": 20184952.6
+    "ir": 20190508.9
   },
   "zn-runtime/pool_call": {
     "blocks": 8.0,
     "iterations": 10000,
-    "ir": 26278.5
+    "ir": 28105.8
   },
   "zn-server/host": {
     "blocks": 0.0,
     "iterations": 10000,
-    "ir": 1397.3
+    "ir": 1404.8
   },
   "zn-server/layer": {
     "blocks": 34.02,
     "iterations": 10000,
-    "ir": 20232.1
+    "ir": 21951.5
   },
   "zn-server/line": {
     "blocks": 1.0,
     "iterations": 10000,
-    "ir": 3416.0
+    "ir": 3320.4
   },
   "zn-server/listener": {
     "blocks": 16.01,
     "iterations": 2000,
-    "ir": 15530.1
+    "ir": 17377.4
   }
 }
