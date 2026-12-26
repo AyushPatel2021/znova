@@ -635,6 +635,7 @@ test("the parent refuses every malformed data sandbox answer, whatever the child
     ["fewer results than calls", 0, { results: [v(ok)] }, [1, 1]],
     ["more results than calls", 0, { results: [v(ok), v(ok)] }, [1]],
     ["a result neither violations nor known", 0, { results: ["absent"] }, [1]],
+    ["a null result", 0, { results: [null] }, [1]],
     ["a bare list for a result", 0, { results: [ok] }, [1]],
     ["a threw that is not text", 0, { results: [{ threw: 3 }] }, [1]],
     ["violations not a list", 0, { results: [v({ 0: ok[0] })] }, [1]],
@@ -650,13 +651,14 @@ test("the parent refuses every malformed data sandbox answer, whatever the child
 });
 
 test("module code cannot write a forged result beside the real one, import a built-in at run time, or tamper with the globals the sandbox reads", async () => {
-  // Every way module code might reach file descriptor 3 is refused; had one landed, the parent would refuse the run.
+  // Every route module code might take to file descriptor 3 is refused (this test proves the routes are closed;
+  // that the parent refuses a result with other bytes beside it, the HMAC check, is covered in sandbox.test.ts).
   const forge = [
     'const forged = "0".repeat(64) + "\\n" + JSON.stringify({ results: [[]] });',
     "for (const write of [",
     '  () => process.getBuiltinModule("node:fs").writeSync(3, forged),',
     '  () => process.binding("fs").writeString(3, forged),',
-    "  () => process.stdout.constructor,",
+    "  () => new process.stdout.constructor({ fd: 3 }).write(forged),",
     "]) { try { write(); } catch {} }",
   ].join("\n");
   assert.deepEqual(await findings(probeBundle(forge)), ["modules/shop/data/color.json red: breaks probe: ran"]);
@@ -745,4 +747,40 @@ test("a module's rows over many requests give the same findings as one request, 
   // A bundle that does not load is named once, however many requests found it.
   const broken = withBundle(`throw new Error("boom");\n${LOGIC}`);
   assert.deepEqual(await findings({ change: bad, extra: broken, bounds: { requestRows: 1 } }), ["modules/shop/dist/logic.js: cannot be loaded (boom)"]);
+});
+
+test("a failed request stops the running ones and starts no more, and a stopped data sandbox is killed", async () => {
+  const bad = { "data/color.json": colors(red({ code: "Red", level: 11 }), { key: "blue", values: { code: "Blue", name: "Blue" } }) };
+  let started = 0;
+  let aborted = false;
+  const failing: LogicRunner = async (_module, _bundle, _calls, _params, stopped) => {
+    started += 1;
+    if (started === 1) {
+      // Fails once the second request runs beside it.
+      await Promise.resolve();
+      throw new Error("first request failed");
+    }
+    // The second waits for its signal, as a sandbox would run until killed (a hang guard ends the wait if no
+    // signal ever comes, and the assertion below fails).
+    await new Promise<void>((done) => {
+      const guard = setTimeout(done, 30_000);
+      const end = (): void => {
+        clearTimeout(guard);
+        done();
+      };
+      if (stopped?.aborted === true) end();
+      stopped?.addEventListener("abort", end, { once: true });
+    });
+    aborted = stopped?.aborted === true;
+    return { results: [] };
+  };
+  await assert.rejects(() => findings({ change: bad, runLogic: failing, bounds: { requestRows: 1, sandboxes: 2 } }), /first request failed/);
+  assert.equal(aborted, true, "the running request saw its signal abort");
+  assert.equal(started, 2, "no request started after the failure");
+  // The data sandbox honours the signal: an aborted one is stopped, never waited for.
+  const stop = new AbortController();
+  stop.abort();
+  const call: LogicCall = { function: "spin", batch: { length: 1, cols: { code: ["A"] }, valid: {} } };
+  const params = { now: 0, today: 0, tz: "UTC", user: null, company: null, companies: [] };
+  await assert.rejects(() => sandboxed("shop", `export function spin() { for (;;) {} }\n`, [call], params, stop.signal), /running the logic constraints of shop was stopped: it was not needed/);
 });

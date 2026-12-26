@@ -840,6 +840,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   record changed) reports only the manifest `message`, with no row id or data (rule 9). `depends` may
   not be empty (`ZN-E137`): such a rule could read nothing and would never be checked again. A logic
   constraint added by an upgrade does not validate existing rows; it holds from the next write of each.
+  The makeup of a batch is not part of the contract (the write path hands over only the rows a write
+  changed, and install halves a page that is too big), so a constraint judges each row on its own and
+  cutting a batch cannot change its answer (zn-build's data check relies on it, section 5 "Shipped data").
 - **Actions:** `actions: [{ name, label, help, function, ai, records, roles?, reads? }]` on a model.
   `ai` is required (`auto`, `confirm`, `never`; section 6). `records`: `one` (exactly one id), `many`
   (1 to 1,000 ids), `none` (an empty batch, model-level; `reads` refused, `ZN-E137`). The batch holds

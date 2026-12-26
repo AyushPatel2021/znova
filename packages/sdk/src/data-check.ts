@@ -75,7 +75,7 @@ function inline(value: unknown): string {
  * How the check runs one bounded request of a module's logic constraints: in the data sandbox (`data-logic.ts`),
  * or a stand-in in tests. A module's calls are split over as many requests as its rows take (`checkData`).
  */
-export type LogicRunner = (module: string, bundle: string, calls: readonly LogicCall[], params: LogicParams) => Promise<LogicAnswer>;
+export type LogicRunner = (module: string, bundle: string, calls: readonly LogicCall[], params: LogicParams, stopped?: AbortSignal) => Promise<LogicAnswer>;
 
 /** One logic constraint of one data file: the exported function to call and the batch of the file's records. */
 export interface LogicCall {
@@ -672,14 +672,15 @@ async function checkLogic(options: DataCheckOptions, plans: readonly (LogicPlan 
   const work = plans.flatMap((plan) => (plan === undefined ? [] : requestsOf(plan.calls, rows, bytes).map((slices) => ({ plan, slices }))));
   const now = Date.now();
   const params: LogicParams = { now, today: Math.floor(now / 86_400_000), tz: "UTC", user: null, company: null, companies: [] };
-  const answers = await inTurn(work.length, sandboxes, async (i) => {
+  // A failed request stops the running ones (their signal aborts) and starts no more (`inTurn`).
+  const answers = await inTurn(work.length, sandboxes, async (i, stopped) => {
     const item = work[i];
     if (item === undefined) throw new Error(`the data check has no request ${i}`);
     const calls = item.slices.flatMap((slice): LogicCall[] => {
       const call = item.plan.calls[slice.call];
       return call === undefined ? [] : [{ function: call.function, batch: sliceBatch(call.batch, slice.start, slice.end) }];
     });
-    return options.runLogic(item.plan.module, item.plan.bundle, calls, params);
+    return options.runLogic(item.plan.module, item.plan.bundle, calls, params, stopped);
   });
   for (const plan of plans) {
     if (plan === undefined) continue;

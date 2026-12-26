@@ -639,10 +639,10 @@ export function compileCacheFlags(folder: string | undefined): string[] {
  * in one data sandbox process (`data-logic.ts`, through `sandbox-main.ts`) under the build sandbox's flags and
  * `caps`, on the bundle text the check read and hashed, reading the compile cache when `caps.compile` names one.
  * The result is authenticated like an evaluation's and its shape checked here (`logicAnswer`). A sandbox that
- * fails (a timeout, a crash, a cap) throws.
+ * fails (a timeout, a crash, a cap) throws, and one whose `stopped` signal aborts is killed at once.
  */
 export function logicInSandbox(caps: Pick<Caps, "timeoutMs" | "heapMb" | "resultBytes"> & { readonly compile?: string | undefined }): LogicRunner {
-  return async (module, bundle, calls, params) => {
+  return async (module, bundle, calls, params, stopped) => {
     await requireSandboxedNode();
     const prlimit = prlimitPath();
     const lengths = calls.map((call) => call.batch.length);
@@ -652,6 +652,7 @@ export function logicInSandbox(caps: Pick<Caps, "timeoutMs" | "heapMb" | "result
       caps,
       what: `running the logic constraints of ${module}`,
       shownPaths: (text) => text,
+      ...(stopped === undefined ? {} : { stopped }),
       input: (key) => JSON.stringify({ key, bundle, calls: calls.map(wireCall), params }),
       accept: (code, parsed) => {
         const answer = logicAnswer(code, parsed, lengths);
