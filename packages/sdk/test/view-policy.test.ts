@@ -302,33 +302,40 @@ test("the shared grammar cases: each name grammar of the policy accepts and refu
 });
 
 /**
- * A case file with its `fill` expanded, as zn-engine's runner expands it (views.json's description): the source's one
- * {@link FILL_MARK} becomes `fill.source` repeated `fill.times` times, and the entry's one `{"fill": true}` node, in any
- * list of nodes, becomes `fill.times` copies of `fill.node`, in place.
+ * A case file with its `fill` expanded, as zn-engine's runner expands it (views.json's description): `fill.times` is a
+ * whole number from 0; the source's one {@link FILL_MARK} becomes `fill.source` repeated `fill.times` times, taken
+ * literally (no replacement patterns), and the entry's one `{"fill": true}` node, which stands only in a list of nodes
+ * (a `template`, `children` or `content`), becomes `fill.times` copies of `fill.node`, in place.
  */
 function expanded(file: ViewCaseFile): ViewCaseFile {
   const { fill } = file;
   if (fill === undefined) return file;
-  assert.equal(file.source.split(FILL_MARK).length, 2, `${file.file}: the source holds ${FILL_MARK} once`);
+  assert.ok(Number.isSafeInteger(fill.times) && fill.times >= 0, `${file.file}: fill.times ${String(fill.times)} is a whole number from 0`);
+  const pieces = file.source.split(FILL_MARK);
+  assert.equal(pieces.length, 2, `${file.file}: the source holds ${FILL_MARK} once`);
   let marks = 0;
-  const walk = (value: unknown): unknown => {
+  const walk = (value: unknown, key: string | undefined): unknown => {
     if (Array.isArray(value)) {
       return value.flatMap((item: unknown) => {
-        if (!isFillMark(item)) return [walk(item)];
+        if (!isFillMark(item)) return [walk(item, undefined)];
+        assert.ok(key !== undefined && NODE_LISTS.has(key), `${file.file}: {"fill": true} stands in ${key ?? "a list"}, not in a template, children or content`);
         marks += 1;
         return Array.from({ length: fill.times }, () => fill.node);
       });
     }
-    if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, walk(v)]));
+    if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, walk(v, k)]));
     return value;
   };
-  const entry = walk(file.entry);
+  const entry = walk(file.entry, undefined);
   assert.equal(marks, 1, `${file.file}: the entry holds one {"fill": true} node`);
-  return { file: file.file, source: file.source.replace(FILL_MARK, fill.source.repeat(fill.times)), entry };
+  return { file: file.file, source: pieces.join(fill.source.repeat(fill.times)), entry };
 }
 
 /** The text a case file's source holds where its `fill` goes. */
 const FILL_MARK = "@@fill@@";
+
+/** The keys of an entry whose value is a list of nodes: the only places a `{"fill": true}` node stands. */
+const NODE_LISTS: ReadonlySet<string> = new Set(["template", "children", "content"]);
 
 /** Whether `item` is the entry's place of a `fill`: an object of the one key `fill`, true. */
 function isFillMark(item: unknown): boolean {

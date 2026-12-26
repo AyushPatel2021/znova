@@ -7793,10 +7793,17 @@ sides of its edge, by the build and by the check.
   (`<patch>` node 1 at depth 1, op elements at depth 2, their content from depth 3). A merged tree counts the view's
   root, every live node and one per stand-in and slot (part 6). Rust adds the root when it counts a manifest's
   nodes, so a file the build accepts at the edge passes the check at the same edge (a vector at 10,000 and 10,001).
-  Such a vector is kept small by a `fill` in its file (`{"times": N, "source": S, "node": NODE}`): both runners
-  replace the one `@@fill@@` of the source with S repeated N times and the one `{"fill": true}` node of the entry,
-  in any list of nodes, with N copies of NODE, in place, before the case runs (lead under autopilot, 2026-12-26:
-  the expanded cases would add about 3 MB to `views.json`).
+  Such a vector is kept small by a `fill` in its file (`{"times": N, "source": S, "node": NODE}`, N a whole number
+  from 0): both runners replace the one `@@fill@@` of the source with S repeated N times, literally (no replacement
+  patterns), and the one `{"fill": true}` node of the entry with N copies of NODE, in place, before the case runs.
+  That node stands only in a list of nodes (the value of a `template`, `children` or `content` key); anywhere else,
+  or a count of marks other than one, fails the case (lead under autopilot, 2026-12-26: the expanded cases would add
+  about 3 MB to `views.json`).
+- `unset` is bounded as a whole by the build (its text, separators included, at most `MAX_VIEW_ATTR_BYTES`, as
+  every op value), and key by key by `zn check` (each key of the manifest's list at most `MAX_VIEW_ATTR_BYTES`). The
+  build is the stricter side: a file it accepts gives a manifest the check accepts, while a hand-edited manifest may
+  hold keys whose joined text is past the build's bound, which the check accepts as long as each key and their count
+  (`MAX_VIEW_ATTRS`) are within bounds.
 
 | Constant | Value | Bounds | Code | Reason |
 |---|---|---|---|---|

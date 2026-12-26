@@ -1,5 +1,5 @@
 {
-  "description": "Shared cases of the views pipeline (docs/decisions.md 4.4 part 3): each case is a module set of view and patch files, each file with its source as the build reads it (a <template> block holding the root, as decisions 4.4 requires) and the manifest entry the build writes for it (the entry is what a hand-edited manifest holds when the build refuses the source). The SDK runs the cases whose side is both or build: it parses every source, requires its tree to equal the entry when the case is ok, and requires the expected code and line when it is not. zn-engine runs every case whose side is both or check: it adds each module's entries to its test fixtures of the same name (crates/zn-engine/tests/fixtures), runs zn check, and requires exactly the expected finding (code, module, pointer, and severity error unless the case says warning) or none. A case only zn check can judge says side check, and one only the build can judge (a file's blocks, which the manifest never holds) says side build, so none is skipped silently. A file may carry \"fill\": {\"times\": N, \"source\": S, \"node\": NODE}, which keeps the cases at the node bound small: before the case runs, both runners replace the one \"@@fill@@\" in the file's source with S repeated N times, and the one {\"fill\": true} node in its entry (in any list of nodes: a template, children or content) with N copies of NODE, in place. Runners: PR 2 (zn-engine, tests/view_vectors.rs) and PR 3 (the SDK, test/view-policy.test.ts).",
+  "description": "Shared cases of the views pipeline (docs/decisions.md 4.4 part 3): each case is a module set of view and patch files, each file with its source as the build reads it (a <template> block holding the root, as decisions 4.4 requires) and the manifest entry the build writes for it (the entry is what a hand-edited manifest holds when the build refuses the source). The SDK runs the cases whose side is both or build: it parses every source, requires its tree to equal the entry when the case is ok, and requires the expected code and line when it is not. zn-engine runs every case whose side is both or check: it adds each module's entries to its test fixtures of the same name (crates/zn-engine/tests/fixtures), runs zn check, and requires exactly the expected finding (code, module, pointer, and severity error unless the case says warning) or none. A case only zn check can judge says side check, and one only the build can judge (a file's blocks, which the manifest never holds) says side build, so none is skipped silently. A file may carry \"fill\": {\"times\": N, \"source\": S, \"node\": NODE}, which keeps the cases at the node bound small: N is a whole number from 0; before the case runs, both runners replace the one \"@@fill@@\" in the file's source with S repeated N times, taken literally (no replacement patterns such as $&), and the one {\"fill\": true} node in its entry with N copies of NODE, in place. That node stands only in a list of nodes (the value of a template, children or content key); anywhere else, or a count of marks other than one, fails the case. Runners: PR 2 (zn-engine, tests/view_vectors.rs) and PR 3 (the SDK, test/view-policy.test.ts).",
   "cases": [
     {
       "name": "a group of fields, a text and an interpolation",
@@ -3704,6 +3704,543 @@
         "module": "sales",
         "line": 3,
         "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "an expression of 4,096 bytes is kept",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<template>\n<form-view model=\"sales:order\">\n  <div v-if=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"></div>\n</form-view>\n</template>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "div",
+                    "line": 3,
+                    "directives": [
+                      {
+                        "name": "if",
+                        "expression": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "line": 3
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "name": "patch content reaching depth 32 with its root is kept",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<template>\n<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n</template>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 3,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 4,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "field",
+                        "line": 5,
+                        "attributes": {
+                          "name": "state"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "file": "views/order_form_more.vue",
+              "source": "<template>\n<patch view=\"sales:order_form\">\n  <add target=\"state\" place=\"below\"><div id=\"deep\"><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></add>\n</patch>\n</template>\n",
+              "entry": {
+                "id": "sales:order_form_more",
+                "view": "sales:order_form",
+                "line": 2,
+                "ops": [
+                  {
+                    "op": "add",
+                    "target": "state",
+                    "place": "below",
+                    "content": [
+                      {
+                        "tag": "div",
+                        "line": 3,
+                        "attributes": {
+                          "id": "deep"
+                        },
+                        "children": [
+                          {
+                            "tag": "div",
+                            "line": 3,
+                            "children": [
+                              {
+                                "tag": "div",
+                                "line": 3,
+                                "children": [
+                                  {
+                                    "tag": "div",
+                                    "line": 3,
+                                    "children": [
+                                      {
+                                        "tag": "div",
+                                        "line": 3,
+                                        "children": [
+                                          {
+                                            "tag": "div",
+                                            "line": 3,
+                                            "children": [
+                                              {
+                                                "tag": "div",
+                                                "line": 3,
+                                                "children": [
+                                                  {
+                                                    "tag": "div",
+                                                    "line": 3,
+                                                    "children": [
+                                                      {
+                                                        "tag": "div",
+                                                        "line": 3,
+                                                        "children": [
+                                                          {
+                                                            "tag": "div",
+                                                            "line": 3,
+                                                            "children": [
+                                                              {
+                                                                "tag": "div",
+                                                                "line": 3,
+                                                                "children": [
+                                                                  {
+                                                                    "tag": "div",
+                                                                    "line": 3,
+                                                                    "children": [
+                                                                      {
+                                                                        "tag": "div",
+                                                                        "line": 3,
+                                                                        "children": [
+                                                                          {
+                                                                            "tag": "div",
+                                                                            "line": 3,
+                                                                            "children": [
+                                                                              {
+                                                                                "tag": "div",
+                                                                                "line": 3,
+                                                                                "children": [
+                                                                                  {
+                                                                                    "tag": "div",
+                                                                                    "line": 3,
+                                                                                    "children": [
+                                                                                      {
+                                                                                        "tag": "div",
+                                                                                        "line": 3,
+                                                                                        "children": [
+                                                                                          {
+                                                                                            "tag": "div",
+                                                                                            "line": 3,
+                                                                                            "children": [
+                                                                                              {
+                                                                                                "tag": "div",
+                                                                                                "line": 3,
+                                                                                                "children": [
+                                                                                                  {
+                                                                                                    "tag": "div",
+                                                                                                    "line": 3,
+                                                                                                    "children": [
+                                                                                                      {
+                                                                                                        "tag": "div",
+                                                                                                        "line": 3,
+                                                                                                        "children": [
+                                                                                                          {
+                                                                                                            "tag": "div",
+                                                                                                            "line": 3,
+                                                                                                            "children": [
+                                                                                                              {
+                                                                                                                "tag": "div",
+                                                                                                                "line": 3,
+                                                                                                                "children": [
+                                                                                                                  {
+                                                                                                                    "tag": "div",
+                                                                                                                    "line": 3,
+                                                                                                                    "children": [
+                                                                                                                      {
+                                                                                                                        "tag": "div",
+                                                                                                                        "line": 3,
+                                                                                                                        "children": [
+                                                                                                                          {
+                                                                                                                            "tag": "div",
+                                                                                                                            "line": 3,
+                                                                                                                            "children": [
+                                                                                                                              {
+                                                                                                                                "tag": "div",
+                                                                                                                                "line": 3,
+                                                                                                                                "children": [
+                                                                                                                                  {
+                                                                                                                                    "tag": "div",
+                                                                                                                                    "line": 3,
+                                                                                                                                    "children": [
+                                                                                                                                      {
+                                                                                                                                        "tag": "div",
+                                                                                                                                        "line": 3,
+                                                                                                                                        "children": [
+                                                                                                                                          {
+                                                                                                                                            "tag": "div",
+                                                                                                                                            "line": 3
+                                                                                                                                          }
+                                                                                                                                        ]
+                                                                                                                                      }
+                                                                                                                                    ]
+                                                                                                                                  }
+                                                                                                                                ]
+                                                                                                                              }
+                                                                                                                            ]
+                                                                                                                          }
+                                                                                                                        ]
+                                                                                                                      }
+                                                                                                                    ]
+                                                                                                                  }
+                                                                                                                ]
+                                                                                                              }
+                                                                                                            ]
+                                                                                                          }
+                                                                                                        ]
+                                                                                                      }
+                                                                                                    ]
+                                                                                                  }
+                                                                                                ]
+                                                                                              }
+                                                                                            ]
+                                                                                          }
+                                                                                        ]
+                                                                                      }
+                                                                                    ]
+                                                                                  }
+                                                                                ]
+                                                                              }
+                                                                            ]
+                                                                          }
+                                                                        ]
+                                                                      }
+                                                                    ]
+                                                                  }
+                                                                ]
+                                                              }
+                                                            ]
+                                                          }
+                                                        ]
+                                                      }
+                                                    ]
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ],
+                    "line": 3
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "name": "patch content reaching depth 33 is refused at the first node too deep",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<template>\n<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n</template>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 3,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 4,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "field",
+                        "line": 5,
+                        "attributes": {
+                          "name": "state"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "file": "views/order_form_more.vue",
+              "source": "<template>\n<patch view=\"sales:order_form\">\n  <add target=\"state\" place=\"below\"><div id=\"deep\"><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div><div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></div></add>\n</patch>\n</template>\n",
+              "entry": {
+                "id": "sales:order_form_more",
+                "view": "sales:order_form",
+                "line": 2,
+                "ops": [
+                  {
+                    "op": "add",
+                    "target": "state",
+                    "place": "below",
+                    "content": [
+                      {
+                        "tag": "div",
+                        "line": 3,
+                        "attributes": {
+                          "id": "deep"
+                        },
+                        "children": [
+                          {
+                            "tag": "div",
+                            "line": 3,
+                            "children": [
+                              {
+                                "tag": "div",
+                                "line": 3,
+                                "children": [
+                                  {
+                                    "tag": "div",
+                                    "line": 3,
+                                    "children": [
+                                      {
+                                        "tag": "div",
+                                        "line": 3,
+                                        "children": [
+                                          {
+                                            "tag": "div",
+                                            "line": 3,
+                                            "children": [
+                                              {
+                                                "tag": "div",
+                                                "line": 3,
+                                                "children": [
+                                                  {
+                                                    "tag": "div",
+                                                    "line": 3,
+                                                    "children": [
+                                                      {
+                                                        "tag": "div",
+                                                        "line": 3,
+                                                        "children": [
+                                                          {
+                                                            "tag": "div",
+                                                            "line": 3,
+                                                            "children": [
+                                                              {
+                                                                "tag": "div",
+                                                                "line": 3,
+                                                                "children": [
+                                                                  {
+                                                                    "tag": "div",
+                                                                    "line": 3,
+                                                                    "children": [
+                                                                      {
+                                                                        "tag": "div",
+                                                                        "line": 3,
+                                                                        "children": [
+                                                                          {
+                                                                            "tag": "div",
+                                                                            "line": 3,
+                                                                            "children": [
+                                                                              {
+                                                                                "tag": "div",
+                                                                                "line": 3,
+                                                                                "children": [
+                                                                                  {
+                                                                                    "tag": "div",
+                                                                                    "line": 3,
+                                                                                    "children": [
+                                                                                      {
+                                                                                        "tag": "div",
+                                                                                        "line": 3,
+                                                                                        "children": [
+                                                                                          {
+                                                                                            "tag": "div",
+                                                                                            "line": 3,
+                                                                                            "children": [
+                                                                                              {
+                                                                                                "tag": "div",
+                                                                                                "line": 3,
+                                                                                                "children": [
+                                                                                                  {
+                                                                                                    "tag": "div",
+                                                                                                    "line": 3,
+                                                                                                    "children": [
+                                                                                                      {
+                                                                                                        "tag": "div",
+                                                                                                        "line": 3,
+                                                                                                        "children": [
+                                                                                                          {
+                                                                                                            "tag": "div",
+                                                                                                            "line": 3,
+                                                                                                            "children": [
+                                                                                                              {
+                                                                                                                "tag": "div",
+                                                                                                                "line": 3,
+                                                                                                                "children": [
+                                                                                                                  {
+                                                                                                                    "tag": "div",
+                                                                                                                    "line": 3,
+                                                                                                                    "children": [
+                                                                                                                      {
+                                                                                                                        "tag": "div",
+                                                                                                                        "line": 3,
+                                                                                                                        "children": [
+                                                                                                                          {
+                                                                                                                            "tag": "div",
+                                                                                                                            "line": 3,
+                                                                                                                            "children": [
+                                                                                                                              {
+                                                                                                                                "tag": "div",
+                                                                                                                                "line": 3,
+                                                                                                                                "children": [
+                                                                                                                                  {
+                                                                                                                                    "tag": "div",
+                                                                                                                                    "line": 3,
+                                                                                                                                    "children": [
+                                                                                                                                      {
+                                                                                                                                        "tag": "div",
+                                                                                                                                        "line": 3,
+                                                                                                                                        "children": [
+                                                                                                                                          {
+                                                                                                                                            "tag": "div",
+                                                                                                                                            "line": 3,
+                                                                                                                                            "children": [
+                                                                                                                                              {
+                                                                                                                                                "tag": "div",
+                                                                                                                                                "line": 3
+                                                                                                                                              }
+                                                                                                                                            ]
+                                                                                                                                          }
+                                                                                                                                        ]
+                                                                                                                                      }
+                                                                                                                                    ]
+                                                                                                                                  }
+                                                                                                                                ]
+                                                                                                                              }
+                                                                                                                            ]
+                                                                                                                          }
+                                                                                                                        ]
+                                                                                                                      }
+                                                                                                                    ]
+                                                                                                                  }
+                                                                                                                ]
+                                                                                                              }
+                                                                                                            ]
+                                                                                                          }
+                                                                                                        ]
+                                                                                                      }
+                                                                                                    ]
+                                                                                                  }
+                                                                                                ]
+                                                                                              }
+                                                                                            ]
+                                                                                          }
+                                                                                        ]
+                                                                                      }
+                                                                                    ]
+                                                                                  }
+                                                                                ]
+                                                                              }
+                                                                            ]
+                                                                          }
+                                                                        ]
+                                                                      }
+                                                                    ]
+                                                                  }
+                                                                ]
+                                                              }
+                                                            ]
+                                                          }
+                                                        ]
+                                                      }
+                                                    ]
+                                                  }
+                                                ]
+                                              }
+                                            ]
+                                          }
+                                        ]
+                                      }
+                                    ]
+                                  }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ],
+                    "line": 3
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E535",
+        "module": "sales",
+        "line": 3,
+        "pointer": "/view_patches/0/ops/0/content/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0/children/0"
       }
     }
   ]
