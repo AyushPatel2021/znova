@@ -1924,8 +1924,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   reading the diff: with `--staged` or `--base`, every added line of a tracked `.md` file at the top or under
   `docs/` (not `docs/generated/`) dates a note at most on the day it is committed. A note's date is the first
   thing in its parentheses, or follows `owner` or `lead` and a comma there ("(owner, 2026-12-15)",
-  "(2026-12-24, #561"). The day is today's local day with `--staged`, and with `--base` the latest author day of
-  `base..HEAD`, each read in the commit's own time zone. A due date ("by 2027-01-09", "(until 2027-01-01)", "at
+  "(2026-12-24, #561"), also when the line wraps right after that opening. The day is today's local day with
+  `--staged`, and with `--base` the latest committer day of `base..HEAD` (an amend keeps the author day, not this
+  one), each read in the commit's own time zone. The diff uses fixed prefixes and no external differ, so a user's
+  `diff.noprefix` or `diff.mnemonicPrefix` changes nothing. A due date ("by 2027-01-09", "(until 2027-01-01)", "at
   most 2027-03-31") is not read. A full run (no flag) has no diff and checks nothing; a `--base` that cannot be
   diffed fails.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`

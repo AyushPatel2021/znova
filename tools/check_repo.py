@@ -5348,14 +5348,16 @@ def test_stdout_self_test() -> None:
     assert "check_test_stdout(files, cwd)" in inspect.getsource(run), "run() must call check_test_stdout"
 
 
-
 # A note dated tomorrow: an agent wrote "As built (lead under autopilot, 2026-12-27" on 2026-12-26, in two pull
 # requests in a row (#774, #781). An added line of a tracked document (a `.md` file at the top or under docs/,
 # not docs/generated/) dates a note at most on the day it is committed. A note's date is the first thing in its
-# parentheses, or follows `owner` or `lead` and a comma there: "(owner, 2026-12-15)", "(2026-12-24, #561".
-# --staged reads today's local day; --base the latest author day of base..HEAD, each in the commit's own time
-# zone. A due date ("by 2027-01-09", "(until 2027-01-01)", "at most 2027-03-31") is no note's date and is not read.
+# parentheses, or follows `owner` or `lead` and a comma there: "(owner, 2026-12-15)", "(2026-12-24, #561", also
+# when the line wraps right after the opening ("(lead under autopilot," and the date first on the next line).
+# --staged reads today's local day; --base the latest committer day of base..HEAD (an amend or a rebase keeps the
+# author day but not this one), each in the commit's own time zone. A due date ("by 2027-01-09", "(until 2027-01-01)", "at most 2027-03-31") is no note's date and is not read.
 NOTE_DATE = re.compile(r"\((?:(?:owner|lead)\b[^(),\n]{0,40}, )?(\d{4}-\d{2}-\d{2})\b")
+# The opening of a note at the end of a line, so the next line's first date is its date.
+NOTE_OPEN = re.compile(r"\((?:(?:owner|lead)\b[^(),\n]{0,40},)?\s*$")
 
 
 def note_doc(path: str) -> bool:
@@ -5379,14 +5381,24 @@ def future_note_dates(added: list[tuple[str, str]], day: datetime.date) -> list[
 
 
 def added_doc_lines(diff: str) -> list[tuple[str, str]]:
-    """The added lines of the tracked documents in a `git diff -U0` output, as (file, line)."""
-    added, at = [], None
+    """The added lines of the tracked documents in a `git diff -U1` output, as (file, line). A line that follows a
+    note's opening at the end of the line before it (context or added) comes with that opening in front."""
+    added, at, before = [], None, None
     for line in diff.split("\n"):
         if line.startswith("+++ "):
             path = line[4:]
-            at = path[2:] if path.startswith("b/") and note_doc(path[2:]) else None
-        elif at and line.startswith("+"):
-            added.append((at, line[1:]))
+            at, before = (path[2:] if path.startswith("b/") and note_doc(path[2:]) else None), None
+        elif line.startswith(("@@", "diff ", "--- ")):
+            before = None
+        elif at and line.startswith(("+", " ")):
+            opening = NOTE_OPEN.search(before) if before is not None else None
+            if line.startswith("+"):
+                if opening:
+                    head = opening.group(0).rstrip()
+                    added.append((at, f"{head}{'' if head == '(' else ' '}{line[1:].lstrip()}"))
+                else:
+                    added.append((at, line[1:]))
+            before = line[1:]
     return added
 
 
@@ -5397,11 +5409,14 @@ def check_note_dates(files: list[str], cwd: Path, staged: bool, base: str | None
         return []
     today = today or datetime.date.today()
     try:
-        diff = git("diff", "--cached" if staged else f"{base}...HEAD", "-U0", "--no-renames", "--no-color", cwd=cwd)
-        days = [] if staged else git("log", "--format=%ad", "--date=format:%Y-%m-%d", f"{base}..HEAD",
+        # Fixed prefixes and no external differ: `diff.noprefix` or `diff.mnemonicPrefix` would hide every file.
+        diff = git("diff", "--cached" if staged else f"{base}...HEAD", "-U1", "--no-renames", "--no-color",
+                   "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", cwd=cwd)
+        days = [] if staged else git("log", "--format=%cd", "--date=format:%Y-%m-%d", f"{base}..HEAD",
                                      cwd=cwd).split()
     except subprocess.CalledProcessError:
-        return [f"--base {base}: cannot diff it with HEAD, so the note dates cannot be checked"]
+        what = "the index" if staged else f"--base {base}"
+        return [f"{what}: cannot diff it, so the note dates cannot be checked"]
     day = max((datetime.date.fromisoformat(d) for d in days), default=today)
     return future_note_dates(added_doc_lines(diff), day)
 
@@ -5413,7 +5428,7 @@ def note_dates_self_test() -> None:
     passed = ["(lead under autopilot, 2026-12-26, a choice", "(owner, 2026-12-15)", "due by 2027-01-09",
               "(until 2027-01-01)", "(until Vue 3.6.0 is released, at most 2027-03-31)",
               '(decisions 10, "Vue 3.6": ends 2027-03-31)', "| 2026-12-27 | a table cell |", "(2026-13-45)",
-              "(owner, 2026-12-26, Q4)"]
+              "(owner, 2026-12-26, Q4)", "(lead under autopilot, 2026-12-26 and 2027-01-09 due)"]
     for line in flagged:
         assert len(future_note_dates([("docs/a.md", line)], day)) == 1, line
     for line in passed:
@@ -5422,16 +5437,25 @@ def note_dates_self_test() -> None:
             "+++ b/docs/generated/code-map.md\n+(2026-12-27)\n+++ b/crates/a/x.rs\n+(2026-12-27)\n"
             "+++ /dev/null\n+(2026-12-27)\n+++ b/CLAUDE.md\n+(lead, 2026-12-27)\n+++ b/a/README.md\n+(2026-12-27)\n")
     assert added_doc_lines(diff) == [("docs/decisions.md", "(owner, 2026-12-27)"), ("CLAUDE.md", "(lead, 2026-12-27)")]
+    # A wrapped note: the opening on the line before (context or added), the date first on the added line.
+    wrapped = ("+++ b/docs/a.md\n@@ -1,2 +1,3 @@\n As built (lead under autopilot,\n+  2026-12-27, a choice\n"
+               "+text (\n+2026-12-27, #561\n-(lead,\n+  2026-12-27 is not after a removed line\n"
+               "@@ -9 +9 @@\n+2026-12-27 after a new hunk\n")
+    lines = added_doc_lines(wrapped)
+    assert lines[:2] == [("docs/a.md", "(lead under autopilot, 2026-12-27, a choice"), ("docs/a.md", "text (")], lines
+    assert [len(future_note_dates([line], day)) for line in lines] == [1, 0, 1, 0, 0], lines
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         git("init", "-q", cwd=root)
         (root / "docs").mkdir()
 
-        def commit(text: str, when: str) -> None:
+        def commit(text: str, when: str, authored: str | None = None) -> None:
             (root / "docs/a.md").write_text(text)
             git("add", "docs/a.md", cwd=root)
-            git("-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q",
-                "--date", when, "-m", "c", cwd=root)
+            dates = {"GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": authored or when}
+            subprocess.run(["git", "-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                            "commit", "-q", "-m", "c"], cwd=root, check=True, capture_output=True,
+                           env={**os.environ, **dates})
 
         commit("start\n", "2026-12-20T10:00:00+05:30")
         git("branch", "base", cwd=root)
@@ -5448,6 +5472,16 @@ def note_dates_self_test() -> None:
         commit("start\n(lead, 2026-12-27)\nmore\n", "2026-12-27T00:30:00+05:30")
         assert check_note_dates([], root, False, "base", today=day) == []
         assert "cannot diff it" in check_note_dates([], root, False, "nowhere", today=day)[0]
+        # An amend keeps the author day: the committer day decides.
+        commit("start\n(lead, 2026-12-28)\n", "2026-12-28T09:00:00+05:30", authored="2026-12-20T10:00:00+05:30")
+        assert check_note_dates([], root, False, "base", today=day) == []
+        # A user's diff settings change nothing.
+        git("config", "diff.noprefix", "true", cwd=root)
+        commit("start\n(lead, 2026-12-29)\n", "2026-12-28T09:00:00+05:30")
+        assert len(check_note_dates([], root, False, "base", today=day)) == 1
+        git("config", "diff.noprefix", "false", cwd=root)
+        git("config", "diff.mnemonicPrefix", "true", cwd=root)
+        assert len(check_note_dates([], root, False, "base", today=day)) == 1
     import inspect
 
     assert "check_note_dates(files, cwd, staged, base)" in inspect.getsource(run), "run() must call check_note_dates"
