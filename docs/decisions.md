@@ -7984,6 +7984,15 @@ and `/view_patches/<i>/ops/<j>`.
   blank line near a view's top moves every node's `line`, so the manifest changes and the module raises its version
   for an edit that shows nothing), measured on the examples and handed to C1 (#260), which owns the manifest's size
   and churn.
+- Rule 20 as measured by PR 3 on the examples (`views.test.ts` pins their trees): 15 template nodes over the four
+  sales views take 851 bytes as compact JSON (the manifests the release state document holds, before any storage
+  overhead), 57 bytes per node, and 1,868 bytes in
+  the committed `dist/manifest.json` (two-space indent), 125 per node. The state document grows by those 851 bytes
+  for sales and 285 for sales_invoicing's patch of 2 ops; the committed manifests grow by 2,324 bytes (sales, 12.9%),
+  646 (sales_invoicing, 64.8%: a small bridge) and 296 (the upgrade fixture's `/2`, 5.5%). Line churn: a blank
+  line under `<template>` of `order_form.vue` moves all 6 nodes' `line`, and the same in the patch moves its 4 (the
+  root, 2 ops, 1 content node), so an edit that shows nothing changes the manifest and raises the version. Handed to
+  C1 (#260) as measured; nothing here needs a change before it.
 
 **10. Traces.** The base view, `sales:order_form` of `sales`: `<form-view model="sales:order" name="order_form">`
 holding `<group id="main">` with `<field name="customer" />` and `<field name="quoted_on" />`, then `<tabs>` with `<tab
@@ -8053,6 +8062,25 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    code and line; each bound at its edge; each refused element, attribute, modifier and URL form beside accepted
    ones; text and interpolations kept; the tree equal to the template compiled alone; sorted output, and a module
    without templates or patches byte-identical; `--frozen` over the examples.
+   As built (lead under autopilot, 2026-12-27, each choice where part 5 left a gap, so the build and `zn check` read
+   alike):
+   - `key` is a global attribute, static or bound; an explicit `id` is static only (`:id` is `ZN-E533`), since a
+     patch target must be known at build.
+   - A `<template>` element needs `v-if`, `v-else-if`, `v-else`, `v-for` or `v-slot`, so a bare one is no wrapper
+     a patch could not see through. `v-else` and `v-once` take no value; every other directive but `v-on` and
+     `v-slot` needs a non-blank expression.
+   - An interpolation's expression is bounded by `MAX_VIEW_ATTR_BYTES`, as an attribute's value. A static URL is
+     checked on components too, since a component may render it as a link.
+   - A `set` key is written in its normal (kebab-case) form, so one key has one spelling across modules.
+   - The rule 3 forms stay `ZN-E519` and run before the policy (part 8), so a binding of `innerHTML` written as
+     `:inner-h-t-m-l.camel` is `ZN-E519` at build; `views.json` keeps the camel modifier case on `:label.camel`.
+   - Vue's own judgement of a built-in (its core components) refuses beside `refused_tags`, so a built-in Vue adds
+     later is refused before the list names it.
+   - A text node's line is where its white space starts, as Vue's location gives it; `views.json` keeps mixed text
+     on one line, so both sides agree whatever a runner decides for text after a line break.
+   - A name grammar refuses a name over `MAX_VIEW_ATTR_BYTES` before its pattern runs, as zn-engine's
+     `MAX_MATCH_BYTES` (`grammars.json` holds a 4,097-byte name). The policy is read once from `view-policy.json`
+     (`view-policy.ts`); `refused_attributes` is compared without case.
 
 Frontend phase, with the design that settles "Compiled client per module set": JSON patch files
 (`views/<name>.patch.json`, which 4 "Views" also accepts); the script and style join (a reader, then a writer); the
