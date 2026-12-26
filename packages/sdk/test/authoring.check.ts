@@ -45,6 +45,8 @@ export const Order = model("test:order", {
       message: "A confirmed order has lines",
     },
     services_only: { where: (o) => o.lines.any((l) => l.kind.is("service")), message: "Services only" },
+    own: { caller: (o, me) => o.owner.isEmpty().or(o.owner.is(me.user)), message: "Your own orders only", field: "owner" },
+    made_by_me: { caller: (o, me) => o.created_by.is(me.user).and(o.state.isNot("draft")), message: "Made by you" },
   },
   actions: {
     confirm: {
@@ -61,6 +63,32 @@ export const Order = model("test:order", {
   access: {
     can: { user: ["read", "update"], manager: "all" },
     rules: { own: { roles: ["user"], where: (o, me) => o.owner.is(me.user).and(o.state.isNot("draft")) } },
+  },
+});
+
+export const WrongCaller = model("test:wrong_caller", {
+  label: "Wrong caller",
+  help: "Caller checks the types refuse",
+  fields: {
+    owner: f.ref("test:person", "Owner").help("Who owns it"),
+    lines: f.children("test:line", "Lines").help("What is sold").inverse("order"),
+    total: f.decimal("Total", 16, 2).help("Total").computed(),
+    line: f.ref("test:line", "Line").help("The main line"),
+    code: f.string("Code").help("Set once").pii(false).readonly(),
+  },
+  computes: { total: { uses: (o) => [o.owner], get: () => "0" } },
+  checks: {
+    fine: { caller: (o, me) => o.owner.is(me.user), message: "x", field: "owner" },
+    // @ts-expect-error: never a computed field
+    computed: { caller: (o, me) => o.total.gt(0).or(o.owner.is(me.user)), message: "x" },
+    // @ts-expect-error: the field a failure points at is a field of the model
+    pointed: { caller: (o, me) => o.owner.is(me.user), message: "x", field: "nope" },
+    // @ts-expect-error: the field a failure points at is editable, never readonly
+    fixed: { caller: (o, me) => o.owner.is(me.user).or(o.code.is("A")), message: "x", field: "code" },
+    // @ts-expect-error: no path past the written row: a ref is its id
+    through: { caller: (o, me) => o.line.kind.is("good").or(o.owner.is(me.user)), message: "x" },
+    // @ts-expect-error: no children or ref_many field
+    lines: { caller: (o, me) => o.lines.isEmpty().or(o.owner.is(me.user)), message: "x" },
   },
 });
 

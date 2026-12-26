@@ -164,7 +164,7 @@ impl Default for PageLock {
 }
 
 /// `text` as a whole number: decimal digits only, white space around ignored.
-fn number(text: &str) -> Option<u64> {
+pub(crate) fn number(text: &str) -> Option<u64> {
     let digits = text.trim();
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -173,7 +173,7 @@ fn number(text: &str) -> Option<u64> {
 }
 
 /// What a refusal quotes of a refused setting: at most its first 32 characters.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     text.chars().take(32).collect()
 }
 

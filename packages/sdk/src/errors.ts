@@ -118,6 +118,14 @@ export const CODES = {
   viewId: "ZN-E533",
   /** A view patch file is malformed (decisions 4.4 part 6): its root, blocks, ops, op attributes, target grammar, place and index, counts, set keys, wrap content. */
   viewPatch: "ZN-E535",
+  /** A caller check reads past the written row: another model, a `ref_many` or `children` field, or a computed field. */
+  callerRead: "ZN-M200",
+  /** A caller check's condition names none of `me.user`, `me.company` and `me.companies`, or names `me.tenant`. */
+  callerContext: "ZN-M201",
+  /** A caller check's `field` is not an editable field of the model its condition names. */
+  callerField: "ZN-M202",
+  /** A condition compares `$ctx companies` with an operator other than `in` or `not_in`, or holds it inside a list. */
+  ctxCompanies: "ZN-M174",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

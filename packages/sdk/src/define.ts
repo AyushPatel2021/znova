@@ -18,7 +18,8 @@
 
 import { chainComputed, chainDef, chainType, type FieldChain, isChain } from "./chain.ts";
 import { type EntryJson, functionName } from "./behaviour.ts";
-import { type ConditionOf, isCondition, recordCondition } from "./condition.ts";
+import { callerConstraint } from "./caller.ts";
+import { type CallerConditionOf, type ConditionOf, isCondition, recordCondition } from "./condition.ts";
 import { CODES, DefinitionError, requireModelId, requireSnake, requireText } from "./errors.ts";
 import type { ComputeOptions, FieldDef } from "./fields.ts";
 import type { FilterJson } from "./filter.ts";
@@ -36,6 +37,8 @@ import type { Created, Draft, FieldsOf, FieldValue, InputOf, Paths, PathRef, Row
 export type ChainFields = { readonly [name: string]: FieldChain };
 
 type Names<F> = keyof F & string;
+/** The fields a write sets: neither computed nor `.readonly()` (a numbered field is refused at authoring). */
+type Editable<F> = { [K in Names<F>]: SpecOf<F[K]>["computed"] extends true ? never : SpecOf<F[K]>["readonly"] extends true ? never : K }[Names<F>];
 type Uses<F> = (record: Paths<F>) => readonly PathRef[];
 
 /** What computes receive besides the record: nothing that depends on who or when (decisions 2.1). */
@@ -62,10 +65,20 @@ export interface CallCtx {
    */
   readonly company: string | null;
   /**
-   * The user's companies; `[]` in a run as a role, which works in every company of its tenant
-   * without listing them (docs/decisions.md "Role runs in every company").
+   * The user's companies, lowest id first; `[]` in a run as a role, which works in every company of its
+   * tenant without listing them (docs/decisions.md "Role runs in every company"). `null` when the user
+   * has more than `ZN_COMPANIES_INLINE`, never a cut list: test membership with a condition on
+   * `me.companies`, or page through them in an action (`ctx.moreCompanies()`). On a page call it holds
+   * that page (docs/decisions.md 3 "No data caps").
    */
-  readonly companies: readonly string[];
+  readonly companies: readonly string[] | null;
+  /** How many companies the user has, exactly; 0 in a run as a role. */
+  readonly companiesCount: number;
+  /**
+   * The token of the next page of companies, or `null` when none follows: `ctx.moreCompanies()` in an action asks
+   * for it. Defaults and checks see `"0"` above the bound too, but cannot use it: they run once.
+   */
+  readonly companiesNext: string | null;
 }
 
 export interface DefaultEntry<F, K extends Names<F>> {
@@ -85,6 +98,17 @@ export type CheckEntry<F> =
   | { readonly unique: readonly Names<F>[]; readonly message: string }
   /** Every record satisfies the condition (same-record fields only; a database check). */
   | { readonly where: ConditionOf<F>; readonly message: string }
+  /**
+   * Every row the caller creates, or updates in a field the condition names, satisfies the condition, judged
+   * under the caller's context (decisions 2.2 "Caller checks"): the written row's own stored fields against
+   * `me.user`, `me.company` or `me.companies`. A failure is refused with `message`.
+   */
+  | {
+      readonly caller: CallerConditionOf<F>;
+      readonly message: string;
+      /** The field a failure points the user at: an editable field the condition names. */
+      readonly field?: Editable<F>;
+    }
   /** Run in the sandbox for each record: `true` passes, `false` fails with `message`, a string fails with it. */
   | {
       readonly uses: Uses<F>;
@@ -140,6 +164,12 @@ export interface ActionCtx<P> extends CallCtx {
   delete(record: { readonly id: bigint } | Created): void;
   /** Tell the caller something once the action has run. */
   message(text: string): void;
+  /**
+   * Run the action again with the next page of the user's companies in `ctx.companies`, once this call
+   * is done (only while `ctx.companiesNext` is not null, else ZN-L620). The writes and messages of every
+   * call join one write set, applied once; an action that never asks runs once.
+   */
+  moreCompanies(): void;
   /** Declare effects to run after commit: `ctx.after.mail(...)`. */
   readonly after: AfterCtx;
 }
@@ -257,7 +287,7 @@ export interface ExtendSections<F extends ChainFields, T extends string> {
   readonly fields?: F;
   readonly computes?: { readonly [K in Computed<F>]: ComputeEntry<FieldsOf<T> & F, K> };
   readonly defaults?: { readonly [K in Names<F>]?: DefaultEntry<F, K> };
-  /** `name: false` switches off a named logic check of the model. */
+  /** `name: false` switches off a named logic or caller check of the model. */
   readonly checks?: { readonly [name: string]: false };
   readonly access?: Omit<AccessSection<FieldsOf<T> & F>, "follow">;
 }
@@ -307,7 +337,7 @@ export function model<const F extends ChainFields>(id: string, input: ModelSecti
   const names = Object.keys(def.fields);
   const entries: EntryJson[] = [];
   const fields = fieldDefs(id, def.fields, def.computes, def.defaults, entries, true);
-  const constraints = checksOf(id, names, def.checks ?? {}, entries);
+  const constraints = checksOf(id, def.fields, def.checks ?? {}, entries);
   const actions = actionsOf(id, names, def.actions ?? {}, entries);
   suggestions(id, names, def.suggest ?? {}, entries);
   const caps = def.capabilities;
@@ -435,21 +465,24 @@ function functionFor(model: string, kind: "compute" | "default" | "check" | "act
 
 // ── checks ──
 
-function checksOf(id: string, names: readonly string[], checks: { readonly [name: string]: unknown }, entries: EntryJson[]): Constraint<Fields>[] {
+function checksOf(id: string, chains: ChainFields, checks: { readonly [name: string]: unknown }, entries: EntryJson[]): Constraint<Fields>[] {
+  const names = Object.keys(chains);
   const out: Constraint<Fields>[] = [];
   for (const [name, raw] of Object.entries(checks)) {
     requireSnake(`check of ${id}`, name);
     // Each option read once: what is checked is what is recorded.
-    const { message, unique: keys, where, test, batch: batchFn, uses: usesLambda, field } = raw as Record<string, unknown>;
+    const { message, unique: keys, where, caller, test, batch: batchFn, uses: usesLambda, field } = raw as Record<string, unknown>;
     requireText(`message of check ${name} of ${id}`, message);
-    const given: Record<string, unknown> = { unique: keys, where, test, batch: batchFn };
+    const given: Record<string, unknown> = { unique: keys, where, caller, test, batch: batchFn };
     const forms = Object.keys(given).filter((key) => given[key] !== undefined);
-    if (forms.length !== 1) throw fail(`check ${name} of ${id} has ${forms.length === 0 ? "no form" : `${forms.join(" and ")}`}`, "give exactly one of unique, where, test or batch");
+    if (forms.length !== 1) throw fail(`check ${name} of ${id} has ${forms.length === 0 ? "no form" : `${forms.join(" and ")}`}`, "give exactly one of unique, where, caller, test or batch");
     if (keys !== undefined) {
       out.push(unique<Fields>(name, keys as readonly string[], message));
     } else if (where !== undefined) {
       const filter = recordCondition(`check ${name} of ${id}`, where, names);
       out.push(check<Fields>(name, { ast: filter }, message));
+    } else if (caller !== undefined) {
+      out.push({ json: callerConstraint(id, name, caller, message, field, chains) });
     } else {
       const batch = batchFn !== undefined;
       if (typeof (batch ? batchFn : test) !== "function") throw fail(`check ${name} of ${id}: ${batch ? "batch" : "test"} is not a function`);

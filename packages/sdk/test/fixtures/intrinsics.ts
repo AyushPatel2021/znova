@@ -44,7 +44,7 @@ function batch(): Batch {
   };
 }
 
-const PARAMS: Params = { now: 0, today: 0, tz: "UTC", user: "7", company: "1", companies: ["1"] };
+const PARAMS: Params = { now: 0, today: 0, tz: "UTC", user: "7", company: "1", companies: ["1"], companiesCount: 1, companiesNext: null };
 
 interface Draft {
   amount: unknown;

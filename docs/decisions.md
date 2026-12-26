@@ -12,7 +12,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 1. What znova is: the product in short: AI-native both ways (authorable by agents, acting for users).
 - 2. Stack: the layer choices and the logic engine.
   - 2.1 Module logic engine: QuickJS runtime, tiers, call shape, deadlines, frozen realm, runtime cache, formulas, limits.
-  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted).
+  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context).
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
@@ -1077,12 +1077,24 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     numbered 0) on the same path as a missing target, rather than `INSERT ... SELECT ... WHERE NOT EXISTS`, which
     would insert fewer rows and need its own answer; it works in all three insert forms (plain, computed, numbered
     `MERGE`). Success
-    paths send what they sent (`roundtrips.rs` unchanged).
-  - *Left for part 3:* the install wait (`ZN-M096`, reserved) lands with the job that starts deletes. Part 3
+    paths send what they sent (`roundtrips.rs` unchanged). The form relies on no row ever having id 0: no insert
+    may supply `id` (`ZN-S305`, zn-sql's renderer) and every identity sequence starts at 1 (section 3 "Cells and
+    id ranges"); a `CHECK (id > 0)` comes with the first path that supplies ids (#754).
+  - *A shipped reference to a record being deleted* (review of #730). A shipped load reads such a record as gone
+    (above), but a reference to it is not a reference to a deleted record: the job may still be refused. So a
+    created record's reference to it is left empty, a changed one is not written, and either way that field's
+    shipment stays unrecorded (`Loaded::waiting`, as a record's own change already did); a required one leaves
+    the record uncreated. A tenant with shipments waiting is not recorded as up to date, so the next run moves
+    it again and decides them once the job ends: the real target when it was refused, the reference's own rule
+    (an optional one emptied, a required one kept) once it is gone. Each such reference costs one read, once
+    per record and load, only when its target reads as gone.
+  - *Left for part 3:* the install wait (`ZN-M096`) landed in part 3a (section 5 "The install waits for delete
+    jobs"). Part 3
     starts no job until two more paths check computed references: the install executor's recompute pages and a
     shipped load's own recomputes write computed references without `Effects::frozen_refs` today (harmless while
-    no job can exist). The job's `cursor` gets an octet bound when part 3 defines its shape. Part 3 also closes
-    the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached during a walk", #741): such a walk is read without
+    no job can exist), and nor do the static defaults a shipped load's `prepare` fills in. The job's `cursor` gets
+    an octet bound when part 3 defines its shape. Part 3c (the request switch, which sends such a walk to a
+    job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached during a walk", #741): such a walk is read without
     its lock, so a row another transaction attaches below it after the walk can go with the cascade unnoted
     until the delete runs as a job; so does a redo walk grown past the cap by the rows attached during the
     walk before it, which settles unchecked.
@@ -1111,7 +1123,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     (`ZN_LOGIC_DEADLINE_MS`) and the request's. When the request's came first (`ZN_REQUEST_TIMEOUT_MS` at most the
     logic deadline), the cut leaves no room, no smaller page could finish, and the request answers as before.
     When the logic deadline came first (the request timeout goes up to 600 s), a smaller page may finish, so it
-    halves: answering at once would refuse a page that fits at half its size, a data cap (review of #760).
+    halves: answering at once would refuse a page that fits at half its size, a data cap (review of #760). If the
+    request's deadline runs out between the decision to halve and the retried call, that call is refused at once
+    (`ZN-L611`) and the request still answers `503 ZN-H423`.
   - *Only before the write.* A fault halves only before the page's `UPDATE` (`PageFault::Unwritten`): in the
     load, the call or the read of the current values, and anywhere in a constraint page, which writes nothing. A
     fault in the `UPDATE` or after it (the read behind a short write that tells a frozen reference,
@@ -1155,6 +1169,94 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   - Not chosen: a page by bytes (the loader already stops at the input limit; halving covers it), or starting a
     job for every large settle (a plain update has no continuation; a delete's continuation is the cascade job
     of "Deletes too big for one request" above, #742's second half).
+- **Caller checks** (lead, 2026-12-26, #783; a contract, built in its own pull requests). A logic constraint
+  has no `$ctx` and a `{ where }` check reads only the record's own fields, so neither can say "this company is
+  one of the caller's companies" and give a message. A record rule can, but as access (`403`, no message, and an
+  old row it no longer matches cannot be updated). A caller check is a model constraint whose condition may name
+  `$ctx` and which the write path judges under the caller's context.
+  - *Shape.* In the manifest `{ "kind": "caller", "name", "filter", "message", "field"? }`
+    (`Constraint::Caller { name, filter, message, field }`). `filter` is the condition language of rules.
+    Its depends are the paths the filter reads: derived, never stored. In the SDK a `model()` check
+    `{ caller: (o, me) => o.company.isEmpty().or(o.company.in(me.companies)), message, field? }`; `defineModel`
+    gets no builder. The filter reads fields of the written row only (no other model, no `ref_many` or
+    `children`, no computed field; `ZN-E540`). It must name a `$ctx` key: `user`, `company` or `companies`
+    (`tenant` is implicit in every statement and never a key). One that names none is refused (`ZN-E541`,
+    lead, 2026-12-26), a filter of `today()` alone included: access belongs in a rule, and a message without
+    `$ctx` in a logic check. A filter that names `$ctx tenant` anywhere, inside a list or beside a branch that
+    names the caller, is refused the same way (`ZN-E541`, lead, 2026-12-27). `field` is a declared field of the
+    model that the condition names and that is editable: not a system column, not readonly, not computed and not
+    numbered by a sequence (`ZN-E542`, lead, 2026-12-27); `$ctx user` or `$ctx company` on a
+    model a schedule's role writes is a warning, since such a write is refused unless another branch of the
+    filter passes (`ZN-E543`). The SDK refuses the first three at authoring (`ZN-M200` to `ZN-M202`).
+  - *An extending module* (lead, 2026-12-26) switches a caller check off with `checks: { name: false }`, as it
+    can a logic check. `registry/disable.rs` changes with the engine pull request, and its text must not call a
+    caller check a database constraint.
+  - *When it runs.* On every created row. On an update or a write-set op, only for rows whose op sets a field
+    the condition names: the verdict depends on who writes, and judging untouched fields again would stop a
+    colleague with fewer companies from editing a note. A field is set when the op names it, even with the value
+    it already holds, so no old value is read (lead, 2026-12-26). System columns count when the write path sets
+    them: `created_by` and `created_at` on a create, `updated_by` and `updated_at` on every update, so a check
+    naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
+    child. Shipped data, demo data, generators and the install's recomputes have no caller, so caller checks
+    never run there. Every channel with a caller (UI, API, import, AI proposals, actions, jobs) runs them
+    through the one write path (rule 9).
+  - *Meaning* (lead, 2026-12-26). The filter is compiled by the rules' `Compiler::filter` with allowing
+    polarity, and a row fails when the result `IS NOT TRUE`. So `isNot`, `notIn` and `not` are true on an empty
+    field and pass; `is`, `in` and the ordered comparisons fail on an empty field, and a check that lets one
+    through says so (`isEmpty().or(...)`). `spec/vectors/checks.json` carries these cases.
+  - *Callers without a user* (lead, 2026-12-26). A run as a role compiles the context with the rules' role-run
+    polarity (2.3 "Role runs"): `$ctx companies` folds to any company, and a `$ctx user` or `$ctx company`
+    condition is refused unless another branch of the filter passes (`owner.isEmpty().or(owner.is(me.user))`
+    passes on an empty owner). For a portal caller (7.23) `user` and `company` are none and `companies` is
+    empty, and the filter is judged by the null-user rule, as for a role run: `in me.companies` fails,
+    `isEmpty().or(...)` passes on an empty field.
+  - *Answer* (lead, 2026-12-26). A failure rolls the write back with `422 ZN-H950`, naming the check, its
+    `message`, its `field` and the position or label of the op in the write set. It never carries a record id,
+    so no readability read is needed. When several caller checks fail, it names the one at the lowest op
+    position, then the first in the model's constraint order. A scope refusal is reported first: `ZN-H403`, and `ZN-H444` with its
+    follow-up read, stay as they are; only then `ZN-H950`.
+  - *Statement* (rule 17; lead, 2026-12-26). A read, never a raising guard (the guard stays for attach only).
+    Each `check_scopes` call that writes rows a caller check judges sends one `SELECT` more, which returns for
+    each (model, constraint) the op position of the first written row for which `(<condition>) IS NOT TRUE`
+    (`LIMIT 1` per check). It is pipelined in the same round trip as the scope aggregate and runs before any
+    delete of that call: one statement more per such call, no round trip more, and none otherwise. Nothing
+    raises, so the transaction is not aborted and the scope refusal can still be told first. `$ctx companies`
+    binds one array up to `ZN_COMPANIES_INLINE` and is the membership `EXISTS` on the user companies link above
+    it (7.1), so no larger list reaches the statement (rule 18). Only existing indexes are used: the rows by
+    their key `(tenant_id, id)`, the `EXISTS` by the link's `(tenant_id, source, target)`. The statement is
+    tenant filtered under FORCE RLS. Composing it into the scope aggregate was refused: a failure would not say
+    which check it was, and would merge a `403` with a `422`.
+  - *Defaults need no membership test.* A default has no input but the logic params, and `company` there is
+    always one of the user's companies (or null in a role run). A caller check on the same field judges
+    whatever value lands on create, from the request, a default or a compute. A membership branch in a default
+    would need the whole list, or a read before the call.
+  - *Why this form.* Not `ref(..., { mine: true })`: a fixed flag for companies only, where the condition
+    language also says "the owner is me" and "the current company". Not a host function in logic: logic is pure,
+    `host.read` is a stub, and a host call per row breaks rule 17.
+  - *Migration.* The planner renders nothing for a caller check (metadata, risk R0, no migration). One added by
+    an upgrade judges no existing row; it holds from the next write that runs it.
+  - *Toolkit* (section 12). Applies: SQL transactions (the verdict is in SQL inside the write's transaction),
+    database index (two key probes), monitoring (the meter counts the statement, `ZN-H950` in the error
+    counter), rate limiting and fair share (it rides the write's lane). Does not apply: caching (one compile,
+    bounded by the registry), queues, pub/sub, read replicas, sharding (one statement in the request's
+    transaction), idempotency keys (a refused write writes nothing).
+  - *Pull requests:* this contract; then the engine (the constraint, `zn check`, compile, vectors; the manifest
+    schema and reader) and the SDK side by side; then the server (the statement, `ZN-H950`, the job run log, tests
+    at 5,001 companies and the budgets in `roundtrips.rs`).
+  - *As built, the SDK half* (2026-12-27, #783). `packages/sdk/src/caller.ts` records the `caller` lambda with the
+    rules' recorder (`condition.ts`) and returns the constraint, keys in the contract's order; `model()`'s checks
+    take it as a fifth form beside `unique`, `where`, `test` and `batch` (exactly one per check). Its lambda is
+    typed `CallerConditionOf<F>`: the record holds the model's own stored fields and system columns, a `ref` is
+    its id with no path through it, and `ref_many`, `children` and computed fields are absent, so the editor
+    refuses what `ZN-M200` refuses. `ZN-M201` counts only the keys `user`, `company` and `companies`, and refuses
+    `me.tenant` wherever it stands; `ZN-M202` refuses a `field` that is not a declared, editable field the
+    condition names (`chainLock` in `chain.ts` says why a field is not editable), and the type of `field` already
+    leaves out computed and readonly fields.
+    An extension's `checks: { name: false }` needed no change (the SDK cannot see the target's checks; the engine
+    resolves the name). The manifest schema's `caller` branch comes with the engine pull request, so until it
+    lands a module declaring a caller check builds no manifest; no example or module declares one yet, and the
+    end-to-end build test (a module with a caller check through zn-build) lands with that pull request: the
+    engine PR adds a test of the `disabled.ts` caller case and a template test that flips from the schema refusal.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -1256,7 +1358,39 @@ only wake a worker sooner.
   below the poll it is one poll, the skip without back-off). Reason: one poll each was still a visit
   per poll per tenant for the whole grace (the review of 2026-12-26 measured 100 such tenants at
   3,340 empty leases in 52 s, 64 a second, 4 statements each, and no job ran); with the back-off such
-  a tenant costs about one lease a minute after its first six. The skip ends early, and the back-off
+  a tenant costs about one lease a minute after its first six. *To the burial* (2026-12-26, #776): when
+  every due job a barren visit saw is of a kind outside the worker's own (no due job of a kind it knows,
+  no lease run out), the skip keeps doubling past `ZN_JOBS_BARREN_MAX_MS` up to the first burial of one
+  of them, the earliest such ready job's `run_at` plus the grace (`zn_jobs::serve::skip_cap`). The lease
+  answers that time in its last column (`zn_sql::queue::Leases::bury_in`, still one statement, 4 per
+  visit): only when it took nothing, `dk` walks the tenant's distinct ready kinds with the oldest
+  `run_at` of each, one descent of `zn_job__kind_ready__ix` per kind, at most the known kinds plus
+  `zn_sql::queue::KIND_WALK` of them, as the burial's walk above (NULL past it, and NULL when a due one is
+  of a known kind or the running walk found a lease run out).
+  Reason: at one lease a minute, 5,000 such tenants still cost 84 leases a second for the whole grace
+  (the review of 2026-12-26d), for example during a rolling deploy that adds a kind. A job this worker
+  runs that comes due for such a tenant shows as more due jobs (or comes with another admission), which
+  ends the skip at once, unless another worker drains the tenant's jobs of a kind it runs (a mixed fleet)
+  in the same while: one out and one in leave the count as it was. So a listing with fewer due jobs than
+  the skip kept, or a walk that lowers that count to 0, cuts a skip past `ZN_JOBS_BARREN_MAX_MS` to end
+  at most that long after it, and holds the tenant's next skip to it (`serve::cut`, `Skip::capped`,
+  review of #790). What remains is exactly one out and one in within one listing interval with no drop
+  seen after it: that job waits up to the burial, at most the grace (`ZN_JOBS_UNHANDLED_GRACE_H`, an hour
+  by default), since the burial is the oldest unrun job's `run_at` plus the grace. At the burial the
+  visit buries the job and the skip ends. Measured with 5,000 such tenants (one due job each), the default settings and the real
+  listing, both releases side by side for 25 minutes: over minutes 13 to 25, 4,615 leases a minute before
+  (77 a second, 18,570 statements a minute) and 769 after (13 a second, 3,627 statements a minute, of
+  them 550 listings), still falling as the skips double (computed: about 2.4 a second once they pass
+  2,048 s, then each tenant's burial). The first nine minutes match: the listing walks 5,000 tenants at
+  its page of 100 in about a minute, so a skip shorter than that lap cuts nothing; once whole pages are
+  skipped the relist (#733 below) lists up to 11 times a poll, one statement each. Tested: `tests/barren.rs`
+  (a tenant three seconds from its burial is visited at most 12 times before it, against 56 with
+  the longest skip as its cap), `serve/tests.rs` (the doubling to the burial, the start over on more due jobs and on
+  another admission, the minute's cap again without a burial time, a skip to the burial cut by fewer due jobs
+  listed and by a walk to 0, then a net-zero enqueue ending within the minute and the next skip held to it) and zn-sql `tests/queue_plans.rs`
+  (the time against 100,000 unrun jobs of three kinds in under 100 buffers, and NULL when the lease took a
+  job, a due job is of a known kind, a lease ran out, the walk reached its bound, or no grace). The skip
+  ends early, and the back-off
   starts over, when the tenant is listed with more due jobs than the fewest seen since its barren visit
   (a job enqueued for it or come due since, from any process: the listing's count is the one signal
   every worker shares, and no wake names a tenant; the fewest, so jobs another worker leased meanwhile
@@ -1309,7 +1443,10 @@ only wake a worker sooner.
   already went round is caught by the next one: at most one listing past a full wrap), and the budget
   has room: `ZN_JOBS_RELIST_MAX` extra listings (10 by default, 0 to
   1,000, 0 turns it off) per poll, refilled once a poll has passed since the last refill whatever woke
-  the loop, so job ends and wakes never multiply it. An error or a timeout ends the relisting until
+  the loop, so job ends and wakes never multiply it, and only on a chain's first decision after the
+  loop's wait (#772): a chain whose listings each take a poll or longer never crosses a refill, so one
+  chain is at most `ZN_JOBS_RELIST_MAX` extra listings and one wrap, and the loop waits before the
+  next (the rate bound alone would have held, but a chain could then run on past it in one burst). An error or a timeout ends the relisting until
   the next wake or poll. The series starts over after a page with a visit, not only at the refill
   (built so; the design reset it at the refill alone): a fresh worker's marker is the first tenant,
   which any walk past the last tenant passes, so a walk that visited round the end once would turn
@@ -1323,12 +1460,13 @@ only wake a worker sooner.
   with one ready job each, vacuumed): 11 listings at page 100, walking from the start, took 11.5 ms of
   statement time (`EXPLAIN (ANALYZE, BUFFERS)`, about 1.1 ms and 408 buffer hits each) once warm and
   24.7 ms on the first pass, 37 ms through `Db::due_tenants` with the round trips; under 5 % of the
-  default poll (50 ms), so 10 stays the default, a skipped tenant still sends nothing, and nothing grows with tenants per new job
+  default 1 s poll (50 ms), so 10 stays the default, a skipped tenant still sends nothing, and nothing grows with tenants per new job
   beyond that bound. Reported: `zn_jobs_relists_total`, `zn_jobs_relist_capped_total` (the budget ran
   out while a page was still full and under one wrap: the cap is low for the tenants skipped),
   `zn_jobs_barren_tenants` (the skips kept, set after each listing and visit) and
   `zn_jobs_barren_backed_off` (skips not yet ended, counted in the walk that drops ended ones, at most
-  once a poll); no tenant label. The cause of most such tenants (a suspended tenant's leftover jobs
+  once a poll, and set with `zn_jobs_barren_tenants` from the same map, never above it: #772); no tenant
+  label. The cause of most such tenants (a suspended tenant's leftover jobs
   stay ready for good) is a separate item; the relist bounds the delay. Tested: `serve/tests.rs` (the
   decision: all skips, full, the wrap from a `None` and a `Some` start, inside one listing and with a
   `None` answer, one half still walking, the refill once a poll, the cap at 0, 1 and 10, a page with
@@ -3080,7 +3218,8 @@ only wake a worker sooner.
   log); 2^40 ids per table per cell is 1.1e12, and 8,192 cells stay under 2^53, the safe-integer bound
   the sandbox and JSON rely on. The last cell's range ends at 2^53 - 1, not 2^53 (2026-12-25, 4.3 part 7): 2^53
   is not a safe integer (JavaScript reads 2^53 + 1 as the same number), and a client address takes only a positive
-  safe integer as an id. Tenant ids come from the cell's own ranged sequence until a global
+  safe integer as an id. Cell 0's range keeps starting at 1: no row has id 0, which the cascade's being-deleted
+  guard relies on (2.2). Tenant ids come from the cell's own ranged sequence until a global
   placement store assigns them. This replaces "an id range per future shard".
 - Tenancy: shared tables (pool) by default, a dedicated database (silo) for large tenants. Every pool
   database carries the schema of every module, so installing a module for a tenant is data only.
@@ -3412,6 +3551,58 @@ only wake a worker sooner.
     caller's roles and every module's `extend()`, which only the OpenAPI document generated per caller
     knows (section 7.1 "The OpenAPI document"), so they come from there, not from these types.
     A subpath, not the authoring index: logic never imports it, and `@znova/client` will build on it.
+  - Logic params: the user's companies (2026-12-26, #325; lead under autopilot). A call carried the whole list
+    (about 1 MB at 100,000 companies). Now `params.companies` (the SDK's `Params` and `CallCtx`) is the list,
+    lowest id first, when the user has at most `ZN_COMPANIES_INLINE` (1,000; 0 to 100,000, the setting of 7.1,
+    no new one), and `null` above it, never a cut list; `companiesCount` is the exact count and `companiesNext`
+    an opaque token of the next page (`null` when the list is whole or on its last page, `"0"` on the first
+    call above the bound). A run as a role keeps `[]`, 0 and `null`. Logic is pure and `host.read` is a stub, so
+    the page is a call the host makes again, not a read from inside one:
+    - Opt-in, the safety rule: an action asks for the next page by returning `companiesNext` unchanged in its
+      write set (`ctx.moreCompanies()` in the SDK), and is called again with the same batch and args, `companies`
+      holding the page: up to max(`ZN_COMPANIES_INLINE`, 1) ids above the token (keyset on id, so at 0, where the
+      list is always `null`, a page still holds one id and paging reaches the end) and `companiesNext` that page's
+      last id or `null` (a count that is a multiple of the page size ends on a full page, never an empty one).
+      Defaults and checks see `null`, the count and `"0"`, and cannot use the token. A call that does not echo it
+      ends the paging, so a module that ignores the companies runs
+      once and never writes twice. Any other value, an echo from anything but an action, or an echo while
+      `companiesNext` is `null` is `ZN-L620` (`logic.companies_page`; the SDK raises it in `moreCompanies()`).
+    - One write set: each call's write set is validated alone, as today (`zn_runtime::call::write_set`: its
+      labels resolve within that call, so a reference to a record another call created fails as
+      `logic.contract`), then its `tmp` labels are renamed apart per call (every call numbers from `new1`), and the
+      ops and messages of every call join in call order, applied once in the action's transaction; two calls that
+      update the same record apply in call order, the last value winning, as two updates of one write set do.
+      One call's result is bounded by `Limits::output_bytes` (32 MiB, `logic.contract` past it); there was no
+      bound on several calls joined, so the joined set gets one: `ZN_LOGIC_WRITE_SET_BYTES` (32 MiB by default,
+      today's worst case for one action; 1 MiB to 256 MiB), the sum of each call's counted output, past it
+      `ZN-L621` (`logic.write_set_bytes`) and nothing written. A protection limit, never a data cap (rule 18): an
+      action that writes that much is split, by `records` or into a job.
+    - Snapshot: every page of one action reads the same sorted list, the principal's, taken when the action
+      starts, so a membership change between pages never skips or repeats an id. The rules keep reading the
+      links as they are now (the membership `EXISTS` of 7.1).
+    - Deadline and budget (rule 17): all pages run inside the action's one deadline and its fair share of
+      sandbox time; past it the action fails with the existing timeout code (`logic.timeout`, `ZN-H423`) and
+      nothing is written. A page is sliced from the principal's list in memory, so paging sends no statement;
+      the sandbox budget is 1 + ceil(count / max(`ZN_COMPANIES_INLINE`, 1)) calls, a budget that grows with the data and
+      is bounded by the deadline, never by a cap (`roundtrips.rs` states it with the server half). A call
+      carries at most about 20 KB of ids at the default.
+    - AI and confirm (rule 10): a dry run (`ai: confirm`, an AI proposal) runs the whole page loop inside its one
+      rolled-back savepoint and its one deadline, as the calling user, over the principal's own list, so paging
+      never reads a company the user is not in and never widens access.
+    - Defaults and checks cannot page (one call, pure). Membership belongs in a condition on `me.companies`,
+      which the query model has today: `in` / `not_in` `$ctx companies` binds the array up to the bound and
+      compiles to the membership `EXISTS` above it (7.1), one probe of the link table's key `(tenant_id, source,
+      target)`. Rules and filters take it; a `{ where }` check cannot (a database check reads the record's own
+      fields only), so a write-time membership test with a message is a caller check (2.2 "Caller checks",
+      #783, built in its own pull requests), and a default needs none (2.2).
+    - Built in two halves against this contract: the SDK (`logic-types.ts`, `define.ts`, the action glue in
+      `records.ts`, `data-check.ts`, `testing.ts`; tests in `authoring.test.ts` with a host emulated at 5,001
+      companies) and the server (`records/apply.rs` params, the re-call loop, the join, `ZN-L620` and `ZN-L621`
+      with `ZN_LOGIC_WRITE_SET_BYTES`, `zn-install`'s shipped-data params with `companiesCount: 0` and
+      `companiesNext: null`, and `zn_runtime::call::write_set`, whose `no_extra` refuses a `companiesNext` key today
+      as `logic.contract`: it accepts it there, checks it against the params (`ZN-L620`) and strips it before the
+      join). Until the server half lands the server sends the whole list, which the glue reads as its length with
+      no next page, and a host that sends none of the three keys (zn-runtime's own calls) as `[]`, 0 and `null`.
 
 - **Request keys** (`Idempotency-Key`, 2026-12-12; owner answers 2026-12-08 and 2026-12-11 A1, B1;
   design kept in the private research notes). A write repeated with the same key acts once.
@@ -5157,6 +5348,11 @@ measured unless marked as a guess.
   `compile/filter.rs` and `paths.rs`, `physical::SYSTEM_COLUMNS`, `INTEGER_SYSTEM_COLUMNS`), so a
   change on either side fails CI. Reason: the engine sorts on and reads these columns, so an SDK that
   refused them made authors fall back to untyped `modelRef` or skip a valid sort.
+  `$ctx companies` (2026-12-27, #792) is a list of ids, compared with `in` or `not_in` only: the SDK refuses it
+  under another operator or as an item of a list at authoring (`ZN-M174`, in `checkCondition`, so every builder
+  and recorded condition), as the engine's compiler does for `zn check` and every request (`ZN-F207`, or
+  `ZN-F203` / `ZN-F204` for an operator the field never takes: `o.owner.gt(me.companies)` is `ZN-F203`,
+  `o.name.contains(me.companies)` `ZN-F204`).
   Compiled semantics (`zn-engine::compile`): `!=`, `not_in` and `not` are two-valued, so a row
   without a value matches them (`not` renders `(...) IS NOT TRUE`; `not_in` always adds `OR IS NULL`,
   also on required columns, which may hold nulls while a release makes them required); `in []` is false
@@ -5297,7 +5493,7 @@ measured unless marked as a guess.
   still builds `defineModel` + `logic/` for modules not moved yet):
   - One file per model: `model("<module>:<entity>", { label, help, fields, computes, checks, suggest,
     actions })`, fields on top, behaviour below in named sections; `extend("<module>:<entity>", {...})`
-    from other modules (an override receives the original as `base`; a named logic check can be switched off; a database
+    from other modules (an override receives the original as `base`; a named logic or caller check can be switched off; a database
     check goes through the planner with its risk level, section 5).
     No decorators (the build strips types with Node's own stripper and QuickJS runs the bundle; neither
     supports decorators): the sections give the same structure in erasable TypeScript.
@@ -5621,7 +5817,7 @@ measured unless marked as a guess.
       work.
     - `follow` is checked (ZN-E231: a `ref` the model's own module declares, no cycle, at most 4 hops)
       and compiles to an `EXISTS` on the parent with the parent's rules (read for read, update for every
-      write); `extend(..., { checks: { name: false } })` switches off a logic check of the target only
+      write); `extend(..., { checks: { name: false } })` switches off a logic or caller check of the target only
       (ZN-E232), never a database constraint.
     - Not built yet, refused with ZN-M053 until they land: field-level `access.fields`, a new check on
       another module's model, an override of another module's compute (`base`), `ctx.after.job` (needs
@@ -9264,7 +9460,10 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
           round trips, its own release left `Expanded`). With the numbered index unbuilt the run asked to
           contract reuses the 7.17 reads: it sends what the same run not asked to contract sends (30 in 16
           for an idle run of T3, T1 held outside it), one statement more per further held tenant outside
-          (`crates/zn-install/tests/numbered.rs`).
+          (`crates/zn-install/tests/numbered.rs`). Since the review of #768 every run asked to contract also
+          lists its tenants with a live delete job first (section 5 "The install waits for delete jobs"): one
+          statement more in each figure asked to contract (10, 10, 11, 59 in 51 with the 3 of the data half, and
+          31 in 17).
         - *First hold only* (#698, 2026-12-25): a contract that names none of the held tenants (asked for with
           the plan unchanged, or a run's own release with `Options::contract`) only needs to know whether one
           is held, so it reads the holds outside the run one by one until the first unreleased hold of another
@@ -9688,6 +9887,133 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     matters and stays. Well inside the 8 minute budget. With a cache hit (the first
     later pull request, #545's run): the job takes 1 min 28 s, the gate itself 71 s.
 
+- **The install waits for delete jobs (lead, 2026-12-26; deletes too big for one request, part 3a; CLAUDE.md
+  rules 17, 18, 19).** A delete job too big for one request (section 2.2) walks the references into the tables it
+  deletes from as Postgres held them when it started. A foreign key added into such a table while the job runs
+  (a new reference, a new link table's key, an action changed with `replace`) makes rows referenceable that no
+  check of the job guards: a `cascade` key would delete unknown rows in the same statement, a `set null` key empty
+  references without a version bump. And a job checking or deleting records relies on computed values a
+  tenant's data step may change. So the install waits, in both halves (`zn_install::cascade`).
+  - *The schema half.* The trigger is an expand step `AddForeignKey` whose `ref_table` the installed release has,
+    which Postgres does not hold as planned (absent; with `replace`, absent or of another `confdeltype`;
+    `Migrator::fk_action`). A new table pointing at a new table, a drop, and a resumed run whose keys are in place
+    trigger nothing. The tables waited for are the root models whose reach holds a trigger's table (the model
+    itself and every model a chain of `cascade` references from it leads to), from the installed release's
+    registry, plus every installed table no model of it holds (retired but kept). Where: in `apply::schema` after
+    `ZN-M091` and the pending release's contract (which only drops) and before the release is recorded, so a
+    refusal records nothing and a resumed release is checked too. The pre-check lists the tenants
+    (`zn_cascade_tenants`, section 7.1 "Delete jobs listed across tenants"); none: go on without the key. Some:
+    the breaker (below), then the drain: the edge key `zn_sql::cascade::EDGE_LOCK` taken exclusive (session level,
+    try form, polled 50 ms doubling to 1 s, jittered) and held while the listing is polled, so every new start is
+    refused at its first statement (`Tx::edge_guard`, `ZNV01` through `zn_guard`, a try, never a wait; 3b's start
+    sends it) while live jobs go on. Once none is left the key is released (the steps before the first trigger may
+    be long index builds), taken again right before the first trigger step, the listing read once more (its
+    snapshot comes after every start that held the key ended; jobs started meanwhile are drained in phase), and
+    released right after the last trigger step commits; a failed step, a refusal and the connection's end release
+    it too, and a release that finds the key not held is `ZN-M079`. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
+    to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`; per wait point: the drain, each
+    retake of the key before the first trigger step, the contract lock before each contract a run runs,
+    and the data half's one wait for the run, so a run waits at
+    most a few times that, never once per tenant) the key is released and the run
+    refuses with `ZN-M096`: the tenant ids (the first ten, then how many more), the constraint names and whether
+    the phase ran in part.
+  - *The breaker.* The worker never moves a held tenant's jobs, so they could never end. The held tenants among the
+    listed ones (`Db::held_pages`, keep = listed) have their jobs of the tables waited for that deleted nothing yet
+    (`walking`, `fencing`, `checking`) refused with code `ZN-M096` in one conditional statement each
+    (`Tx::refuse_jobs`; the worker's own move is conditional too, so exactly one wins). Listed again: a held tenant
+    still listed has a job past its point of no return (`deleting` or `blocked`), which cannot move while it is
+    held, so the run refuses at once (no point draining for 15 minutes) and names it.
+  - *The data half.* Before a tenant's data step the run holds the tenant's phase key
+    (`hashtextextended('zn_cascade:' || tenant, 0)`) shared, session level, on the migrator's connection (a job
+    entering the phase that relies on computed values takes it exclusive for a moment), then reads its jobs. A
+    tenant with a job in `checking`, `deleting` or `blocked` is passed over (the key released, nothing of it
+    changed) and the walk goes on with the tenants after it (review of #768: waiting in place let one tenant hold
+    back every tenant after it, run after run). The tenants passed over are tried again after the walk's first
+    pass, polled like the drain, in one wait for the whole run (`ZN_INSTALL_CASCADE_WAIT_MS` from the end of the
+    first pass), so N waiting tenants cost one wait, not N; those still waiting at its end are left unmoved, their
+    targets not recorded, so every later run visits them (like a tenant a crash stopped, not held, so they are
+    served), and the run ends with `ZN-M096` naming them, after recording the tenants it moved. **A contract
+    asked for is refused instead** (review of #768, lead FINAL 2026-12-26): with `Options::contract` (`zn
+    migrate --contract`), before the schema half, the run lists its tenants with a live job of an installed table
+    (`zn_cascade_tenants`, one call per slice of 1,000 tables, keep = the run's tenants) and reads each listed
+    one's jobs in `checking`, `deleting` or `blocked` (`cascade::passed_over`); any found refuses the whole run
+    with `ZN-M091` naming them, nothing changed. Reason: the contract runs in the schema half before the walk,
+    and a tenant the walk passes over would not have finished the data steps of the release it closes; a refusal
+    with a code beats quietly changing what `--contract` does. Without `--contract` this first listing is not
+    read. **The contract lock** closes the window between that listing and the contract steps (for the run's own release it
+    spans the expand and every index build; review of #768, lead FINAL): `zn_sql::cascade::CONTRACT_LOCK`, one key
+    for the database. Every move of a job into `checking` sends `Tx::phase_entry` first, in its own transaction:
+    one statement that tries the lock shared and the tenant's phase key exclusive, both for the transaction, and
+    raises `ZNV01` (`ZN-S330`) when either is held, so the move stays put and is tried on a later visit (0 more
+    round trips than the phase key alone; the worker's move comes in 3b). No contract runs while a job lives, on
+    any path (review of #768, lead FINAL): right before every contract (the pending release's, asked for or run
+    first by a new target with or without `--contract`, and the run's own, asked for), the install takes the
+    lock exclusive on its
+    connection (try, polled like the drain up to `ZN_INSTALL_CASCADE_WAIT_MS`, one more wait point), repeats the
+    check under it (the listing and the reads) and refuses with `ZN-M091` naming the release and the tenants when
+    one shows up; else it runs the contract steps and releases the lock on every path (moved, failed, and the
+    connection's end on a panic or drop; a release that finds it not held is `ZN-M079`). Past the wait while a
+    move holds it shared: `ZN-M091` naming the release and no tenant. A refused own release is left `Expanded`,
+    as a contract not asked for, so it serves and a later run contracts it. **The pending release's contract a
+    new target runs first** refuses the whole run instead (`ZN-M091` naming the release and the tenants, its
+    error's `new_target` set, the text saying to run again once the jobs end, since running without
+    `--contract` is no way out): nothing is changed, so the pending release stays `Expanded` and serves. It is
+    not skipped while the new target goes on, because the new release's expand needs it: the releases are read
+    as the settled one, the one before it and one expanding (`apply::from_rows`), one `Expanded` at a time, and
+    a pending contract is planned again from the release before (`plan_recorded(before, state)`, checked
+    against its recorded hash), so expanding past it would lose its drops for good, and the release before
+    the pending one, which still serves while it is `Expanded`, would have to serve beside two newer ones.
+    Ending the run with success while leaving the new target uninstalled would quietly not deploy what was
+    asked. A held tenant refuses that contract the same way (`ZN-M091`, `ContractHeld`). Not `EDGE_LOCK`: the
+    drain waits for live jobs to end, and a fenced job would never end. **A held tenant never
+    waits:** its jobs in `deleting` or `blocked` stay and resume after the move (it is a stated case: the run
+    succeeds, then the job finishes), its `checking` jobs are refused (their check pass read data the step
+    changes), and `walking` and `fencing` jobs wait and check the moved data (refusing them would fail deletes for
+    nothing). The key is released once the tenant's release or hold row is written, on every path. What a tenant
+    keeps does not change, so `SYNC_VERSION` stays (`cascade.rs` is in `sync::SOURCES`).
+  - *Round trips* (rule 17). A plan with no `AddForeignKey` into an installed table: 0 statements more; each such
+    key costs its presence read (one statement). With triggers and no live job: the listing at the pre-check, then
+    the try, the listing and the unlock: 4 statements in 4 round trips (two connections). Draining: one try, one
+    listing per poll, one unlock. The breaker: one held listing per 10,000 held tenants and one statement (and its
+    transaction) per held tenant listed. **The data half: +3 statements per tenant** (the try on the owner
+    connection, one select that sets the tenant itself, the unlock), 0 per page or record; a tenant that waits adds
+    one read and one try and unlock per poll, a held tenant with a `checking` job one refusal. The per-tenant budget
+    of a run (`tests/skip.rs`, `PER_TENANT`) rose from 18 statements in 14 round trips to 21 in 17, and the held
+    tenant run of `tests/release.rs` from 55 in 47 to 58 in 50, for this reason (59 in 51 with the `--contract`
+    listing below). The data half's +3 is measured
+    by those two tests; the schema half's (0 without a trigger; 4 in 4 with one and no live job) by
+    `cascade/tests.rs`. **A `--contract` run:** one listing per 1,000 installed tables (none for a first
+    install), plus one read per tenant of the run listed with a live job (a `walking` or `fencing` job relies on
+    nothing, so the listing alone would refuse too much); 0 without `--contract` (`cascade/tests.rs` counts 0, 1,
+    2 and 1 + 2). Every contract a run runs, with or without `--contract`, adds the lock's try and release (+2)
+    and the check again under it (the same listing and reads; 2 for the lock and its check plus 1 for the release
+    with no job, `cascade/tests.rs`); a run of a new target that contracts the pending release first sends these
+    3 more than before. The expand adds its waits to those of the contract before it in the same run, so both
+    reach the outcome (`cascade/tests.rs`).
+  - *Tests* (zn-install `tests/cascade_hold.rs`; the keys in zn-sql `tests/across.rs`): every live state holds and
+    `ZN-M096` names the tenant and the key with nothing recorded; a job of a root that cannot reach the table, a
+    finished or refused job and a plan without such a key hold nothing; the breaker refuses a held tenant's job
+    that deleted nothing and stops the run at once for one past that point; the drain holds the edge key, a start
+    meanwhile is refused with `ZNV01`, and the run ends when the job does; no edge key is left after success or a
+    refusal; the data half waits for `checking`, `deleting` and `blocked`, never for a held tenant, whose
+    `checking` job is refused; a session holding the phase key keeps the step out until the wait ends, with no lock
+    error and no hang; a waiting tenant is passed over and tenants after it move, with one wait for the run;
+    `--contract` with a tenant that would be passed over answers `ZN-M091` naming it and contracts nothing, and
+    the same run without it moves the other tenant and ends with `ZN-M096`; a move into `checking` in flight makes
+    the contract wait, then refuse with `ZN-M091` naming the release, which a later run contracts; a new target
+    without `--contract` whose pending release's contract meets a tenant's `checking` job is refused with
+    `ZN-M091` naming the release and the tenant, nothing changed, and once the job is back to `walking` the same
+    run contracts the pending release and installs the new target. zn-sql
+    `tests/across.rs`: a move into `checking` is refused while the install holds the lock or the tenant's phase
+    key, and the install's try fails while a move is in flight. Unit tests (`cascade/tests.rs`,
+    Postgres): the schema half's counts, the edge key free after a step that fails after the take, the phase key
+    free after a moved, a held, a passed-over and a failed tenant, the `--contract` listing's counts, the check
+    again under the contract lock (a job entering `checking` after the first listing refuses), and the lock free
+    after the contract, a refusal, the deadline and a failed step. zn-sql
+    `tests/across.rs`: the pager over 1,001 tables in slices.
+  - *Not built here:* the comparison of a job's edges with `pg_constraint` (its start and the worker's adoption)
+    needs a new condition of the query model and comes with them in part 3b.
+
 ## 6. AI
 
 - Development: `zn check --json` reports every finding with code, file, line, fix and doc link; `zn mcp`
@@ -9832,7 +10158,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   tenant ids and counts across tenants. This is a documented exception to rule 8, and each function is
   tested. The set: `zn_due_tenants` (tenants with a ready job or a schedule due), `zn_queue_depth`
   (capped counts only), `zn_held_tenants` (held tenants with the number of their hold's code, added
-  2026-12-18 below) and `zn_change_tenants` (tenants with new change rows); adding one is a decision
+  2026-12-18 below), `zn_change_tenants` (tenants with new change rows) and `zn_cascade_tenants`
+  (tenants with a live delete job, added 2026-12-26 below); adding one is a decision
   recorded here. Each is created by a framework migration through a typed `DdlOp::Function` with its body
   a constant in zn-sql (rule 7), `SET search_path` fixed, `EXECUTE` revoked from `PUBLIC` and granted to
   the application role only, and is owned by a dedicated `NOLOGIN` role (`zn_across` by default; never
@@ -10588,8 +10915,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   role keeps the array (no user; `f6-fold` turns it into `IS NOT NULL`). Proven by
   `zn-engine/tests/modules.rs` (`many_companies_compile_to_a_membership_exists`) and
   `zn-server/tests/principal.rs` (5,001 companies: sign-in, the contacts their rule grants, a
-  company joined later). Follow-ups (status): `/auth/me` and logic `params.companies` still carry
-  the whole set.
+  company joined later). `/auth/me` lists a page with its continuation; logic `params.companies` is
+  `null` above the bound with a count and a paged re-call (section 3 "No data caps", #325).
 - **Who may write the principal:** `roles`, `companies`, `active` and `login` grant access, so the
   module that declares the principal grants update on its model to administrator roles only, and keeps
   data users edit about themselves (preferences, dock, widgets) in a separate model they own. A
@@ -11464,6 +11791,32 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   rollout test reads `newer` from a real ledger row, and refuses the same marked objects on a steady schema;
   zn-sql `tests/control.rs` refuses a marked definer the role owns and a marked definer in `pg_catalog`, and
   answers `newer` on a missing ledger, a known one and one with an extra id.
+- **Delete jobs listed across tenants (lead, 2026-12-26; deletes too big for one request, part 3a; CLAUDE.md
+  rules 8, 17, 18, 19).** The install must find every tenant with a live delete job before it changes the foreign
+  keys into a table such a job may delete from (section 5 "The install waits for delete jobs"). A fourth reviewed
+  definer, `zn_cascade_tenants(models text[], after int8, "limit" int4) RETURNS TABLE (tenant_id int8)`, in the
+  shape of `zn_held_tenants`: owned by the across role, which holds column `SELECT` on `zn_cascade (tenant_id,
+  model, state)` only (never the job's cursor, starter, code or edges) and one policy; `EXECUTE` to the
+  application role only; **tenant ids only**. Its body (`zn_sql::across::CASCADE_TENANTS_BODY`) is a loose
+  index scan over the partial index `zn_cascade__live__ix (tenant_id, model) WHERE state IN (walking, fencing,
+  checking, deleting, blocked)`: one descent per listed tenant whatever its number of jobs, `model = ANY($1)` an
+  index condition on the second column, done and refused jobs outside the index, at most
+  `least(greatest($3, 1), 10000)` tenants. `ddl::DEFINERS` grows to four, with the typed argument
+  `SqlType::TextArray` (the one array type of a reviewed signature); the start check `ZN-H497` and the catalog
+  test cover it like the others (re-owned, `SECURITY INVOKER`, another search path, an old signature).
+  `Db::cascade_tenants(models, after, limit)` refuses a limit outside 1 to 10,000 or more than 1,000 tables with
+  `ZN-S390` before anything is sent, and lists nothing for no table at no cost; `Db::cascade_pages` is the one
+  pager `Db::held_pages` uses too (generalised, not copied), over any number of tables: in slices of 1,000, each
+  paged alone, the tenants merged once each in tenant order (review of #768: one call for every table refused a
+  release past 1,000 tables, a data cap, rule 18; one statement more per further 1,000 tables). Migration `sql-0012-cascade-tenants` (risk R0)
+  holds the definer, the check pass's scratch table `zn_cascade_value` (3b writes it) and the columns
+  `zn_cascade.ahead` and `queue_job` (nullable), in the server's lists after the held listing (the definer binds
+  `zn_cascade` when created). *Round trips:* one statement whatever the number of tenants while fewer than
+  10,000 have a live job of the tables named, one more per further 10,000 (measured with 7 and 10,004 tenants
+  beside 50,000 finished jobs, by the live index, never a sequential scan). *Tests* (zn-sql `tests/across.rs`):
+  the catalog, the columns granted, tenant ids only (`model`, `state`, `cursor`, `starter` are not columns of
+  the answer), the application role reads no other tenant's job, another role is refused, the limit clamped in
+  the body, the bounds refused before anything is sent, keyset pages.
 
 ### 7.2 Egress (batch D)
 
@@ -25315,10 +25668,11 @@ measurement asks for one).
     `visit_timed_out` (`ZN-J709`: a lease, or the wait for a writer slot, past the visit bound),
     `due_listing` (`ZN-J718`: failed or timed out), `tick` (a schedule tick that failed or timed out, at a
     visit or when owed), `release_at_shutdown` (`ZN-J710`: jobs cut at shutdown not given back, per tenant
-    write or the whole bound) and `record` (`ZN-J714`: an effect job's outcomes not recorded after its
-    tries), so each has something to alert on beside its log line; `zn_jobs_owed_ticks`, the tenants owed
+    write or the whole bound), `record` (`ZN-J714`: an effect job's outcomes not recorded after its
+    tries) and `visit_failed` (a visit's lease or commit failed with a database error, logged as "job visit
+    failed"; #772), so each has something to alert on beside its log line; `zn_jobs_owed_ticks`, the tenants owed
     a tick, set after each round (`Worker::owed_ticks` was a gauge only tests read). With them the
-    relist's series (2.3 "Leases", *Relist*). Five fixed label values, no tenant label.
+    relist's series (2.3 "Leases", *Relist*). Six fixed label values, no tenant label.
   The kind label is bounded at start: the kinds the worker has handlers for (the framework's `zn.*` kinds
   first, then the rest by name; `zn_jobs::labelled`), at most `ZN_JOBS_METRIC_KINDS` (32, 1 to 64, `ZN-J721`
   in zn-jobs, `ZN-H430` at the server's start) of them, then `other` for every kind past them. The worker

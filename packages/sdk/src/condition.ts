@@ -231,6 +231,23 @@ export interface Me {
 /** A condition lambda. */
 export type ConditionOf<F> = (record: Where<F>, me: Me) => Condition;
 
+/**
+ * The fields of the written row a caller check may read (decisions 2.2 "Caller checks"): neither a `ref_many`
+ * nor a `children` field, nor a computed one.
+ */
+type OwnNames<F> = {
+  [K in keyof F & string]: SpecOf<F[K]>["kind"] extends "ref_many" | "children" ? never : SpecOf<F[K]>["computed"] extends true ? never : K;
+}[keyof F & string];
+
+/** A field of the written row as a caller check sees it: a `ref` is its id, with no path through it. */
+type OwnNode<S extends Spec> = Spec extends S ? LooseNode : S["kind"] extends "ref" ? RefCondition : CondNode<S>;
+
+/** The record a caller check's lambda receives: the written row's own stored fields and its system columns. */
+export type OwnWhere<F> = F extends LooseModel ? { readonly [name: string]: LooseNode } : { readonly [K in OwnNames<F>]: OwnNode<SpecOf<F[K]>> } & SystemConditions;
+
+/** A caller check's condition lambda: the written row against the caller (`me.user`, `me.company`, `me.companies`). */
+export type CallerConditionOf<F> = (record: OwnWhere<F>, me: Me) => Condition;
+
 // ── Values ──
 
 /** The caller's context for condition lambdas (`(o, me) => o.owner.is(me.user)`). */
@@ -296,7 +313,8 @@ function leaf(path: string, op: Op, value: unknown): Condition {
     return condition([path, op, checkCondition(path, op, json)]);
   } catch (error) {
     const reason = error instanceof DefinitionError ? error.reason : String(error);
-    throw new DefinitionError(`condition on ${path}: ${reason}`, error instanceof DefinitionError ? error.fix : undefined, CODES.condition);
+    // A refusal with a code of its own (ZN-M174) keeps it; the others are the condition's.
+    throw new DefinitionError(`condition on ${path}: ${reason}`, error instanceof DefinitionError ? error.fix : undefined, (error instanceof DefinitionError ? error.code : undefined) ?? CODES.condition);
   }
 }
 

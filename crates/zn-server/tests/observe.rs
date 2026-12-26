@@ -593,6 +593,7 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
         assert!(text.contains("zn_answer_undercounted_total 0"), "{text}");
         write_runs_scraped(&text);
         settle_scraped(&text);
+        walks_scraped(&text);
         audit_writes_scraped(&text);
         // Module logic: its series exactly when a module has logic.
         assert_eq!(
@@ -1038,4 +1039,15 @@ fn settle_scraped(text: &str) {
         !text.contains("zn_settle_halvings_total{lane=\"install\"}"),
         "{text}"
     );
+}
+
+/// A delete's walk run again and a delete refused for a walk that never settled (#772): both
+/// series on every lane of the request pool, at 0 with no delete.
+fn walks_scraped(text: &str) {
+    for family in ["zn_db_walk_redos_total", "zn_db_walk_refusals_total"] {
+        for lane in ["point", "write"] {
+            let series = format!("{family}{{pool=\"requests\",lane=\"{lane}\"}} 0");
+            assert!(text.contains(&series), "{series}: {text}");
+        }
+    }
 }

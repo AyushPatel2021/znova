@@ -633,6 +633,12 @@ fn a_schedule_writing_a_reference_to_a_record_being_deleted_writes_nothing() -> 
         assert_eq!(outcomes.len(), 1, "{outcomes:?}");
         assert_eq!(outcomes[0].0, id);
         assert_ne!(outcomes[0].1, zn_jobs::Outcome::Done, "{outcomes:?}");
+        // It failed for the record being deleted, nothing else.
+        let (_, error) = common::jobs::job(&s, id).await?;
+        assert!(
+            error.as_deref().is_some_and(|e| e.contains(": ZN-H444: ")),
+            "{error:?}"
+        );
         let numbers = |found: &Json| -> Vec<String> {
             found["records"]
                 .as_array()

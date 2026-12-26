@@ -565,3 +565,16 @@ function numbered(owner: string, name: string, s: Held, sources: { readonly comp
   }
   return sequence;
 }
+
+// ── Caller checks' field (decisions 2.2 "Caller checks") ──
+
+/**
+ * Why a write cannot set the field `chain` declares, or `undefined` when it can: computed, numbered by a
+ * sequence, or `.readonly()`. A caller check points a failure at an editable field only.
+ */
+export function chainLock(chain: FieldChain): "computed" | "numbered" | "readonly" | undefined {
+  const s = state(chain);
+  if (s.computed !== undefined) return "computed";
+  if (s.sequence !== undefined) return "numbered";
+  return s.readonly === true ? "readonly" : undefined;
+}
