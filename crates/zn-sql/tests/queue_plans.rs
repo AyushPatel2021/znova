@@ -1307,3 +1307,107 @@ async fn a_lease_that_took_nothing_says_when_its_first_unrun_job_is_buried() -> 
     );
     Ok(())
 }
+
+// ── a suspended tenant's jobs parked | parked jobs (#753) ──
+
+/// The statements that read the parked index: the unpark page, the lease that parks (no kind
+/// leased but upkeep, `backlog` and the expired `gone:0` known, so parked) and the listing of the
+/// tenants holding parked jobs.
+fn parked_readers() -> Vec<Reader> {
+    vec![
+        Reader {
+            name: "unpark",
+            types: "",
+            sql: zn_sql::queue::UNPARK,
+            args: "1, 1000".to_owned(),
+            reads: &["zn_job__parked__ix"],
+        },
+        Reader {
+            name: "lease that parks",
+            types: "",
+            sql: LEASE,
+            args: r#"1, 10, 30, '["zn.sweep"]', 0, '[]', 100, '["backlog", "gone:0", "zn.sweep"]', 3600, 1000, true"#
+                .to_owned(),
+            reads: &["zn_job__kind_ready__ix", "zn_job__kind_lease__ix"],
+        },
+        Reader {
+            name: "parked tenants",
+            types: "(int8, int4)",
+            sql: across::PARKED_TENANTS_BODY,
+            args: "NULL, 10000".to_owned(),
+            reads: &["zn_job__parked__ix"],
+        },
+    ]
+}
+
+/// `jobs-0010-parked` moves no plan of the queue's readers (its index holds parked jobs only), and
+/// once parked jobs exist the unpark and the listing read its index, the parking lease the per-kind
+/// indexes, in both plan modes; the widened check refuses an unknown state still.
+#[tokio::test]
+async fn the_parked_index_serves_the_unpark_and_moves_no_other_plan() -> Result {
+    let (_t, c, m) = every_state().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0009-drop-state-ix",
+        ops: zn_sql::queue::state_index_drop()?,
+    })
+    .await?;
+    let modes = ["force_custom_plan", "force_generic_plan"];
+    let mut before = Vec::new();
+    for reader in readers() {
+        for mode in modes {
+            before.push(plan_of(&c, &reader, mode).await?);
+        }
+    }
+    m.apply(&FrameworkMigration {
+        id: "jobs-0010-parked",
+        ops: zn_sql::queue::parked_states()?,
+    })
+    .await?;
+    m.unlock().await?;
+    let mut after = Vec::new();
+    for reader in readers() {
+        for mode in modes {
+            after.push(plan_of(&c, &reader, mode).await?);
+        }
+    }
+    assert_eq!(before, after, "a plan moved when the parked index came");
+    c.batch_execute(
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, run_at) \
+         SELECT 1, 'backlog', '{}', 3, 'parked', now() FROM generate_series(1, 20000); \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, run_at) \
+         SELECT t, 'probe', '{}', 3, 'parked', now() FROM generate_series(2, 51) AS t",
+    )
+    .await?;
+    c.batch_execute("VACUUM (ANALYZE) zn_job").await?;
+    for reader in parked_readers() {
+        for mode in modes {
+            let plan = plan_of(&c, &reader, mode).await?;
+            for index in reader.reads {
+                assert!(
+                    plan.contains(index),
+                    "{} ({mode}) does not read {index}:\n{plan}",
+                    reader.name
+                );
+            }
+            assert!(
+                !plan.contains("Seq Scan"),
+                "{} ({mode}):\n{plan}",
+                reader.name
+            );
+        }
+    }
+    let refused = c
+        .batch_execute(
+            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state) \
+             VALUES (1, 'x', '{}', 3, 'asleep')",
+        )
+        .await;
+    assert!(
+        refused
+            .err()
+            .and_then(|e| e.code().map(|s| s.code().to_owned()))
+            .is_some_and(|code| code == "23514"),
+        "an unknown state is refused"
+    );
+    Ok(())
+}
