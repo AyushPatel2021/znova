@@ -91,6 +91,8 @@ export interface LogicParams {
   readonly user: null;
   readonly company: null;
   readonly companies: readonly never[];
+  readonly companiesCount: 0;
+  readonly companiesNext: null;
 }
 
 /**
@@ -709,7 +711,7 @@ async function checkLogic(options: DataCheckOptions, plans: readonly (LogicPlan 
   const bytes = wholeSetting(DATA_BYTES, options.requestBytes);
   const sandboxes = wholeSetting(SANDBOXES, options.sandboxes);
   const work = plans.flatMap((plan) => (plan === undefined ? [] : requestsOf(plan.calls, rows, bytes).map((slices) => ({ plan, slices }))));
-  const params: LogicParams = { now, today: dayOf(now), tz: "UTC", user: null, company: null, companies: [] };
+  const params: LogicParams = { now, today: dayOf(now), tz: "UTC", user: null, company: null, companies: [], companiesCount: 0, companiesNext: null };
   // A failed request stops the running ones (their signal aborts) and starts no more (`inTurn`).
   const answers = await inTurn(work.length, sandboxes, async (i, stopped) => {
     const item = work[i];

@@ -62,10 +62,20 @@ export interface CallCtx {
    */
   readonly company: string | null;
   /**
-   * The user's companies; `[]` in a run as a role, which works in every company of its tenant
-   * without listing them (docs/decisions.md "Role runs in every company").
+   * The user's companies, lowest id first; `[]` in a run as a role, which works in every company of its
+   * tenant without listing them (docs/decisions.md "Role runs in every company"). `null` when the user
+   * has more than `ZN_COMPANIES_INLINE`, never a cut list: test membership with a condition on
+   * `me.companies`, or page through them in an action (`ctx.moreCompanies()`). On a page call it holds
+   * that page (docs/decisions.md 3 "No data caps").
    */
-  readonly companies: readonly string[];
+  readonly companies: readonly string[] | null;
+  /** How many companies the user has, exactly; 0 in a run as a role. */
+  readonly companiesCount: number;
+  /**
+   * The token of the next page of companies, or `null` when none follows: `ctx.moreCompanies()` in an action asks
+   * for it. Defaults and checks see `"0"` above the bound too, but cannot use it: they run once.
+   */
+  readonly companiesNext: string | null;
 }
 
 export interface DefaultEntry<F, K extends Names<F>> {
@@ -140,6 +150,12 @@ export interface ActionCtx<P> extends CallCtx {
   delete(record: { readonly id: bigint } | Created): void;
   /** Tell the caller something once the action has run. */
   message(text: string): void;
+  /**
+   * Run the action again with the next page of the user's companies in `ctx.companies`, once this call
+   * is done (only while `ctx.companiesNext` is not null, else ZN-L620). The writes and messages of every
+   * call join one write set, applied once; an action that never asks runs once.
+   */
+  moreCompanies(): void;
   /** Declare effects to run after commit: `ctx.after.mail(...)`. */
   readonly after: AfterCtx;
 }
