@@ -24430,8 +24430,10 @@ measurement asks for one).
   is `cargo-perf-nolto-...`, so main saves dependencies built in the new profile instead of restoring the
   old ones forever (the key holds no profile, and main restores an exact hit only). Measured through
   `bench-measure.yml` on the branch, with no matching cache (every dependency built): measure steps of
-  315 s and 455 s (building 294 s and 417 s, valgrind 21 s and 38 s), so even cold it is no slower; the
-  warm gain is measured on main after the merge, on the second run (the first saves the cache). The counts
+  315 s and 455 s (building 294 s and 417 s, valgrind 21 s and 38 s), so even cold it is no slower; on main
+  after the merge (#724), the first run (no cache, it saved one) checked the benches in 349 s and the second, with
+  the saved cache, in 281 s against 392 s before, a perf job of 5 min 32 s beside the Rust job's 8 min 39 s, so
+  the perf job is no longer a run's slowest job. The counts
   move with the profile (`zn-obs/render` -2.9 %, `zn-obs/request` +10.1 %, `zn-runtime/pool_call` +7.0 %,
   `zn-server/layer` +8.5 %, `zn-server/listener` +11.9 %, `zn-server/line` -2.8 %, the others within
   0.6 %; heap blocks unchanged), and `tools/bench-baselines.json` holds the mean of the two runs. Noise

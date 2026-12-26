@@ -612,8 +612,8 @@ The perf job's bench binaries build in a `[profile.bench]` with no LTO and 16 co
 release profile's thin LTO and single unit, and its cargo cache key moved to `cargo-perf-nolto-...` so main saves
 dependencies built that way. The counts moved with the profile and `tools/bench-baselines.json` holds the mean of
 two `bench-measure.yml` runs (noise at most 0.6 %). Cold, with every dependency built, the measure step took 315 s
-and 455 s against 397 s warm on main; the warm time is measured on main after the merge (decisions 8 "The bench
-profile").
+and 455 s against 397 s warm on main; on main, with its saved cache, `tools/bench.py check` took 281 s against 392 s
+before, and the perf job (5 min 32 s) is no longer a run's slowest job (decisions 8 "The bench profile").
 
 ## Views read by zn-build: the TypeScript half (#600 PR 2, 2026-12-26)
 
