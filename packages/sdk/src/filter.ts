@@ -10,7 +10,7 @@
 // `created_at`, ...: `SystemColumns`); dotted paths through references (`customer.name`) are accepted and
 // checked by `zn check`.
 
-import { DefinitionError } from "./errors.ts";
+import { CODES, DefinitionError } from "./errors.ts";
 import type { AnyFields, SystemColumnName, SystemColumns, Traits, TraitsOf } from "./fields.ts";
 
 export type EqOp = "=" | "!=";
@@ -159,7 +159,12 @@ export function checkCondition(path: string, op: string, value: ValueJson): Valu
     throw new DefinitionError(`unknown operator ${JSON.stringify(op)}`, `use one of ${OPS.join(" ")}`);
   }
   const isList = Array.isArray(value);
-  const isCompanies = isPlaceholder(value) && "$ctx" in value && value.$ctx === "companies";
+  const isCompanies = isCompaniesValue(value);
+  // `$ctx companies` is a list of ids: compared with `in` or `not_in`, never another operator (the engine's
+  // compiler refuses the same as ZN-F207).
+  if (isCompanies && op !== "in" && op !== "not_in") {
+    throw new DefinitionError(`$ctx companies is a list of ids, so "${op}" cannot compare ${path} with it`, "compare it with in or not_in: o.company.in(me.companies)", CODES.ctxCompanies);
+  }
   if (op === "in" || op === "not_in") {
     if (!isList && !isCompanies) {
       throw new DefinitionError(`"${op}" on ${path} needs a list`);
@@ -173,6 +178,9 @@ export function checkCondition(path: string, op: string, value: ValueJson): Valu
     if (Array.isArray(item)) {
       throw new DefinitionError(`lists cannot be nested (on ${path})`);
     }
+    if (isList && isCompaniesValue(item)) {
+      throw new DefinitionError(`$ctx companies is a list of ids, so it cannot be an item of the list compared with ${path}`, "compare with it alone: o.company.in(me.companies), joined by or with a list of other ids", CODES.ctxCompanies);
+    }
     if (isPlaceholder(item) && "$date" in item) {
       checkDate(item.$date);
     }
@@ -182,4 +190,9 @@ export function checkCondition(path: string, op: string, value: ValueJson): Valu
 
 function isPlaceholder(value: ValueJson): value is CtxValue | CtxList | DateValue {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Whether `value` is `$ctx companies`, the caller's list of companies. */
+function isCompaniesValue(value: ValueJson): boolean {
+  return isPlaceholder(value) && "$ctx" in value && value.$ctx === "companies";
 }

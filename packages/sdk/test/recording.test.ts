@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { always, FIELD_METHODS, never, recordCondition, today } from "../src/condition.ts";
-import type { FilterJson } from "../src/filter.ts";
+import { checkCondition, type FilterJson } from "../src/filter.ts";
 import { formulaValue, recordFormula } from "../src/formula.ts";
 import { checkRecordedLambda, MAX_LAMBDA_DEPTH, MAX_LAMBDA_SOURCE, MAX_LAMBDA_TOKENS, type RecordingGrammar } from "../src/grammar.ts";
 import { recordPaths } from "../src/paths.ts";
@@ -481,4 +481,22 @@ test("a formula reading a field named like a member of a formula value is refuse
   // Conditions and uses lists have no such members: the names are fields there.
   assert.deepEqual(record((o) => o.round.is(1)), ["round", "=", 1]);
   assert.deepEqual(uses((o) => [o.plus, o.lines.ast]), ["plus", "lines.ast"]);
+});
+
+test("$ctx companies is compared with in or not_in only, never under another operator or inside a list (ZN-M174)", () => {
+  assert.deepEqual(record((o, me) => o.company.in(me.companies)), ["company", "in", { $ctx: "companies" }]);
+  assert.deepEqual(record((o, me) => o.company.notIn(me.companies)), ["company", "not_in", { $ctx: "companies" }]);
+  // Each other operator a field method writes: the record and caller are built as source, so no type stops them.
+  const methods: readonly [string, string][] = [["is", "="], ["isNot", "!="], ["gt", ">"], ["gte", ">="], ["lt", "<"], ["lte", "<="], ["contains", "contains"], ["icontains", "icontains"], ["startsWith", "starts_with"]];
+  for (const [method, op] of methods) {
+    const lambda = new Function(`return (o, me) => o.company.${method}(me.companies)`)() as Lambda;
+    assert.throws(() => record(lambda), new RegExp(`^DefinitionError: ZN-M174: condition on company: \\$ctx companies is a list of ids, so "${op}" cannot compare company with it\\n {2}fix: compare it with in or not_in`), method);
+  }
+  for (const method of ["in", "notIn"]) {
+    const lambda = new Function(`return (o, me) => o.company.${method}([1, me.companies])`)() as Lambda;
+    assert.throws(() => record(lambda), /^DefinitionError: ZN-M174: condition on company: \$ctx companies is a list of ids, so it cannot be an item of the list compared with company/, method);
+  }
+  // The filter AST's own check, under every builder (`cond` too).
+  assert.throws(() => checkCondition("company", "=", { $ctx: "companies" }), /^DefinitionError: ZN-M174: /);
+  assert.deepEqual(checkCondition("company", "in", { $ctx: "companies" }), { $ctx: "companies" });
 });
