@@ -529,8 +529,19 @@ const LIVE: zn_sql::query::TenantId = zn_sql::query::TenantId(5000);
 /// Statements of one visit of a barren tenant (rule 17: its lease, and nothing more while it is
 /// skipped, also while the loop relists).
 const VISIT: u32 = 4;
-/// Statements of the live tenant's visit and of its job.
-const LIVE_VISIT: u32 = 8;
+
+/// Statements the live tenant's visits sent (its job runs on a task of its own, not counted): the
+/// visit that leased the job, and one more when a round reached it again after the job ended and
+/// found nothing, which marked it barren too. Whether that round came before the stop is timing
+/// (review of #790: CI stopped first), so the barren gauge says which: 250 marked, or 251.
+fn live_visits(worker: &Worker) -> common::Result<u32> {
+    let marked = sample(worker, "zn_jobs_barren_tenants");
+    let again = [250.0, 251.0]
+        .iter()
+        .position(|n| (marked - n).abs() < 0.5)
+        .ok_or_else(|| format!("{marked} marked"))?;
+    Ok(VISIT * (1 + u32::try_from(again)?))
+}
 
 /// A worker with an hour's poll (only wakes start rounds, and the relist budget never refills) and
 /// `relist` extra listings a poll.
@@ -614,7 +625,7 @@ async fn a_new_job_behind_skipped_tenants_is_leased_in_the_wake_that_finds_it() 
     let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
     assert_eq!(
         sent.statements,
-        250 * VISIT + LIVE_VISIT,
+        250 * VISIT + live_visits(&worker)?,
         "the marking and the live visit only: a skipped tenant sends nothing"
     );
     Ok(())
@@ -645,7 +656,7 @@ async fn at_the_cap_the_next_wake_goes_on_where_the_relist_stopped() -> common::
     let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
     assert_eq!(
         sent.statements,
-        250 * VISIT + LIVE_VISIT,
+        250 * VISIT + live_visits(&worker)?,
         "the marking and the live visit only: a skipped tenant sends nothing"
     );
     Ok(())
