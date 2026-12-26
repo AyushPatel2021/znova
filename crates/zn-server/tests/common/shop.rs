@@ -29,6 +29,8 @@
 //!   `salesperson != $ctx user`); `purge_drafts` deletes its page (`purgePage`);
 //! - the compute function `picked`, the rounded sum of the amounts of a `picks` link to order lines,
 //!   for a test that adds that field (`tests/delete_walk.rs`);
+//! - the compute function `partyOf`, a line's contact read from its order's terms when they are an
+//!   id, for a test that adds that stored computed reference (`tests/cascade.rs`);
 //! - the default functions `hiddenCustomer` (contact 4, which nobody reads) and `missingCustomer`
 //!   (999, no contact), for a test that makes one `sales:order.customer`'s default
 //!   (`tests/cascade.rs`).
@@ -142,6 +144,13 @@ const __pickedF = __znRecords.frozenJson("{\"op\":\"round\",\"args\":[{\"op\":\"
 const __pickedS = __znRecords.frozenJson("[{\"k\":\"decimal\"},{\"picks\":{\"k\":\"ref_many\",\"s\":{\"amount\":{\"k\":\"decimal\"}}}}]");
 export function picked(batch) {
   return __znRecords.formula(__pickedF, "picked", __pickedS[0], __pickedS[1], batch, __znDecimal);
+}
+const __partyS = __znRecords.frozenJson("{\"order\":{\"k\":\"ref\",\"s\":{\"terms\":{\"k\":\"text\"}}}}");
+export function partyOf(batch) {
+  return __znRecords.compute((r) => {
+    const t = r.order === null ? null : r.order.terms;
+    return typeof t === "string" && /^[0-9]+$/.test(t) ? t : null;
+  }, "party", { k: "ref" }, __partyS, batch);
 }
 export function hiddenCustomer(batch, params) {
   return __znRecords.defaults(() => 4, "customer", { k: "ref" }, batch, params);

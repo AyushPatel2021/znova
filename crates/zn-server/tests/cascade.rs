@@ -494,3 +494,114 @@ fn a_default_pointing_at_a_record_being_deleted_answers_like_one_pointing_at_not
         Ok(())
     })?
 }
+
+// ── computed references ──
+
+/// The shop with the stored computed reference `sales:order_line.party` (`partyOf`: the contact its
+/// order's terms name), orders `R1` to `R4` and two lines of order 1 (ids 1 and 2).
+async fn parties() -> Result<Server> {
+    let s = shop_patched(zn_sql::db::LOCK_CAP, &|sales: &mut Json| {
+        let exports = sales["logic"]["exports"]
+            .as_array_mut()
+            .ok_or("no exports")?;
+        exports.push(json!("partyOf"));
+        exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        let line = sales["models"]
+            .as_array_mut()
+            .ok_or("no models")?
+            .iter_mut()
+            .find(|m| m["id"] == "sales:order_line")
+            .ok_or("no line")?;
+        line["fields"].as_array_mut().ok_or("no fields")?.push(json!({
+            "name": "party", "stable_id": 9, "label": "Party", "help": "The contact the terms name",
+            "type": {"kind": "ref", "target": "contacts:contact", "on_delete": "set_null"},
+            "readonly": true,
+            "compute": {"function": "partyOf", "depends": ["order.terms"], "store": true}
+        }));
+        Ok(())
+    })
+    .await?;
+    orders(&s).await?;
+    let a = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount)
+           VALUES ({a}, 1, 'A', 1, 5, 5), ({a}, 1, 'B', 1, 10, 10)"
+    ))
+    .await?;
+    Ok(s)
+}
+
+/// The `party` of lines 1 and 2, as Mia reads them.
+async fn line_parties(s: &Server) -> Result<Vec<Json>> {
+    let mut out = Vec::new();
+    for id in [1, 2] {
+        let (status, body) = s.get(ACME, MIA, "sales:order_line", id).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        out.push(body["record"]["party"].clone());
+    }
+    Ok(out)
+}
+
+#[test]
+fn a_computed_reference_to_a_record_being_deleted_is_refused_and_writes_nothing() -> Result {
+    zn_sql::block_on(async {
+        let s = parties().await?;
+        let set = run(&s, &json!([op_update(1, &json!({ "terms": "1" }))])).await?;
+        assert_eq!(set.0, StatusCode::OK, "{set:?}");
+        assert_eq!(line_parties(&s).await?, [json!(1), json!(1)]);
+        freeze(&s, s.acme, "contacts_contact", &[2]).await?;
+        let refused = run(&s, &json!([op_update(1, &json!({ "terms": "2" }))])).await?;
+        assert!(deleting(&refused), "{refused:?}");
+        // Nothing written: the order keeps its terms, the lines their party.
+        let (_, order) = s.get(ACME, MIA, "sales:order", 1).await?;
+        assert_eq!(order["record"]["terms"], json!("1"));
+        assert_eq!(line_parties(&s).await?, [json!(1), json!(1)]);
+        // Unchanged references are not checked: other terms keep writing.
+        release(&s, s.acme).await?;
+        let moved = run(&s, &json!([op_update(1, &json!({ "terms": "2" }))])).await?;
+        assert_eq!(moved.0, StatusCode::OK, "{moved:?}");
+        assert_eq!(line_parties(&s).await?, [json!(2), json!(2)]);
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_recompute_missing_a_row_another_transaction_deleted_skips_it_silently() -> Result {
+    zn_sql::block_on(async {
+        let s = parties().await?;
+        // Another transaction deletes line 2 and holds it while the write recomputes the lines.
+        let other = s.db.db().begin(s.acme).await?;
+        let gone = other
+            .delete(&zn_sql::query::Delete {
+                tenant: s.acme,
+                from: zn_sql::query::TableRef {
+                    table: zn_sql::Ident::new("sales_order_line")?,
+                    alias: zn_sql::Ident::new("l")?,
+                },
+                ids: vec![2],
+                filter: zn_sql::query::Cond::True,
+            })
+            .await?;
+        assert_eq!(gone, 1);
+        let ops = json!([op_update(1, &json!({ "terms": "3" }))]);
+        let write = run(&s, &ops);
+        let commit = async {
+            // A count, not a clock: at most 2,000 looks 20 ms apart.
+            for _ in 0..2_000 {
+                if common::someone_waits_for_a_row(&s).await {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            other.commit().await
+        };
+        let (answer, committed) = tokio::join!(write, commit);
+        committed?;
+        let answer = answer?;
+        // Line 2 went meanwhile: the recompute wrote line 1 and skipped 2, no refusal.
+        assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+        let (_, line) = s.get(ACME, MIA, "sales:order_line", 1).await?;
+        assert_eq!(line["record"]["party"], json!(3));
+        Ok(())
+    })?
+}
