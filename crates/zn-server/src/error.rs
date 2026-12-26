@@ -122,6 +122,9 @@ pub mod code {
     /// `429` with `Retry-After`: the caller's write allowance is spent for now (`writes.rs`,
     /// docs/decisions.md 8 "Writes per principal").
     pub const WRITE_ALLOWANCE: &str = "ZN-H443";
+    /// `409`: a write to, a new reference to or a delete of a record a delete job is deleting
+    /// (`records/apply.rs`, docs/decisions.md 2.2 "Deletes too big for one request").
+    pub const BEING_DELETED: &str = "ZN-H444";
 }
 
 impl ApiError {

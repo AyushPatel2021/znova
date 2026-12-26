@@ -236,6 +236,10 @@ UNSEEDED: dict[str, str] = {
     "zn_file_derived": "only image uploads get previews; the fixture's file field takes text",
     "zn_module_step": "a data step's progress row lives only while the step runs for a tenant; a finished "
     "step leaves none",
+    "zn_cascade": "only a delete too big for one request starts a delete job, and no route of the release "
+    "before starts one yet",
+    "zn_cascade_work": "a delete job's records, written only by the job no route of the release before starts "
+    "yet",
 }
 
 # Framework tables the release before writes only for the held tenant, so they must hold rows there

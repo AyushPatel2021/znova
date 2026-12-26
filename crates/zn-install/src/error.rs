@@ -296,6 +296,8 @@ impl From<zn_logic::LogicFault> for InstallError {
                 function: "reading its records".to_owned(),
                 error: zn_logic::error::over_input(limit, read),
             },
+            // The executor's loads never ask for the check (`Effects::frozen_refs`): a bug.
+            e @ zn_logic::LogicFault::Deleting { .. } => Self::Record(e.to_string()),
         }
     }
 }
