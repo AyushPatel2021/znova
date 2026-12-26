@@ -4,9 +4,12 @@ import { relative } from "node:path";
 import process from "node:process";
 
 import { buildMany, type BuildResult } from "../build.ts";
+import { compileFolder } from "../compile-cache.ts";
+import { checkData } from "../data-check.ts";
 import { type BuildWarning, DefinitionError } from "../errors.ts";
 import type { Decisions } from "../lock.ts";
-import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, type Env, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "../settings.ts";
+import { logicInSandbox } from "../sandbox.ts";
+import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, DATA_BYTES, DATA_ROWS, type Env, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "../settings.ts";
 
 export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--rebuild] [--module-path DIR]...
 
@@ -80,6 +83,19 @@ counted or capped) may total ZN_BUILD_COPY_BYTES bytes (default 33554432, 1 to 1
 ZN-M037). One sandbox may run ZN_BUILD_SANDBOX_MS milliseconds (default 60000, 1000 to 3600000), hold
 ZN_BUILD_SANDBOX_HEAP_MB MiB of heap (default 256, 64 to 4096) and send ZN_BUILD_RESULT_BYTES bytes of
 result (default 16777216, 1048576 to 268435456); a value out of range is ZN-M122.
+
+After the build, the shipped records of each folder (data/*.json and demo/*.json, docs/structure.md section 3)
+are checked against its manifest without a database, and any finding fails the run (exit status 1, one
+"zn-build: <file>: <problem>" line each): one own model per file, named after it, in the one-record-per-line
+layout; known, writable fields with values of the right kind; required fields given; stable keys; $key
+references that resolve to earlier records of the same file or to files that load first (references into a
+module outside the run are left to install); unique and logic constraints kept; no principal or role records;
+and dist/logic.js matching the SHA-256 its manifest records. Every file is read without following a link and
+must be a regular file (ZN-M076) of at most 32 MiB (ZN-M095). Logic constraints run in data sandboxes with the
+evaluation sandbox's flags and limits, on the bundle text that was hashed, up to ZN_BUILD_SANDBOXES at once:
+a module's rows go over as many requests as they take, each of at most ZN_BUILD_DATA_ROWS rows (default 10000,
+1 to 10000000) and ZN_BUILD_DATA_BYTES bytes of values (default 8388608, 1 to 268435456; one row at least).
+Install checks the same again (ZN-M088).
 
 Vue's parser reads each view file (views/*.vue) in a worker thread that may take ZN_BUILD_VIEW_MS
 milliseconds per file (default 10000, 100 to 3600000) and hold ZN_BUILD_VIEW_HEAP_MB MiB of heap
@@ -198,6 +214,9 @@ export async function main(
     };
     const env = bounds.env ?? process.env;
     const cache = cacheFolder(env);
+    // The data check's settings, read now so a value out of range stops the run before anything is built.
+    const requestRows = wholeSetting(DATA_ROWS, undefined, env);
+    const requestBytes = wholeSetting(DATA_BYTES, undefined, env);
     await buildMany({
       dirs: args.dirs,
       decisions: args.decisions,
@@ -221,7 +240,18 @@ export async function main(
       onBuilt: report,
       onWarning: warn,
     });
-    return 0;
+    // The shipped records of the folders just built, against their manifests (#312), the logic constraints in
+    // bounded requests, each in a data sandbox reading the compile cache the build used (its warnings were given).
+    const compile = cache === undefined ? undefined : compileFolder(cache, () => undefined);
+    const runLogic = logicInSandbox({ timeoutMs: wholeSetting(SANDBOX_MS, undefined, env), heapMb: wholeSetting(SANDBOX_HEAP_MB, undefined, env), resultBytes: wholeSetting(RESULT_BYTES, undefined, env), compile });
+    const findings = await checkData(args.dirs, {
+      runLogic,
+      requestRows,
+      requestBytes,
+      sandboxes: wholeSetting(SANDBOXES, undefined, env),
+    });
+    for (const finding of findings) stderr(`zn-build: ${finding}\n`);
+    return findings.length > 0 ? 1 : 0;
   } catch (error) {
     stderr(`zn-build: ${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
