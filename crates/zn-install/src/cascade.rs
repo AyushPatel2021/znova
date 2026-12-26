@@ -29,7 +29,7 @@ use zn_engine::registry::{Model, ModelRef, Registry};
 use zn_schema::{Phase, Plan};
 use zn_sql::Db;
 use zn_sql::across::{MAX_CASCADE_LIMIT, MAX_HELD_LIMIT};
-use zn_sql::cascade::JOB_TABLE;
+use zn_sql::cascade::{BEFORE_NO_RETURN, JOB_TABLE, PHASE};
 use zn_sql::control::Migrator;
 use zn_sql::control::migrator::Poll;
 use zn_sql::ddl::{DdlOp, ForeignKey, OnDelete};
@@ -41,10 +41,6 @@ use crate::release::State;
 
 /// The code a refused job carries: the install refused it.
 const REFUSED_BY: &str = "ZN-M096";
-/// The states of a job that deleted nothing yet, which the schema half's breaker refuses.
-const UNMOVED: [&str; 3] = ["walking", "fencing", "checking"];
-/// The states of a job the data half waits for: they rely on computed values the step may change.
-const RELYING: [&str; 3] = ["checking", "deleting", "blocked"];
 /// The state a held tenant's job is refused in before its data step.
 const CHECKING: &str = "checking";
 /// How long a wait goes before its first log line, then between two.
@@ -459,7 +455,7 @@ impl<'a> EdgeHold<'a> {
             .await
             .map_err(InstallError::db("listing the held tenants"))?;
         for &tenant in &held {
-            refuse(self.db, tenant, &UNMOVED, Some(&self.steps.models)).await?;
+            refuse(self.db, tenant, &BEFORE_NO_RETURN, Some(&self.steps.models)).await?;
         }
         Ok(held.into_iter().collect())
     }
@@ -566,7 +562,7 @@ pub(crate) async fn try_enter(
             Err(e) => Err(e),
         }
     } else {
-        has_job(db, tenant, &RELYING).await.map(|found| !found)
+        has_job(db, tenant, &PHASE).await.map(|found| !found)
     };
     match checked {
         Ok(true) => Ok(true),

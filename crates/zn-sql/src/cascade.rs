@@ -43,6 +43,23 @@ pub const ALIAS: &str = "zn_cw";
 /// The states of a live job (not refused, not done): the partial index `(tenant_id, model) WHERE
 /// state IN (...)` finds a tenant's live jobs for part 3's install hold.
 pub const LIVE: [&str; 5] = ["walking", "fencing", "checking", "deleting", "blocked"];
+/// The live states that rely on computed values a tenant's data step may change: checking what still
+/// refers to the records, deleting them, or blocked part way (the install's data half waits for a
+/// tenant with such a job; docs/decisions.md 5 "The install waits for delete jobs").
+pub const PHASE: [&str; 3] = ["checking", "deleting", "blocked"];
+/// The live states before a job's point of no return: it deleted nothing yet, so refusing it loses
+/// nothing (the install refuses a held tenant's jobs in these states).
+pub const BEFORE_NO_RETURN: [&str; 3] = ["walking", "fencing", "checking"];
+/// The expression of a tenant's phase key, the tenant id bound as `$1`: a delete job entering
+/// [`PHASE`] holds it exclusive for a moment, the install's data half shared around its step. One
+/// macro, so every statement that takes or releases the key names the same key.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! cascade_phase_key {
+    () => {
+        "hashtextextended('zn_cascade:' || $1::int8::text, 0)"
+    };
+}
 /// Bytes of a job's `edges`, the digest of the references its walk follows (part 3's install hold
 /// compares it with a plan's).
 pub const EDGES_BYTES: u32 = 32;

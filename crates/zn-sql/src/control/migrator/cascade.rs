@@ -19,10 +19,16 @@ use crate::query::{TenantId, Value};
 
 const TRY_EDGE: &str = "SELECT pg_try_advisory_lock($1::int8)";
 const UNLOCK_EDGE: &str = "SELECT pg_advisory_unlock($1::int8)";
-const TRY_PHASE: &str =
-    "SELECT pg_try_advisory_lock_shared(hashtextextended('zn_cascade:' || $1::int8::text, 0))";
-const UNLOCK_PHASE: &str =
-    "SELECT pg_advisory_unlock_shared(hashtextextended('zn_cascade:' || $1::int8::text, 0))";
+const TRY_PHASE: &str = concat!(
+    "SELECT pg_try_advisory_lock_shared(",
+    crate::cascade_phase_key!(),
+    ")"
+);
+const UNLOCK_PHASE: &str = concat!(
+    "SELECT pg_advisory_unlock_shared(",
+    crate::cascade_phase_key!(),
+    ")"
+);
 /// The delete action letter of foreign key `$2` on table `$1` (`a` no action, `r` restrict, `c`
 /// cascade, `n` set null, `d` set default); no row when it does not exist.
 const FK_ACTION: &str = "SELECT confdeltype::text FROM pg_constraint \

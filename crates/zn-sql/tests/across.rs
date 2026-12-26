@@ -1559,3 +1559,34 @@ async fn the_cascade_pager_lists_any_number_of_tables_in_slices() -> Result {
     );
     Ok(())
 }
+
+#[test]
+fn the_listing_reads_the_live_states_and_the_install_uses_the_shared_ones() {
+    use zn_sql::cascade::{BEFORE_NO_RETURN, LIVE, PHASE};
+    let lists: Vec<Vec<&str>> = CASCADE_TENANTS_BODY
+        .split("c.state IN (")
+        .skip(1)
+        .map(|rest| {
+            rest.split(')')
+                .next()
+                .unwrap_or_default()
+                .split(", ")
+                .map(|s| s.trim_matches('\''))
+                .collect()
+        })
+        .collect();
+    assert_eq!(lists.len(), 2, "both descents of the walk name the states");
+    for list in &lists {
+        assert_eq!(
+            list.as_slice(),
+            LIVE,
+            "the body's states are the live index's"
+        );
+    }
+    assert!(
+        PHASE
+            .iter()
+            .chain(&BEFORE_NO_RETURN)
+            .all(|s| LIVE.contains(s))
+    );
+}
