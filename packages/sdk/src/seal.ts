@@ -49,7 +49,7 @@ export function sealGlobals(): void {
   for (const name of ["fetch", "WebSocket", "EventSource", "setTimeout", "setInterval", "setImmediate"]) {
     lock(globalThis, name, name);
   }
-  for (const name of ["getBuiltinModule", "binding", "_linkedBinding", "dlopen", "loadEnvFile", "chdir", "kill", "abort", "_debugProcess", "_debugEnd"]) {
+  for (const name of ["getBuiltinModule", "binding", "_linkedBinding", "dlopen", "loadEnvFile", "chdir", "kill", "_kill", "execve", "abort", "_debugProcess", "_debugEnd"]) {
     lock(process, name, `process.${name}`);
   }
   lock(process, "report", "process.report", true);
