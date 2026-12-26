@@ -21,7 +21,9 @@ use zn_sql::across::{self, DEFAULT_ACROSS_ROLE};
 use zn_sql::admin::Admin;
 use zn_sql::control::Migrator;
 use zn_sql::ddl::{AppRole, FrameworkMigration};
-use zn_sql::queue::{BUSY_KINDS, FIRINGS, GIVE_BACK, LEASE, PICK_BY_ID, PICK_BY_KIND, PURGE};
+use zn_sql::queue::{
+    BUSY_KINDS, FIRINGS, GIVE_BACK, LEASE, PICK_BY_ID, PICK_BY_KIND, PURGE, REQUEUE,
+};
 use zn_testkit::TestDb;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -930,5 +932,277 @@ async fn the_busy_and_firing_probes_never_walk_the_running_jobs() -> Result {
         busy_of(&c, r#"["none", "run:3", "last", "backlog"]"#).await?,
         ["backlog", "last", "run:3"]
     );
+    Ok(())
+}
+
+// ── no statement reads the state index | drop the state index (#595) ──
+
+/// The state index `jobs-0001-queue` builds and `jobs-0009-drop-state-ix` drops.
+const STATE_INDEX: &str = "zn_job__state__ix";
+
+/// A database with the queue and every index of its framework migrations up to
+/// `jobs-0008-running-kind` (so `zn_job__state__ix` still in place), `sql-0001-across` and
+/// `sql-0002-guard`, holding every state: for tenant 1, 200,000 ready `backlog` jobs, 50,000 running
+/// jobs of ten kinds with live leases, 1,000 running jobs of five kinds whose lease ran out with
+/// attempts left, 500 running jobs on their last attempt, 100,000 `done` jobs finished within the
+/// last day and 5,000 eight days ago, 20,000 dead jobs of fifty-one kinds buried within the last day;
+/// for tenants 2 to 51, ten ready and ten running jobs each; vacuumed.
+async fn every_state() -> Result<(TestDb, Client, Migrator)> {
+    let t = TestDb::new("sqlplan", "SELECT 1").await?;
+    let app = AppRole::new(id(
+        &std::env::var("ZN_TEST_PG_APP").unwrap_or_else(|_| "zn_app".to_owned())
+    ))?;
+    let across_role = AppRole::new(id(DEFAULT_ACROSS_ROLE))?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0001-queue",
+        ops: zn_sql::queue::tables(&app)?,
+    })
+    .await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    loaded(
+        &owner,
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, run_at) \
+         SELECT 1, 'backlog', '{}', 3, now() - make_interval(secs => g % 3600) \
+         FROM generate_series(1, 200000) AS g; \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, run_at, \
+         lease_until, lease_token) \
+         SELECT 1, 'run:' || (g % 10), '{}', 5, 1, 'running', now() - interval '1 minute', \
+         now() + interval '1 hour', 'live' FROM generate_series(1, 50000) AS g; \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, run_at, \
+         lease_until, lease_token) \
+         SELECT 1, 'gone:' || (g % 5), '{}', 5, 1, 'running', now() - interval '1 hour', \
+         now() - make_interval(secs => 60 + g), 'lost' FROM generate_series(1, 1000) AS g; \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, run_at, \
+         lease_until, lease_token) \
+         SELECT 1, 'work', '{}', 3, 3, 'running', now() - interval '1 minute', \
+         now() + interval '1 hour', 'live' FROM generate_series(1, 500) AS g; \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, finished_at) \
+         SELECT 1, 'work', '{}', 3, 1, 'done', CASE WHEN g > 100000 THEN now() - interval '8 days' \
+         ELSE now() - make_interval(secs => g % 80000) END FROM generate_series(1, 105000) AS g; \
+         INSERT INTO zn_job (tenant_id, kind, payload, run_as_role, max_attempts, attempts, state, \
+         finished_at) SELECT 1, CASE WHEN g % 2 = 0 THEN 'work' ELSE 'other' || (g % 50) END, '{}', \
+         'sales:manager', 3, 3, 'dead', now() - make_interval(secs => g % 80000) \
+         FROM generate_series(1, 20000) AS g; \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, attempts, state, run_at, \
+         lease_until, lease_token) \
+         SELECT t, 'probe', '{}', 3, CASE WHEN g % 2 = 0 THEN 1 ELSE 0 END, \
+         CASE WHEN g % 2 = 0 THEN 'running' ELSE 'ready' END, \
+         now() + make_interval(secs => g * 60 - 600), \
+         CASE WHEN g % 2 = 0 THEN now() + make_interval(secs => g * 60 - 600) END, \
+         CASE WHEN g % 2 = 0 THEN 'live' END \
+         FROM generate_series(2, 51) AS t, generate_series(1, 20) AS g",
+    )
+    .await?;
+    for (id, ops) in [
+        ("jobs-0002-lease", zn_sql::queue::lease_indexes()?),
+        ("jobs-0003-purge", zn_sql::queue::purge_index()?),
+        (
+            "jobs-0004-lease-kinds",
+            zn_sql::queue::lease_kind_indexes()?,
+        ),
+        ("jobs-0007-dead-kind", zn_sql::queue::dead_kind_index()?),
+        (
+            "jobs-0008-running-kind",
+            zn_sql::queue::running_kind_index()?,
+        ),
+    ] {
+        m.apply(&FrameworkMigration { id, ops }).await?;
+    }
+    for entry in across::framework_migrations(&app, &across_role)? {
+        m.apply(&entry).await?;
+    }
+    for entry in zn_sql::wave::framework_migrations(&app)? {
+        m.apply(&entry).await?;
+    }
+    owner.script("VACUUM (ANALYZE) zn_job").await?;
+    let (client, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok((t, client, m))
+}
+
+/// A statement that reads `zn_job` by state: its name, its parameter types for `PREPARE` (empty
+/// where every parameter is cast in the text), its text, the arguments of an `EXECUTE` and the
+/// indexes its plan reads in both plan modes.
+struct Reader {
+    name: &'static str,
+    types: &'static str,
+    sql: &'static str,
+    args: String,
+    reads: &'static [&'static str],
+}
+
+/// Every statement of the queue that names a state (`zn_sql::queue` and the two listings of
+/// `zn_sql::across`), its arguments those of a busy tenant 1. The guarded ends of a lease
+/// (complete, retry, bury, later) are left out: each names its row by the primary key
+/// (`tenant_id = $1 AND id = $2`), which no other index can beat.
+fn readers() -> Vec<Reader> {
+    let firing = r#"[{"kind": "none", "payload": {}, "run_as_user": null, "run_as_role": "sales:manager", "max_attempts": 1, "delay": 0, "key": "plan:none"}]"#;
+    vec![
+        Reader {
+            name: "busy kinds",
+            types: "",
+            sql: BUSY_KINDS,
+            args: r#"1, '["none", "run:3", "work", "backlog"]'"#.to_owned(),
+            reads: &["zn_job__running_kind__ix", "zn_job__kind_ready__ix"],
+        },
+        Reader {
+            name: "firings",
+            types: "",
+            sql: FIRINGS,
+            args: format!("1, '{firing}'"),
+            reads: &["zn_job__running_kind__ix", "zn_job__kind_ready__ix"],
+        },
+        Reader {
+            name: "lease",
+            types: "",
+            sql: LEASE,
+            args: r#"1, 10, 30, '["backlog", "run:3"]', 2, '["none"]', 100, '["backlog", "run:3"]', 3600, 1000"#
+                .to_owned(),
+            reads: &["zn_job__kind_ready__ix", "zn_job__last_attempt__ix"],
+        },
+        Reader {
+            name: "give-back",
+            types: "",
+            sql: GIVE_BACK,
+            args: r#"1, '[{"id": 200001, "token": "live"}, {"id": 200002, "token": "live"}]', NULL"#
+                .to_owned(),
+            reads: &["zn_job__id__pk"],
+        },
+        Reader {
+            name: "purge",
+            types: "",
+            sql: PURGE,
+            args: format!("1, {}, {}, 1000", 7 * 86_400, 30 * 86_400),
+            reads: &["zn_job__finished__ix"],
+        },
+        Reader {
+            name: "requeue pick by kind",
+            types: "",
+            sql: PICK_BY_KIND,
+            args: "1, 'work', 0, 2592000, 500".to_owned(),
+            reads: &["zn_job__dead_kind__ix"],
+        },
+        Reader {
+            name: "requeue pick by id",
+            types: "",
+            sql: PICK_BY_ID,
+            args: "1, 356600, 2592000".to_owned(),
+            reads: &["zn_job__id__pk"],
+        },
+        Reader {
+            name: "requeue",
+            types: "",
+            sql: REQUEUE,
+            args: "1, '[356600, 356602]', 2".to_owned(),
+            reads: &["zn_job__id__pk"],
+        },
+        Reader {
+            name: "queue depth",
+            types: "(int4)",
+            sql: across::QUEUE_DEPTH_BODY,
+            args: "1000".to_owned(),
+            reads: &["zn_job__ready__ix", "zn_job__running__ix"],
+        },
+        Reader {
+            name: "due tenants",
+            types: "(int8, int8, int8, int4, int4)",
+            sql: across::DUE_TENANTS_BODY,
+            args: "NULL, NULL, NULL, 100, 1000".to_owned(),
+            reads: &["zn_job__ready__ix", "zn_job__running__ix"],
+        },
+    ]
+}
+
+/// The plan of `reader` executed with its arguments in tenant 1's transaction under
+/// `plan_cache_mode = mode` (`force_custom_plan`: the arguments planned in as values;
+/// `force_generic_plan`: the plan a prepared statement keeps), rolled back. Not run: `EXPLAIN` only.
+async fn plan_of(c: &Client, reader: &Reader, mode: &str) -> Result<String> {
+    c.batch_execute("BEGIN").await?;
+    c.batch_execute(&format!(
+        "SELECT set_config('{TENANT_SETTING}', '1', true); SET LOCAL plan_cache_mode = {mode}; \
+         PREPARE zn_t_reader{} AS {}",
+        reader.types, reader.sql
+    ))
+    .await?;
+    let rows = c
+        .query(
+            &format!("EXPLAIN EXECUTE zn_t_reader({})", reader.args),
+            &[],
+        )
+        .await;
+    c.batch_execute("ROLLBACK; DEALLOCATE ALL").await?;
+    Ok(rows?
+        .iter()
+        .map(|r| r.get::<_, String>(0))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Whether `zn_job__state__ix` is in the catalog.
+async fn state_index_present(c: &Client) -> Result<bool> {
+    Ok(c.query_one(
+        "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = $1)",
+        &[&STATE_INDEX],
+    )
+    .await?
+    .get(0))
+}
+
+#[tokio::test]
+async fn no_statement_reads_the_state_index_and_its_drop_keeps_every_plan() -> Result {
+    let (_t, c, m) = every_state().await?;
+    assert!(
+        state_index_present(&c).await?,
+        "the fixture holds the index"
+    );
+    let modes = ["force_custom_plan", "force_generic_plan"];
+    let mut before = Vec::new();
+    for reader in readers() {
+        for mode in modes {
+            let plan = plan_of(&c, &reader, mode).await?;
+            assert!(
+                !plan.contains(STATE_INDEX),
+                "{} ({mode}) reads {STATE_INDEX}:\n{plan}",
+                reader.name
+            );
+            for index in reader.reads {
+                assert!(
+                    plan.contains(index),
+                    "{} ({mode}) does not read {index}:\n{plan}",
+                    reader.name
+                );
+            }
+            before.push(plan);
+        }
+    }
+    // The contract: the index leaves, and every plan stays as it was.
+    m.apply(&FrameworkMigration {
+        id: "jobs-0009-drop-state-ix",
+        ops: zn_sql::queue::state_index_drop()?,
+    })
+    .await?;
+    assert!(!state_index_present(&c).await?, "the drop left the index");
+    let mut after = Vec::new();
+    for reader in readers() {
+        for mode in modes {
+            after.push(plan_of(&c, &reader, mode).await?);
+        }
+    }
+    assert_eq!(before, after, "a plan moved when the index left");
+    // Run again (a retry of the step, or the step over a fresh install), the drop is a no-op.
+    for op in zn_sql::queue::state_index_drop()? {
+        m.apply_op(&op).await?;
+    }
+    m.unlock().await?;
+    // The busy check still reads under its bound with the index gone.
+    let sql = bound(BUSY_KINDS, 10, r#"["none", "run:3", "work"]"#, "[]");
+    buffers(&c, &sql).await?;
+    let (busy, plan) = buffers(&c, &sql).await?;
+    assert!(busy < MOST, "the busy check read {busy} buffers:\n{plan}");
     Ok(())
 }

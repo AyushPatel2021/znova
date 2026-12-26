@@ -33,8 +33,9 @@ pub const PICK_BY_ID: &str = "SELECT \"id\", \"kind\", \"run_as_user\", \"run_as
 /// now and is no longer finished; its id, payload, principal and idempotency key stay, and so does
 /// `last_error` until its next end. Raises `ZNV01` through `zn_guard` unless it changed exactly `$3`
 /// rows, so the `COMMIT` behind it answers `ROLLBACK` and no record outlives its action. The ids reach
-/// the scan as an array (`= ANY`), a primary key probe each.
-const REQUEUE: &str = "WITH u AS (UPDATE \"zn_job\" SET \"state\" = 'ready', \"attempts\" = 0, \
+/// the scan as an array (`= ANY`), a primary key probe each. Public so the plan gate
+/// (`tests/queue_plans.rs`) explains exactly this text.
+pub const REQUEUE: &str = "WITH u AS (UPDATE \"zn_job\" SET \"state\" = 'ready', \"attempts\" = 0, \
      \"run_at\" = now(), \"finished_at\" = NULL WHERE \"tenant_id\" = $1::int8 \
      AND \"id\" = ANY (ARRAY(SELECT jsonb_array_elements_text($2::jsonb)::int8)) \
      AND \"state\" = 'dead' RETURNING 1) \
