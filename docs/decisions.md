@@ -1319,7 +1319,11 @@ only wake a worker sooner.
   reviewed cross-tenant listing and its marker shape under a rolling deploy, for one listing saved:
   not taken. With the defaults 1 + 10 listings walk 1,100 skipped tenants a poll, so 5,000 cost about
   5 polls instead of 50; a worker sends at most 11 due listings a poll more than the rounds job ends
-  and wakes start, a skipped tenant still sends nothing, and nothing grows with tenants per new job
+  and wakes start. Measured on the VM (2026-12-26, Postgres 18 of `dev/compose.yaml`, 5,000 tenants
+  with one ready job each, vacuumed): 11 listings at page 100, walking from the start, took 11.5 ms of
+  statement time (`EXPLAIN (ANALYZE, BUFFERS)`, about 1.1 ms and 408 buffer hits each) once warm and
+  24.7 ms on the first pass, 37 ms through `Db::due_tenants` with the round trips; under 5 % of the
+  default poll (50 ms), so 10 stays the default, a skipped tenant still sends nothing, and nothing grows with tenants per new job
   beyond that bound. Reported: `zn_jobs_relists_total`, `zn_jobs_relist_capped_total` (the budget ran
   out while a page was still full and under one wrap: the cap is low for the tenants skipped),
   `zn_jobs_barren_tenants` (the skips kept, set after each listing and visit) and
