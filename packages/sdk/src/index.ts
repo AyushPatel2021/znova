@@ -37,7 +37,7 @@ export type { Calc, FormulaEntry, FormulaJson, Num } from "./formula.ts";
 export type { ChildList, Created, Draft, FieldsOf, LooseModel, Models, PathRef, Paths, RefInput, RefList, Row, Values as RecordValues } from "./rows.ts";
 export { defineRoles } from "./roles.ts";
 export type { RoleDef, Roles } from "./roles.ts";
-// The one bundle path a manifest's logic.file takes, for checkers outside the SDK (modules/data_check.ts).
+// The one bundle path a manifest's logic.file takes, for checkers outside the SDK.
 export { LOGIC_FILE } from "./manifest.ts";
 // Privacy declarations (decisions 7.11): `.pii({...})`, `.subject(...)`, `person` and `retention`.
 export type { PiiOptions } from "./chain.ts";

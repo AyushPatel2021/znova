@@ -500,6 +500,7 @@ impl Executor {
                         overruns = p.overruns,
                         growths = p.growths,
                         cancels = p.cancels,
+                        settle_halvings = report.data.halvings,
                         "tenant data steps done"
                     );
                     if !numbered.built {

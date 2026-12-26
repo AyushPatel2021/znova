@@ -1655,7 +1655,7 @@ a finished item moves to `docs/status-history.md`.
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):
-- `modules/data_check.ts` (measured review 2026-12-20, item 27 P2): linear lookups (one key index per module and model for references, load order and the stand-in ids of logic batches; a test counts the `key` reads of 60,000 records), a 32 MiB byte limit per file read (`ZN-M095`), bad manifest JSON and a `logic.file` outside `dist/` reported as findings (`ZN-M076`): done, merged (#131).
+- `modules/data_check.ts` (measured review 2026-12-20, item 27 P2): linear lookups (one key index per module and model for references, load order and the stand-in ids of logic batches; a test counts the `key` reads of 60,000 records), a 32 MiB byte limit per file read (`ZN-M095`), bad manifest JSON and a `logic.file` outside `dist/` reported as findings (`ZN-M076`): done, merged (#131); the checker is `packages/sdk/src/data-check.ts` since #312.
 - Mail (#3): a test pinning what `ZN-E309` does when there is no principal; a test that runs every Unicode `Cf`
   code point through the Rust format-character check (or a Unicode version bump chore); the `E308` and `E309`
   constants in numeric order in `check.rs`.
@@ -1685,6 +1685,11 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   (`ZN-M096`, with the job that starts deletes). Prerequisite of part 3: no job starts until the install
   executor's recompute pages and a shipped load's own recomputes check computed references against records
   being deleted (decisions 2.2).
+- The recompute after a big write (issue #742; decisions 2.2 "Settle pages"). First half, branch
+  `fix/settle-pages-742`: settle pages every due group (`ZN_RECOMPUTE_PAGE`, `ZN-H508`) and halves a page past a
+  size limit by lane (`zn_logic::Halving`, `zn_settle_halvings_total`); tests in `crates/zn-server/tests/logic.rs`
+  and `limits.rs` (fixture `tests/common/settle.rs`) and `crates/zn-install/tests/shipped.rs`. Second half: a
+  delete over its inline bound starts the cascade job (cascade part 3).
 
 ## Background 1: Batch B and module base follow-ups
 
@@ -1774,8 +1779,9 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    Follow-up: `zn tenant token --reset-password` is recorded only as a warning on stderr; write a
    persistent `zn_audit` record once that table exists, and optionally a zn-auth "set by bootstrap"
    marker on the credential, so a reset is visible to the tenant's administrators.
-   Module `base` is done (row above). Its follow-ups: move the data-file checks of `modules/data_check.ts`
-   into `zn-build` or `zn check`; CI also runs `zn check` and `zn test` over modules/ through the CLI
+   Module `base` is done (row above). Its follow-ups: the data-file checks moved into `zn-build`
+   (`packages/sdk/src/data-check.ts`, logic constraints in data sandboxes `data-logic.ts` run by `sandbox.ts` `logicInSandbox`, sealed by `seal.ts`, over bounded requests (`ZN_BUILD_DATA_ROWS`, `ZN_BUILD_DATA_BYTES`); every
+   `zn-build` run fails on a finding; #312, done); CI also runs `zn check` and `zn test` over modules/ through the CLI
    (`crates/zn-cli/tests/modules.rs`), next to `crates/zn-engine/tests/modules.rs` and the node:test
    logic tests; guard
    `created_by`/`updated_by` like refs now that `base:user` has read rules (background item 2): every
