@@ -1688,7 +1688,8 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   `ZN-M096`, `ZN_INSTALL_CASCADE_WAIT_MS`, `ZN-M102`, `zn migrate --cascade-wait-ms`; tests in
   `crates/zn-install/tests/cascade_hold.rs`). Left: the start (its edge guard and the comparison of a job's
   edges with `pg_constraint`), the job, the overlay and the jobs route (part 3b), the request switch and the
-  answer's contract change (part 3c), the trash and purge on the same walk (part 4). Prerequisite of part 3b:
+  answer's contract change (part 3c, which also closes the two unlocked walks #741 left: one past
+  `ZN_LOCK_CAP`, and a redo grown past it; decisions 2.2 "Left for part 3"), the trash and purge on the same walk (part 4). Prerequisite of part 3b:
   no job starts until the install executor's recompute pages and a shipped load's own recomputes check
   computed references against records being deleted (decisions 2.2).
   Follow-up (P2, with part 3b): a retired reference keeps its foreign key until the next release's contract,

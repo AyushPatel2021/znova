@@ -1093,8 +1093,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     starts no job until two more paths check computed references: the install executor's recompute pages and a
     shipped load's own recomputes write computed references without `Effects::frozen_refs` today (harmless while
     no job can exist), and nor do the static defaults a shipped load's `prepare` fills in. The job's `cursor` gets
-    an octet bound when part 3 defines its shape. Part 3 also closes
-    the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached during a walk", #741): such a walk is read without
+    an octet bound when part 3 defines its shape. Part 3c (the request switch, which sends such a walk to a
+    job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached during a walk", #741): such a walk is read without
     its lock, so a row another transaction attaches below it after the walk can go with the cascade unnoted
     until the delete runs as a job; so does a redo walk grown past the cap by the rows attached during the
     walk before it, which settles unchecked.
