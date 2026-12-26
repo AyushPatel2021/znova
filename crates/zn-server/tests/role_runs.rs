@@ -600,17 +600,19 @@ const SCHEDULE_RUN: zn_testkit::Budget = zn_testkit::Budget {
     round_trips: 11,
 };
 
-/// [`SCHEDULE_PAGE`] for a page that deletes its one record (`purge_drafts`).
+/// [`SCHEDULE_PAGE`] for a page that deletes its one record (`purge_drafts`). Its walk of what the
+/// delete reaches is a cursor declared with its first page, two statements in one round trip (one
+/// statement fewer before, a capped read; docs/decisions.md 2.2 "On the write path, as built").
 const DELETE_PAGE: zn_testkit::Budget = zn_testkit::Budget {
-    statements: 18,
+    statements: 19,
     round_trips: 11,
 };
 
 /// [`DELETE_PAGE`] for 100 records: a savepoint sent with one locking read, one walk of what the
 /// deletes reach and one delete (315 statements and 310 round trips before, three of each per
-/// record).
+/// record), the walk two statements of one round trip as in [`DELETE_PAGE`].
 const DELETE_RUN: zn_testkit::Budget = zn_testkit::Budget {
-    statements: 19,
+    statements: 20,
     round_trips: 11,
 };
 
