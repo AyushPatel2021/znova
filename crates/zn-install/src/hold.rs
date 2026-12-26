@@ -675,6 +675,11 @@ impl<'a> ContractHolds<'a> {
         &self.held
     }
 
+    /// The data connection the holds are read on: the schema half lists the delete jobs on it too.
+    pub(crate) fn db(&self) -> &'a Db {
+        self.db
+    }
+
     /// Every tenant that holds back a contract, the ones outside the run read on the first call:
     /// one listing statement per page of [`zn_sql::across::MAX_HELD_LIMIT`] held tenants of the
     /// database, then one statement per held tenant outside the run ([`held_beyond`]).
@@ -739,6 +744,11 @@ impl<'a> ContractHolds<'a> {
             !known.is_empty()
         };
         Ok((known, blocked))
+    }
+
+    /// The run's tenants (the contract lock's check reads their delete jobs again).
+    pub(crate) fn run(&self) -> &'a [TenantId] {
+        self.run
     }
 }
 

@@ -332,7 +332,9 @@ fn spent_request_deadline_does_not_halve() -> Result {
             |r| r.layer(from_fn(test_principal)),
         );
         let (answer, _) = set_terms(&s, 1, "new").await?;
-        assert_eq!(answer.0, StatusCode::SERVICE_UNAVAILABLE, "{}", answer.1);
+        let (status, code, _) = common::err(&answer);
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{}", answer.1);
+        assert!(matches!(code, "ZN-H423" | "ZN-H419"), "{}", answer.1);
         assert_eq!(s.state.runtime().settle_stats().request, 0);
         assert!(echoing(&s, 1, "old", 10).await);
         Ok(())
@@ -374,9 +376,15 @@ fn constraint_pass_halves_on_the_request_lane() -> Result {
         // The 20 echoes make `line_fits` due on the 20 lines: the recompute page of 20 halves once
         // (as in `input_limit_halves_and_succeeds`) and the constraint page of 20, whose load
         // reads the same 500-byte descriptions, halves once more.
-        let (answer, _) = set_terms(&s, 3, "new").await?;
+        let (answer, halved) = set_terms(&s, 3, "new").await?;
         assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
         assert!(echoing(&s, 3, "new", 20).await);
+        // Rule 17: the whole write with both halvings, each failed page's statements included.
+        zn_testkit::Budget {
+            statements: 27,
+            round_trips: 26,
+        }
+        .check("a constraint page halved on the request lane", halved)?;
         let stats = s.state.runtime().settle_stats();
         assert_eq!((stats.request, stats.job), (2, 0), "{stats:?}");
         Ok(())
@@ -398,9 +406,16 @@ fn constraint_pass_halves_on_the_job_lane() -> Result {
             zn_jobs::RunAs::Role("sales:manager".into()),
         );
         let id = common::jobs::add(&s, &job).await?;
-        let outcomes = worker.pass(s.acme).await?.outcomes;
+        let (pass, halved) = zn_testkit::measure(worker.pass(s.acme)).await;
+        let outcomes = pass?.outcomes;
         assert_eq!(outcomes, [(id, zn_jobs::Outcome::Done)], "{outcomes:?}");
         assert!(echoing(&s, 1, "By the job", 20).await);
+        // Rule 17: the whole pass (claim, the schedule's write with both halvings, the job's end).
+        zn_testkit::Budget {
+            statements: 37,
+            round_trips: 29,
+        }
+        .check("a constraint page halved on the job lane", halved)?;
         let stats = s.state.runtime().settle_stats();
         assert_eq!((stats.job, stats.request), (2, 0), "{stats:?}");
         Ok(())

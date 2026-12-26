@@ -1677,14 +1677,24 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   child that imports SDK sources only and by the parser child; the sandbox only reads it (decisions 4 "The compile
   cache"; tests in `packages/sdk/test/compile-cache.test.ts`): merged (#382).
 - Deletes too big for one request (decisions 2.2 "Deletes too big for one request"): the walk in one evaluation
-  merged (#713, #721). Part 2, branch `feat/cascade-tables`: the tables `zn_cascade` and `zn_cascade_work`
+  merged (#713, #721). Part 2 merged (#730): the tables `zn_cascade` and `zn_cascade_work`
   (`sql-0011-cascade`), the transaction id in every writing transaction's opening statement, the checks for
   records being deleted composed into statements already sent, and `409 ZN-H444` (tests in
-  `crates/zn-server/tests/cascade.rs`). Left: the start, the job, the
-  jobs route and the settings (part 3), the trash and purge on the same walk (part 4), and the install wait
-  (`ZN-M096`, with the job that starts deletes). Prerequisite of part 3: no job starts until the install
-  executor's recompute pages and a shipped load's own recomputes check computed references against records
-  being deleted (decisions 2.2).
+  `crates/zn-server/tests/cascade.rs`). Part 3a, branch `feat/cascade-3a` (the install hold): a shipped
+  reference to a record being deleted waits unrecorded; `sql-0012-cascade-tenants` (the cross-tenant listing
+  `zn_cascade_tenants`, the check pass's scratch table `zn_cascade_value`, `zn_cascade.ahead` and `queue_job`);
+  the edge key, the phase key and the foreign key action read on the migrator (tests in
+  `crates/zn-sql/tests/across.rs`); the install's wait in both halves (`crates/zn-install/src/cascade.rs`,
+  `ZN-M096`, `ZN_INSTALL_CASCADE_WAIT_MS`, `ZN-M102`, `zn migrate --cascade-wait-ms`; tests in
+  `crates/zn-install/tests/cascade_hold.rs`). Left: the start (its edge guard and the comparison of a job's
+  edges with `pg_constraint`), the job, the overlay and the jobs route (part 3b), the request switch and the
+  answer's contract change (part 3c, which also closes the two unlocked walks #741 left: one past
+  `ZN_LOCK_CAP`, and a redo grown past it; decisions 2.2 "Left for part 3"), the trash and purge on the same walk (part 4). Prerequisite of part 3b:
+  no job starts until the install executor's recompute pages and a shipped load's own recomputes check
+  computed references against records being deleted (decisions 2.2).
+  Follow-up (P2, with part 3b): a retired reference keeps its foreign key until the next release's contract,
+  so a delete too big for one request through its table will answer `ZN-H445` for a release cycle; the remedy
+  is `zn migrate --contract` once the old release stopped, and the start's refusal should say so.
 - The recompute after a big write (issue #742; decisions 2.2 "Settle pages"). First half, branch
   `fix/settle-pages-742`: settle pages every due group (`ZN_RECOMPUTE_PAGE`, `ZN-H508`) and halves a page past a
   size limit by lane (`zn_logic::Halving`, `zn_settle_halvings_total`); tests in `crates/zn-server/tests/logic.rs`

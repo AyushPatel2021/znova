@@ -191,6 +191,17 @@ fn migrate_refuses_a_compute_deadline_out_of_range_before_connecting() {
         assert_eq!((status, out.as_str()), (1, ""), "{bad}: {err}");
         assert!(err.starts_with("ZN-M131: "), "{bad}: {err}");
     }
+    for bad in ["86400001", "-1", "soon"] {
+        let (status, out, err) = zn(&["migrate", "--cascade-wait-ms", bad], dir.path(), &vars);
+        assert_eq!((status, out.as_str()), (1, ""), "{bad}: {err}");
+        assert!(err.starts_with("ZN-M102: "), "{bad}: {err}");
+    }
+    let (status, _, err) = zn(&["migrate", "--cascade-wait-ms", "0"], dir.path(), &vars);
+    assert_eq!(status, 1, "{err}");
+    assert!(
+        !err.starts_with("ZN-M102: ") && !err.starts_with("ZN-H430"),
+        "{err}"
+    );
     for bad in ["0", "86400001", "soon"] {
         let (status, out, err) = zn(&["migrate", "--lock-wait-ms", bad], dir.path(), &vars);
         assert_eq!((status, out.as_str()), (1, ""), "{bad}: {err}");
