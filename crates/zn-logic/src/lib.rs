@@ -25,12 +25,12 @@ pub mod prepare;
 pub mod runtime;
 pub mod values;
 
-pub use effects::{Broken, Change, Effects};
+pub use effects::{Broken, Change, Effects, Halving};
 pub use error::LogicFault;
 pub use load::{Loader, NewRow, Tree, Trusted, Visible};
 pub use plan::{Group, Plan, StoredColumns};
 pub use prepare::{Create, prepare};
-pub use runtime::Runtime;
+pub use runtime::{Runtime, SettleStats};
 
 // Appended: the logic input limit setting (RT-5).
 pub use runtime::InputBytes;

@@ -408,6 +408,14 @@ pub fn write_outcome(out: &mut dyn Write, o: &Outcome) -> Result<(), CliError> {
                 p.cancels
             )?;
         }
+        if t.data.halvings > 0 {
+            writeln!(
+                out,
+                "tenant {} shipped data: {} settle page halving(s) (fewer with a smaller \
+                 ZN_INSTALL_PAGE_ROWS)",
+                t.tenant.0, t.data.halvings
+            )?;
+        }
     }
     for h in &o.holds {
         writeln!(
@@ -619,7 +627,10 @@ mod tests {
         let report = zn_install::TenantReport {
             tenant: TenantId(2),
             roles: zn_install::roles::Roles::default(),
-            data: zn_install::shipped::Loaded::default(),
+            data: zn_install::shipped::Loaded {
+                halvings: 3,
+                ..zn_install::shipped::Loaded::default()
+            },
             modules: vec!["shop".to_owned()],
             removed: vec![],
             recomputed: 9,
@@ -659,6 +670,13 @@ mod tests {
             text.contains(
                 "tenant 2 recompute: 5 page(s), longest 40 ms (compute 30 ms), 1 lock retry(s), \
                  2 halving(s), 1 second try(s), 3 over the page budget, 4 regrown, 5 cancelled"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "tenant 2 shipped data: 3 settle page halving(s) (fewer with a smaller \
+                 ZN_INSTALL_PAGE_ROWS)"
             ),
             "{text}"
         );
