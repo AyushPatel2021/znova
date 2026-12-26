@@ -9,7 +9,8 @@
 // The condition is recorded like a rule's (`condition.ts`) into the manifest constraint
 // `{ kind: "caller", name, filter, message, field? }`; `defineModel` has no builder for it. The SDK refuses at
 // authoring what `zn check` refuses as ZN-E540 to ZN-E542: a path past the written row (ZN-M200), a condition
-// that never names the caller (ZN-M201) and a `field` the condition does not name (ZN-M202).
+// that never names the caller or names the tenant (ZN-M201), and a `field` the condition does not name or that is
+// a system column (ZN-M202).
 
 import { chainComputed, chainType, type FieldChain } from "./chain.ts";
 import { recordCondition } from "./condition.ts";
@@ -22,8 +23,8 @@ import type { ConstraintJson } from "./manifest.ts";
 export type CallerConstraintJson = Extract<ConstraintJson, { readonly kind: "caller" }>;
 
 /**
- * The `$ctx` keys that name the caller. `tenant` is not one: every statement is filtered by the tenant already,
- * so a condition that names only the tenant judges nothing about who writes.
+ * The `$ctx` keys that name the caller. `tenant` is never a key: every statement is filtered by the tenant
+ * already, so a condition naming it judges nothing about who writes, and it is refused wherever it stands.
  */
 export const CALLER_KEYS: readonly string[] = ["user", "company", "companies"];
 
@@ -41,6 +42,13 @@ export function callerConstraint(model: string, name: string, lambda: unknown, m
     named.add(path);
     contextKeys(value, keys);
   }
+  if (keys.has("tenant")) {
+    throw new DefinitionError(
+      `${what} names me.tenant, which is never a key of a caller check`,
+      "every statement is filtered by the tenant already: drop the me.tenant branch and compare the row with me.user, me.company or me.companies",
+      CODES.callerContext,
+    );
+  }
   if (!CALLER_KEYS.some((key) => keys.has(key))) {
     throw new DefinitionError(
       `${what} names neither me.user, me.company nor me.companies`,
@@ -48,14 +56,21 @@ export function callerConstraint(model: string, name: string, lambda: unknown, m
       CODES.callerContext,
     );
   }
-  if (field !== undefined && (typeof field !== "string" || !named.has(field))) {
+  if (field !== undefined && !named.has(field as string)) {
     throw new DefinitionError(
       `${what} points at ${typeof field === "string" ? field : `a ${typeof field}`}, which its condition does not name`,
       `point at a field the condition names: ${[...named].sort().join(", ")}`,
       CODES.callerField,
     );
   }
-  return { kind: "caller", name, filter, message, ...(field === undefined ? {} : { field }) };
+  if (typeof field === "string" && isSystemColumnName(field)) {
+    throw new DefinitionError(
+      `${what} points at ${field}, a system column`,
+      "point at an editable field the condition names, or leave field out",
+      CODES.callerField,
+    );
+  }
+  return { kind: "caller", name, filter, message, ...(field === undefined ? {} : { field: field as string }) };
 }
 
 /** Refuses a path a caller check may not read: past the written row, a list of records or a computed field. */
@@ -64,13 +79,11 @@ function ownPath(what: string, path: string, fields: { readonly [name: string]: 
   const head = dot === -1 ? path : path.slice(0, dot);
   const chain = Object.hasOwn(fields, head) ? fields[head] : undefined;
   const fix = "a caller check reads the written row's own stored fields and system columns: compare a reference itself (o.company.in(me.companies)), or judge related or computed values in a logic check { uses, test }";
+  // recordCondition has refused a name that is neither a field nor a system column already.
   if (chain !== undefined) {
     const kind = chainType(chain).kind;
     if (kind === "ref_many" || kind === "children") throw new DefinitionError(`${what} reads ${head}, a ${kind} field`, fix, CODES.callerRead);
     if (chainComputed(chain) !== undefined) throw new DefinitionError(`${what} reads ${head}, a computed field`, fix, CODES.callerRead);
-  } else if (!isSystemColumnName(head)) {
-    // recordCondition refuses an unknown name first; kept so that this check stands on its own.
-    throw new DefinitionError(`${what} reads ${head}, which is not a field of the model`, fix, CODES.callerRead);
   }
   if (dot !== -1) throw new DefinitionError(`${what} reads ${path}, a field of another model through ${head}`, fix, CODES.callerRead);
 }

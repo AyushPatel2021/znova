@@ -107,7 +107,6 @@ export const Wrong = model("test:wrong", {
   checks: {
     // @ts-expect-error: a condition, not a boolean
     bad: { where: (o) => o.state === "draft", message: "x" },
-
   },
   actions: {
     touch: {

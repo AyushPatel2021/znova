@@ -75,25 +75,30 @@ test("a caller check reading past the written row is ZN-M200: another model, a r
   assert.match(refusal(cases[0]?.[1]) as string, /fix: a caller check reads the written row's own stored fields and system columns/);
 });
 
-test("a caller check that never names the caller is ZN-M201, today() or the tenant alone included", () => {
+test("a caller check that never names the caller, or names the tenant anywhere, is ZN-M201", () => {
   const cases: readonly [string, (o: Own, me: Ctx) => unknown][] = [
     ["the row alone", (o) => o.state.is("draft")],
     ["today() alone", (o) => o.due.gte(today())],
-    ["the tenant alone", (o, me) => o.owner.is(me.tenant)],
   ];
   for (const [what, caller] of cases) {
     assert.match(refusal(caller) as string, /ZN-M201: caller check mine of t:order names neither me\.user, me\.company nor me\.companies\n {2}fix: a caller check compares the written row with the caller/, what);
+  }
+  // The tenant is never a key: refused alone and beside a branch that names the caller.
+  for (const caller of [(o: Own, me: Ctx) => o.owner.is(me.tenant), (o: Own, me: Ctx) => o.owner.is(me.user).or(o.company.is(me.tenant))]) {
+    assert.match(refusal(caller) as string, /ZN-M201: caller check mine of t:order names me\.tenant, which is never a key of a caller check\n {2}fix: every statement is filtered by the tenant already/);
   }
   // One branch naming the caller is enough.
   assert.equal(refusal((o: Own, me: Ctx) => o.due.gte(today()).or(o.owner.is(me.user))), "no refusal");
 });
 
-test("a caller check's field must be one its condition names (ZN-M202)", () => {
+test("a caller check's field must be an editable field its condition names (ZN-M202)", () => {
   const caller = (o: Own, me: Ctx): unknown => o.owner.is(me.user).or(o.state.is("draft"));
   assert.equal(refusal(caller, "state"), "no refusal");
   assert.match(refusal(caller, "number") as string, /ZN-M202: caller check mine of t:order points at number, which its condition does not name\n {2}fix: point at a field the condition names: owner, state/);
   assert.match(refusal(caller, "nope") as string, /ZN-M202: .* points at nope/);
   assert.match(refusal(caller, 3) as string, /ZN-M202: .* points at a number/);
+  // A system column the condition names is still no field to point the user at.
+  assert.match(refusal((o: Own, me: Ctx) => o.created_by.is(me.user), "created_by") as string, /ZN-M202: caller check mine of t:order points at created_by, a system column\n {2}fix: point at an editable field/);
 });
 
 test("a caller check is one form of a check, a recorded lambda, and an extension switches it off by name", () => {

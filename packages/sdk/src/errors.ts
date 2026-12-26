@@ -114,9 +114,9 @@ export const CODES = {
   blank: "ZN-E119",
   /** A caller check reads past the written row: another model, a `ref_many` or `children` field, or a computed field. */
   callerRead: "ZN-M200",
-  /** A caller check's condition names none of `me.user`, `me.company` and `me.companies`. */
+  /** A caller check's condition names none of `me.user`, `me.company` and `me.companies`, or names `me.tenant`. */
   callerContext: "ZN-M201",
-  /** A caller check's `field` is not one its condition names. */
+  /** A caller check's `field` is not one its condition names, or is a system column. */
   callerField: "ZN-M202",
 } as const;
 
