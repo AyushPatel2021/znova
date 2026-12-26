@@ -9,6 +9,7 @@ import { checkData } from "../data-check.ts";
 import { type BuildWarning, DefinitionError } from "../errors.ts";
 import type { Decisions } from "../lock.ts";
 import { logicInSandbox } from "../sandbox.ts";
+import { dataCheckCache } from "../stamp.ts";
 import { cacheFolder, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS, COPY_BYTES, DATA_BYTES, DATA_ROWS, type Env, RESULT_BYTES, SANDBOX_HEAP_MB, SANDBOX_MS, SANDBOXES, VIEW_HEAP_MB, VIEW_MS, wholeSetting } from "../settings.ts";
 
 export const HELP = `usage: zn-build <module-dir>... [--rename OLD=NEW]... [--retire KEY]... [--frozen] [--rebuild] [--module-path DIR]...
@@ -95,7 +96,9 @@ must be a regular file (ZN-M076) of at most 32 MiB (ZN-M095). Logic constraints 
 evaluation sandbox's flags and limits, on the bundle text that was hashed, up to ZN_BUILD_SANDBOXES at once:
 a module's rows go over as many requests as they take, each of at most ZN_BUILD_DATA_ROWS rows (default 10000,
 1 to 10000000) and ZN_BUILD_DATA_BYTES bytes of values (default 8388608, 1 to 268435456; one row at least).
-Install checks the same again (ZN-M088).
+Install checks the same again (ZN-M088). With the build cache, a check whose inputs are all as at the last check
+of the same folders that found nothing (every byte it reads, the day the logic constraints are given, the SDK,
+Node and the settings above) runs no logic constraint again; --rebuild runs it again.
 
 Vue's parser reads each view file (views/*.vue) in a worker thread that may take ZN_BUILD_VIEW_MS
 milliseconds per file (default 10000, 100 to 3600000) and hold ZN_BUILD_VIEW_HEAP_MB MiB of heap
@@ -243,12 +246,18 @@ export async function main(
     // The shipped records of the folders just built, against their manifests (#312), the logic constraints in
     // bounded requests, each in a data sandbox reading the compile cache the build used (its warnings were given).
     const compile = cache === undefined ? undefined : compileFolder(cache, () => undefined);
-    const runLogic = logicInSandbox({ timeoutMs: wholeSetting(SANDBOX_MS, undefined, env), heapMb: wholeSetting(SANDBOX_HEAP_MB, undefined, env), resultBytes: wholeSetting(RESULT_BYTES, undefined, env), compile });
+    const caps = { timeoutMs: wholeSetting(SANDBOX_MS, undefined, env), heapMb: wholeSetting(SANDBOX_HEAP_MB, undefined, env), resultBytes: wholeSetting(RESULT_BYTES, undefined, env) };
+    const sandboxes = wholeSetting(SANDBOXES, undefined, env);
+    // A clean check of inputs all as they are now is not run again (#779): every setting of the check is in its key.
+    const settings = [`${SANDBOX_MS.name} ${String(caps.timeoutMs)}`, `${SANDBOX_HEAP_MB.name} ${String(caps.heapMb)}`, `${RESULT_BYTES.name} ${String(caps.resultBytes)}`, `${DATA_ROWS.name} ${String(requestRows)}`, `${DATA_BYTES.name} ${String(requestBytes)}`, `${SANDBOXES.name} ${String(sandboxes)}`];
+    const stamps = cache === undefined ? undefined : dataCheckCache(cache, args.dirs, settings, warn);
+    const dataCache = stamps === undefined || !args.rebuild ? stamps : { hit: () => false, passed: stamps.passed };
     const findings = await checkData(args.dirs, {
-      runLogic,
+      runLogic: logicInSandbox({ ...caps, compile }),
       requestRows,
       requestBytes,
-      sandboxes: wholeSetting(SANDBOXES, undefined, env),
+      sandboxes,
+      ...(dataCache === undefined ? {} : { cache: dataCache }),
     });
     for (const finding of findings) stderr(`zn-build: ${finding}\n`);
     return findings.length > 0 ? 1 : 0;

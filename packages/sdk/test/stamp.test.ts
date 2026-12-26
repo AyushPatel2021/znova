@@ -11,7 +11,7 @@ import { test } from "node:test";
 import type { BuildManyOptions, BuildResult } from "../src/build.ts";
 import { main } from "../src/cli/build.ts";
 import type { BuildWarning } from "../src/errors.ts";
-import { pruneStamps, readStamp, type Stamp, STAMP_FORMAT, sha256Hex, stampFolder, toolsHash, treeHash, writeStamp } from "../src/stamp.ts";
+import { DATA_STAMP_MS, dataCheckCache, pruneStamps, readStamp, type Stamp, STAMP_FORMAT, sha256Hex, stampFolder, toolsHash, treeHash, writeStamp } from "../src/stamp.ts";
 import { buildMany, copyExample, MODEL_TS, MODULE_TS, SPEC, withScratch, writeModule } from "./helpers.ts";
 
 /** A parser that finds every file clean and logs each start to the file a folder's `parser-log.ts` names. */
@@ -624,7 +624,64 @@ test("pruning reads only the tag's signature, from a regular file it opened with
     pruneStamps(cache, warn);
     assert.deepEqual(warnings, []);
     assert.equal(existsSync(dead), false);
-    // A temporary stamp is a new file: one planted at its name is never written through.
-    assert.ok(readFileSync(new URL("../src/stamp.ts", import.meta.url).pathname, "utf8").includes('writeFileSync(temporary, `${JSON.stringify(stamp)}\\n`, { mode: 0o600, flag: "wx" })'));
+    // A temporary stamp is a new file: one planted at its name is never written through (`writeEntry`).
+    assert.ok(readFileSync(new URL("../src/stamp.ts", import.meta.url).pathname, "utf8").includes('writeFileSync(temporary, text, { mode: 0o600, flag: "wx" })'));
+  });
+});
+
+test("a data check stamp names its set of folders, and its key the settings and inputs; a foreign or broken one is a miss; old ones are pruned (#779)", async () => {
+  await withScratch(async (dir) => {
+    const cache = join(dir, "cache");
+    const warnings: string[] = [];
+    const warn = (w: BuildWarning): void => {
+      warnings.push(`${w.code}: ${w.message}`);
+    };
+    const one = join(dir, "one");
+    const two = join(dir, "two");
+    const settings = ["ZN_BUILD_SANDBOX_MS 60000"];
+    const stamps = dataCheckCache(cache, [two, one], settings, warn);
+    assert.ok(stamps !== undefined);
+    assert.equal(stamps.hit("a"), false, "no stamp yet");
+    stamps.passed("a");
+    assert.equal(stamps.hit("a"), true);
+    assert.equal(stamps.hit("b"), false, "other inputs");
+    // The set is the folders' set: their order does not matter, another folder does.
+    assert.equal(dataCheckCache(cache, [one, two], settings, warn)?.hit("a"), true);
+    assert.equal(dataCheckCache(cache, [one], settings, warn)?.hit("a"), false);
+    assert.equal(dataCheckCache(cache, [one, two], ["ZN_BUILD_SANDBOX_MS 60001"], warn)?.hit("a"), false, "another setting");
+    const [name] = readdirSync(stampFolder(cache)).filter((n) => n.startsWith("data-"));
+    assert.ok(name !== undefined);
+    assert.equal(name, `data-${sha256Hex([one, two].sort().join("\0"))}.json`);
+    const path = join(stampFolder(cache), name);
+    // A broken stamp, or one of another format, is a miss.
+    const good = readFileSync(path, "utf8");
+    writeFileSync(path, "{ not json");
+    assert.equal(stamps.hit("a"), false);
+    writeFileSync(path, good.replace(`"format":${String(STAMP_FORMAT)}`, `"format":${String(STAMP_FORMAT + 1)}`));
+    assert.equal(stamps.hit("a"), false);
+    // One another user could write to is a miss with a warning (ZN-M123), and a later clean check replaces it.
+    writeFileSync(path, good);
+    chmodSync(path, 0o666);
+    assert.equal(stamps.hit("a"), false);
+    assert.match(warnings.join("\n"), /ZN-M123: the build cache entry .*data-.* is writable by its group or others .*; the data check runs/);
+    stamps.passed("a");
+    assert.equal(stamps.hit("a"), true);
+    // A cache folder another user could write to is not used at all (the build warned about it already).
+    chmodSync(cache, 0o777);
+    assert.equal(dataCheckCache(cache, [one, two], settings, warn), undefined);
+    chmodSync(cache, 0o700);
+    // Pruning: a data stamp no clean check wrote for DATA_STAMP_MS goes, a newer one and its leftovers' rules hold.
+    const leftover = `data-${"e".repeat(64)}.json.1.abcd0123.tmp`;
+    writeFileSync(join(stampFolder(cache), leftover), "{");
+    const old = (Date.now() - DATA_STAMP_MS - 60_000) / 1000;
+    const stale = `data-${"f".repeat(64)}.json`;
+    writeFileSync(join(stampFolder(cache), stale), good);
+    utimesSync(join(stampFolder(cache), stale), old, old);
+    utimesSync(join(stampFolder(cache), leftover), old, old);
+    pruneStamps(cache, warn);
+    const left = readdirSync(stampFolder(cache));
+    assert.equal(left.includes(stale), false, "the old data stamp is pruned");
+    assert.equal(left.includes(leftover), false, "and a leftover of a stopped write");
+    assert.equal(left.includes(name), true, "the fresh one is kept");
   });
 });
