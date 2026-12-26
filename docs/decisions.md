@@ -1123,7 +1123,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     (`ZN_LOGIC_DEADLINE_MS`) and the request's. When the request's came first (`ZN_REQUEST_TIMEOUT_MS` at most the
     logic deadline), the cut leaves no room, no smaller page could finish, and the request answers as before.
     When the logic deadline came first (the request timeout goes up to 600 s), a smaller page may finish, so it
-    halves: answering at once would refuse a page that fits at half its size, a data cap (review of #760).
+    halves: answering at once would refuse a page that fits at half its size, a data cap (review of #760). If the
+    request's deadline runs out between the decision to halve and the retried call, that call is refused at once
+    (`ZN-L611`) and the request still answers `503 ZN-H423`.
   - *Only before the write.* A fault halves only before the page's `UPDATE` (`PageFault::Unwritten`): in the
     load, the call or the read of the current values, and anywhere in a constraint page, which writes nothing. A
     fault in the `UPDATE` or after it (the read behind a short write that tells a frozen reference,
