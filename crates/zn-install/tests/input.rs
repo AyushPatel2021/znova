@@ -200,6 +200,9 @@ async fn shipped_records_whose_logic_reads_over_the_input_limit_hold_their_tenan
         .await?;
     assert!(outcome.held.is_empty(), "{:?}", outcome.held);
     assert_eq!(outcome.tenants.len(), 2);
+    for moved in &outcome.tenants {
+        assert!(moved.data.halvings > 0, "{:?}", moved.data);
+    }
     // Under 64 bytes even one currency reads over the limit: each tenant is held (its records
     // rolled back) and the run stops nobody else; the next run with the default limit moves them.
     let (t, executor) = database().await?;

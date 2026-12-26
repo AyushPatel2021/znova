@@ -368,6 +368,20 @@ pub async fn within<F: Future>(deadline: Instant, work: F) -> F::Output {
     REQUEST_DEADLINE.scope(deadline, work).await
 }
 
+/// Whether the deadline of the request or job the running task serves ([`within`]) is still
+/// ahead; `true` outside any (the install). A settle page cut at a call's deadline halves only
+/// then (docs/decisions.md 2.2 "Settle pages").
+pub(crate) fn deadline_ahead() -> bool {
+    deadline_ahead_at(Instant::now())
+}
+
+/// [`deadline_ahead`] at `now`.
+fn deadline_ahead_at(now: Instant) -> bool {
+    REQUEST_DEADLINE
+        .try_with(|request| now < *request)
+        .unwrap_or(true)
+}
+
 /// The deadline of a call submitted now: `own` from now, or the request's deadline if earlier.
 fn deadline_for(own: Duration) -> Instant {
     let own = Instant::now() + own;
@@ -482,13 +496,13 @@ impl Runtime {
 
 // ── Settle halvings | docs/decisions.md 2.2 "Settle pages" ──
 
-/// Settle pages tried again at half their ids, by lane, since the process started (rule 20; the
-/// server's metrics listener reads it as `zn_settle_halvings_total`).
+/// Settle pages of the server's lanes tried again at half their ids since the process started
+/// (rule 20; the server's metrics listener reads it as `zn_settle_halvings_total`). The install's
+/// halvings are reported by the install itself, per tenant ([`crate::Effects::halvings`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SettleStats {
     pub request: u64,
     pub job: u64,
-    pub install: u64,
 }
 
 /// The counters behind [`SettleStats`].
@@ -496,29 +510,28 @@ pub struct SettleStats {
 struct Halvings {
     request: AtomicU64,
     job: AtomicU64,
-    install: AtomicU64,
 }
 
 impl Runtime {
-    /// Counts one settle page of `lane` tried again at half its ids.
+    /// Counts one settle page of `lane` tried again at half its ids (the install's are counted by
+    /// its own report, not here).
     pub(crate) fn halved(&self, lane: crate::effects::Halving) {
         use crate::effects::Halving;
         let counter = match lane {
             Halving::Request => &self.halvings.request,
             Halving::Job => &self.halvings.job,
-            Halving::Install => &self.halvings.install,
+            Halving::Install => return,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Settle pages tried again at half their ids, by lane (rule 20).
+    /// Settle pages of the server's lanes tried again at half their ids (rule 20).
     #[must_use]
     pub fn settle_stats(&self) -> SettleStats {
         let read = |c: &AtomicU64| c.load(Ordering::Relaxed);
         SettleStats {
             request: read(&self.halvings.request),
             job: read(&self.halvings.job),
-            install: read(&self.halvings.install),
         }
     }
 }
@@ -966,7 +979,7 @@ mod tests {
         assert_eq!(taken.get(), Some(&at), "the first take is kept");
     }
 
-    /// Each lane's halvings are counted apart, from zero.
+    /// Each server lane's halvings are counted apart, from zero; the install's are not counted here.
     #[test]
     fn settle_halvings_count_by_lane() {
         use crate::effects::Halving;
@@ -976,13 +989,20 @@ mod tests {
         r.halved(Halving::Job);
         r.halved(Halving::Job);
         r.halved(Halving::Install);
-        assert_eq!(
-            r.settle_stats(),
-            SettleStats {
-                request: 1,
-                job: 2,
-                install: 1
-            }
-        );
+        assert_eq!(r.settle_stats(), SettleStats { request: 1, job: 2 });
+    }
+
+    /// The deadline is ahead outside any request, and inside one until it passes.
+    #[tokio::test]
+    async fn the_deadline_is_ahead_until_it_passes() {
+        let now = Instant::now();
+        assert!(deadline_ahead_at(now), "outside a request");
+        let until = now + Duration::from_secs(60);
+        within(until, async {
+            assert!(deadline_ahead_at(now));
+            assert!(!deadline_ahead_at(until), "spent at the deadline");
+            assert!(!deadline_ahead_at(until + Duration::from_millis(1)));
+        })
+        .await;
     }
 }

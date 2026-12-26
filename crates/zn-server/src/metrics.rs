@@ -848,9 +848,9 @@ const LOGIC_EVICTIONS: Family = Family {
 
 const SETTLE_HALVINGS: Family = Family {
     name: "zn_settle_halvings_total",
-    help: "Settle pages tried again at half their ids after a size limit (or, off requests, the \
-           logic deadline), by lane (request; job: a job's write; install: a shipped load in \
-           this process).",
+    help: "Settle pages tried again at half their ids after a size limit or a logic call's \
+           deadline while the request's or job's own was still ahead, by lane (request; job: a \
+           job's write).",
 };
 
 /// The module logic pool (`zn_logic::Runtime::stats`, nothing when no module has logic) and the
@@ -865,11 +865,7 @@ impl Source for Logic {
             fair_samples(out, "logic_compile", &slots);
         }
         let settle: zn_logic::SettleStats = self.0.runtime().settle_stats();
-        for (lane, n) in [
-            ("request", settle.request),
-            ("job", settle.job),
-            ("install", settle.install),
-        ] {
+        for (lane, n) in [("request", settle.request), ("job", settle.job)] {
             out.counter(SETTLE_HALVINGS, &[("lane", lane)], n as f64);
         }
         let Some(p) = self.0.runtime().stats() else {

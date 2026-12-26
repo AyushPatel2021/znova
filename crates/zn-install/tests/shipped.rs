@@ -220,7 +220,8 @@ async fn an_upgrade_writes_only_what_the_tenant_left_as_shipped() -> Result {
             updated: 1,
             kept: 1,
             skipped: 0,
-            retired: 1
+            retired: 1,
+            halvings: 0
         }
     );
     let chf = currency(t.db(), &outcome, "chf").await?;
@@ -1011,7 +1012,8 @@ async fn shipped_records_draw_before_the_commit_and_a_release_never_moves_a_numb
             updated: 1,
             kept: 2,
             skipped: 0,
-            retired: 0
+            retired: 0,
+            halvings: 0
         }
     );
     assert_eq!(

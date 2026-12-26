@@ -1028,10 +1028,14 @@ fn audit_writes_scraped(text: &str) {
 }
 
 /// The settle pages halved, by lane, whether or not a module has logic (decisions 2.2 "Settle
-/// pages"): none yet.
+/// pages"): none yet. The install's are in its own report, never a server series.
 fn settle_scraped(text: &str) {
-    for lane in ["request", "job", "install"] {
+    for lane in ["request", "job"] {
         let series = format!("zn_settle_halvings_total{{lane=\"{lane}\"}} 0");
         assert!(text.contains(&series), "{series}: {text}");
     }
+    assert!(
+        !text.contains("zn_settle_halvings_total{lane=\"install\"}"),
+        "{text}"
+    );
 }

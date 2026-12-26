@@ -908,7 +908,8 @@ async fn load_module(
             broken: lines,
         });
     }
-    let report = load.report;
+    let mut report = load.report;
+    report.halvings = load.effects.halvings();
     let numbering = std::mem::take(&mut load.numbering);
     drop(load);
     // The draw goes last, after every lock the load took, and commits with it.

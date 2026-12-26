@@ -851,7 +851,9 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 halvings (a page past the logic deadline or
                                                 memory limit) and
                                                 second tries (a page of one row), pages
-                                                over the page budget,
+                                                over the page budget, its shipped data's
+                                                settle halvings (decisions 2.2 "Settle
+                                                pages"),
                                                 each tenant held with its install error, and
                                                 how many tenants were already up to date;
                                                 a release making columns nullable records

@@ -555,9 +555,9 @@ impl Config {
         };
         let listen = listen_addr(&get)?;
         let (app_role, control_role, across_role, audit_role) = roles(&get)?;
+        let log = log_level(&get)?;
         let jobs = jobs_switch(&get)?;
-        let writers = usize_of(number(&get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
-        let scanners = usize_of(number(&get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
+        let (writers, scanners) = db_lanes(&get)?;
         // No scanner: the writers lease ranges alone.
         let leased = writers.min(if scanners == 0 { writers } else { scanners });
         let share = u64::try_from(Waits::share(leased)).unwrap_or(1);
@@ -612,7 +612,7 @@ impl Config {
             request_timeout: request_timeout(&get)?,
             body_limit: body_limit(&get)?,
             tenant_cache: tenant_cache(&get)?,
-            log: log_level(&get)?,
+            log,
             answers: answer_budget(&get)?,
             observe: observe(&get, listen)?,
             install: install_pages(&get)?,
@@ -2520,6 +2520,13 @@ fn recompute_page(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigEr
     number(get, "ZN_RECOMPUTE_PAGE", default, 1, 10_000)
         .and_then(|n| u32::try_from(n).map_err(|_| err("ZN_RECOMPUTE_PAGE", "too large")))
         .map_err(|e| err(e.var, format!("ZN-H508: {}", e.reason)))
+}
+
+/// `ZN_DB_WRITERS` (1 to 256, 4 when unset) and then `ZN_DB_SCANNERS` (0 to 256, 4 when unset).
+fn db_lanes(get: &impl Fn(&str) -> Option<String>) -> Result<(usize, usize), ConfigError> {
+    let writers = usize_of(number(get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
+    let scanners = usize_of(number(get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
+    Ok((writers, scanners))
 }
 
 #[cfg(test)]

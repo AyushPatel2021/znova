@@ -74,8 +74,10 @@ pub struct Effects<'a> {
     frozen_refs: bool,
     /// Due ids per settle page ([`Effects::recompute_page`]).
     page: u32,
-    /// Which faults a settle page halves after ([`Effects::halving`]).
+    /// Which lane a settle page's halving counts under ([`Effects::halving`]).
     halving: Halving,
+    /// Settle pages this write tried again at half their ids ([`Effects::halvings`]).
+    halvings: u64,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -190,6 +192,7 @@ impl<'a> Effects<'a> {
             frozen_refs: false,
             page: RECOMPUTE_PAGE,
             halving: Halving::Request,
+            halvings: 0,
         }
     }
 
@@ -484,22 +487,45 @@ impl<'a> Effects<'a> {
                         pages.done();
                         broken.extend(found);
                     }
-                    Err(fault) => self.halve(&mut pages, live.len(), fault)?,
+                    Err(fault) => {
+                        self.halve(&mut pages, live.len(), PageFault::Unwritten(fault))?;
+                    }
                 }
             }
         }
         Ok(broken)
     }
 
-    /// Recomputes `group` for `ids` and writes the values that changed; returns those rows.
+    /// Recomputes `group` for `ids` and writes the values that changed; returns those rows. A
+    /// fault names whether it came before the page's `UPDATE` or after it ([`PageFault`]).
     async fn recompute(
         &self,
         model: &Model,
         group: &Group,
         ids: &[i64],
-    ) -> Result<Vec<i64>, LogicFault> {
-        if ids.is_empty() {
+    ) -> Result<Vec<i64>, PageFault> {
+        let (columns, rows, current) = self
+            .computed(model, group, ids)
+            .await
+            .map_err(PageFault::Unwritten)?;
+        if rows.is_empty() {
             return Ok(Vec::new());
+        }
+        self.write(model, columns, rows, &current)
+            .await
+            .map_err(PageFault::Written)
+    }
+
+    /// The values `group` computes for `ids` that differ from the stored ones: the group's
+    /// columns, those rows with their new values, and the stored values. Writes nothing.
+    async fn computed(
+        &self,
+        model: &Model,
+        group: &Group,
+        ids: &[i64],
+    ) -> Result<Computed, LogicFault> {
+        if ids.is_empty() {
+            return Ok((Vec::new(), Vec::new(), HashMap::new()));
         }
         let tree = Tree::of(group.depends.iter().map(String::as_str));
         let batch = self.loader().load(model, ids, &tree, false).await?;
@@ -544,11 +570,20 @@ impl<'a> Effects<'a> {
                 rows.push((id, next));
             }
         }
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
+        Ok((columns, rows, current))
+    }
+
+    /// Writes `rows` (values in `columns` order) over their stored values `current`; returns the
+    /// rows written.
+    async fn write(
+        &self,
+        model: &Model,
+        columns: Vec<Ident>,
+        rows: Vec<(i64, Vec<Option<Value>>)>,
+        current: &HashMap<i64, Vec<Option<Value>>>,
+    ) -> Result<Vec<i64>, LogicFault> {
         let changed: Vec<i64> = rows.iter().map(|r| r.0).collect();
-        let (filter, targets) = self.free_refs(model, &columns, &rows, &current)?;
+        let (filter, targets) = self.free_refs(model, &columns, &rows, current)?;
         let written = self
             .tx
             .update(&Update {
@@ -981,11 +1016,9 @@ fn new_targets(
 
 // ── Settle pages | docs/decisions.md 2.2 "Settle pages" ──
 
-/// Which faults a settle page is tried again at half its ids after, by where the write runs. Every
-/// lane halves after a fault of size: the logic input limit (`ZN-L612`), the answer memory
-/// (`ZN-S335`) and the engine's memory (`ZN-L602`). Only a job and the install halve after the
-/// deadline (`ZN-L601`): in a request the call's deadline is the request's, so a smaller page
-/// cannot finish in time either.
+/// Where a write runs, which its settle halvings count under (rule 20): the server reports the
+/// request and job lanes (`zn_settle_halvings_total`), the install its own report. Which faults
+/// halve does not depend on the lane ([`halves`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Halving {
     /// A request (the default).
@@ -997,27 +1030,60 @@ pub enum Halving {
     Install,
 }
 
-impl Halving {
-    /// Whether a page that failed with `fault` is tried again at half its ids.
-    #[must_use]
-    pub fn halves(self, fault: &LogicFault) -> bool {
-        match fault {
-            LogicFault::Budget { .. }
-            | LogicFault::Db {
-                error: zn_sql::DbError::AnswerMemory { .. },
-                ..
-            } => true,
-            LogicFault::Logic { error, .. } => match error.code {
-                LogicCode::InputBudget | LogicCode::Memory => true,
-                // A call cut at its deadline answers `Timeout`, unless the caller's own timer at the
-                // same instant answers first (`Expired`): both are the deadline.
-                LogicCode::Timeout | LogicCode::Expired => self != Self::Request,
-                _ => false,
-            },
-            LogicFault::Db { .. } | LogicFault::Value { .. } | LogicFault::Deleting { .. } => false,
+/// A settle page's fault, by whether the page's `UPDATE` had run.
+#[derive(Debug)]
+enum PageFault {
+    /// Before the write (the load, the call, the read of the stored values, or a check, which
+    /// writes nothing): a smaller page may succeed.
+    Unwritten(LogicFault),
+    /// The write or after it: the page's rows may hold their new values, so a smaller page would
+    /// find them unchanged and never mark what depends on them due. Never halved.
+    Written(LogicFault),
+}
+
+/// Whether a settle page that failed with `fault` is tried again at half its ids, `room` telling
+/// whether the deadline of the request or job the write runs within is still ahead (always on
+/// the install, which runs within none). A fault of size always halves: the logic input limit
+/// (`ZN-L612`), the answer memory (`ZN-S335`) and the engine's memory (`ZN-L602`). The call's
+/// deadline (`ZN-L601`, or `ZN-L609` when the caller's own timer at the same instant answers
+/// first) halves only while there is room: a call cut at the request's own deadline leaves none,
+/// so no smaller page could finish either; one cut at the shorter logic deadline
+/// (`ZN_LOGIC_DEADLINE_MS`) inside a longer request does. Nothing else halves, and nothing after
+/// a page's write.
+fn halves(fault: &PageFault, room: bool) -> bool {
+    let PageFault::Unwritten(fault) = fault else {
+        return false;
+    };
+    match fault {
+        LogicFault::Budget { .. }
+        | LogicFault::Db {
+            error: zn_sql::DbError::AnswerMemory { .. },
+            ..
+        } => true,
+        LogicFault::Logic { error, .. } => match error.code {
+            LogicCode::InputBudget | LogicCode::Memory => true,
+            LogicCode::Timeout | LogicCode::Expired => room,
+            _ => false,
+        },
+        LogicFault::Db { .. } | LogicFault::Value { .. } | LogicFault::Deleting { .. } => false,
+    }
+}
+
+impl PageFault {
+    fn into_fault(self) -> LogicFault {
+        match self {
+            Self::Unwritten(f) | Self::Written(f) => f,
         }
     }
 }
+
+/// A group's computed page before its write: the columns, the rows whose values changed (values
+/// in column order) and the stored values of the page.
+type Computed = (
+    Vec<Ident>,
+    Vec<(i64, Vec<Option<Value>>)>,
+    HashMap<i64, Vec<Option<Value>>>,
+);
 
 /// The pages of one group's due ids (sorted): `size` ids at a time, smaller once a page is halved,
 /// and kept that small for the rest of the group.
@@ -1067,25 +1133,33 @@ impl Effects<'_> {
         self.page = rows.max(1);
     }
 
-    /// Sets which faults a settle page halves after: where this write runs.
+    /// Sets the lane this write's settle halvings count under: where it runs.
     pub fn halving(&mut self, lane: Halving) {
         self.halving = lane;
     }
 
+    /// The settle pages this write tried again at half their ids so far (the install reports them
+    /// per tenant, a job on its line).
+    #[must_use]
+    pub fn halvings(&self) -> u64 {
+        self.halvings
+    }
+
     /// After a settle page failed with `fault`: `Ok` when the page is tried again at half its ids
-    /// (counted, rule 20), else the fault. The page failed before its `UPDATE` (its load, call and
-    /// read of the current values come first), so nothing is taken back.
+    /// (counted, rule 20), else the fault. Only a fault before the page's `UPDATE` halves
+    /// ([`halves`]), so nothing written is ever tried again.
     fn halve(
-        &self,
+        &mut self,
         pages: &mut Pager<'_>,
         live: usize,
-        fault: LogicFault,
+        fault: PageFault,
     ) -> Result<(), LogicFault> {
-        if self.halving.halves(&fault) && pages.halve(live) {
+        if halves(&fault, crate::runtime::deadline_ahead()) && pages.halve(live) {
             self.runtime.halved(self.halving);
+            self.halvings += 1;
             return Ok(());
         }
-        Err(fault)
+        Err(fault.into_fault())
     }
 }
 
@@ -1419,41 +1493,43 @@ mod tests {
         assert_eq!(Pager::new(&ids, 0).next(), Some(&ids[..1]));
     }
 
-    /// Faults of size halve on every lane; the deadline only off a request; nothing else halves.
+    /// Faults of size halve; the deadline only while the request's or job's own is ahead; nothing
+    /// else halves, and no fault after a page's write (else the rows it wrote would read unchanged
+    /// on the retry and what depends on them would never be due).
     #[test]
-    fn which_faults_halve_by_lane() {
+    fn which_faults_halve() {
         let logic = |code| LogicFault::Logic {
             module: "m".into(),
             function: "f".into(),
             error: LogicError::new(code, "x"),
         };
-        let budget = LogicFault::Budget {
+        let budget = || LogicFault::Budget {
             model: "m".into(),
             limit: 1,
             read: 2,
         };
-        let memory = LogicFault::Db {
+        let memory = || LogicFault::Db {
             step: "s".into(),
             error: zn_sql::DbError::AnswerMemory {
                 tenant_share: false,
                 waited_ms: 0,
             },
         };
-        let lanes = [Halving::Request, Halving::Job, Halving::Install];
-        for lane in lanes {
+        for room in [true, false] {
             for size in [
-                &budget,
-                &memory,
-                &logic(LogicCode::InputBudget),
-                &logic(LogicCode::Memory),
+                budget(),
+                memory(),
+                logic(LogicCode::InputBudget),
+                logic(LogicCode::Memory),
             ] {
-                assert!(lane.halves(size), "{lane:?}: {size}");
+                let shown = size.to_string();
+                assert!(halves(&PageFault::Unwritten(size), room), "{shown}");
             }
             for deadline in [LogicCode::Timeout, LogicCode::Expired] {
                 assert_eq!(
-                    lane.halves(&logic(deadline)),
-                    lane != Halving::Request,
-                    "{lane:?}: {deadline:?}"
+                    halves(&PageFault::Unwritten(logic(deadline)), room),
+                    room,
+                    "{deadline:?}"
                 );
             }
             for other in [
@@ -1469,7 +1545,18 @@ mod tests {
                     message: "x".into(),
                 },
             ] {
-                assert!(!lane.halves(&other), "{lane:?}: {other}");
+                let shown = other.to_string();
+                assert!(!halves(&PageFault::Unwritten(other), room), "{shown}");
+            }
+            // After the write (the read behind a short write answering `ZN-S335`, say): never.
+            for after in [
+                memory(),
+                budget(),
+                logic(LogicCode::Timeout),
+                logic(LogicCode::Memory),
+            ] {
+                let shown = after.to_string();
+                assert!(!halves(&PageFault::Written(after), room), "{shown}");
             }
         }
         assert_eq!(Halving::default(), Halving::Request);

@@ -2303,10 +2303,16 @@ fn every_target_checked(checks: usize, targets: &Cond) -> Result<(), ApiError> {
 // ── Settle pages (docs/decisions.md 2.2 "Settle pages") ──
 
 impl Writer<'_> {
-    /// Marks this write as a job's: a settle page past the logic deadline is tried again at half
-    /// its ids, where a request's answers at once (its deadline is the request's).
+    /// Marks this write as a job's: its settle halvings count under the job lane
+    /// (`zn_settle_halvings_total{lane="job"}`).
     pub fn in_job(&mut self) {
         self.effects.halving(zn_logic::Halving::Job);
+    }
+
+    /// The settle pages this write tried again at half their ids so far.
+    #[must_use]
+    pub fn halvings(&self) -> u64 {
+        self.effects.halvings()
     }
 }
 
