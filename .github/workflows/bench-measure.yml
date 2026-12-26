@@ -77,32 +77,40 @@ jobs:
             sudo dpkg --configure -a
           done
       - run: cargo fetch --locked
-      # TEMPORARY (#728): DHAT runs of zn-runtime/instantiate, the base's code against this branch's, at the
-      # default scheduling quantum and at one so long that the compile thread runs to its end in one turn
-      # (the other order of the compile thread and the caller).
+      # TEMPORARY (#728): DHAT runs of zn-runtime/instantiate, the base's code against this branch's, each also
+      # with a sleep before the caller waits for the compile, which forces the other order (the compile
+      # thread answers before the caller looks).
       - name: probe instantiate heap blocks
         env:
           ZN_BENCH_JOBS: 4
-          PROBE_ZERO: "24"
+          PROBE_ZERO: "8"
           PROBE_FIFTY: "2"
           PROBE_BASE: 852c304979263fbd64824bcb23ecd7d10d012e9a
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/probe"; mkdir -p "$out"
+          m=crates/zn-runtime/src/quickjs/mod.rs
           build() {
             cargo bench --workspace --benches --no-run --locked --message-format=json -j 4 > "$RUNNER_TEMP/cargo.json"
             jq -r 'select(.reason=="compiler-artifact" and .executable != null and .target.name=="instantiate") | .executable' "$RUNNER_TEMP/cargo.json" | tail -1
           }
+          sleep_before() {
+            test "$(grep -c "^    match $1 {" "$m")" = 1
+            sed -i "s/^    match $1 {/    std::thread::sleep(std::time::Duration::from_secs(2));\n    match $1 {/" "$m"
+            grep -n -B1 "^    match $1 {" "$m"
+          }
           cp "$(build)" "$RUNNER_TEMP/new"
+          sleep_before 'answer.wait(time)'
+          cp "$(build)" "$RUNNER_TEMP/new-sleep"
           git fetch --depth=1 origin "$PROBE_BASE"
-          git show "$PROBE_BASE:crates/zn-runtime/src/quickjs/mod.rs" > crates/zn-runtime/src/quickjs/mod.rs
+          git show "$PROBE_BASE:$m" > "$m"
           git show "$PROBE_BASE:crates/zn-runtime/src/quickjs/tests.rs" > crates/zn-runtime/src/quickjs/tests.rs
           cp "$(build)" "$RUNNER_TEMP/old"
-          for code in old new; do
-            for q in 100000 1000000000; do
-              seq 1 "$PROBE_ZERO" | xargs -P 4 -I{} valgrind --quiet --tool=dhat --scheduling-quantum=$q --dhat-out-file="$out/$code-q$q-zero-{}.json" "$RUNNER_TEMP/$code" 0
-              for i in $(seq 1 "$PROBE_FIFTY"); do valgrind --quiet --tool=dhat --scheduling-quantum=$q --dhat-out-file="$out/$code-q$q-fifty-$i.json" "$RUNNER_TEMP/$code" 50; done
-            done
+          sleep_before 'answered.recv_timeout(time)'
+          cp "$(build)" "$RUNNER_TEMP/old-sleep"
+          for code in old old-sleep new new-sleep; do
+            seq 1 "$PROBE_ZERO" | xargs -P 4 -I{} valgrind --quiet --tool=dhat --dhat-out-file="$out/$code-zero-{}.json" "$RUNNER_TEMP/$code" 0
+            for i in $(seq 1 "$PROBE_FIFTY"); do valgrind --quiet --tool=dhat --dhat-out-file="$out/$code-fifty-$i.json" "$RUNNER_TEMP/$code" 50; done
           done
           for f in "$out"/*.json; do echo "$(basename "$f") $(jq '[.pps[].tbk]|add' "$f")"; done | sort -V > "$out/totals.txt"
           sed -E 's/-[0-9]+\.json / /' "$out/totals.txt" | sort | uniq -c
