@@ -738,3 +738,47 @@ async fn a_listing_that_fails_ends_the_relist_until_the_next_wake() -> common::R
     );
     Ok(())
 }
+
+// ── a tenant whose due jobs are all of kinds no worker here runs: back-off to the burial (#776) ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_with_only_unrun_kinds_backs_off_past_the_longest_skip_to_its_burial()
+-> common::Result {
+    let t = database().await?;
+    let tx = t.db().begin(T1).await?;
+    let job = NewJob::new("gone:kind", nothing(), RunAs::Role("test:worker".into()));
+    let id = enqueue(&tx, &job).await?.ok_or("the key was taken")?;
+    tx.commit().await?;
+    // Due for all but three seconds of the hour's grace: buried three seconds from now.
+    Admin::connect(t.owner_url())
+        .await?
+        .script("UPDATE zn_job SET run_at = now() - interval '3597 seconds'")
+        .await?;
+    // A longest skip of one poll: without the burial time every visit skips one poll only, some
+    // sixty visits before the burial; with it the skip doubles up to the burial.
+    let mut config = quick();
+    config.barren_max = config.poll;
+    let handlers = Handlers::new().with("work", Recorder::new(Act::Succeed));
+    let worker = Worker::new(t.db().clone(), handlers, vec![], config)?;
+    let listed = Listed::default();
+    let drive = async {
+        // A hang guard of 4,000 tries: the burial comes three seconds after the start.
+        for _ in 0..4000 {
+            if row(t.db(), T1, id).await?.0 == "dead" {
+                return Ok(());
+            }
+            worker.wake();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Err("the unrun job was never buried".into())
+    };
+    Box::pin(serve_while(&worker, &listed, Box::pin(drive))).await?;
+    // 50, 100, 200, 400 and 800 ms, then up to the burial: at most a few visits more.
+    let seen = visits(&worker, &listed)?;
+    assert!(
+        (2.0..=12.0).contains(&seen),
+        "{seen} visits before the burial, not a doubling skip"
+    );
+    assert_eq!(sample(&worker, "zn_jobs_unhandled_total"), 1.0);
+    Ok(())
+}

@@ -491,7 +491,8 @@ impl Worker {
     /// worker), which would otherwise visit it again on every round a job's end starts (the review
     /// of 2026-12-25b measured 10 a second); else no longer skipped. Never skipped after a visit
     /// short of effect slots ([`Visit::starved`]): its effect jobs may wait only for a slot, and the
-    /// round a freed slot starts must lease them.
+    /// round a freed slot starts must lease them. When every due job it saw is of a kind outside the
+    /// worker's own, the skip keeps doubling up to the first burial of one of them ([`skip_cap`]).
     fn mark_barren(&self, d: &DueTenant, visit: &Visit) {
         let found = !visit.jobs.is_empty()
             || !visit.effects.is_empty()
@@ -507,7 +508,7 @@ impl Worker {
             barren,
             Instant::now(),
             config.poll,
-            config.barren_max,
+            skip_cap(config.barren_max, visit.bury_in),
         );
         self.barren_gauges(&skips);
     }
@@ -890,3 +891,15 @@ impl Worker {
 
 #[cfg(test)]
 mod tests;
+
+// ── a tenant whose due jobs are all of kinds no worker here runs | back-off to the burial (#776) ──
+
+/// The longest skip after a barren visit: `max` (`ZN_JOBS_BARREN_MAX_MS`), or the time until the
+/// visit's first burial of a job no worker runs when that is longer (`bury_in`, set only when every
+/// due job it saw is of a kind outside the worker's own). Nothing this worker runs can come due for
+/// the tenant before then without the listing counting more due jobs or another admission, and
+/// either ends the skip ([`skipped`]); at that time the visit buries the job, which ends it too.
+/// Without it 5,000 such tenants were visited 84 times a second for the whole grace (#776).
+pub(crate) fn skip_cap(max: Duration, bury_in: Option<Duration>) -> Duration {
+    bury_in.map_or(max, |b| b.max(max))
+}

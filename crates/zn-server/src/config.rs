@@ -357,7 +357,8 @@ pub struct Config {
     pub cascade_inline: u32,
     /// `ZN_JOBS_BARREN_MAX_MS` (60,000, 1 to 3,600,000): the longest skip of a listed tenant whose
     /// visits find nothing the worker runs, doubled from one poll on each such visit
-    /// (docs/decisions.md 2.3 "Leases", #718).
+    /// (docs/decisions.md 2.3 "Leases", #718); longer for one whose due jobs are all of kinds
+    /// outside the worker's own, up to their first burial (#776).
     pub jobs_barren_max: Duration,
     /// `ZN_RECOMPUTE_PAGE` (1,000, 1 to 10,000, else `ZN-H508`): the due ids one settle page
     /// recomputes or checks (`zn_logic::Effects::recompute_page`); more due rows take more pages,

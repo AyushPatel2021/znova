@@ -98,8 +98,9 @@ pub struct Config {
     pub unhandled_grace: Duration,
     /// The longest skip of a listed tenant whose visits find nothing this worker runs
     /// (`ZN_JOBS_BARREN_MAX_MS`, [`BARREN_SKIP`] by default, 1 ms to [`MAX_BARREN_SKIP`], `ZN-J721`):
-    /// one poll after the first such visit, doubled on each next one up to this (#718); below the
-    /// poll, one poll each time.
+    /// one poll after the first such visit, doubled on each next one up to this (#718), or up to the
+    /// first burial when every due job it saw is of a kind outside the worker's own and that comes
+    /// later (#776); below the poll, one poll each time.
     pub barren_max: Duration,
     /// Extra due listings per poll after a page of skipped tenants (`ZN_JOBS_RELIST_MAX`,
     /// [`RELIST_MAX`] by default, 0 to [`MAX_RELIST`], `ZN-J721`; 0: none): a full page whose every
@@ -270,8 +271,9 @@ pub(crate) struct Inner {
     /// Tenants whose last visit leased, buried and ticked nothing although listed with due jobs (jobs
     /// of kinds this worker does not run, or rows other workers hold), and their skips: a poll after
     /// the first such visit, doubled on each next one up to [`Config::barren_max`] ([`crate::serve`],
-    /// #718). An entry is dropped `barren_max` after its skip ends, so it holds at most the tenants
-    /// marked within the last two `barren_max`.
+    /// #718), or up to the first burial of their jobs (#776). An entry is dropped `barren_max` after
+    /// its skip ends, so it holds at most the tenants marked within the last two `barren_max` and
+    /// those still skipped to a burial.
     pub(crate) barren: std::sync::Mutex<crate::serve::Barren>,
 }
 
@@ -336,6 +338,10 @@ pub(crate) struct Visit {
     /// an empty lease then says nothing about the tenant's jobs, so the loop never skips it. Also
     /// set when the lease did not finish in time.
     pub(crate) starved: bool,
+    /// When every due job it saw is of a kind outside the worker's own: how long until the first
+    /// of them is buried for having no handler (`zn_sql::queue::Leases::bury_in`, #776), so a skip
+    /// may back off up to that time.
+    pub(crate) bury_in: Option<Duration>,
 }
 
 impl Worker {
@@ -567,6 +573,7 @@ impl Worker {
             unhandled_kinds,
             jobs: leased,
             effects,
+            bury_in,
         } = leased;
         self.buried(tenant, expired, unhandled, &unhandled_kinds);
         slots.truncate(leased.len());
@@ -580,6 +587,7 @@ impl Worker {
             deadline: started + config.lease.saturating_sub(config.margin()),
             unhandled,
             starved: short && !effect_kinds.is_empty(),
+            bury_in,
         })
     }
 
@@ -1428,6 +1436,7 @@ impl Visit {
             deadline: started,
             unhandled: 0,
             starved: true,
+            bury_in: None,
         }
     }
 }

@@ -1319,7 +1319,10 @@ the longest skip of a listed tenant whose
 visits find nothing this worker runs: a
 poll after the first such visit, doubled
 on each next one up to this, at most one
-poll when below it; ZN-J721),
+poll when below it; ZN-J721; a tenant
+whose due jobs are all of kinds outside
+the worker's own: up to their first
+burial when later, #776),
 ZN_JOBS_RELIST_MAX 10 (0..1000; extra due
 listings per poll after a full page of
 skipped tenants, up to one wrap of the

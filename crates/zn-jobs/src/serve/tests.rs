@@ -6,6 +6,8 @@ use zn_sql::query::TenantId;
 use super::{Barren, emptied, forget, mark, next_skip, passed, skipped, span};
 use super::{DuePage, DueTenant, Resume, Served, advance, advance_half};
 use super::{Next, Relist, RelistBudget, relist};
+// Appended: the back-off to the first burial (#776).
+use super::skip_cap;
 use crate::worker::Admit;
 
 fn t(id: i64) -> TenantId {
@@ -837,4 +839,78 @@ fn a_chain_never_crosses_a_refill() {
         Next::Relist
     );
     assert_eq!(budget.refilled, Some(late));
+}
+
+// ── a tenant whose due jobs are all of kinds no worker here runs (#776) ──
+
+#[test]
+fn the_skip_cap_is_the_longest_skip_or_the_first_burial_whichever_is_later() {
+    let burial = Duration::from_secs(3500);
+    assert_eq!(skip_cap(MAX, None), MAX);
+    assert_eq!(skip_cap(MAX, Some(burial)), burial);
+    // A burial sooner than the longest skip never shortens it.
+    assert_eq!(skip_cap(MAX, Some(Duration::ZERO)), MAX);
+    assert_eq!(skip_cap(MAX, Some(MAX)), MAX);
+}
+
+#[test]
+fn a_tenant_with_only_unrun_kinds_backs_off_to_its_first_burial_and_starts_over_on_more() {
+    let burial = Duration::from_secs(3500);
+    let mut skips = Barren::default();
+    let mut now = Instant::now();
+    let mut seen = Vec::new();
+    for _ in 0..14 {
+        mark(
+            &mut skips,
+            &due(10),
+            true,
+            now,
+            POLL,
+            skip_cap(MAX, Some(burial)),
+        );
+        let Some(skip) = skips.skips.get(&1).copied() else {
+            panic!("no skip after a barren visit");
+        };
+        seen.push(skip.length.as_secs());
+        assert!(skipped(&mut skips, &due(10), now));
+        now = skip.until;
+        forget(&mut skips, now, POLL, MAX);
+    }
+    // Past the longest skip of a minute, up to the burial, never past it.
+    assert_eq!(
+        seen,
+        [
+            1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 3500, 3500
+        ]
+    );
+    // A job enqueued since (one more due job): visited at once, and the back-off starts over.
+    assert!(!skipped(&mut skips, &due(11), now));
+    assert_eq!(length(&skips), None);
+    mark(
+        &mut skips,
+        &due(11),
+        true,
+        now,
+        POLL,
+        skip_cap(MAX, Some(burial)),
+    );
+    assert_eq!(length(&skips), Some(POLL));
+    // Another admission ends it too.
+    assert!(!skipped(&mut skips, &held(11), now));
+    assert_eq!(length(&skips), None);
+    // A visit that saw a due job of the worker's own kinds (no burial time) is held to the minute
+    // again, even after a long skip.
+    for _ in 0..12 {
+        mark(
+            &mut skips,
+            &due(11),
+            true,
+            now,
+            POLL,
+            skip_cap(MAX, Some(burial)),
+        );
+    }
+    assert_eq!(length(&skips), Some(Duration::from_secs(2048)));
+    mark(&mut skips, &due(11), true, now, POLL, skip_cap(MAX, None));
+    assert_eq!(length(&skips), Some(MAX));
 }
