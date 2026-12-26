@@ -242,3 +242,106 @@ pub fn show_order(order: &[OrderBy]) -> String {
         .collect();
     parts.join(", ")
 }
+
+// ── The views vectors' compact fill form (spec/vectors/views.json header, decisions 4.4 part 2) ──
+
+/// The source mark the fill replaces.
+const FILL_SOURCE_MARK: &str = "@@fill@@";
+
+/// Expands a views vector file's `fill` (`{"times": N, "source": S, "node": NODE}`) in place, as
+/// both runners do before a case runs: the one `@@fill@@` of its source becomes `S` repeated `N`
+/// times, taken literally, and the one `{"fill": true}` node of its entry, which stands only in a
+/// list of nodes (the value of a `template`, `children` or `content` key), becomes `N` copies of
+/// `NODE` in place, not walked again. A file without `fill` must hold neither mark. Any other count
+/// of marks, a mark outside a node list, or an `N` that is not a whole number fails.
+pub fn expand_fill(file: &mut Json) -> Result<(), String> {
+    let source_marks = file["source"]
+        .as_str()
+        .map_or(0, |s| s.matches(FILL_SOURCE_MARK).count());
+    let entry_marks = fill_marks(&file["entry"]);
+    let Some(fill) = file.get("fill").cloned() else {
+        return if source_marks == 0 && entry_marks == 0 {
+            Ok(())
+        } else {
+            Err("a fill mark in a file without fill".to_owned())
+        };
+    };
+    let times = fill["times"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or("fill times is not a whole number from 0")?;
+    let text = fill["source"].as_str().ok_or("fill source is not text")?;
+    let node = fill["node"].clone();
+    if !node.is_object() {
+        return Err("fill node is not an object".to_owned());
+    }
+    if source_marks != 1 {
+        return Err(format!("{source_marks} source marks, not one"));
+    }
+    if entry_marks != 1 {
+        return Err(format!("{entry_marks} entry marks, not one"));
+    }
+    let source = file["source"]
+        .as_str()
+        .map(|s| s.replacen(FILL_SOURCE_MARK, &text.repeat(times), 1))
+        .ok_or("the file has no source")?;
+    file["source"] = Json::String(source);
+    if splice_fill(&mut file["entry"], &node, times) == 1 {
+        Ok(())
+    } else {
+        Err("the entry mark is not in a list of nodes".to_owned())
+    }
+}
+
+fn is_fill_mark(value: &Json) -> bool {
+    value
+        .as_object()
+        .is_some_and(|o| o.len() == 1 && o.get("fill") == Some(&Json::Bool(true)))
+}
+
+/// Every `{"fill": true}` in `value`, at any depth and in any place.
+fn fill_marks(value: &Json) -> usize {
+    if is_fill_mark(value) {
+        return 1;
+    }
+    match value {
+        Json::Array(items) => items.iter().map(fill_marks).sum(),
+        Json::Object(map) => map.values().map(fill_marks).sum(),
+        _ => 0,
+    }
+}
+
+/// Replaces each mark that is an item of a node list below `value` with `times` copies of `node`,
+/// and answers how many it replaced.
+fn splice_fill(value: &mut Json, node: &Json, times: usize) -> usize {
+    let mut done = 0;
+    match value {
+        Json::Array(items) => {
+            for item in items {
+                done += splice_fill(item, node, times);
+            }
+        }
+        Json::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                let in_list = matches!(key.as_str(), "template" | "children" | "content");
+                if let (true, Json::Array(items)) = (in_list, &mut *child) {
+                    let mut out = Vec::with_capacity(items.len());
+                    for mut item in items.drain(..) {
+                        if is_fill_mark(&item) {
+                            out.extend(std::iter::repeat_n(node.clone(), times));
+                            done += 1;
+                        } else {
+                            done += splice_fill(&mut item, node, times);
+                            out.push(item);
+                        }
+                    }
+                    *items = out;
+                } else {
+                    done += splice_fill(child, node, times);
+                }
+            }
+        }
+        _ => {}
+    }
+    done
+}
