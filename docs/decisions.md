@@ -6425,8 +6425,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
 Switching kinds brings back each kind's own setup without a saved view: a calendar opens in the mode the user left,
 a chart in its type with its measures, a timeline at its zoom, a pivot with its measures, and a screen in the view the
 user last picked (4.3 part 6). All of it is kept in the user's layout (4.1 part 2, part 8 above) beside the columns
-and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are reserved for `zn check` in
-`docs/error-codes.md` (`ZN-E515` and `ZN-E516` named here, `ZN-E517`-`ZN-E519` by part 11); the layout's write needs
+and the sort, and costs no read. Nothing here is built. `ZN-E515`-`ZN-E519` are reserved for `zn check` and zn-build
+in `docs/error-codes.md` (`ZN-E515` and `ZN-E516` named here, `ZN-E517`-`ZN-E519` by part 11); the layout's write needs
 no new code.
 
 - **Where it lives.** The layout keeps one entry per main view, keyed by the view's name (part 8), and a view has
@@ -6560,8 +6560,8 @@ by part 10. Nothing here is built.
   (#642), part 10's `mode`, `zoom`, `type` and measures (#627 build step 1, `ZN-E515`, `ZN-E516`), the
   declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
   5) and the part kinds (4.1 steps 2 and 3). Reason: one manifest change now for every root key already decided,
-  and the tree once something reads it, so its shape is designed against its readers. The views pipeline has no
-  issue yet; the lead files it.
+  and the tree once something reads it, so its shape is designed against its readers. The views pipeline is
+  #710.
 
 **11.1 The files and the parse.**
 
@@ -6582,18 +6582,37 @@ by part 10. Nothing here is built.
 - The parse is Vue's own template parser, `@vue/compiler-dom` (4 "Views" decided Vue's compiler; this is its
   template parser alone, without the script and style compilers), added by the TypeScript pull request with its
   `DEPENDENCIES.md` row, pinned exactly to the version the client will use, under decisions 10's dated exception
-  while Vue 3.6 is a release candidate. It brings six packages with it (`@vue/compiler-core`, `@vue/shared`,
-  `@babel/parser`, `entities`, `estree-walker`, `source-map-js`, read on the registry for 3.6.0-rc.21); the row
-  names each with its licence (MIT, BSD-2-Clause or BSD-3-Clause, each checked against decisions 10's allowlist)
-  and counts all seven against the resolved dependency budget (decisions 10 "Register"). It is called as `parse(text, {parseMode: "sfc", comments: false,
+  while Vue 3.6 is a release candidate. It brings nine packages with it (`@vue/compiler-core`, `@vue/shared`,
+  `@babel/parser`, `entities`, `estree-walker`, `source-map-js`, and through `@babel/parser` `@babel/types` with
+  `@babel/helper-string-parser` and `@babel/helper-validator-identifier`); the register names each with its
+  licence (MIT, BSD-2-Clause or BSD-3-Clause, each checked against decisions 10's allowlist) and counts all ten
+  against the resolved dependency budget (decisions 10 "Register"). As built (#600, the TypeScript pull request,
+  2026-12-26): 3.6.0-rc.20, the newest release candidate outside the 7-day cooldown (rc.21 was published the
+  day before); the design read the closure as seven, but `@babel/parser` brings `@babel/types` and its two helpers,
+  so the resolved closure is ten, and a test keeps it equal to the register's rows. The only API used is `parse` and
+  `NodeTypes`, both stable since 3.4; the exception covers the three `@vue/` packages at rc.20 and ends on 2027-03-31
+  or at the release of 3.6.0, whichever comes first (then 3.6.0, or the newest 3.5 if 3.6.0 is not out; decisions
+  10, "Vue 3.6"). It is called as `parse(text, {parseMode: "sfc", comments: false,
   prefixIdentifiers: false})`, only from `packages/sdk/src/view-parse.ts`, which exports our own types and no Vue
   type (decisions 10's wrapper rule, for TypeScript); a `check_repo.py` gate refuses, in any other file, an import
   of `@vue/` and of `vue` or `vue/` (the `vue` package re-exports the compilers), with an allowlist entry and its
   reason, self-tested; the client and the Vite plugin add their own entries when they land. `prefixIdentifiers: false` keeps every expression
-  as text, so no expression parser runs. A parser error is `ZN-E519` with its line. The build cache's tool hash
-  adds the `package.json` hash and real path of every package of the parser's resolved closure (the seven above),
+  as text, so no expression parser runs. A parser error is `ZN-E519` with its line. As built (hardening of the view
+  parse bounds), the parse runs in a worker thread of `view-parse.ts` with a heap limit, `ZN_BUILD_VIEW_HEAP_MB`
+  (256 MiB, 64 to 4096), and a deadline per file, `ZN_BUILD_VIEW_MS` (10 s, 100 ms to 1 h); a parse not done in
+  time is stopped and the file is `ZN-E519`. Reason: the file's bytes bound its size, not the parser's time or
+  memory; rule 18 asks a timeout of every such boundary. The parent waits on a shared counter, so the build stays
+  synchronous; one worker serves the build, and a new one starts after a stop. As built, the worker starts with an
+  empty environment (rule 11), the build stops it when it ends (`closeViewParser`), so an in-process caller keeps no
+  thread, and a worker that cannot load Vue says so at once, a plain internal error, never a refusal of the view. A
+  worker past its heap ends without an answer, so the deadline bounds that case too: a test refuses a file whose tree
+  needs more than 48 MiB under a 20 MiB heap, the same file parsing under the default. The build cache's tool hash
+  adds the `package.json` hash and real path of every package of the parser's resolved closure (the ten above),
   as it does for TypeScript, so a new version of any of them (a lockfile bump of `entities`, which decodes the
-  template's entities, included) rebuilds every module. Reason for Vue's parser over a scanner of ours: the root and its attributes must be read exactly as
+  template's entities, included) rebuilds every module. As built, the closure is walked at run time from
+  `@vue/compiler-dom`'s `dependencies` (and installed `optionalDependencies`), each resolved from its package's
+  real folder as Node resolves it (`stamp.ts` `viewParserClosure`), so a package the parser gains later joins the
+  hash without a list to keep; a dependency that resolves nowhere is hashed as missing. Reason for Vue's parser over a scanner of ours: the root and its attributes must be read exactly as
   Vue will compile them; a second reader of the same text is a parse differential, where what is checked is not
   what runs.
 - A file's blocks: exactly one `<template>` with no attribute (no `lang`, no `src`), at most one `<script setup
@@ -6620,7 +6639,13 @@ by part 10. Nothing here is built.
   the last two apply to `.vue` files under `modules/` and `spec/` only, where module views live, because core
   components may forward props with `v-bind="forwarded"`, the idiom of Reka UI, which decisions 10 allows inside
   core components. Reason: a module from outside never brings the client a form the repository refuses. The full
-  element and attribute policy over the tree stays the views pipeline's.
+  element and attribute policy over the tree stays the views pipeline's. As built (refused attribute forms): the build
+  also refuses a plain attribute whose name starts with `^`, `.`, `:`, `@`, `#` or `v-`, which Vue's runtime may
+  still read as a binding (the form Vue reads as text under `v-pre`, and the runtime's `^` prefix); the guard adds
+  `^` and `.` to its `on` and innerHTML patterns, refuses a `^` attribute and `v-pre` in `modules/` and `spec/`,
+  takes a line form whose `=` is on the next line, and reads a `<template>` block that is indented. As built
+  (hardening of the refused attribute forms): the build and the guard also refuse a plain `innerHTML` or `outerHTML`
+  attribute (any case, with `-`) and an `outerHTML` binding.
 
 **11.2 The root.**
 
@@ -24594,7 +24619,7 @@ Settled by this review:
 | File checks and sanitisers (2026-12-20) | Our own type sniffing, image header readers and zip central directory reader (small, fixture tested); `miniz_oxide` to inflate archive entries with a counter; `html5ever` to parse inbound HTML into a `rich` tree (a standard HTML parser; our own HTML parser never; `ammonia` dropped when `rich` replaced `rich_text`, 7.12); `roxmltree` (DTD refused by default) under our own SVG allowlist; image decoders (`png`, `zune-jpeg`, `image-webp`, `gif`) only in the isolated preview worker; the scanner (`clamd`) is an operator service, never linked. Each gets its register row when its pull request lands. Section 7.8 |
 | Import and export formats (2026-12-21) | Our own CSV reader and writer, text encodings (UTF-8, UTF-16, Windows-1252, ISO-8859-1), CRC-32, zip writer, XLSX reader and writer and a bounded XML pull reader with no DTD code, in `zn-formats` beside 7.8's zip reader; `miniz_oxide` to inflate and deflate. Three reasoned exceptions to the 300-line rule, like SigV4: the XML reader (about 350 lines, a parser of untrusted input; `quick-xml` with default features off is the fallback), the XLSX reader (about 600 lines over our zip and XML readers; the only crate is rejected below) and the XLSX writer with the streamed zip writer (about 450 lines together, a guess; its state must survive between job runs, which no crate's writer offers); `calamine` rejected (monthly breaking releases, its own `zip` and `quick-xml`, checks we could not prove behind its API); `csv` not needed for a reader of about 200 lines. Section 3.1 "Dependencies" |
 | Headless UI library | Reka UI, used only inside core components |
-| Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register |
+| Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register. As built (2026-12-26, #600): `@vue/compiler-dom`, `@vue/compiler-core` and `@vue/shared` at 3.6.0-rc.20; the only API used is `parse` and `NodeTypes`, both stable since 3.4, so the exception ends on 2027-03-31 or at the release of 3.6.0, whichever comes first: then the pin moves to 3.6.0, or, if it is not out, to the newest 3.5 release, which has both (section 4.2 part 11.1) |
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
 | rustls in zn-sql (2026-11-26) | TLS to Postgres (7.3): `zn-sql` uses the egress TLS stack (rustls, tokio-rustls, rustls-platform-verifier; rcgen in its tests) directly as the driver's connector, so the database client stays in one crate; no new crate |
 | `tracing`, `tracing-subscriber` | Logs to stderr now; the OpenTelemetry export (section 8) plugs into the same subscriber later |

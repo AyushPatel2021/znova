@@ -1,5 +1,6 @@
 // `disabled` in module.ts: module files switched off while debugging (docs/decisions.md section 5). A
-// listed file is not evaluated (models) or bundled (logic), but what it defined stays: its lockfile
+// listed file is not evaluated (models), bundled (logic) or built (views, decisions 4.2 part 11.3: no
+// manifest entry), but what it defined stays: its lockfile
 // entries are kept unchanged, so nothing is retired or renumbered, and the planner keeps its tables and
 // data. Enabled definitions may not refer to what a disabled file defined (ZN-M042). A manifest that
 // lists any file is a dev build, which is never applied to a non-dev database.
@@ -11,16 +12,24 @@
 // Pure: `defineModule` uses it, so it runs wherever definitions are type-checked. The file-system check
 // (`requireDisabledFiles`) lives in `load.ts`.
 
-import { CODES, DefinitionError } from "./errors.ts";
+import { CODES, DefinitionError, isViewName } from "./errors.ts";
 import type { FilterJson } from "./filter.ts";
 import type { Current, Lockfile } from "./lock.ts";
 import type { FieldJson, ManifestJson } from "./manifest.ts";
 
-/** The folders a `disabled` entry may name: the folders the build loads. `views/` joins once views exist. */
-export const DISABLED_FOLDERS: readonly string[] = ["models", "logic"];
+/** The folders a `disabled` entry may name: the folders the build loads. */
+export const DISABLED_FOLDERS: readonly string[] = ["models", "logic", "views"];
 
 const DISABLED_PATH = /^(?:models|logic)\/[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.ts$/;
-const PATH_FIX = 'name a file of this module as "models/<file>.ts" or "logic/<file>.ts", e.g. "models/order_line.ts"';
+/** `views/<name>.vue`, the name as a view's file name (decisions 4.2 part 11.3). */
+const DISABLED_VIEW = /^views\/([a-z0-9_]+)\.vue$/;
+const PATH_FIX = 'name a file of this module as "models/<file>.ts", "logic/<file>.ts" or "views/<name>.vue", e.g. "models/order_line.ts"';
+
+function isDisabledPath(entry: string): boolean {
+  if (DISABLED_PATH.test(entry)) return true;
+  const view = DISABLED_VIEW.exec(entry)?.[1];
+  return view !== undefined && isViewName(view);
+}
 
 /** The checked entries of `disabled`, sorted. Throws ZN-M041 for a malformed or repeated entry. */
 export function requireDisabled(module: string, entries: unknown): string[] {
@@ -30,12 +39,12 @@ export function requireDisabled(module: string, entries: unknown): string[] {
   if (!Array.isArray(entries)) return bad("must be a list of file paths");
   for (const entry of entries as unknown[]) {
     if (typeof entry !== "string") return bad(`holds ${JSON.stringify(entry)}, which is not a file path`);
-    if (DISABLED_PATH.test(entry)) continue;
+    if (isDisabledPath(entry)) continue;
     const folder = entry.includes("/") ? entry.slice(0, entry.indexOf("/")) : undefined;
     if (folder !== undefined && !DISABLED_FOLDERS.includes(folder)) {
       bad(`names ${JSON.stringify(entry)}, but ${folder}/ is not a folder the build loads`, `switch off files in ${DISABLED_FOLDERS.map((f) => `${f}/`).join(" or ")}`);
     }
-    bad(`names ${JSON.stringify(entry)}, which is not a snake_case .ts file in ${DISABLED_FOLDERS.map((f) => `${f}/`).join(" or ")}`);
+    bad(`names ${JSON.stringify(entry)}, which is not a snake_case .ts file in models/ or logic/, or a view's .vue file in views/`);
   }
   const paths = entries as string[];
   if (new Set(paths).size !== paths.length) bad("lists a file twice", "list each file once");
@@ -52,10 +61,10 @@ export function disabledOf(template: unknown): string[] {
   return value === undefined ? [] : requireDisabled(typeof name === "string" ? name : "the module", value);
 }
 
-/** The names of the disabled `<folder>/<name>.ts` files of one folder. */
+/** The names of the disabled `<folder>/<name>.ts` (or `views/<name>.vue`) files of one folder, without the extension. */
 export function disabledNames(disabled: readonly string[], folder: string): Set<string> {
   const prefix = `${folder}/`;
-  return new Set(disabled.filter((p) => p.startsWith(prefix)).map((p) => p.slice(prefix.length, -".ts".length)));
+  return new Set(disabled.filter((p) => p.startsWith(prefix)).map((p) => p.slice(prefix.length, p.lastIndexOf("."))));
 }
 
 /**

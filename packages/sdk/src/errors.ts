@@ -72,7 +72,7 @@ export const CODES = {
   buildOrder: "ZN-M120",
   /** A module depends on one that is neither among the folders being built nor built on the module path. */
   dependencyMissing: "ZN-M121",
-  /** A zn-build setting (`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_*`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_*`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`) is out of its range. */
+  /** A zn-build setting (`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_*`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_*`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_VIEW_*`, `ZN_BUILD_CACHE`) is out of its range. */
   setting: "ZN-M122",
   /** A warning, never an error: the build cache could not be read or written, so modules are built instead of skipped. */
   cache: "ZN-M123",
@@ -104,6 +104,14 @@ export const CODES = {
   generator: "ZN-E509",
   /** The module folder, its `dist/` or an output path in them is not a real folder or regular file zn-build may write. */
   outputUnsafe: "ZN-E525",
+  /** A view root's kind key is malformed (decisions 4.2 part 11.2): a size that is not a plain decimal from 1 to 10,000, a `start` or `end` that is not a field name. */
+  viewKey: "ZN-E517",
+  /** A view root's default grouping (`group-by`) is malformed, holds more than 8 terms or one twice, or uses a bucket or an axis before the group route takes them. */
+  viewGroup: "ZN-E518",
+  /** A view file or the `views/` folder is malformed: the folder, the blocks, the root, a template past its bounds or holding a form rule 3 refuses. */
+  view: "ZN-E519",
+  /** A view root's `label` is blank. */
+  blank: "ZN-E119",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];
@@ -131,6 +139,21 @@ P.freeze(DefinitionError.prototype);
 
 /** `snake_case`: a lowercase letter, then lowercase letters, digits and single underscores. */
 export const SNAKE = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
+
+/** Bytes of a view's file name before `.vue` (4 "Names"), but a generated view's name (`isViewName`). */
+export const VIEW_NAME_BYTES = 63;
+
+/**
+ * A view's file name before `.vue` (decisions 4.2 part 11.1): `snake_case` of at most 63 bytes, or up to 70
+ * when it is a generated view's name, `<entity>_list`, `_form` or `_search` with a name of at most 63 bytes
+ * before it, so the owner can always write that view.
+ */
+export function isViewName(name: string): boolean {
+  if (!SNAKE.test(name)) return false;
+  if (name.length <= VIEW_NAME_BYTES) return true;
+  const generated = /^(.+)_(?:list|form|search)$/.exec(name);
+  return generated?.[1] !== undefined && generated[1].length <= VIEW_NAME_BYTES;
+}
 
 /** `<module>:<entity>`, both parts `snake_case`. */
 export const MODEL_ID = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*:[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
