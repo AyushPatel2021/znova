@@ -221,7 +221,10 @@ impl<'a> Load<'a> {
         Ok(self.alive(model).await?.contains(&id))
     }
 
-    /// The ids of `model`'s shipped records that exist, read once per model and kept current.
+    /// The ids of `model`'s shipped records that exist, read once per model and kept current. A record
+    /// a delete job is deleting reads as gone, so the load neither writes it nor points a new
+    /// reference at it (docs/decisions.md 2.2 "Deletes too big for one request"): the check rides
+    /// in this read, after the transaction's opening took its id.
     async fn alive(&mut self, model: &Model) -> Result<&mut HashSet<i64>, InstallError> {
         if !self.alive.contains_key(&model.handle()) {
             let known: Vec<Value> = self
@@ -236,11 +239,15 @@ impl<'a> Load<'a> {
                     tenant: self.tx.tenant(),
                     from: root(model)?,
                     columns: vec![col("id")?],
-                    filter: Cond::In {
-                        col: col("id")?,
-                        values: known,
-                        negated: false,
-                    },
+                    filter: Cond::And(vec![
+                        Cond::In {
+                            col: col("id")?,
+                            values: known,
+                            negated: false,
+                        },
+                        zn_sql::cascade::free_row(&model.table, col("id")?)
+                            .map_err(|e| InstallError::Record(e.to_string()))?,
+                    ]),
                     order: vec![],
                     limit: None,
                     offset: None,

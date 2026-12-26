@@ -286,6 +286,8 @@ async fn shop_pooled(
         }],
         // The sequences' counter table, which a numbered order draws from (decisions 7.17).
         zn_sql::sequence::framework_migrations(&app_role()?)?,
+        // The delete jobs' tables, which every write checks (docs/decisions.md 2.2).
+        zn_sql::cascade::framework_migrations(&app_role()?)?,
     ];
     zn_server::migrate::run(db.owner_url(), &lists).await?;
     let (manifests, bundle) = manifests_patched(patch)?;

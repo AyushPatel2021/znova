@@ -65,6 +65,9 @@ pub struct Effects<'a> {
     dues: Dues<ModelRef>,
     /// Rows a delete's walk reads and notes per page ([`Effects::reach_page`]).
     reach_page: u32,
+    /// Whether a recompute's write refuses a computed reference newly pointing at a record a delete
+    /// job is deleting ([`Effects::frozen_refs`]).
+    frozen_refs: bool,
 }
 
 pub(crate) fn ident(s: &str) -> Result<Ident, LogicFault> {
@@ -176,6 +179,7 @@ impl<'a> Effects<'a> {
             params,
             dues: Dues::default(),
             reach_page: REACH_PAGE,
+            frozen_refs: false,
         }
     }
 
@@ -512,7 +516,9 @@ impl<'a> Effects<'a> {
             return Ok(Vec::new());
         }
         let changed: Vec<i64> = rows.iter().map(|r| r.0).collect();
-        self.tx
+        let (filter, targets) = self.free_refs(model, &columns, &rows, &current)?;
+        let written = self
+            .tx
             .update(&Update {
                 tenant: self.tx.tenant(),
                 from: TableRef {
@@ -522,11 +528,21 @@ impl<'a> Effects<'a> {
                 columns,
                 computed: Vec::new(),
                 rows,
-                filter: Cond::True,
+                filter,
                 old: Vec::new(),
             })
             .await
             .map_err(LogicFault::db(format!("writing {}", model.id)))?;
+        // Every row exists (`existing`) and only the check filters: a row left out points at a
+        // record being deleted.
+        if let Some(target) = targets
+            && usize::try_from(written).ok() != Some(changed.len())
+        {
+            return Err(LogicFault::Deleting {
+                model: model.id.clone(),
+                target,
+            });
+        }
         Ok(changed)
     }
 
@@ -803,6 +819,88 @@ fn tag_number(i: usize) -> Result<i64, LogicFault> {
 /// The tag of the meaning pushed last.
 fn next_tag(meanings: &[Meaning]) -> Result<i64, LogicFault> {
     tag_number(meanings.len().saturating_sub(1))
+}
+
+// ── Computed references to records being deleted | docs/decisions.md 2.2 "Deletes too big for one request" ──
+
+impl Effects<'_> {
+    /// From now on a recompute's write refuses a computed reference it newly points at a record a
+    /// delete job is deleting ([`LogicFault::Deleting`]): the check rides in the write's own filter,
+    /// no statement more. The server's writers set it; the install executor's loads do not (they
+    /// read such a record as gone, `zn_install`'s shipped data).
+    pub fn frozen_refs(&mut self) {
+        self.frozen_refs = true;
+    }
+
+    /// The filter of a recompute's write of `rows` (values in `columns` order) over `current`: that
+    /// no reference column it changes points at a record being deleted, with the target model of
+    /// the first such column, or `TRUE` and `None` when there is nothing to check.
+    fn free_refs(
+        &self,
+        model: &Model,
+        columns: &[Ident],
+        rows: &[(i64, Vec<Option<Value>>)],
+        current: &HashMap<i64, Vec<Option<Value>>>,
+    ) -> Result<(Cond, Option<String>), LogicFault> {
+        if !self.frozen_refs {
+            return Ok((Cond::True, None));
+        }
+        let mut checks = Vec::new();
+        let mut first = None;
+        for (i, column) in columns.iter().enumerate() {
+            let Some(target) = model
+                .fields()
+                .iter()
+                .find(|f| f.column() == Some(column))
+                .filter(|f| matches!(f.kind, FieldKind::Ref { .. }))
+                .and_then(|f| f.target)
+                .and_then(|t| self.registry.get(t))
+            else {
+                continue;
+            };
+            let ids = new_targets(rows, current, i);
+            if ids.is_empty() {
+                continue;
+            }
+            checks.push(
+                zn_sql::cascade::free_targets(&target.table, &ids).map_err(|e| {
+                    LogicFault::Value {
+                        model: model.id.clone(),
+                        field: column.as_str().to_owned(),
+                        message: e.to_string(),
+                    }
+                })?,
+            );
+            first.get_or_insert_with(|| target.id.clone());
+        }
+        Ok(match checks.len() {
+            0 => (Cond::True, None),
+            _ => (Cond::And(checks), first),
+        })
+    }
+}
+
+/// The distinct ids column `i` of `rows` newly points at: a value that differs from the row's
+/// `current` one (an unchanged reference is never checked).
+fn new_targets(
+    rows: &[(i64, Vec<Option<Value>>)],
+    current: &HashMap<i64, Vec<Option<Value>>>,
+    i: usize,
+) -> Vec<i64> {
+    let ids: BTreeSet<i64> = rows
+        .iter()
+        .filter_map(|(id, next)| {
+            let Some(Some(Value::Int(t))) = next.get(i) else {
+                return None;
+            };
+            let old = current
+                .get(id)
+                .and_then(|now| now.get(i))
+                .and_then(Option::as_ref);
+            (old != Some(&Value::Int(*t))).then_some(*t)
+        })
+        .collect();
+    ids.into_iter().collect()
 }
 
 #[cfg(test)]

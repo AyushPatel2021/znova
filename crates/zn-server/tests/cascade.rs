@@ -1,0 +1,461 @@
+//! Records a delete job is deleting refuse every write and every new reference to them
+//! (docs/decisions.md 2.2 "Deletes too big for one request"): the checks ride in statements every
+//! write already sends (its scope check, a delete's look-up or a run's locking read), and only the
+//! refusal path sends one statement more, which tells `409 ZN-H444` from a scope miss. The job does
+//! not exist yet, so each test marks records as being deleted by hand, as the job will (a job row
+//! and its work rows), and a record nobody marked, or that a job let go, stays writable. An
+//! unreadable record answers exactly like a missing one.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::shop::{MIA, shop_patched};
+use common::{ACME, MANAGER, OTHER, Result, Server, USER, err};
+use serde_json::{Value as Json, json};
+use zn_sql::query::TenantId;
+use zn_testkit::measure;
+
+/// Marks records `ids` of the model stored in `table` as being deleted by a new job of `tenant`, as
+/// the delete job does (one job row, one work row per record).
+async fn freeze(s: &Server, tenant: TenantId, table: &str, ids: &[i64]) -> Result {
+    let t = tenant.0;
+    let values: Vec<String> = ids
+        .iter()
+        .map(|id| format!("({t}, '{table}', {id}, (SELECT id FROM job))"))
+        .collect();
+    s.owner(&format!(
+        "SELECT set_config('zn.tenant_id', '{t}', false);
+         WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state) VALUES ({t}, '{table}', 'fencing')
+                      RETURNING id)
+         INSERT INTO zn_cascade_work (tenant_id, model, id, job) VALUES {};",
+        values.join(", ")
+    ))
+    .await
+}
+
+/// Every job of `tenant` let go, its work rows with it (the foreign key cascades).
+async fn release(s: &Server, tenant: TenantId) -> Result {
+    let t = tenant.0;
+    s.owner(&format!(
+        "SELECT set_config('zn.tenant_id', '{t}', false); DELETE FROM zn_cascade WHERE tenant_id = {t};"
+    ))
+    .await
+}
+
+fn deleting(answer: &(StatusCode, Json)) -> bool {
+    err(answer).0 == StatusCode::CONFLICT && err(answer).1 == "ZN-H444"
+}
+
+async fn version(s: &Server, user: &str, model: &str, id: i64) -> Result<i64> {
+    let (status, body) = s.get(ACME, user, model, id).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["record"]["version"]
+        .as_i64()
+        .ok_or_else(|| format!("no version in {body}").into())
+}
+
+#[test]
+fn a_record_being_deleted_refuses_updates_and_deletes_and_is_writable_once_let_go() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let item = s
+            .create(ACME, USER, "demo:item", &json!({"title": "Frozen"}))
+            .await?;
+        let other = s
+            .create(ACME, USER, "demo:item", &json!({"title": "Free"}))
+            .await?;
+        freeze(&s, s.acme, "demo_item", &[item]).await?;
+        let patch = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                item,
+                &json!({"values": {"title": "Edited"}}),
+            )
+            .await?;
+        assert!(deleting(&patch), "{patch:?}");
+        let (status, body) = s.get(ACME, USER, "demo:item", item).await?;
+        assert_eq!(
+            (status, &body["record"]["title"]),
+            (StatusCode::OK, &json!("Frozen"))
+        );
+        let delete = s.delete(ACME, USER, "demo:item", item).await?;
+        assert!(deleting(&delete), "{delete:?}");
+        // Another record of the model, and the same record in another tenant's numbering, are free.
+        let free = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                other,
+                &json!({"values": {"title": "Edited"}}),
+            )
+            .await?;
+        assert_eq!(free.0, StatusCode::OK, "{free:?}");
+        // Let go: writable and deletable again.
+        release(&s, s.acme).await?;
+        let patch = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                item,
+                &json!({"values": {"title": "Edited"}}),
+            )
+            .await?;
+        assert_eq!(patch.0, StatusCode::OK, "{patch:?}");
+        let delete = s.delete(ACME, USER, "demo:item", item).await?;
+        assert_eq!(delete.0, StatusCode::NO_CONTENT, "{delete:?}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_work_row_of_another_tenant_freezes_nothing_here() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let item = s
+            .create(ACME, USER, "demo:item", &json!({"title": "Mine"}))
+            .await?;
+        freeze(&s, s.beta, "demo_item", &[item]).await?;
+        let patch = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                item,
+                &json!({"values": {"title": "Edited"}}),
+            )
+            .await?;
+        assert_eq!(patch.0, StatusCode::OK, "{patch:?}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_new_reference_is_refused_and_an_unchanged_one_stays_writable() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let group = s
+            .create(ACME, USER, "demo:group", &json!({"name": "Going"}))
+            .await?;
+        let inside = s
+            .create(
+                ACME,
+                USER,
+                "demo:item",
+                &json!({"title": "In", "group": group}),
+            )
+            .await?;
+        let outside = s
+            .create(ACME, USER, "demo:item", &json!({"title": "Out"}))
+            .await?;
+        freeze(&s, s.acme, "demo_group", &[group]).await?;
+        // A record pointing at it stays writable, its reference resent unchanged included.
+        let v = version(&s, USER, "demo:item", inside).await?;
+        let kept = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                inside,
+                &json!({"values": {"title": "Still in", "group": group}, "version": v}),
+            )
+            .await?;
+        assert_eq!(kept.0, StatusCode::OK, "{kept:?}");
+        // Moving away from it is a change to another record: allowed.
+        let away = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                inside,
+                &json!({"values": {"group": null}}),
+            )
+            .await?;
+        assert_eq!(away.0, StatusCode::OK, "{away:?}");
+        // A new reference to it, by an update or a create, is refused and writes nothing.
+        let moved = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                outside,
+                &json!({"values": {"group": group}}),
+            )
+            .await?;
+        assert!(deleting(&moved), "{moved:?}");
+        let (_, body) = s.get(ACME, USER, "demo:item", outside).await?;
+        assert_eq!(body["record"]["group"], Json::Null);
+        let created = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "records",
+                &json!({"values": {"title": "New", "group": group}}),
+            )
+            .await?;
+        assert!(deleting(&created), "{created:?}");
+        release(&s, s.acme).await?;
+        let moved = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                outside,
+                &json!({"values": {"group": group}}),
+            )
+            .await?;
+        assert_eq!(moved.0, StatusCode::OK, "{moved:?}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_link_added_to_a_record_being_deleted_is_refused_and_a_kept_one_is_not() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let tag = s
+            .create(ACME, MANAGER, "demo:tag", &json!({"name": "going"}))
+            .await?;
+        let kept = s
+            .create(ACME, MANAGER, "demo:tag", &json!({"name": "kept"}))
+            .await?;
+        let linked = s
+            .create(
+                ACME,
+                USER,
+                "demo:item",
+                &json!({"title": "Linked", "tags": [tag]}),
+            )
+            .await?;
+        let plain = s
+            .create(ACME, USER, "demo:item", &json!({"title": "Plain"}))
+            .await?;
+        freeze(&s, s.acme, "demo_tag", &[tag]).await?;
+        // The whole list again, the frozen link kept and another added: only the new one is checked.
+        let resent = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                linked,
+                &json!({"values": {"tags": [tag, kept]}}),
+            )
+            .await?;
+        assert_eq!(resent.0, StatusCode::OK, "{resent:?}");
+        let added = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                plain,
+                &json!({"values": {"tags": [tag]}}),
+            )
+            .await?;
+        assert!(deleting(&added), "{added:?}");
+        let created = s
+            .post(
+                ACME,
+                USER,
+                "demo:item",
+                "records",
+                &json!({"values": {"title": "New", "tags": [tag]}}),
+            )
+            .await?;
+        assert!(deleting(&created), "{created:?}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_record_being_deleted_that_the_caller_cannot_read_answers_like_a_missing_one() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        // User 7's item: user 8 reads only its own items.
+        let item = s
+            .create(ACME, USER, "demo:item", &json!({"title": "Not yours"}))
+            .await?;
+        let missing = item + 1000;
+        freeze(&s, s.acme, "demo_item", &[item, missing]).await?;
+        for (what, id) in [("frozen", item), ("missing", missing)] {
+            let delete = s.delete(ACME, OTHER, "demo:item", id).await?;
+            assert_eq!(delete.0, StatusCode::NOT_FOUND, "{what}: {delete:?}");
+        }
+        let a = s.delete(ACME, OTHER, "demo:item", item).await?;
+        let b = s.delete(ACME, OTHER, "demo:item", missing).await?;
+        assert_eq!(err(&a).1, err(&b).1);
+        let body = |id: i64, v: &(StatusCode, Json)| -> String {
+            let mut v = v.1.clone();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("request");
+            }
+            v.to_string().replace(&id.to_string(), "<id>")
+        };
+        assert_eq!(body(item, &a), body(missing, &b), "the same answer");
+        // The same number of statements: the refusal path runs whatever the record is.
+        let (_, frozen) = measure(s.delete(ACME, OTHER, "demo:item", item)).await;
+        let (_, gone) = measure(s.delete(ACME, OTHER, "demo:item", missing)).await;
+        assert_eq!(frozen, gone);
+        let patch = s
+            .patch(
+                ACME,
+                OTHER,
+                "demo:item",
+                item,
+                &json!({"values": {"title": "x"}}),
+            )
+            .await?;
+        let patch_missing = s
+            .patch(
+                ACME,
+                OTHER,
+                "demo:item",
+                missing,
+                &json!({"values": {"title": "x"}}),
+            )
+            .await?;
+        assert_eq!(
+            (patch.0, err(&patch).1),
+            (patch_missing.0, err(&patch_missing).1)
+        );
+        // Its owner is told why.
+        let own = s.delete(ACME, USER, "demo:item", item).await?;
+        assert!(deleting(&own), "{own:?}");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_write_not_touching_a_record_being_deleted_sends_what_it_sent_before() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let group = s
+            .create(ACME, USER, "demo:group", &json!({"name": "Going"}))
+            .await?;
+        let item = s
+            .create(ACME, USER, "demo:item", &json!({"title": "Item"}))
+            .await?;
+        let warm = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                item,
+                &json!({"values": {"title": "Warm"}}),
+            )
+            .await?;
+        assert_eq!(warm.0, StatusCode::OK);
+        let (_, before) = measure(s.patch(
+            ACME,
+            USER,
+            "demo:item",
+            item,
+            &json!({"values": {"title": "Before"}}),
+        ))
+        .await;
+        freeze(&s, s.acme, "demo_group", &[group]).await?;
+        let (answer, after) = measure(s.patch(
+            ACME,
+            USER,
+            "demo:item",
+            item,
+            &json!({"values": {"title": "After"}}),
+        ))
+        .await;
+        assert_eq!(answer?.0, StatusCode::OK);
+        assert_eq!(
+            after, before,
+            "a live job adds no statement to another record's write"
+        );
+        // The refusal sends one statement more than the scope check that found it.
+        let (refused, sent) = measure(s.patch(
+            ACME,
+            USER,
+            "demo:item",
+            item,
+            &json!({"values": {"group": group}}),
+        ))
+        .await;
+        assert!(deleting(&refused?));
+        assert!(sent.statements > 0);
+        Ok(())
+    })?
+}
+
+// ── write sets: actions, runs ──
+
+/// Runs the write set `ops` through the test action `run_ops` as Mia.
+async fn run(s: &Server, ops: &Json) -> Result<(StatusCode, Json)> {
+    let body = json!({ "ids": [1], "args": { "ops": ops.to_string() } });
+    s.post(ACME, MIA, "sales:order", "actions/run_ops", &body)
+        .await
+}
+
+/// Orders `R1` to `R4` (ids 1 to 4) of customer 1.
+async fn orders(s: &Server) -> Result {
+    let a = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state)
+           SELECT {a}, 'R' || n, 1, 1, 1, 'draft' FROM generate_series(1, 4) n"
+    ))
+    .await
+}
+
+fn op_update(id: i64, values: &Json) -> Json {
+    json!({ "op": "update", "model": "sales:order", "id": id.to_string(), "values": values })
+}
+
+fn op_delete(id: i64) -> Json {
+    json!({ "op": "delete", "model": "sales:order", "id": id.to_string() })
+}
+
+#[test]
+fn a_run_of_a_write_set_is_refused_by_any_record_being_deleted() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
+        orders(&s).await?;
+        let warm = run(&s, &json!([op_update(1, &json!({ "terms": "Warm" }))])).await?;
+        assert_eq!(warm.0, StatusCode::OK, "{warm:?}");
+        // A run of updates pointing at a customer being deleted: refused as a whole.
+        freeze(&s, s.acme, "contacts_contact", &[2]).await?;
+        let to_frozen = run(
+            &s,
+            &json!([
+                op_update(2, &json!({ "customer": "2" })),
+                op_update(3, &json!({ "customer": "2" })),
+            ]),
+        )
+        .await?;
+        assert!(deleting(&to_frozen), "{to_frozen:?}");
+        // A run resending the customer an order already has is not a new reference.
+        let same = run(
+            &s,
+            &json!([
+                op_update(2, &json!({ "customer": "1", "terms": "A" })),
+                op_update(3, &json!({ "customer": "1", "terms": "B" })),
+            ]),
+        )
+        .await?;
+        assert_eq!(same.0, StatusCode::OK, "{same:?}");
+        release(&s, s.acme).await?;
+        // A run of deletes with one order being deleted: refused, nothing deleted.
+        freeze(&s, s.acme, "sales_order", &[4]).await?;
+        let deletes = run(&s, &json!([op_delete(3), op_delete(4)])).await?;
+        assert!(deleting(&deletes), "{deletes:?}");
+        let updated = run(&s, &json!([op_update(3, &json!({ "terms": "Kept" }))])).await?;
+        assert_eq!(
+            updated.0,
+            StatusCode::OK,
+            "order 3 is still there: {updated:?}"
+        );
+        let update_frozen = run(&s, &json!([op_update(4, &json!({ "terms": "No" }))])).await?;
+        assert!(deleting(&update_frozen), "{update_frozen:?}");
+        release(&s, s.acme).await?;
+        let deletes = run(&s, &json!([op_delete(3), op_delete(4)])).await?;
+        assert_eq!(deletes.0, StatusCode::OK, "{deletes:?}");
+        Ok(())
+    })?
+}
