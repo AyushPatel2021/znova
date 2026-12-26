@@ -547,6 +547,7 @@ async fn one_page(
     let opening = Opening {
         statement: (rows.get() > 1).then_some(job.page_statement),
         lock: Some(job.page_lock),
+        ..Opening::default()
     };
     let tx = job
         .db

@@ -322,6 +322,7 @@ async fn run_phases<H: EffectHandler>(
     let opening = Opening {
         statement: Some(left + config.margin() / 2),
         lock: None,
+        ..Opening::default()
     };
     let Ok(begun) =
         tokio::time::timeout_at(until, worker.inner.db.begin_with(tenant, opening)).await
@@ -462,6 +463,7 @@ async fn record_once<H: EffectHandler>(
     let opening = Opening {
         statement: Some(config.visit),
         lock: None,
+        ..Opening::default()
     };
     // The whole try, its wait for a writer slot included, is bounded by the visit bound.
     let once = async {

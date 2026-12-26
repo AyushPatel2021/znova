@@ -923,8 +923,12 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     included): every check sits in a later statement, whose snapshot is taken after the id exists, so the job's
     fence (wait until every transaction older than its last membership commit has ended) covers every writer
     that could have missed a membership, at no statement more. A transaction that ends up writing nothing still
-    uses an id, which costs nothing measurable. The read-only snapshot of the audit verification opens without
-    one (`render::begin_read`).
+    uses an id: one more commit record in the WAL and one more step towards the next freeze, which matters only
+    where empty transactions are frequent. So the two that open on every visit and check no record, the job
+    lease visit and the schedule tick, open with `Opening { id: TxId::OnWrite }` and take the id at their first
+    write, as Postgres does by itself (a visit that finds nothing uses none); the jobs they add check their
+    records when they run, in a transaction that takes its id first. The read-only snapshot of the audit
+    verification opens without one (`render::begin_read`).
   - *Where the checks ride* (`zn_sql::cascade::free_row`, `free_targets`, each a `NOT EXISTS` on the work key):
     creates and updates in the scope check every write already ends with (`Writer::check_scopes`, so actions and
     schedules too, and import pages through the same writer once 3.1 builds them): the written row, every

@@ -38,7 +38,7 @@ pub mod principal;
 pub mod secret;
 
 pub use db::{
-    CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx,
+    CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx, TxId,
     Waits, block_on,
 };
 pub use error::{DbError, RenderError, TlsError};

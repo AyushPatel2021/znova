@@ -914,6 +914,7 @@ async fn every_writing_transaction_takes_its_id_in_its_first_statement_and_a_sna
             zn_sql::Opening {
                 statement: Some(std::time::Duration::from_secs(5)),
                 lock: None,
+                ..zn_sql::Opening::default()
             },
         )
         .await?;
@@ -931,6 +932,54 @@ async fn every_writing_transaction_takes_its_id_in_its_first_statement_and_a_sna
     // A read-only snapshot never takes one.
     let tx = db.snapshot(TenantId(3), zn_sql::Opening::default()).await?;
     assert!(!holds_xid(&t, app).await?, "a read-only snapshot");
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_job_and_install_lanes_take_the_id_first_and_an_on_write_opening_at_its_write() -> Result
+{
+    let t = TestDb::new("sql", &setup()).await?;
+    for (app, mut c) in [
+        ("zn_t_xid_jobs", DbConfig::jobs(t.app_url(), 1)),
+        ("zn_t_xid_install", DbConfig::install(t.app_url())),
+    ] {
+        c.application_name = Some(app);
+        let db = Db::connect(&c).await?;
+        let tx = db.begin(TenantId(3)).await?;
+        assert!(holds_xid(&t, app).await?, "{app}: a plain opening");
+        tx.rollback().await?;
+    }
+    // A transaction that checks no record (the job lease, the schedule tick) takes its id at its
+    // first write: none after the opening or a read, one after the write.
+    let app = "zn_t_xid_lazy";
+    let mut c = DbConfig::jobs(t.app_url(), 1);
+    c.application_name = Some(app);
+    let db = Db::connect(&c).await?;
+    let lazy = zn_sql::Opening {
+        id: zn_sql::TxId::OnWrite,
+        ..zn_sql::Opening::default()
+    };
+    let tx = db.begin_with(TenantId(3), lazy).await?;
+    assert!(!holds_xid(&t, app).await?, "an on-write opening");
+    tx.select(&items(3, &["email"], Cond::True)).await?;
+    assert!(
+        !holds_xid(&t, app).await?,
+        "an on-write opening after a read"
+    );
+    tx.insert(&insert(3, &["lazy@c"])).await?;
+    assert!(
+        holds_xid(&t, app).await?,
+        "an on-write opening after its write"
+    );
+    tx.rollback().await?;
+    let mut wave = zn_sql::Wave::new();
+    wave.push(zn_sql::Item::Select(items(3, &["email"], Cond::True)));
+    let (tx, _) = db
+        .open(TenantId(3), lazy, wave)
+        .await
+        .map_err(|e| e.error)?;
+    assert!(!holds_xid(&t, app).await?, "an on-write wave opening");
     tx.rollback().await?;
     Ok(())
 }

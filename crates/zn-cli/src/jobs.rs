@@ -193,6 +193,7 @@ pub async fn requeue(env: &Env, request: &RequeueRequest, io: &mut Io<'_>) -> Re
         bounds: Opening {
             statement: Some(config.write_statement),
             lock: Some(config.write_lock),
+            ..Opening::default()
         },
         actor: None,
         via: &via,
