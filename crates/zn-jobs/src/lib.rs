@@ -73,6 +73,8 @@ pub use requeue::{
     Requeue, RequeueError, RequeuePage, RequeueTotals, Requeued, requeue, requeue_body,
     requeue_run,
 };
+// Appended: the back-off of a barren tenant's skip (#718).
+pub use worker::{BARREN_SKIP, MAX_BARREN_SKIP};
 
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";
@@ -106,6 +108,10 @@ pub fn framework_migrations(app_role: &AppRole) -> Result<Vec<FrameworkMigration
         FrameworkMigration {
             id: "jobs-0007-dead-kind",
             ops: zn_sql::queue::dead_kind_index()?,
+        },
+        FrameworkMigration {
+            id: "jobs-0008-running-kind",
+            ops: zn_sql::queue::running_kind_index()?,
         },
     ])
 }
@@ -147,7 +153,8 @@ mod tests {
                 ("jobs-0002-lease", 2),
                 ("jobs-0003-purge", 1),
                 ("jobs-0004-lease-kinds", 2),
-                ("jobs-0007-dead-kind", 1)
+                ("jobs-0007-dead-kind", 1),
+                ("jobs-0008-running-kind", 1)
             ])
         );
         let sql: Vec<String> = list.map_or_else(
@@ -247,6 +254,35 @@ mod tests {
                 && s.contains("(\"tenant_id\", \"kind\", \"id\")")
                 && s.contains("WHERE \"state\" = E'dead'")),
             "{dead:?}"
+        );
+    }
+
+    // ── the running jobs by kind | the busy and firing probes (#717) ──
+
+    #[test]
+    fn the_running_kind_index_is_built_concurrently() {
+        let role = zn_sql::Ident::new("zn_app")
+            .ok()
+            .and_then(|i| AppRole::new(i).ok());
+        let Some(role) = role else {
+            panic!("role name");
+        };
+        let running: Vec<String> = framework_migrations(&role).map_or_else(
+            |_| Vec::new(),
+            |l| {
+                l[5].ops
+                    .iter()
+                    .flat_map(zn_sql::ddl::DdlOp::statements)
+                    .collect()
+            },
+        );
+        assert!(
+            running.len() == 1
+                && running.iter().all(|s| s.contains("CONCURRENTLY")
+                    && s.contains("\"zn_job__running_kind__ix\"")
+                    && s.contains("(\"tenant_id\", \"kind\")")
+                    && s.contains("WHERE \"state\" = E'running'")),
+            "{running:?}"
         );
     }
 }

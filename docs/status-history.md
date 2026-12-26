@@ -592,6 +592,20 @@ characters (base 0.5.0, an edge test at 134 and 135), and `ZN-E517` to `E519` ar
 requests. The TypeScript half (the build reading `views/`) and the Rust half (`zn check`, the view types
 registry) follow.
 
+## A HEAD is a read; a record written then deleted in one set (#715, #702, 2026-12-26)
+
+`writes::class` takes a `HEAD` as its `GET`, as `observe::route_id` does, so a `HEAD` on a record path spends no
+write token and still answers at a spent allowance (`crates/zn-server/src/writes/tests.rs`). A write set that
+creates or updates a record and then deletes it checks that record's scope before the first delete of its run, as it stands
+then, instead of after the write, when it is gone and was counted out of scope (`403 ZN-H403` for any model):
+`records/ops.rs` `Checks` and `check_before_delete`. A create or update that left the caller's scope still answers
+`ZN-H403` in op order, and a delete after an update out of the delete scope answers as a missing record. Hardening of
+the write-then-delete check: a scope that reads a stored compute keeps its check for after the write
+(`reads_stored`, `Plan::stored_columns`), and so does every check of a delete whose own scope reads one; the
+statement counts are pinned. Tests in
+`actions.rs`, `audit_users.rs` and `write_runs.rs`; decisions 2.3 "Writes in runs", *A record written then deleted
+in one set*.
+
 ## The bench profile without LTO (#688, 2026-12-26)
 
 The perf job's bench binaries build in a `[profile.bench]` with no LTO and 16 code generation units instead of the
@@ -619,3 +633,15 @@ model offers in the registry (`crates/zn-engine/src/registry/views.rs`), the gro
 `ZN-E517` to `ZN-E519` (`crates/zn-engine/src/check/views.rs`, 11.5), proved in `crates/zn-engine/tests/views.rs` over
 `crates/zn-engine/tests/fixtures/views.json` (a view of a kind not built is never offered:
 `crates/zn-engine/src/registry/views/tests.rs`); `zn check` points a view's finding at its `views/<name>.vue`.
+
+## Jobs: the running-kind index and the barren back-off (#717, #718, 2026-12-26)
+
+Both from the measured review of 2026-12-26. #717: framework migration `jobs-0008-running-kind` adds
+`zn_job__running_kind__ix (tenant_id, kind) WHERE state = 'running'` (`zn_sql::queue::running_kind_index`), which the
+running branch of the busy check and of a tick's firings probes; the plan gate holds a running backlog
+(`zn-sql/tests/queue_plans.rs`: 4 to 6 buffers per busy check, 4,188 in a sequential scan without the index).
+#718: a barren tenant's skip doubles from one poll up to `ZN_JOBS_BARREN_MAX_MS` (60,000 by default), ends early when
+the due listing shows more due jobs than the fewest seen since the barren visit or a visit finds work, and never backs
+off at the listing's count cap (`zn-jobs/src/serve.rs`, unit
+tests in `serve/tests.rs`, `tests/barren.rs`). Decisions 2.3 "Leases" (*Back-off*) and the busy check's
+*Running jobs by kind*.

@@ -926,7 +926,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     creates and updates in the scope check every write already ends with (`Writer::check_scopes`, so actions,
     schedules and import pages too): the written row, every reference the write newly points at (set by a create;
     changed by an update, against the old value its version read or its run's locking read already returns, so
-    resending an unchanged reference is never refused) and every link it adds. Deletes in their look-up
+    resending an unchanged reference is never refused) and every link it adds. Each scope check takes the
+    targets noted before it, so a write set's check before it deletes a record it wrote (2.3 "Writes in runs")
+    covers that record's new references although the record leaves the last check. Deletes in their look-up
     (`matches`) and a delete run in its locking read, so a run holding such a record goes op by op and that op
     answers. A recompute's write of a computed reference that changes, in the write's own filter
     (`zn_logic::Effects::frozen_refs`, set by the server's writers). The install executor's shipped loads read a
@@ -1037,19 +1039,42 @@ only wake a worker sooner.
   keyed job again adds nothing meanwhile; an admin action requeues a dead job ("Requeue of a dead job" below, #660).
   `zn_jobs_unhandled_total` counts them, and the `ZN-J820` log line names the tenant, the count and
   the first 10 of their kinds by name (`zn_sql::queue::UNHANDLED_NAMES`, bounded however many kinds). Until the grace ends, the worker skips a listed tenant whose
-  last visit (less than a poll ago) leased, buried and enqueued nothing although listed with due jobs
+  last visit leased, buried and enqueued nothing although listed with due jobs
   (`serve.rs`, `zn_jobs_visits_skipped_total`), so the rounds a job's end starts no longer visit it
-  again and again: one visit per poll at most, and a job enqueued for it meanwhile waits that poll at
-  most, as after a lost wake-up; a tenant with a due schedule is always visited (7.1's invariant), and
+  again and again; a tenant with a due schedule is always visited (7.1's invariant), and
   so is one whose last visit got fewer effect slots than it wanted (at its effect share, or the pool
   full; `Visit::starved`, rv659): its empty lease says nothing about its jobs, and the round a freed
-  slot starts must lease them. The
+  slot starts must lease them. *Back-off* (2026-12-26, #718): the skip is a poll after the first such
+  visit and doubles on each next one, up to `ZN_JOBS_BARREN_MAX_MS` (60,000 by default, 1 to 3,600,000;
+  below the poll it is one poll, the skip without back-off). Reason: one poll each was still a visit
+  per poll per tenant for the whole grace (the review of 2026-12-26 measured 100 such tenants at
+  3,340 empty leases in 52 s, 64 a second, 4 statements each, and no job ran); with the back-off such
+  a tenant costs about one lease a minute after its first six. The skip ends early, and the back-off
+  starts over, when the tenant is listed with more due jobs than the fewest seen since its barren visit
+  (a job enqueued for it or come due since, from any process: the listing's count is the one signal
+  every worker shares, and no wake names a tenant; the fewest, so jobs another worker leased meanwhile
+  never hide a later enqueue, review of #726), and when a visit finds work. A tenant listed at the
+  listing's count cap (`zn_sql::across::READY_CAP`, 1,000 due jobs) is skipped one poll each time and
+  never backed off: its count cannot rise, so a job enqueued for it would otherwise wait out the whole
+  skip. Clearing such skips on an enqueue wake was weighed (review of #726) and not taken: no
+  production enqueue wakes the worker (`Worker::wake` has no caller outside the tests; polling is the
+  correctness path), so it would not reach a real enqueue, while the one-poll skip bounds every such
+  wait at a poll; the cost is the old one visit per poll for a tenant holding 1,000 or more due jobs of
+  kinds no worker here runs. A job enqueued for a backed-off tenant waits at most the skip only when
+  another job of the tenant left the due set in the same listing interval. The burial past the grace
+  waits at most one skip too. A skip that ended is kept for one `ZN_JOBS_BARREN_MAX_MS` more, so the
+  doubling survives a due listing that reaches the tenant late (round robin over many such tenants),
+  then dropped by a walk that runs at most once a poll (never on each round a job's end starts): the
+  map holds at most the tenants marked within the last two maxima and a poll, each a few words. Statements unchanged: a skipped visit sends none, a visit the
+  same 4 (`tests/barren.rs`, `tests/budget.rs`). The
   due listing itself is unchanged: it cannot know which kinds the other workers run, and listing a
   tenant costs one descent. Tested: `crates/zn-jobs/tests/unhandled.rs` (the grace, both states, a
   suspended tenant, the page, the upgrade over the previous release) and `tests/barren.rs` (twenty rounds
   after the first visit send no statement; a due schedule is still ticked; a visit that finds work
   clears the skip; a tenant short of an effect slot is never skipped, so its next effect job is leased
-  on the round its first one's end starts), `tests/logs.rs` (the line names the kinds). *Prepared lease*
+  on the round its first one's end starts; a listing with one due job more visits it at once and the job
+  runs; the doubling, the setting's limits, the start over, the fewest count kept, no back-off at the
+  count cap and the walk once a poll in `serve/tests.rs`), `tests/logs.rs` (the line names the kinds). *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
   of execution. Each writer connection now prepares it once and runs it on one generic plan. Measured
@@ -1668,6 +1693,21 @@ only wake a worker sooner.
     does a give-back of 10 or 40 leased jobs by their tokens (#663), there and beside 200,000
     running jobs of its tenant, where its plan is shown to probe the primary key per listed job,
     never the tenant's running set.
+    *Running jobs by kind* (2026-12-26, #717; framework migration `jobs-0008-running-kind`, risk R0, an
+    expand step built concurrently, no rewrite, no data change, so `SYNC_VERSION` stays): the running
+    branch of the busy check and of a tick's firings probes `zn_job__running_kind__ix (tenant_id, kind)
+    WHERE state = 'running'`. Neither `zn_job__kind_lease__ix` (attempts left only) nor
+    `zn_job__running__ix` (by `lease_until`) answers `state = 'running' AND kind = k`, so a kind with no
+    running job walked the tenant's running rows or the table: the review of 2026-12-26 measured a
+    firing of such a kind at 122 to 161 ms and the busy check at 148 ms (a sequential scan of 1.01M rows,
+    14,500 buffers, beside 90,000 running jobs), and 0.7 ms and 2 buffers with the index. Plan gate
+    (`queue_plans.rs`, 90,000 running jobs of ten kinds, one on its last attempt, 210,000 ready): the
+    busy check reads 4 to 6 buffers (0.1 ms) for a kind with no job, a running kind, the last attempt
+    and the ready kind, and each firing 6 (24 to 46 for the one that enqueues); without the index the
+    first was a sequential scan of 4,188 buffers (33 ms). The lease fixtures hold the index too, and the
+    lease's plans and their gates are unchanged (the running kinds' walk and the expired branch keep
+    `zn_job__kind_lease__ix`, whose `attempts` condition the new index lacks). The cost: a lease writes one index entry
+    more (a finish leaves the partial index); the statements and their counts are unchanged.
   - *Round trips* (rule 17, `crates/zn-jobs/tests/budget.rs`): a visit with no job sends 9
     statements in 4 round trips (9 in 6 before #664; the tick's transaction with its lock, schedules and
     deferrals, 5 in 2, 5 in 4 before; then the lease's transaction, 4 in 2: its `BEGIN` with the tenant and the one lease statement
@@ -2686,6 +2726,49 @@ only wake a worker sooner.
     that binds (`render/tests/writes.rs`). Unit tests: the tables a delete changes (`run_deletes`),
     subqueries (`reads_any`), logic paths (`walks_back_twice`), the skipping read's SQL. There is no
     change log on tenant tables yet, so none is compared.
+  - **A record written then deleted in one set** (2026-12-26, #702; `records/ops.rs` `Checks`,
+    `check_before_delete`, `reads_stored`). Every create and update of a write set is checked against the
+    caller's scope of its op after the write (`Writer::check_scopes`), but a record a later op deleted is gone
+    by then and was counted out of scope: an action updating a record and then deleting it answered
+    `403 ZN-H403` although each op alone succeeds, for any model. Now each run of deletes (one delete op
+    alone is a run of one) first checks the records among its own that earlier ops of the set created or
+    updated, as they stand before the run's first delete, in one statement per model and scope, and takes
+    them off the checks after the write (indexed by model and id, so linear in the set whatever its order).
+    The answer is the first failing op's: a create or update that left the caller's scope answers `ZN-H403`
+    before the delete runs, and one that left the record in scope but out of the delete scope makes the
+    delete answer `ZN-H406`, exactly as a missing record (rule 19).
+    - *Stored computes keep the check after the write.* A stored compute an earlier op made due is not
+      recomputed before the check (computes run at `Writer::settle`, after every op), so a scope that reads
+      one would be judged on its old value. So a check whose scope reads a stored computed column on any
+      path, or the delete's scope reads one (its own columns, the columns of every table its related paths
+      join, and any column whose table it cannot place; `reads_stored`, linear in the scope, against the
+      stored computes by table that `zn_logic::Plan::stored_columns` builds with the plan, so they change
+      with the registry the plan is built from), stays for after the write, where a deleted record still
+      answers `ZN-H403`. Such a set is refused as before
+      (#702's false refusal stays on those scopes); no record ever leaves its scope unchecked. Not chosen:
+      settling before the delete, which would run computes and fire logic constraints at a point inside the
+      set instead of at its end.
+    - *What the check does not see.* A `set_null` or cascade from a delete earlier in the same run is not
+      applied yet at the check, nor is anything a later op does. A record the set updated and a later delete
+      removes only by cascade is still checked after the write and answers `ZN-H403` (a false refusal,
+      #725).
+    - Not chosen: dropping a deleted record's checks (the issue's first sketch), which lets an update move a
+      record out of the update scope into the delete scope and delete it, a delete neither op allows alone.
+    - Cost (rule 17): no statement on any set that deletes no record it wrote. Each run of deletes that
+      removes records the set wrote sends one check statement per model and scope before it, and those
+      records leave the check after the write, which still sends one statement per model and scope for the
+      records that stay: k interleaved update-then-delete pairs send k checks where k updates followed by
+      deletes of other records send one, so such a set costs up to one statement more per delete run. Pinned
+      in `actions.rs` with `zn_testkit::measure`: one pair sends what an update and a delete of another
+      record send, and two interleaved pairs send one statement more than their counterpart.
+    - Tests: `actions.rs` (an update or a create then a delete applies, also in a run of deletes beside a
+      record not written and an update that stays; an update out of the delete scope then its delete answers
+      as a missing record; an update leaving the caller's scope then a delete of it or of another record
+      answers `ZN-H403`; an update raising a stored amount out of a scope on it then a delete answers
+      `ZN-H403` and writes nothing, and so does an update then a delete whose own scope reads the stored
+      amount; the statement counts), `audit_users.rs` (a user updated then deleted in
+      one action, with its records), `write_runs.rs` (the same with a run of deletes, run and op by op
+      equal), unit tests of `Checks` and `reads_stored`, and of `Plan::stored_columns` in zn-logic.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data
@@ -24300,7 +24383,9 @@ measurement asks for one).
   - *Routes.* Every route has a class in `writes::ROUTE_CLASSES` (a test checks it against `observe::ROUTES`, so a
     new route without one fails): `write` (record creates, updates, deletes and actions: a token and their rows),
     `per_call` (uploads: a token; their bytes have limits of their own), `own` (sign-in, logout and password sets,
-    each with its own allowance) and `read`. The layer sits inside the request slots on the record routes, so a
+    each with its own allowance) and `read`. A `HEAD` takes its `GET`'s class, the handler axum answers it with, as
+    `observe::route_id` counts it (2026-12-26, #715: it took the path's strictest class, so a `HEAD` on a record
+    spent a write token); another method a path does not declare takes the path's strictest class. The layer sits inside the request slots on the record routes, so a
     request refused `ZN-H441` spends nothing, and the files router has its own; a held or suspended tenant is
     refused by the admission layer before it. The bill is a local of the layer's own frame and settles in `Drop`,
     after the answer, a cancellation (the client gone, the request deadline) or a panic alike; handlers hold a

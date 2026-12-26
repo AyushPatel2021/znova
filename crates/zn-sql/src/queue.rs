@@ -22,7 +22,9 @@ pub use give_back::{GIVE_BACK, give_back_item, given_back};
 pub use requeue::{
     PICK_BY_ID, PICK_BY_KIND, Picked, RequeueScope, pick_item, picked_of, requeue_item,
 };
-pub use tables::{dead_kind_index, lease_indexes, lease_kind_indexes, purge_index, tables};
+pub use tables::{
+    dead_kind_index, lease_indexes, lease_kind_indexes, purge_index, running_kind_index, tables,
+};
 pub use tick::{
     FIRINGS, Firings, defer_due_item, defer_unknown_item, firings_item, firings_of, schedules_item,
     schedules_of, set_schedules_item, tick_item, tick_of,

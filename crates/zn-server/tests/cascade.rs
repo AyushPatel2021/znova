@@ -369,6 +369,15 @@ fn a_run_of_a_write_set_is_refused_by_any_record_being_deleted() -> Result {
         release(&s, s.acme).await?;
         let deletes = run(&s, &json!([op_delete(3), op_delete(4)])).await?;
         assert_eq!(deletes.0, StatusCode::OK, "{deletes:?}");
+        // A record pointed at a customer being deleted and then deleted in the same set: the check
+        // before the delete covers the new reference, though the record leaves the last check.
+        freeze(&s, s.acme, "contacts_contact", &[2]).await?;
+        let gone = json!([op_update(2, &json!({ "customer": "2" })), op_delete(2)]);
+        let refused = run(&s, &gone).await?;
+        assert!(deleting(&refused), "{refused:?}");
+        release(&s, s.acme).await?;
+        let done = run(&s, &gone).await?;
+        assert_eq!(done.0, StatusCode::OK, "{done:?}");
         Ok(())
     })?
 }

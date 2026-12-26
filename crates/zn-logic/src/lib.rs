@@ -28,7 +28,7 @@ pub mod values;
 pub use effects::{Broken, Change, Effects};
 pub use error::LogicFault;
 pub use load::{Loader, NewRow, Tree, Trusted, Visible};
-pub use plan::{Group, Plan};
+pub use plan::{Group, Plan, StoredColumns};
 pub use prepare::{Create, prepare};
 pub use runtime::Runtime;
 

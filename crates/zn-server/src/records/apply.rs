@@ -216,7 +216,7 @@ pub(crate) struct Writer<'a> {
     /// The records this write newly points at, by their model's table (a reference set by a create
     /// or changed by an update, a link added), checked together with its scopes: none may be one a
     /// delete job is deleting ([`Writer::check_scopes`], docs/decisions.md 2.2).
-    targets: Mutex<BTreeMap<Ident, BTreeSet<i64>>>,
+    targets: Mutex<Targets>,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -1006,16 +1006,18 @@ impl Writer<'_> {
     /// Fails with `403 ZN-H403` unless every record of `checks` (a model, the caller's scope of the
     /// operation that wrote it, its id) lies inside its scope, seen from inside the transaction: a
     /// caller cannot write a record out of its own reach. One statement per model and scope over
-    /// all its ids (`id = ANY(...)`), whatever the number of records; a record gone by now (deleted
-    /// later in the same write) is out of scope too. The same statement checks that neither those
-    /// records nor any record this write newly points at is being deleted by a delete job; when the
-    /// count falls short, one more statement, on that path only, tells `409 ZN-H444` from a scope
-    /// miss ([`Writer::being_deleted`]).
+    /// all its ids (`id = ANY(...)`), whatever the number of records. A record gone by now counts
+    /// as out of scope, so a write set checks a record it deletes before that delete instead, unless
+    /// the scope reads a stored compute (`ops::apply`, #702). The same statement checks that neither
+    /// those records nor any record this write newly points at is being deleted by a delete job;
+    /// when the count falls short, one more statement, on that path only, tells `409 ZN-H444` from
+    /// a scope miss ([`Writer::being_deleted`]).
     ///
     /// # Errors
     /// `ZN-H403`, `ZN-H444`, database errors.
     pub async fn check_scopes(&self, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
-        let targets = self.free_targets()?;
+        let taken = self.take_targets();
+        let targets = free_targets(&taken)?;
         if checks.is_empty() && targets != Cond::True {
             return Err(ApiError::internal(
                 "a write pointed at records but checked no scope",
@@ -1044,7 +1046,7 @@ impl Writer<'_> {
                 .await?;
             let inside = int(rows.first().and_then(|r| r.first()));
             if inside != i64::try_from(ids.len()).ok() {
-                let deleting = self.being_deleted(model, &ids, true).await?;
+                let deleting = self.being_deleted(model, &ids, Some(&taken)).await?;
                 return Err(deleting.unwrap_or_else(out_of_scope));
             }
         }
@@ -2109,19 +2111,11 @@ impl Writer<'_> {
         )
     }
 
-    /// That no record this write newly points at is being deleted: one condition per target model
-    /// over all its ids, `TRUE` when it points at none.
-    fn free_targets(&self) -> Result<Cond, ApiError> {
-        let targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut checks = Vec::with_capacity(targets.len());
-        for (table, ids) in targets.iter() {
-            let ids: Vec<i64> = ids.iter().copied().collect();
-            checks.push(zn_sql::cascade::free_targets(table, &ids).map_err(|e| name_error(&e))?);
-        }
-        Ok(match checks.len() {
-            0 => Cond::True,
-            _ => Cond::And(checks),
-        })
+    /// The records this write newly pointed at since the last scope check, taken: each scope check
+    /// checks those noted before it, so a write set's check before a delete covers the targets
+    /// noted so far, even of a record that delete then removes from the last check.
+    fn take_targets(&self) -> Targets {
+        std::mem::take(&mut *self.targets.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// `409 ZN-H444` naming the first of `ids` of `model` the caller can read that a delete job is
@@ -2132,7 +2126,7 @@ impl Writer<'_> {
         &self,
         model: &Model,
         ids: &[i64],
-        targets: bool,
+        targets: Option<&Targets>,
     ) -> Result<Option<ApiError>, ApiError> {
         let Some(read) = related_scope(self.state, self.caller, model.handle(), Operation::Read)?
         else {
@@ -2141,9 +2135,8 @@ impl Writer<'_> {
         let mut frozen = vec![
             zn_sql::cascade::frozen_row(&model.table, sys("id")?).map_err(|e| name_error(&e))?,
         ];
-        if targets {
-            let all = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
-            for (table, ids) in all.iter() {
+        if let Some(all) = targets {
+            for (table, ids) in all {
                 let ids: Vec<i64> = ids.iter().copied().collect();
                 frozen.push(
                     zn_sql::cascade::frozen_targets(table, &ids).map_err(|e| name_error(&e))?,
@@ -2182,8 +2175,25 @@ impl Writer<'_> {
         if let Some(refused) = self.refusal(model, &free, id).await? {
             return Ok(Some(refused));
         }
-        self.being_deleted(model, &[id], false).await
+        self.being_deleted(model, &[id], None).await
     }
+}
+
+/// The records a write newly points at, by the table of their model.
+type Targets = BTreeMap<Ident, BTreeSet<i64>>;
+
+/// That no record of `targets` is being deleted: one condition per target model over all its ids,
+/// `TRUE` when there are none.
+fn free_targets(targets: &Targets) -> Result<Cond, ApiError> {
+    let mut checks = Vec::with_capacity(targets.len());
+    for (table, ids) in targets {
+        let ids: Vec<i64> = ids.iter().copied().collect();
+        checks.push(zn_sql::cascade::free_targets(table, &ids).map_err(|e| name_error(&e))?);
+    }
+    Ok(match checks.len() {
+        0 => Cond::True,
+        _ => Cond::And(checks),
+    })
 }
 
 /// That the root row of `model` is not one a delete job is deleting.
