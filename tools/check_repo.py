@@ -5128,7 +5128,9 @@ def fixture_versions_self_test() -> None:
 # gate cannot tell a config from a stream. Read on blanked code (comments, strings and templates are spaces), so a
 # child script's text that writes to its own stdout passes. Blind spots: an object built first and handed over
 # (`const o = { write }; Object.assign(s, o)`), `Object["assign"]`, an aliased `Object.assign`, a key held in a
-# variable (`{ [k]: f }`); the exact-count CI step ("every declared test reported") backs them up. No allowlist:
+# variable (`{ [k]: f }`), a target reached through a literal (`[process.stdout][0]`, `{ s: process.stdout }.s`),
+# `new Proxy(...)`, `Object?.assign`, a parenthesised or conditional argument (`(c ? s : t)`, `({ write })`); the
+# exact-count CI step ("every declared test reported") backs them up. No allowlist:
 # capture through a writer the command takes, or run it in a child process.
 TEST_STDOUT = ("a test replaces a stream's writer (process.stdout.write, stderr.write, a write, _write or _writev "
                "member), which swallows the test runner's own reports over the file's stdout: pass the command a "
@@ -5145,10 +5147,11 @@ TEST_STDOUT_NAMED = re.compile(rf"(?<![\w$])(?:stdout|stderr)(?![\w$])|([\"'`]){
 # `Reflect.setPrototypeOf`, or a bare `assign` (taken from Object by destructuring); never another object's `.assign`.
 TEST_STDOUT_OBJECT = re.compile(r"(?<![\w$])(?:(?:Object|Reflect)\s*\.\s*(?:assign|defineProperties|defineProperty"
                                 r"|setPrototypeOf)|assign)\s*\(")
-# A writer key at the start of an object literal's entry, read on the original text: a method, accessor, async or
-# generator method, plain, shorthand, quoted or computed (`["write"]`) key, then `:`, `(` or the entry's end.
+# A writer key at the start of an object literal's entry, read on the original text: a method (generic ones too),
+# accessor, async or generator method, plain, shorthand, quoted or computed (`["write"]`) key. TEST_WRITER's own
+# `(?![\w$])` keeps a longer name (`writer`) out, so nothing after the key is read.
 TEST_STDOUT_ENTRY = re.compile(r"\s*(?:(?:get|set|async)\b\s*)?(?:\*\s*)?(\[\s*)?([\"'`]?)"
-                               rf"{TEST_WRITER}\2(?(1)\s*\])\s*(?:[:(]|$)")
+                               rf"{TEST_WRITER}\2(?(1)\s*\])")
 TEST_STDOUT_HAND = re.compile(r"(?<![\w$])assign\s*\(\s*(?:(?<![\w$])process\s*\.\s*)?(?:stdout|stderr)(?![\w$])"
                               r"(?!\s*[.\[(])")
 
@@ -5281,7 +5284,8 @@ def test_stdout_self_test() -> None:
            "Object.assign(s, { /* c */ write: fake });\n"
            "Object.assign(s, { async _write(c) {} });\n"
            "Object.assign(s, {}, { write: fake });\n"
-           "Object.assign(config, { write: false });\n")
+           "Object.assign(config, { write: false });\n"
+           "Object.assign(s, { write<T>(c: T) { return true; } });\n")
     good = ("process.stdout.write(text);\n"
             "if (process.stdout.write === real) {}\n"
             "const write = process.stdout.write.bind(process.stdout);\n"

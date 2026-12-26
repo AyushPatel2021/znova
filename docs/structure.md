@@ -1865,7 +1865,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   blanked first, so a child script's text passes. No allowlist: a test captures through a writer the command takes
   (zn-build's `main` takes `out` and `err`) or runs it in a child process. Blind spots: a helper module outside
   `*.test.ts` that patches the stream, an object built first and then handed over, `Object["assign"]`, an aliased
-  `Object.assign`, and a key held in a variable; the exact-count step below backs these up.
+  `Object.assign`, `Object?.assign`, a key held in a variable, a target reached through a literal
+  (`[process.stdout][0]`, `{ s: process.stdout }.s`), `new Proxy(...)`, and a parenthesised or conditional argument;
+  the exact-count step below backs these up.
   In CI, the TypeScript job's step "every declared test reported" runs `tools/test_timings.py --counts` on Node's
   JUnit report, also after a failed run: each tracked `*.test.ts` must report exactly the top-level tests it
   declares (a literal `test(`, `it(`, `describe(` or `suite(` call, `.only`, `.skip`, `.todo` too, outside every
@@ -1873,7 +1875,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   loop or a helper states its count on a line of its own, `// tests: N`: only a real comment counts (never the
   same text in a template or a string), and a stated count equal to the literal count is refused (#761), as is a
   real comment that reads like one but is not exactly `// tests: N` on a line of its own (indented, extra or
-  missing spaces, a trailing space; #764). Blind spots of the literal count, each
+  missing spaces or tabs, a trailing space, another case; #764). Blind spots of the literal count, each
   seen as a difference so the file states its count: a top-level `function test(...)` helper counts its
   declaration, `if (cond) test(...)` counts though it may not run, and a test called through an aliased import is
   not counted. Today every file reports exactly what it declares, with no stated count.
