@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use zn_sql::query::TenantId;
 
-use super::{Barren, forget, mark, next_skip, skipped};
+use super::{Barren, emptied, forget, mark, next_skip, passed, skipped, span};
 use super::{DuePage, DueTenant, Resume, Served, advance, advance_half};
 use crate::worker::Admit;
 
@@ -135,7 +135,7 @@ fn due(ready: u32) -> DueTenant {
 
 /// The length of tenant 1's skip, if any.
 fn length(skips: &Barren) -> Option<Duration> {
-    skips.skips.get(&t(1)).map(|s| s.length)
+    skips.skips.get(&1).map(|s| s.length)
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn repeated_barren_visits_double_the_skip_up_to_its_limit() {
     let mut seen = Vec::new();
     for _ in 0..9 {
         mark(&mut skips, &due(10), true, now, POLL, MAX);
-        let skip = skips.skips.get(&t(1)).copied();
+        let skip = skips.skips.get(&1).copied();
         seen.push(skip.map(|s| s.length.as_secs()));
         // Skipped until its end, visited at it (the next barren visit), never lost.
         let Some(skip) = skip else {
@@ -194,7 +194,7 @@ fn more_due_jobs_listed_end_the_skip_and_start_the_back_off_over() {
     // That visit finds nothing either: one poll again, not eight seconds.
     mark(&mut skips, &due(11), true, now, POLL, MAX);
     assert_eq!(length(&skips), Some(POLL));
-    assert_eq!(skips.skips.get(&t(1)).map(|s| s.ready), Some(11));
+    assert_eq!(skips.skips.get(&1).map(|s| s.ready), Some(11));
 }
 
 #[test]
@@ -257,7 +257,7 @@ fn the_skip_keeps_the_fewest_due_jobs_seen() {
     mark(&mut skips, &due(10), true, now, POLL, MAX);
     // Another worker leased six of them: still skipped, the count kept lowered to four.
     assert!(skipped(&mut skips, &due(4), now));
-    assert_eq!(skips.skips.get(&t(1)).map(|s| s.ready), Some(4));
+    assert_eq!(skips.skips.get(&1).map(|s| s.ready), Some(4));
     // A job enqueued after that shows five, fewer than the ten of the barren visit: visited now.
     assert!(!skipped(&mut skips, &due(5), now));
     assert_eq!(length(&skips), None);
@@ -301,4 +301,251 @@ fn ended_skips_are_walked_at_most_once_a_poll() {
     forget(&mut skips, next, POLL, MAX);
     assert!(skips.skips.is_empty());
     assert_eq!(skips.forgot, Some(next));
+}
+
+// ── another admission or a due set left empty ends the skip (#732) ──
+
+/// Tenant 1 listed with `ready` due jobs, held or suspended (framework work only).
+fn held(ready: u32) -> DueTenant {
+    DueTenant {
+        admit: Admit::FrameworkOnly,
+        ..due(ready)
+    }
+}
+
+#[test]
+fn another_admission_ends_the_skip_and_starts_the_back_off_over() {
+    let mut skips = Barren::default();
+    let now = Instant::now();
+    // Held, its module jobs leased by nobody: backed off to 4 s.
+    for _ in 0..3 {
+        mark(&mut skips, &held(10), true, now, POLL, MAX);
+    }
+    assert_eq!(length(&skips), Some(Duration::from_secs(4)));
+    assert!(skipped(&mut skips, &held(10), now));
+    // Released (or the admission view read again): the same count, visited now, the skip gone.
+    assert!(!skipped(&mut skips, &due(10), now));
+    assert_eq!(length(&skips), None);
+    // The other way round too: skipped while admitted, held since.
+    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    assert!(skipped(&mut skips, &due(10), now));
+    assert!(!skipped(&mut skips, &held(10), now));
+    assert_eq!(length(&skips), None);
+    // A barren visit under another admission than its skip's (a due schedule's visit, which never
+    // asks whether it is skipped) starts the back-off over at one poll, and keeps the new one.
+    for _ in 0..3 {
+        mark(&mut skips, &due(10), true, now, POLL, MAX);
+    }
+    assert_eq!(length(&skips), Some(Duration::from_secs(4)));
+    mark(&mut skips, &held(10), true, now, POLL, MAX);
+    assert_eq!(length(&skips), Some(POLL));
+    assert_eq!(
+        skips.skips.get(&1).map(|s| s.admit),
+        Some(Admit::FrameworkOnly)
+    );
+    mark(&mut skips, &held(10), true, now, POLL, MAX);
+    assert_eq!(length(&skips), Some(Duration::from_secs(2)));
+}
+
+/// `tenants` backed off with ten due jobs each, as of `now`.
+fn backed_off(tenants: &[i64], now: Instant) -> Barren {
+    let mut skips = Barren::default();
+    for &id in tenants {
+        let d = DueTenant {
+            tenant: t(id),
+            ..due(10)
+        };
+        mark(&mut skips, &d, true, now, POLL, MAX);
+        mark(&mut skips, &d, true, now, POLL, MAX);
+    }
+    skips
+}
+
+/// The fewest count each skip keeps, by tenant.
+fn counts(skips: &Barren) -> Vec<(i64, u32)> {
+    skips.skips.iter().map(|(&id, s)| (id, s.ready)).collect()
+}
+
+/// A page listing `tenants` with `ready` due jobs each, its halves stopped at `resume`.
+fn page(tenants: &[(i64, u32)], resume: Resume) -> DuePage {
+    DuePage {
+        tenants: tenants
+            .iter()
+            .map(|&(id, ready)| DueTenant {
+                tenant: t(id),
+                admit: Admit::All,
+                ready,
+                schedules: 0,
+            })
+            .collect(),
+        resume,
+    }
+}
+
+#[test]
+fn a_tenant_both_job_halves_walked_past_unlisted_keeps_no_due_job() {
+    let now = Instant::now();
+    let mut skips = backed_off(&[1], now);
+    // Its ten due jobs all left the set (another worker leased them): no job row is due anywhere,
+    // so neither job half found a tenant. Its count drops to 0 ...
+    emptied(&mut skips, Resume::default(), &DuePage::default());
+    assert_eq!(counts(&skips), [(1, 0)]);
+    // ... so one job enqueued for it since is one more: visited now, the skip gone.
+    assert!(!skipped(&mut skips, &due(1), now));
+    assert_eq!(length(&skips), None);
+    // Without the drop, one due job is fewer than the ten of its barren visit: still skipped.
+    let mut kept = backed_off(&[1], now);
+    assert!(skipped(&mut kept, &due(1), now));
+}
+
+#[test]
+fn a_tenant_listed_or_not_walked_by_both_halves_keeps_its_count() {
+    let now = Instant::now();
+    let walked_all = Resume {
+        ready: Some(t(9)),
+        leases: Some(t(9)),
+        schedules: None,
+    };
+    // Listed with due jobs: its count is the listing's to lower ([`skipped`]), never 0.
+    let mut skips = backed_off(&[1, 2], now);
+    emptied(&mut skips, Resume::default(), &page(&[(1, 4)], walked_all));
+    assert_eq!(counts(&skips), [(1, 10), (2, 0)]);
+    // Listed for a due schedule only (no due job): walked past, so 0 like an unlisted one.
+    let mut skips = backed_off(&[1], now);
+    let mut scheduled = page(&[(1, 0)], walked_all);
+    scheduled.tenants[0].schedules = 1;
+    emptied(&mut skips, Resume::default(), &scheduled);
+    assert_eq!(counts(&skips), [(1, 0)]);
+    // The ready half walked past it but the lease half stopped before it: an expired lease of its
+    // may still count, so it keeps its count; and the other way round.
+    for resume in [
+        Resume {
+            ready: Some(t(9)),
+            leases: Some(t(0)),
+            schedules: None,
+        },
+        Resume {
+            ready: Some(t(0)),
+            leases: Some(t(9)),
+            schedules: None,
+        },
+    ] {
+        let mut skips = backed_off(&[1], now);
+        emptied(&mut skips, Resume::default(), &page(&[], resume));
+        assert_eq!(counts(&skips), [(1, 10)], "{resume:?}");
+    }
+}
+
+#[test]
+fn only_the_skips_inside_the_walked_range_drop_to_zero() {
+    let now = Instant::now();
+    let tenants = [1, 2, 3, 4, 5, 6, 7];
+    // Both halves walked after 3 up to 5: 4 and 5 only.
+    let mut skips = backed_off(&tenants, now);
+    let before = Resume {
+        ready: Some(t(3)),
+        leases: Some(t(3)),
+        schedules: None,
+    };
+    let resume = Resume {
+        ready: Some(t(5)),
+        leases: Some(t(5)),
+        schedules: None,
+    };
+    emptied(&mut skips, before, &page(&[], resume));
+    assert_eq!(
+        counts(&skips),
+        [(1, 10), (2, 10), (3, 10), (4, 0), (5, 0), (6, 10), (7, 10)]
+    );
+    // After 5, to the end and round to 2: 6, 7, then 1, 2; never 3, 4 or 5 again.
+    let mut skips = backed_off(&tenants, now);
+    let before = Resume {
+        ready: Some(t(5)),
+        leases: Some(t(5)),
+        schedules: None,
+    };
+    let resume = Resume {
+        ready: Some(t(2)),
+        leases: Some(t(2)),
+        schedules: None,
+    };
+    emptied(&mut skips, before, &page(&[], resume));
+    assert_eq!(
+        counts(&skips),
+        [(1, 0), (2, 0), (3, 10), (4, 10), (5, 10), (6, 0), (7, 0)]
+    );
+    // Round to the marker itself: every tenant.
+    let mut skips = backed_off(&tenants, now);
+    emptied(&mut skips, before, &page(&[], before));
+    assert!(counts(&skips).iter().all(|&(_, n)| n == 0));
+    // From the start (no marker) to 3: 1 to 3. The lease half walked after 2 to 6: 3 is in both.
+    let mut skips = backed_off(&tenants, now);
+    let before = Resume {
+        ready: None,
+        leases: Some(t(2)),
+        schedules: None,
+    };
+    let resume = Resume {
+        ready: Some(t(3)),
+        leases: Some(t(6)),
+        schedules: None,
+    };
+    emptied(&mut skips, before, &page(&[], resume));
+    assert_eq!(
+        counts(&skips),
+        [(1, 10), (2, 10), (3, 0), (4, 10), (5, 10), (6, 10), (7, 10)]
+    );
+}
+
+#[test]
+fn a_half_walks_past_the_ids_of_its_order() {
+    let ids = [i64::MIN + 1, 1, 3, 5, 9, i64::MAX];
+    let walked = |before: Option<i64>, answer: Option<i64>| -> Vec<i64> {
+        ids.iter()
+            .copied()
+            .filter(|&id| passed(before.map(t), answer.map(t), id))
+            .collect()
+    };
+    assert_eq!(walked(None, None), ids, "no row of its state: every id");
+    assert_eq!(walked(Some(3), None), ids);
+    assert_eq!(walked(None, Some(3)), [i64::MIN + 1, 1, 3]);
+    assert_eq!(walked(Some(3), Some(9)), [5, 9]);
+    assert_eq!(walked(Some(5), Some(1)), [i64::MIN + 1, 1, 9, i64::MAX]);
+    assert_eq!(walked(Some(5), Some(5)), ids, "round to its marker");
+    assert_eq!(walked(Some(i64::MAX), Some(1)), [i64::MIN + 1, 1]);
+    // Its span, the ids it walked past: emptied() reads the narrower half's.
+    let all: u128 = 1 << 64;
+    let spans = |before: Option<i64>, answer: Option<i64>| span(before.map(t), answer.map(t));
+    assert_eq!(spans(None, None), all);
+    assert_eq!(spans(Some(3), None), all);
+    assert_eq!(spans(Some(5), Some(5)), all, "round to its marker");
+    assert_eq!(spans(Some(3), Some(9)), 6);
+    assert_eq!(spans(None, Some(i64::MIN)), 1);
+    assert_eq!(spans(None, Some(i64::MAX)), all);
+    assert_eq!(spans(Some(5), Some(1)), all - 4);
+    assert_eq!(spans(Some(i64::MAX), Some(i64::MIN)), 1);
+}
+
+#[test]
+fn a_whole_ready_half_reads_only_the_lease_halfs_range() {
+    let now = Instant::now();
+    let tenants = [1, 2, 3, 4, 5, 6, 7];
+    // No ready row anywhere (the ready half walked every id); the lease half walked after 3 to 5.
+    let mut skips = backed_off(&tenants, now);
+    let before = Resume {
+        ready: Some(t(6)),
+        leases: Some(t(3)),
+        schedules: None,
+    };
+    let resume = Resume {
+        ready: None,
+        leases: Some(t(5)),
+        schedules: None,
+    };
+    emptied(&mut skips, before, &page(&[], resume));
+    assert_eq!(
+        counts(&skips),
+        [(1, 10), (2, 10), (3, 10), (4, 0), (5, 0), (6, 10), (7, 10)]
+    );
 }
