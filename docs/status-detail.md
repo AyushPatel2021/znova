@@ -1627,6 +1627,29 @@ a finished item moves to `docs/status-history.md`.
       generate` with scenarios, resume and the golden digest. Issues: DD0 #521, DD1 #522, DD2 #523, DD3 #524, DD4
       #525, DD5 #526.
 
+## Next 51: The views pipeline
+
+51. **The views pipeline** (issue #710; designed 2026-12-26 by the lead under autopilot, decisions 4.4). After VK1
+    (#600): each view's template tree in the manifest (`template`), module patches (`view_patches`) merged by
+    zn-engine over the module set, the element and URL policy, the components registry and the tree checks.
+    - Codes `ZN-E530`-`ZN-E539` reserved in 4.4 part 8; their rows land with PRs 2 and 3 (not with the docs fold,
+      since an `error-codes.md` change compiles most crates on push).
+    - PR 1, contract and reader (Rust builder, alone): the manifest types, schema, `manifest.ts`, `view-limits.ts`,
+      `packages/sdk/src/view-policy.json` and its Rust reader, `spec/vectors/views.json` and `url.json`, `ZN-E185`
+      for a disabled patch, the reserved paragraph in `docs/error-codes.md`.
+    - PR 2, Rust half: ids, policy, the merge (stand-ins, the gone map, slots, the perspective), the components
+      registry, the app mode of `zn_template::url`, `needs::derive` adding `client`, the tree and patch checks,
+      `locate.rs`, the `views_merge` bench; merged before PR 3.
+    - PR 3, TypeScript half, beside PR 2 on disjoint files: the full parse, `view-tree.ts`, `view-patch.ts`,
+      `view-files.ts` (`ZN-M053` lifted), the examples (full templates, a patch in `sales_invoicing`,
+      `needs.client`), the upgrade fixture's template in `/2` and `/3`, the rule 20 measurements of 4.4 part 9.
+    - Frontend phase (Background 8), with the design that settles the open item "Compiled client per module set":
+      PR 4 JSON patch files (`views/<name>.patch.json`); PR 5 and 6 the script and style join (reader, then writer);
+      PR 7 the client compile (set key, export, canonical text re-parsed equal, transforms, cache, `ZN-E539`, the CSP
+      of 4.4 part 5).
+    - Follow-up (P3, engine): template patches (7.24) adopt 4.4 part 6's refusal of a remove or swap over another
+      unseen module's additions.
+
 ## Next follow-ups: Follow-ups from merged work
 
 Follow-ups from merged work (small, each its own pull request or folded into a nearby one):

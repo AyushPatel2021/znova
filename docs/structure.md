@@ -551,7 +551,7 @@ znova/
                                   `@znova/sdk/api` (the record API's request and answer envelopes for
                                   clients, types only: api.ts; decisions 3 "No data caps")
     client/                     ○ @znova/client: shell, renderers, record store, registries, tokens
-    vite-plugin/                ○ compiles the merged .vue templates (patches applied by zn-build) with Vue
+    vite-plugin/                ○ compiles the merged .vue templates (patches applied by zn-engine, decisions 4.4) with Vue
     ui-driver/                  ○ `zn ui`: our own Chrome DevTools driver for screenshots and UI checks
 
   modules/                      ● first-party modules (anatomy in section 3, catalogue in section 5): base;
