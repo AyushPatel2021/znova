@@ -10,10 +10,11 @@
 Every bench is a `[[bench]] harness = false` binary of a workspace crate that runs its workload as many
 times as its first argument says. Each runs under `valgrind --tool=cachegrind --cache-sim=no` and
 `valgrind --tool=dhat` with 0 iterations and with the bench's `iterations`; the difference divided by the
-iterations is the cost of one, start-up cancelled out. The iterations are the baseline's; a bench with none yet
-(measured before its baseline is committed) takes the count its crate declares under
-`[package.metadata.zn-bench.iterations]` (`views_merge = 2`, for a bench whose one iteration is heavy), else
-10,000. Instructions (Ir) above the baseline by more than
+iterations is the cost of one, start-up cancelled out. A bench's iterations are the count its crate declares
+under `[package.metadata.zn-bench.iterations]` (`views_merge = 2`, for a bench whose one iteration is heavy), else
+its baseline's, else 10,000. A declared count and a baseline that disagree fail `check` before anything is
+measured (the declared entry is stale, or the baseline must be measured again). Instructions (Ir) above the
+baseline by more than
 2 % fail; below it by more than 5 % fail too ("lower the baseline": committed numbers stay true, as
 statement budgets do). Heap blocks per iteration must match to 0.01. A bench without a baseline fails, so
 does a baseline without a bench.
@@ -138,6 +139,22 @@ def compare(name: str, base: dict, got: dict) -> list[str]:
     return errors
 
 
+def iterations(name: str, baselines: dict, declared_counts: dict[str, int]) -> int:
+    """The iterations `name` runs: its crate's declared count, else its baseline's, else the default."""
+    return int(declared_counts.get(name, baselines.get(name, {}).get("iterations", DEFAULT_ITERATIONS)))
+
+
+def disagreements(baselines: dict, declared_counts: dict[str, int]) -> list[str]:
+    """Each bench whose declared count and baseline count differ: one source of truth for the iterations."""
+    errors = []
+    for name, count in sorted(declared_counts.items()):
+        base = baselines.get(name, {}).get("iterations")
+        if base is not None and base != count:
+            errors.append(f"{name}: its crate declares {count} iterations, the baseline was measured with {base}: "
+                          "fix the stale declared entry, or measure the baseline again (bench-measure.yml)")
+    return errors
+
+
 def check(baselines: dict, measured: dict) -> list[str]:
     errors = []
     for name in sorted(set(baselines) - set(measured)):
@@ -163,10 +180,13 @@ def main() -> int:
     baselines = json.loads(path.read_text()) if path.exists() else {}
     found = benches(root, os.environ.get("ZN_BENCH_JOBS", "2"))
     declared_counts = declared_iterations(root)
+    if command == "check" and (stale := disagreements(baselines, declared_counts)):
+        for e in stale:
+            print(f"bench: {e}", file=sys.stderr)
+        return 1
     measured = {}
     for name, exe in sorted(found.items()):
-        iterations = int(baselines.get(name, {}).get("iterations", declared_counts.get(name, DEFAULT_ITERATIONS)))
-        measured[name] = measure_one(exe, iterations)
+        measured[name] = measure_one(exe, iterations(name, baselines, declared_counts))
         print(f"bench: {name}: {json.dumps(measured[name])}", flush=True)
     if command == "update":
         path.write_text(json.dumps(measured, indent=2, sort_keys=True) + "\n")
@@ -215,6 +235,17 @@ def self_test() -> None:
         {"name": "zn-sql", "metadata": {"other": {}}},
     ]})
     assert declared(metadata) == {"zn-engine/views_merge": 10}, declared(metadata)
+    # One source of truth: no baseline takes the declared count, an agreeing baseline passes, a disagreeing one
+    # fails; a bench declaring nothing takes its baseline's count, else the default.
+    counts = {"e/heavy": 2}
+    assert iterations("e/heavy", {}, counts) == 2
+    assert iterations("e/heavy", {"e/heavy": {"iterations": 2}}, counts) == 2
+    assert iterations("e/light", {"e/light": {"iterations": 50}}, counts) == 50
+    assert iterations("e/light", {}, counts) == DEFAULT_ITERATIONS
+    assert disagreements({}, counts) == []
+    assert disagreements({"e/heavy": {"iterations": 2, "ir": 1.0, "blocks": 1.0}}, counts) == []
+    stale = disagreements({"e/heavy": {"iterations": 20, "ir": 1.0, "blocks": 1.0}}, counts)
+    assert len(stale) == 1 and "declares 2 iterations" in stale[0] and "measured with 20" in stale[0], stale
     for bad in (0, -1, "10", 2.5, True):
         try:
             declared(json.dumps({"packages": [{"name": "x", "metadata": {"zn-bench": {"iterations": {"b": bad}}}}]}))
