@@ -339,9 +339,7 @@ fn view(dir: &Path, id: &str, segments: &[String]) -> Option<Place> {
     let file = format!("views/{name}.vue");
     let text = std::fs::read_to_string(dir.join(&file)).ok()?;
     let lines: Vec<&str> = text.lines().collect();
-    let template = lines
-        .iter()
-        .position(|l| l.trim_start().starts_with("<template"))?;
+    let template = template_line(&lines)?;
     let root = (template..lines.len()).find(|&i| {
         lines
             .get(i)
@@ -377,19 +375,53 @@ fn opens_view(line: &str) -> bool {
     })
 }
 
-/// The first line of the `window` lines from `from` holding the attribute `name="`, after a space,
-/// a tab or the line's start.
+/// The first line of the `window` lines from `from` holding the attribute `name="` or `name='`,
+/// after a space, a tab or the line's start.
 fn find_attribute(lines: &[&str], name: &str, from: usize, window: usize) -> Option<usize> {
-    let written = format!("{name}=\"");
+    let written = format!("{name}=");
     let end = lines.len().min(from.saturating_add(window));
     (from..end).find(|&i| {
         lines.get(i).is_some_and(|l| {
             l.match_indices(&written).any(|(at, _)| {
-                l[..at]
+                let quoted = l[at + written.len()..].starts_with(['"', '\'']);
+                let alone = l[..at]
                     .chars()
                     .next_back()
-                    .is_none_or(|c| c == ' ' || c == '\t')
+                    .is_none_or(|c| c == ' ' || c == '\t');
+                quoted && alone
             })
         })
     })
+}
+
+/// The line opening the file's `<template>` block: the first line starting with that tag outside a
+/// `<script>` or `<style>` block, whose text may hold the same characters.
+fn template_line(lines: &[&str]) -> Option<usize> {
+    let mut inside: Option<&str> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if let Some(block) = inside {
+            if line.contains(&format!("</{block}")) {
+                inside = None;
+            }
+            continue;
+        }
+        if opens_tag(t, "template") {
+            return Some(i);
+        }
+        if let Some(block) = ["script", "style"].into_iter().find(|b| opens_tag(t, b))
+            && !t.contains(&format!("</{block}"))
+        {
+            inside = Some(block);
+        }
+    }
+    None
+}
+
+/// Whether `line` (indentation trimmed) starts with the tag `name`: `<name` then a space, a tab,
+/// `>`, `/` or the line's end.
+fn opens_tag(line: &str, name: &str) -> bool {
+    line.strip_prefix('<')
+        .and_then(|rest| rest.strip_prefix(name))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '>', '/']))
 }
