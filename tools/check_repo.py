@@ -283,7 +283,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd)
                 + check_decimal_context(files, cwd) + check_review_section(files, cwd)
                 + check_code_settings(files, cwd) + check_bench_measure(files, cwd) + check_vue_imports(files, cwd)
-                + check_dependency_exceptions(files, cwd) + check_test_stdout(files, cwd))
+                + check_dependency_exceptions(files, cwd) + check_test_stdout(files, cwd)
+                + check_note_dates(files, cwd, staged, base))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -599,6 +600,7 @@ def self_test() -> None:
     ts_clock_bounds_self_test()
     fixture_versions_self_test()
     test_stdout_self_test()
+    note_dates_self_test()
     print("check_repo self-test passed")
 
 
@@ -5344,6 +5346,111 @@ def test_stdout_self_test() -> None:
         assert any(e == f"packages/a/test/bad.test.ts:4: {TEST_STDOUT}" for e in run(root, staged=False)), \
             "self-test: run skips the gate"
     assert "check_test_stdout(files, cwd)" in inspect.getsource(run), "run() must call check_test_stdout"
+
+
+
+# A note dated tomorrow: an agent wrote "As built (lead under autopilot, 2026-12-27" on 2026-12-26, in two pull
+# requests in a row (#774, #781). An added line of a tracked document (a `.md` file at the top or under docs/,
+# not docs/generated/) dates a note at most on the day it is committed. A note's date is the first thing in its
+# parentheses, or follows `owner` or `lead` and a comma there: "(owner, 2026-12-15)", "(2026-12-24, #561".
+# --staged reads today's local day; --base the latest author day of base..HEAD, each in the commit's own time
+# zone. A due date ("by 2027-01-09", "(until 2027-01-01)", "at most 2027-03-31") is no note's date and is not read.
+NOTE_DATE = re.compile(r"\((?:(?:owner|lead)\b[^(),\n]{0,40}, )?(\d{4}-\d{2}-\d{2})\b")
+
+
+def note_doc(path: str) -> bool:
+    return path.endswith(".md") and ("/" not in path or path.startswith("docs/")) and not path.startswith(
+        "docs/generated/")
+
+
+def future_note_dates(added: list[tuple[str, str]], day: datetime.date) -> list[str]:
+    """Every note date in `added` (file, line) later than `day`."""
+    errors = []
+    for f, line in added:
+        for m in NOTE_DATE.finditer(line):
+            try:
+                dated = datetime.date.fromisoformat(m.group(1))
+            except ValueError:
+                continue
+            if dated > day:
+                errors.append(f"{f}: an added line dates a note {dated}, after {day}, the day it is committed: "
+                              "date a note by `date +%F` on the day it is written")
+    return errors
+
+
+def added_doc_lines(diff: str) -> list[tuple[str, str]]:
+    """The added lines of the tracked documents in a `git diff -U0` output, as (file, line)."""
+    added, at = [], None
+    for line in diff.split("\n"):
+        if line.startswith("+++ "):
+            path = line[4:]
+            at = path[2:] if path.startswith("b/") and note_doc(path[2:]) else None
+        elif at and line.startswith("+"):
+            added.append((at, line[1:]))
+    return added
+
+
+def check_note_dates(files: list[str], cwd: Path, staged: bool, base: str | None = None,
+                     today: datetime.date | None = None) -> list[str]:
+    del files  # the added lines come from the diff, not from the tree
+    if not (staged or base):
+        return []
+    today = today or datetime.date.today()
+    try:
+        diff = git("diff", "--cached" if staged else f"{base}...HEAD", "-U0", "--no-renames", "--no-color", cwd=cwd)
+        days = [] if staged else git("log", "--format=%ad", "--date=format:%Y-%m-%d", f"{base}..HEAD",
+                                     cwd=cwd).split()
+    except subprocess.CalledProcessError:
+        return [f"--base {base}: cannot diff it with HEAD, so the note dates cannot be checked"]
+    day = max((datetime.date.fromisoformat(d) for d in days), default=today)
+    return future_note_dates(added_doc_lines(diff), day)
+
+
+def note_dates_self_test() -> None:
+    day = datetime.date(2026, 12, 26)
+    flagged = ["As built (lead under autopilot, 2026-12-27, each choice", "(owner, 2026-12-27)", "(2026-12-27, #561",
+               "(lead decision, 2027-01-02)", "(owner, 2026-12-15) and (lead, 2026-12-27)"]
+    passed = ["(lead under autopilot, 2026-12-26, a choice", "(owner, 2026-12-15)", "due by 2027-01-09",
+              "(until 2027-01-01)", "(until Vue 3.6.0 is released, at most 2027-03-31)",
+              '(decisions 10, "Vue 3.6": ends 2027-03-31)', "| 2026-12-27 | a table cell |", "(2026-13-45)",
+              "(owner, 2026-12-26, Q4)"]
+    for line in flagged:
+        assert len(future_note_dates([("docs/a.md", line)], day)) == 1, line
+    for line in passed:
+        assert future_note_dates([("docs/a.md", line)], day) == [], line
+    diff = ("+++ b/docs/decisions.md\n@@ -1 +1 @@\n-(owner, 2026-12-28)\n+(owner, 2026-12-27)\n"
+            "+++ b/docs/generated/code-map.md\n+(2026-12-27)\n+++ b/crates/a/x.rs\n+(2026-12-27)\n"
+            "+++ /dev/null\n+(2026-12-27)\n+++ b/CLAUDE.md\n+(lead, 2026-12-27)\n+++ b/a/README.md\n+(2026-12-27)\n")
+    assert added_doc_lines(diff) == [("docs/decisions.md", "(owner, 2026-12-27)"), ("CLAUDE.md", "(lead, 2026-12-27)")]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs").mkdir()
+
+        def commit(text: str, when: str) -> None:
+            (root / "docs/a.md").write_text(text)
+            git("add", "docs/a.md", cwd=root)
+            git("-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q",
+                "--date", when, "-m", "c", cwd=root)
+
+        commit("start\n", "2026-12-20T10:00:00+05:30")
+        git("branch", "base", cwd=root)
+        # Staged: today's day decides.
+        (root / "docs/a.md").write_text("start\n(lead, 2026-12-27)\n")
+        git("add", "docs/a.md", cwd=root)
+        assert len(check_note_dates([], root, True, today=day)) == 1
+        assert check_note_dates([], root, True, today=datetime.date(2026, 12, 27)) == []
+        assert check_note_dates([], root, False, today=day) == [], "no diff to read without --staged or --base"
+        # Base: the latest author day of the branch in the commit's own zone. 00:30 on the 27th at +05:30 is the
+        # 26th in UTC, and it is read as the 27th, the day the writer saw.
+        commit("start\n(lead, 2026-12-27)\n", "2026-12-26T23:30:00+05:30")
+        assert len(check_note_dates([], root, False, "base", today=datetime.date(2027, 1, 5))) == 1
+        commit("start\n(lead, 2026-12-27)\nmore\n", "2026-12-27T00:30:00+05:30")
+        assert check_note_dates([], root, False, "base", today=day) == []
+        assert "cannot diff it" in check_note_dates([], root, False, "nowhere", today=day)[0]
+    import inspect
+
+    assert "check_note_dates(files, cwd, staged, base)" in inspect.getsource(run), "run() must call check_note_dates"
 
 
 if __name__ == "__main__":
