@@ -926,8 +926,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     uses an id, which costs nothing measurable. The read-only snapshot of the audit verification opens without
     one (`render::begin_read`).
   - *Where the checks ride* (`zn_sql::cascade::free_row`, `free_targets`, each a `NOT EXISTS` on the work key):
-    creates and updates in the scope check every write already ends with (`Writer::check_scopes`, so actions,
-    schedules and import pages too): the written row, every reference the write newly points at (set by a create;
+    creates and updates in the scope check every write already ends with (`Writer::check_scopes`, so actions and
+    schedules too, and import pages through the same writer once 3.1 builds them): the written row, every
+    reference the write newly points at (set by a create;
     changed by an update, against the old value its version read or its run's locking read already returns, so
     resending an unchanged reference is never refused) and every link it adds. Each scope check takes the
     targets noted before it, so a write set's check before it deletes a record it wrote (2.3 "Writes in runs")

@@ -605,3 +605,67 @@ fn a_recompute_missing_a_row_another_transaction_deleted_skips_it_silently() -> 
         Ok(())
     })?
 }
+
+// ── schedules ──
+
+#[test]
+fn a_schedule_writing_a_reference_to_a_record_being_deleted_writes_nothing() -> Result {
+    zn_sql::block_on(async {
+        let (s, worker) = common::jobs::setup().await?;
+        let note = || {
+            zn_jobs::NewJob::new(
+                "sales:note_order",
+                json!({}),
+                zn_jobs::RunAs::Role("sales:manager".into()),
+            )
+        };
+        // `noteOrder` creates order N1 for customer 1, which a delete job holds.
+        freeze(&s, s.acme, "contacts_contact", &[1]).await?;
+        let id = common::jobs::add(&s, &note()).await?;
+        let outcomes = worker.pass(s.acme).await?.outcomes;
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].0, id);
+        assert_ne!(outcomes[0].1, zn_jobs::Outcome::Done, "{outcomes:?}");
+        let numbers = |found: &Json| -> Vec<String> {
+            found["records"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["number"].as_str().map(str::to_owned))
+                .collect()
+        };
+        let (_, found) = s
+            .post(
+                ACME,
+                MIA,
+                "sales:order",
+                "search",
+                &json!({"fields": ["number"]}),
+            )
+            .await?;
+        assert!(!numbers(&found).contains(&"N1".to_owned()), "{found}");
+        // Let go: a new run creates it.
+        release(&s, s.acme).await?;
+        s.owner(&format!(
+            "SELECT set_config('zn.tenant_id', '{}', false); DELETE FROM zn_job WHERE id = {id};",
+            s.acme.0
+        ))
+        .await?;
+        let again = common::jobs::add(&s, &note()).await?;
+        assert_eq!(
+            worker.pass(s.acme).await?.outcomes,
+            [(again, zn_jobs::Outcome::Done)]
+        );
+        let (_, found) = s
+            .post(
+                ACME,
+                MIA,
+                "sales:order",
+                "search",
+                &json!({"fields": ["number"]}),
+            )
+            .await?;
+        assert!(numbers(&found).contains(&"N1".to_owned()), "{found}");
+        Ok(())
+    })?
+}
