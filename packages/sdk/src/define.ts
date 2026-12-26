@@ -71,7 +71,10 @@ export interface CallCtx {
   readonly companies: readonly string[] | null;
   /** How many companies the user has, exactly; 0 in a run as a role. */
   readonly companiesCount: number;
-  /** The token of the next page of companies, or `null` when none follows (`ctx.moreCompanies()` in an action asks for it). */
+  /**
+   * The token of the next page of companies, or `null` when none follows: `ctx.moreCompanies()` in an action asks
+   * for it. Defaults and checks see `"0"` above the bound too, but cannot use it: they run once.
+   */
   readonly companiesNext: string | null;
 }
 

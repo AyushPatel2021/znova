@@ -922,9 +922,11 @@ function recordId(record      )         {
 
 
 
+
 function callCtx(params        )                          {
-  const { companies } = params;
-  const count = (params                                        ).companiesCount ?? (isArray(companies) ? companies.length : 0);
+  const given = (params                                                     ).companies;
+  const companies = given === undefined ? NONE : given;
+  const count = (params                                        ).companiesCount ?? (companies === null ? 0 : companies.length);
   const next = (params                                              ).companiesNext ?? null;
   return { now: params.now, today: params.today, tz: params.tz, user: params.user, company: params.company, companies, companiesCount: count, companiesNext: next };
 }

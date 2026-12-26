@@ -3421,22 +3421,35 @@ only wake a worker sooner.
     the page is a call the host makes again, not a read from inside one:
     - Opt-in, the safety rule: an action asks for the next page by returning `companiesNext` unchanged in its
       write set (`ctx.moreCompanies()` in the SDK), and is called again with the same batch and args, `companies`
-      holding up to `ZN_COMPANIES_INLINE` ids above the token (keyset on id) and `companiesNext` that page's last
-      id or `null`. A call that does not echo it ends the paging, so a module that ignores the companies runs
+      holding the page: up to max(`ZN_COMPANIES_INLINE`, 1) ids above the token (keyset on id, so at 0, where the
+      list is always `null`, a page still holds one id and paging reaches the end) and `companiesNext` that page's
+      last id or `null` (a count that is a multiple of the page size ends on a full page, never an empty one).
+      Defaults and checks see `null`, the count and `"0"`, and cannot use the token. A call that does not echo it
+      ends the paging, so a module that ignores the companies runs
       once and never writes twice. Any other value, an echo from anything but an action, or an echo while
       `companiesNext` is `null` is `ZN-L620` (`logic.companies_page`; the SDK raises it in `moreCompanies()`).
-    - One write set: the ops and messages of every call join, applied once in the action's transaction. A `tmp`
-      label names a record of its own call (every call numbers its labels from `new1`), so the host keeps each
-      call's labels apart when it joins them.
+    - One write set: each call's write set is validated alone, as today (`zn_runtime::call::write_set`: its
+      labels resolve within that call, so a reference to a record another call created fails as
+      `logic.contract`), then its `tmp` labels are renamed apart per call (every call numbers from `new1`), and the
+      ops and messages of every call join in call order, applied once in the action's transaction; two calls that
+      update the same record apply in call order, the last value winning, as two updates of one write set do.
+      One call's result is bounded by `Limits::output_bytes` (32 MiB, `logic.contract` past it); there was no
+      bound on several calls joined, so the joined set gets one: `ZN_LOGIC_WRITE_SET_BYTES` (32 MiB by default,
+      today's worst case for one action; 1 MiB to 256 MiB), the sum of each call's counted output, past it
+      `ZN-L621` (`logic.write_set_bytes`) and nothing written. A protection limit, never a data cap (rule 18): an
+      action that writes that much is split, by `records` or into a job.
     - Snapshot: every page of one action reads the same sorted list, the principal's, taken when the action
       starts, so a membership change between pages never skips or repeats an id. The rules keep reading the
       links as they are now (the membership `EXISTS` of 7.1).
     - Deadline and budget (rule 17): all pages run inside the action's one deadline and its fair share of
       sandbox time; past it the action fails with the existing timeout code (`logic.timeout`, `ZN-H423`) and
       nothing is written. A page is sliced from the principal's list in memory, so paging sends no statement;
-      the sandbox budget is 1 + ceil(count / `ZN_COMPANIES_INLINE`) calls, a budget that grows with the data and
+      the sandbox budget is 1 + ceil(count / max(`ZN_COMPANIES_INLINE`, 1)) calls, a budget that grows with the data and
       is bounded by the deadline, never by a cap (`roundtrips.rs` states it with the server half). A call
       carries at most about 20 KB of ids at the default.
+    - AI and confirm (rule 10): a dry run (`ai: confirm`, an AI proposal) runs the whole page loop inside its one
+      rolled-back savepoint and its one deadline, as the calling user, over the principal's own list, so paging
+      never reads a company the user is not in and never widens access.
     - Defaults and checks cannot page (one call, pure). Membership belongs in a condition on `me.companies`,
       which the query model has today: `in` / `not_in` `$ctx companies` binds the array up to the bound and
       compiles to the membership `EXISTS` above it (7.1), one probe of the link table's key `(tenant_id, source,
@@ -3445,9 +3458,12 @@ only wake a worker sooner.
       issue (#783).
     - Built in two halves against this contract: the SDK (`logic-types.ts`, `define.ts`, the action glue in
       `records.ts`, `data-check.ts`, `testing.ts`; tests in `authoring.test.ts` with a host emulated at 5,001
-      companies) and the server (`records/apply.rs` params, the re-call loop, the join, `ZN-L620`,
-      `zn-install`'s shipped-data params with `companiesCount: 0` and `companiesNext: null`). Until the server
-      half lands the server sends the whole list, which the glue reads as its length with no next page.
+      companies) and the server (`records/apply.rs` params, the re-call loop, the join, `ZN-L620` and `ZN-L621`
+      with `ZN_LOGIC_WRITE_SET_BYTES`, `zn-install`'s shipped-data params with `companiesCount: 0` and
+      `companiesNext: null`, and `zn_runtime::call::write_set`, whose `no_extra` refuses a `companiesNext` key today
+      as `logic.contract`: it accepts it there, checks it against the params (`ZN-L620`) and strips it before the
+      join). Until the server half lands the server sends the whole list, which the glue reads as its length with
+      no next page, and a host that sends none of the three keys (zn-runtime's own calls) as `[]`, 0 and `null`.
 
 - **Request keys** (`Idempotency-Key`, 2026-12-12; owner answers 2026-12-08 and 2026-12-11 A1, B1;
   design kept in the private research notes). A write repeated with the same key acts once.
