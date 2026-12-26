@@ -114,7 +114,7 @@ manifest schema, `zn check`, compile, vectors) and then the server half (the sta
 Parked jobs (#753; decisions 2.3 "Parked jobs of a suspended tenant"): `zn_job.state` gains `parked` and `held`
 (`jobs-0010-parked`; `held` is #749's, written by nothing yet); a suspended tenant's lease parks its other jobs and
 `zn_jobs::Unparker` (`park.rs`, tested in `crates/zn-jobs/tests/parked.rs`) makes them ready again once it is
-admitted, after each read of the suspended tenants.
+admitted, after each read of the suspended tenants (`zn_server::jobs::Unparking`, `crates/zn-server/tests/parked.rs`).
 
 ## Tooling, private research, release checklist
 

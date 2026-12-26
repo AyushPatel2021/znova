@@ -183,7 +183,7 @@ fn refused_for(refusal: Option<&str>, role: &str, why: &str) -> bool {
     refusal.is_some_and(|m| m.starts_with("ZN-H497") && m.contains(role) && m.contains(why))
 }
 
-/// The install, queue and delete job tables and the cross-tenant functions (all four), owned by
+/// The install, queue and delete job tables and the cross-tenant functions (all five), owned by
 /// `zn_across`, as the start applies them.
 async fn with_listings(s: &Server) -> Result {
     let app = common::app_role()?;
@@ -196,6 +196,7 @@ async fn with_listings(s: &Server) -> Result {
             zn_sql::across::framework_migrations(&app, &across)?,
             zn_sql::across::held_migrations(&app, &across)?,
             zn_sql::cascade::tenant_migrations(&app, &across)?,
+            zn_sql::across::parked_migrations(&app, &across)?,
         ],
     )
     .await?;
@@ -346,7 +347,7 @@ fn role_cases(role: &str, other: &str, login: &str, db: &str) -> [(String, Strin
 }
 
 /// Each change to the reviewed functions that the start check refuses, the refusal and its undo.
-fn function_cases(fit: &str, other: &str) -> [(String, String, String); 11] {
+fn function_cases(fit: &str, other: &str) -> [(String, String, String); 14] {
     [
         (
             format!("ALTER FUNCTION zn_queue_depth(int4) OWNER TO \"{other}\""),
@@ -436,6 +437,23 @@ fn function_cases(fit: &str, other: &str) -> [(String, String, String); 11] {
             "\"public.zn_cascade_tenants(bigint, integer)\" is a SECURITY DEFINER function outside"
                 .to_owned(),
             "DROP FUNCTION zn_cascade_tenants(int8, int4)".to_owned(),
+        ),
+        // The parked jobs' listing (docs/decisions.md 7.1 "Parked jobs listed across tenants", #753).
+        (
+            format!("ALTER FUNCTION zn_parked_tenants(int8, int4) OWNER TO \"{other}\""),
+            "function \"zn_parked_tenants(int8, int4)\"".to_owned(),
+            format!("ALTER FUNCTION zn_parked_tenants(int8, int4) OWNER TO \"{fit}\""),
+        ),
+        (
+            "ALTER FUNCTION zn_parked_tenants(int8, int4) SECURITY INVOKER".to_owned(),
+            "function \"zn_parked_tenants(int8, int4)\"".to_owned(),
+            "ALTER FUNCTION zn_parked_tenants(int8, int4) SECURITY DEFINER".to_owned(),
+        ),
+        (
+            "ALTER FUNCTION zn_parked_tenants(int8, int4) SET search_path = public".to_owned(),
+            "function \"zn_parked_tenants(int8, int4)\"".to_owned(),
+            "ALTER FUNCTION zn_parked_tenants(int8, int4) SET search_path = pg_catalog, pg_temp"
+                .to_owned(),
         ),
     ]
 }
