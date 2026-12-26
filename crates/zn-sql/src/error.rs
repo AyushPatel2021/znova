@@ -32,7 +32,8 @@ pub enum RenderError {
     /// `ZN-S308`: values of different kinds in one `In` list, one insert/update column or one
     /// column of a row membership's rows ([`crate::query::Cond::RowIn`]).
     MixedKinds(String),
-    /// `ZN-S309`: a column refers to an alias that is not in scope.
+    /// `ZN-S309`: a column refers to an alias that is not in scope, or a walk's edge leaves from a
+    /// tag nothing reaches ([`crate::query::Reach`]).
     UnknownAlias(String),
     /// `ZN-S310`: the same record id twice in one batched update.
     DuplicateId(i64),

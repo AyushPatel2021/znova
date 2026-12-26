@@ -890,11 +890,11 @@ pub struct Bump {
 
 // ── What a delete reaches (docs/decisions.md 2.2 "On the write path, as built") ──
 
-/// The rows a delete of `roots` reaches over `edges`, each once, read by one recursive statement:
-/// `WITH RECURSIVE` from the roots (tag [`Reach::ROOT`]), each step following every edge out of the
-/// rows found so far, `UNION` (not `UNION ALL`), so a row reached twice (a diamond) comes once and a
-/// cycle in the data ends. Answers `(tag, id)` rows: the roots under [`Reach::ROOT`] and every row
-/// an edge reached under that edge's `tag`. An edge whose `tag` is some edge's `from` is followed on
+/// The rows a delete of `roots` reaches over `edges`, each once, read by one statement: a CTE per
+/// tag, each joined on the tags it is reached from, when no tag reaches itself, else `WITH
+/// RECURSIVE` with `UNION` (`render::declare_reach`); a row reached twice (a diamond) comes once
+/// and a cycle in the data ends. Answers `(tag, id)` rows: the roots under [`Reach::ROOT`] and every
+/// row an edge reached under that edge's `tag`. An edge whose `tag` is some edge's `from` is followed on
 /// (a cascade); one whose `tag` no edge leaves from is read one level deep (an emptied reference).
 /// Every table is read with its tenant filter.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -957,6 +957,7 @@ impl Db {
             audits: Mutex::new(Vec::new()),
             _share: share,
             cursors: AtomicU32::new(0),
+            parked: AtomicU64::new(0),
         };
         let judged = tx.run(Some(&begin), &wave.items, &statements, end).await;
         if let Some(g) = judged.stale.filter(|_| !judged.gone) {
