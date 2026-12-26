@@ -548,7 +548,8 @@ znova/
     zn-ai/  zn-formats/   ○
 
   packages/                     TypeScript
-    sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), field
+    sdk/                        ● @znova/sdk: defineModule, model()/extend() sections (define.ts), caller
+                                  checks (caller.ts, decisions 2.2), field
                                   chains (chain.ts), conditions, formulas, roles, the filter AST, logic
                                   bundle and generated glue (`zn-build`, bundle.ts, glue.ts; its outputs
                                   written whole into real folders only, outputs.ts), the records
@@ -850,6 +851,7 @@ zn plan [--json]                                schema plan of ZN_MODULE_PATH, r
 zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-rows N]
            [--all-tenants] [--compute-ms N]     the production runner (a Job before the
            [--page-budget-ms N] [--lock-wait-ms N]
+           [--cascade-wait-ms N]
            [--json]                             rollout): framework migrations, then install
                                                 or upgrade; needs ZN_ADMIN_DATABASE_URL
                                                 (ZN-C720, as plan and tenant create|release);
@@ -865,6 +867,11 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 migration lock another process holds, 1000
                                                 to 86400000 (ZN_MIGRATION_LOCK_WAIT_MS,
                                                 600000; ZN-S396; past it ZN-S395);
+                                                --cascade-wait-ms: how long to wait for
+                                                delete jobs too big for one request, per
+                                                wait point, 0 to 86400000
+                                                (ZN_INSTALL_CASCADE_WAIT_MS, 900000;
+                                                ZN-M102; past it ZN-M096);
                                                 concurrent index builds and drops wait for
                                                 their locks up to
                                                 ZN_INSTALL_CONCURRENT_LOCK_MS (600000;
@@ -881,7 +888,10 @@ zn migrate [--confirm-risk SHA] [--contract] [--downgrade] [--mark-dev] [--page-
                                                 settle halvings (decisions 2.2 "Settle
                                                 pages"),
                                                 each tenant held with its install error, and
-                                                how many tenants were already up to date;
+                                                how many tenants were already up to date,
+                                                and the time waited for delete jobs and the
+                                                held tenants' jobs refused (--json:
+                                                cascade_waited_ms, cascade_refused);
                                                 a release making columns nullable records
                                                 them, then waits the larger of ZN_RELAX_WAIT_MS
                                                 and the stored G on the database's clock (not
@@ -1330,7 +1340,10 @@ the longest skip of a listed tenant whose
 visits find nothing this worker runs: a
 poll after the first such visit, doubled
 on each next one up to this, at most one
-poll when below it; ZN-J721),
+poll when below it; ZN-J721; a tenant
+whose due jobs are all of kinds outside
+the worker's own: up to their first
+burial when later, #776),
 ZN_JOBS_RELIST_MAX 10 (0..1000; extra due
 listings per poll after a full page of
 skipped tenants, up to one wrap of the
@@ -1436,6 +1449,18 @@ at worst twice this; in zn maintain and the
 install run's partition step a detach, its
 FINALIZE and an invalid index drop also stop
 at ZN_PARTITION_STATEMENT_MS, 57014);
+ZN_INSTALL_CASCADE_WAIT_MS 900000 (0 to
+86400000, ZN-M102; zn migrate
+--cascade-wait-ms; decisions 5 "The install
+waits for delete jobs": how long a run waits
+for delete jobs too big for one request, per
+wait point: the schema half's drain before a
+foreign key into a table they may delete
+from, each retake of the edge key, and the
+data half's one wait for the tenants passed
+over, then ZN-M096; the contract lock before
+every contract a run runs, then ZN-M091; 0
+refuses at once);
 answers, decisions 3 "Bytes and memory in
 flight": ZN_ANSWER_BYTES 16777216 (65536 to
 1073741824), ZN_ANSWER_MEMORY 268435456 or

@@ -596,3 +596,8 @@ pub use audit::AUDIT_TENANT_PAGE;
 
 // Appended: the duplicates a numbered field's unique index refuses (docs/decisions.md 7.17 part 4, #573).
 mod numbered;
+
+// Appended: the install's hold on delete jobs (docs/decisions.md 5 "The install waits for delete
+// jobs").
+mod cascade;
+pub use cascade::Poll;

@@ -83,6 +83,8 @@ pub(crate) struct Context<'a> {
     pub clock: recompute::Clock,
     /// `ZN_AUDIT_BODY_BYTES`, for each module's `module.install` record.
     pub audit_body: zn_sql::audit::BodyLimit,
+    /// How long a tenant's data step waits for its delete jobs ([`crate::CascadeWait`]).
+    pub cascade_wait: std::time::Duration,
 }
 
 /// Moves `tenant`'s data to the target. Every stored compute that is due (its module changed, or it

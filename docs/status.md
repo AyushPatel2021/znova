@@ -108,6 +108,9 @@ frontend exists, and are listed here before the backend is declared done:
 
 A hidden `ref` target reads as empty or null on every channel. Open follow-ups: hidden targets into one null group,
 `created_by` guards (detail: Engine contract).
+Caller checks (#783; decisions 2.2 "Caller checks"): the contract and the SDK half (`model()`'s `caller` form in
+`caller.ts`, typed to the written row's own stored fields, `ZN-M200` to `ZN-M202`) are in; the engine half (the
+manifest schema, `zn check`, compile, vectors) and then the server half (the statement, `ZN-H950`) follow.
 
 ## Tooling, private research, release checklist
 

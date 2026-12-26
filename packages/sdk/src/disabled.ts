@@ -211,6 +211,7 @@ function pathUses(manifest: ManifestJson): { readonly what: string; readonly mod
     for (const c of model.constraints ?? []) {
       if (c.kind === "check") uses.push({ what: `check ${c.name} of ${model.id}`, model: model.id, paths: filterPaths(c.filter) });
       if (c.kind === "logic") uses.push({ what: `check ${c.name} of ${model.id}`, model: model.id, paths: c.depends });
+      if (c.kind === "caller") uses.push({ what: `caller check ${c.name} of ${model.id}`, model: model.id, paths: filterPaths(c.filter) });
     }
     for (const action of model.actions ?? []) {
       const paths = [...(action.reads ?? []), ...(action.when === undefined ? [] : filterPaths(action.when))];
