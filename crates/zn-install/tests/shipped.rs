@@ -1036,3 +1036,108 @@ async fn shipped_records_draw_before_the_commit_and_a_release_never_moves_a_numb
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_record_being_deleted_reads_as_gone_to_a_shipped_load() -> Result {
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let outcome = executor
+        .run(
+            &atlas_path(&path, &money("Pound", None))?,
+            &[T1],
+            &Options::default(),
+        )
+        .await?;
+    let money_table = table(&outcome, "atlas:currency")?;
+    let gbp = currency(t.db(), &outcome, "gbp").await?;
+    // A delete job holds `gbp` (as the job will: a job row and a work row).
+    zn_sql::admin::Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{tenant}', false);
+             WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges)
+                          VALUES ({tenant}, '{money_table}', 'fencing', '\\x{zero}'::bytea)
+                          RETURNING id)
+             INSERT INTO zn_cascade_work (tenant_id, model, id, job)
+               SELECT {tenant}, '{money_table}', {gbp}, id FROM job;",
+            tenant = T1.0,
+            zero = "00".repeat(32),
+        ))
+        .await?;
+    // The next release renames it: the load skips it as gone and writes nothing to it.
+    let modules = atlas_path(&path, &money("Pound sterling", None))?;
+    let report = executor
+        .run(&modules, &[T1], &Options::default())
+        .await?
+        .tenants[0]
+        .data;
+    assert_eq!(
+        report,
+        Loaded {
+            skipped: 1,
+            ..Loaded::default()
+        }
+    );
+    let found = rows(t.db(), T1, &money_table, &["id", "name"]).await?;
+    assert!(
+        found.contains(&vec![Some(int(gbp)), Some(txt("Pound"))]),
+        "{found:?}"
+    );
+    // A new shipped record pointing at it: created, its reference left empty as for a deleted one.
+    let dir = path.path().join("atlas");
+    write(
+        &dir,
+        "data",
+        "country",
+        &json!([{"key": "be", "values": {"name": "Belgium", "currency": {"$key": "atlas.eur"}}},
+                {"key": "us", "values": {"name": "United States", "currency": {"$key": "atlas.usd"}}},
+                {"key": "uk", "values": {"name": "United Kingdom", "currency": {"$key": "atlas.gbp"}}}]),
+    )?;
+    let report = executor
+        .run(&path.load()?, &[T1], &Options::default())
+        .await?
+        .tenants[0]
+        .data;
+    // `gbp`'s change is skipped again: it was never recorded as shipped while the job held it.
+    assert_eq!(
+        report,
+        Loaded {
+            created: 1,
+            skipped: 1,
+            ..Loaded::default()
+        }
+    );
+    let countries = table(&outcome, "atlas:country")?;
+    let found = rows(t.db(), T1, &countries, &["name", "currency"]).await?;
+    assert!(
+        found.contains(&vec![Some(txt("United Kingdom")), None]),
+        "{found:?}"
+    );
+    // The job lets it go: the next release applies its change, as the skipped one was never
+    // recorded as shipped.
+    zn_sql::admin::Admin::connect(t.owner_url())
+        .await?
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{tenant}', false);
+             DELETE FROM zn_cascade WHERE tenant_id = {tenant};",
+            tenant = T1.0
+        ))
+        .await?;
+    write(&dir, "data", "currency", &money("Sterling", None))?;
+    let report = executor
+        .run(&path.load()?, &[T1], &Options::default())
+        .await?;
+    assert_eq!(
+        report.tenants.first().map(|t| &t.data),
+        Some(&Loaded {
+            updated: 1,
+            ..Loaded::default()
+        })
+    );
+    let found = rows(t.db(), T1, &money_table, &["id", "name"]).await?;
+    assert!(
+        found.contains(&vec![Some(int(gbp)), Some(txt("Sterling"))]),
+        "{found:?}"
+    );
+    Ok(())
+}

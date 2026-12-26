@@ -12,7 +12,7 @@ then read only that part. The index names headings, never line numbers, which mo
 - 1. What znova is: the product in short: AI-native both ways (authorable by agents, acting for users).
 - 2. Stack: the layer choices and the logic engine.
   - 2.1 Module logic engine: QuickJS runtime, tiers, call shape, deadlines, frozen realm, runtime cache, formulas, limits.
-  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify.
+  - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted).
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
 - 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
@@ -896,6 +896,79 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   message)` among the constraints, `action({ ..., params })` in the model options, types for logic files
   (`Batch`, `Params` with `args`, `ColumnsResult`, `Violation`, `WriteSet`, `TmpRef`) exported as types
   from `@znova/sdk`, and `@znova/sdk/decimal` for exact decimal arithmetic.
+- **Deletes too big for one request** (lead under autopilot, 2026-12-26; built in parts). A delete whose walk
+  reaches more rows than one request should hold becomes a delete job that removes the rows page by page. While
+  a job works, the records it is deleting are frozen: every write to them and every new reference to them is
+  refused with `409 ZN-H444`, through checks composed into statements each write already sends, so no success
+  path sends a statement more. Part 2, built here (the start, the job, its jobs route and settings come in part 3,
+  the trash and purge on the same walk in part 4), is inert until a job exists:
+  - *Tables* (framework migration `sql-0011-cascade`, risk R0: new, empty tables; listed with zn-install's
+    migrations, since every write to a module table and every shipped load reads it, so it exists before any
+    plan). `zn_cascade (tenant_id, id, model, starter, state, round, fence_xid, cursor, deleted, code, edges,
+    created_at, updated_at)`, keyed `(tenant_id, id)`, with a partial index `(tenant_id) WHERE state =
+    'deleting'` and, for part 3's install hold, `edges` (`bytea NOT NULL`, exactly 32 bytes: the digest of the
+    references the job's walk follows) and the partial index `zn_cascade__live__ix (tenant_id, model) WHERE
+    state IN ('walking', 'fencing', 'checking', 'deleting', 'blocked')`; `state` is one of `walking`, `fencing`, `checking`, `deleting`, `blocked`, `refused`, `done`;
+    `model` is the root model's table. `zn_cascade_work (tenant_id, model, id, job, round, blockers)`, keyed
+    `(tenant_id, model, id, job)` (the checks' prefix, so two jobs reaching one record are harmless), with
+    `(tenant_id, job, model, id)` for the job's own rows and its foreign key, and the same columns `WHERE
+    blockers = 0` as the job's ready queue; `blockers` stays null until the job counts it. The work rows' foreign
+    key to their job is composite and cascades. Both are tenant tables (FORCE RLS, DML to the application role
+    only). `fence_xid` holds an `xid8` value as `bigint` (the epoch keeps it far below 2^63), so the DDL
+    library needs no new column type. The secondary indexes are built like every framework index
+    (`CONCURRENTLY`, one op each) in the same migration, on the empty tables. The upgrade gate lists both tables
+    in `UNSEEDED` until a route starts a job (part 3 seeds one in `fencing` with two work rows then).
+  - *The transaction id first.* Every writing transaction takes its id in the statement that opens it and sets
+    the tenant (`pg_current_xact_id()` in `zn_sql::render::begin`, so every lane's `Opening`, a wave's opening
+    included): every check sits in a later statement, whose snapshot is taken after the id exists, so the job's
+    fence (wait until every transaction older than its last membership commit has ended) covers every writer
+    that could have missed a membership, at no statement more. A transaction that ends up writing nothing still
+    uses an id: one more commit record in the WAL and one more step towards the next freeze, which matters only
+    where empty transactions are frequent. So the two that open on every visit and check no record, the job
+    lease visit and the schedule tick, open with `Opening { id: TxId::OnWrite }` and take the id at their first
+    write, as Postgres does by itself (a visit that finds nothing uses none); the jobs they add check their
+    records when they run, in a transaction that takes its id first. The read-only snapshot of the audit
+    verification opens without one (`render::begin_read`).
+  - *Where the checks ride* (`zn_sql::cascade::free_row`, `free_targets`, each a `NOT EXISTS` on the work key):
+    creates and updates in the scope check every write already ends with (`Writer::check_scopes`, so actions and
+    schedules too, and import pages through the same writer once 3.1 builds them): the written row, every
+    reference the write newly points at (set by a create;
+    changed by an update, against the old value its version read or its run's locking read already returns, so
+    resending an unchanged reference is never refused) and every link it adds. Each scope check takes the
+    targets noted before it, so a write set's check before it deletes a record it wrote (2.3 "Writes in runs")
+    covers that record's new references although the record leaves the last check. Deletes in their look-up
+    (`matches`) and a delete run in its locking read, so a run holding such a record goes op by op and that op
+    answers. A recompute's write of a computed reference that changes, in the write's own filter
+    (`zn_logic::Effects::frozen_refs`, set by the server's writers). The install executor's shipped loads read a
+    record being deleted as gone in the read that already tells them which shipped records exist: a load neither
+    writes it nor points a new reference at it, exactly as for a record the tenant deleted (decision: a load is
+    never refused or held for it; a reshipped change to such a record is skipped but left unrecorded as shipped,
+    one statement telling it from a deleted record on that path only, so a later release applies it if the job
+    lets the record go, and a new shipped reference to it is left empty). Every model is checked, not only those some
+    reference points at: a job's roots are work rows whatever their model, and the check on an empty index costs
+    one descent. Trash moves (7.13) are not in the server yet; they get the same check in their look-up.
+  - *The answer* (rule 19): when the scope check's count falls short, one statement more, on that path only,
+    reads whether one of the records the caller can read (its read scope) is being deleted or points at one; then
+    `409 ZN-H444` naming it, else `403 ZN-H403` as before. A delete that misses its record sends the same
+    statement (after the guard's, when there is one), so a delete of a record the caller cannot read answers
+    exactly like a missing one and sends the same statements; a missing record's delete therefore sends one
+    statement more than before (five in four round trips, pinned with a `zn_testkit::Budget` in
+    `tests/cascade.rs`). A computed reference's refusal names neither the record nor its model. Only the
+    references a request supplied (read-checked before the write) can be named: a reference a create's own
+    function defaults or computed values set is checked in the same statement, and one being deleted reads as gone,
+    `422 ZN-H411` as for a missing record, whether or not the caller can read it. Decided (lead, 2026-12-26): that
+    check rides in the create's own INSERT, so a record being deleted fails the insert exactly as a missing one
+    fails its foreign key: the same code, body and statement count, so no timing gap (rule 19), and success paths
+    send nothing more. The form (`zn_sql::cascade::InsertGuard`): each such cell is written `CASE WHEN EXISTS (a
+    work row for it) THEN 0 ELSE <value> END`, so the row fails the same foreign key (`23503`, no record is
+    numbered 0) on the same path as a missing target, rather than `INSERT ... SELECT ... WHERE NOT EXISTS`, which
+    would insert fewer rows and need its own answer; it works in all three insert forms (plain, computed, numbered
+    `MERGE`). Success
+    paths send what they sent (`roundtrips.rs` unchanged).
+  - *Left for part 3:* the install wait (`ZN-M096`, reserved) lands with the job that starts deletes. Part 3
+    starts no job until two more paths check computed references: the install executor's recompute pages and a
+    shipped load's own recomputes write computed references without `Effects::frozen_refs` today (harmless while
+    no job can exist). The job's `cursor` gets an octet bound when part 3 defines its shape.
 - **Settle pages** (2026-12-26, #742; lead under autopilot). Before, `Effects::settle` took every due owner of a
   group as one batch (one read of what exists, one load, one call, one read of the current values, one
   `UPDATE`), so a write that made many owners due, a delete's cascade above all, failed on its size alone with
@@ -934,8 +1007,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     12 customers, and a logic constraint on the orders, at pages of 10: 53 statements after the walk (1 + 1 + 1 +
     6 x 4 + 6 + 2 x 4 + 6 x 2), where one page per group sends 14 (`tests/logic.rs`).
   - Not chosen: a page by bytes (the loader already stops at the input limit; halving covers it), or starting a
-    job for every large settle (a plain update has no continuation; a delete's continuation, the cascade job, is
-    #742's second half).
+    job for every large settle (a plain update has no continuation; a delete's continuation is the cascade job
+    of "Deletes too big for one request" above, #742's second half).
 
 ### 2.3 Jobs and schedules (2026-11-22)
 

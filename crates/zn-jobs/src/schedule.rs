@@ -16,7 +16,7 @@ use std::time::Duration;
 use zn_engine::cron::Cron;
 use zn_sql::query::TenantId;
 use zn_sql::queue;
-use zn_sql::{Db, End, Item, Opening, Wave};
+use zn_sql::{Db, End, Item, Opening, TxId, Wave};
 
 use crate::error::JobsError;
 use crate::handler::Handlers;
@@ -87,10 +87,14 @@ pub const TICK_RETRY: Duration = Duration::from_secs(60);
 /// deferral run, instead of the visit running out with the tick's transaction dropped.
 pub const TICK_LOCK_WAIT: Duration = Duration::from_secs(2);
 
-/// The opening of a tick's transactions: [`TICK_LOCK_WAIT`] for every lock.
+/// The opening of a tick's transactions: [`TICK_LOCK_WAIT`] for every lock. A tick checks no
+/// record (the jobs it adds check theirs when they run), so it takes its transaction id at its first
+/// write and a tick with nothing due uses none (docs/decisions.md 2.2 "Deletes too big for one
+/// request").
 const TICK_OPENING: Opening = Opening {
     statement: None,
     lock: Some(TICK_LOCK_WAIT),
+    id: TxId::OnWrite,
 };
 
 /// The due schedule states of schedules this worker does not run (a newer release's, during a

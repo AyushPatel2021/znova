@@ -73,6 +73,7 @@ fn ask<'a>(
         bounds: Opening {
             statement: Some(Duration::from_secs(5)),
             lock: Some(Duration::from_millis(200)),
+            ..Opening::default()
         },
         actor: None,
         via,

@@ -17,6 +17,7 @@
 //! number, falling back to one op at a time wherever that could answer otherwise.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 
 use axum::http::StatusCode;
@@ -114,6 +115,8 @@ pub(crate) fn fault(e: LogicFault) -> ApiError {
         LogicFault::Budget { .. } => {
             ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code::LOGIC, e.to_string())
         }
+        // Names neither the target model nor a record: logic chose the reference, not the caller.
+        LogicFault::Deleting { .. } => being_deleted_computed(),
         LogicFault::Logic {
             module,
             function,
@@ -210,6 +213,10 @@ pub(crate) struct Writer<'a> {
     /// The bill's meter: every statement's rows are reserved before it is sent and replaced by its
     /// answer's (docs/decisions.md 8 "Writes per principal").
     meter: &'a Meter,
+    /// The records this write newly points at, by their model's table (a reference set by a create
+    /// or changed by an update, a link added), checked together with its scopes: none may be one a
+    /// delete job is deleting ([`Writer::check_scopes`], docs/decisions.md 2.2).
+    targets: Mutex<Targets>,
 }
 
 /// A row this write created, with its values as sent, where the request gave it.
@@ -232,6 +239,7 @@ impl<'a> Writer<'a> {
         );
         effects.reach_page(state.cascade_inline());
         effects.recompute_page(state.recompute_page());
+        effects.frozen_refs();
         Self {
             state,
             tx,
@@ -246,6 +254,7 @@ impl<'a> Writer<'a> {
             audits: UserAudits::new(caller.user).for_operator(caller.operator()),
             touched: BTreeSet::new(),
             meter,
+            targets: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -281,6 +290,15 @@ impl<'a> Writer<'a> {
         };
         prepare(&create, model, &mut rows).await.map_err(fault)?;
         let (numbered, due, fills) = self.numbering_rows(model, &drafts, &mut rows)?;
+        // Only the references the request supplied were read-checked: those are checked with the
+        // scopes and may be named; the ones the create's defaults or computes set are checked inside
+        // the insert ([`own_guards`]), failing as a missing record does.
+        for draft in &drafts {
+            self.point_at_values(
+                model,
+                draft.values.iter().map(|(n, v)| (n.as_str(), v, None)),
+            )?;
+        }
         let names: BTreeSet<&String> = rows.iter().flat_map(|r| r.values.keys()).collect();
         let mut columns = Vec::with_capacity(names.len() + 2);
         for name in &names {
@@ -315,6 +333,14 @@ impl<'a> Writer<'a> {
                     values: r.values.clone(),
                 }));
         }
+        let guards = own_guards(
+            self.state.registry(),
+            model,
+            &names,
+            &rows,
+            &drafts,
+            &columns,
+        );
         let insert = Insert {
             tenant: self.caller.tenant(),
             table: model.table.clone(),
@@ -327,7 +353,7 @@ impl<'a> Writer<'a> {
         let tx = self.tx;
         let held = self.meter.reserve(drafts.len());
         let inserted = self
-            .attached(tx.insert_filling(&insert, &fills))
+            .attached(tx.insert_guarded(&insert, &fills, &guards))
             .await?
             .map_err(|e| {
                 // Only a unique rule's index: another `23505` (a primary key, a link table) is
@@ -369,17 +395,19 @@ impl<'a> Writer<'a> {
         let active = self.active_written(model, &changes);
         let login = self.login_change(model, &changes);
         let login_column = login.as_ref().and_then(|(c, _)| c.as_ref());
+        let refs = ref_columns(&changes);
         let Some(was) = self
-            .current(model, scope, id, active.as_ref(), login_column)
+            .current(model, scope, id, active.as_ref(), login_column, &refs)
             .await?
         else {
-            let refused = self.refusal(model, scope, id).await?;
+            let refused = self.refusal(model, &scope.rows, id).await?;
             return Err(refused.unwrap_or_else(|| ApiError::no_record(id)));
         };
         let current = was.version;
         if version.is_some_and(|v| v != current) {
             return Err(conflict(id));
         }
+        self.point_at_changed(model, &refs, &was.refs, &changes.values)?;
         // The server bumps these on every update; computes may read them.
         let mut written = changes.names();
         written.extend(["version", "updated_at", "updated_by"].map(String::from));
@@ -429,7 +457,7 @@ impl<'a> Writer<'a> {
                 return Err(sequence::series_moved(id));
             }
             // Changed since the read above: refused by the guard when it no longer meets its rows.
-            let refused = self.refusal(model, scope, id).await?;
+            let refused = self.refusal(model, &scope.rows, id).await?;
             return Err(refused.unwrap_or_else(|| conflict(id)));
         }
         for n in due {
@@ -466,9 +494,13 @@ impl<'a> Writer<'a> {
     /// still in `scope` that no longer matches the guard, before the delete or when the delete finds
     /// it changed, gets the guard's answer instead (an action's `ZN-H427`).
     ///
+    /// A record a delete job is deleting answers `409 ZN-H444` when the caller can read it, else as
+    /// missing.
+    ///
     /// # Errors
     /// `403 ZN-A630` a user record deleted by a caller who does not administer the account
-    /// ([`account_gate`]), `ZN-H417` still referenced, the guard's answer, database errors.
+    /// ([`account_gate`]), `ZN-H417` still referenced, `ZN-H444` being deleted, the guard's answer,
+    /// database errors.
     pub async fn delete(
         &mut self,
         model: &Model,
@@ -476,9 +508,10 @@ impl<'a> Writer<'a> {
         id: i64,
     ) -> Result<bool, ApiError> {
         self.entering(model, None)?;
-        let rows = self.guarded(model, scope, id);
+        // A record a delete job is deleting is not this delete's (docs/decisions.md 2.2).
+        let rows = Cond::And(vec![self.guarded(model, scope, id), free_row(model)?]);
         if !self.matches(model, rows.clone(), id).await? {
-            return match self.refusal(model, scope, id).await? {
+            return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
                 None => Ok(false),
             };
@@ -513,7 +546,7 @@ impl<'a> Writer<'a> {
             // depth for actions: their batch load (`Loader::locked`) holds the records under `when`, so no
             // other request can change one before this delete; their race is tested end to end in
             // tests/actions.rs (`a_deleting_action_whose_record_changed_is_a_conflict_not_missing`).
-            return match self.refusal(model, scope, id).await? {
+            return match self.delete_refusal(model, scope, id).await? {
                 Some(refused) => Err(refused),
                 None => Ok(false),
             };
@@ -806,6 +839,9 @@ impl<'a> Writer<'a> {
         if pairs.is_empty() {
             return Ok(());
         }
+        if let Some(target) = field.target {
+            self.point_at(target, pairs.iter().map(|(_, t)| *t))?;
+        }
         let table = link_table(field)?;
         let held = self.meter.reserve(pairs.len());
         let added = self
@@ -916,12 +952,12 @@ impl Writer<'_> {
 
 impl Writer<'_> {
     /// The guard's own answer when record `id` of `model` is a guarded record not yet written that is
-    /// still in `scope` (so it no longer matches the guard's rows); `None` otherwise. One statement,
-    /// only on this refusal path.
+    /// still in `rows`, its scope's (so it no longer matches the guard's rows); `None` otherwise. One
+    /// statement, only on this refusal path.
     async fn refusal(
         &self,
         model: &Model,
-        scope: &Scope,
+        rows: &Cond,
         id: i64,
     ) -> Result<Option<ApiError>, ApiError> {
         let Some(g) = &self.guard else {
@@ -933,7 +969,7 @@ impl Writer<'_> {
         if g.model != model.handle() || !g.pending.contains(&id) {
             return Ok(None);
         }
-        if self.matches(model, scope.rows.clone(), id).await? {
+        if self.matches(model, rows.clone(), id).await? {
             Ok(Some(refused(id)))
         } else {
             Ok(None)
@@ -987,14 +1023,27 @@ impl Writer<'_> {
     /// caller cannot write a record out of its own reach. One statement per model and scope over
     /// all its ids (`id = ANY(...)`), whatever the number of records. A record gone by now counts
     /// as out of scope, so a write set checks a record it deletes before that delete instead, unless
-    /// the scope reads a stored compute (`ops::apply`, #702).
+    /// the scope reads a stored compute (`ops::apply`, #702). The same statement checks that neither
+    /// those records nor any record this write newly points at is being deleted by a delete job;
+    /// when the count falls short, one more statement, on that path only, tells `409 ZN-H444` from
+    /// a scope miss ([`Writer::being_deleted`]).
     ///
     /// # Errors
-    /// `ZN-H403`, database errors.
+    /// `ZN-H403`, `ZN-H444`, database errors.
     pub async fn check_scopes(&self, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
+        let taken = self.take_targets();
+        let targets = free_targets(&taken)?;
+        every_target_checked(checks.len(), &targets)?;
         for ((model, scope), ids) in scope_groups(checks) {
             // The ids are distinct (`scope_groups`), so all are inside when the count matches: one
-            // row back whatever their number.
+            // row back whatever their number. Nothing written or newly pointed at may be a record a
+            // delete job is deleting: the checks ride in the same statement.
+            let filter = Cond::And(vec![
+                scope.rows.clone(),
+                id_in(sys("id")?, &ids),
+                free_row(model)?,
+                targets.clone(),
+            ]);
             let rows = self
                 .tx
                 .aggregate(&Aggregate {
@@ -1002,13 +1051,14 @@ impl Writer<'_> {
                     from: root(model)?,
                     group_by: vec![],
                     measures: vec![(Agg::Count, None)],
-                    filter: Cond::And(vec![scope.rows.clone(), id_in(sys("id")?, &ids)]),
+                    filter,
                     limit: None,
                 })
                 .await?;
             let inside = int(rows.first().and_then(|r| r.first()));
             if inside != i64::try_from(ids.len()).ok() {
-                return Err(out_of_scope());
+                let deleting = self.being_deleted(model, &ids, Some(&taken)).await?;
+                return Err(deleting.unwrap_or_else(out_of_scope));
             }
         }
         Ok(())
@@ -1223,7 +1273,8 @@ impl Writer<'_> {
         };
         self.touched.insert(model.id.clone());
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
-        let versions = match self.lock_run(model, &filter, &ids, true).await? {
+        let refs = ref_columns(first);
+        let versions = match self.lock_run(model, &filter, &ids, Some(&refs)).await? {
             Ok(versions) => versions,
             Err(ran) => return Ok(ran),
         };
@@ -1233,7 +1284,7 @@ impl Writer<'_> {
             .note(model.handle(), &ids, &names)
             .await
             .map_err(fault)?;
-        let q = self.run_update(model, filter, rows, |id| versions.get(&id).copied())?;
+        let q = self.run_update(model, filter, rows, |id| versions.get(&id).map(|(v, _)| *v))?;
         let numbered = sequence::numbered(model)?;
         let fills = numbering::update_fills(numbered.iter().map(|(_, n)| n), &q.columns);
         let held = self.meter.reserve(ids.len());
@@ -1255,8 +1306,10 @@ impl Writer<'_> {
             self.numbering.add(&model.table, n, &due, Vec::new());
         }
         self.effects.keep();
-        for id in &ids {
+        for (id, changes) in rows {
             self.unguard(model, *id);
+            let old = versions.get(id).map_or(&[][..], |(_, old)| old.as_slice());
+            self.point_at_changed(model, &refs, old, &changes.values)?;
         }
         self.effects
             .note(model.handle(), &ids, &names)
@@ -1290,11 +1343,12 @@ impl Writer<'_> {
         let Some(written) = run_deletes(self.state.registry(), model) else {
             return Ok(Ran::Static);
         };
-        let filter = self.run_rows(model, scope, ids)?;
+        // A record a delete job is deleting is left out, so the run goes op by op and that op answers.
+        let filter = Cond::And(vec![self.run_rows(model, scope, ids)?, free_row(model)?]);
         if reads_any(&filter, &written.iter().collect::<Vec<_>>()) {
             return Ok(Ran::Static);
         }
-        if let Err(ran) = self.lock_run(model, &filter, ids, false).await? {
+        if let Err(ran) = self.lock_run(model, &filter, ids, None).await? {
             return Ok(ran);
         }
         self.effects.mark();
@@ -1353,9 +1407,10 @@ impl Writer<'_> {
     }
 
     /// Locks the rows of `ids` that match `rows` and that no other transaction holds, lowest id
-    /// first, without waiting, after a savepoint sent with the read: their versions by id
-    /// (`versions`, an update run, locking `FOR NO KEY UPDATE` as its `UPDATE` does), or only their
-    /// ids (a delete run, locking `FOR UPDATE` as its `DELETE` does, so a row a concurrent insert
+    /// first, without waiting, after a savepoint sent with the read: their versions by id, with the
+    /// old values of the reference columns `refs` the run writes, in their order (an update run,
+    /// locking `FOR NO KEY UPDATE` as its `UPDATE` does), or only their ids (`refs` `None`, a delete
+    /// run, locking `FOR UPDATE` as its `DELETE` does, so a row a concurrent insert
     /// points at is skipped, never waited for by the delete). When a row is missing, rolls back to
     /// the savepoint, so the ops that then go one at a time hold no lock the read took (a lock taken
     /// earlier in the transaction stays, as it would op by op), and says why: a row a plain read,
@@ -1367,11 +1422,18 @@ impl Writer<'_> {
         model: &Model,
         rows: &Cond,
         ids: &[i64],
-        versions: bool,
-    ) -> Result<Result<BTreeMap<i64, i64>, Ran>, ApiError> {
+        refs: Option<&[(usize, &Field)]>,
+    ) -> Result<Result<BTreeMap<i64, (i64, Vec<Option<Value>>)>, Ran>, ApiError> {
+        let versions = refs.is_some();
         let mut columns = vec![sys("id")?];
-        if versions {
+        if let Some(refs) = refs {
             columns.push(sys("version")?);
+            for (_, f) in refs {
+                match f.column() {
+                    Some(c) => columns.push(col(c)?),
+                    None => return Err(ApiError::internal(&format!("{} has no column", f.name))),
+                }
+            }
         }
         let mut read = Select {
             tenant: self.caller.tenant(),
@@ -1401,12 +1463,13 @@ impl Writer<'_> {
             return Ok(Err(Ran::Savepoints));
         };
         // A row without its version is left out, so the run falls back to one op at a time.
-        let locked: BTreeMap<i64, i64> = found
+        let locked: BTreeMap<i64, (i64, Vec<Option<Value>>)> = found
             .iter()
             .filter_map(|r| {
                 let id = int(r.first())?;
                 let version = if versions { int(r.get(1))? } else { 0 };
-                Some((id, version))
+                let old = r.get(2..).map_or_default(<[_]>::to_vec);
+                Some((id, (version, old)))
             })
             .collect();
         if locked.len() == ids.len() {
@@ -1761,6 +1824,7 @@ impl Writer<'_> {
         id: i64,
         active: Option<&(Ident, bool)>,
         login: Option<&Ident>,
+        refs: &[(usize, &Field)],
     ) -> Result<Option<Was>, ApiError> {
         let mut columns = vec![sys("version")?];
         if let Some((column, _)) = active {
@@ -1768,6 +1832,12 @@ impl Writer<'_> {
         }
         if let Some(column) = login {
             columns.push(col(column)?);
+        }
+        for (_, f) in refs {
+            match f.column() {
+                Some(c) => columns.push(col(c)?),
+                None => return Err(ApiError::internal(&format!("{} has no column", f.name))),
+            }
         }
         let read = Select {
             tenant: self.caller.tenant(),
@@ -1781,6 +1851,7 @@ impl Writer<'_> {
         let tx = self.tx;
         let rows = self.attached(tx.select(&read)).await??;
         let at_login = 1 + usize::from(active.is_some());
+        let at_refs = at_login + usize::from(login.is_some());
         Ok(rows.first().and_then(|r| {
             let active = active.is_some() && matches!(r.get(1), Some(Some(Value::Bool(true))));
             let login = match (login, r.get(at_login)) {
@@ -1791,6 +1862,7 @@ impl Writer<'_> {
                 version,
                 active,
                 login,
+                refs: r.get(at_refs..).map_or_default(<[_]>::to_vec),
             })
         }))
     }
@@ -1918,11 +1990,14 @@ fn now_failed(e: &zn_sql::WaveError, drawn: Option<usize>) -> ApiError {
 // ── Logins and companies of user records | #669 ──
 
 /// What the version read of an update found ([`Writer::current`]): the version, the user's old
-/// active marker (`false` when not read) and old login (`None` when not read).
+/// active marker (`false` when not read), old login (`None` when not read) and the old values of
+/// the references it writes.
 struct Was {
     version: i64,
     active: bool,
     login: Option<String>,
+    /// The old values of the reference columns the update writes, in their order.
+    refs: Vec<Option<Value>>,
 }
 
 impl Writer<'_> {
@@ -1984,6 +2059,244 @@ fn bumped(
         Some(Value::Timestamp(clock::instant(SystemTime::now()))),
         user.map(Value::Int),
     ]);
+    Ok(())
+}
+
+// ── Records being deleted | docs/decisions.md 2.2 "Deletes too big for one request" ──
+
+impl Writer<'_> {
+    /// Notes `ids` of `target` as records this write newly points at, for [`Writer::check_scopes`].
+    fn point_at(
+        &self,
+        target: ModelRef,
+        ids: impl IntoIterator<Item = i64>,
+    ) -> Result<(), ApiError> {
+        let Some(m) = self.state.registry().get(target) else {
+            return Err(ApiError::internal("model handle from another registry"));
+        };
+        let mut targets = self.targets.lock().unwrap_or_else(PoisonError::into_inner);
+        targets.entry(m.table.clone()).or_default().extend(ids);
+        Ok(())
+    }
+
+    /// Notes the targets of the reference fields among `values` of `model` (a field's name, its new
+    /// value, and its old one when the record existed): only a value that names a record and differs
+    /// from the old one, so an unchanged reference is never checked.
+    fn point_at_values<'v>(
+        &self,
+        model: &Model,
+        values: impl Iterator<Item = (&'v str, &'v Option<Value>, Option<&'v Option<Value>>)>,
+    ) -> Result<(), ApiError> {
+        for (name, new, old) in values {
+            let Some(Value::Int(id)) = new else {
+                continue;
+            };
+            if old.is_some_and(|old| old == new) {
+                continue;
+            }
+            let target = model
+                .field(name)
+                .filter(|f| matches!(f.kind, FieldKind::Ref { .. }))
+                .and_then(|f| f.target);
+            if let Some(target) = target {
+                self.point_at(target, [*id])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes the targets of the reference columns `refs` (each with its place in `new`) whose value in
+    /// `new` differs from their `old` one, in `refs` order.
+    fn point_at_changed(
+        &self,
+        model: &Model,
+        refs: &[(usize, &Field)],
+        old: &[Option<Value>],
+        new: &[Option<Value>],
+    ) -> Result<(), ApiError> {
+        self.point_at_values(
+            model,
+            refs.iter().zip(old).filter_map(|((i, f), old)| {
+                new.get(*i).map(|new| (f.name.as_str(), new, Some(old)))
+            }),
+        )
+    }
+
+    /// The records this write newly pointed at since the last scope check, taken: each scope check
+    /// checks those noted before it, so a write set's check before a delete covers the targets
+    /// noted so far, even of a record that delete then removes from the last check.
+    fn take_targets(&self) -> Targets {
+        std::mem::take(&mut *self.targets.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// `409 ZN-H444` naming the first of `ids` of `model` the caller can read that a delete job is
+    /// deleting, or, with `targets`, whose write newly points at a record one is deleting; `None`
+    /// otherwise, and always for a caller who cannot read the model, so an unreadable record answers
+    /// as before (rule 19). One statement, sent only on a refusal path.
+    async fn being_deleted(
+        &self,
+        model: &Model,
+        ids: &[i64],
+        targets: Option<&Targets>,
+    ) -> Result<Option<ApiError>, ApiError> {
+        let Some(read) = related_scope(self.state, self.caller, model.handle(), Operation::Read)?
+        else {
+            return Ok(None);
+        };
+        let mut frozen = vec![
+            zn_sql::cascade::frozen_row(&model.table, sys("id")?).map_err(|e| name_error(&e))?,
+        ];
+        if let Some(all) = targets {
+            for (table, ids) in all {
+                let ids: Vec<i64> = ids.iter().copied().collect();
+                frozen.push(
+                    zn_sql::cascade::frozen_targets(table, &ids).map_err(|e| name_error(&e))?,
+                );
+            }
+        }
+        let found = self
+            .tx
+            .select(&Select {
+                tenant: self.caller.tenant(),
+                from: root(model)?,
+                columns: vec![sys("id")?],
+                filter: Cond::And(vec![read.rows, id_in(sys("id")?, ids), Cond::Or(frozen)]),
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await?;
+        Ok(found
+            .first()
+            .and_then(|r| int(r.first()))
+            .map(deleting_answer))
+    }
+
+    /// The answer of a delete that missed record `id` of `model` in `scope`: the guard's when the
+    /// record is still in scope and not being deleted, else `409 ZN-H444` when a delete job is
+    /// deleting it and the caller can read it, else `None` (not found). At most two statements, on
+    /// this path only.
+    async fn delete_refusal(
+        &self,
+        model: &Model,
+        scope: &Scope,
+        id: i64,
+    ) -> Result<Option<ApiError>, ApiError> {
+        let free = Cond::And(vec![scope.rows.clone(), free_row(model)?]);
+        if let Some(refused) = self.refusal(model, &free, id).await? {
+            return Ok(Some(refused));
+        }
+        self.being_deleted(model, &[id], None).await
+    }
+}
+
+/// The insert guards of a create's rows (`rows`, from `drafts`, writing `names` as `columns`): each
+/// reference column a create's own defaults or computed values set in some row, guarded on those
+/// rows ([`zn_sql::cascade::InsertGuard`]). A value the draft supplied is checked with the scopes.
+fn own_guards(
+    registry: &Registry,
+    model: &Model,
+    names: &BTreeSet<&String>,
+    rows: &[NewRow],
+    drafts: &[Draft<'_>],
+    columns: &[Ident],
+) -> Vec<zn_sql::cascade::InsertGuard> {
+    let mut guards = Vec::new();
+    for (name, column) in names.iter().zip(columns) {
+        let Some(target) = model
+            .field(name)
+            .filter(|f| matches!(f.kind, FieldKind::Ref { .. }))
+            .and_then(|f| f.target)
+            .and_then(|t| registry.get(t))
+        else {
+            continue;
+        };
+        let own: Vec<bool> = rows
+            .iter()
+            .zip(drafts)
+            .map(|(row, draft)| {
+                !draft.values.contains_key(*name)
+                    && matches!(row.values.get(*name), Some(Some(Value::Int(_))))
+            })
+            .collect();
+        if own.contains(&true) {
+            guards.push(zn_sql::cascade::InsertGuard {
+                column: column.clone(),
+                target: target.table.clone(),
+                rows: own,
+            });
+        }
+    }
+    guards
+}
+
+/// The records a write newly points at, by the table of their model.
+type Targets = BTreeMap<Ident, BTreeSet<i64>>;
+
+/// That no record of `targets` is being deleted: one condition per target model over all its ids,
+/// `TRUE` when there are none.
+fn free_targets(targets: &Targets) -> Result<Cond, ApiError> {
+    let mut checks = Vec::with_capacity(targets.len());
+    for (table, ids) in targets {
+        let ids: Vec<i64> = ids.iter().copied().collect();
+        checks.push(zn_sql::cascade::free_targets(table, &ids).map_err(|e| name_error(&e))?);
+    }
+    Ok(match checks.len() {
+        0 => Cond::True,
+        _ => Cond::And(checks),
+    })
+}
+
+/// That the root row of `model` is not one a delete job is deleting.
+fn free_row(model: &Model) -> Result<Cond, ApiError> {
+    zn_sql::cascade::free_row(&model.table, sys("id")?).map_err(|e| name_error(&e))
+}
+
+fn name_error(e: &zn_sql::IdentError) -> ApiError {
+    ApiError::internal(&format!("a delete job's name: {e}"))
+}
+
+/// The reference fields among the columns `changes` writes, with their place in its values.
+fn ref_columns<'f>(changes: &Changes<'f>) -> Vec<(usize, &'f Field)> {
+    changes
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.kind, FieldKind::Ref { .. }) && f.column().is_some())
+        .map(|(i, f)| (i, *f))
+        .collect()
+}
+
+/// `409 ZN-H444`: record `id` is being deleted.
+fn deleting_answer(id: i64) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        code::BEING_DELETED,
+        format!("record {id}, or a record this change points at, is being deleted"),
+    )
+    .fix("wait until the delete finishes, or choose another record")
+}
+
+/// `409 ZN-H444` for a computed reference: names neither the record nor its model, since logic, not
+/// the caller, chose it.
+fn being_deleted_computed() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        code::BEING_DELETED,
+        "a value this change computes points at a record that is being deleted",
+    )
+    .fix("wait until the delete finishes, then repeat the change")
+}
+
+/// A `500` when a write noted references it newly points at (`targets`, not `TRUE`) but has no
+/// scope check (`checks` of them) for them to ride in: a write path that forgot its check, never a
+/// caller's doing.
+fn every_target_checked(checks: usize, targets: &Cond) -> Result<(), ApiError> {
+    if checks == 0 && *targets != Cond::True {
+        return Err(ApiError::internal(
+            "a write pointed at records but checked no scope",
+        ));
+    }
     Ok(())
 }
 
@@ -2398,5 +2711,32 @@ mod tests {
         };
         let timeout = wave(other.clone(), Some(1));
         assert_eq!(now_failed(&timeout, Some(0)), ApiError::db(&other));
+    }
+
+    /// Targets without a scope check to ride in are a `500`; no targets, or a check, pass.
+    #[test]
+    fn targets_without_a_scope_check_are_an_internal_error() {
+        use zn_sql::Ident;
+        use zn_sql::query::Cond;
+
+        let noted = std::collections::BTreeMap::from([(
+            Ident::new("demo_group").unwrap_or_else(|e| panic!("{e}")),
+            std::collections::BTreeSet::from([4]),
+        )]);
+        let targets = super::free_targets(&noted).unwrap_or_else(|e| panic!("{}", e.message));
+        assert_ne!(targets, Cond::True);
+        let refused = super::every_target_checked(0, &targets).err();
+        assert_eq!(
+            refused.as_ref().map(|e| (e.status, e.code)),
+            Some((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                crate::error::code::INTERNAL
+            ))
+        );
+        assert!(super::every_target_checked(1, &targets).is_ok());
+        assert!(super::every_target_checked(0, &Cond::True).is_ok());
+        let none = super::free_targets(&std::collections::BTreeMap::new())
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(none, Cond::True);
     }
 }

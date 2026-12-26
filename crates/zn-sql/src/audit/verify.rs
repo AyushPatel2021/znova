@@ -593,6 +593,7 @@ pub async fn verify(
     let opening = Opening {
         statement: Some(statement.get()),
         lock: None,
+        ..Opening::default()
     };
     let tx = db
         .snapshot(tenant, opening)
