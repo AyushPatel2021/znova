@@ -964,11 +964,22 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     numbered 0) on the same path as a missing target, rather than `INSERT ... SELECT ... WHERE NOT EXISTS`, which
     would insert fewer rows and need its own answer; it works in all three insert forms (plain, computed, numbered
     `MERGE`). Success
-    paths send what they sent (`roundtrips.rs` unchanged).
+    paths send what they sent (`roundtrips.rs` unchanged). The form relies on no row ever having id 0: no insert
+    may supply `id` (`ZN-S305`, zn-sql's renderer) and every identity sequence starts at 1 (section 3 "Cells and
+    id ranges"); a `CHECK (id > 0)` comes with the first path that supplies ids (#754).
+  - *A shipped reference to a record being deleted* (review of #730). A shipped load reads such a record as gone
+    (above), but a reference to it is not a reference to a deleted record: the job may still be refused. So a
+    created record's reference to it is left empty, a changed one is not written, and either way that field's
+    shipment stays unrecorded (`Loaded::waiting`, as a record's own change already did); a required one leaves
+    the record uncreated. A tenant with shipments waiting is not recorded as up to date, so the next run moves
+    it again and decides them once the job ends: the real target when it was refused, the reference's own rule
+    (an optional one emptied, a required one kept) once it is gone. Each such reference costs one read, once
+    per record and load, only when its target reads as gone.
   - *Left for part 3:* the install wait (`ZN-M096`, reserved) lands with the job that starts deletes. Part 3
     starts no job until two more paths check computed references: the install executor's recompute pages and a
     shipped load's own recomputes write computed references without `Effects::frozen_refs` today (harmless while
-    no job can exist). The job's `cursor` gets an octet bound when part 3 defines its shape.
+    no job can exist), and nor do the static defaults a shipped load's `prepare` fills in. The job's `cursor` gets
+    an octet bound when part 3 defines its shape.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -2849,7 +2860,8 @@ only wake a worker sooner.
   log); 2^40 ids per table per cell is 1.1e12, and 8,192 cells stay under 2^53, the safe-integer bound
   the sandbox and JSON rely on. The last cell's range ends at 2^53 - 1, not 2^53 (2026-12-25, 4.3 part 7): 2^53
   is not a safe integer (JavaScript reads 2^53 + 1 as the same number), and a client address takes only a positive
-  safe integer as an id. Tenant ids come from the cell's own ranged sequence until a global
+  safe integer as an id. Cell 0's range keeps starting at 1: no row has id 0, which the cascade's being-deleted
+  guard relies on (2.2). Tenant ids come from the cell's own ranged sequence until a global
   placement store assigns them. This replaces "an id range per future shard".
 - Tenancy: shared tables (pool) by default, a dedicated database (silo) for large tenants. Every pool
   database carries the schema of every module, so installing a module for a tenant is data only.

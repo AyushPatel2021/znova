@@ -112,6 +112,10 @@ pub struct Loaded {
     pub skipped: u64,
     /// Keys that left the files (their records stay).
     pub retired: u64,
+    /// Shipments left unrecorded because a delete job holds a record they change or name (a
+    /// record's own change, or a reference field): the tenant is not recorded as up to date, so the
+    /// next run ships them again (docs/decisions.md 2.2 "Deletes too big for one request").
+    pub waiting: u64,
 }
 
 impl Loaded {
@@ -121,6 +125,7 @@ impl Loaded {
         self.kept += other.kept;
         self.skipped += other.skipped;
         self.retired += other.retired;
+        self.waiting += other.waiting;
     }
 }
 

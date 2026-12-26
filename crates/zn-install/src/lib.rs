@@ -431,7 +431,9 @@ impl Executor {
     /// Moves `todo` to the target one tenant after another. Their finished targets are forgotten
     /// first, so a tenant this run stops part way, or holds, is never skipped by a later run; the
     /// tenants moved in full are recorded with `key` in one statement at the end, also when a later
-    /// tenant stops the run (a record lost to a crash only moves that tenant again). `holds` are the
+    /// tenant stops the run (a record lost to a crash only moves that tenant again), but for those
+    /// whose shipped data waits for a delete job (`Loaded::waiting`), which the next run moves again
+    /// until it lands. `holds` are the
     /// holds among `todo` before; `numbered`, what the walk knows of repeated numbers
     /// ([`NumberedWalk`]).
     async fn move_tenants(
@@ -455,7 +457,13 @@ impl Executor {
         let walked = self
             .walk(context, (todo, numbered), &mut before, &mut moved)
             .await;
-        let done: Vec<TenantId> = moved.reports.iter().map(|r| r.tenant).collect();
+        // A tenant with shipments waiting for a delete job is moved again by the next run.
+        let done: Vec<TenantId> = moved
+            .reports
+            .iter()
+            .filter(|r| r.data.waiting == 0)
+            .map(|r| r.tenant)
+            .collect();
         let marked = m.mark_synced(&done, key).await;
         walked?;
         marked.map_err(InstallError::db("recording the tenants' finished target"))?;
