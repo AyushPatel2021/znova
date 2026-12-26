@@ -7993,8 +7993,9 @@ sides of its edge, by the build and by the check.
   from 0): both runners replace the one `@@fill@@` of the source with S repeated N times, literally (no replacement
   patterns), and the one `{"fill": true}` node of the entry with N copies of NODE, in place, before the case runs.
   That node stands only in a list of nodes (the value of a `template`, `children` or `content` key); anywhere else,
-  or a count of marks other than one, fails the case (lead under autopilot, 2026-12-26: the expanded cases would add
-  about 3 MB to `views.json`).
+  or a count of marks other than one, fails the case, and a file without `fill` holds neither mark; both runners
+  give each malformed form the same message (lead under autopilot, 2026-12-26: the expanded cases would add about
+  3 MB to `views.json`).
 - `unset` is bounded as a whole by the build (its text, separators included, at most `MAX_VIEW_ATTR_BYTES`, as
   every op value), and key by key by `zn check` (each key of the manifest's list at most `MAX_VIEW_ATTR_BYTES`). The
   build is the stricter side: a file it accepts gives a manifest the check accepts, while a hand-edited manifest may

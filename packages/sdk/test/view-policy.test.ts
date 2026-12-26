@@ -301,34 +301,61 @@ test("the shared grammar cases: each name grammar of the policy accepts and refu
   assert.deepEqual(wrong, []);
 });
 
-/**
- * A case file with its `fill` expanded, as zn-engine's runner expands it (views.json's description): `fill.times` is a
- * whole number from 0; the source's one {@link FILL_MARK} becomes `fill.source` repeated `fill.times` times, taken
- * literally (no replacement patterns), and the entry's one `{"fill": true}` node, which stands only in a list of nodes
- * (a `template`, `children` or `content`), becomes `fill.times` copies of `fill.node`, in place.
- */
+/** A case file with its `fill` expanded by {@link expandFill}; a malformed fill fails the run, naming the file. */
 function expanded(file: ViewCaseFile): ViewCaseFile {
-  const { fill } = file;
-  if (fill === undefined) return file;
-  assert.ok(Number.isSafeInteger(fill.times) && fill.times >= 0, `${file.file}: fill.times ${String(fill.times)} is a whole number from 0`);
-  const pieces = file.source.split(FILL_MARK);
-  assert.equal(pieces.length, 2, `${file.file}: the source holds ${FILL_MARK} once`);
-  let marks = 0;
+  try {
+    return { file: file.file, ...expandFill(file.source, file.entry, file.fill) };
+  } catch (error) {
+    throw new Error(`${file.file}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+}
+
+/**
+ * The views vectors' compact fill form, expanded as zn-engine's runner expands it (`expand_fill` in its tests' common
+ * module; views.json's description): the source's one {@link FILL_MARK} becomes `fill.source` repeated `fill.times`
+ * times, taken literally (no replacement patterns), and the entry's one `{"fill": true}` node, which stands only in a
+ * list of nodes (the value of a `template`, `children` or `content` key), becomes `fill.times` copies of `fill.node` in
+ * place, not walked again. A file without `fill` holds neither mark. Any other count of marks, a mark outside a node
+ * list, or a `times` that is not a whole number throws, with the engine runner's own message.
+ */
+function expandFill(source: string, entry: unknown, fill: unknown): { readonly source: string; readonly entry: unknown } {
+  const sourceMarks = source.split(FILL_MARK).length - 1;
+  const entryMarks = fillMarks(entry);
+  if (fill === undefined) {
+    if (sourceMarks !== 0 || entryMarks !== 0) throw new Error("a fill mark in a file without fill");
+    return { source, entry };
+  }
+  const form = (fill ?? {}) as { readonly times?: unknown; readonly source?: unknown; readonly node?: unknown };
+  const { times, node } = form;
+  if (typeof times !== "number" || !Number.isSafeInteger(times) || times < 0) throw new Error("fill times is not a whole number from 0");
+  if (typeof form.source !== "string") throw new Error("fill source is not text");
+  if (node === null || typeof node !== "object" || Array.isArray(node)) throw new Error("fill node is not an object");
+  if (sourceMarks !== 1) throw new Error(`${String(sourceMarks)} source marks, not one`);
+  if (entryMarks !== 1) throw new Error(`${String(entryMarks)} entry marks, not one`);
+  let spliced = 0;
   const walk = (value: unknown, key: string | undefined): unknown => {
     if (Array.isArray(value)) {
+      const inList = key !== undefined && NODE_LISTS.has(key);
       return value.flatMap((item: unknown) => {
-        if (!isFillMark(item)) return [walk(item, undefined)];
-        assert.ok(key !== undefined && NODE_LISTS.has(key), `${file.file}: {"fill": true} stands in ${key ?? "a list"}, not in a template, children or content`);
-        marks += 1;
-        return Array.from({ length: fill.times }, () => fill.node);
+        if (!inList || !isFillMark(item)) return [walk(item, undefined)];
+        spliced += 1;
+        return Array.from({ length: times }, () => node);
       });
     }
     if (value !== null && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, walk(v, k)]));
     return value;
   };
-  const entry = walk(file.entry, undefined);
-  assert.equal(marks, 1, `${file.file}: the entry holds one {"fill": true} node`);
-  return { file: file.file, source: pieces.join(fill.source.repeat(fill.times)), entry };
+  const out = walk(entry, undefined);
+  if (spliced !== 1) throw new Error("the entry mark is not in a list of nodes");
+  return { source: source.split(FILL_MARK).join(form.source.repeat(times)), entry: out };
+}
+
+/** Every `{"fill": true}` in `value`, at any depth and in any place. */
+function fillMarks(value: unknown): number {
+  if (isFillMark(value)) return 1;
+  if (Array.isArray(value)) return value.reduce((sum: number, item: unknown) => sum + fillMarks(item), 0);
+  if (value !== null && typeof value === "object") return Object.values(value).reduce((sum: number, item: unknown) => sum + fillMarks(item), 0);
+  return 0;
 }
 
 /** The text a case file's source holds where its `fill` goes. */
@@ -341,3 +368,42 @@ const NODE_LISTS: ReadonlySet<string> = new Set(["template", "children", "conten
 function isFillMark(item: unknown): boolean {
   return item !== null && typeof item === "object" && !Array.isArray(item) && Object.keys(item).length === 1 && (item as { readonly fill?: unknown }).fill === true;
 }
+
+test("the fill form expands the source and the entry in place, as zn-engine's runner does", () => {
+  const node = { tag: "b", line: 3 };
+  const entry = { template: [{ tag: "div", children: [{ tag: "i" }, { fill: true }, { tag: "u" }] }] };
+  const done = expandFill("<template>\n<div><i/>@@fill@@<u/></div>\n</template>\n", entry, { times: 3, source: "<b/>$&$$", node });
+  // Taken literally: no replacement pattern is read.
+  assert.equal(done.source, "<template>\n<div><i/><b/>$&$$<b/>$&$$<b/>$&$$<u/></div>\n</template>\n");
+  assert.deepEqual(done.entry, { template: [{ tag: "div", children: [{ tag: "i" }, node, node, node, { tag: "u" }] }] });
+  // Zero copies leave the list without the mark; `content` and `template` are node lists too.
+  for (const key of ["template", "content"]) assert.deepEqual(expandFill("@@fill@@", { [key]: [{ fill: true }] }, { times: 0, source: "<b/>", node: { tag: "b" } }), { source: "", entry: { [key]: [] } }, key);
+  // The copies are not walked again, so a node holding a mark is copied as it is.
+  const marked = { tag: "b", children: [{ fill: true }] };
+  assert.deepEqual(expandFill("@@fill@@", { template: [{ fill: true }] }, { times: 2, source: "x", node: marked }).entry, { template: [marked, marked] });
+  // A file without fill and without marks is left as it is.
+  assert.deepEqual(expandFill("<template>\n<b/>\n</template>\n", { template: [] }, undefined), { source: "<template>\n<b/>\n</template>\n", entry: { template: [] } });
+});
+
+test("each malformed fill fails the case with the engine runner's message", () => {
+  const good = { times: 2, source: "<b/>", node: { tag: "b" } };
+  const one = { template: [{ fill: true }] };
+  const cases: readonly (readonly [string, unknown, unknown, string])[] = [
+    ["@@fill@@", one, undefined, "a fill mark in a file without fill"],
+    ["x", one, undefined, "a fill mark in a file without fill"],
+    ["@@fill@@", { template: [] }, undefined, "a fill mark in a file without fill"],
+    ["@@fill@@", one, { times: -1, source: "", node: {} }, "fill times is not a whole number from 0"],
+    ["@@fill@@", one, { times: 1.5, source: "", node: {} }, "fill times is not a whole number from 0"],
+    ["@@fill@@", one, { times: 1, source: 3, node: {} }, "fill source is not text"],
+    ["@@fill@@", one, { times: 1, source: "", node: "b" }, "fill node is not an object"],
+    ["x", one, good, "0 source marks, not one"],
+    ["@@fill@@@@fill@@", one, good, "2 source marks, not one"],
+    ["@@fill@@", { template: [] }, good, "0 entry marks, not one"],
+    ["@@fill@@", { template: [{ fill: true }], content: [{ fill: true }] }, good, "2 entry marks, not one"],
+    // Outside a node list: an attribute value, a list under another key, a list in a list.
+    ["@@fill@@", { attributes: { title: { fill: true } } }, good, "the entry mark is not in a list of nodes"],
+    ["@@fill@@", { ops: [{ fill: true }] }, good, "the entry mark is not in a list of nodes"],
+    ["@@fill@@", { template: [[{ fill: true }]] }, good, "the entry mark is not in a list of nodes"],
+  ];
+  for (const [source, entry, fill, why] of cases) assert.throws(() => expandFill(source, entry, fill), (error: unknown) => error instanceof Error && error.message === why, `${source} ${JSON.stringify(entry)}`);
+});
