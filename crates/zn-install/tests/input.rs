@@ -189,14 +189,22 @@ async fn a_page_whose_answer_memory_refuses_the_read_is_halved_like_one_over_the
 #[tokio::test]
 async fn shipped_records_whose_logic_reads_over_the_input_limit_hold_their_tenant() -> Result {
     // Module `base` ships 155 currencies, whose logic constraints read them in one batch: far over
-    // 1,024 bytes. Each tenant is held (its records rolled back) and the run stops nobody else;
-    // the next run with the default limit moves them.
-    let (t, executor) = database().await?;
+    // 1,024 bytes. The constraint pass halves its page until it fits (docs/decisions.md 2.2
+    // "Settle pages"), so both tenants move.
     let modules = zn_install::load_path(&[
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../modules")
     ])?;
-    let outcome = executor
+    let (_halved, halving) = database().await?;
+    let outcome = halving
         .run(&modules, &[T1, T2], &limited(2_000, 1_024)?)
+        .await?;
+    assert!(outcome.held.is_empty(), "{:?}", outcome.held);
+    assert_eq!(outcome.tenants.len(), 2);
+    // Under 64 bytes even one currency reads over the limit: each tenant is held (its records
+    // rolled back) and the run stops nobody else; the next run with the default limit moves them.
+    let (t, executor) = database().await?;
+    let outcome = executor
+        .run(&modules, &[T1, T2], &limited(2_000, 64)?)
         .await?;
     assert_eq!(codes(&outcome.held), [(T1, "ZN-M089"), (T2, "ZN-M089")]);
     for h in &outcome.held {
@@ -211,7 +219,7 @@ async fn shipped_records_whose_logic_reads_over_the_input_limit_hold_their_tenan
         assert!(
             h.message.contains(
                 "ZN-L612 logic.input_budget: the records read for the call hold at least"
-            ) && h.message.contains("over the input limit of 1024 bytes"),
+            ) && h.message.contains("over the input limit of 64 bytes"),
             "{}",
             h.message
         );
