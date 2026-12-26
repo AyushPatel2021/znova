@@ -495,6 +495,7 @@ fn every_code_has_a_test() {
         include_str!("privacy.rs"),
         include_str!("sequence.rs"),
         include_str!("templates.rs"),
+        include_str!("views.rs"),
     ]
     .concat();
     let docs = include_str!("../../../docs/error-codes.md");

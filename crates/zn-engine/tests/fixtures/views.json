@@ -1,0 +1,13 @@
+{
+  "contacts": [
+    {"id": "contacts:contact_board", "kind": "board", "model": "contacts:contact", "label": "Pipeline", "group_by": ["kind", "employer"], "page": 10, "lanes": 5},
+    {"id": "contacts:contact_calendar", "kind": "calendar", "model": "contacts:contact", "group_by": ["kind"], "start": "last_contacted"},
+    {"id": "contacts:contact_form", "kind": "form", "model": "contacts:contact"},
+    {"id": "contacts:contact_list", "kind": "list", "model": "contacts:contact"}
+  ],
+  "sales": [
+    {"id": "sales:contact_list", "kind": "list", "model": "contacts:contact", "label": "Customers", "group_by": ["sale_warning"]},
+    {"id": "sales:order_list", "kind": "list", "model": "sales:order", "group_by": ["state", "customer"]},
+    {"id": "sales:order_timeline", "kind": "timeline", "model": "sales:order", "start": "ordered_on", "rows": 7}
+  ]
+}

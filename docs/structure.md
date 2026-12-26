@@ -105,7 +105,9 @@ znova/
                                   keyset cursors `next`/`after` and `more` (`records/cursor.rs`),
                                   one related list paged on its own (`records/related.rs`,
                                   `.../records/{id}/related/{field}`), paged groups
-                                  (`records/group.rs`); `tests/answers.rs`;
+                                  (`records/group.rs`, groupable by zn-engine's `compile::group::term`,
+                                  the rule `zn check` applies to a view's default grouping);
+                                  `tests/answers.rs`;
                                   answers written in one pass into bytes that own their
                                   answer memory until freed (`records/json.rs`; decisions 3
                                   "Bytes and memory in flight"), deferred values `null` and
@@ -204,7 +206,15 @@ znova/
                                   4.2 part 11): `manifest/view.rs` (`View`, `GroupTerm`, `Bucket`,
                                   `Axis` and VK1's limits, which the SDK copies in `view-limits.ts`;
                                   unit tests in `manifest/view/tests.rs`), a disabled
-                                  `views/<name>.vue` accepted by `check/local.rs` (`ZN-E185`)
+                                  `views/<name>.vue` accepted by `check/local.rs` (`ZN-E185`),
+                                  `view_types.rs` (the view types registry: `ViewTypes`, `ViewKind`
+                                  and the framework's kinds, 11.4), `registry/views.rs` (the views,
+                                  `Registry::view`, `Registry::offered` with the generated views;
+                                  `ZN-E519`; `registry/views/tests.rs`), `check/views.rs` (kinds and keys `ZN-E517`, the default
+                                  grouping `E518`, generated names `E519`), `compile/group.rs` (the
+                                  group route's groupable rule, `group::term`, which zn-server's
+                                  `records/group.rs` calls), `tests/views.rs` with
+                                  `tests/fixtures/views.json` (the golden table of kinds)
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -1006,7 +1016,8 @@ on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH a
 `ZN_MODULE_PATH`, `TMPDIR`, `XDG_CACHE_HOME`, `ZN_BUILD_DEFINITION_DEPTH`, `ZN_BUILD_DEFINITION_NODES`,
 `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS` and `ZN_BUILD_VIEW_HEAP_MB` (as
 `zn help build` lists them); `zn check` runs no Node.js. `zn check` points each finding at the source file and line
-(`check/locate.rs`: the model, security or principal file, else the line in `dist/manifest.json`).
+(`check/locate.rs`: the model, security or principal file, a view's `views/<name>.vue` at its root attribute, else
+the line in `dist/manifest.json`).
 `zn test` checks the bundle as an install does, has the SDK build a test module (`tests.ts`: the bundle,
 a `node:test`/`node:assert/strict` stand-in from `test-engine.ts`, each test file), and runs each case
 in QuickJS under the engine's limits, a fresh runtime after a case that hit one; frames map back to the
