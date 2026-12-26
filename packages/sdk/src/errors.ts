@@ -118,6 +118,8 @@ export const CODES = {
   callerContext: "ZN-M201",
   /** A caller check's `field` is not an editable field of the model its condition names. */
   callerField: "ZN-M202",
+  /** A condition compares `$ctx companies` with an operator other than `in` or `not_in`, or holds it inside a list. */
+  ctxCompanies: "ZN-M174",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];
