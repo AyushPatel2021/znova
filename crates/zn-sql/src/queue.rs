@@ -25,6 +25,9 @@ pub use requeue::{
 pub use tables::{
     dead_kind_index, lease_indexes, lease_kind_indexes, purge_index, running_kind_index, tables,
 };
+// Appended: the state index leaves (#595).
+pub use requeue::REQUEUE;
+pub use tables::state_index_drop;
 pub use tick::{
     FIRINGS, Firings, defer_due_item, defer_unknown_item, firings_item, firings_of, schedules_item,
     schedules_of, set_schedules_item, tick_item, tick_of,

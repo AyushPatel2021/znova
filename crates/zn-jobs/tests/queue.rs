@@ -2,7 +2,8 @@
 //! lease that runs out lets another worker run the job and the late one rolls back, failures retry
 //! with backoff and end `dead` at the attempt limit, a panic is left to its lease, keys enqueue once,
 //! and tenants stay apart; the purge's index (`jobs-0003-purge`) upgrades a queue of the previous
-//! release; a lease buries at most its bound of expired last attempts and the next lease continues.
+//! release; a lease buries at most its bound of expired last attempts and the next lease continues;
+//! the drop of the state index (`jobs-0009-drop-state-ix`) upgrades a queue of the previous release.
 
 mod common;
 
@@ -980,5 +981,101 @@ async fn a_wait_after_the_lease_was_lost_changes_nothing() -> common::Result {
             ))
             .await?;
     }
+    Ok(())
+}
+
+// ── the state index leaves over the previous release | drop the state index (#595) ──
+
+/// Fails unless `zn_job__state__ix` is in the catalog exactly when `present` says so.
+async fn state_index(owner: &Admin, present: bool) -> common::Result {
+    let (wanted, why) = if present {
+        ("", "the release before has no state index")
+    } else {
+        ("NOT ", "the drop left the state index")
+    };
+    owner
+        .script(&format!(
+            "DO $$ BEGIN IF {wanted}EXISTS (SELECT 1 FROM pg_indexes \
+             WHERE indexname = 'zn_job__state__ix') THEN NULL; ELSE RAISE EXCEPTION '{why}'; \
+             END IF; END $$"
+        ))
+        .await?;
+    Ok(())
+}
+
+/// `jobs-0009-drop-state-ix` over the release before it with data: only it is pending, it drops
+/// `zn_job__state__ix` and keeps every job, a worker then runs the ready job as before, and a second
+/// run finds nothing to apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_index_drop_upgrades_a_queue_of_the_previous_release() -> common::Result {
+    let t = zn_testkit::TestDb::new("jobs", common::SETUP).await?;
+    let role = zn_sql::ddl::AppRole::new(zn_sql::Ident::new("zn_app")?)?;
+    let list = zn_jobs::framework_migrations(&role)?;
+    let at = list
+        .iter()
+        .position(|x| x.id == "jobs-0009-drop-state-ix")
+        .ok_or("no jobs-0009-drop-state-ix")?;
+    let (previous, newer) = list.split_at(at);
+    let m = zn_sql::control::Migrator::connect(t.owner_url(), 2000).await?;
+    m.lock().await?;
+    m.ensure_ledger().await?;
+    for migration in previous {
+        m.apply(migration).await?;
+    }
+    for migration in zn_sql::wave::framework_migrations(&role)? {
+        m.apply(&migration).await?;
+    }
+    // A queue as the previous release left it: a ready job, a running one, a finished one.
+    let owner = Admin::connect(t.owner_url()).await?;
+    state_index(&owner, true).await?;
+    owner
+        .script(
+            "INSERT INTO zn_job (tenant_id, kind, payload, run_as_role, max_attempts, attempts, \
+             state, lease_until, lease_token, finished_at) VALUES \
+             (1, 'work', '{}', 'test:worker', 3, 0, 'ready', NULL, NULL, NULL), \
+             (1, 'busy', '{}', 'test:worker', 3, 1, 'running', now() + interval '1 hour', 'live', \
+             NULL), \
+             (1, 'work', '{}', 'test:worker', 3, 1, 'done', NULL, NULL, now())",
+        )
+        .await?;
+
+    let pending = |applied: Vec<String>| {
+        list.iter()
+            .filter(|x| !applied.iter().any(|a| a == x.id))
+            .collect::<Vec<_>>()
+    };
+    let now = pending(m.applied().await?);
+    assert_eq!(
+        now.iter().map(|x| x.id).collect::<Vec<_>>(),
+        newer.iter().map(|x| x.id).collect::<Vec<_>>(),
+        "only the drop is pending"
+    );
+    for migration in now {
+        m.apply(migration).await?;
+    }
+    assert!(
+        pending(m.applied().await?).is_empty(),
+        "a second run finds nothing to apply"
+    );
+    m.unlock().await?;
+    state_index(&owner, false).await?;
+    owner
+        .script(
+            "DO $$ BEGIN IF (SELECT count(*) FROM zn_job) <> 3 THEN \
+             RAISE EXCEPTION 'the drop lost a job'; END IF; END $$",
+        )
+        .await?;
+
+    let recorder = Recorder::new(Act::Succeed);
+    let worker = Worker::new(
+        t.db().clone(),
+        Handlers::new().with("work", recorder.clone()),
+        vec![],
+        quick(),
+    )?;
+    let pass = worker.pass(T1).await?;
+    assert_eq!(pass.outcomes.len(), 1, "{:?}", pass.outcomes);
+    assert_eq!(pass.outcomes[0].1, Outcome::Done);
+    assert_eq!(runs(t.db(), T1).await?.len(), 1);
     Ok(())
 }
