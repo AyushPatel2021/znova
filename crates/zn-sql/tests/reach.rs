@@ -732,13 +732,60 @@ async fn a_row_attached_while_the_lock_waits_shows_in_the_count_and_the_next_wal
     // The lock counted the root, child 10 and grandchild 100 (it leaves the references below
     // unlocked); the walk after it counts grandchild 101 too.
     assert_eq!(
-        walk.reached(),
+        walk.reached().rows,
         3,
         "the lock counted the walk before T2 committed"
     );
-    assert_eq!(walk.counted(&rows), 4);
+    assert_eq!(walk.counted(&rows).rows, 4);
     tx.park_reach(walk).await?;
     // Walked again, the lock reads what the walk reads: settled, and every row is locked now.
+    let (again, rows) = tx.declare_reach(&race(), 100).await?;
+    assert_eq!(again.reached(), again.counted(&rows));
+    assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), first);
+    tx.close_reach(again).await?;
+    tx.rollback().await?;
+    drop(t2);
+    drop(watcher);
+    t2_conn.await?;
+    watcher_conn.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_row_moved_away_while_another_attaches_keeps_the_count_but_not_the_mark() -> Result {
+    let t = TestDb::new("sql", &RACE.replace("{policy}", zn_sql::TENANT_POLICY_EXPR)).await?;
+    // T2 attaches child 11 (with grandchild 110) to root 1, holding its key lock on root 1 open,
+    // and moves child 10 (with grandchild 100) to root 2: one row of each locked tag away, one in.
+    let (t2, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    let t2_conn = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    t2.batch_execute(
+        "BEGIN; INSERT INTO race_b VALUES (1, 11, 1); INSERT INTO race_c VALUES (1, 110, 11); \
+         UPDATE race_b SET a_id = 2 WHERE tenant_id = 1 AND id = 10",
+    )
+    .await?;
+    let (watcher, conn) = tokio_postgres::connect(t.owner_url(), tokio_postgres::NoTls).await?;
+    let watcher_conn = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    // T1's lock reads root 1, child 10 and grandchild 100, then waits on root 1; T2 commits, and
+    // the walk after the lock reads root 1, child 11 and grandchild 110: three rows each, so only
+    // the mark tells the walks apart, and child 11, which the lock never took, is walked again.
+    let tx = t.db().begin(TenantId(1)).await?;
+    let q = race();
+    let (walked, committed) = tokio::join!(tx.declare_reach(&q, 100), async {
+        lock_waits(&watcher).await?;
+        t2.batch_execute("COMMIT").await?;
+        Ok::<(), Box<dyn Error>>(())
+    });
+    committed?;
+    let (walk, rows) = walked?;
+    let first: BTreeSet<(i64, i64)> = rows.iter().copied().collect();
+    assert_eq!(first, BTreeSet::from([(0, 1), (1, 11), (2, 110)]));
+    assert_eq!(walk.reached().rows, walk.counted(&rows).rows);
+    assert_ne!(walk.reached(), walk.counted(&rows), "the mark differs");
+    tx.park_reach(walk).await?;
     let (again, rows) = tx.declare_reach(&race(), 100).await?;
     assert_eq!(again.reached(), again.counted(&rows));
     assert_eq!(rows.into_iter().collect::<BTreeSet<_>>(), first);

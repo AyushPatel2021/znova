@@ -246,8 +246,8 @@ pub fn close_reach(n: u32) -> Statement {
 pub struct ReachCursor {
     tenant: TenantId,
     n: u32,
-    /// The rows the lock statement's walk read ([`lock_reach`]) under `counted`.
-    reached: u64,
+    /// What the lock statement's walk read ([`lock_reach`]) under `counted`.
+    reached: Tally,
     /// The tags the lock took and counted ([`locked_tags`]).
     counted: BTreeSet<i64>,
 }
@@ -321,7 +321,7 @@ impl Tx {
                 self.close_reach(ReachCursor {
                     tenant: cursor.tenant,
                     n,
-                    reached: 0,
+                    reached: Tally::default(),
                     counted: BTreeSet::new(),
                 })
                 .await
@@ -391,22 +391,56 @@ fn declare(q: &Reach, n: u32, force_recursive: bool) -> Result<Statement, Render
 
 // ── the lock before the walk | rows attached during a walk (#741) ──
 
-impl ReachCursor {
-    /// The rows the lock statement's walk read under the tags it locks ([`lock_reach`]): the roots
-    /// and every tag some edge leaves from.
+/// How many rows a walk read under the tags its lock takes, and their mark: the exclusive or of
+/// every row's id with its tag in the top byte ([`Tally::of`]). One row moving away while another
+/// attaches keeps the count but changes the mark (two distinct `(tag, id)` pairs never mark alike),
+/// so a walk is settled only when both agree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// The rows read.
+    pub rows: u64,
+    /// Their mark.
+    pub mark: i64,
+}
+
+impl Tally {
+    /// One row's tally: the lock statement computes the same mark as `"id" # ("tag" << 56)`.
     #[must_use]
-    pub fn reached(&self) -> u64 {
+    pub fn of(tag: i64, id: i64) -> Self {
+        Self {
+            rows: 1,
+            mark: id ^ tag.wrapping_shl(56),
+        }
+    }
+}
+
+impl std::ops::AddAssign for Tally {
+    fn add_assign(&mut self, other: Self) {
+        self.rows += other.rows;
+        self.mark ^= other.mark;
+    }
+}
+
+impl ReachCursor {
+    /// What the lock statement's walk read under the tags it locks ([`lock_reach`]): the roots and
+    /// every tag some edge leaves from.
+    #[must_use]
+    pub fn reached(&self) -> Tally {
         self.reached
     }
 
     /// The rows of `rows` (a page of this walk) under the tags the lock counted: a walk whose pages
-    /// add up to [`ReachCursor::reached`] read the rows its lock froze; one that reads another number
-    /// met a row attached below it, or moved away, while the lock ran, and is walked again.
+    /// add up to [`ReachCursor::reached`] read the rows its lock froze; one that reads another
+    /// tally met a row attached below it, or moved away, while the lock ran, and is walked again.
     #[must_use]
-    pub fn counted(&self, rows: &[(i64, i64)]) -> u64 {
-        rows.iter()
-            .filter(|(tag, _)| self.counted.contains(tag))
-            .count() as u64
+    pub fn counted(&self, rows: &[(i64, i64)]) -> Tally {
+        let mut tally = Tally::default();
+        for (tag, id) in rows {
+            if self.counted.contains(tag) {
+                tally += Tally::of(*tag, *id);
+            }
+        }
+        tally
     }
 }
 
@@ -423,7 +457,7 @@ fn locked_tags(q: &Reach) -> BTreeSet<i64> {
 /// The walk's lock (docs/decisions.md 2.2 "Rows attached during a walk", #741): the walk over the
 /// edges into the tags it locks ([`locked_tags`]), materialized, and each of its rows locked `FOR
 /// UPDATE`, the roots in [`Reach::root`] and one locked read per tag; answers how many rows that
-/// walk read and how many it locked. Sent before [`declare_reach`] in its round trip: under `READ
+/// walk read, their mark ([`Tally`]) and how many rows it locked. Sent before [`declare_reach`] in its round trip: under `READ
 /// COMMITTED` the declare takes its snapshot after these locks, so a row another transaction
 /// attached below a locked row before them is in the walk, and one it attaches after them waits
 /// for this transaction (its key check takes `FOR KEY SHARE` on the row it hangs from, which `FOR
@@ -432,7 +466,8 @@ fn locked_tags(q: &Reach) -> BTreeSet<i64> {
 ///
 /// ```text
 /// WITH "zn$w" ("tag", "id") AS MATERIALIZED (<the walk over the locked tags>)
-/// SELECT (SELECT count(*) FROM "zn$w"), (SELECT count(*) FROM (
+/// SELECT (SELECT count(*) FROM "zn$w"),
+///   (SELECT coalesce(bit_xor("id" # ("tag" << 56)), 0) FROM "zn$w"), (SELECT count(*) FROM (
 ///   SELECT 1 FROM (SELECT 1 FROM "order" AS "zn$c" WHERE "zn$c"."tenant_id" = $1::int8
 ///     AND "zn$c"."id" IN (SELECT "id" FROM "zn$w" WHERE "tag" = 0) FOR UPDATE OF "zn$c") AS "zn$l0"
 ///   UNION ALL SELECT 1 FROM (SELECT 1 FROM "line" AS "zn$c" WHERE ... "tag" = 1 ...) AS "zn$l1"
@@ -470,7 +505,11 @@ fn lock(q: &Reach, force_recursive: bool) -> Result<Statement, RenderError> {
     } else {
         walk_into(&mut w, &inner, force_recursive)?;
     }
-    w.push(") SELECT (SELECT count(*) FROM \"zn$w\"), (SELECT count(*) FROM (");
+    w.push(
+        ") SELECT (SELECT count(*) FROM \"zn$w\"), \
+         (SELECT coalesce(bit_xor(\"id\" # (\"tag\" << 56)), 0) FROM \"zn$w\"), \
+         (SELECT count(*) FROM (",
+    );
     locked_read(&mut w, Reach::ROOT, &q.root, "id");
     let mut seen = BTreeSet::new();
     for e in &inner.edges {
@@ -498,14 +537,21 @@ fn locked_read(w: &mut Writer, tag: i64, table: &Ident, pick: &str) {
     w.push(&format!(") FOR UPDATE OF \"zn$c\") AS \"zn$l{tag}\""));
 }
 
-/// The walk's count from the lock statement's one row (`count`, `locked`).
-fn reached(rows: &[Row]) -> Result<u64, DbError> {
+/// The walk's tally from the lock statement's one row (`count`, `mark`, `locked`).
+fn reached(rows: &[Row]) -> Result<Tally, DbError> {
     match rows {
         [row] => match row.as_slice() {
-            [Some(Value::Int(walk)), Some(Value::Int(_))] => u64::try_from(*walk)
-                .map_err(|_| DbError::Decode("a walk's lock counted below zero".to_owned())),
+            [
+                Some(Value::Int(walk)),
+                Some(Value::Int(mark)),
+                Some(Value::Int(_)),
+            ] => Ok(Tally {
+                rows: u64::try_from(*walk)
+                    .map_err(|_| DbError::Decode("a walk's lock counted below zero".to_owned()))?,
+                mark: *mark,
+            }),
             _ => Err(DbError::Decode(
-                "a walk's lock row that is not two counts".to_owned(),
+                "a walk's lock row that is not three numbers".to_owned(),
             )),
         },
         _ => Err(DbError::Decode(

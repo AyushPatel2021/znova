@@ -266,7 +266,7 @@ impl<'a> Effects<'a> {
                 .declare_reach(&reach, page)
                 .await
                 .map_err(LogicFault::db("walking a delete"))?;
-            let mut read = 0_u64;
+            let mut read = zn_sql::render::Tally::default();
             loop {
                 read += cursor.counted(&rows);
                 self.noted(model, &meanings, &rows).await?;

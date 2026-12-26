@@ -218,6 +218,9 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
     let lines = "SELECT 1 FROM (SELECT 1 FROM \"sales_order_line\" AS \"zn$c\" WHERE \
                  \"zn$c\".\"tenant_id\" = $1::int8 AND \"zn$c\".\"id\" IN (SELECT \"id\" FROM \
                  \"zn$w\" WHERE \"tag\" = 1) FOR UPDATE OF \"zn$c\") AS \"zn$l1\"";
+    let counts = "SELECT (SELECT count(*) FROM \"zn$w\"), (SELECT \
+                  coalesce(bit_xor(\"id\" # (\"tag\" << 56)), 0) FROM \"zn$w\"), (SELECT count(*) \
+                  FROM (";
     let walk = "WITH \"zn$t0\" (\"id\") AS (SELECT DISTINCT \"zn$r\".\"id\" FROM \
                 unnest($2::int8[]) AS \"zn$r\" (\"id\")), \"zn$t1\" (\"id\") AS (SELECT \
                 \"zn$c\".\"id\" FROM \"sales_order_line\" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" = \
@@ -226,8 +229,8 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
     assert_eq!(
         s.sql,
         format!(
-            "WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED ({walk}) SELECT (SELECT count(*) \
-             FROM \"zn$w\"), (SELECT count(*) FROM ({roots} UNION ALL {lines}) AS \"zn$l\")"
+            "WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED ({walk}) {counts}{roots} UNION ALL \
+             {lines}) AS \"zn$l\")"
         )
     );
     // The walk's own parameters, the same as its declare's.
@@ -253,8 +256,8 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
         s.sql,
         format!(
             "WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (SELECT DISTINCT 0::int8, \
-             \"zn$r\".\"id\" FROM unnest($2::int8[]) AS \"zn$r\" (\"id\")) SELECT (SELECT \
-             count(*) FROM \"zn$w\"), (SELECT count(*) FROM ({roots}) AS \"zn$l\")"
+             \"zn$r\".\"id\" FROM unnest($2::int8[]) AS \"zn$r\" (\"id\")) {counts}{roots}) AS \
+             \"zn$l\")"
         )
     );
     assert_eq!(s.params, declare_reach(&flat, 0)?.params);
@@ -288,46 +291,91 @@ fn the_lock_takes_the_roots_and_every_tag_with_rows_below_it() -> Result<(), Ren
 
 #[test]
 fn a_cursor_counts_only_the_tags_its_lock_took() {
+    let reached = Tally {
+        rows: 3,
+        mark: 0x0300_0000_0000_006d,
+    };
     let cursor = ReachCursor {
         tenant: TenantId(7),
         n: 0,
-        reached: 3,
+        reached,
         counted: locked_tags(&q()),
     };
-    assert_eq!(cursor.reached(), 3);
-    assert_eq!(
-        cursor.counted(&[(0, 3), (1, 10), (2, 100), (2, 101), (1, 11)]),
-        3
-    );
-    assert_eq!(cursor.counted(&[]), 0);
+    assert_eq!(cursor.reached(), reached);
+    // Tag 2 is not one the lock took (no edge leaves from it): its rows are not counted.
+    let read = cursor.counted(&[(0, 3), (2, 100), (1, 10), (2, 101)]);
+    assert_eq!(read.rows, 2);
+    assert_eq!(read.mark, 0x0100_0000_0000_0009);
+    assert_eq!(cursor.counted(&[]), Tally::default());
 }
 
 #[test]
-fn the_lock_answers_one_row_of_two_counts() {
+fn a_tally_adds_pages_and_tells_a_moved_row_from_an_attached_one() {
+    let mut read = Tally::default();
+    read += Tally::of(0, 1);
+    read += Tally::of(1, 10);
+    assert_eq!(
+        read,
+        Tally {
+            rows: 2,
+            mark: 0x0100_0000_0000_000b
+        }
+    );
+    // Child 10 moved away and child 11 attached: the same count, another mark.
+    let mut other = Tally::of(0, 1);
+    other += Tally::of(1, 11);
+    assert_eq!(other.rows, read.rows);
+    assert_ne!(other, read);
+    // The same id under another tag marks otherwise too.
+    assert_ne!(Tally::of(1, 10), Tally::of(2, 10));
+    // A tag past the top byte wraps as Postgres' shift does, never panics.
+    assert_eq!(Tally::of(257, 0).mark, 1 << 56);
+    // Postgres answers `5::int8 # (128::int8 << 56)` with the same sign bit.
+    assert_eq!(Tally::of(128, 5).mark, i64::MIN ^ 5);
+}
+
+#[test]
+fn the_lock_answers_one_row_of_three_numbers() {
     let row = |cells: Vec<Option<Value>>| -> Row { cells };
     assert_eq!(
-        reached(&[row(vec![Some(Value::Int(6)), Some(Value::Int(5))])]),
-        Ok(6)
+        reached(&[row(vec![
+            Some(Value::Int(6)),
+            Some(Value::Int(-9)),
+            Some(Value::Int(5))
+        ])]),
+        Ok(Tally { rows: 6, mark: -9 })
     );
     for (rows, why) in [
         (vec![], "a walk's lock that is not one row"),
         (
             vec![
-                row(vec![Some(Value::Int(1)), Some(Value::Int(1))]),
-                row(vec![Some(Value::Int(1)), Some(Value::Int(1))]),
+                row(vec![
+                    Some(Value::Int(1)),
+                    Some(Value::Int(0)),
+                    Some(Value::Int(1)),
+                ]),
+                row(vec![
+                    Some(Value::Int(1)),
+                    Some(Value::Int(0)),
+                    Some(Value::Int(1)),
+                ]),
             ],
             "a walk's lock that is not one row",
         ),
         (
-            vec![row(vec![Some(Value::Int(1))])],
-            "a walk's lock row that is not two counts",
+            vec![row(vec![Some(Value::Int(1)), Some(Value::Int(1))])],
+            "a walk's lock row that is not three numbers",
         ),
         (
-            vec![row(vec![None, Some(Value::Int(1))])],
-            "a walk's lock row that is not two counts",
+            vec![row(vec![Some(Value::Int(1)), None, Some(Value::Int(1))])],
+            "a walk's lock row that is not three numbers",
         ),
         (
-            vec![row(vec![Some(Value::Int(-1)), Some(Value::Int(0))])],
+            vec![row(vec![
+                Some(Value::Int(-1)),
+                Some(Value::Int(0)),
+                Some(Value::Int(0)),
+            ])],
             "a walk's lock counted below zero",
         ),
     ] {

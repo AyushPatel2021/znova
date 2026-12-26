@@ -989,4 +989,4 @@ pub use bump::bump;
 mod reach;
 pub use reach::{ReachCursor, close_reach, declare_reach, fetch_reach};
 // Appended: the lock before a delete's walk (#741).
-pub use reach::lock_reach;
+pub use reach::{Tally, lock_reach};
