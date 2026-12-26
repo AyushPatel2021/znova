@@ -12,8 +12,11 @@
 // file with a heap limit (`ZN_BUILD_VIEW_HEAP_MB`) and a deadline per file (`ZN_BUILD_VIEW_MS`): the
 // parent waits for the answer on a shared counter, and a worker that has not answered in time is stopped
 // and the file refused (`why: "time"`). One worker serves every view of a build; a new one starts after a
-// stop or for another heap limit, and the build stops it when it ends (`closeViewParser`). The worker starts
-// with an empty environment, and one that cannot load Vue says so at once, a plain error of ours.
+// stop or for another heap limit, and the build stops it when it ends (`closeViewParser`), waiting for every
+// thread it stopped. The worker starts with an empty environment, and one that cannot load Vue says so at
+// once, a plain error of ours. Its start (Node's boot of the thread, Vue's load and a warm-up parse) has its
+// own deadline, `VIEW_START_MS`, so the deadline per file times the parse alone: a slow start is a plain
+// error of ours, never a refusal of the author's file.
 
 import { createRequire } from "node:module";
 import { performance } from "node:perf_hooks";
@@ -28,7 +31,7 @@ export interface ViewAttribute {
   readonly line: number;
 }
 
-/** A directive: a binding (`:x`, `v-bind`, `.x`), an event (`@x`, `v-on`), `v-if`, `v-html`, a slot (`#x`) ... */
+/** A directive: a binding (`:x`, `v-bind`, `.x`), an event (`@x`, `v-on`), `v-if`, `v-html`, a slot (`#x`), `v-pre` ... */
 export interface ViewDirective {
   /** The name without its prefix: `bind`, `on`, `html`, `if`, `slot`, ... */
   readonly name: string;
@@ -77,7 +80,17 @@ export interface ViewBounds {
 export interface ViewParseCaps {
   readonly ms: number;
   readonly heapMb: number;
+  /** The worker's start deadline (ms), when it has to start; default {@link VIEW_START_MS}. For tests only: the build never sets it. */
+  readonly startMs?: number;
 }
+
+/**
+ * Most time the worker may take to start, in milliseconds: Node's boot of the thread, Vue's load (about
+ * 90 ms) and a warm-up parse, about 0.1 s cold. A constant like `sandbox.ts`'s `WARM_TIMEOUT_MS`: the start
+ * reads no input, so this only bounds a hang of the build itself (decisions 4.2 part 11.1). A start past it
+ * is a plain error, never a refusal of a view.
+ */
+export const VIEW_START_MS = 30_000;
 
 type Why = "syntax" | "nodes" | "depth" | "time";
 
@@ -146,7 +159,7 @@ interface Parser {
 
 let running: Parser | undefined;
 
-/** The running worker for `caps.heapMb`, started (and waited for, within `caps.ms`) when there is none. */
+/** The running worker for `caps.heapMb`, started (and waited for, within `caps.startMs`, default {@link VIEW_START_MS}) when there is none. */
 function parserFor(caps: ViewParseCaps): Parser {
   if (running !== undefined && running.heapMb === caps.heapMb) return running;
   if (running !== undefined) stop(running);
@@ -165,9 +178,11 @@ function parserFor(caps: ViewParseCaps): Parser {
   worker.unref();
   const parser: Parser = { worker, port: port1, signal, heapMb: caps.heapMb, seen: 0 };
   running = parser;
-  if (!answered(parser, caps.ms)) {
+  const startMs = caps.startMs ?? VIEW_START_MS;
+  if (!answered(parser, startMs)) {
     stop(parser);
-    throw new ViewParseError("time", 1, `the view parser did not start within ${caps.ms} ms and ${caps.heapMb} MiB`);
+    // The start reads no view: a slow one is ours, never the file's (decisions 4.2 part 11.1).
+    throw new Error(`the view parser did not start within ${startMs} ms and ${caps.heapMb} MiB`);
   }
   // A worker that could not load the compiler says so before its signal: a failure of ours, never the view's.
   const failed = receiveMessageOnPort(parser.port)?.message as Answer | undefined;
@@ -193,17 +208,28 @@ function answered(parser: Parser, ms: number): boolean {
   }
 }
 
-/** Stops `parser`'s worker (it may be inside the parse: termination interrupts it) and forgets it. */
+/** The terminations in progress of the workers {@link stop} stopped; {@link closeViewParser} waits for them. */
+const ending = new Set<Promise<void>>();
+
+/** Stops `parser`'s worker (it may be inside the parse: termination interrupts it), forgets it, and keeps its termination until the thread ends. */
 function stop(parser: Parser): void {
   if (running === parser) running = undefined;
   parser.port.close();
-  parser.worker.terminate().then(
-    () => undefined,
-    () => undefined,
+  const end: Promise<void> = parser.worker.terminate().then(
+    () => {
+      ending.delete(end);
+    },
+    () => {
+      ending.delete(end);
+    },
   );
+  ending.add(end);
 }
 
-/** The worker's side: load the compiler, say ready (or why it could not load), then answer each request in turn. */
+/** A view the worker parses before it says ready, so the first file's deadline times its parse alone, not V8's first run of the parser. */
+const WARM_UP = '<template>\n  <list-view model="a:b" label="x"><b :c="d" @e="f">{{ g }}</b></list-view>\n</template>\n';
+
+/** The worker's side: load the compiler and warm it up, say ready (or why it could not), then answer each request in turn. */
 function serve(signal: Int32Array, port: MessagePort): void {
   const raise = (): void => {
     Atomics.add(signal, 0, 1);
@@ -212,6 +238,7 @@ function serve(signal: Int32Array, port: MessagePort): void {
   let vue: typeof Vue;
   try {
     vue = compiler();
+    walk(vue, WARM_UP, { nodes: 16, depth: 4 });
   } catch (error) {
     port.postMessage({ ok: false, why: undefined, line: 1, message: error instanceof Error ? error.message : String(error) } satisfies Answer);
     raise();
@@ -263,6 +290,8 @@ function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewN
             directives.push({ name: p.name, raw: p.rawName ?? p.name, argument: p.arg === undefined ? undefined : (arg?.content ?? ""), dynamic: p.arg !== undefined && arg?.isStatic !== true, line: p.loc.start.line });
           }
         }
+        const pre = vPre(text, n);
+        if (pre !== undefined) directives.push(pre);
         // Only a template block's tree is read; another block's text is not a tree.
         const walk = depth > 0 || n.tag === "template";
         const children = walk ? n.children.map((c) => node(c, depth + 1)) : [];
@@ -280,20 +309,59 @@ function walk(vue: typeof Vue, text: string, bounds: ViewBounds): readonly ViewN
   return root.children.map((c) => node(c, 0));
 }
 
+/** The white space of Vue's tokenizer, which separates a start tag's name and attributes, and `/`, which it skips there. */
+const TAG_GAP = new Set(["\t", "\n", "\f", "\r", " ", "/"]);
+/** `v-pre` as Vue's tokenizer reads it: the name `pre`, with any modifiers or argument. */
+const V_PRE = /^v-pre(?:[.:].*)?$/;
+
+/**
+ * The `v-pre` of `element`'s start tag in `text`, as a directive named `pre`, or undefined. Vue's parser
+ * keeps every attribute of a start tag in `props` but `v-pre`, which it drops once it has switched to raw
+ * reading (compiler-core's `onattribend`), so it is found where Vue placed nothing: between the tag's name,
+ * its props' spans and the tag's `>`, which hold only white space and `/` otherwise. This reads no
+ * attribute itself, only the gaps between Vue's own spans; anything else found there is refused as syntax.
+ */
+function vPre(text: string, element: Vue.ElementNode): ViewDirective | undefined {
+  const start = element.loc.start.offset;
+  let at = start + 1;
+  // The tag's name ends at white space, `/` or `>`, as Vue's tokenizer ends it.
+  while (at < text.length && !TAG_GAP.has(text.charAt(at)) && text.charAt(at) !== ">") at += 1;
+  const found = (from: number): ViewDirective => {
+    let to = from;
+    while (to < text.length && !TAG_GAP.has(text.charAt(to)) && text.charAt(to) !== ">" && text.charAt(to) !== "=") to += 1;
+    const raw = text.slice(from, to);
+    let line = element.loc.start.line;
+    for (let i = text.indexOf("\n", start); i !== -1 && i < from; i = text.indexOf("\n", i + 1)) line += 1;
+    if (!V_PRE.test(raw)) throw new ViewParseError("syntax", line, `the start tag <${element.tag}> holds ${JSON.stringify(raw)}, which the view reader cannot place`);
+    return { name: "pre", raw, argument: undefined, dynamic: false, line };
+  };
+  for (const p of element.props) {
+    for (; at < p.loc.start.offset; at += 1) if (!TAG_GAP.has(text.charAt(at))) return found(at);
+    at = Math.max(at, p.loc.end.offset);
+  }
+  for (; at < text.length && text.charAt(at) !== ">"; at += 1) if (!TAG_GAP.has(text.charAt(at))) return found(at);
+  return undefined;
+}
+
 const data = workerData as { readonly role?: unknown; readonly signal?: unknown; readonly port?: unknown } | null | undefined;
 if (!isMainThread && data?.role === ROLE && data.signal instanceof Int32Array && data.port instanceof MessagePort) serve(data.signal, data.port);
 
 // ── closing | decisions 4.2 part 11.1 ──
 
 /**
- * Stops the idle worker, if one runs, and waits for its thread to end, so an in-process caller keeps no
- * thread after a build (`buildMany` calls it when the build ends). True when a worker was stopped.
+ * Stops the idle worker, if one runs, and waits for its thread and every thread stopped before (after a
+ * file out of time) to end, so an in-process caller keeps no thread after a build (`buildMany` calls it
+ * when the build ends). True when an idle worker was stopped.
  */
 export async function closeViewParser(): Promise<boolean> {
   const parser = running;
-  if (parser === undefined) return false;
-  running = undefined;
-  parser.port.close();
-  await parser.worker.terminate();
-  return true;
+  if (parser !== undefined) stop(parser);
+  // Promise.all takes the set's promises at once; each leaves the set only once it has settled.
+  await Promise.all(ending);
+  return parser !== undefined;
+}
+
+/** How many stopped workers' threads have not ended yet: what {@link closeViewParser} still waits for. */
+export function viewParsersEnding(): number {
+  return ending.size;
 }

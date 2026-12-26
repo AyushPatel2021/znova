@@ -546,7 +546,8 @@ znova/
                                   grammar, `withViews`; parsed by Vue's template parser in view-parse.ts,
                                   the only importer of Vue, in the build's parent only, inside a worker
                                   thread of its own with a deadline and a heap limit
-                                  (`ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`); the contract
+                                  (`ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`; its start
+                                  under its own `VIEW_START_MS`); the contract
                                   limits it shares with zn-engine's `manifest/view.rs` in
                                   view-limits.ts; decisions 4.2 part 11), and
                                   mailboxes (mailbox.ts), the typed registry (`zn-types`, registry.ts);
@@ -557,7 +558,7 @@ znova/
                                   `@znova/sdk/api` (the record API's request and answer envelopes for
                                   clients, types only: api.ts; decisions 3 "No data caps")
     client/                     ○ @znova/client: shell, renderers, record store, registries, tokens
-    vite-plugin/                ○ compiles the merged .vue templates (patches applied by zn-build) with Vue
+    vite-plugin/                ○ compiles the merged .vue templates (patches applied by zn-engine, decisions 4.4) with Vue
     ui-driver/                  ○ `zn ui`: our own Chrome DevTools driver for screenshots and UI checks
 
   modules/                      ● first-party modules (anatomy in section 3, catalogue in section 5): base;
@@ -1823,6 +1824,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   hash's `packageFolder(root, "@vue/compiler-dom")`, a test fixture) is not an import. A known limit: a name built at
   run time (`"v" + "ue"`) is not seen, since the gate reads text; review catches it. An entry whose file no longer
   imports Vue, or without a reason, fails; the client and the Vite plugin add theirs when they land.
+- Dated dependency exceptions (`check_dependency_exceptions`, decisions 10, #731), reading the index: in every
+  table of `DEPENDENCIES.md` with a Verdict column, a row whose verdict starts with `exception` names its last day
+  as exactly one "at most YYYY-MM-DD" in that cell, and fails from the next day (UTC), until the pin moves or the
+  row is re-decided with a new date; under 14 days before (`EXCEPTION_WARN_DAYS`) it prints a warning, never a
+  failure. A verdict with no such date or two, a date that is not a day, a register with no Verdict table, or an
+  unreadable file fails; dates in other cells are not read.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push

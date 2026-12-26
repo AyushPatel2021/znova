@@ -14,7 +14,7 @@
 // `writes` and applied through the write path. They cannot send mail: `acknowledge` is sent by the
 // framework, at most once a day per sender and never to an automatic message.
 
-import { CODES, DefinitionError, FUNCTION_NAME, MODEL_ID, SNAKE } from "./errors.ts";
+import { BLANK, CODES, DefinitionError, FUNCTION_NAME, MODEL_ID, SNAKE } from "./errors.ts";
 import { requireMailId, roleId } from "./mail.ts";
 import type { MailAccept, MailboxJson } from "./manifest.ts";
 import { plainCopy, sealed } from "./snapshot.ts";
@@ -94,7 +94,7 @@ export function mailbox(id: string, input: MailboxDef): Mailbox {
   const module = id.slice(0, id.indexOf(":"));
   for (const key of Object.keys(def)) if (!KEYS.has(key)) bad(what, `unknown option ${JSON.stringify(key)}`, `use only ${[...KEYS].join(", ")}`);
   for (const key of ["label", "help"] as const) {
-    if (typeof def[key] !== "string" || def[key].trim() === "") bad(what, `${key} must be a non-empty string`);
+    if (typeof def[key] !== "string" || BLANK.test(def[key])) bad(what, `${key} must be a non-empty string`);
   }
   if (typeof def.model !== "string" || !MODEL_ID.test(def.model)) bad(what, `model ${JSON.stringify(def.model)} is not a model id`, 'write it as "<module>:<entity>"');
   const role = roleId(module, def.role, `${what}: role`, CODES.mailbox);

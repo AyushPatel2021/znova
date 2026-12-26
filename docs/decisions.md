@@ -20,6 +20,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
   - 4.2 View kinds: board (not kanban), only the kinds a model defines, one grouping in the search bar for every kind, a page per board column, board lanes on a second term, a calendar coloured by the grouping, pivot headers that expand with several measures, a self-hosted map later, list column widths and card rows or table per device, the read each kind needs, and each kind's own state and the screen's last pick in the user's layout, and the VK1 build contract (views' root declarations in the manifest, the view types registry, what a model offers, `ZN-E517`-`ZN-E519`).
   - 4.3 Client paths: `/<app>/<screen>[/<id>|/new]`, the entry page for every extensionless `GET` outside the server's roots (the same bytes for every path, no record read), path segments declared by apps and screens in `apps.ts` (grammar, defaults, unique, former segments, kept across a model rename), the kind a screen path opens (the user's last, else the screen's first), the screen a reference opens under (the current app, else the model's home), the id segment (a positive safe integer), the build plan.
+  - 4.4 The views pipeline: each view's template tree in the manifest (`template`, nodes with lines), module patches (`view_patches`: add, swap, remove, set, move, wrap) merged by zn-engine in module order with stand-ins, slots and each module's perspective, conflicts refused whatever the order, ids, the element and URL policy shared by the build and `zn check`, the components registry, the bounds, `ZN-E530`-`ZN-E539`, the build plan; the client compile left to the frontend phase.
 - 5. Migrations and upgrades: planner, indexes for declared paths, install executor, shipped data, holds, recompute pages, concurrent steps, the RO2 upgrade gate.
 - 6. AI: development tooling and the AI runtime rules (acts as the calling user, proposals).
 - 7. Security: the baseline and the enforced choices.
@@ -76,7 +77,7 @@ First applications that prove the framework: Contacts + CRM, Sales + Invoicing, 
 | Core | Rust 1.100 (pinned in `rust-toolchain.toml`), axum, tokio-postgres with pipelining |
 | Module authoring | TypeScript `defineModule`, one file per model (`model()` / `extend()` sections; `defineModel` + `logic/` still build, for modules not moved yet), views as `.vue` files, compiled to `manifest.json` |
 | Module logic | TypeScript run by QuickJS-ng (rquickjs) behind a bridge trait we own; see section 2.1 |
-| Client | Vue 3.6 Vapor + TypeScript + Vite 8; views and components are `.vue` single files (large scripts and styles in sibling `.ts`/`.css`), zn-build applies module patches to each view's template tree (per module set), and our Vite plugin compiles the merged tree with Vue |
+| Client | Vue 3.6 Vapor + TypeScript + Vite 8; views and components are `.vue` single files (large scripts and styles in sibling `.ts`/`.css`), zn-engine applies module patches to each view's template tree over the module set (4.4: one applier for `zn check`, the install, the start and the client; changed from zn-build 2026-12-26), and our Vite plugin compiles the merged tree with Vue |
 | System of record | PostgreSQL 18 (19 from 19.2) with pgvector, pg_textsearch, pg_trgm |
 | Pooling | PgBouncer; PgDog or Citus when sharding |
 | Cache | In-process cache for metadata and access rules, and for hot records. Decided (owner, 2026-12-05, Q4): Valkey **not used**; tenant-affine routing at the edge keeps per-tenant caches and limits hot on one or two instances instead (section 12 "Load balancer") |
@@ -1065,7 +1066,17 @@ only wake a worker sooner.
   starts over, when the tenant is listed with more due jobs than the fewest seen since its barren visit
   (a job enqueued for it or come due since, from any process: the listing's count is the one signal
   every worker shares, and no wake names a tenant; the fewest, so jobs another worker leased meanwhile
-  never hide a later enqueue, review of #726), and when a visit finds work. A tenant listed at the
+  never hide a later enqueue, review of #726), when it is listed under another admission than its
+  barren visit's (#732: released, reactivated, or every tenant once a stale admission view is read again,
+  when jobs it could not run may run; a barren visit under another admission starts the back-off over
+  too), and when a visit finds work. A listing whose two job halves both walk past the tenant without
+  listing it with a due job (no ready job due, no lease expired: the count is their sum) lowers the
+  fewest to 0 (#732), so a job enqueued after its due jobs all left the set (leased by another worker,
+  say) still reads as more; the skips are kept in tenant order and a listing reads only those inside the
+  narrower of the two halves' walked ranges (a tenant must be in both; at most two ranges), sending
+  nothing, so a ready half that found no row or went round to its marker does not walk the whole map
+  on the rounds a job's end starts; only a listing whose two halves both walked every id (each found
+  fewer tenants than its page, or none) reads every skip (review of #740). A tenant listed at the
   listing's count cap (`zn_sql::across::READY_CAP`, 1,000 due jobs) is skipped one poll each time and
   never backed off: its count cannot rise, so a job enqueued for it would otherwise wait out the whole
   skip. Clearing such skips on an enqueue wake was weighed (review of #726) and not taken: no
@@ -1073,7 +1084,8 @@ only wake a worker sooner.
   correctness path), so it would not reach a real enqueue, while the one-poll skip bounds every such
   wait at a poll; the cost is the old one visit per poll for a tenant holding 1,000 or more due jobs of
   kinds no worker here runs. A job enqueued for a backed-off tenant waits at most the skip only when
-  another job of the tenant left the due set in the same listing interval. The burial past the grace
+  as many of its due jobs left the set before the walk next reached it (between two listings that
+  walked past it), so the count it is listed with never rose above the fewest. The burial past the grace
   waits at most one skip too. A skip that ended is kept for one `ZN_JOBS_BARREN_MAX_MS` more, so the
   doubling survives a due listing that reaches the tenant late (round robin over many such tenants),
   then dropped by a walk that runs at most once a poll (never on each round a job's end starts): the
@@ -1085,8 +1097,12 @@ only wake a worker sooner.
   after the first visit send no statement; a due schedule is still ticked; a visit that finds work
   clears the skip; a tenant short of an effect slot is never skipped, so its next effect job is leased
   on the round its first one's end starts; a listing with one due job more visits it at once and the job
-  runs; the doubling, the setting's limits, the start over, the fewest count kept, no back-off at the
-  count cap and the walk once a poll in `serve/tests.rs`), `tests/logs.rs` (the line names the kinds). *Prepared lease*
+  runs; with the real listing, a job enqueued for a backed-off tenant runs at once, also after its due
+  jobs all left the set, and with a page of one the walk round to its marker empties a tenant it
+  passed; the doubling, the setting's limits, the start over, the fewest count kept, no
+  back-off at the count cap, the walk once a poll, another admission and the ranges a listing walked
+  in `serve/tests.rs`), `tests/admission.rs` (backed off while held, released, the job runs within a
+  poll), `tests/logs.rs` (the line names the kinds). *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
   of execution. Each writer connection now prepares it once and runs it on one generic plan. Measured
@@ -4938,7 +4954,14 @@ measured unless marked as a guess.
     (`tab:lines`) and paths (`tab:lines > group:main > field:discount`); a positional step (`group@2`) is
     allowed like `name@n`, with the same zn check warning to name it. Patches compile to a JSON patch
     list (also accepted directly, for generators and AI) and apply to the template tree before Vue
-    compiles it, in dependency order; a missing or ambiguous target fails the build with file:line.
+    compiles it, in dependency order; a missing or ambiguous target fails `zn check` with file:line. Changed
+    2026-12-26 (4.4): zn-engine applies patches, not zn-build, because the merged tree is checked by `zn check`, by
+    the install and at every start and compiled by the client, and a second applier would be a differential (what
+    is checked is not what runs), while zn-build sees one module, never the installed set. Targets are exact (4.4
+    part 4): every addressable element has one id, fixed when its own file is read and unique in the merged tree; a
+    `kind:` step asserts the tag; a path asserts ancestry, judged in the patching module's perspective, never a
+    search. Reason: ids never renumber when another module inserts, and a target's meaning does not depend on which
+    other modules are installed.
   - zn-build parses each `.vue` file (Vue's SFC compiler, recorded in DEPENDENCIES.md when added) and
     writes the template tree into the manifest; zn check (Rust) checks it there: fields exist and are visible to the module,
     widgets fit the field kind, actions and patch targets exist. The fields a view needs come from the
@@ -6687,7 +6710,7 @@ by part 10. Nothing here is built.
   views pipeline's). Nothing else: a nested folder, another file, a sibling without its `.vue`, a link, or `views`
   not being a folder is `ZN-E519`, checked on the real folder (the precedent of `ZN-M038` for `models/`). A name
   equal to a generated view's name (11.4) may run to 70 bytes, a 63-byte entity and `_search`, so the owner can
-  always write that view. At most `MAX_VIEWS` (512) views in one module. Reason: every view of the module set is
+  always write that view. At most `MAX_VIEWS` (512) views in one module (views only: since 4.4 part 2, 2026-12-26, a patch file counts against `MAX_VIEW_PATCHES` instead, and `view-files.ts` stops counting it as a view, because patches are bounded per module and per view on their own, apart from views). Reason: every view of the module set is
   held in the registry's memory and walked by `offered` and the screen index at each load, so the count stays
   bounded and linear; 512 is four views for each of 128 models, above any module planned, and a module that needs
   more splits in two, as 4.3 part 4 asks of apps.
@@ -6709,7 +6732,9 @@ by part 10. Nothing here is built.
   so the resolved closure is ten, and a test keeps it equal to the register's rows. The only API used is `parse` and
   `NodeTypes`, both stable since 3.4; the exception covers the three `@vue/` packages at rc.20 and ends on 2027-03-31
   or at the release of 3.6.0, whichever comes first (then 3.6.0, or the newest 3.5 if 3.6.0 is not out; decisions
-  10, "Vue 3.6"). It is called as `parse(text, {parseMode: "sfc", comments: false,
+  10, "Vue 3.6"); as built (#731), `tools/check_repo.py` reads the "at most YYYY-MM-DD" of every exception row of
+  `DEPENDENCIES.md` and fails from the day after it, so the date cannot pass unseen; it warns under 14 days before,
+  and `docs/status.md` "Routines" carries the date. It is called as `parse(text, {parseMode: "sfc", comments: false,
   prefixIdentifiers: false})`, only from `packages/sdk/src/view-parse.ts`, which exports our own types and no Vue
   type (decisions 10's wrapper rule, for TypeScript); a `check_repo.py` gate refuses, in any other file, an import
   of `@vue/` and of `vue` or `vue/` (the `vue` package re-exports the compilers), with an allowlist entry and its
@@ -6721,7 +6746,15 @@ by part 10. Nothing here is built.
   memory; rule 18 asks a timeout of every such boundary. The parent waits on a shared counter, so the build stays
   synchronous; one worker serves the build, and a new one starts after a stop. As built, the worker starts with an
   empty environment (rule 11), the build stops it when it ends (`closeViewParser`), so an in-process caller keeps no
-  thread, and a worker that cannot load Vue says so at once, a plain internal error, never a refusal of the view. A
+  thread, and a worker that cannot load Vue says so at once, a plain internal error, never a refusal of the view. As
+  built (#731), the worker's start (Node's boot of the thread, Vue's load and a warm-up parse, about 0.1 s cold) has
+  its own deadline, `VIEW_START_MS` (30 s), so `ZN_BUILD_VIEW_MS` times the parse alone, also for the first file and
+  after a stop: a cold start at the lowest `ZN_BUILD_VIEW_MS` (100 ms) parses, a test proves it, and a start past its
+  deadline is a plain internal error, never `ZN-E519` on the author's file. Reason for a constant over a setting: the
+  start reads no input, so the deadline bounds only a hang of the build itself, as `sandbox.ts`'s `WARM_TIMEOUT_MS`
+  and `PROBE_TIMEOUT_MS` do; nothing an operator tunes changes its cost, and 30 s is 300 times the cold start. The
+  build's end (`closeViewParser`) also waits for every worker stopped earlier (a file out of time, another heap) to
+  end, so no thread outlives the build. A
   worker past its heap ends without an answer, so the deadline bounds that case too: a test refuses a file whose tree
   needs more than 48 MiB under a 20 MiB heap, the same file parsing under the default. The build cache's tool hash
   adds the `package.json` hash and real path of every package of the parser's resolved closure (the ten above),
@@ -6762,7 +6795,15 @@ by part 10. Nothing here is built.
   `^` and `.` to its `on` and innerHTML patterns, refuses a `^` attribute and `v-pre` in `modules/` and `spec/`,
   takes a line form whose `=` is on the next line, and reads a `<template>` block that is indented. As built
   (hardening of the refused attribute forms): the build and the guard also refuse a plain `innerHTML` or `outerHTML`
-  attribute (any case, with `-`) and an `outerHTML` binding.
+  attribute (any case, with `-`) and an `outerHTML` binding. As built (#731): the build refuses `v-pre` too, so it and
+  the guard agree on module views. Vue's parser drops `v-pre` from the element's attributes once it reads the element
+  raw, so the walk finds it where Vue placed nothing, in the gaps of the start tag between its name, its attributes'
+  spans and its `>`, which hold only white space and `/` otherwise; anything else there is refused as syntax. It
+  reads no attribute itself, so it cannot disagree with Vue on where one ends. A view root's `label` is blank when it
+  holds only Unicode White_Space, the set of Rust's `char::is_whitespace` that `zn check` trims (JavaScript's `trim()`
+  strips U+FEFF and keeps U+0085), so both sides call the same label blank (`ZN-E119`); the SDK's other blank checks
+  (`requireText`: labels and help of fields, actions, roles and schedules; the label, help and subject of mails,
+  mailboxes and reports) use the same set, `errors.ts` `BLANK`.
 
 **11.2 The root.**
 
@@ -7064,9 +7105,11 @@ half writes the `ZN-E517`-`ZN-E519` rows and the Rust half's `contract.rs` run c
   The release's state document holds the manifests in the one write it makes today, larger by a few hundred bytes
   per view. `roundtrips.rs` is unchanged.
 - Rule 18: every bound here is a fixed structural limit of a declaration an author writes, with its reason (4.3
-  part 4's precedent), never a cap on data, and each gets a test on both sides of its edge. The parse runs in the
-  build's parent on input bounded by `MAX_VIEW_BYTES`, the folder by `ZN_BUILD_COPY_BYTES`; the registry's work is
-  linear in the views.
+  part 4's precedent), never a cap on data, and each gets a test on both sides of its edge. The parse runs in a
+  worker thread of the build's parent on a file bounded by `MAX_VIEW_BYTES`, under a deadline per file,
+  `ZN_BUILD_VIEW_MS`, and a heap limit, `ZN_BUILD_VIEW_HEAP_MB` (operator settings, 11.1), the worker's start under
+  its own `VIEW_START_MS`; the folder is bounded by `ZN_BUILD_COPY_BYTES`; the registry's work is linear in the
+  views.
 - Rule 19: no new endpoint, job, command, tool or AI path. A view grants nothing: every read it leads to goes
   through the one access path as the caller, and the read checks its default grouping again (field read rights,
   `ZN-H421`). A view cannot name a secret or sensitive field in its grouping or its window.
@@ -7354,6 +7397,407 @@ instance serves the same bytes, and nothing changes placement); message queue, p
 WebSockets (nothing asynchronous); circuit breaker (no outbound call); search index, object storage, Bloom filter,
 NoSQL, CAP, replication and leader election (the client's files are build output in memory or the binary, not the
 filestore; nothing else here needs them).
+
+### 4.4 The views pipeline: design (2026-12-26, lead under autopilot, #710; built in its own pull requests)
+
+What #710 builds after VK1 (4.2 part 11): each view's template tree in the manifest, its checks in `zn check`, module
+patches applied over the module set, and what the client compile will read. It builds on 4 "Views are Vue single
+files on our components" (ids, targets, the six operations, patches in dependency order before Vue compiles, the
+tree checks, `v-if` UI only, safety as the signed-in user under a CSP), 4 "Visibility", 4 "Registries", 4.1 parts 2
+and 3, 4.2 part 11 (the parse, the root, `ZN-E517`-`ZN-E519`, 11.3's rule for new keys), 7.16 (the `client` need),
+7.24 part 3 and its "As built" (patches by name, merged-tree bounds, the static link check) and 8 "Client delivery", and changes
+five recorded texts, each in its own section with its reason: section 2's stack row and 4 "Views" (zn-engine applies
+patches, not zn-build), 4 "Views" (targets made exact), 7.16 parts 5 and 6 (view templates need `client`), 7.24
+part 3 and its "As built" (the views' conflict rule, the link check's app mode) and 4.2 part 11.1 (`MAX_VIEWS` counts views
+only). The client compile itself, JSON patch files and the script and style join are the frontend phase's (part 11),
+7.16's `needs` key and its derive are SM0's (#407, open), which also declares `needs.client` in the examples and the
+upgrade fixture, and the open item "Compiled client per module set" stays open. Nothing here is built.
+
+**1. The manifest: `template` and `view_patches`.**
+
+- Each `views` entry gains an optional `template`: the root's children as a list of nodes, absent when the root has
+  none (a view without children shows its kind's generated content, as a generated view does). A new top-level
+  optional key `view_patches`, after `views` and before `logic`, sorted by id, absent when empty, so a module without
+  them writes a byte-identical manifest.
+- A node is exactly one of:
+
+  ```json
+  {"tag": "group", "line": 3, "attributes": {"id": "main"}, "children": [ ... ]}
+  {"tag": "field", "line": 4, "attributes": {"name": "quoted_on", "widget": "date"},
+   "directives": [{"name": "if", "expression": "record.state != 'draft'", "line": 4}]}
+  {"text": "Total", "line": 7}
+  {"interpolation": "record.total", "line": 7}
+  ```
+
+  - `tag` as written (lowercase HTML, kebab-case components; part 5 refuses anything else).
+  - `attributes`: static attributes, an object (sorted, so one form per manifest), a bare attribute written as `""`
+    (HTML and Vue's boolean props read both the same). Absent when empty.
+  - `directives`: in written order, each `{name, argument?, modifiers?, expression?, line}` with the parts Vue's
+    parser decided (`:x` is `{name: "bind", argument: "x"}`, `@x` is `on`, `#x` is `slot`). A same-name shorthand
+    (`:label` with no value) is written with the expression Vue compiles for it, the camelized argument, so no
+    binding in the tree lacks its expression. Rust never reads directive syntax itself, so there is one reader of it
+    (Vue's). Dynamic arguments are refused (part 5), so there is no `dynamic` key. Absent when empty.
+  - `text` and `interpolation`: the text exactly as Vue's template compile sees it (entities decoded, white space
+    condensed as the compiler does by default; a blank text Vue drops is not written). A test proves a file's tree
+    equals the tree of its template block compiled alone.
+  - `line` on every node and directive, so `locate.rs` maps a finding to its file line from the node itself, never by
+    scanning text.
+  - Unknown keys are refused, as everywhere in the manifest.
+- A patch entry: `{"id": "delivery:order_form_delivery", "view": "sales:order_form", "line": 2, "ops": [...]}`, each
+  op one of:
+
+  ```json
+  {"op": "add", "target": "customer", "place": "below", "content": [nodes], "line": 3}
+  {"op": "add", "target": "main", "place": "index", "index": 1, "content": [nodes], "line": 4}
+  {"op": "swap", "target": "quoted_on", "content": [nodes], "line": 5}
+  {"op": "remove", "target": "quoted_on", "line": 6}
+  {"op": "set", "target": "quoted_on", "attributes": {"readonly": ""}, "directives": [...], "unset": ["widget"], "line": 7}
+  {"op": "move", "target": "customer", "to": "details", "place": "start", "line": 8}
+  {"op": "wrap", "target": "lines", "with": {node with no children}, "line": 9}
+  ```
+
+  `place` is `above`, `below`, `start`, `end` or `index` (4 "Views"); `index` (0-based, counted as part 6 says) only
+  with `index`.
+- Rust: `crates/zn-engine/src/manifest/view/template.rs` (`Node`, `Element`, `Directive`) and `manifest/view/patch.rs`
+  (`ViewPatch`, `Op`, `Place`), `View.template` and `Manifest.view_patches`, the new constants beside VK1's in
+  `manifest/view.rs`. TypeScript: `manifest.ts` mirrors them (`ViewNodeJson`, `ViewPatchJson`) and `view-limits.ts`
+  copies the constants (its comparing test extended). `spec/manifest.schema.json` describes both; `contract.rs` keeps
+  the schema's keys equal to the types'. `MANIFEST_FORMAT` stays 1.
+- JSON nesting: a tree level is two JSON levels, so the deepest allowed view nests about 70 levels with the
+  manifest's own and a patch's content a few more, both below serde_json's recursion stop of 128, which stays on. A
+  test parses the deepest allowed view and patch and records the margin.
+- **The reader lands one release before any writer (11.3).** PR 1 teaches the reader both keys and lands alone;
+  zn-build writes them from PR 3; modules on the module path (`modules/`, the upgrade fixture's `/2`, its version
+  raised) use them from a later pull request, and once releases are cut, a later release. The gate's check 3 already
+  fails a writer whose release before has no reader. A view that gains a `template` changes its module's manifest,
+  so the module raises its version (section 5); `zn plan` has no step.
+- A disabled patch file is `views/<name>.vue` in `module.disabled`, as a disabled view: `ZN-M041` and `ZN-E185`
+  accept it, and `ZN-E185` refuses a manifest still holding its id.
+
+**2. Bounds** (rule 18). Named constants of the contract in `manifest/view.rs`, copied in `view-limits.ts`: structural
+limits of a declaration an author writes, never a cap on data (4.3 part 4's and VK1's precedent; the parse's time and
+memory stay `ZN_BUILD_VIEW_MS` and `ZN_BUILD_VIEW_HEAP_MB`). Refused with a code, never truncated; each tested on both
+sides of its edge, by the build and by the check.
+
+- Counting, the same on both sides and the same as VK1's walk: inside a `<template>` block the root element is node 1
+  at depth 1; every element, text and interpolation below it is one node, one level deeper than its parent;
+  attributes and directives are not nodes. A view's `template` starts at depth 2. A patch file counts the same way
+  (`<patch>` node 1 at depth 1, op elements at depth 2, their content from depth 3). A merged tree counts the view's
+  root, every live node and one per stand-in and slot (part 6). Rust adds the root when it counts a manifest's
+  nodes, so a file the build accepts at the edge passes the check at the same edge (a vector at 10,000 and 10,001).
+
+| Constant | Value | Bounds | Code | Reason |
+|---|---|---|---|---|
+| `MAX_VIEW_NODES`, `MAX_VIEW_DEPTH` | 10,000, 32 (VK1) | one view file's tree; one patch file's tree with its ops and content | `ZN-E519` (view), `ZN-E535` (patch) | as VK1 |
+| `MAX_VIEW_ATTR_BYTES` | 4,096 | one attribute value or directive expression, in bytes | `ZN-E519` / `ZN-E535` | a longer expression belongs in the view's script |
+| `MAX_VIEW_ATTRS` | 64 | attributes and directives of one element, a `set` op included | `ZN-E519` / `ZN-E535` | above any component's props |
+| `MAX_VIEW_ID_BYTES` | 63 | an explicit id, `[a-z][a-z0-9_]*` | `ZN-E533` | the name grammar of 4 "Names"; no `@`, `:` or `>`, which targets use |
+| `MAX_TARGET_STEPS` | 8 | steps of one target path | `ZN-E535` | deeper than any nesting a target needs to assert |
+| `MAX_VIEW_PATCHES` | 512 | patch files of one module, counted apart from `MAX_VIEWS` | `ZN-E535` | the reason of `MAX_VIEWS`: walked at every load |
+| `MAX_PATCH_OPS` | 256 | ops of one patch file | `ZN-E535` | bounds the merge's work per module and view |
+| one patch per module and view | 1 | a module's patch files naming one view | `ZN-E535` | one file holds every op, so no order to decide inside a module |
+| `MAX_MERGED_VIEW_NODES`, `MAX_MERGED_VIEW_DEPTH` | 50,000, 64 (`zn_template::limits::MAX_MERGED_*`) | a view with every patch of the set applied | `ZN-E538` | patches stack (7.24 part 3) |
+
+The merge is linear: one arena per view, ids in a hash map, each op one look-up plus the size of what it adds,
+removes or walks (a removal walks its subtree once; a perspective look-up walks a move log and the ancestors, at most
+the merged depth).
+
+**3. Which side runs each check, and how both stay in step.** The build sees one module's files; `zn check` sees the
+installation. The manifest is untrusted, so `zn check` runs again everything the build runs that reaches it (11.5).
+
+| Check | TS build (`zn-build`) | Rust (`zn check`, install, start) |
+|---|---|---|
+| parse, blocks, root (VK1) | yes, Vue's parser | the shape by serde |
+| per-file bounds, rule 3 forms | yes | yes |
+| element policy, name grammars, one form per key (part 5) | yes | yes |
+| static URLs (part 5) | yes (its copy, kept by the vectors) | yes (`zn_template::url`, app mode) |
+| explicit id grammar, duplicate explicit ids in one file | yes | yes |
+| patch file shape, op attributes, target grammar, place and index literals, counts | yes | yes |
+| components exist and their attributes | no (needs the registry) | yes (`ZN-E531`) |
+| automatic ids, an explicit id equal to a naming attribute | no | yes |
+| fields, widgets, actions, roles against the module that wrote them (part 7) | no | yes (`ZN-E532`) |
+| the merge: targets, conflicts, merged bounds, merged-tree rules (part 6) | no | yes (`ZN-E536`-`ZN-E538`) |
+
+- **One policy file**: `packages/sdk/src/view-policy.json` holds the HTML elements allowed and the attributes each
+  takes, the global attributes and their name grammars, the URL attributes, the directives allowed with their
+  modifiers, and the `set` keys refused. TypeScript imports it; Rust reads the same file with `include_str!` into a
+  typed table (a test refuses an unknown key in it). Under the SDK's `src/` it is in `stamp.ts`'s SDK hash, so a
+  change rebuilds every module, and it ships with the SDK. Neither side holds a copy of a list.
+- **Shared vectors**: `spec/vectors/views.json`, cases of a tree, a patch or a module set with the code and pointer
+  expected, or `ok`. The SDK runs the cases a build can judge, zn-engine runs every case; a case only `zn check`
+  judges says so (`"side": "check"`, among them an explicit id equal to another element's naming attribute), so none
+  is skipped silently. `spec/vectors/url.json` holds the URL cases of both modes, run by `zn_template::url`, the
+  SDK's copy and later the client's run-time `safeUrl`.
+- **The constants**, compared by the `view-limits.ts` test.
+
+**4. Ids.**
+
+- Every element of a view file gets one id when its file is read: its explicit `id`; else, for a component whose
+  registry entry names one, that value (`field` by `name`; `part` by its view's name after the module, so `<part
+  view="mail:timeline">` is `timeline`), a value shared in the file giving each `<value>@<n>` in document order (4
+  "Views"); else `<tag>@<n>`, its rank among the file's elements of that tag with no id of the first two kinds.
+  Computed in zn-engine only (`views/ids.rs`).
+- An element a patch adds gets its explicit `id` or its naming attribute, never a positional id; one with neither is
+  not addressable (`ZN-E534` names it). Reason: a positional id from a patch would collide with the base's numbering
+  and depend on the order.
+- Ids are unique among the live elements of the merged tree: a duplicate in one file, or an element a patch adds whose
+  id is live, is `ZN-E533`. An id in the gone map (part 6) may be reused by a swap's content.
+- `ZN-E534` (a warning): a target naming a repeated name (`name@2`), a positional id (`group@2`) or an `index` place.
+- The explicit `id` is the tree's address only; the client compile drops it from the rendered element (DOM ids are
+  not unique across the panes of a screen).
+- A target is `step (" > " step)*`, at most `MAX_TARGET_STEPS`; a step is `id` or `tag:id` (`tab:details`). The last
+  step is found by id; a `tag:` step must match the tag; each earlier step must be an ancestor of the next, in order,
+  not necessarily its parent, judged in the patching module's perspective (part 6). A path is an assertion, refused
+  when it does not hold (`ZN-E536`), never a search.
+
+**5. The element policy**, required before any client renders a module view, from `view-policy.json`, checked by the
+build per file and by `zn check` on every tree and every op's content (`ZN-E530`).
+
+- **Elements**: a lowercase HTML element of the allowlist, a component of the components registry (part 7), or
+  `<template>` (for `v-if`, `v-for`, `v-slot`). The HTML allowlist is layout and text only: `a abbr b blockquote br
+  caption code dd div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i img kbd li main mark nav ol p
+  pre q s section small span strong sub sup table tbody td tfoot th thead time tr u ul`. Anything else is refused,
+  with a test each for `iframe`, `frame`, `frameset`, `object`, `embed`, `applet`, `base`, `meta`, `link`, `script`,
+  `style`, `form`, `input`, `textarea`, `select`, `button`, `svg`, `math`, `noscript` and Vue's `component`, `slot`,
+  `teleport`, `keep-alive`, `suspense`, `transition`. A tag with a capital is refused (write the kebab-case name).
+- **Attributes**: the global set (`class`, `title`, `lang`, `dir`, `role`, `aria-*` and `data-*` with a suffix
+  `[a-z][a-z0-9-]*`, not `data` itself), the element's own list, `id`, and a component's props. No `style` and no
+  `on*` (VK1), no `is` in any form, no `srcdoc`, no `srcset`, no `ping`, no `:style` in a module view (tokens and
+  classes only, rule 3).
+- **One form per key**: keys are compared after Vue's normalising (camelCase and kebab-case name one prop); two keys
+  of one element equal after it are refused, and so is a static attribute beside a binding of the same key, except
+  `class`. A `set` key is normalised the same way.
+- **URLs**: `href`, `src`, `action`, `formaction`, `xlink:href`, `data`, `poster`, `cite`, `background` and
+  `codebase`. A static value goes through 7.24's one preprocessing in `zn_template::url` (white space and C0 controls
+  stripped at the ends, tabs and line breaks inside removed, scheme compared without case, a control character left
+  inside refused) in its app mode: relative values are accepted (not `//`, and no backslash anywhere), and the schemes
+  are `https`, `http`, `mailto` and `tel`. So `javascript:`, `data:`, `vbscript:` and every other scheme are refused:
+  an allowlist. A bound URL attribute on an HTML element is kept, and the client compile wraps its expression in the
+  client's `safeUrl` (the same rule at run time, from `spec/vectors/url.json`); a component's URL prop is the
+  component's to pass through `safeUrl`.
+- **Directives**: `v-if`, `v-else-if`, `v-else`, `v-for`, `v-show`, `v-bind` and `v-on` with a static argument,
+  `v-slot` with a static argument or none, `v-model`, `v-text`, `v-once`, `v-memo`. An argument matches
+  `[a-z][a-zA-Z0-9-]*`, with one `:` part for `v-on`'s `update:` events; modifiers come from a closed list per
+  directive (`v-on`: `stop prevent self once capture passive exact left right middle enter esc tab space up down delete
+  ctrl shift alt meta`; `v-model`: `lazy number trim`; `v-bind`: none, so `.camel`, `.prop`, `.attr` and the `.x`
+  shorthand are refused). Refused: `v-html`, `v-pre`, a custom directive, a dynamic argument, a `v-bind` or a `v-on`
+  with no argument. Binding `textContent`, `innerText` or `value` sets text and is allowed; `innerHTML` and
+  `outerHTML` in any form are refused (VK1).
+- **No component picked by name at run time**: no `<component :is>`, no `is=`; a component tag is resolved at compile
+  time against the registry only.
+- **No template compiler in the browser**: the client ships Vue's runtime only and every template is compiled ahead,
+  so the app origin's CSP (8 "Client delivery", still to design) can forbid `unsafe-eval` and inline scripts and set
+  `img-src`, `connect-src`, `base-uri` and `form-action` to `'self'` (with the files origin where 7.8 needs it).
+- Why a policy when template expressions are code (7.16 part 5): markup alone must not reach a script, another
+  origin's frame or a changed base address, markup from AI proposals (rule 10) and generators goes through the same
+  check, and it is the floor a tenant-authored layout will need. **Rule**: no view markup from a source without the
+  `client` need granted (a tenant override, an applied AI proposal) reaches the client until a closed expression
+  grammar, checked by an allowlist over its syntax tree (7.24 part 4's, extended for event handlers, `v-for` and
+  `v-slot`), checks every expression in it.
+
+**6. Patches: semantics, order, conflicts.**
+
+- **Files.** A `views/<name>.vue` whose root is `<patch view="<module>:<name>">` (lifting `ZN-M053`) is a patch, id
+  `<module>:<file name>`: exactly one `<template>`, no `<script>` or `<style>` (a patch adds markup to another view's
+  scope and brings no code: `ZN-E535`). The root's children are op elements, in our own words: `<add target place
+  [index]>content</add>`, `<swap target>content</swap>`, `<remove target/>`, `<set target unset? ...keys/>`, `<move
+  target to place [index]/>`, `<wrap target><one-element id="..."/></wrap>`, only directly under `<patch>`.
+- **Which views**: a written view of its own module or of a module in its `depends` (4 "Visibility"), not disabled,
+  not generated (write the view), else `ZN-E536`.
+- **`set`**: its other attributes are the keys it writes, normalised (`label` and `:label` are `label`; `@click`;
+  `v-if` is `if`, `v-show` `show`). Allowed: static attributes and bindings the policy allows, events, `if`, `show`.
+  Refused (`ZN-E535`): `id` and a component's naming attribute (that is a `swap`), `for`, `slot`, `else`, `else-if`,
+  `model`. `unset` lists keys to drop and is a write of each. Each key is judged against the module that set it
+  (part 7).
+- **`wrap`**: its content is exactly one element with an explicit id and no children; the target becomes its only
+  child.
+- **Order**: the registry's module order (Kahn's algorithm, ready modules by name, already deterministic), one patch
+  per module and view, ops in file order. The base view's module comes first.
+- **Builds on**: module M builds on itself and every module it depends on, directly or through others, exactly the
+  modules always applied before it.
+- **The merge** (`crates/zn-engine/src/views/merge.rs`): per view an arena with a live id map and a gone map (id to
+  the op that made it go, for messages); each node carries its origin (the module whose file wrote it) and marks
+  (who set which key, moved, wrapped or added inside it).
+  - **Stand-ins**: a removed or swapped element keeps its id and place, renders nothing or the swap's content, and
+    records who did it; every element below it leaves the live map for the gone map. A swap's content may reuse those
+    gone ids, not the swapped element's own.
+  - **Slots**: a moved element leaves a slot at its old place, which renders nothing and records the mover. A `move`
+    whose `to` is a stand-in or a gone id is refused (`ZN-E536`).
+  - **The perspective of M**: paths, `index` places and the anchor of an `above` or `below` are judged against the
+    tree as built by the modules M builds on, stand-ins and slots counted. An element moved by a module M does not
+    build on is, for M, at its slot (the moves of one element form a chain each building on the last, or the second
+    is refused, so M sees a prefix of them); a wrapper added by a module M does not build on is seen through; an
+    `index` counts the children whose origin M builds on plus each stand-in and each slot of an element M sees there,
+    and the content goes right before the child it names, or right after the last counted one when it equals the
+    count. Reason, over marking asserted paths so a later move is refused: judged this way a path or an index is
+    accepted or refused the same in either order of the unseen modules, a harmless pair (one module moves an element,
+    another adds where it was) is accepted, and where the content lands does not depend on the order; marking would
+    refuse that pair and still need the perspective for indexes.
+  - **Adds** go right next to their anchor, as 7.24's do, so of two modules adding `below` one element the later in
+    module order lands nearest it: the one thing the order between unseen modules decides.
+- **Refusals at an op** (`ZN-E536`, naming the patch, file and line that made it so): an id no element has; a gone id
+  ("`quoted_on` went when `slim` removed `main`"); a stand-in targeted by `set`, `move`, `wrap`, `swap` or an add
+  inside it; a `move` to a stand-in or a gone id; a target added by a module M does not build on; a path that fails in
+  M's perspective; an add inside, or a move into, a component that takes no children; an `index` past the count; a
+  move into its own subtree. A `remove` whose target is a removed element's stand-in or a gone id is accepted and
+  changes nothing (both modules want it gone); a `remove` of a swapped element's stand-in by a module that does not
+  build on the swapper is `ZN-E537` (it would drop the swapper's content), and by one that does, it removes that
+  content.
+- **Conflicts** (`ZN-E537`) between modules that do not build on each other: what is kept never depends on their
+  order. An op of M is refused when it would undo, hide or overwrite another such module's work: a `remove` or `swap`
+  of an element whose subtree holds a node that module added, set, unset, moved or wrapped, or a slot it left (a
+  move's slot is its mover's mark, so "A moves X out of P, B removes P" is refused in both orders: `ZN-E537` when A
+  comes first, `ZN-E536` for A's move of a gone X when B does); a `set` or `unset` of a key that module wrote to a
+  different value (the same value is accepted); a `move` or `wrap` of an element that module already moved or
+  wrapped; a swap whose content reuses the id of an element that module removed, the remove's own target (its
+  stand-in), not an id that went below it (the mirror of that module's remove meeting the swap's live element,
+  `ZN-E536`). A stand-in another module left by a `remove` does not refuse a
+  `remove` or `swap` of an ancestor: either way it stays gone. The mirror order of each is refused by `ZN-E536`
+  (the target, or what holds it, went first), so a pair is accepted in both orders or refused in both. A property
+  test applies random pairs of patches over random trees in both orders, descendants of removed and swapped elements
+  included, and these pairs by name: a remove of a gone target beside the remove of its ancestor; a move out of P
+  beside a remove of P; a remove of a swapped element's stand-in; a swap reusing the id another module's remove
+  targeted; A removes Q (holding X), B swaps P with content reusing X (accepted in both orders, the same tree). It
+  asserts each pair accepted in both orders or refused in both and, when accepted, the same live nodes and
+  attributes, differing at most in the relative order of adds at one anchor.
+- **The merged tree** (`ZN-E538`): an op past `MAX_MERGED_VIEW_NODES` or `MAX_MERGED_VIEW_DEPTH` is refused there,
+  the rest of that patch and every later patch of the view are not applied, and the view is checked no further (7.24
+  part 3). Then the rules of a single file are checked on the result: a `v-else` or `v-else-if` follows a `v-if` or
+  `v-else-if` sibling (stand-ins and slots do not break the chain), a `v-slot` template sits directly in a component,
+  a leaf has no children, live ids are unique.
+- **Upgrades**: a module upgrade that removes an element another installed module targets is refused at install by
+  the registry load (`ZN-E536` naming both). Tenant view changes, when they come, skip a stale op like 7.24's
+  overrides; module patches never do.
+
+**7. Tree checks in `zn check`.**
+
+- **The components registry**, `crates/zn-engine/src/view_components.rs`, typed and versioned like `view_types.rs`:
+  each entry has `name` (`field`, `group`, `tabs`, `tab`, `action-button`, `role-only`, `part`, `parts` and the rest
+  the client ships), `version`, `props` (name, required or not, kind: text, field name, action name, role list, view
+  id, URL), `names_by` (an attribute, or for `part` its view's name), `children` (none, any, or some tags) and `scope`
+  (whether its children read another model, as a `field` on a `children` or `ref_many` field does). Owned values,
+  not a closed enum: module components join as entries named after their module (`<module>-<name>`, 11.2's rule for
+  kinds) with the client build and the `client` need; until then any other tag is `ZN-E531`. A golden test holds each
+  framework component's name, version and props. Widgets: the framework's default widgets per field kind as a table
+  in the same file; module widgets join with the client.
+- `ZN-E531`: an unknown component, a prop it does not take or a required prop missing, children it does not take.
+- `ZN-E532`, judged against the module that wrote it, the element's origin or for a key a `set` wrote its setter: a
+  `field` not on the model in scope (the view's, or a relation's target inside a scoping `field`) or not visible to
+  that module; a `widget` unknown or not fitting the field's kind; an action not of the model in scope or not
+  visible; a role unknown or not visible. Reason: a module that adds a field to another's view, or sets a widget or
+  action on it, must see it itself.
+- What a view reads: the merged tree's fields per scope, the input of 4.1 part 3's screen index; dynamic access stays
+  lazy (4 "Views").
+
+**8. Error codes: `ZN-E530`-`ZN-E539`**, reserved here; their rows land with PRs 2 and 3. `ZN-E530` the element
+policy (an element, attribute, URL, directive, argument or modifier refused, a name outside its grammar, two forms of
+one key); `ZN-E531` a component; `ZN-E532` a reference not on the model in scope or not visible to the module that
+wrote it; `ZN-E533` an id malformed or twice; `ZN-E534` a warning: a repeated name, a position or an index place
+targeted, or an element added with no id; `ZN-E535` a patch file (root, blocks, ops, op attributes, target grammar,
+place and index, counts, set keys, wrap content); `ZN-E536` a patch target (the view, a missing, gone or stand-in
+element, a move to one, an element of a module not built on, a failed path, a leaf, an index past the count, a move
+into itself); `ZN-E537` a conflict; `ZN-E538` the merged tree; `ZN-E539` left for the client compile (a patch
+expression's names outside the view's scope, its script's bindings and the enclosing `v-for` and `v-slot` aliases; a
+kind version mismatch, 11.4). The SDK raises `ZN-E530`, `ZN-E533` and `ZN-E535`, `zn check` all of `ZN-E530` to
+`ZN-E538`. `ZN-E519` keeps the file, the root and the per-file bounds. Pointers: `/views/<i>/template/<j>/children/<k>`
+and `/view_patches/<i>/ops/<j>`.
+
+**9. Round trips, limits, security, measurement.**
+
+- Rule 17: no statement. Templates and patches are manifest data merged in memory at install, at `zn check` and at
+  start; `roundtrips.rs` unchanged.
+- Rule 18: part 2; the merge is linear; nothing caps data.
+- Rule 19: no endpoint, job or AI path. A view grants nothing: every read it leads to is the caller's through the one
+  access path; part 5's policy, the `client` need, the URL rule at build and at run time, no runtime compiler.
+- Rule 20, measured in PR 3 and written here then: a bench `views_merge` (64 views of 500 nodes, 16 patching modules
+  of 32 ops) with its baseline measured through `bench-measure.yml` first; manifest bytes per node on the examples;
+  the release state document's growth with every example view carrying its template; and the churn of `line` (a
+  blank line near a view's top moves every node's `line`, so the manifest changes and the module raises its version
+  for an edit that shows nothing), measured on the examples and handed to C1 (#260), which owns the manifest's size
+  and churn.
+
+**10. Traces.** The base view, `sales:order_form` of `sales`: `<form-view model="sales:order" name="order_form">`
+holding `<group id="main">` with `<field name="customer" />` and `<field name="quoted_on" />`, then `<tabs>` with `<tab
+id="details"><field name="lines" /></tab>`: 7 nodes with the root, depth 4. Ids: `main`, `customer`, `quoted_on`,
+`tabs@1`, `details`, `lines`. The patching modules `delivery`, `discounts`, `slim`, `aslim` and `mover` each depend on
+`sales` only, unless a trace says so, and apply by name after it.
+
+1. Two modules patch one view. `delivery` (extends `sales:order` with `delivery_address`): `<add target="customer"
+   place="below"><field name="delivery_address" /></add>` and `<set target="quoted_on" readonly="" />`. `discounts`
+   (extends it with `discount`): `<add target="main > customer" place="below"><field name="discount" /></add>` and
+   `<set target="quoted_on" widget="date_short" />`. delivery adds after `customer` and marks `quoted_on`'s
+   `readonly`; discounts' path holds in its perspective, `discount` goes right after `customer`, and nobody wrote
+   `widget`. `main` is `customer`, `discount`, `delivery_address`, `quoted_on`; each field is visible to the module that
+   added it, `date_short` fits a `date` and is judged against discounts; 9 nodes. Had discounts added
+   `delivery_address`, `ZN-E532` (delivery's extension); had it set `readonly="true"`, `ZN-E537` naming delivery's
+   patch, and in the other order delivery's op would be the `ZN-E537`.
+2. A target another module removed. `slim`: `<remove target="quoted_on" />`; delivery as above. delivery then slim:
+   slim's remove meets delivery's mark, `ZN-E537`. With the remover named `aslim` (first): `quoted_on` is a stand-in,
+   delivery's `set` is `ZN-E536` naming aslim's patch and line. Refused in both orders. If delivery depends on slim,
+   its stale op is `ZN-E536`; if slim depends on delivery, the remove is accepted (slim chose it). A delivery `add`
+   `below` `quoted_on` instead is accepted in both orders and lands where `quoted_on` was; a second module removing
+   `quoted_on` is accepted and changes nothing.
+3. A removes P, B sets X inside P. `slim` removes `main`; delivery sets `quoted_on`. delivery then slim: slim's remove
+   walks `main` and meets delivery's mark, `ZN-E537`. aslim then delivery: `customer` and `quoted_on` go to the gone
+   map, delivery's `set` is `ZN-E536` ("`quoted_on` went when `aslim` removed `main`"). A delivery `move` of `lines`
+   to `quoted_on` is refused the same way; with no delivery installed, an aslim `swap` of `main` whose content reuses
+   `customer` is accepted.
+4. A moves `customer` out of `main`, B targets `main > customer`. `mover`: `<move target="customer" to="details"
+   place="start" />`; discounts as in trace 1. discounts first: `discount` goes after `customer`, then the move leaves
+   a slot: `main` is slot, `discount`, `quoted_on` and `details` is `customer`, `lines`. mover first: for discounts
+   `customer` is at its slot, the path holds, `discount` lands after the slot: the same tree. If discounts depends on
+   mover it sees the move and its path is `ZN-E536`. A mover `wrap` of `customer` gives the same: discounts sees
+   through the wrapper and lands after it in either order.
+5. An index past the end. delivery: `<add target="main" place="end">` with `delivery_address`; discounts: `<add
+   target="main" place="index" index="3">`. discounts counts 2 (delivery's add is not counted): `ZN-E536` in either
+   order. With `index="2"` the content goes right after `quoted_on`, and both orders give `customer`, `quoted_on`,
+   `discount`, `delivery_address`, with a `ZN-E534` warning. A stand-in left by aslim's remove of `customer` still
+   counts, so `index="2"` keeps its meaning.
+
+**11. Pull requests.** PR 1 alone; then PR 2 (Rust) and PR 3 (TypeScript) side by side on disjoint files, PR 2 merged
+first (it writes the code rows naming `zn check`; PR 3 widens them to name the SDK).
+
+1. **Contract and reader** (Rust builder): `manifest/view.rs`, `manifest/view/template.rs`, `manifest/view/patch.rs`,
+   `Manifest.view_patches`; `spec/manifest.schema.json`; `manifest.ts` and `view-limits.ts` with the comparing test;
+   `packages/sdk/src/view-policy.json` and its typed Rust reader; `spec/vectors/views.json` and `url.json`; `ZN-E185`
+   for a disabled patch; the reserved paragraph for `ZN-E530`-`ZN-E539` in `docs/error-codes.md`; `docs/structure.md`;
+   the code map. Tests: every key round trips byte for byte; a manifest without them reads and writes unchanged;
+   unknown keys in a node, a directive, a patch and an op fail; each node form; the deepest allowed view and patch
+   parse; schema parity. The upgrade gate runs and shows no change.
+2. **Rust half**: `views/ids.rs`, `views/policy.rs`, `views/merge.rs`, `view_components.rs`, the app mode of
+   `zn_template::url`, `registry/views.rs` (patches stored), `check/view_tree.rs`,
+   `check/view_patches.rs` (after `check/views.rs` in `check::run`), the codes in `check.rs`, `locate.rs` (node and op
+   lines), the `views_merge` bench; the code rows. Tests (`crates/zn-engine/tests/view_tree.rs`, `view_patches.rs`,
+   `view_vectors.rs`): one per refusal with its exact code and pointer and nothing else; each bound at its edge; each
+   op and place; every id kind, duplicates and gone ids reused; each path in perspective; stand-ins, the gone map and
+   slots; each conflict and its mirror; `unset` as a write; a remove of a gone target; a slot as its mover's mark; the property test with descendants;
+   merged bounds; a `v-else` chain broken by an add and not by a stand-in; visibility by origin and by setter; one
+   form per key; each policy line of part 5; the components golden test; `locate.rs`; traces 1 to 5 as tests;
+   `contract.rs` and `zn-install --test examples` once PR 3 lands the examples.
+3. **TypeScript half**: `view-parse.ts` (full content, directive parts and expressions, the shorthand's expression,
+   the compiler's white space), `view-tree.ts` (nodes, per-file bounds, policy, grammars, one form per key, static
+   URLs, explicit ids), `view-patch.ts`, `view-files.ts` (`ZN-M053` lifted; patches counted apart from `MAX_VIEWS`),
+   `errors.ts`; `spec/examples/sales/views` with full templates and `spec/examples/sales_invoicing/views/
+   order_form_invoicing.vue` (a patch), dists rebuilt, versions raised; the upgrade fixture's
+   `views/entry_board.vue` with a template in `/2` and `/3`, versions raised; the code rows widened;
+   part 9's measurements. Tests (`view-tree.test.ts`, `view-patch.test.ts`, `view-policy.test.ts`): each refusal with
+   code and line; each bound at its edge; each refused element, attribute, modifier and URL form beside accepted
+   ones; text and interpolations kept; the tree equal to the template compiled alone; sorted output, and a module
+   without templates or patches byte-identical; `--frozen` over the examples.
+
+Frontend phase, with the design that settles "Compiled client per module set": JSON patch files
+(`views/<name>.patch.json`, which 4 "Views" also accepts); the script and style join (a reader, then a writer); the
+client compile (a module set key, an export of the merged trees from zn-engine, canonical text re-parsed equal before
+compiling, the `id`, `safeUrl` and component transforms, a cache per view, `ZN-E539`, the CSP above).
+
+**Section 12 concepts.** Apply: caching (the merge recomputed per registry load, as fresh as every manifest fact; the
+build cache's hashes cover the policy file and the parser); monitoring (stable codes with file lines for every
+refusal; the `views_merge` bench, bytes per node and the state document's growth as measured numbers). Do not apply
+now: CDN (the compiled client is the frontend phase's); consistent hashing (content addresses are not placement);
+database index, SQL transactions, idempotency key, saga (nothing read or written in the database); rate limiting and
+fair share (no route); read replicas, load balancer, sharding, API gateway (no route, no placement change); message
+queue, pub/sub, stream processing, WebSockets (nothing asynchronous); circuit breaker (no outbound call); search
+index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (no new store).
 
 ## 5. Migrations and upgrades
 
@@ -17256,7 +17700,7 @@ declaration is inside the signed manifest.
   | `jobs` | `schedules`, `runAs` roles (of the module's own) | `schedules.ts`; `runAs` on a call or a trigger | no |
   | `analytics` | rows copied to the analytics store | an `analytics` capability | no (an operator service) |
   | `inhooks` | inbound definitions (`inhooks/<name>/`, decisions 7.18) | an inbound definition; its role also counts as a `jobs` `runAs` use | no: the administrator's endpoint is the tenant's consent |
-  | `client` | code that runs in users' browsers | a `web/` folder, a view or widget with a `<script setup>` (inline or its sibling `.ts`), a `<patch>` (all three compile into the client, section 4 "Views") | no |
+  | `client` | code that runs in users' browsers | a `web/` folder, a view or widget with a `<script setup>` (inline or its sibling `.ts`), a `<patch>`, a written view with a `template` (all compile into the client, section 4 "Views"; templates added 2026-12-26, 4.4: a Vue template expression is code, so nearly every module with a written view needs `client`; SM0 builds this row's derive and declares `needs.client` in the examples and the upgrade fixture) | no |
 
   A call whose `to` is a `{ path }` needs at least one origin or `{ tenant }` entry; which origin the value holds is
   checked at run time (part 6), since a URL field is data.
@@ -17310,7 +17754,7 @@ declaration is inside the signed manifest.
   | Embedding (7.21) | the embedding consumer's batch read, a backfill page and `find`'s ranked statement keep only the `embed` paths whose declaring module holds `ai` `embed` in its `Grant` and whose tenant consented to it, composed into those statements (0 statements more) | 7.21's SE3 and SE4 |
   | Files | `zn-files`' reader for module code (reports, logic) checks `files` | with that reader |
   | Inhook accept and run | 7.18 | with 7.18 |
-  | Client | the client build per module set (section 11) takes `web/`, view and widget scripts and patches only from a module granted `client` | with the client build |
+  | Client | the client build per module set (section 11) takes `web/`, view templates, view and widget scripts and patches only from a module granted `client` (templates since 4.4) | with the client build |
   | Analytics | the feeder of the analytics store | with analytics |
 
   A boundary not built yet gets its check, its `BOUNDARIES` row and its test in the pull request that builds it;
@@ -22104,8 +22548,10 @@ mail, its text part and its preview never disagree, and each writer has one esca
   `base:totals`, `base:notes`, `base:signature`), not the framework, since the framework never imports a module.
 - **Patches:** `patches/<name>.html` holding `<z-patch template="<id>">` with operations on block names, in our own
   words (rule 1; TP0 "As built"): `<z-add block place="above|below|start|end">`, `<z-swap block>` and
-  `<z-remove block/>`, applied over the module set in dependency order like view patches, the same conflict rule
-  included.
+  `<z-remove block/>`, applied over the module set in dependency order like view patches; a missing block is refused (`ZN-E498`).
+  Changed 2026-12-26: view patches have their own, stricter conflict rule (4.4 part 6), since set, move and wrap
+  exist only there; templates adopting its refusal of a remove or swap over another unseen module's additions is a
+  follow-up (#738).
 - **Tenant overrides:** a tenant changes a mail or report with the same patch language, stored in
   `zn_template_override` (part 17) and applied after the module set's patches. Reason for patches over a stored copy
   of the whole file: a module upgrade still reaches every block the tenant did not touch. An operation whose block
@@ -22580,7 +23026,9 @@ do.
     (the grammar of part 4 and its 15 functions), `css` (the mail allowlist: 43 properties, `rgb`, `rgba` and
     `var()` of the three brand variables `--z-brand-color`, `--z-brand-accent`, `--z-brand-muted` only), `url` (the
     static link schemes `https`, `http`, `mailto`, `tel`, `cid` after the WHATWG preprocessing steps; relative and
-    protocol-relative links refused; TP2 replaces it with the `url` crate's parse), `slots`, `tree` (the allowlists
+    protocol-relative links refused; TP2 replaces it with the `url` crate's parse; an app mode for views, 4.4 part 5,
+    2026-12-26, shares the same preprocessing: relative values without a backslash, `https`, `http`, `mailto`,
+    `tel`, so there is one link check), `slots`, `tree` (the allowlists
     per output kind and the checked tree), `patch`, `types` (the typed checks against the manifest through a
     `Schema` trait, which zn-engine's `check::templates` implements over the registry), `set` (every template of an
     installation at once: parse, apply patches in source order, check merged trees) and `limits`.
@@ -24546,6 +24994,25 @@ measurement asks for one).
   the release binary's inlining across crates. When the gate moves with no change to a benched path,
   re-measure through `bench-measure.yml`, and revisit `codegen-units` if that recurs. The cache key holds
   no profile, so a later `[profile.bench]` change renames it again.
+- **Heap blocks are exact** (b-flake, 2026-12-26, autopilot; #728, rule 20). The gate's heap-block check
+  stays exact (to 0.01 per iteration), so every allocation a bench makes, start-up included, must not depend
+  on timing: `tools/bench.py` subtracts a 0-iteration run from an N-iteration run, and a block made in only
+  one of the two shows up as a fraction. `zn-runtime/instantiate` read 280.08 now and then (on #714 and on
+  main after #727, run 51875831659) against 280.0: 4 blocks over its 50 iterations. The cause was the
+  compile's wait, which is start-up there: `run_bounded` waited on a `std::sync::mpsc::sync_channel`, whose
+  receiver allocates only when it finds no answer yet and blocks: its waker entry (one block a wait) and,
+  on the thread's first wait, its context, the thread handle that context holds and that handle's
+  thread-exit registration (three). Whether the compile thread answered before the caller looked was up to
+  the host's scheduler handing over valgrind's lock, so a run had 570 or 566 blocks at start-up. Measured
+  through `bench-measure.yml` with temporary probes on the branch: 270 DHAT runs of the old code all gave
+  570 at 0 iterations (the usual order, hence a rare flake); a sleep before the wait forced the other order
+  and gave 566, the 4 missing blocks being exactly those four sites; 566 against the 50-iteration run's
+  14,570 is the 280.08 seen. Now the compile thread leaves its answer in one `Arc` of a mutex and a
+  condition variable made before the thread starts (`quickjs::Answer`), and waiting on it allocates
+  nothing: 565 blocks at start-up in both orders, 14,565 at 50 iterations, 280.0 per iteration as before,
+  so the baseline is unchanged. A bench whose start-up starts a thread, waits on a channel or touches a
+  lazily made global must make it in the same way in every order; the cure for a fraction is the
+  allocation that depends on timing, never a looser check.
 
 ## 9. Repository
 
@@ -24753,7 +25220,7 @@ Settled by this review:
 | File checks and sanitisers (2026-12-20) | Our own type sniffing, image header readers and zip central directory reader (small, fixture tested); `miniz_oxide` to inflate archive entries with a counter; `html5ever` to parse inbound HTML into a `rich` tree (a standard HTML parser; our own HTML parser never; `ammonia` dropped when `rich` replaced `rich_text`, 7.12); `roxmltree` (DTD refused by default) under our own SVG allowlist; image decoders (`png`, `zune-jpeg`, `image-webp`, `gif`) only in the isolated preview worker; the scanner (`clamd`) is an operator service, never linked. Each gets its register row when its pull request lands. Section 7.8 |
 | Import and export formats (2026-12-21) | Our own CSV reader and writer, text encodings (UTF-8, UTF-16, Windows-1252, ISO-8859-1), CRC-32, zip writer, XLSX reader and writer and a bounded XML pull reader with no DTD code, in `zn-formats` beside 7.8's zip reader; `miniz_oxide` to inflate and deflate. Three reasoned exceptions to the 300-line rule, like SigV4: the XML reader (about 350 lines, a parser of untrusted input; `quick-xml` with default features off is the fallback), the XLSX reader (about 600 lines over our zip and XML readers; the only crate is rejected below) and the XLSX writer with the streamed zip writer (about 450 lines together, a guess; its state must survive between job runs, which no crate's writer offers); `calamine` rejected (monthly breaking releases, its own `zip` and `quick-xml`, checks we could not prove behind its API); `csv` not needed for a reader of about 200 lines. Section 3.1 "Dependencies" |
 | Headless UI library | Reka UI, used only inside core components |
-| Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register. As built (2026-12-26, #600): `@vue/compiler-dom`, `@vue/compiler-core` and `@vue/shared` at 3.6.0-rc.20; the only API used is `parse` and `NodeTypes`, both stable since 3.4, so the exception ends on 2027-03-31 or at the release of 3.6.0, whichever comes first: then the pin moves to 3.6.0, or, if it is not out, to the newest 3.5 release, which has both (section 4.2 part 11.1) |
+| Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register. As built (2026-12-26, #600): `@vue/compiler-dom`, `@vue/compiler-core` and `@vue/shared` at 3.6.0-rc.20; the only API used is `parse` and `NodeTypes`, both stable since 3.4, so the exception ends on 2027-03-31 or at the release of 3.6.0, whichever comes first: then the pin moves to 3.6.0, or, if it is not out, to the newest 3.5 release, which has both (section 4.2 part 11.1); `tools/check_repo.py` fails from 2027-04-01 while a row's exception names that date (#731) |
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
 | rustls in zn-sql (2026-11-26) | TLS to Postgres (7.3): `zn-sql` uses the egress TLS stack (rustls, tokio-rustls, rustls-platform-verifier; rcgen in its tests) directly as the driver's connector, so the database client stays in one crate; no new crate |
 | `tracing`, `tracing-subscriber` | Logs to stderr now; the OpenTelemetry export (section 8) plugs into the same subscriber later |
@@ -24768,7 +25235,7 @@ Settled by this review:
 | Item | Settled by |
 |---|---|
 | Typst PDF/A-3 with attached XML passing veraPDF | spike before invoicing |
-| Compiled client per module set: views are patched by zn-build and compiled by the Vite plugin, but modules can be chosen per tenant and installed at run time; where the compiled client lives per module set (built at install, cached by the set's hash) | the views pipeline PR |
+| Compiled client per module set: views are patched by zn-engine (4.4) and compiled by the Vite plugin, but modules can be chosen per tenant and installed at run time; where the compiled client lives per module set (built at install, cached by the set's hash) | the client compile in the frontend phase (4.4 part 11) |
 | Tier-2 sandbox: our own reusable QuickJS-ng WASM build (the measured 110 us call was a one-shot tool limit) | spike before third-party modules |
 | Vendor-published performance numbers | our own benchmarks before anything depends on them |
 | Choosing modules per tenant (today every tenant gets every module on `ZN_MODULE_PATH`; decisions 5, install executor). Recorded for it (audit 3 H7, 2026-12-05): an install that changes one tenant's module set bumps a registry generation in control, and every instance compares it on the admission refresh and reloads, so no instance serves a stale registry until its restart | before the first tenant that needs a different module set |

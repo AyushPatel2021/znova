@@ -10,6 +10,7 @@ Standard library only. Reads file contents from the git index, so it checks what
 """
 
 import ast
+import datetime
 import functools
 import json
 import math
@@ -280,7 +281,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_backend_signals(files, cwd) + check_bench_baselines(files, cwd)
                 + check_clock_bounds(files, cwd, base=base) + check_test_files(files, cwd)
                 + check_decimal_context(files, cwd) + check_review_section(files, cwd)
-                + check_code_settings(files, cwd) + check_bench_measure(files, cwd) + check_vue_imports(files, cwd))
+                + check_code_settings(files, cwd) + check_bench_measure(files, cwd) + check_vue_imports(files, cwd)
+                + check_dependency_exceptions(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -294,7 +296,7 @@ def self_test() -> None:
         "docs/error-codes.md": "| ZN-E101 | x |\n",
         "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n"
                              "packages/\n  sdk/\n\n### Server and build settings\n\n```\n```\n",
-        "DEPENDENCIES.md": "| serde | crates.io |\n",
+        "DEPENDENCIES.md": "| Name | Ecosystem | Verdict |\n|---|---|---|\n| serde | crates.io | adopt |\n",
         "Cargo.toml": '[workspace]\nmembers = ["crates/*", "tools/zn-t/"]\n\n'
                       '[workspace.dependencies]\nserde = "1"\n\n[workspace.lints.rust]\nunsafe_code = "forbid"\n'
                       '\n[workspace.lints.clippy]\npedantic = { level = "warn", priority = -1 }\n',
@@ -592,6 +594,7 @@ def self_test() -> None:
     code_settings_self_test()
     bench_measure_self_test()
     vue_imports_self_test()
+    dependency_exceptions_self_test()
     print("check_repo self-test passed")
 
 
@@ -4646,6 +4649,134 @@ def vue_imports_self_test() -> None:
     import inspect
 
     assert "check_vue_imports(files, cwd)" in inspect.getsource(run), "run() must call check_vue_imports"
+
+
+
+# ── Dated dependency exceptions | #731 ──
+
+# An exception in DEPENDENCIES.md is dated (its header: "exception (dated, with expiry)"; decisions 10): a row of a
+# table with a Verdict column whose verdict starts with `exception` names its last day as "at most YYYY-MM-DD" in that
+# cell, and fails from the next day (UTC), so every commit and CI run is red until the pin moves or the row is
+# re-decided with a new date. An exception with no such date, or with a date that is not a day, fails at once: an
+# exception without an end would never be looked at again. Dates elsewhere in a row (its purpose) are not read.
+# Under EXCEPTION_WARN_DAYS before its last day, an exception prints a warning (never a failure), so a person renews
+# or drops it before main turns red.
+EXCEPTION_DATE = re.compile(r"\bat most (\d{4}-\d{2}-\d{2})\b")
+EXCEPTION_WARN_DAYS = 14
+
+
+def table_cells(line: str) -> list[str]:
+    """The cells of a markdown table row, split at each `|` not escaped as `\\|`."""
+    return [c.strip() for c in re.split(r"(?<!\\)\|", line.strip())[1:-1]]
+
+
+def dependency_exceptions(text: str, today: datetime.date, name: str = "DEPENDENCIES.md") -> tuple[list[str], list[str]]:
+    """The errors and the warnings of the register `text` on `today`."""
+    errors, warnings, verdict, tables = [], [], None, 0
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.startswith("|"):
+            verdict = None
+            continue
+        cells = table_cells(line)
+        if verdict is None:
+            # A table's first row is its header; one without a Verdict column is not this gate's.
+            verdict = cells.index("Verdict") if "Verdict" in cells else -1
+            tables += verdict >= 0
+            continue
+        if verdict < 0 or set(line) <= set("|-: ") or verdict >= len(cells) or not cells[verdict].startswith("exception"):
+            continue
+        row = f"{name}:{n}: the exception for {cells[0]!r}"
+        dates = EXCEPTION_DATE.findall(cells[verdict])
+        if len(dates) != 1:
+            errors.append(f"{row} names {len(dates)} last days in its verdict; write exactly one, \"at most YYYY-MM-DD\"")
+            continue
+        try:
+            last = datetime.date.fromisoformat(dates[0])
+        except ValueError:
+            errors.append(f"{row} ends on {dates[0]}, which is not a day")
+            continue
+        left = (last - today).days
+        if left < 0:
+            errors.append(f"{row} ended on {last.isoformat()}: move the pin as its row says, or re-decide it with a new "
+                          "date in decisions 10 and this row")
+        elif left < EXCEPTION_WARN_DAYS:
+            warnings.append(f"{row} ends on {last.isoformat()}, in {left} days: move the pin or re-decide it before "
+                            "then, or every commit and CI run fails from the next day")
+    if tables == 0:
+        errors.append(f"{name}: no table with a Verdict column, so the dated exception gate cannot check it")
+    return errors, warnings
+
+
+def dependency_exception_errors(text: str, today: datetime.date) -> list[str]:
+    return dependency_exceptions(text, today)[0]
+
+
+def check_dependency_exceptions(files: list[str], cwd: Path, today: datetime.date | None = None) -> list[str]:
+    if "DEPENDENCIES.md" not in files:
+        return []
+    text = read("DEPENDENCIES.md", cwd)
+    if text is None:
+        return ["DEPENDENCIES.md: cannot read it from the index, so the dated exception gate cannot check it"]
+    errors, warnings = dependency_exceptions(text, today or datetime.datetime.now(datetime.UTC).date())
+    for w in warnings:
+        print(f"check_repo: warning: {w}", file=sys.stderr)
+    return errors
+
+
+def dependency_exceptions_self_test() -> None:
+    head = "# D\n\n| Name | Ecosystem | Purpose | Verdict | Wrapper |\n|---|---|---|---|---|\n"
+    rows = ("| a | npm 1 | used until at most 2020-01-01 \\| still | exception (until 2.0, at most 2027-03-31) | none |\n"
+            "| b | npm 2 | at most 2000-01-01 here is purpose | adopt | none |\n")
+    good = head + rows + "\n## Tools\n\n| Name | Verdict |\n|---|---|\n| c | exception (at most 2027-06-30) |\n"
+    day = datetime.date.fromisoformat
+    assert dependency_exception_errors(good, day("2027-03-31")) == [], "the last day itself passes"
+    late = dependency_exception_errors(good, day("2027-04-01"))
+    assert late == ["DEPENDENCIES.md:5: the exception for 'a' ended on 2027-03-31: move the pin as its row says, or "
+                    "re-decide it with a new date in decisions 10 and this row"], late
+    assert len(dependency_exception_errors(good, day("2027-07-01"))) == 2, "the second table is read too"
+    undated = dependency_exception_errors(head + "| a | npm | p | exception (until 2.0) | none |\n", day("2026-01-01"))
+    assert undated == ["DEPENDENCIES.md:5: the exception for 'a' names 0 last days in its verdict; write exactly one, "
+                       "\"at most YYYY-MM-DD\""], undated
+    twice = head + "| a | npm | p | exception (at most 2027-01-01, at most 2028-01-01) | none |\n"
+    assert "names 2 last days" in dependency_exception_errors(twice, day("2026-01-01"))[0]
+    bad = dependency_exception_errors(head + "| a | npm | p | exception (at most 2027-02-30) | none |\n", day("2026-01-01"))
+    assert bad == ["DEPENDENCIES.md:5: the exception for 'a' ends on 2027-02-30, which is not a day"], bad
+    # Under 14 days before the last day a warning, never an error; 14 days before or more, nothing.
+    assert dependency_exceptions(good, day("2027-03-17")) == ([], []), "14 days before: quiet"
+    soon = dependency_exceptions(good, day("2027-03-18"))
+    assert soon == ([], ["DEPENDENCIES.md:5: the exception for 'a' ends on 2027-03-31, in 13 days: move the pin or "
+                         "re-decide it before then, or every commit and CI run fails from the next day"]), soon
+    assert dependency_exceptions(good, day("2027-03-31"))[1][0].endswith("in 0 days: move the pin or re-decide it "
+                                                                         "before then, or every commit and CI run "
+                                                                         "fails from the next day")
+    assert len(dependency_exceptions(good, day("2027-04-01"))[1]) == 0, "past its day: an error, no warning"
+    assert len(dependency_exceptions(good, day("2027-06-20"))[1]) == 1, "the second table warns too"
+    other = "| Name | Kind |\n|---|---|\n| a | exception (at most 2000-01-01) |\n"
+    assert dependency_exception_errors(other, day("2026-01-01")) == [
+        "DEPENDENCIES.md: no table with a Verdict column, so the dated exception gate cannot check it"]
+    # Through the gate itself, as run() calls it: past the date it fails, and an unreadable file fails.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "DEPENDENCIES.md").write_text(good)
+        git("add", "DEPENDENCIES.md", cwd=root)
+        import contextlib
+        import io
+
+        printed = io.StringIO()
+        with contextlib.redirect_stderr(printed):
+            assert check_dependency_exceptions(["DEPENDENCIES.md"], root, day("2027-03-31")) == []
+        assert printed.getvalue().startswith("check_repo: warning: DEPENDENCIES.md:5: the exception for 'a' ends on "
+                                             "2027-03-31, in 0 days"), printed.getvalue()
+        assert len(check_dependency_exceptions(["DEPENDENCIES.md"], root, day("2027-04-01"))) == 1
+        assert check_dependency_exceptions([], root, day("2099-01-01")) == []
+        git("rm", "-q", "--cached", "DEPENDENCIES.md", cwd=root)
+        assert check_dependency_exceptions(["DEPENDENCIES.md"], root) == [
+            "DEPENDENCIES.md: cannot read it from the index, so the dated exception gate cannot check it"]
+    import inspect
+
+    assert "check_dependency_exceptions(files, cwd)" in inspect.getsource(run), \
+        "run() must call check_dependency_exceptions"
 
 
 if __name__ == "__main__":

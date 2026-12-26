@@ -182,7 +182,7 @@ export function requireModelId(what: string, id: string): void {
 }
 
 export function requireText(what: string, text: unknown): asserts text is string {
-  if (typeof text !== "string" || text.trim() === "") {
+  if (typeof text !== "string" || BLANK.test(text)) {
     throw new DefinitionError(`${what} must be a non-empty string`);
   }
 }
@@ -208,3 +208,10 @@ export interface BuildWarning {
   /** Plain words, without the code or the place. */
   readonly message: string;
 }
+
+/**
+ * Blank text: only Unicode White_Space, the set of Rust's `char::is_whitespace` that `zn check` trims for
+ * `ZN-E119`, so both sides call the same text blank (JavaScript's `trim()` differs: it strips U+FEFF and keeps
+ * U+0085; decisions 4.2 part 11.1).
+ */
+export const BLANK = /^\p{White_Space}*$/u;
