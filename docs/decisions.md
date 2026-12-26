@@ -937,8 +937,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     (`zn_logic::Effects::frozen_refs`, set by the server's writers). The install executor's shipped loads read a
     record being deleted as gone in the read that already tells them which shipped records exist: a load neither
     writes it nor points a new reference at it, exactly as for a record the tenant deleted (decision: a load is
-    never refused or held for it; the cost is that a reshipped value of such a record is skipped as for a
-    deleted one, which matters only if the job is then refused). Every model is checked, not only those some
+    never refused or held for it; a reshipped change to such a record is skipped but left unrecorded as shipped,
+    one statement telling it from a deleted record on that path only, so a later release applies it if the job
+    lets the record go, and a new shipped reference to it is left empty). Every model is checked, not only those some
     reference points at: a job's roots are work rows whatever their model, and the check on an empty index costs
     one descent. Trash moves (7.13) are not in the server yet; they get the same check in their look-up.
   - *The answer* (rule 19): when the scope check's count falls short, one statement more, on that path only,

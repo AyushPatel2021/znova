@@ -616,6 +616,11 @@ impl<'a> Load<'a> {
         if !self.exists(model, entry.record).await? {
             if !changed.is_empty() {
                 self.report.skipped += 1;
+                // Still there, so a delete job holds it: the shipment stays unrecorded, so the next
+                // run applies it if the job lets the record go.
+                if self.still_there(model, entry.record).await? {
+                    return Ok(());
+                }
             }
         } else if !changed.is_empty() {
             self.update(model, record, &entry, &changed).await?;
@@ -627,6 +632,29 @@ impl<'a> Load<'a> {
             e.kind = file.kind;
         }
         Ok(())
+    }
+
+    /// Whether record `id` of `model` still exists although [`Load::alive`] left it out (a delete
+    /// job holds it). One statement, only for a shipped change to a record that reads as gone.
+    async fn still_there(&self, model: &Model, id: i64) -> Result<bool, InstallError> {
+        let found = self
+            .tx
+            .select(&Select {
+                tenant: self.tx.tenant(),
+                from: root(model)?,
+                columns: vec![col("id")?],
+                filter: Cond::In {
+                    col: col("id")?,
+                    values: vec![Value::Int(id)],
+                    negated: false,
+                },
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await
+            .map_err(InstallError::db(format!("reading {}", model.id)))?;
+        Ok(!found.is_empty())
     }
 
     async fn update(
