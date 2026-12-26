@@ -283,8 +283,14 @@ impl<'a> Effects<'a> {
         };
         if reach.edges.is_empty() {
             // Nothing below the roots; a link row added to one would still go with it unnoted,
-            // so the roots of a model a link targets are locked first (#741).
+            // so the roots of a model a link targets are locked first (#741). A write set's runs
+            // are cut at the lock cap, so the roots never pass it; past it the lock would take
+            // none of them and say nothing.
             if self.plan.linked(model) {
+                debug_assert!(
+                    u32::try_from(ids.len()).is_ok_and(|n| n <= self.tx.lock_cap()),
+                    "a delete's roots past the lock cap are locked by no one"
+                );
                 self.tx
                     .lock_reach(&reach)
                     .await
