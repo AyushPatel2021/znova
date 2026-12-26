@@ -528,15 +528,16 @@ impl<'a> Effects<'a> {
                 columns,
                 computed: Vec::new(),
                 rows,
-                filter,
+                filter: filter.clone(),
                 old: Vec::new(),
             })
             .await
             .map_err(LogicFault::db(format!("writing {}", model.id)))?;
-        // Every row exists (`existing`) and only the check filters: a row left out points at a
-        // record being deleted.
+        // A row left out points at a record being deleted, or was deleted meanwhile by another
+        // transaction (a silent skip, as without the check): one statement, on this path only, tells.
         if let Some(target) = targets
             && usize::try_from(written).ok() != Some(changed.len())
+            && self.frozen_now(model, &changed, filter).await?
         {
             return Err(LogicFault::Deleting {
                 model: model.id.clone(),
@@ -847,6 +848,38 @@ impl Effects<'_> {
             return Ok((Cond::True, None));
         }
         ref_checks(self.registry, model, columns, rows, current)
+    }
+}
+
+impl Effects<'_> {
+    /// Whether a recompute's write of rows `ids` of `model`, filtered by `free` (its
+    /// [`Effects::free_refs`]), fell short because a record it points at is being deleted: one of
+    /// the rows still exists and `free` does not hold.
+    async fn frozen_now(&self, model: &Model, ids: &[i64], free: Cond) -> Result<bool, LogicFault> {
+        let found = self
+            .tx
+            .select(&Select {
+                tenant: self.tx.tenant(),
+                from: TableRef {
+                    table: model.table.clone(),
+                    alias: ident(ROOT_ALIAS)?,
+                },
+                columns: vec![col(&ident("id")?)?],
+                filter: Cond::And(vec![
+                    Cond::In {
+                        col: col(&ident("id")?)?,
+                        values: ids.iter().map(|&i| Value::Int(i)).collect(),
+                        negated: false,
+                    },
+                    Cond::Not(Box::new(free)),
+                ]),
+                order: vec![],
+                limit: Some(1),
+                offset: None,
+            })
+            .await
+            .map_err(LogicFault::db(format!("reading {}", model.id)))?;
+        Ok(!found.is_empty())
     }
 }
 
