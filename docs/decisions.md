@@ -1165,31 +1165,49 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     Its depends are the paths the filter reads: derived, never stored. In the SDK a `model()` check
     `{ caller: (o, me) => o.company.isEmpty().or(o.company.in(me.companies)), message, field? }`; `defineModel`
     gets no builder. The filter reads fields of the written row only (no other model, no `ref_many` or
-    `children`, no computed field) and names `$ctx` (`ZN-E540`, `ZN-E541`); `field` is one the condition names
-    (`ZN-E542`); `$ctx user` or `$ctx company` on a model a schedule's role writes is a warning, since such a
-    write is always refused (`ZN-E543`). The SDK refuses the first three at authoring (`ZN-M200` to `ZN-M202`).
-    `zn check` and the SDK share the vectors in `spec/vectors/checks.json`.
+    `children`, no computed field; `ZN-E540`). It must name a `$ctx` key: `user`, `company` or `companies`
+    (`tenant` is implicit in every statement and never a key). One that names none is refused (`ZN-E541`,
+    lead, 2026-12-26), a filter of `today()` alone included: access belongs in a rule, and a message without
+    `$ctx` in a logic check. `field` is one the condition names (`ZN-E542`); `$ctx user` or `$ctx company` on a
+    model a schedule's role writes is a warning, since such a write is refused unless another branch of the
+    filter passes (`ZN-E543`). The SDK refuses the first three at authoring (`ZN-M200` to `ZN-M202`).
+  - *An extending module* (lead, 2026-12-26) switches a caller check off with `checks: { name: false }`, as it
+    can a logic check. `registry/disable.rs` changes with the engine pull request, and its text must not call a
+    caller check a database constraint.
   - *When it runs.* On every created row. On an update or a write-set op, only for rows whose op sets a field
     the condition names: the verdict depends on who writes, and judging untouched fields again would stop a
-    colleague with fewer companies from editing a note. Shipped data, demo data, generators and the install's
-    recomputes have no caller, so caller checks never run there. Every channel with a caller (UI, API, import,
-    AI proposals, actions, jobs) runs them through the one write path (rule 9). A run as a role compiles the
-    context as its rules do (`$ctx companies` folds to any company; `$ctx user` and `$ctx company` fail
-    closed, 2.3 "Role runs").
-  - *Verdict.* A row passes only when the condition is true: unknown fails, unlike a database check, and a
-    check that lets an empty field through says so (`isEmpty().or(...)`). A failure rolls the write back with
-    `422 ZN-H950` and the check's `message`, with the pointer of `field` on the request's own record when the
-    caller may read it. For a record the caller cannot read the answer carries only the manifest message, never
-    its id. Scope refusals (`ZN-H403`, `ZN-H444`) come first.
-  - *Statement* (rule 17). One guard per write that wrote rows of a model with caller checks, none otherwise;
-    one check in it per (model, constraint): the written ids of the model's table for which
-    `(<condition>) IS NOT TRUE`, at most 10, raising as the other guard checks do. `$ctx companies` binds one
-    array up to `ZN_COMPANIES_INLINE` and is the membership `EXISTS` on the user companies link above it (7.1),
-    so no larger list reaches the statement (rule 18). Only existing indexes are used: the rows by their key
-    `(tenant_id, id)`, the `EXISTS` by the link's `(tenant_id, source, target)`. The statement is tenant
-    filtered under FORCE RLS. It is sent in the pipeline beside the scope check (`check_scopes`), after it:
-    one statement more, no round trip more. Composing it into the scope count was refused: it could not say
-    which check failed, and would merge a `403` with a `422`.
+    colleague with fewer companies from editing a note. A field is set when the op names it, even with the value
+    it already holds, so no old value is read (lead, 2026-12-26). System columns count when the write path sets
+    them: `created_by` and `created_at` on a create, `updated_by` and `updated_at` on every update, so a check
+    naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
+    child. Shipped data, demo data, generators and the install's recomputes have no caller, so caller checks
+    never run there. Every channel with a caller (UI, API, import, AI proposals, actions, jobs) runs them
+    through the one write path (rule 9).
+  - *Meaning* (lead, 2026-12-26). The filter is compiled by the rules' `Compiler::filter` with allowing
+    polarity, and a row fails when the result `IS NOT TRUE`. So `isNot`, `notIn` and `not` are true on an empty
+    field and pass; `is`, `in` and the ordered comparisons fail on an empty field, and a check that lets one
+    through says so (`isEmpty().or(...)`). `spec/vectors/checks.json` carries these cases.
+  - *Callers without a user* (lead, 2026-12-26). A run as a role compiles the context with the rules' role-run
+    polarity (2.3 "Role runs"): `$ctx companies` folds to any company, and a `$ctx user` or `$ctx company`
+    condition is refused unless another branch of the filter passes (`owner.isEmpty().or(owner.is(me.user))`
+    passes on an empty owner). For a portal caller (7.23) `user` and `company` are none and `companies` is
+    empty, and the filter is judged on those values: `in me.companies` fails, `isEmpty().or(...)` passes on an
+    empty field.
+  - *Answer* (lead, 2026-12-26). A failure rolls the write back with `422 ZN-H950`, naming the check, its
+    `message`, its `field` and the position or label of the op in the write set. It never carries a record id,
+    so no readability read is needed. A scope refusal is reported first: `ZN-H403`, and `ZN-H444` with its
+    follow-up read, stay as they are; only then `ZN-H950`.
+  - *Statement* (rule 17; lead, 2026-12-26). A read, never a raising guard (the guard stays for attach only).
+    Each `check_scopes` call that writes rows a caller check judges sends one `SELECT` more, which returns for
+    each (model, constraint) the op position of the first written row for which `(<condition>) IS NOT TRUE`
+    (`LIMIT 1` per check). It is pipelined in the same round trip as the scope aggregate and runs before any
+    delete of that call: one statement more per such call, no round trip more, and none otherwise. Nothing
+    raises, so the transaction is not aborted and the scope refusal can still be told first. `$ctx companies`
+    binds one array up to `ZN_COMPANIES_INLINE` and is the membership `EXISTS` on the user companies link above
+    it (7.1), so no larger list reaches the statement (rule 18). Only existing indexes are used: the rows by
+    their key `(tenant_id, id)`, the `EXISTS` by the link's `(tenant_id, source, target)`. The statement is
+    tenant filtered under FORCE RLS. Composing it into the scope aggregate was refused: a failure would not say
+    which check it was, and would merge a `403` with a `422`.
   - *Defaults need no membership test.* A default has no input but the logic params, and `company` there is
     always one of the user's companies (or null in a role run). A caller check on the same field judges
     whatever value lands on create, from the request, a default or a compute. A membership branch in a default
@@ -1205,7 +1223,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     bounded by the registry), queues, pub/sub, read replicas, sharding (one statement in the request's
     transaction), idempotency keys (a refused write writes nothing).
   - *Pull requests:* this contract; then the engine (the constraint, `zn check`, compile, vectors; the manifest
-    schema and reader) and the SDK side by side; then the server (the guard, `ZN-H950`, the job run log, tests
+    schema and reader) and the SDK side by side; then the server (the statement, `ZN-H950`, the job run log, tests
     at 5,001 companies and the budgets in `roundtrips.rs`).
 
 ### 2.3 Jobs and schedules (2026-11-22)
