@@ -45,6 +45,8 @@ const MARKUP_KEYS: ReadonlySet<string> = new Set(["innerhtml", "outerhtml"]);
 const SIZES: Readonly<Record<string, "page" | "columns" | "lanes" | "lane_page" | "rows">> = { page: "page", columns: "columns", lanes: "lanes", "lane-page": "lane_page", rows: "rows" };
 /** Every attribute a root may hold, each at most once. */
 const ROOT_KEYS: ReadonlySet<string> = new Set(["model", "name", "label", "group-by", ...Object.keys(SIZES), "start", "end"]);
+/** Blank text: only Unicode White_Space, the set of Rust's `char::is_whitespace` that `zn check` trims, so both sides call the same label blank (JS `trim()` differs: it strips U+FEFF, not U+0085). */
+const BLANK = /^\p{White_Space}*$/u;
 
 function refuse(why: string, fix: string, code: Code): never {
   throw new DefinitionError(why, fix, code);
@@ -207,8 +209,9 @@ function rootOf(file: string, nodes: readonly ViewNode[]): ViewElement {
 /**
  * Refuses, with ZN-E519 and the line, what `tools/guard.sh` refuses in the repository's own `.vue` files, the
  * bindings that could set an `on` key, `innerHTML` or `outerHTML` at run time, a plain attribute named with a
- * binding's prefix (`^`, `.`, `:`, `@`, `#`, `v-`), which the runtime may still read as a binding, and a plain
- * `innerHTML` or `outerHTML` attribute (any case, with any `-`).
+ * binding's prefix (`^`, `.`, `:`, `@`, `#`, `v-`), which the runtime may still read as a binding, a plain
+ * `innerHTML` or `outerHTML` attribute (any case, with any `-`), and `v-pre`, which the guard refuses in module
+ * views (decisions 4.2 part 11.1).
  */
 function refuseForms(file: string, element: ViewElement): void {
   const no = (line: number, what: string, fix: string): never => refuse(`${file}:${line}: ${what}, which rule 3 refuses`, fix, CODES.view);
@@ -222,6 +225,7 @@ function refuseForms(file: string, element: ViewElement): void {
   }
   for (const d of element.directives) {
     if (d.name === "html") return no(d.line, "v-html", "show the value with a field or a component");
+    if (d.name === "pre") return no(d.line, d.raw, "write the markup without v-pre: show literal text through a field or a component");
     if (d.name !== "bind") continue;
     if (d.argument === undefined) return no(d.line, `${d.raw} with no argument`, "bind each attribute by name, e.g. :label");
     if (d.dynamic) return no(d.line, `${d.raw}, a binding with a dynamic argument`, "bind each attribute by name, e.g. :label");
@@ -257,7 +261,7 @@ function declaration(file: string, module: string, name: string, root: ViewEleme
     refuse(`${at(written.line)}: name ${JSON.stringify(written.value ?? "")} is not the file's name, ${name}`, `write name="${name}", or leave it out: a view's name is its file's`, CODES.view);
   }
   const label = values.get("label");
-  if (label !== undefined && (label.value === undefined || label.value.trim() === "")) refuse(`${at(label.line)}: label is blank`, "write a short label, or leave it out", CODES.blank);
+  if (label !== undefined && (label.value === undefined || BLANK.test(label.value))) refuse(`${at(label.line)}: label is blank`, "write a short label, or leave it out", CODES.blank);
   const group = values.get("group-by");
   const sizes: Partial<Record<"page" | "columns" | "lanes" | "lane_page" | "rows", number>> = {};
   for (const [key, json] of Object.entries(SIZES)) {
