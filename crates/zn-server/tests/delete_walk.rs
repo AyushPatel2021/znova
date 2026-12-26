@@ -90,9 +90,9 @@ async fn delete_a_group(page: Option<u32>) -> Result<Counts> {
 fn a_delete_reaching_more_than_a_page_recomputes_every_row_it_reaches() -> Result {
     zn_sql::block_on(async {
         let default = delete_a_group(None).await?;
-        // The delete with its checks and recomputes; its walk is the lock of every row it reaches,
-        // the declare and the first page, sent together: three statements of one round trip (two
-        // before the lock, #741).
+        // The delete with its checks and recomputes; its walk is the lock (of the roots, the rows
+        // something hangs from and the rows a link targets), the declare and the first page, sent
+        // together: three statements of one round trip (two before the lock, #741).
         assert_eq!((default.statements, default.round_trips), (13, 10));
         // A page one row larger than the walk still holds all of it.
         let roomy = delete_a_group(Some(ROWS + 1)).await?;
@@ -393,18 +393,20 @@ fn a_row_attached_while_the_walk_locks_is_noted_and_its_order_recomputed() -> Re
         let calm = stocked(None).await?;
         let (answer, once) = measure(calm.delete(ACME, MIA, "sales:shelf", 1)).await;
         assert_eq!(answer?.0, StatusCode::NO_CONTENT);
-        // A line of order 1 (amount 7) added to lot 1, whose key lock the walk's lock waits on: a
-        // line is a leaf of this walk (nothing is walked below it), so the declare after the lock,
-        // whose snapshot follows the commit, reads it, and one walk is enough.
-        let leaf = delete_while_attaching(
+        // A line of order 1 (amount 7) added to lot 1, whose key lock the walk's lock waits on.
+        // Nothing hangs below a line, but a link (`picks`) targets lines, so the lock takes and
+        // counts them too: it counted the walk before the commit, the walk after it reads one line
+        // more, and the delete walks again, as below. (A true leaf needs one walk: zn-sql's
+        // `a_tag_a_link_targets_is_locked_and_counted_and_roots_alone_lock_with_no_edges`.)
+        let line = delete_while_attaching(
             "INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, \
              amount, lot) VALUES ({a}, 1, 'E', 1, 7, 7, 1)",
         )
         .await?;
         assert_eq!(
-            (leaf.statements, leaf.round_trips),
-            (once.statements, once.round_trips),
-            "a leaf attached: {leaf} against {once}"
+            (line.statements, line.round_trips),
+            (once.statements + 6, once.round_trips + 3),
+            "a line attached: {line} against {once}"
         );
         // A new lot on shelf 1 with a line of order 1 in it: the walk's lock waits on shelf 1,
         // then counts the walk it read before the commit, without that lot; the walk after it
@@ -455,10 +457,11 @@ fn the_walk_locks_up_to_the_lock_cap_and_reads_unlocked_past_it() -> Result {
         let calm = stocked(None).await?;
         let (answer, once) = measure(calm.delete(ACME, MIA, "sales:shelf", 1)).await;
         assert_eq!(answer?.0, StatusCode::NO_CONTENT);
-        // Deleting shelf 1, the lock's tags hold three rows (the shelf and lots 1 and 2): at a cap
-        // of three they are locked and checked, at two the walk is read as it is. Either way the
-        // delete sends what it sends at the default cap and recomputes every owner.
-        for cap in [3, 2, 1] {
+        // Deleting shelf 1, the lock's tags hold five rows (the shelf, lots 1 and 2, and lines 1 and
+        // 2, which a link targets): at a cap of five they are locked and checked, at four the walk
+        // is read as it is. Either way the delete sends what it sends at the default cap and
+        // recomputes every owner.
+        for cap in [5, 4, 1] {
             let s = stocked_capped(cap).await?;
             let (answer, sent) = measure(s.delete(ACME, MIA, "sales:shelf", 1)).await;
             let (status, body) = answer?;
@@ -658,6 +661,71 @@ fn a_leaf_moved_to_another_parent_during_the_walk_stays_and_its_owners_are_recom
         // Order 1 keeps lines 1, 3 and 4 (5 + 4 + 1); order 2 picks lines 1 and 3 (5 + 4).
         assert_eq!(sums(&s, 1).await?.0, "10");
         assert_eq!(sums(&s, 2).await?.1, "9");
+        Ok(())
+    })?
+}
+
+// ── a link row added during the delete | link rows attached during a walk (#741) ──
+
+/// Deletes `model` record `id` while another session, which added order 1's pick of line `line`
+/// and raised order 1's `picked` by `amount` (as the record API's write of that pick would), holds
+/// its key lock on the line; commits as soon as the delete waits on it. The pick goes with the line
+/// by the database's cascade: the delete must note it, so order 1's `picked` is recomputed to what
+/// is left.
+async fn delete_while_picking(model: &str, id: i64, line: i64, amount: i64) -> Result<Server> {
+    let s = stocked(None).await?;
+    let a = s.acme.0;
+    let picker = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+    picker
+        .script(&format!(
+            "SET application_name = 'zn_picker'; BEGIN; \
+             UPDATE sales_order SET picked = picked + {amount} WHERE tenant_id = {a} AND id = 1; \
+             INSERT INTO sales_order__picks (tenant_id, source, target) VALUES ({a}, 1, {line})"
+        ))
+        .await?;
+    let watcher = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+    let waits = "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_stat_activity w \
+                 JOIN pg_stat_activity b ON b.pid = ANY (pg_blocking_pids(w.pid)) \
+                 WHERE w.datname = current_database() AND b.application_name = 'zn_picker') \
+                 THEN RAISE EXCEPTION 'not blocked'; END IF; END $$";
+    let (deleted, committed) = tokio::join!(s.delete(ACME, MIA, model, id), async {
+        let mut blocked = false;
+        for _ in 0..100_000 {
+            if watcher.script(waits).await.is_ok() {
+                blocked = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        picker.script("COMMIT").await?;
+        if blocked {
+            Ok::<(), Box<dyn std::error::Error>>(())
+        } else {
+            Err("the delete never waited on the pick".into())
+        }
+    });
+    committed?;
+    let (status, body) = deleted?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    Ok(s)
+}
+
+#[test]
+fn a_link_added_to_a_deleted_row_during_the_delete_is_noted() -> Result {
+    zn_sql::block_on(async {
+        // Line 2 (amount 10) is a leaf of shelf 1's walk; a link targets lines, so the walk's lock
+        // takes it and the pick waits for it, then the walk's notes find the pick. Before, the pick
+        // committed while the cascade waited on it and went unnoted: order 1 kept a `picked` of 10.
+        let s = delete_while_picking("sales:shelf", 1, 2, 10).await?;
+        assert_eq!(
+            sums(&s, 1).await?,
+            ("5".to_owned(), "0".to_owned()),
+            "order 1 picks nothing that is left"
+        );
+        // Line 4 (amount 1) deleted on its own: nothing hangs below a line, but a link targets it,
+        // so its delete locks it first, alone.
+        let s = delete_while_picking("sales:order_line", 4, 4, 1).await?;
+        assert_eq!(sums(&s, 1).await?, ("19".to_owned(), "0".to_owned()));
         Ok(())
     })?
 }

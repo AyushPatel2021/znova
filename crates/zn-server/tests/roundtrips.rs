@@ -218,8 +218,8 @@ fn user_cases() -> Vec<Case> {
 }
 
 /// Deleting the order created by the cases before it. Its walk of what the delete reaches is a
-/// cursor declared with its first page behind the lock of every row it reaches, three statements
-/// in one round trip (docs/decisions.md 2.2 "On the write path, as built" and "Rows attached
+/// cursor declared with its first page behind the walk's lock (the roots, the rows something hangs
+/// from and the rows a link targets), three statements in one round trip (docs/decisions.md 2.2 "On the write path, as built" and "Rows attached
 /// during a walk", #741): 9 before the lock, 8 before the walk was a cursor (a capped read).
 fn delete_case(id: i64) -> Case {
     Case {
