@@ -525,9 +525,6 @@ fn the_schema_lists_the_rust_template_and_patch_keys() {
             },
         ],
     };
-    fn written<T: serde::Serialize>(value: &T) -> Value {
-        serde_json::to_value(value).unwrap_or_else(|e| panic!("{e}"))
-    }
     let element_json = written(&Node::Element(element.clone()));
     assert_eq!(
         keys(&defs["view_element"]["properties"]),
@@ -640,4 +637,9 @@ fn the_view_vectors_entries_are_in_the_contract_s_form() {
             );
         }
     }
+}
+
+/// `value` as the Rust types write it.
+fn written<T: serde::Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).unwrap_or_else(|e| panic!("{e}"))
 }

@@ -104,7 +104,7 @@ impl Grammar {
         self.close(0, &mut current, &mut seen);
         for c in name.chars() {
             let mut next = Vec::new();
-            seen.iter_mut().for_each(|s| *s = false);
+            seen.fill(false);
             for &pc in &current {
                 if let Some(Inst::Chars(ranges)) = self.program.get(pc)
                     && ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi)
