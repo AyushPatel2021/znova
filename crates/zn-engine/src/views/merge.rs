@@ -97,7 +97,9 @@ pub struct El {
     pub attributes: BTreeMap<String, Written<String>>,
     pub directives: Vec<Written<Directive>>,
     pub state: State,
-    keys: HashMap<String, KeyMark>,
+    /// Every write of each key, in order: a later write of the same module or one building on
+    /// the writer never hides an earlier writer from a module that sees neither.
+    keys: HashMap<String, Vec<KeyMark>>,
     moves: Vec<Move>,
     wrap: Option<OpRef>,
 }
@@ -814,7 +816,11 @@ impl Merger<'_, '_> {
             let earlier = self
                 .el(t)
                 .and_then(|e| e.keys.get(&key))
-                .filter(|mark| !self.sees(m, mark.op.patch + 1) && mark.value != value)
+                .and_then(|marks| {
+                    marks
+                        .iter()
+                        .find(|mark| !self.sees(m, mark.op.patch + 1) && mark.value != value)
+                })
                 .map(|mark| mark.op);
             if let Some(by) = earlier {
                 let message = format!(
@@ -854,7 +860,10 @@ impl Merger<'_, '_> {
                 }
                 _ => {}
             }
-            el.keys.insert(key, KeyMark { op: at, value });
+            el.keys
+                .entry(key)
+                .or_default()
+                .push(KeyMark { op: at, value });
         }
     }
 
@@ -867,15 +876,8 @@ impl Merger<'_, '_> {
         };
         let module = self.module_name(m);
         let id = self.el(e).and_then(|x| x.id.clone()).unwrap_or_default();
-        if dest == e || self.descendants(e).contains(&dest) {
-            let message = format!("moves {id:?} into itself");
-            self.refuse(
-                code::PATCH_TARGET,
-                &module,
-                self.op_pointer(at),
-                message,
-                "move it to an element outside it",
-            );
+        if dest == e || self.ancestors(m, dest).contains(&e) {
+            self.refuse_into_itself(at, &module, &id);
             return Flow::Go;
         }
         if let Some(by) = self.moved_or_wrapped_by_unseen(m, e) {
@@ -897,10 +899,16 @@ impl Merger<'_, '_> {
             );
             return Flow::Go;
         }
-        // The new place, judged with the element still where it is.
+        // The new place, judged with the element still where it is, in M's perspective: an anchor
+        // another module moved is at its slot, so the place, not `to`'s live position, decides
+        // whether the element would land inside itself.
         let Some((parent, index)) = self.place(at, m, op, dest, place, "to") else {
             return Flow::Go;
         };
+        if parent == e || self.descendants(e).contains(&parent) {
+            self.refuse_into_itself(at, &module, &id);
+            return Flow::Go;
+        }
         if !self.child_fits(parent, e) {
             let message = format!(
                 "<{}> takes no <{}> inside it",
@@ -1076,6 +1084,10 @@ impl Merger<'_, '_> {
         Some(match place {
             Place::Above | Place::Below => {
                 let anchor = self.anchor(m, t);
+                if let Some(holder) = self.detached(anchor) {
+                    self.hidden_anchor(at, m, t, holder, key);
+                    return None;
+                }
                 let parent = self.out.nodes.get(anchor).and_then(|n| n.parent)?;
                 let i = self
                     .children_of(parent)
@@ -1161,8 +1173,12 @@ impl Merger<'_, '_> {
                     if let Some(op) = n.op.filter(|&op| unseen(op)) {
                         return Some((op.patch + 1, format!("added {id:?}"), op));
                     }
-                    let mut keys: Vec<(&String, &KeyMark)> =
-                        e.keys.iter().filter(|(_, k)| unseen(k.op)).collect();
+                    let mut keys: Vec<(&String, &KeyMark)> = e
+                        .keys
+                        .iter()
+                        .flat_map(|(key, marks)| marks.iter().map(move |mark| (key, mark)))
+                        .filter(|(_, k)| unseen(k.op))
+                        .collect();
                     keys.sort_by_key(|(k, _)| k.as_str());
                     if let Some((key, mark)) = keys.first() {
                         return Some((
@@ -1417,10 +1433,9 @@ impl Merger<'_, '_> {
             }
             if self.sees(m, n.origin) {
                 out.push(p);
-                cur = self.pos(m, p);
-            } else {
-                cur = p;
             }
+            // A wrapper M does not see is seen through, at its slot when another module moved it.
+            cur = self.pos(m, p);
         }
         out
     }
@@ -1451,7 +1466,9 @@ impl Merger<'_, '_> {
         let mut a = self.pos(m, t);
         while let Some(p) = self.out.nodes.get(a).and_then(|n| n.parent) {
             match self.out.nodes.get(p) {
-                Some(n) if matches!(n.kind, Kind::Element(_)) && !self.sees(m, n.origin) => a = p,
+                Some(n) if matches!(n.kind, Kind::Element(_)) && !self.sees(m, n.origin) => {
+                    a = self.pos(m, p);
+                }
                 _ => break,
             }
         }
@@ -1471,16 +1488,24 @@ impl Merger<'_, '_> {
                 };
                 match &n.kind {
                     Kind::Slot { of, .. } => {
-                        if self.pos(m, *of) == ix {
+                        if self.pos(m, *of) != ix {
+                        } else if self
+                            .out
+                            .nodes
+                            .get(*of)
+                            .is_some_and(|w| !self.sees(m, w.origin))
+                        {
+                            // A wrapper M does not see, moved away: what it holds counts here.
+                            todo.extend(self.children_of(*of).iter().rev().copied());
+                        } else {
                             out.push(i);
                         }
                     }
                     Kind::Element(e) => {
-                        if e.state != State::Live
-                            || (self.sees(m, n.origin) && self.pos(m, ix) == ix)
-                        {
+                        let here = self.pos(m, ix) == ix;
+                        if e.state != State::Live || (self.sees(m, n.origin) && here) {
                             out.push(i);
-                        } else if !self.sees(m, n.origin) {
+                        } else if !self.sees(m, n.origin) && here {
                             todo.extend(n.children.iter().rev().copied());
                         }
                     }
@@ -1886,6 +1911,73 @@ impl Merger<'_, '_> {
             ok = false;
         }
         ok
+    }
+
+    /// When `ix` no longer renders because a stand-in above it dropped its subtree (a slot left in
+    /// an element another module removed or swapped since): that stand-in.
+    fn detached(&self, ix: usize) -> Option<usize> {
+        let mut cur = ix;
+        while let Some(p) = self.out.nodes.get(cur).and_then(|n| n.parent) {
+            if !self.children_of(p).contains(&cur) {
+                let mut holder = p;
+                while self.el(holder).is_some_and(|e| e.state == State::Live) {
+                    match self.out.nodes.get(holder).and_then(|n| n.parent) {
+                        Some(up) => holder = up,
+                        None => break,
+                    }
+                }
+                return Some(holder);
+            }
+            cur = p;
+        }
+        None
+    }
+
+    /// An `above` or `below` whose anchor, where M sees it, is inside what another module removed
+    /// or swapped (`ZN-E536`): the content would be hidden.
+    fn hidden_anchor(&mut self, at: OpRef, m: usize, t: usize, holder: usize, key: &str) {
+        let module = self.module_name(m);
+        let id = self.el(t).and_then(|e| e.id.clone()).unwrap_or_default();
+        let (holder_id, by) = match self.el(holder) {
+            Some(e) => {
+                let by = match e.state {
+                    State::Removed(op) | State::Swapped(op) => Some(op),
+                    State::Live => None,
+                };
+                (e.id.clone().unwrap_or_default(), by)
+            }
+            None => (String::new(), None),
+        };
+        let what = by.map_or_else(String::new, |op| {
+            format!(
+                ", which {} {} ({})",
+                self.module_name(op.patch + 1),
+                self.verb(op),
+                self.op_place(op)
+            )
+        });
+        let message = format!(
+            "for {module}, {id:?} is still where another module moved it from, inside {holder_id:?}{what}"
+        );
+        self.refuse(
+            code::PATCH_TARGET,
+            &module,
+            format!("{}/{key}", self.op_pointer(at)),
+            message,
+            "place next to an element that stays, or depend on the module that moved it",
+        );
+    }
+
+    /// A move whose element would land inside itself (`ZN-E536`).
+    fn refuse_into_itself(&mut self, at: OpRef, module: &str, id: &str) {
+        let message = format!("moves {id:?} into itself");
+        self.refuse(
+            code::PATCH_TARGET,
+            module,
+            self.op_pointer(at),
+            message,
+            "move it to an element outside it",
+        );
     }
 }
 

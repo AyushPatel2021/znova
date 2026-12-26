@@ -1164,3 +1164,132 @@ fn warnings_name_their_severity() {
     );
     assert_eq!(reg.warnings().len(), 1);
 }
+
+// ── pairs the property test found, by name ──
+
+#[test]
+fn an_add_next_to_an_element_whose_unseen_wrapper_moved_lands_at_the_wrappers_slot() {
+    let mover = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([
+            {"op": "wrap", "target": "customer", "with": {"tag": "group", "line": 3, "attributes": {"id": "who"}}, "line": 3},
+            {"op": "move", "target": "who", "to": "details", "place": "end", "line": 4}]),
+        )
+    };
+    let adder = patcher(
+        "delivery",
+        &["sales"],
+        &["delivery_address"],
+        &json!([add("customer", "below", &[field("delivery_address", 3)])]),
+    );
+    let want = "main(^who delivery_address quoted_on) tabs@1(details(lines who(customer)))";
+    assert_eq!(outline(vec![mover("mover"), adder.clone()]), want);
+    assert_eq!(outline(vec![mover("amover"), adder]), want);
+}
+
+#[test]
+fn a_set_meets_every_earlier_writer_of_its_key() {
+    let twice = patcher(
+        "discounts",
+        &["sales"],
+        &[],
+        &json!([
+            set("quoted_on", &json!({"widget": "date"})),
+            set("quoted_on", &json!({"widget": "date_short"}))
+        ]),
+    );
+    let once = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([set("quoted_on", &json!({"widget": "date"}))]),
+        )
+    };
+    assert_eq!(
+        only(vec![once("delivery"), twice.clone()]),
+        key(
+            code::PATCH_CONFLICT,
+            "discounts",
+            "/view_patches/0/ops/1/attributes/widget"
+        )
+    );
+    assert_eq!(
+        only(vec![once("zdelivery"), twice]),
+        key(
+            code::PATCH_CONFLICT,
+            "zdelivery",
+            "/view_patches/0/ops/0/attributes/widget"
+        )
+    );
+}
+
+#[test]
+fn an_add_next_to_a_slot_another_module_removed_since_is_refused_in_both_orders() {
+    let mover = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([
+            {"op": "move", "target": "customer", "to": "details", "place": "end", "line": 3},
+            remove("main")]),
+        )
+    };
+    let adder = patcher(
+        "delivery",
+        &["sales"],
+        &["delivery_address"],
+        &json!([add("customer", "below", &[field("delivery_address", 3)])]),
+    );
+    assert_eq!(
+        only(vec![mover("mover"), adder.clone()]),
+        key(code::PATCH_CONFLICT, "mover", "/view_patches/0/ops/1")
+    );
+    let found = run(vec![mover("amover"), adder]);
+    let [f] = found.as_slice() else {
+        panic!("one finding: {found:#?}");
+    };
+    assert_eq!(
+        (f.code, f.module.as_str(), f.pointer.as_str()),
+        (
+            code::PATCH_TARGET,
+            "delivery",
+            "/view_patches/0/ops/0/target"
+        )
+    );
+    assert!(
+        f.message.contains("inside \"main\", which amover removed"),
+        "{}",
+        f.message
+    );
+}
+
+#[test]
+fn a_move_into_itself_is_judged_where_the_module_sees_it() {
+    let mover = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([{"op": "move", "target": "quoted_on", "to": "details", "place": "end", "line": 3}]),
+        )
+    };
+    let putter = patcher(
+        "putter",
+        &["sales"],
+        &[],
+        &json!([{"op": "move", "target": "main", "to": "quoted_on", "place": "end", "line": 3}]),
+    );
+    assert_eq!(
+        only(vec![mover("mover"), putter.clone()]),
+        key(code::PATCH_TARGET, "putter", "/view_patches/0/ops/0")
+    );
+    assert_eq!(
+        only(vec![mover("amover"), putter]),
+        key(code::PATCH_TARGET, "putter", "/view_patches/0/ops/0")
+    );
+}

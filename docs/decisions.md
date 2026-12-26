@@ -8043,6 +8043,23 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    merged bounds; a `v-else` chain broken by an add and not by a stand-in; visibility by origin and by setter; one
    form per key; each policy line of part 5; the components golden test; `locate.rs`; traces 1 to 5 as tests;
    `contract.rs` and `zn-install --test examples` once PR 3 lands the examples.
+   *As built* (PR 2, 2026-12-26, #710; lead under autopilot). A naming value two elements of a file share gives every
+   holder `value@n`, the first included (`customer@1`, `customer@2`). The per-file bounds of a view point at
+   `/views/<i>/template` (nodes) and at the first node past the depth; a patch file's at `.../ops` with `ZN-E535`. Of
+   two elements with one id the later is named, at its `attributes/id` when the id is explicit, else the element. The
+   sibling rules of one file are `ZN-E530` at the directive (`v-else`, `v-slot`), the same rules broken only once
+   merged are `ZN-E538` at the op that caused them; the view's root counts as a component for a `v-slot` template
+   (its kind's slots) in both. A `<template>` takes only `key`, no global attribute: it renders no element, so the
+   attribute would be lost. A reference prop (`name`, `widget`, `action`, `roles`, `view`) is static, a bound one is
+   `ZN-E532`; `role-only`'s `roles` are space-separated ids, each visible to the module that wrote them. A wrong child
+   tag or a missing required prop is `ZN-E531`, content an op puts into a component that takes none is `ZN-E536`.
+   The registry stores the patches at load (`Registry::view_patches`, in install order then by id) and offers
+   `Registry::merged(id)` and `Registry::builds_on` to tools and tests. Every view whose file is clean is merged,
+   patched or not, and one walk of the merged tree judges each reference against the module that wrote it (a key a
+   `set` wrote by the setter's module, any other by the node's origin), with a `children` or `ref_many` field's
+   target as the scope inside it. `zn check` points a template or patch pointer at `views/<name>.vue`, at the deepest
+   `line` the manifest records along the pointer, then at the attribute's own line when it follows within a few
+   lines (`zn-cli` `check/locate.rs`).
 3. **TypeScript half**: `view-parse.ts` (full content, directive parts and expressions, the shorthand's expression,
    the compiler's white space), `view-tree.ts` (nodes, per-file bounds, policy, grammars, one form per key, static
    URLs, explicit ids), `view-patch.ts`, `view-files.ts` (`ZN-M053` lifted; patches counted apart from `MAX_VIEWS`),

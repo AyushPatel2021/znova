@@ -225,7 +225,17 @@ znova/
                                   grouping `E518`, generated names `E519`), `compile/group.rs` (the
                                   group route's groupable rule, `group::term`, which zn-server's
                                   `records/group.rs` calls), `tests/views.rs` with
-                                  `tests/fixtures/views.json` (the golden table of kinds)
+                                  `tests/fixtures/views.json` (the golden table of kinds); the views
+                                  pipeline's checks (decisions 4.4): `view_components.rs` (the
+                                  framework's components and widgets), `views/ids.rs` (element ids),
+                                  `views/policy.rs` (the element policy of part 5), `views/merge.rs`
+                                  (the merge of part 6: stand-ins, the gone map, slots, each module's
+                                  perspective), each with its `tests.rs` beside it,
+                                  `check/view_tree.rs` (each file's tree, `ZN-E519`, `E530`-`E533`),
+                                  `check/view_patches.rs` (patch files and the merged trees,
+                                  `E532`-`E538`), `tests/view_tree.rs`, `tests/view_patches.rs`,
+                                  `tests/view_vectors.rs` (`spec/vectors/views.json`) and
+                                  `benches/views_merge.rs`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -1041,8 +1051,9 @@ on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH a
 `ZN_MODULE_PATH`, `TMPDIR`, `XDG_CACHE_HOME`, `ZN_BUILD_DEFINITION_DEPTH`, `ZN_BUILD_DEFINITION_NODES`,
 `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`, `ZN_BUILD_DATA_ROWS` and `ZN_BUILD_DATA_BYTES` (as
 `zn help build` lists them); `zn check` runs no Node.js. `zn check` points each finding at the source file and line
-(`check/locate.rs`: the model, security or principal file, a view's `views/<name>.vue` at its root attribute, else
-the line in `dist/manifest.json`).
+(`check/locate.rs`: the model, security or principal file, a view's `views/<name>.vue` at its root attribute, a
+template or patch pointer's `views/<name>.vue` at the deepest line the manifest records, else the line in
+`dist/manifest.json`).
 `zn test` checks the bundle as an install does, has the SDK build a test module (`tests.ts`: the bundle,
 a `node:test`/`node:assert/strict` stand-in from `test-engine.ts`, each test file), and runs each case
 in QuickJS under the engine's limits, a fresh runtime after a case that hit one; frames map back to the
