@@ -1,0 +1,1846 @@
+{
+  "description": "Shared cases of the views pipeline (docs/decisions.md 4.4 part 3): each case is a module set of view and patch files, each file with its source as the build reads it and the manifest entry the build writes for it (the entry is what a hand-edited manifest holds when the build refuses the source). The SDK runs the cases whose side is both: it parses every source, requires its tree to equal the entry when the case is ok, and requires the expected code and line when it is not. zn-engine runs every case: it adds each module's entries to its test fixtures of the same name (crates/zn-engine/tests/fixtures), runs zn check, and requires exactly the expected finding (code, module, pointer, and severity error unless the case says warning) or none. A case only zn check can judge says side check, so none is skipped silently. Runners: PR 2 (zn-engine, tests/view_vectors.rs) and PR 3 (the SDK, test/view-policy.test.ts).",
+  "cases": [
+    {
+      "name": "a group of fields, a text and an interpolation",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <p>Total {{ record.total }}</p>\n  </group>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 2,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "p",
+                        "line": 4,
+                        "children": [
+                          {
+                            "text": "Total ",
+                            "line": 4
+                          },
+                          {
+                            "interpolation": "record.total",
+                            "line": 4
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "name": "a same-name shorthand carries the camelized argument as its expression",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <a :href :data-url>x</a>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "a",
+                    "line": 2,
+                    "directives": [
+                      {
+                        "name": "bind",
+                        "argument": "href",
+                        "expression": "href",
+                        "line": 2
+                      },
+                      {
+                        "name": "bind",
+                        "argument": "data-url",
+                        "expression": "dataUrl",
+                        "line": 2
+                      }
+                    ],
+                    "children": [
+                      {
+                        "text": "x",
+                        "line": 2
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "name": "a v-if, v-else-if and v-else chain on templates",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <template v-if=\"a\"><p>1</p></template>\n  <template v-else-if=\"b\"><p>2</p></template>\n  <template v-else><p>3</p></template>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "template",
+                    "line": 2,
+                    "directives": [
+                      {
+                        "name": "if",
+                        "expression": "a",
+                        "line": 2
+                      }
+                    ],
+                    "children": [
+                      {
+                        "tag": "p",
+                        "line": 2,
+                        "children": [
+                          {
+                            "text": "1",
+                            "line": 2
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "template",
+                    "line": 3,
+                    "directives": [
+                      {
+                        "name": "else-if",
+                        "expression": "b",
+                        "line": 3
+                      }
+                    ],
+                    "children": [
+                      {
+                        "tag": "p",
+                        "line": 3,
+                        "children": [
+                          {
+                            "text": "2",
+                            "line": 3
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "template",
+                    "line": 4,
+                    "directives": [
+                      {
+                        "name": "else",
+                        "line": 4
+                      }
+                    ],
+                    "children": [
+                      {
+                        "tag": "p",
+                        "line": 4,
+                        "children": [
+                          {
+                            "text": "3",
+                            "line": 4
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "name": "an update event with a closed modifier",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <field name=\"state\" @update:model-value.stop=\"changed\"/>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "field",
+                    "line": 2,
+                    "attributes": {
+                      "name": "state"
+                    },
+                    "directives": [
+                      {
+                        "name": "on",
+                        "argument": "update:model-value",
+                        "modifiers": [
+                          "stop"
+                        ],
+                        "expression": "changed",
+                        "line": 2
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "name": "a relative and an https link",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <a href=\"/orders\">o</a>\n  <a href=\"https://example.com/a\">e</a>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "a",
+                    "line": 2,
+                    "attributes": {
+                      "href": "/orders"
+                    },
+                    "children": [
+                      {
+                        "text": "o",
+                        "line": 2
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "a",
+                    "line": 3,
+                    "attributes": {
+                      "href": "https://example.com/a"
+                    },
+                    "children": [
+                      {
+                        "text": "e",
+                        "line": 3
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "name": "the element iframe is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <iframe></iframe>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "iframe",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "the element object is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <object></object>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "object",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "the element embed is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <embed></embed>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "embed",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "the element base is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <base></base>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "base",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "the element meta is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <meta></meta>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "meta",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "the element script is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <script></script>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "script",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "the element form is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <form></form>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "form",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "the element input is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <input></input>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "input",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "the element button is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <button></button>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "button",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "the element svg is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <svg></svg>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "svg",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "the element component is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <component></component>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "component",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "the element teleport is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <teleport></teleport>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "teleport",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "a tag with a capital is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <Group></Group>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "Group",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0"
+      }
+    },
+    {
+      "name": "a javascript link is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <a href=\"JaVaScRiPt:alert(1)\">x</a>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "a",
+                    "line": 2,
+                    "attributes": {
+                      "href": "JaVaScRiPt:alert(1)"
+                    },
+                    "children": [
+                      {
+                        "text": "x",
+                        "line": 2
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0/attributes/href"
+      }
+    },
+    {
+      "name": "a tab inside the scheme does not hide it",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <a href=\"java\tscript:alert(1)\">x</a>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "a",
+                    "line": 2,
+                    "attributes": {
+                      "href": "java\tscript:alert(1)"
+                    },
+                    "children": [
+                      {
+                        "text": "x",
+                        "line": 2
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0/attributes/href"
+      }
+    },
+    {
+      "name": "a backslash in a link is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <a href=\"/\\evil.example\">x</a>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "a",
+                    "line": 2,
+                    "attributes": {
+                      "href": "/\\evil.example"
+                    },
+                    "children": [
+                      {
+                        "text": "x",
+                        "line": 2
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0/attributes/href"
+      }
+    },
+    {
+      "name": "srcdoc is refused on any element",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <div srcdoc=\"x\"></div>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "div",
+                    "line": 2,
+                    "attributes": {
+                      "srcdoc": "x"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0/attributes/srcdoc"
+      }
+    },
+    {
+      "name": "srcset is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <img src=\"/a.png\" srcset=\"/b.png 2x\">\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "img",
+                    "line": 2,
+                    "attributes": {
+                      "src": "/a.png",
+                      "srcset": "/b.png 2x"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0/attributes/srcset"
+      }
+    },
+    {
+      "name": "a camel modifier on a binding is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <div :inner-h-t-m-l.camel=\"x\"></div>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "div",
+                    "line": 2,
+                    "directives": [
+                      {
+                        "name": "bind",
+                        "argument": "inner-h-t-m-l",
+                        "modifiers": [
+                          "camel"
+                        ],
+                        "expression": "x",
+                        "line": 2
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0/directives/0"
+      }
+    },
+    {
+      "name": "a v-on with no argument is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <div v-on=\"listeners\"></div>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "div",
+                    "line": 2,
+                    "directives": [
+                      {
+                        "name": "on",
+                        "expression": "listeners",
+                        "line": 2
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0/directives/0"
+      }
+    },
+    {
+      "name": "a custom directive is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <div v-focus=\"x\"></div>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "div",
+                    "line": 2,
+                    "directives": [
+                      {
+                        "name": "focus",
+                        "expression": "x",
+                        "line": 2
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0/directives/0"
+      }
+    },
+    {
+      "name": "two forms of one key are refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <field name=\"total\" label=\"Sum\" :label=\"l\"/>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "field",
+                    "line": 2,
+                    "attributes": {
+                      "label": "Sum",
+                      "name": "total"
+                    },
+                    "directives": [
+                      {
+                        "name": "bind",
+                        "argument": "label",
+                        "expression": "l",
+                        "line": 2
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E530",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0/directives/0"
+      }
+    },
+    {
+      "name": "a bound id is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <div :id=\"x\"></div>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "div",
+                    "line": 2,
+                    "directives": [
+                      {
+                        "name": "bind",
+                        "argument": "id",
+                        "expression": "x",
+                        "line": 2
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E533",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0/directives/0"
+      }
+    },
+    {
+      "name": "a malformed id is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <div id=\"Main-box\"></div>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "div",
+                    "line": 2,
+                    "attributes": {
+                      "id": "Main-box"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E533",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/views/0/template/0/attributes/id"
+      }
+    },
+    {
+      "name": "an id twice in one file is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <div id=\"box\"></div>\n  <p id=\"box\"></p>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "div",
+                    "line": 2,
+                    "attributes": {
+                      "id": "box"
+                    }
+                  },
+                  {
+                    "tag": "p",
+                    "line": 3,
+                    "attributes": {
+                      "id": "box"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E533",
+        "module": "sales",
+        "line": 3,
+        "pointer": "/views/0/template/1/attributes/id"
+      }
+    },
+    {
+      "name": "an explicit id equal to another element's naming attribute clashes",
+      "side": "check",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <div id=\"customer\"></div>\n  <field name=\"customer\"/>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "div",
+                    "line": 2,
+                    "attributes": {
+                      "id": "customer"
+                    }
+                  },
+                  {
+                    "tag": "field",
+                    "line": 3,
+                    "attributes": {
+                      "name": "customer"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E533",
+        "module": "sales",
+        "line": 3,
+        "pointer": "/views/0/template/1"
+      }
+    },
+    {
+      "name": "a field added below a named element",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 2,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "field",
+                        "line": 4,
+                        "attributes": {
+                          "name": "state"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "file": "views/order_form_more.vue",
+              "source": "<patch view=\"sales:order_form\">\n  <add target=\"customer\" place=\"below\">\n    <field name=\"total\"/>\n  </add>\n</patch>\n",
+              "entry": {
+                "id": "sales:order_form_more",
+                "view": "sales:order_form",
+                "line": 1,
+                "ops": [
+                  {
+                    "op": "add",
+                    "target": "customer",
+                    "place": "below",
+                    "content": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "total"
+                        }
+                      }
+                    ],
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "name": "a set of a static key and an unset",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 2,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "field",
+                        "line": 4,
+                        "attributes": {
+                          "name": "state"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "file": "views/order_form_more.vue",
+              "source": "<patch view=\"sales:order_form\">\n  <set target=\"state\" label=\"Stage\" unset=\"help\"/>\n</patch>\n",
+              "entry": {
+                "id": "sales:order_form_more",
+                "view": "sales:order_form",
+                "line": 1,
+                "ops": [
+                  {
+                    "op": "set",
+                    "target": "state",
+                    "attributes": {
+                      "label": "Stage"
+                    },
+                    "unset": [
+                      "help"
+                    ],
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": "ok"
+    },
+    {
+      "name": "a set of id is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 2,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "field",
+                        "line": 4,
+                        "attributes": {
+                          "name": "state"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "file": "views/order_form_more.vue",
+              "source": "<patch view=\"sales:order_form\">\n  <set target=\"state\" id=\"x\"/>\n</patch>\n",
+              "entry": {
+                "id": "sales:order_form_more",
+                "view": "sales:order_form",
+                "line": 1,
+                "ops": [
+                  {
+                    "op": "set",
+                    "target": "state",
+                    "attributes": {
+                      "id": "x"
+                    },
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E535",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/view_patches/0/ops/0/attributes/id"
+      }
+    },
+    {
+      "name": "an index without the index place is refused",
+      "side": "check",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 2,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "field",
+                        "line": 4,
+                        "attributes": {
+                          "name": "state"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "file": "views/order_form_more.vue",
+              "source": "<patch view=\"sales:order_form\">\n  <add target=\"main\" place=\"end\" index=\"1\">\n    <field name=\"total\"/>\n  </add>\n</patch>\n",
+              "entry": {
+                "id": "sales:order_form_more",
+                "view": "sales:order_form",
+                "line": 1,
+                "ops": [
+                  {
+                    "op": "add",
+                    "target": "main",
+                    "place": "end",
+                    "index": 1,
+                    "content": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "total"
+                        }
+                      }
+                    ],
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E535",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/view_patches/0/ops/0/index"
+      }
+    },
+    {
+      "name": "a patch with a script block is refused",
+      "side": "both",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 2,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "field",
+                        "line": 4,
+                        "attributes": {
+                          "name": "state"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "file": "views/order_form_more.vue",
+              "source": "<patch view=\"sales:order_form\">\n  <remove target=\"state\"/>\n</patch>\n<script setup lang=\"ts\">\nconst a = 1;\n</script>\n",
+              "entry": {
+                "id": "sales:order_form_more",
+                "view": "sales:order_form",
+                "line": 1,
+                "ops": [
+                  {
+                    "op": "remove",
+                    "target": "state",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E535",
+        "module": "sales",
+        "line": 4,
+        "pointer": "/view_patches/0"
+      }
+    },
+    {
+      "name": "a target no element has is refused",
+      "side": "check",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 2,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "field",
+                        "line": 4,
+                        "attributes": {
+                          "name": "state"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "file": "views/order_form_more.vue",
+              "source": "<patch view=\"sales:order_form\">\n  <remove target=\"notes\"/>\n</patch>\n",
+              "entry": {
+                "id": "sales:order_form_more",
+                "view": "sales:order_form",
+                "line": 1,
+                "ops": [
+                  {
+                    "op": "remove",
+                    "target": "notes",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E536",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/view_patches/0/ops/0/target"
+      }
+    },
+    {
+      "name": "a path that does not hold is refused",
+      "side": "check",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 2,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "field",
+                        "line": 4,
+                        "attributes": {
+                          "name": "state"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "file": "views/order_form_more.vue",
+              "source": "<patch view=\"sales:order_form\">\n  <remove target=\"state > main\"/>\n</patch>\n",
+              "entry": {
+                "id": "sales:order_form_more",
+                "view": "sales:order_form",
+                "line": 1,
+                "ops": [
+                  {
+                    "op": "remove",
+                    "target": "state > main",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E536",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/view_patches/0/ops/0/target"
+      }
+    },
+    {
+      "name": "a move into its own subtree is refused",
+      "side": "check",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 2,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "field",
+                        "line": 4,
+                        "attributes": {
+                          "name": "state"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "file": "views/order_form_more.vue",
+              "source": "<patch view=\"sales:order_form\">\n  <move target=\"main\" to=\"customer\" place=\"end\"/>\n</patch>\n",
+              "entry": {
+                "id": "sales:order_form_more",
+                "view": "sales:order_form",
+                "line": 1,
+                "ops": [
+                  {
+                    "op": "move",
+                    "target": "main",
+                    "to": "customer",
+                    "place": "end",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E536",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/view_patches/0/ops/0"
+      }
+    },
+    {
+      "name": "a target reached by position warns",
+      "side": "check",
+      "modules": [
+        {
+          "module": "sales",
+          "files": [
+            {
+              "file": "views/order_form.vue",
+              "source": "<form-view model=\"sales:order\">\n  <group id=\"main\">\n    <field name=\"customer\"/>\n    <field name=\"state\"/>\n  </group>\n</form-view>\n",
+              "entry": {
+                "id": "sales:order_form",
+                "kind": "form",
+                "model": "sales:order",
+                "template": [
+                  {
+                    "tag": "group",
+                    "line": 2,
+                    "attributes": {
+                      "id": "main"
+                    },
+                    "children": [
+                      {
+                        "tag": "field",
+                        "line": 3,
+                        "attributes": {
+                          "name": "customer"
+                        }
+                      },
+                      {
+                        "tag": "field",
+                        "line": 4,
+                        "attributes": {
+                          "name": "state"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            {
+              "file": "views/order_form_more.vue",
+              "source": "<patch view=\"sales:order_form\">\n  <remove target=\"field@1\"/>\n</patch>\n",
+              "entry": {
+                "id": "sales:order_form_more",
+                "view": "sales:order_form",
+                "line": 1,
+                "ops": [
+                  {
+                    "op": "remove",
+                    "target": "field@1",
+                    "line": 2
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "code": "ZN-E534",
+        "module": "sales",
+        "line": 2,
+        "pointer": "/view_patches/0/ops/0/target",
+        "severity": "warning"
+      }
+    }
+  ]
+}

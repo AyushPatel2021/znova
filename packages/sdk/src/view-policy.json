@@ -1,0 +1,265 @@
+{
+  "html": {
+    "a": [
+      "href",
+      "hreflang",
+      "rel",
+      "target"
+    ],
+    "abbr": [],
+    "b": [],
+    "blockquote": [
+      "cite"
+    ],
+    "br": [],
+    "caption": [],
+    "code": [],
+    "dd": [],
+    "div": [],
+    "dl": [],
+    "dt": [],
+    "em": [],
+    "figcaption": [],
+    "figure": [],
+    "footer": [],
+    "h1": [],
+    "h2": [],
+    "h3": [],
+    "h4": [],
+    "h5": [],
+    "h6": [],
+    "header": [],
+    "hr": [],
+    "i": [],
+    "img": [
+      "alt",
+      "decoding",
+      "height",
+      "loading",
+      "src",
+      "width"
+    ],
+    "kbd": [],
+    "li": [
+      "value"
+    ],
+    "main": [],
+    "mark": [],
+    "nav": [],
+    "ol": [
+      "reversed",
+      "start",
+      "type"
+    ],
+    "p": [],
+    "pre": [],
+    "q": [
+      "cite"
+    ],
+    "s": [],
+    "section": [],
+    "small": [],
+    "span": [],
+    "strong": [],
+    "sub": [],
+    "sup": [],
+    "table": [],
+    "tbody": [],
+    "td": [
+      "colspan",
+      "headers",
+      "rowspan"
+    ],
+    "tfoot": [],
+    "th": [
+      "abbr",
+      "colspan",
+      "headers",
+      "rowspan",
+      "scope"
+    ],
+    "thead": [],
+    "time": [
+      "datetime"
+    ],
+    "tr": [],
+    "u": [],
+    "ul": []
+  },
+  "global": [
+    "class",
+    "dir",
+    "id",
+    "key",
+    "lang",
+    "role",
+    "title"
+  ],
+  "global_prefixes": [
+    "aria-",
+    "data-"
+  ],
+  "text_bindings": [
+    "textContent",
+    "innerText",
+    "value"
+  ],
+  "refused_attributes": [
+    "innerHTML",
+    "is",
+    "outerHTML",
+    "ping",
+    "srcdoc",
+    "srcset",
+    "style"
+  ],
+  "refused_tags": [
+    "applet",
+    "base",
+    "button",
+    "embed",
+    "form",
+    "frame",
+    "frameset",
+    "iframe",
+    "input",
+    "link",
+    "math",
+    "meta",
+    "noscript",
+    "object",
+    "script",
+    "select",
+    "style",
+    "svg",
+    "textarea",
+    "component",
+    "keep-alive",
+    "slot",
+    "suspense",
+    "teleport",
+    "transition",
+    "transition-group"
+  ],
+  "url_attributes": [
+    "href",
+    "src",
+    "action",
+    "formaction",
+    "xlink:href",
+    "data",
+    "poster",
+    "cite",
+    "background",
+    "codebase"
+  ],
+  "url_schemes": [
+    "https",
+    "http",
+    "mailto",
+    "tel"
+  ],
+  "directives": {
+    "if": {
+      "argument": "none",
+      "expression": "required",
+      "modifiers": []
+    },
+    "else-if": {
+      "argument": "none",
+      "expression": "required",
+      "modifiers": []
+    },
+    "else": {
+      "argument": "none",
+      "expression": "none",
+      "modifiers": []
+    },
+    "for": {
+      "argument": "none",
+      "expression": "required",
+      "modifiers": []
+    },
+    "show": {
+      "argument": "none",
+      "expression": "required",
+      "modifiers": []
+    },
+    "bind": {
+      "argument": "required",
+      "expression": "required",
+      "modifiers": []
+    },
+    "on": {
+      "argument": "required",
+      "expression": "optional",
+      "modifiers": [
+        "stop",
+        "prevent",
+        "self",
+        "once",
+        "capture",
+        "passive",
+        "exact",
+        "left",
+        "right",
+        "middle",
+        "enter",
+        "esc",
+        "tab",
+        "space",
+        "up",
+        "down",
+        "delete",
+        "ctrl",
+        "shift",
+        "alt",
+        "meta"
+      ]
+    },
+    "slot": {
+      "argument": "optional",
+      "expression": "optional",
+      "modifiers": []
+    },
+    "model": {
+      "argument": "optional",
+      "expression": "required",
+      "modifiers": [
+        "lazy",
+        "number",
+        "trim"
+      ]
+    },
+    "text": {
+      "argument": "none",
+      "expression": "required",
+      "modifiers": []
+    },
+    "once": {
+      "argument": "none",
+      "expression": "none",
+      "modifiers": []
+    },
+    "memo": {
+      "argument": "none",
+      "expression": "required",
+      "modifiers": []
+    }
+  },
+  "set_refused": [
+    "id",
+    "for",
+    "slot",
+    "else",
+    "else-if",
+    "model"
+  ],
+  "grammars": {
+    "tag": "[a-z][a-z0-9]*(-[a-z0-9]+)*",
+    "argument": "[a-z][a-zA-Z0-9-]*",
+    "event": "[a-z][a-zA-Z0-9-]*(:[a-z][a-zA-Z0-9-]*)?",
+    "suffix": "[a-z][a-z0-9-]*",
+    "id": "[a-z][a-z0-9_]*"
+  }
+}

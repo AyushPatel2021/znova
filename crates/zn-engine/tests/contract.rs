@@ -432,7 +432,7 @@ fn examples_cover_the_privacy_contract() {
 /// write (decisions 4.2 part 11.3), and its top-level keys include `views` between `patches` and `logic`.
 #[test]
 fn the_schema_lists_the_rust_view_keys() {
-    use zn_engine::manifest::{Axis, Bucket, GroupTerm, View};
+    use zn_engine::manifest::{Axis, Bucket, GroupTerm, Node, View};
     let schema = read_json(&spec().join("manifest.schema.json"));
     let keys = |v: &Value| -> Vec<String> {
         let mut k: Vec<String> = v
@@ -458,6 +458,10 @@ fn the_schema_lists_the_rust_view_keys() {
         rows: Some(1),
         start: Some("quoted_on".into()),
         end: Some("closed_on".into()),
+        template: vec![Node::Text {
+            text: "Total".into(),
+            line: 2,
+        }],
     };
     let written = serde_json::to_value(&every).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
@@ -480,4 +484,160 @@ fn the_schema_lists_the_rust_view_keys() {
         at("patches").is_some() && at("patches") < at("views") && at("views") < at("logic"),
         "views sits between patches and logic"
     );
+}
+
+/// `spec/manifest.schema.json` lists exactly the keys of a template node (each form), a directive,
+/// a view patch and an op the Rust types write (docs/decisions.md 4.4 part 1), and its top-level
+/// keys hold `view_patches` between `views` and `logic`.
+#[test]
+fn the_schema_lists_the_rust_template_and_patch_keys() {
+    use std::collections::BTreeMap;
+    use zn_engine::manifest::{Directive, Element, Node, Op, OpKind, Place, ViewPatch};
+    let schema = read_json(&spec().join("manifest.schema.json"));
+    let defs = &schema["$defs"];
+    let keys = |v: &Value| -> Vec<String> {
+        let mut k: Vec<String> = v
+            .as_object()
+            .map_or_else(Vec::new, |o| o.keys().cloned().collect());
+        k.sort();
+        k
+    };
+    let directive = Directive {
+        name: "on".into(),
+        argument: Some("click".into()),
+        modifiers: vec!["stop".into()],
+        expression: Some("go()".into()),
+        line: 3,
+    };
+    let element = Element {
+        tag: "group".into(),
+        line: 2,
+        attributes: BTreeMap::from([("id".to_owned(), "main".to_owned())]),
+        directives: vec![directive.clone()],
+        children: vec![
+            Node::Text {
+                text: "Total".into(),
+                line: 4,
+            },
+            Node::Interpolation {
+                interpolation: "record.total".into(),
+                line: 5,
+            },
+        ],
+    };
+    fn written<T: serde::Serialize>(value: &T) -> Value {
+        serde_json::to_value(value).unwrap_or_else(|e| panic!("{e}"))
+    }
+    let element_json = written(&Node::Element(element.clone()));
+    assert_eq!(
+        keys(&defs["view_element"]["properties"]),
+        keys(&element_json),
+        "manifest.schema.json element keys differ from manifest::Element"
+    );
+    assert_eq!(
+        keys(&defs["view_node"]["oneOf"][1]["properties"]),
+        keys(&element_json["children"][0]),
+        "manifest.schema.json text keys differ from manifest::Node::Text"
+    );
+    assert_eq!(
+        keys(&defs["view_node"]["oneOf"][2]["properties"]),
+        keys(&element_json["children"][1]),
+        "manifest.schema.json interpolation keys differ from manifest::Node::Interpolation"
+    );
+    assert_eq!(
+        keys(&defs["view_directive"]["properties"]),
+        keys(&written(&directive)),
+        "manifest.schema.json directive keys differ from manifest::Directive"
+    );
+    let op = Op {
+        op: OpKind::Add,
+        target: "customer".into(),
+        to: Some("details".into()),
+        place: Some(Place::Index),
+        index: Some(0),
+        attributes: BTreeMap::from([("label".to_owned(), "Sum".to_owned())]),
+        directives: vec![directive],
+        unset: vec!["help".into()],
+        content: Some(vec![]),
+        with: Some(element),
+        line: 6,
+    };
+    let patch = ViewPatch {
+        id: "sales:order_form_more".into(),
+        view: "sales:order_form".into(),
+        line: 1,
+        ops: vec![op],
+    };
+    let patch_json = written(&patch);
+    assert_eq!(
+        keys(&defs["view_patch"]["properties"]),
+        keys(&patch_json),
+        "manifest.schema.json view patch keys differ from manifest::ViewPatch"
+    );
+    assert_eq!(
+        keys(&defs["view_op"]["properties"]),
+        keys(&patch_json["ops"][0]),
+        "manifest.schema.json op keys differ from manifest::Op"
+    );
+    let text =
+        fs::read_to_string(spec().join("manifest.schema.json")).unwrap_or_else(|e| panic!("{e}"));
+    let at = |k: &str| text.find(&format!("\n    \"{k}\": {{"));
+    assert!(
+        at("views").is_some()
+            && at("views") < at("view_patches")
+            && at("view_patches") < at("logic"),
+        "view_patches sits between views and logic"
+    );
+}
+
+/// Every manifest entry of `spec/vectors/views.json` reads as the Rust types read a view or a view
+/// patch and writes back unchanged, so the shared cases (docs/decisions.md 4.4 part 3) stay in the
+/// contract's form before each half adds its runner; every case names its side and its expectation.
+#[test]
+fn the_view_vectors_entries_are_in_the_contract_s_form() {
+    use zn_engine::manifest::{View, ViewPatch};
+    let vectors = read_json(&spec().join("vectors/views.json"));
+    let cases = vectors["cases"].as_array().map_or(&[][..], Vec::as_slice);
+    assert!(!cases.is_empty(), "views.json holds cases");
+    for case in cases {
+        let name = case["name"].as_str().unwrap_or_default();
+        assert!(
+            matches!(case["side"].as_str(), Some("both" | "check")),
+            "{name}: side"
+        );
+        assert!(
+            case["expect"] == "ok" || case["expect"]["code"].is_string(),
+            "{name}: expect"
+        );
+        let files = case["modules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|m| m["files"].as_array().into_iter().flatten());
+        for file in files {
+            let entry = &file["entry"];
+            let back = if entry.get("ops").is_some() {
+                serde_json::from_value::<ViewPatch>(entry.clone())
+                    .map(|p| serde_json::to_value(p).unwrap_or_default())
+            } else {
+                serde_json::from_value::<View>(entry.clone())
+                    .map(|v| serde_json::to_value(v).unwrap_or_default())
+            };
+            match back {
+                Ok(written) => assert_eq!(&written, entry, "{name}: written back unchanged"),
+                Err(e) => panic!("{name}: {e}"),
+            }
+            assert!(file["source"].is_string(), "{name}: source");
+        }
+    }
+    let urls = read_json(&spec().join("vectors/url.json"));
+    for case in urls["cases"].as_array().into_iter().flatten() {
+        for mode in ["mail", "app"] {
+            assert!(
+                matches!(case[mode].as_str(), Some("ok" | "refused")),
+                "url.json {}: {mode}",
+                case["value"]
+            );
+        }
+    }
 }

@@ -176,3 +176,111 @@ fn a_term_with_neither_bucket_nor_axis_writes_its_bare_name() {
         r#"{"field":"since","bucket":"week"}"#
     );
 }
+
+// ── templates and view patches in the manifest | views pipeline contract (#710) ──
+
+/// A manifest of `MODULE` with `views` and `view_patches` (compact JSON lists) between the
+/// patches and the logic, as the build writes them.
+fn manifest_with_patches(views: &str, view_patches: &str) -> String {
+    format!(
+        r#"{{"format":1,"module":{MODULE},"patches":[{{"id":"sales:footer","source":"x"}}],"views":{views},"view_patches":{view_patches},"logic":{{"file":"dist/logic.js","sha256":"{}","exports":[],"files":[]}}}}"#,
+        "0".repeat(64)
+    )
+}
+
+/// `levels` elements nested inside each other, the innermost holding a text.
+fn nested(levels: usize) -> String {
+    let mut node = r#"{"text":"x","line":1}"#.to_owned();
+    for _ in 0..levels {
+        node = format!(r#"{{"tag":"div","line":1,"children":[{node}]}}"#);
+    }
+    node
+}
+
+#[test]
+fn a_template_and_view_patches_round_trip_byte_for_byte_after_views() {
+    let views = concat!(
+        r#"[{"id":"sales:order_form","kind":"form","model":"sales:order","template":["#,
+        r#"{"tag":"group","line":2,"attributes":{"id":"main"},"children":["#,
+        r#"{"tag":"field","line":3,"attributes":{"name":"customer"},"directives":[{"name":"bind","argument":"label","expression":"label","line":3}]}]},"#,
+        r#"{"text":"Total","line":5}]}]"#
+    );
+    let view_patches = concat!(
+        r#"[{"id":"sales:order_form_more","view":"sales:order_form","line":1,"ops":["#,
+        r#"{"op":"add","target":"customer","place":"below","content":[{"tag":"field","line":3,"attributes":{"name":"note"}}],"line":2}]}]"#
+    );
+    let text = manifest_with_patches(views, view_patches);
+    let manifest: Manifest = serde_json::from_str(&text).expect("valid manifest");
+    assert_eq!(manifest.views[0].template.len(), 2);
+    assert_eq!(manifest.view_patches.len(), 1);
+    assert_eq!(serde_json::to_string(&manifest).expect("serializes"), text);
+}
+
+#[test]
+fn an_empty_template_or_view_patches_is_left_out_never_written_empty() {
+    let empty_template = manifest_text(
+        r#"[{"id":"sales:order_form","kind":"form","model":"sales:order","template":[]}]"#,
+    );
+    let error = serde_json::from_str::<Manifest>(&empty_template).expect_err("refused");
+    assert!(
+        error.to_string().contains("an empty list is left out"),
+        "{error}"
+    );
+    let empty_patches = manifest_with_patches(
+        r#"[{"id":"sales:order_form","kind":"form","model":"sales:order"}]"#,
+        "[]",
+    );
+    let error = serde_json::from_str::<Manifest>(&empty_patches).expect_err("refused");
+    assert!(
+        error.to_string().contains("an empty list is left out"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_deepest_view_and_patch_parse_under_serde_json_s_recursion_stop() {
+    // A view's root is at depth 1, so its template holds MAX_VIEW_DEPTH - 1 levels: 30 nested
+    // elements and the text inside them. Each level is two JSON levels (a node and its
+    // `children`), plus the manifest's own five (manifest, views, view, template, node): 67 of
+    // serde_json's 128, a margin of 61.
+    let deepest = nested(MAX_VIEW_DEPTH - 2);
+    let view = manifest_text(&format!(
+        r#"[{{"id":"sales:order_form","kind":"form","model":"sales:order","template":[{deepest}]}}]"#
+    ));
+    let manifest: Manifest = serde_json::from_str(&view).expect("the deepest view parses");
+    assert_eq!(serde_json::to_string(&manifest).expect("serializes"), view);
+    // A patch: `<patch>` at 1, its op at 2, its content from 3, so 29 nested elements and a text:
+    // under an op, `content`, `ops`, the patch and `view_patches`, 67 levels again.
+    let content = nested(MAX_VIEW_DEPTH - 3);
+    let patch = manifest_with_patches(
+        r#"[{"id":"sales:order_form","kind":"form","model":"sales:order"}]"#,
+        &format!(
+            r#"[{{"id":"sales:order_form_more","view":"sales:order_form","line":1,"ops":[{{"op":"add","target":"a","place":"end","content":[{content}],"line":2}}]}}]"#
+        ),
+    );
+    let manifest: Manifest = serde_json::from_str(&patch).expect("the deepest patch parses");
+    assert_eq!(serde_json::to_string(&manifest).expect("serializes"), patch);
+    // serde_json's stop stays on: a tree far past the bound fails to parse rather than
+    // exhausting the stack (zn check refuses a deep tree long before, ZN-E519).
+    let past = manifest_text(&format!(
+        r#"[{{"id":"sales:order_form","kind":"form","model":"sales:order","template":[{}]}}]"#,
+        nested(70)
+    ));
+    let error = serde_json::from_str::<Manifest>(&past).expect_err("past the stop");
+    assert!(
+        error.to_string().contains("recursion limit exceeded"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_pipeline_limits_are_the_decided_values() {
+    assert_eq!(MAX_VIEW_ATTR_BYTES, 4096);
+    assert_eq!(MAX_VIEW_ATTRS, 64);
+    assert_eq!(MAX_VIEW_ID_BYTES, 63);
+    assert_eq!(MAX_TARGET_STEPS, 8);
+    assert_eq!(MAX_VIEW_PATCHES, 512);
+    assert_eq!(MAX_PATCH_OPS, 256);
+    assert_eq!(MAX_MERGED_VIEW_NODES, 50_000);
+    assert_eq!(MAX_MERGED_VIEW_DEPTH, 64);
+}
