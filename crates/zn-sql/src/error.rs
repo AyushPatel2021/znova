@@ -282,8 +282,8 @@ impl DbError {
     }
 
     /// How soon a retry may get past this error, for every channel's answer (`Retry-After`): every
-    /// connection busy and a lock wait 1 s, a statement past its bound 2 s; `None` for anything a
-    /// quick retry does not fix.
+    /// connection busy, a lock wait and a delete's walk that did not settle 1 s, a statement past
+    /// its bound 2 s; `None` for anything a quick retry does not fix.
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
@@ -822,5 +822,20 @@ mod tests {
             let text = e.to_string();
             assert!(text.starts_with("ZN-S335") && text.contains(says), "{text}");
         }
+    }
+
+    // ── a delete's walk that did not settle | rows attached during a walk (#741) ──
+
+    #[test]
+    fn an_unsettled_walk_has_its_code_and_a_short_retry() {
+        let e = DbError::Unsettled { tries: 3 };
+        assert_eq!(e.code(), "ZN-S333");
+        assert_eq!(
+            e.to_string(),
+            "ZN-S333: the rows below a delete kept changing while it locked them (3 walks); \
+             nothing was deleted, retry shortly"
+        );
+        assert_eq!(e.sqlstate(), None);
+        assert_eq!(e.retry_after(), Some(Duration::from_secs(1)));
     }
 }

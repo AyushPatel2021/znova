@@ -204,10 +204,10 @@ fn user_cases() -> Vec<Case> {
         ),
         Case {
             what: "delete a user: the credential's read, and its record rides the commit wave (its \
-                   walk a cursor declared with its first page, one statement more than the capped \
-                   read before, in the same round trip)",
+                   walk a cursor declared with its first page behind the lock of what it reaches, \
+                   two statements more than the capped read before, in the same round trip; #741)",
             route: DELETE,
-            budget: budget(9, 6),
+            budget: budget(10, 6),
             method: Method::DELETE,
             path: api("/models/base:user/records/2"),
             user: MIA.to_owned(),
@@ -218,13 +218,14 @@ fn user_cases() -> Vec<Case> {
 }
 
 /// Deleting the order created by the cases before it. Its walk of what the delete reaches is a
-/// cursor declared with its first page, two statements in one round trip (docs/decisions.md 2.2
-/// "On the write path, as built"): 8 before, the walk a capped read.
+/// cursor declared with its first page behind the lock of every row it reaches, three statements
+/// in one round trip (docs/decisions.md 2.2 "On the write path, as built" and "Rows attached
+/// during a walk", #741): 9 before the lock, 8 before the walk was a cursor (a capped read).
 fn delete_case(id: i64) -> Case {
     Case {
         what: "delete an order",
         route: DELETE,
-        budget: budget(9, 7),
+        budget: budget(10, 7),
         method: Method::DELETE,
         path: api(&format!("/models/sales:order/records/{id}")),
         user: MIA.to_owned(),
@@ -972,7 +973,8 @@ fn keyed_writes_stay_within_their_budget() -> Result {
         };
         let deletes = [
             (
-                delete("delete an order with a key", budget(11, 7)),
+                // 11 before the walk's lock (#741).
+                delete("delete an order with a key", budget(12, 7)),
                 "key-delete-0001",
             ),
             (
@@ -1194,13 +1196,14 @@ fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
         // trips for 100: the run's savepoint sent with its locking read, and one update (decisions
         // 2.3 "Writes in runs"); 206 at 100 before, two statements per order, and 305 before the
         // scope checks became one statement.
-        // A purge of quotations sends 9 for one (the record's check, the records its delete reaches
-        // as a cursor declared with its first page, two statements of one round trip, and the
-        // delete) and 10 in 7 round trips for 100: the savepoint with the locking read, one walk and
-        // one delete; 305 at 100 before, three statements per record, and one fewer before the walk
-        // was a cursor (decisions 2.2 "On the write path, as built").
-        let one = [creates[0], creates[1], budget(8, 7), budget(9, 7)];
-        let hundred = [creates[0], creates[1], budget(9, 7), budget(10, 7)];
+        // A purge of quotations sends 10 for one (the record's check, the records its delete
+        // reaches as a cursor declared with its first page behind their lock, three statements of
+        // one round trip, and the delete) and 11 in 7 round trips for 100: the savepoint with the
+        // locking read, one walk and one delete; 305 at 100 before, three statements per record,
+        // one fewer before the walk's lock (#741) and two fewer before the walk was a cursor
+        // (decisions 2.2 "On the write path, as built", "Rows attached during a walk").
+        let one = [creates[0], creates[1], budget(8, 7), budget(10, 7)];
+        let hundred = [creates[0], creates[1], budget(9, 7), budget(11, 7)];
         let mut off = Vec::new();
         if let Err(e) = run(&s, &many_cases(1, 2, 103, one), false).await {
             off.push(e.to_string());

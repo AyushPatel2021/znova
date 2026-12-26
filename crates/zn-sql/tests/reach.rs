@@ -8,7 +8,10 @@
 //! a savepoint's rollback closed the one before, and a walk parked before that rollback is
 //! forgotten, not closed again. The recursive form forced on a tree or a diamond reaches the same
 //! rows as the level form. A declare the database refuses fails the transaction, which still rolls
-//! back.
+//! back. Every reached row is locked before the walk is declared (#741): a row another transaction
+//! attaches below the walk afterwards waits and is refused, so what the walk notes is what the
+//! delete removes; one attached while the lock waits shows in the lock's count, and the next walk
+//! settles.
 mod common;
 
 use std::collections::BTreeSet;

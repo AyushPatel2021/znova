@@ -2,7 +2,9 @@
 //! path, as built"): at any page size every row the delete reaches is noted, so every stored compute
 //! that reads through it is recomputed, and nothing is left out past a page. The demo's `total` is
 //! ten times the weight, plus one while the item is in a group; deleting the group empties every
-//! item's `group` (`set_null`), and deleting an item deletes its notes (`cascade`).
+//! item's `group` (`set_null`), and deleting an item deletes its notes (`cascade`). A line another
+//! transaction attaches below a deleted shelf while the walk's lock waits is noted, and the walk
+//! runs again (#741).
 
 mod common;
 
@@ -87,9 +89,10 @@ async fn delete_a_group(page: Option<u32>) -> Result<Counts> {
 fn a_delete_reaching_more_than_a_page_recomputes_every_row_it_reaches() -> Result {
     zn_sql::block_on(async {
         let default = delete_a_group(None).await?;
-        // The delete with its checks and recomputes; its walk is the declare and the first page,
-        // sent together: two statements of one round trip.
-        assert_eq!((default.statements, default.round_trips), (12, 10));
+        // The delete with its checks and recomputes; its walk is the lock of every row it reaches,
+        // the declare and the first page, sent together: three statements of one round trip (two
+        // before the lock, #741).
+        assert_eq!((default.statements, default.round_trips), (13, 10));
         // A page one row larger than the walk still holds all of it.
         let roomy = delete_a_group(Some(ROWS + 1)).await?;
         assert_eq!(
@@ -335,6 +338,81 @@ fn a_write_set_of_deletes_on_several_models_closes_each_walk_with_the_next() -> 
             assert_eq!(sums(&s, 1).await?.0, "0", "page {page:?}");
             assert_eq!(sums(&s, 2).await?.1, "0", "page {page:?}");
         }
+        Ok(())
+    })?
+}
+
+// ── a row attached below the walk while its lock waits | delete walk race (#741) ──
+
+/// Waits until a session of `s`'s database waits for a lock while running a delete walk's lock
+/// statement: one check a round trip (a `DO` block that raises while nothing waits), at most
+/// 100,000 checks.
+async fn walk_lock_waits(watcher: &zn_sql::admin::Admin) -> Result {
+    for _ in 0..100_000 {
+        let waiting = watcher
+            .script(
+                "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() AND pid <> pg_backend_pid() \
+                 AND wait_event_type = 'Lock' AND query LIKE 'WITH \"zn$w\"%') \
+                 THEN RAISE EXCEPTION 'nothing waits'; END IF; END $$",
+            )
+            .await;
+        if waiting.is_ok() {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+    Err("the walk's lock never waited".into())
+}
+
+#[test]
+fn a_line_attached_while_the_walk_locks_is_noted_and_its_order_recomputed() -> Result {
+    zn_sql::block_on(async {
+        // The same delete with nothing attached: what one walk sends.
+        let calm = stocked(None).await?;
+        let (answer, once) = measure(calm.delete(ACME, MIA, "sales:shelf", 1)).await;
+        assert_eq!(answer?.0, StatusCode::NO_CONTENT);
+        let s = stocked(None).await?;
+        let a = s.acme.0;
+        // Another transaction adds a line of order 1 (amount 7) to lot 1 on shelf 1 and keeps
+        // its key lock on lot 1 open.
+        let other = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+        other
+            .script(&format!(
+                "BEGIN; INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, \
+                 price, amount, lot) VALUES ({a}, 1, 'E', 1, 7, 7, 1)"
+            ))
+            .await?;
+        let watcher = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+        // The delete of shelf 1 locks the rows its walk read before that line committed and waits
+        // on lot 1; the line commits while it waits, so its first walk reads one row more than
+        // its lock counted and it walks again (#741).
+        let (deleted, committed) =
+            tokio::join!(measure(s.delete(ACME, MIA, "sales:shelf", 1)), async {
+                walk_lock_waits(&watcher).await?;
+                other.script("COMMIT").await?;
+                Ok::<(), Box<dyn std::error::Error>>(())
+            });
+        committed?;
+        let (answer, twice) = deleted;
+        let (status, body) = answer?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        // The second walk: the first one's close, the lock, the declare and the first page, in
+        // one round trip more, and its page noted again (the lines' walk back to their orders and
+        // to the orders picking them, one statement and round trip each).
+        assert_eq!(
+            (twice.statements, twice.round_trips),
+            (once.statements + 6, once.round_trips + 3),
+            "walked again: {twice} against {once}"
+        );
+        // Lines 1, 2 and the new one went with lots 1 and 2: order 1 keeps lines 3 and 4 (4 + 1),
+        // and order 2's picks of lines 1 and 2 went.
+        assert_eq!(
+            sums(&s, 1).await?,
+            ("5".to_owned(), "0".to_owned()),
+            "order 1's total counts no deleted line"
+        );
+        assert_eq!(sums(&s, 2).await?.1, "4");
         Ok(())
     })?
 }
