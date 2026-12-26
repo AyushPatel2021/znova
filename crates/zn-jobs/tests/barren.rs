@@ -526,6 +526,22 @@ impl Due for Ring {
 
 /// The live tenant of the relist tests, after every barren one in the walk.
 const LIVE: zn_sql::query::TenantId = zn_sql::query::TenantId(5000);
+/// Statements of one visit of a barren tenant (rule 17: its lease, and nothing more while it is
+/// skipped, also while the loop relists).
+const VISIT: u32 = 4;
+
+/// Statements the live tenant's visits sent (its job runs on a task of its own, not counted): the
+/// visit that leased the job, and one more when a round reached it again after the job ended and
+/// found nothing, which marked it barren too. Whether that round came before the stop is timing
+/// (review of #790: CI stopped first), so the barren gauge says which: 250 marked, or 251.
+fn live_visits(worker: &Worker) -> common::Result<u32> {
+    let marked = sample(worker, "zn_jobs_barren_tenants");
+    let again = [250.0, 251.0]
+        .iter()
+        .position(|n| (marked - n).abs() < 0.5)
+        .ok_or_else(|| format!("{marked} marked"))?;
+    Ok(VISIT * (1 + u32::try_from(again)?))
+}
 
 /// A worker with an hour's poll (only wakes start rounds, and the relist budget never refills) and
 /// `relist` extra listings a poll.
@@ -606,7 +622,12 @@ async fn a_new_job_behind_skipped_tenants_is_leased_in_the_wake_that_finds_it() 
         assert!(sample(&worker, "zn_jobs_visits_skipped_total") >= skipped + 299.0);
         Ok(())
     };
-    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    assert_eq!(
+        sent.statements,
+        250 * VISIT + live_visits(&worker)?,
+        "the marking and the live visit only: a skipped tenant sends nothing"
+    );
     Ok(())
 }
 
@@ -632,7 +653,12 @@ async fn at_the_cap_the_next_wake_goes_on_where_the_relist_stopped() -> common::
         assert_eq!(sample(&worker, "zn_jobs_relists_total"), 1.0);
         Ok(())
     };
-    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    assert_eq!(
+        sent.statements,
+        250 * VISIT + live_visits(&worker)?,
+        "the marking and the live visit only: a skipped tenant sends nothing"
+    );
     Ok(())
 }
 
@@ -658,7 +684,12 @@ async fn the_relist_stops_after_one_wrap_and_is_off_at_zero() -> common::Result 
         assert_eq!(sample(&worker, "zn_jobs_relist_capped_total"), 0.0);
         Ok(())
     };
-    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    assert_eq!(
+        sent.statements,
+        150 * VISIT,
+        "the marking only: the relist sends nothing"
+    );
     // Off: each wake lists once.
     let worker = relisting(&t, 0)?;
     let ring = Ring::new(150, None);
@@ -671,7 +702,12 @@ async fn the_relist_stops_after_one_wrap_and_is_off_at_zero() -> common::Result 
         assert_eq!(sample(&worker, "zn_jobs_relist_capped_total"), 0.0);
         Ok(())
     };
-    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    assert_eq!(
+        sent.statements,
+        150 * VISIT,
+        "the marking only, with the relist off"
+    );
     Ok(())
 }
 
@@ -705,6 +741,80 @@ async fn a_listing_that_fails_ends_the_relist_until_the_next_wake() -> common::R
         assert_eq!(failed, 1.0, "the failed listing is counted once");
         Ok(())
     };
-    Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    let sent = Box::pin(serve_while(&worker, &ring, Box::pin(drive))).await?;
+    assert_eq!(
+        sent.statements,
+        250 * VISIT,
+        "the marking only: the relist and the failed listing send nothing"
+    );
+    Ok(())
+}
+
+// ── a tenant whose due jobs are all of kinds no worker here runs: back-off to the burial (#776) ──
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tenant_with_only_unrun_kinds_backs_off_past_the_longest_skip_to_its_burial()
+-> common::Result {
+    let t = database().await?;
+    let tx = t.db().begin(T1).await?;
+    let job = NewJob::new("gone:kind", nothing(), RunAs::Role("test:worker".into()));
+    let id = enqueue(&tx, &job).await?.ok_or("the key was taken")?;
+    tx.commit().await?;
+    // Due for all but three seconds of the hour's grace: buried three seconds from now.
+    Admin::connect(t.owner_url())
+        .await?
+        .script("UPDATE zn_job SET run_at = now() - interval '3597 seconds'")
+        .await?;
+    // A longest skip of one poll: without the burial time every visit skips one poll only, some
+    // sixty visits before the burial; with it the skip doubles up to the burial.
+    let mut config = quick();
+    config.barren_max = config.poll;
+    let handlers = Handlers::new().with("work", Recorder::new(Act::Succeed));
+    let worker = Worker::new(t.db().clone(), handlers, vec![], config)?;
+    let listed = Listed::default();
+    let drive = async {
+        // A hang guard of 4,000 tries: the burial comes three seconds after the start.
+        for _ in 0..4000 {
+            if row(t.db(), T1, id).await?.0 == "dead" {
+                return Ok(());
+            }
+            worker.wake();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        Err("the unrun job was never buried".into())
+    };
+    Box::pin(serve_while(&worker, &listed, Box::pin(drive))).await?;
+    // 50, 100, 200, 400 and 800 ms, then up to the burial: at most a few visits more.
+    let seen = visits(&worker, &listed)?;
+    assert!(
+        (2.0..=12.0).contains(&seen),
+        "{seen} visits before the burial, not a doubling skip"
+    );
+    assert_eq!(sample(&worker, "zn_jobs_unhandled_total"), 1.0);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_visit_whose_lease_fails_counts_a_failed_visit_and_the_loop_goes_on() -> common::Result {
+    let t = database().await?;
+    // The queue table gone from this test's own database: every lease fails with a database
+    // error, so every visit of the listed tenant fails (review of #790).
+    Admin::connect(t.owner_url())
+        .await?
+        .script("ALTER TABLE zn_job RENAME TO zn_job_gone")
+        .await?;
+    let mut config = quick();
+    config.poll = Duration::from_hours(1);
+    let worker = Worker::new(t.db().clone(), Handlers::new(), vec![], config)?;
+    let listed = Listed::default();
+    serve_while(&worker, &listed, rounds(&worker, &listed, 3)).await?;
+    let failed = sample(&worker, "zn_jobs_failures_total{failure=\"visit_failed\"}");
+    assert!(failed >= 1.0, "{failed} failed visits");
+    // A failed visit marks no skip: the listings after it visit again.
+    assert_eq!(sample(&worker, "zn_jobs_visits_skipped_total"), 0.0);
+    assert!(
+        failed >= 2.0,
+        "{failed} failed visits: the loop stopped visiting"
+    );
     Ok(())
 }
