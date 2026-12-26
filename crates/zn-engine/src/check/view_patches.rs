@@ -664,55 +664,67 @@ fn refuse(
 /// Whether every value of an op is within `MAX_VIEW_ATTR_BYTES`: `target`, `to`, each `unset` key, and a
 /// `set`'s attribute values and directive expressions; one `ZN-E535` finding per value past it.
 fn values_bounded(module: &str, at: &str, op: &Op, findings: &mut Vec<Finding>) -> bool {
+    /// Where a value stands in the op; its pointer is written only for a refusal, so a clean op
+    /// allocates nothing here.
+    enum Key<'o> {
+        Target,
+        To,
+        Unset(usize),
+        Attribute(&'o str),
+        Directive(usize),
+    }
+    let values = [(Key::Target, op.target.as_str())]
+        .into_iter()
+        .chain(op.to.as_deref().map(|to| (Key::To, to)))
+        .chain(
+            op.unset
+                .iter()
+                .enumerate()
+                .map(|(u, key)| (Key::Unset(u), key.as_str())),
+        )
+        .chain(
+            op.attributes
+                .iter()
+                .map(|(name, value)| (Key::Attribute(name), value.as_str())),
+        )
+        .chain(
+            op.directives
+                .iter()
+                .enumerate()
+                .filter_map(|(k, d)| d.expression.as_deref().map(|e| (Key::Directive(k), e))),
+        );
     let path = "target the element by its id, or through fewer ancestors";
     let script = "move the value into the view's script";
-    let values = [("/target".to_owned(), "target", op.target.as_str(), path)]
-        .into_iter()
-        .chain(
-            op.to
-                .as_deref()
-                .map(|to| ("/to".to_owned(), "to", to, path)),
-        )
-        .chain(op.unset.iter().enumerate().map(|(u, key)| {
-            (
-                format!("/unset/{u}"),
-                "an unset key",
-                key.as_str(),
-                "unset the attribute by its name",
-            )
-        }))
-        .chain(op.attributes.iter().map(|(name, value)| {
-            (
-                format!("/attributes/{}", escape(name)),
-                name.as_str(),
-                value.as_str(),
-                script,
-            )
-        }))
-        .chain(op.directives.iter().enumerate().filter_map(|(k, d)| {
-            d.expression.as_deref().map(|e| {
-                (
-                    format!("/directives/{k}"),
-                    "an expression",
-                    e,
-                    "move the expression into the view's script",
-                )
-            })
-        }));
     let mut clean = true;
-    for (key, what, value, fix) in values {
-        if value.len() > MAX_VIEW_ATTR_BYTES {
-            clean = refuse(
-                findings,
-                module,
-                format!("{at}{key}"),
-                format!(
-                    "{what} holds {} bytes, more than {MAX_VIEW_ATTR_BYTES}",
-                    value.len()
-                ),
-                fix,
-            );
+    for (key, value) in values {
+        if value.len() <= MAX_VIEW_ATTR_BYTES {
+            continue;
         }
+        let (pointer, what, fix) = match key {
+            Key::Target => (format!("{at}/target"), "target", path),
+            Key::To => (format!("{at}/to"), "to", path),
+            Key::Unset(u) => (
+                format!("{at}/unset/{u}"),
+                "an unset key",
+                "unset the attribute by its name",
+            ),
+            Key::Attribute(name) => (format!("{at}/attributes/{}", escape(name)), name, script),
+            Key::Directive(k) => (
+                format!("{at}/directives/{k}"),
+                "an expression",
+                "move the expression into the view's script",
+            ),
+        };
+        clean = refuse(
+            findings,
+            module,
+            pointer,
+            format!(
+                "{what} holds {} bytes, more than {MAX_VIEW_ATTR_BYTES}",
+                value.len()
+            ),
+            fix,
+        );
     }
     clean
 }
