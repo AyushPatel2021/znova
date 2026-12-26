@@ -12,7 +12,9 @@ use super::{ModelRef, Origin, Registry};
 use crate::check::names::{is_blank, is_snake, is_view_name};
 use crate::check::{Finding, code};
 use crate::manifest::{self, MAX_VIEW_PATCHES, MAX_VIEWS, Manifest};
+use crate::view_components::Components;
 use crate::view_types::{Place, ViewTypes};
+use crate::views::merge::{self, Merged};
 
 /// A view of the module set, its model resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,6 +269,58 @@ impl Registry {
     #[must_use]
     pub fn view_patches(&self) -> &[ViewPatch] {
         &self.view_patches
+    }
+
+    /// Whether module `m` builds on `other` (4.4 part 6): `m` itself, or a module it depends on,
+    /// directly or through others.
+    #[must_use]
+    pub fn builds_on(&self, m: &str, other: &str) -> bool {
+        if m == other {
+            return true;
+        }
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::from([m]);
+        let mut todo: Vec<&str> = vec![m];
+        while let Some(at) = todo.pop() {
+            let depends = self.module(at).map_or(&[][..], |x| x.depends.as_slice());
+            for d in depends {
+                if d == other {
+                    return true;
+                }
+                if seen.insert(d) {
+                    todo.push(d);
+                }
+            }
+        }
+        false
+    }
+
+    /// The view `id` with every patch of the module set applied in module order, as `zn check`
+    /// merges it (4.4 part 6): `None` for no written view `id`.
+    #[must_use]
+    pub fn merged(&self, id: &str) -> Option<Merged> {
+        let v = self.view(id)?;
+        let patches: Vec<merge::Patch<'_>> = self
+            .view_patches
+            .iter()
+            .filter(|p| p.declared.view == id)
+            .map(|p| merge::Patch {
+                module: &p.origin.module,
+                pointer: &p.origin.pointer,
+                declared: &p.declared,
+            })
+            .collect();
+        let builds_on = |m: &str, other: &str| self.builds_on(m, other);
+        let ctx = merge::Context {
+            components: Components::framework_once(),
+            builds_on: &builds_on,
+            policy: None,
+        };
+        let base = merge::Base {
+            module: &v.origin.module,
+            pointer: &v.origin.pointer,
+            template: &v.declared.template,
+        };
+        Some(merge::merge(base, &patches, &ctx))
     }
 }
 

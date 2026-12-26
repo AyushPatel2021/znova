@@ -1,0 +1,1166 @@
+//! View patches and the merge (docs/decisions.md 4.4 parts 4 and 6): the traces of part 10 as tests,
+//! each op and place, ids added and reused, stand-ins, the gone map and slots, each conflict in both
+//! orders, merged bounds, the merged tree's rules, references judged by origin and by setter, and
+//! every refusal of a patch file with its exact code and pointer and nothing else.
+//!
+//! The base view is part 10's `sales:order_form`; the patching modules each depend on `sales` only
+//! unless a test says so, and apply by name after it. A module named with a leading `a` comes first,
+//! which gives the mirror order of a pair.
+
+mod common;
+
+use common::{all_json, manifest};
+use serde_json::{Value as Json, json};
+use zn_engine::check::{Finding, Severity, check, code};
+use zn_engine::manifest::{
+    MAX_MERGED_VIEW_NODES, MAX_PATCH_OPS, MAX_TARGET_STEPS, MAX_VIEW_PATCHES,
+};
+use zn_engine::physical::Catalog;
+use zn_engine::registry::Registry;
+
+const SALES: usize = 1;
+
+/// The fixtures with part 10's base view and a `quoted_on` date on `sales:order`.
+fn base() -> Vec<Json> {
+    let mut m = all_json();
+    m[SALES]["models"][1]["fields"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("sales:order has fields"))
+        .push(
+            json!({"name": "quoted_on", "stable_id": 40, "label": "Quoted on",
+            "help": "When the quote went out", "type": {"kind": "date"}, "pii": false}),
+        );
+    m[SALES]["views"] = json!([{"id": "sales:order_form", "kind": "form", "model": "sales:order",
+        "template": [
+            {"tag": "group", "line": 3, "attributes": {"id": "main"}, "children": [
+                {"tag": "field", "line": 4, "attributes": {"name": "customer"}},
+                {"tag": "field", "line": 5, "attributes": {"name": "quoted_on"}}]},
+            {"tag": "tabs", "line": 7, "children": [
+                {"tag": "tab", "line": 8, "attributes": {"id": "details"}, "children": [
+                    {"tag": "field", "line": 8, "attributes": {"name": "lines"}}]}]}]}]);
+    m
+}
+
+/// A module `name` depending on `depends`, extending `sales:order` with string `fields`, patching
+/// `sales:order_form` with `ops` (none when `ops` is null).
+fn patcher(name: &str, depends: &[&str], fields: &[&str], ops: &Json) -> Json {
+    let mut m = json!({"format": 1, "module": {"name": name, "version": "0.1.0", "framework": "^0.1",
+        "label": name, "summary": "Patches the order form", "depends": depends}});
+    if !fields.is_empty() {
+        let fields: Vec<Json> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                json!({"name": f, "stable_id": i + 1, "label": f, "help": "A field",
+                    "type": {"kind": "string"}, "pii": false})
+            })
+            .collect();
+        m["extensions"] = json!([{"target": "sales:order", "fields": fields}]);
+    }
+    if !ops.is_null() {
+        m["view_patches"] = json!([{"id": format!("{name}:order_form_{name}"),
+            "view": "sales:order_form", "line": 2, "ops": ops}]);
+    }
+    m
+}
+
+fn with(extra: Vec<Json>) -> Vec<Json> {
+    let mut m = base();
+    m.extend(extra);
+    m
+}
+
+fn run(extra: Vec<Json>) -> Vec<Finding> {
+    let manifests: Vec<_> = with(extra).into_iter().map(manifest).collect();
+    check(&manifests)
+}
+
+/// The one finding, as `(code, module, pointer)`.
+fn only(extra: Vec<Json>) -> (&'static str, String, String) {
+    let found = run(extra);
+    let [f] = found.as_slice() else {
+        panic!("expected exactly one finding: {found:#?}");
+    };
+    (f.code, f.module.clone(), f.pointer.clone())
+}
+
+fn key(code: &'static str, module: &str, pointer: &str) -> (&'static str, String, String) {
+    (code, module.to_owned(), pointer.to_owned())
+}
+
+fn load(extra: Vec<Json>) -> Registry {
+    let manifests: Vec<_> = with(extra).into_iter().map(manifest).collect();
+    Registry::load(&manifests, &Catalog::default())
+        .unwrap_or_else(|f| panic!("the modules must load: {f:#?}"))
+}
+
+/// The merged order form's outline.
+fn outline(extra: Vec<Json>) -> String {
+    load(extra)
+        .merged("sales:order_form")
+        .unwrap_or_else(|| panic!("the order form is a written view"))
+        .outline()
+}
+
+const BASE: &str = "main(customer quoted_on) tabs@1(details(lines))";
+
+fn field(name: &str, line: u32) -> Json {
+    json!({"tag": "field", "line": line, "attributes": {"name": name}})
+}
+
+fn add(target: &str, place: &str, content: &[Json]) -> Json {
+    json!({"op": "add", "target": target, "place": place, "content": content, "line": 3})
+}
+
+fn set(target: &str, attributes: &Json) -> Json {
+    json!({"op": "set", "target": target, "attributes": attributes, "line": 4})
+}
+
+fn remove(target: &str) -> Json {
+    json!({"op": "remove", "target": target, "line": 3})
+}
+
+// ── part 10's traces ──
+
+#[test]
+fn trace_1_a_base_view_patched_by_two_modules() {
+    let delivery = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &["delivery_address"],
+            &json!([
+                add("customer", "below", &[field("delivery_address", 3)]),
+                set("quoted_on", &json!({"readonly": ""})),
+            ]),
+        )
+    };
+    let discounts = |name: &str, readonly: Option<&str>| {
+        let mut keys = json!({"widget": "date_short"});
+        if let Some(r) = readonly {
+            keys["readonly"] = json!(r);
+        }
+        patcher(
+            name,
+            &["sales"],
+            &["discount"],
+            &json!([
+                add("main > customer", "below", &[field("discount", 3)]),
+                set("quoted_on", &keys),
+            ]),
+        )
+    };
+    let reg = load(vec![delivery("delivery"), discounts("discounts", None)]);
+    let merged = reg
+        .merged("sales:order_form")
+        .unwrap_or_else(|| panic!("merged"));
+    assert_eq!(
+        merged.outline(),
+        "main(customer discount delivery_address quoted_on=readonly=,widget=date_short) tabs@1(details(lines))"
+    );
+    assert_eq!(merged.count(), 9, "nine nodes with the root");
+    // A field another module added, which discounts does not see.
+    let hidden = patcher(
+        "discounts",
+        &["sales"],
+        &[],
+        &json!([add("customer", "below", &[field("delivery_address", 3)])]),
+    );
+    let quiet = patcher("delivery", &["sales"], &["delivery_address"], &Json::Null);
+    assert_eq!(
+        only(vec![quiet, hidden]),
+        key(
+            code::VIEW_REFERENCE,
+            "discounts",
+            "/view_patches/0/ops/0/content/0/attributes/name"
+        )
+    );
+    // Two values of one key, refused in both orders.
+    assert_eq!(
+        only(vec![
+            delivery("delivery"),
+            discounts("discounts", Some("true"))
+        ]),
+        key(
+            code::PATCH_CONFLICT,
+            "discounts",
+            "/view_patches/0/ops/1/attributes/readonly"
+        )
+    );
+    assert_eq!(
+        only(vec![
+            delivery("delivery"),
+            discounts("adiscounts", Some("true"))
+        ]),
+        key(
+            code::PATCH_CONFLICT,
+            "delivery",
+            "/view_patches/0/ops/1/attributes/readonly"
+        )
+    );
+    // The same value twice is accepted in either order.
+    let same = outline(vec![
+        delivery("delivery"),
+        discounts("adiscounts", Some("")),
+    ]);
+    assert!(
+        same.contains("quoted_on=readonly=,widget=date_short"),
+        "{same}"
+    );
+}
+
+#[test]
+fn trace_2_a_patch_whose_target_another_module_removed() {
+    let delivery = |depends: &[&str]| {
+        patcher(
+            "delivery",
+            depends,
+            &[],
+            &json!([set("quoted_on", &json!({"readonly": ""}))]),
+        )
+    };
+    let slim =
+        |name: &str, depends: &[&str]| patcher(name, depends, &[], &json!([remove("quoted_on")]));
+    assert_eq!(
+        only(vec![delivery(&["sales"]), slim("slim", &["sales"])]),
+        key(code::PATCH_CONFLICT, "slim", "/view_patches/0/ops/0")
+    );
+    assert_eq!(
+        only(vec![delivery(&["sales"]), slim("aslim", &["sales"])]),
+        key(
+            code::PATCH_TARGET,
+            "delivery",
+            "/view_patches/0/ops/0/target"
+        )
+    );
+    // delivery depends on slim: its op is stale.
+    assert_eq!(
+        only(vec![delivery(&["sales", "slim"]), slim("slim", &["sales"])]),
+        key(
+            code::PATCH_TARGET,
+            "delivery",
+            "/view_patches/0/ops/0/target"
+        )
+    );
+    // slim depends on delivery: it chose to drop the element.
+    assert_eq!(
+        outline(vec![
+            delivery(&["sales"]),
+            slim("slim", &["sales", "delivery"])
+        ]),
+        "main(customer quoted_on=readonly=!) tabs@1(details(lines))"
+    );
+    // An add next to the removed element lands where it was, in either order.
+    let beside = patcher(
+        "delivery",
+        &["sales"],
+        &["delivery_address"],
+        &json!([add("quoted_on", "below", &[field("delivery_address", 3)])]),
+    );
+    let want = "main(customer quoted_on! delivery_address) tabs@1(details(lines))";
+    assert_eq!(
+        outline(vec![beside.clone(), slim("slim", &["sales"])]),
+        want
+    );
+    assert_eq!(outline(vec![beside, slim("aslim", &["sales"])]), want);
+    // A second remover changes nothing.
+    assert_eq!(
+        outline(vec![slim("slim", &["sales"]), slim("aslim", &["sales"])]),
+        "main(customer quoted_on!) tabs@1(details(lines))"
+    );
+}
+
+#[test]
+fn trace_3_a_removes_p_and_b_sets_x_inside_p() {
+    let delivery = patcher(
+        "delivery",
+        &["sales"],
+        &[],
+        &json!([set("quoted_on", &json!({"readonly": ""}))]),
+    );
+    let slim = |name: &str| patcher(name, &["sales"], &[], &json!([remove("main")]));
+    assert_eq!(
+        only(vec![delivery.clone(), slim("slim")]),
+        key(code::PATCH_CONFLICT, "slim", "/view_patches/0/ops/0")
+    );
+    let found = run(vec![delivery, slim("aslim")]);
+    let [f] = found.as_slice() else {
+        panic!("one finding: {found:#?}");
+    };
+    assert_eq!(
+        (f.code, f.module.as_str(), f.pointer.as_str()),
+        (
+            code::PATCH_TARGET,
+            "delivery",
+            "/view_patches/0/ops/0/target"
+        )
+    );
+    assert!(
+        f.message.contains("went when aslim removed \"main\""),
+        "{}",
+        f.message
+    );
+    // A move to a gone id is refused the same way.
+    let mover = patcher(
+        "delivery",
+        &["sales"],
+        &[],
+        &json!([{"op": "move", "target": "lines", "to": "quoted_on", "place": "below", "line": 3}]),
+    );
+    assert_eq!(
+        only(vec![mover, slim("aslim")]),
+        key(code::PATCH_TARGET, "delivery", "/view_patches/0/ops/0/to")
+    );
+    // The swapper reuses a gone id.
+    let swap = patcher(
+        "aslim",
+        &["sales"],
+        &[],
+        &json!([{"op": "swap", "target": "main", "content": [field("customer", 3)], "line": 3}]),
+    );
+    assert_eq!(
+        outline(vec![swap]),
+        "main!(customer) tabs@1(details(lines))"
+    );
+}
+
+#[test]
+fn trace_4_a_moves_customer_out_of_main_and_b_targets_main_customer() {
+    let mover = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([{"op": "move", "target": "customer", "to": "details", "place": "start", "line": 3}]),
+        )
+    };
+    let discounts = |depends: &[&str]| {
+        patcher(
+            "discounts",
+            depends,
+            &["discount"],
+            &json!([add("main > customer", "below", &[field("discount", 3)])]),
+        )
+    };
+    let want = "main(^customer discount quoted_on) tabs@1(details(customer lines))";
+    assert_eq!(outline(vec![mover("mover"), discounts(&["sales"])]), want);
+    assert_eq!(outline(vec![mover("amover"), discounts(&["sales"])]), want);
+    // discounts builds on the move: its path is stale.
+    assert_eq!(
+        only(vec![mover("amover"), discounts(&["sales", "amover"])]),
+        key(
+            code::PATCH_TARGET,
+            "discounts",
+            "/view_patches/0/ops/0/target"
+        )
+    );
+    // A wrap is seen through the same way.
+    let wrap = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([{"op": "wrap", "target": "customer", "with": {"tag": "group", "line": 3, "attributes": {"id": "who"}}, "line": 3}]),
+        )
+    };
+    let want = "main(who(customer) discount quoted_on) tabs@1(details(lines))";
+    assert_eq!(outline(vec![wrap("wrapper"), discounts(&["sales"])]), want);
+    assert_eq!(outline(vec![wrap("awrapper"), discounts(&["sales"])]), want);
+}
+
+#[test]
+fn trace_5_an_index_past_the_end() {
+    let delivery = patcher(
+        "delivery",
+        &["sales"],
+        &["delivery_address"],
+        &json!([add("main", "end", &[field("delivery_address", 3)])]),
+    );
+    let discounts = |name: &str, index: u32| {
+        patcher(
+            name,
+            &["sales"],
+            &["discount"],
+            &json!([{"op": "add", "target": "main", "place": "index", "index": index, "content": [field("discount", 3)], "line": 3}]),
+        )
+    };
+    let past = |name: &str| {
+        let found = run(vec![delivery.clone(), discounts(name, 3)]);
+        found
+            .iter()
+            .filter(|f| f.is_error())
+            .map(|f| (f.code, f.module.clone(), f.pointer.clone()))
+            .collect::<Vec<_>>()
+    };
+    let want = vec![key(
+        code::PATCH_TARGET,
+        "discounts",
+        "/view_patches/0/ops/0/index",
+    )];
+    assert_eq!(past("discounts"), want);
+    let want = vec![key(
+        code::PATCH_TARGET,
+        "adiscounts",
+        "/view_patches/0/ops/0/index",
+    )];
+    assert_eq!(past("adiscounts"), want);
+    let tree = "main(customer quoted_on discount delivery_address) tabs@1(details(lines))";
+    assert_eq!(
+        outline(vec![delivery.clone(), discounts("discounts", 2)]),
+        tree
+    );
+    assert_eq!(
+        outline(vec![delivery.clone(), discounts("adiscounts", 2)]),
+        tree
+    );
+    let reg = load(vec![delivery, discounts("discounts", 2)]);
+    let warned: Vec<(&str, &str)> = reg
+        .warnings()
+        .iter()
+        .map(|f| (f.code, f.pointer.as_str()))
+        .collect();
+    assert_eq!(
+        warned,
+        vec![(code::VIEW_FRAGILE, "/view_patches/0/ops/0/index")]
+    );
+    // A stand-in still counts.
+    let aslim = patcher("aslim", &["sales"], &[], &json!([remove("customer")]));
+    assert_eq!(
+        outline(vec![aslim, discounts("discounts", 2)]),
+        "main(customer! quoted_on discount) tabs@1(details(lines))"
+    );
+}
+
+// ── each op and place ──
+
+#[test]
+fn each_place_of_an_add_and_each_op() {
+    let one = |ops: Json| outline(vec![patcher("extra", &["sales"], &["note"], &ops)]);
+    assert_eq!(
+        one(json!([add("quoted_on", "above", &[field("note", 3)])])),
+        "main(customer note quoted_on) tabs@1(details(lines))"
+    );
+    assert_eq!(
+        one(json!([add("main", "start", &[field("note", 3)])])),
+        "main(note customer quoted_on) tabs@1(details(lines))"
+    );
+    assert_eq!(
+        one(json!([add("main", "end", &[field("note", 3)])])),
+        "main(customer quoted_on note) tabs@1(details(lines))"
+    );
+    assert_eq!(
+        one(
+            json!([{"op": "add", "target": "main", "place": "index", "index": 1, "content": [field("note", 3)], "line": 3}])
+        ),
+        "main(customer note quoted_on) tabs@1(details(lines))"
+    );
+    assert_eq!(
+        one(
+            json!([{"op": "add", "target": "main", "place": "index", "index": 0, "content": [field("note", 3)], "line": 3}])
+        ),
+        "main(note customer quoted_on) tabs@1(details(lines))"
+    );
+    assert_eq!(
+        one(json!([remove("quoted_on")])),
+        "main(customer quoted_on!) tabs@1(details(lines))"
+    );
+    assert_eq!(
+        one(
+            json!([{"op": "swap", "target": "quoted_on", "content": [field("note", 3)], "line": 3}])
+        ),
+        "main(customer quoted_on!(note)) tabs@1(details(lines))"
+    );
+    assert_eq!(
+        one(
+            json!([{"op": "move", "target": "quoted_on", "to": "customer", "place": "above", "line": 3}])
+        ),
+        "main(quoted_on customer ^quoted_on) tabs@1(details(lines))"
+    );
+    assert_eq!(
+        one(
+            json!([{"op": "move", "target": "quoted_on", "to": "details", "place": "end", "line": 3}])
+        ),
+        "main(customer ^quoted_on) tabs@1(details(lines quoted_on))"
+    );
+    assert_eq!(
+        one(
+            json!([{"op": "wrap", "target": "main", "with": {"tag": "div", "line": 3, "attributes": {"id": "box"}}, "line": 3}])
+        ),
+        "box(main(customer quoted_on)) tabs@1(details(lines))"
+    );
+    assert_eq!(
+        one(
+            json!([{"op": "set", "target": "customer", "attributes": {"label": "Who"}, "unset": ["help"], "line": 3}])
+        ),
+        "main(customer=label=Who quoted_on) tabs@1(details(lines))"
+    );
+    assert_eq!(
+        one(json!([remove("tabs@1")])),
+        "main(customer quoted_on) tabs@1!"
+    );
+    assert_eq!(outline(vec![]), BASE);
+}
+
+#[test]
+fn a_target_by_tag_and_id_and_a_path_through_several_steps() {
+    let one = |target: &str| {
+        outline(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([remove(target)]),
+        )])
+    };
+    assert_eq!(
+        one("tabs@1 > tab:details > field:lines"),
+        "main(customer quoted_on) tabs@1(details(lines!))"
+    );
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([remove("group:details")])
+        )]),
+        key(code::PATCH_TARGET, "extra", "/view_patches/0/ops/0/target")
+    );
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([remove("tab:main > customer")])
+        )]),
+        key(code::PATCH_TARGET, "extra", "/view_patches/0/ops/0/target")
+    );
+}
+
+// ── ids ──
+
+#[test]
+fn ids_of_added_elements() {
+    // An added id already live.
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([add(
+                "main",
+                "end",
+                &[json!({"tag": "div", "line": 3, "attributes": {"id": "details"}})]
+            )])
+        )]),
+        key(
+            code::VIEW_ID,
+            "extra",
+            "/view_patches/0/ops/0/content/0/attributes/id"
+        )
+    );
+    // A naming value already live.
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([add("details", "end", &[field("customer", 3)])])
+        )]),
+        key(code::VIEW_ID, "extra", "/view_patches/0/ops/0/content/0")
+    );
+    // A swap may not reuse its target's own id, which the stand-in keeps.
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([{"op": "swap", "target": "main", "content": [json!({"tag": "div", "line": 3, "attributes": {"id": "main"}})], "line": 3}])
+        )]),
+        key(
+            code::VIEW_ID,
+            "extra",
+            "/view_patches/0/ops/0/content/0/attributes/id"
+        )
+    );
+    // An added element with no id is not addressable: a warning.
+    let reg = load(vec![patcher(
+        "extra",
+        &["sales"],
+        &[],
+        &json!([add("main", "end", &[json!({"tag": "div", "line": 3})])]),
+    )]);
+    let warned: Vec<(&str, &str)> = reg
+        .warnings()
+        .iter()
+        .map(|f| (f.code, f.pointer.as_str()))
+        .collect();
+    assert_eq!(
+        warned,
+        vec![(code::VIEW_FRAGILE, "/view_patches/0/ops/0/content/0")]
+    );
+}
+
+// ── conflicts and their mirrors ──
+
+#[test]
+fn an_unset_is_a_write() {
+    let unset = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([{"op": "set", "target": "quoted_on", "unset": ["widget"], "line": 3}]),
+        )
+    };
+    let widget = patcher(
+        "delivery",
+        &["sales"],
+        &[],
+        &json!([set("quoted_on", &json!({"widget": "date"}))]),
+    );
+    assert_eq!(
+        only(vec![widget.clone(), unset("slim")]),
+        key(
+            code::PATCH_CONFLICT,
+            "slim",
+            "/view_patches/0/ops/0/unset/0"
+        )
+    );
+    assert_eq!(
+        only(vec![widget, unset("aslim")]),
+        key(
+            code::PATCH_CONFLICT,
+            "delivery",
+            "/view_patches/0/ops/0/attributes/widget"
+        )
+    );
+    // Two unsets agree.
+    assert_eq!(
+        run(vec![unset("slim"), unset("aslim")]),
+        Vec::<Finding>::new()
+    );
+}
+
+#[test]
+fn a_slot_is_its_movers_mark() {
+    let mover = patcher(
+        "mover",
+        &["sales"],
+        &[],
+        &json!([{"op": "move", "target": "customer", "to": "details", "place": "end", "line": 3}]),
+    );
+    let remover = |name: &str| patcher(name, &["sales"], &[], &json!([remove("main")]));
+    assert_eq!(
+        only(vec![mover.clone(), remover("slim")]),
+        key(code::PATCH_CONFLICT, "slim", "/view_patches/0/ops/0")
+    );
+    assert_eq!(
+        only(vec![mover, remover("aslim")]),
+        key(code::PATCH_TARGET, "mover", "/view_patches/0/ops/0/target")
+    );
+}
+
+#[test]
+fn two_moves_or_a_move_and_a_wrap_of_one_element() {
+    let mover = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([{"op": "move", "target": "customer", "to": "details", "place": "end", "line": 3}]),
+        )
+    };
+    let wrap = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([{"op": "wrap", "target": "customer", "with": {"tag": "div", "line": 3, "attributes": {"id": "box"}}, "line": 3}]),
+        )
+    };
+    assert_eq!(
+        only(vec![mover("amover"), mover("bmover")]),
+        key(code::PATCH_CONFLICT, "bmover", "/view_patches/0/ops/0")
+    );
+    assert_eq!(
+        only(vec![mover("amover"), wrap("bwrap")]),
+        key(code::PATCH_CONFLICT, "bwrap", "/view_patches/0/ops/0")
+    );
+    assert_eq!(
+        only(vec![wrap("awrap"), mover("bmover")]),
+        key(code::PATCH_CONFLICT, "bmover", "/view_patches/0/ops/0")
+    );
+}
+
+#[test]
+fn a_remove_of_a_swapped_elements_stand_in() {
+    let swap = patcher(
+        "aswap",
+        &["sales"],
+        &["note"],
+        &json!([{"op": "swap", "target": "quoted_on", "content": [field("note", 3)], "line": 3}]),
+    );
+    assert_eq!(
+        only(vec![
+            swap.clone(),
+            patcher("slim", &["sales"], &[], &json!([remove("quoted_on")]))
+        ]),
+        key(code::PATCH_CONFLICT, "slim", "/view_patches/0/ops/0")
+    );
+    // A module that builds on the swapper removes its content.
+    assert_eq!(
+        outline(vec![
+            swap,
+            patcher(
+                "slim",
+                &["sales", "aswap"],
+                &[],
+                &json!([remove("quoted_on")])
+            )
+        ]),
+        "main(customer quoted_on!) tabs@1(details(lines))"
+    );
+}
+
+#[test]
+fn a_swap_reusing_the_id_another_module_removed() {
+    let remover = |name: &str| patcher(name, &["sales"], &[], &json!([remove("customer")]));
+    let swap = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([{"op": "swap", "target": "main", "content": [field("customer", 3)], "line": 3}]),
+        )
+    };
+    assert_eq!(
+        only(vec![remover("aslim"), swap("swapper")]),
+        key(
+            code::PATCH_CONFLICT,
+            "swapper",
+            "/view_patches/0/ops/0/content/0"
+        )
+    );
+    assert_eq!(
+        only(vec![remover("slim"), swap("aswapper")]),
+        key(code::PATCH_TARGET, "slim", "/view_patches/0/ops/0/target")
+    );
+    // A removes Q holding X, B swaps P reusing X: accepted in both orders, the same tree.
+    let q = |name: &str| patcher(name, &["sales"], &[], &json!([remove("details")]));
+    let p = |name: &str| {
+        patcher(
+            name,
+            &["sales"],
+            &[],
+            &json!([{"op": "swap", "target": "tabs@1", "content": [field("lines", 3)], "line": 3}]),
+        )
+    };
+    let want = "main(customer quoted_on) tabs@1!(lines)";
+    assert_eq!(outline(vec![q("aq"), p("bp")]), want);
+    assert_eq!(outline(vec![q("bq"), p("ap")]), want);
+}
+
+#[test]
+fn a_remove_of_a_gone_target_is_accepted() {
+    let inner = |name: &str| patcher(name, &["sales"], &[], &json!([remove("customer")]));
+    let outer = |name: &str| patcher(name, &["sales"], &[], &json!([remove("main")]));
+    let want = "main! tabs@1(details(lines))";
+    assert_eq!(outline(vec![outer("aouter"), inner("binner")]), want);
+    assert_eq!(outline(vec![inner("ainner"), outer("bouter")]), want);
+}
+
+// ── merged bounds and the merged tree's rules ──
+
+#[test]
+fn an_op_past_the_merged_bound_stops_the_merge() {
+    // Each patch adds a div holding 9,997 texts (a full patch file); the view takes five.
+    let texts: Vec<Json> = (0..9_997)
+        .map(|i| json!({"text": format!("t{i}"), "line": 4}))
+        .collect();
+    let div =
+        |id: &str| json!({"tag": "div", "line": 3, "attributes": {"id": id}, "children": texts});
+    let patches: Vec<Json> = (0..6)
+        .map(|i| {
+            let name = format!("grow{i}");
+            patcher(
+                &name,
+                &["sales"],
+                &[],
+                &json!([add("main", "end", &[div(&format!("box{i}"))])]),
+            )
+        })
+        .collect();
+    let found = run(patches);
+    let keys: Vec<_> = found
+        .iter()
+        .map(|f| (f.code, f.module.as_str(), f.pointer.as_str()))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![(code::MERGED_VIEW, "grow5", "/view_patches/0/ops/0")]
+    );
+    const {
+        assert!(7 + 5 * 9_998 <= MAX_MERGED_VIEW_NODES, "five patches fit");
+        assert!(MAX_MERGED_VIEW_NODES < 7 + 6 * 9_998, "the sixth crosses");
+    }
+}
+
+#[test]
+fn a_v_else_chain_broken_by_an_add_and_not_by_a_stand_in() {
+    let mut m = base();
+    m[SALES]["views"][0]["template"] = json!([
+        {"tag": "p", "line": 3, "attributes": {"id": "yes"}, "directives": [{"name": "if", "expression": "a", "line": 3}]},
+        {"tag": "p", "line": 4, "attributes": {"id": "no"}, "directives": [{"name": "else", "line": 4}]}
+    ]);
+    let between = patcher(
+        "extra",
+        &["sales"],
+        &[],
+        &json!([add(
+            "yes",
+            "below",
+            &[json!({"tag": "div", "line": 3, "attributes": {"id": "x"}})]
+        )]),
+    );
+    m.push(between);
+    let found = check(&m.clone().into_iter().map(manifest).collect::<Vec<_>>());
+    let keys: Vec<_> = found
+        .iter()
+        .map(|f| (f.code, f.module.as_str(), f.pointer.as_str()))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![(code::MERGED_VIEW, "extra", "/view_patches/0/ops/0")]
+    );
+    // An element added then removed between them leaves a stand-in, which breaks nothing.
+    let added = patcher(
+        "aadd",
+        &["sales"],
+        &[],
+        &json!([add(
+            "yes",
+            "below",
+            &[json!({"tag": "div", "line": 3, "attributes": {"id": "x"}})]
+        )]),
+    );
+    let gone = patcher("bgone", &["sales", "aadd"], &[], &json!([remove("x")]));
+    m.pop();
+    m.extend([added, gone]);
+    assert_eq!(
+        check(&m.into_iter().map(manifest).collect::<Vec<_>>()),
+        Vec::<Finding>::new()
+    );
+}
+
+// ── references by origin and by setter ──
+
+#[test]
+fn references_are_judged_by_the_module_that_wrote_them() {
+    // A widget a patch sets is judged against the field's kind, at the setter's pointer.
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([set("quoted_on", &json!({"widget": "money"}))])
+        )]),
+        key(
+            code::VIEW_REFERENCE,
+            "extra",
+            "/view_patches/0/ops/0/attributes/widget"
+        )
+    );
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([set("quoted_on", &json!({"widget": "nothing"}))])
+        )]),
+        key(
+            code::VIEW_REFERENCE,
+            "extra",
+            "/view_patches/0/ops/0/attributes/widget"
+        )
+    );
+    // An action of the model the patch's module sees, and one it does not have.
+    let button = |action: &str| json!({"tag": "action-button", "line": 3, "attributes": {"id": "go", "action": action}});
+    assert_eq!(
+        run(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([add("main", "end", &[button("confirm")])])
+        )]),
+        Vec::<Finding>::new()
+    );
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([add("main", "end", &[button("ship")])])
+        )]),
+        key(
+            code::VIEW_REFERENCE,
+            "extra",
+            "/view_patches/0/ops/0/content/0/attributes/action"
+        )
+    );
+}
+
+#[test]
+fn roles_and_scoped_fields_are_judged_by_the_patching_module() {
+    // Roles the module sees, and one of a module it does not depend on.
+    let only_for = |roles: &str| json!({"tag": "role-only", "line": 3, "attributes": {"id": "staff", "roles": roles}});
+    assert_eq!(
+        run(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([add("main", "end", &[only_for("sales:manager")])])
+        )]),
+        Vec::<Finding>::new()
+    );
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([add(
+                "main",
+                "end",
+                &[only_for("sales:manager invoicing:user")]
+            )])
+        )]),
+        key(
+            code::VIEW_REFERENCE,
+            "extra",
+            "/view_patches/0/ops/0/content/0/attributes/roles"
+        )
+    );
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([add("main", "end", &[only_for("sales:nobody")])])
+        )]),
+        key(
+            code::VIEW_REFERENCE,
+            "extra",
+            "/view_patches/0/ops/0/content/0/attributes/roles"
+        )
+    );
+    // A field inside a scoping field reads the relation's target.
+    let lines = json!({"tag": "field", "line": 3, "attributes": {"id": "items", "name": "lines"}, "children": [field("quantity", 4)]});
+    assert_eq!(
+        run(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([add("main", "end", &[lines])])
+        )]),
+        Vec::<Finding>::new()
+    );
+    let wrong = json!({"tag": "field", "line": 3, "attributes": {"id": "items", "name": "lines"}, "children": [field("total", 4)]});
+    assert_eq!(
+        only(vec![patcher(
+            "extra",
+            &["sales"],
+            &[],
+            &json!([add("main", "end", &[wrong])])
+        )]),
+        key(
+            code::VIEW_REFERENCE,
+            "extra",
+            "/view_patches/0/ops/0/content/0/children/0/attributes/name"
+        )
+    );
+}
+
+// ── a patch file on its own ──
+
+#[test]
+fn each_refusal_of_a_patch_file() {
+    let one = |ops: Json| only(vec![patcher("extra", &["sales"], &["note"], &ops)]);
+    let at = |pointer: &str| key(code::VIEW_PATCH, "extra", pointer);
+    assert_eq!(one(json!([])), at("/view_patches/0/ops"));
+    let many: Vec<Json> = (0..=MAX_PATCH_OPS).map(|_| remove("customer")).collect();
+    assert_eq!(one(json!(many)), at("/view_patches/0/ops"));
+    assert_eq!(
+        one(json!([{"op": "remove", "target": "customer", "to": "main", "line": 3}])),
+        at("/view_patches/0/ops/0/to")
+    );
+    assert_eq!(
+        one(json!([{"op": "add", "target": "main", "content": [field("note", 3)], "line": 3}])),
+        at("/view_patches/0/ops/0")
+    );
+    assert_eq!(
+        one(
+            json!([{"op": "add", "target": "main", "place": "index", "content": [field("note", 3)], "line": 3}])
+        ),
+        at("/view_patches/0/ops/0")
+    );
+    assert_eq!(
+        one(json!([{"op": "swap", "target": "main", "content": [], "line": 3}])),
+        at("/view_patches/0/ops/0/content")
+    );
+    assert_eq!(
+        one(json!([{"op": "move", "target": "customer", "line": 3}])),
+        at("/view_patches/0/ops/0")
+    );
+    assert_eq!(
+        one(json!([{"op": "wrap", "target": "customer", "line": 3}])),
+        at("/view_patches/0/ops/0")
+    );
+    assert_eq!(
+        one(json!([{"op": "set", "target": "customer", "line": 3}])),
+        at("/view_patches/0/ops/0")
+    );
+    assert_eq!(
+        one(json!([remove("Main")])),
+        at("/view_patches/0/ops/0/target")
+    );
+    assert_eq!(
+        one(json!([remove("main >customer")])),
+        at("/view_patches/0/ops/0/target")
+    );
+    assert_eq!(
+        one(json!([remove("field@0")])),
+        at("/view_patches/0/ops/0/target")
+    );
+    let deep = ["main"; MAX_TARGET_STEPS + 1].join(" > ");
+    assert_eq!(
+        one(json!([remove(&deep)])),
+        at("/view_patches/0/ops/0/target")
+    );
+    assert_eq!(
+        one(json!([set("customer", &json!({"for": "x"}))])),
+        at("/view_patches/0/ops/0/attributes/for")
+    );
+    assert_eq!(
+        one(json!([set("customer", &json!({"helpText": "x"}))])),
+        at("/view_patches/0/ops/0/attributes/helpText")
+    );
+    assert_eq!(
+        one(
+            json!([{"op": "set", "target": "customer", "directives": [{"name": "model", "expression": "x", "line": 3}], "line": 3}])
+        ),
+        at("/view_patches/0/ops/0/directives/0")
+    );
+    assert_eq!(
+        one(json!([{"op": "set", "target": "customer", "unset": ["id"], "line": 3}])),
+        at("/view_patches/0/ops/0/unset/0")
+    );
+    assert_eq!(
+        one(json!([set("customer", &json!({"name": "total"}))])),
+        at("/view_patches/0/ops/0/attributes/name")
+    );
+    assert_eq!(
+        one(
+            json!([{"op": "wrap", "target": "customer", "with": {"tag": "div", "line": 3}, "line": 3}])
+        ),
+        at("/view_patches/0/ops/0/with")
+    );
+}
+
+#[test]
+fn each_refusal_of_a_patch_entry_in_the_registry() {
+    let mut extra = patcher("extra", &["sales"], &[], &json!([remove("customer")]));
+    extra["view_patches"][0]["id"] = json!("other:order_form_extra");
+    assert_eq!(
+        only(vec![extra]),
+        key(code::VIEW_PATCH, "extra", "/view_patches/0/id")
+    );
+    let mut twice = patcher("extra", &["sales"], &[], &json!([remove("customer")]));
+    let mut second = twice["view_patches"][0].clone();
+    second["id"] = json!("extra:order_form_more");
+    twice["view_patches"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("a list"))
+        .push(second);
+    assert_eq!(
+        only(vec![twice]),
+        key(code::VIEW_PATCH, "extra", "/view_patches/1/view")
+    );
+    let mut hidden = patcher("extra", &["contacts"], &[], &json!([remove("customer")]));
+    hidden["view_patches"][0]["view"] = json!("sales:order_form");
+    assert_eq!(
+        only(vec![hidden]),
+        key(code::PATCH_TARGET, "extra", "/view_patches/0/view")
+    );
+    let mut generated = patcher("extra", &["sales"], &[], &json!([remove("customer")]));
+    generated["view_patches"][0]["view"] = json!("sales:currency_form");
+    let found = run(vec![generated]);
+    let [f] = found.as_slice() else {
+        panic!("one finding: {found:#?}");
+    };
+    assert_eq!(
+        (f.code, f.pointer.as_str()),
+        (code::PATCH_TARGET, "/view_patches/0/view")
+    );
+    assert!(f.message.contains("generated"), "{}", f.message);
+    let many: Vec<Json> = (0..=MAX_VIEW_PATCHES)
+        .map(|i| json!({"id": format!("extra:p{i:04}"), "view": "sales:order_form", "line": 2, "ops": [remove("customer")]}))
+        .collect();
+    let mut lots = patcher("extra", &["sales"], &[], &Json::Null);
+    lots["view_patches"] = json!(many);
+    let found = run(vec![lots]);
+    assert!(
+        found
+            .iter()
+            .any(|f| f.code == code::VIEW_PATCH && f.pointer == "/view_patches"),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn a_target_of_a_module_not_built_on_and_a_leaf() {
+    let adder = patcher(
+        "aadd",
+        &["sales"],
+        &["note"],
+        &json!([add("main", "end", &[field("note", 3)])]),
+    );
+    let other = patcher("bother", &["sales"], &[], &json!([remove("note")]));
+    assert_eq!(
+        only(vec![adder, other]),
+        key(code::PATCH_TARGET, "bother", "/view_patches/0/ops/0/target")
+    );
+    let mut m = base();
+    m[SALES]["views"][0]["template"][0]["children"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("main has children"))
+        .push(json!({"tag": "part", "line": 6, "attributes": {"view": "sales:order_form"}}));
+    m.push(patcher(
+        "extra",
+        &["sales"],
+        &[],
+        &json!([add("order_form", "end", &[field("customer", 3)])]),
+    ));
+    let found = check(&m.into_iter().map(manifest).collect::<Vec<_>>());
+    let keys: Vec<_> = found
+        .iter()
+        .map(|f| (f.code, f.module.as_str(), f.pointer.as_str()))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![(code::PATCH_TARGET, "extra", "/view_patches/0/ops/0/target")]
+    );
+}
+
+#[test]
+fn warnings_name_their_severity() {
+    let reg = load(vec![patcher(
+        "extra",
+        &["sales"],
+        &[],
+        &json!([remove("tabs@1")]),
+    )]);
+    assert!(
+        reg.warnings()
+            .iter()
+            .all(|f| f.severity == Severity::Warning && f.code == code::VIEW_FRAGILE)
+    );
+    assert_eq!(reg.warnings().len(), 1);
+}
