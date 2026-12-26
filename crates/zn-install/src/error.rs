@@ -653,7 +653,7 @@ impl InstallError {
             write!(
                 f,
                 "tenant(s) {} have delete jobs checking or deleting their records, so their data \
-                 step cannot run now; nothing of theirs was changed",
+                 step cannot run now; nothing of theirs was changed (the other tenants moved)",
                 first(tenants)
             )?;
         } else {

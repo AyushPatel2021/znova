@@ -409,6 +409,50 @@ async fn a_session_holding_the_phase_key_keeps_the_step_out_until_the_wait_ends(
             T1.0
         ))
         .await?;
-    f.executor.run(&modules, &BOTH, &options).await?;
+    // Tenant 2 moved past tenant 1 in the refused run: only tenant 1 is left to move.
+    let outcome = f.executor.run(&modules, &BOTH, &waiting(50)?).await?;
+    let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(moved, [T1], "{outcome:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_waiting_tenant_is_passed_over_and_the_walk_goes_on() -> Result {
+    let f = fixture().await?;
+    let modules = modules(&f.path, false)?;
+    let all = |ms| -> Result<Options> {
+        Ok(Options {
+            tenants: Tenants::All,
+            ..waiting(ms)?
+        })
+    };
+    // Tenant 1 has a job deleting its records: passed over, while tenant 2, after it, moves.
+    let job = f.job(T1, &f.other, "deleting").await?;
+    let result = f.executor.run(&modules, &BOTH, &all(0)?).await;
+    assert!(refused(&result, &[1], &[], false), "{result:?}");
+    f.set_state(T1, job, "walking").await?;
+    let outcome = f.executor.run(&modules, &BOTH, &waiting(0)?).await?;
+    let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(
+        moved,
+        [T1],
+        "tenant 2 moved in the refused run: {outcome:?}"
+    );
+    // Both waiting: one wait for the run. The job of tenant 1 ends inside it, so it moves after
+    // the walk's first pass; tenant 2's never does, so the run names tenant 2 alone.
+    f.set_state(T1, job, "deleting").await?;
+    let other = f.job(T2, &f.other, "blocked").await?;
+    let finish = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        f.set_state(T1, job, "done").await
+    };
+    let options = all(1_500)?;
+    let (result, finished) = tokio::join!(f.executor.run(&modules, &BOTH, &options), finish);
+    finished?;
+    assert!(refused(&result, &[2], &[], false), "{result:?}");
+    f.set_state(T2, other, "done").await?;
+    let outcome = f.executor.run(&modules, &BOTH, &waiting(0)?).await?;
+    let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(moved, [T2], "tenant 1 moved inside the wait: {outcome:?}");
     Ok(())
 }

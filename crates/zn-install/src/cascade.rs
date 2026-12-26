@@ -537,58 +537,44 @@ async fn has_job(db: &Db, tenant: TenantId, states: &[&str]) -> Result<bool, Ins
     Ok(!rows.is_empty())
 }
 
-/// Before `tenant`'s data step: its phase key held shared (polled while a job moves into the phase
-/// that relies on computed values), then its jobs read. A tenant not `held` waits, the key released
-/// between two reads, while it has a job checking or deleting its records, up to `wait`; a held
-/// tenant never waits: its `checking` jobs are refused and the step runs. On `Ok` the key is held
-/// until [`leave`].
+/// Before `tenant`'s data step, one try: its phase key held shared (not taken while a job moves
+/// into the phase that relies on computed values), then its jobs read. A tenant not `held` is not
+/// ready while it has a job checking or deleting its records; a held tenant always is: its
+/// `checking` jobs are refused and the step runs. `true`: ready, the key held until [`leave`];
+/// `false`: not ready, the key released, nothing of the tenant changed (the walk tries it again
+/// later, [`crate::Executor`]'s one wait for the run).
 ///
 /// # Errors
-/// `ZN-M096` past the wait (nothing of the tenant changed, the key released); `ZN-M080`.
-pub(crate) async fn enter(
+/// `ZN-M080` (the key released).
+pub(crate) async fn try_enter(
     m: &Migrator,
     db: &Db,
     tenant: TenantId,
     held: bool,
-    wait: Duration,
-) -> Result<(), InstallError> {
-    let deadline = Instant::now() + wait;
-    let past = || InstallError::DeleteJobs {
-        tenants: vec![tenant.0],
-        stuck: vec![],
-        steps: vec![],
-        in_part: false,
+) -> Result<bool, InstallError> {
+    let taken = m
+        .try_phase_shared(tenant)
+        .await
+        .map_err(InstallError::db("taking the tenant's delete phase key"))?;
+    if !taken {
+        return Ok(false);
+    }
+    let checked = if held {
+        match has_job(db, tenant, &[CHECKING]).await {
+            Ok(true) => refuse(db, tenant, &[CHECKING], None).await.map(|()| true),
+            Ok(false) => Ok(true),
+            Err(e) => Err(e),
+        }
+    } else {
+        has_job(db, tenant, &RELYING).await.map(|found| !found)
     };
-    let mut poll = Poll::default();
-    loop {
-        let taken = m
-            .try_phase_shared(tenant)
-            .await
-            .map_err(InstallError::db("taking the tenant's delete phase key"))?;
-        if taken {
-            let checked = if held {
-                match has_job(db, tenant, &[CHECKING]).await {
-                    Ok(true) => refuse(db, tenant, &[CHECKING], None).await.map(|()| true),
-                    Ok(false) => Ok(true),
-                    Err(e) => Err(e),
-                }
-            } else {
-                has_job(db, tenant, &RELYING).await.map(|found| !found)
-            };
-            match checked {
-                Ok(true) => return Ok(()),
-                Ok(false) => leave(m, tenant).await?,
-                Err(e) => {
-                    leave_quietly(m, tenant).await;
-                    return Err(e);
-                }
-            }
+    match checked {
+        Ok(true) => Ok(true),
+        Ok(false) => leave(m, tenant).await.map(|()| false),
+        Err(e) => {
+            leave_quietly(m, tenant).await;
+            Err(e)
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(past());
-        }
-        tokio::time::sleep(poll.pause(deadline - now)).await;
     }
 }
 

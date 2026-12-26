@@ -9626,8 +9626,14 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   - *The data half.* Before a tenant's data step the run holds the tenant's phase key
     (`hashtextextended('zn_cascade:' || tenant, 0)`) shared, session level, on the migrator's connection (a job
     entering the phase that relies on computed values takes it exclusive for a moment), then reads its jobs. A
-    tenant with a job in `checking`, `deleting` or `blocked` waits for it by the same rule (the key released
-    between two reads); `ZN-M096` past the wait names it, with nothing of the tenant changed. **A held tenant never
+    tenant with a job in `checking`, `deleting` or `blocked` is passed over (the key released, nothing of it
+    changed) and the walk goes on with the tenants after it (review of #768: waiting in place let one tenant hold
+    back every tenant after it, run after run). The tenants passed over are tried again after the walk's first
+    pass, polled like the drain, in one wait for the whole run (`ZN_INSTALL_CASCADE_WAIT_MS` from the end of the
+    first pass), so N waiting tenants cost one wait, not N; those still waiting at its end are left unmoved, their
+    targets not recorded, so every later run visits them (like a tenant a crash stopped: not held, so they hold
+    back no contract, which runs in the schema half before the walk), and the run ends with `ZN-M096` naming
+    them, after recording the tenants it moved. **A held tenant never
     waits:** its jobs in `deleting` or `blocked` stay and resume after the move (it is a stated case: the run
     succeeds, then the job finishes), its `checking` jobs are refused (their check pass read data the step
     changes), and `walking` and `fencing` jobs wait and check the moved data (refusing them would fail deletes for

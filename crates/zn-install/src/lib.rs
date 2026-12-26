@@ -481,9 +481,12 @@ impl Executor {
     }
 
     /// The walk of [`Executor::move_tenants`]: each tenant's data half, then its release or its hold,
-    /// under the tenant's delete phase key held shared on `m` ([`cascade::enter`]; a tenant with a
-    /// delete job checking or deleting its records waits for it, a held one never does), released
-    /// once its release or hold row is written, on every path.
+    /// under the tenant's delete phase key held shared on `m` ([`cascade::try_enter`]), released
+    /// once its release or hold row is written, on every path. A tenant with a delete job checking
+    /// or deleting its records (a held one never) is passed over and the walk goes on; the tenants
+    /// passed over are tried again after it, in one wait for the whole run
+    /// (`ZN_INSTALL_CASCADE_WAIT_MS`, from the end of the first pass), and those still waiting at
+    /// its end are left unmoved, their targets not recorded, and named by `ZN-M096`.
     async fn walk(
         &self,
         m: &Migrator,
@@ -492,21 +495,47 @@ impl Executor {
         before: &mut HashMap<TenantId, Hold>,
         moved: &mut Moved,
     ) -> Result<(), InstallError> {
+        let mut waiting = Vec::new();
         for &tenant in todo {
-            let held = before.contains_key(&tenant);
-            cascade::enter(m, &self.db, tenant, held, context.cascade_wait).await?;
-            let stepped = self
-                .tenant_step(context, tenant, &numbered, before, moved)
-                .await;
-            match stepped {
-                Ok(()) => cascade::leave(m, tenant).await?,
-                Err(e) => {
-                    cascade::leave_quietly(m, tenant).await;
-                    return Err(e);
-                }
+            if !self
+                .visit_tenant(m, context, tenant, &numbered, before, moved)
+                .await?
+            {
+                waiting.push(tenant);
             }
         }
-        Ok(())
+        let Some(deadline) = tokio::time::Instant::now().checked_add(context.cascade_wait) else {
+            return Err(InstallError::Record(
+                "the delete job wait is past the clock".into(),
+            ));
+        };
+        let mut poll = zn_sql::control::migrator::Poll::default();
+        while !waiting.is_empty() {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            tokio::time::sleep(poll.pause(deadline - now)).await;
+            let mut still = Vec::new();
+            for tenant in waiting {
+                if !self
+                    .visit_tenant(m, context, tenant, &numbered, before, moved)
+                    .await?
+                {
+                    still.push(tenant);
+                }
+            }
+            waiting = still;
+        }
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        Err(InstallError::DeleteJobs {
+            tenants: waiting.iter().map(|t| t.0).collect(),
+            stuck: vec![],
+            steps: vec![],
+            in_part: false,
+        })
     }
 
     /// One tenant of [`Executor::walk`]: its data half, then its release or its hold. Until the
@@ -1134,6 +1163,38 @@ impl Numbers {
         NumberedWalk {
             built,
             repeating: &self.repeating,
+        }
+    }
+}
+
+// ── a tenant whose delete jobs rely on its data is passed over, not waited for alone (rv768) ──
+
+impl Executor {
+    /// One tenant of [`Executor::walk`] when it is ready ([`cascade::try_enter`]): its data half,
+    /// then its release or its hold, its phase key released after on every path. `false` when it is
+    /// not ready (nothing of it changed).
+    async fn visit_tenant(
+        &self,
+        m: &Migrator,
+        context: &tenant::Context<'_>,
+        tenant: TenantId,
+        numbered: &NumberedWalk<'_>,
+        before: &mut HashMap<TenantId, Hold>,
+        moved: &mut Moved,
+    ) -> Result<bool, InstallError> {
+        let held = before.contains_key(&tenant);
+        if !cascade::try_enter(m, &self.db, tenant, held).await? {
+            return Ok(false);
+        }
+        let stepped = self
+            .tenant_step(context, tenant, numbered, before, moved)
+            .await;
+        match stepped {
+            Ok(()) => cascade::leave(m, tenant).await.map(|()| true),
+            Err(e) => {
+                cascade::leave_quietly(m, tenant).await;
+                Err(e)
+            }
         }
     }
 }
