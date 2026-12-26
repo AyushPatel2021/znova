@@ -1028,3 +1028,5 @@ pub use bump::bump;
 // ── What a delete reaches (docs/decisions.md 2.2 "On the write path, as built") ──
 mod reach;
 pub use reach::{ReachCursor, close_reach, declare_reach, fetch_reach};
+// Appended: the lock before a delete's walk (#741).
+pub use reach::{Tally, lock_reach};

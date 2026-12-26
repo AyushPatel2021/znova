@@ -1177,7 +1177,7 @@ fn a_run_whose_write_meets_fewer_rows_than_it_locked_goes_op_by_op() -> Result {
                 json!([update(3, &terms), update(4, &terms)]),
                 (4, 3),
             ),
-            ("deletes", json!([delete(3), delete(4)]), (7, 5)),
+            ("deletes", json!([delete(3), delete(4)]), (8, 5)),
         ] {
             let mut answers = Vec::new();
             let mut sent = Vec::new();
@@ -1189,8 +1189,9 @@ fn a_run_whose_write_meets_fewer_rows_than_it_locked_goes_op_by_op() -> Result {
             // The run costs what op by op alone costs plus the savepoint and the locking read
             // (one round trip, two statements), the write and the rollback (one each), and for
             // deletes the reads their notes repeat: the walk, a cursor declared with its first page
-            // (one round trip, two statements; a walk declared before the rollback goes with it and
-            // the ops alone declare new ones), and one more read: the fixed price of a short write.
+            // behind its lock (one round trip, three statements; a walk declared before the rollback
+            // goes with it and the ops alone declare new ones), and one more read: the fixed price
+            // of a short write.
             let [
                 (together_statements, together_trips),
                 (alone_statements, alone_trips),

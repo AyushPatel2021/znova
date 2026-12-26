@@ -806,14 +806,124 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   the rules, answer `ZN-H423` carrying `logic.contract`; broken constraints answer `422 ZN-H422`
   with every violation (`{model, constraint, record, field?, message}`, only `{model, constraint,
   message}` for a row the caller cannot read).
-  - *Toolkit* of the delete walk (rule 21, section 12). Applies: round trips (one evaluation whatever
-    the depth, declared with its first page in one round trip, a finished walk closed in the next
-    one's round trip); database index (each edge probe uses the planner's `(tenant_id, fk)` index); paging (a
-    cursor evaluated once, not keyset pages); limits (the page is an operator setting, the data never
-    capped); timeouts (each statement runs under the writer lane's `statement_timeout`, the fetch loop
-    under the request deadline); rate limit (the delete routes' write allowance); monitoring (no new
-    metric; the meter counts the walk's statements). Does not apply: caching, queues, replication,
-    sharding (a few statements inside the request's transaction).
+  - *Rows attached during a walk* (#741). Under `READ COMMITTED` the walk's cursor reads the
+    snapshot of its `DECLARE`; a row another transaction commits below a reached row after that and
+    before the delete is removed by the database's cascade but never noted, so its owners keep a
+    stale stored compute and its change note is lost (`zn-sql/tests/reach.rs` reproduced it: the
+    walk noted root 1, child 10, grandchild 100 and its reference, the database also removed a new
+    grandchild 101 and emptied its reference). Locking the reached rows `FOR UPDATE` after each
+    fetch, as the issue sketched, does not close it: the fetch still reads the declare's snapshot,
+    and a locking read rechecks only rows updated since, never finds rows inserted. Chosen: one lock
+    statement, sent in the declare's round trip just before it (`zn_sql::render::lock_reach`). It
+    walks the edges into the tags it locks into a `MATERIALIZED` CTE and takes those rows `FOR
+    UPDATE`: the roots (by id, in `Reach::root`, the roots' table; the single-record delete reads
+    its root without a lock), every tag some edge leaves from, the rows something can hang from, and
+    every deleted tag whose model a `ref_many` link targets (`Reach::locked`, from
+    `zn_logic::Plan::linked`), each table's rows in id order (`ORDER BY` before `FOR UPDATE`), so
+    two deletes over the same rows queue rather than deadlock (tables go in the edges' order,
+    breadth first from the roots as the plan finds them, the roots first). A row attached below a
+    locked row after the lock waits for the delete (the database's key check takes `FOR KEY SHARE`
+    on the row it hangs from, which `FOR UPDATE` holds off), as does a move of a locked row; one
+    committed before the lock got its row is in the declare's snapshot, taken after the lock
+    statement. A link is the one other thing that attaches to a deleted row: its row goes with that
+    row by the database's cascade (the link table's foreign key, `ON DELETE CASCADE`), and link
+    tables are not edges of the walk (a deleted row's note walks back over them, above), so a link
+    added after that walk-back and before the delete went unnoted and left its owner's stored
+    compute stale (an order's `picked` after a new pick of a line on a deleted shelf:
+    `delete_walk.rs`, `a_link_added_to_a_deleted_row_during_the_delete_is_noted`, red before). The
+    link's key check takes `FOR KEY SHARE` on its target, so locking the linked tags makes it wait.
+    A delete with no edges sends no walk; when a link targets its model it now sends the lock alone
+    first (`Tx::lock_reach`, its roots), one statement and one round trip more on that path only;
+    without a link nothing can attach to its roots that the delete removes (a `restrict` reference
+    makes the delete fail), so it sends nothing more. Other leaves (a deleted row with nothing below
+    it and no link to it, an emptied reference) are not locked: nothing can attach to them that the
+    delete removes, and a leaf moved away after the walk only makes its owners due once more: the
+    walk's notes feed only recompute dues, so nothing shows the row as deleted and its owners are
+    recomputed from what is there (`delete_walk.rs`,
+    `a_leaf_moved_to_another_parent_during_the_walk_stays_and_its_owners_are_recomputed`). What a
+    row attaching or moving while the lock statement runs (after its snapshot, before its lock) can
+    still slip past is caught by a tally: the lock answers how many rows its walk read and their
+    mark (the exclusive or of each row's `hashint8extended(id, tag)`), the cursor's pages give the
+    same for the locked tags (`ReachCursor::counted`, `zn_sql::render::Tally`, a port of that
+    function checked against the server's answers), and a walk whose tallies differ is parked and
+    walked again (its lock now takes the new rows), at most `zn_logic::effects::WALK_TRIES` (3)
+    times, then `ZN-S333`, answered `409 ZN-H454` with `Retry-After: 1`, the transaction rolled back
+    and nothing deleted (`a_walk_that_changes_on_every_try_answers_409_and_deletes_nothing`). Like
+    for like: the lock's walk is the declare's restricted to the locked tags and the cursor counts
+    only those tags, so both sides count the same `(tag, id)` rows; a walk nothing changes under
+    settles at once in either form and at any page
+    (`a_calm_walk_tallies_what_its_lock_tallied_in_every_form_and_page`). The mark tells a row moved
+    away while another attaches from a settled walk, where a count alone would match
+    (`a_row_moved_away_while_another_attaches_keeps_the_count_but_not_the_mark`); hashed, any swap
+    of equal counts matches only when the hashes of the rows that left and of those that came cancel
+    exactly, about one chance in 2^64 (raw ids cancel easily: 2 and 3 against 4 and 5), accepted.
+    The next walk runs at once, with no pause: every row the earlier walks locked stays locked to
+    the transaction's end, so only a change inside the next lock statement's own milliseconds can
+    unsettle it, and a pause would hold those locks longer while closing nothing. The lock takes its
+    rows only within the pool's lock cap (`ZN_LOCK_CAP`, 10,000 by default, 1 to 1,000,000, refused
+    outside at the start with `ZN-H430`). Past it the lock statement reads at most cap + 1 rows of
+    its walk and locks none (a gate on that count, a constant for the planner, stops the mark and
+    the locked reads before they read a row), and the walk is read once, unlocked and unchecked, as
+    before #741. That gap stays for walks so large and is handed to deletes too big for one request
+    (2.2 "Deletes too big for one request", part 3): such a walk is what becomes a delete job, whose
+    frozen records (`ZN-H444`) close it. At and past the cap: zn-sql's
+    `the_lock_takes_its_rows_up_to_the_cap_and_none_past_it` and
+    `past_the_cap_a_row_attached_after_the_walk_goes_unnoted_the_gap_left_for_big_deletes`, and
+    zn-server's `the_walk_locks_up_to_the_lock_cap_and_reads_unlocked_past_it`. A redo can grow past
+    the cap: the first walk is locked within it, the rows attached meanwhile take the next walk's
+    locked set past it, and that walk locks nothing and settles unchecked (`ReachCursor::settled`),
+    the same gap, handed to part 3 too
+    (`a_redo_grown_past_the_cap_by_the_rows_attached_meanwhile_is_read_unlocked`). The lock
+    statement measured (2026-12-26, Postgres 18, three levels, the dev compose database, the
+    statement alone in a transaction rolled back): at the default cap, a walk of 10,000 rows locks
+    all 10,000 in 59 to 72 ms; a walk of 121,001 rows locks all of them in 0.71 to 0.99 s, which
+    needs `ZN_LOCK_CAP` raised to at least 121,001; at the default cap the same walk locks no row
+    and takes 5.5 to 11 ms (82 buffers): its walk read 10,001 rows and the level after them never
+    ran. So about 4 to 8 us per row locked, and a cap near 600,000 would take the lock past the
+    writers' `statement_timeout` (`WRITE_STATEMENT`, 5 s), where such a delete answers `ZN-H453` on
+    every retry (structure.md section 7 names it beside `ZN_LOCK_CAP`). Past the cap, the levels
+    before the one where the cap bites are read whole, each below the cap; the level where it bites
+    streams until cap + 1 rows, which a hash join (that level's table scanned against the level
+    before) can make a scan of that table until enough rows match: at worst one table read whole. A
+    tighter bound is left as a follow-up until a measured walk needs it; the recursive form was not
+    measured past the cap. Statements: every walk sends one more, the lock, in the declare's round
+    trip, no round trip more, at or past the cap alike (the delete routes' budgets in
+    `roundtrips.rs`, the purge pages' in `role_runs.rs`, a fallen-back run's extra in
+    `write_runs.rs`, `delete_walk.rs`'s write set and `logic.rs`'s `settle_trace_product_delete`
+    rose by one statement each); the lock of the linked tags rides in the same statement, so it
+    moves no count; a delete with no edges of a model a link targets sends one statement and one
+    round trip more, the lock alone (no budgeted route is such a delete: `roundtrips.rs`,
+    `role_runs.rs` and `write_runs.rs` are unchanged by it; `delete_walk.rs` pins it, an order
+    line's delete in `a_link_added_to_a_deleted_row_during_the_delete_is_noted`). That lock takes
+    the delete's roots, never more than `ZN_LOCK_CAP` of them, since a write set's runs are cut at
+    the cap (2.3 "Writes in runs"; a debug assertion holds it). A walk that does not settle costs
+    one walk more, in the measured race (`delete_walk.rs`) six statements and three round trips (the
+    first walk's close, the lock, the declare and its first page in one round trip, and its page
+    noted again). Worst case: three walks, so two walks more than a settled delete, each its close,
+    lock, declare and first page in one round trip plus its pages past the first and its notes again
+    (twelve statements and six round trips more in the measured race), then `ZN-S333`. Measured
+    (2026-12-26, Postgres 18, a three-level cascade with 121,001 rows reached, a cap raised past
+    them), database time: the lock over every reached row (121,001 locked) 0.74 to 0.96 s, over the
+    roots and the rows something hangs from only (11,001 locked) 140 to 186 ms (44 to 48 ms when
+    measured again beside the numbers above), against 48 to 115 ms for the walk through its cursor
+    and 2 to 3.6 s for the delete itself; so leaves stay unlocked unless a link targets them, and
+    then they cost what any locked row does: a shelf's delete in the sales fixture now locks every
+    line below it, since a pick links to a line. Counted (rule 20): `LaneStat::walk_redos` and
+    `walk_refusals` on the writer lane, served as `zn_db_walk_redos_total` and
+    `zn_db_walk_refusals_total` by pool and lane; per route a refusal shows as
+    `zn_http_errors_total` with the code `ZN-H454` (no route label on the lane series, as for
+    `zn_db_lock_timeouts_total`).
+  - *Toolkit* of the delete walk (rule 21, section 12). Applies: round trips (one evaluation
+    whatever the depth, declared with its first page in one round trip, a finished walk closed in
+    the next one's round trip); database index (each edge probe uses the planner's `(tenant_id, fk)`
+    index); paging (a cursor evaluated once, not keyset pages); limits (the page is an operator
+    setting, the data never capped); timeouts (each statement runs under the writer lane's
+    `statement_timeout`, the fetch loop under the request deadline, the lock under the writers'
+    `lock_timeout`); rate limit (the delete routes' write allowance); monitoring (the meter counts
+    the walk's statements; redo walks and refusals counted by lane); concurrency (the walk's lock
+    within `ZN_LOCK_CAP`, in id order, and its tally, at most three walks at once one after another,
+    #741). Does not apply: caching, queues, replication, sharding (a few statements inside the
+    request's transaction).
 - **Whose access loads a batch:** computes, function defaults and logic constraints read their batch as
   a trusted, tenant-scoped framework read (no caller scope, no record rules), so a stored value or a
   verdict never depends on who wrote the row. Only actions load through the caller's scope.
@@ -971,7 +1081,11 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
   - *Left for part 3:* the install wait (`ZN-M096`, reserved) lands with the job that starts deletes. Part 3
     starts no job until two more paths check computed references: the install executor's recompute pages and a
     shipped load's own recomputes write computed references without `Effects::frozen_refs` today (harmless while
-    no job can exist). The job's `cursor` gets an octet bound when part 3 defines its shape.
+    no job can exist). The job's `cursor` gets an octet bound when part 3 defines its shape. Part 3 also closes
+    the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached during a walk", #741): such a walk is read without
+    its lock, so a row another transaction attaches below it after the walk can go with the cascade unnoted
+    until the delete runs as a job; so does a redo walk grown past the cap by the rows attached during the
+    walk before it, which settles unchecked.
 - **Settle pages** (2026-12-26, #742; lead under autopilot). Before, `Effects::settle` took every due owner of a
   group as one batch (one read of what exists, one load, one call, one read of the current values, one
   `UPDATE`), so a write that made many owners due, a delete's cascade above all, failed on its size alone with
