@@ -3,13 +3,15 @@
 // per key holds. The policy is read from one file, so these cases are what `zn check` refuses too.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 
-import { viewOf } from "../src/view-files.ts";
+import { viewFileOf, viewOf } from "../src/view-files.ts";
 import { appUrl } from "../src/view-tree.ts";
 // STAND-IN import, from view-policy.json when the views contract (#710 PR 1) lands.
 import { POLICY } from "../src/view-standin.ts";
-import { withScratch, writeModule } from "./helpers.ts";
+import { SPEC, withScratch, writeModule } from "./helpers.ts";
 
 /** A view file whose root holds `child` on line 3. */
 const AT = (child: string): string => `<template>\n  <form-view model="crm:lead">\n    ${child}\n  </form-view>\n</template>\n`;
@@ -213,3 +215,60 @@ test("ids are static names of at most 63 bytes, once per file (ZN-E533)", async 
     "ZN-E533",
   );
 });
+
+/** One shared case of the views pipeline (spec/vectors/views.json, decisions 4.4 part 3). */
+interface ViewCase {
+  readonly name: string;
+  /** Who runs it: `both` the SDK and zn check, `build` the SDK only, `check` zn check only. */
+  readonly side: "both" | "build" | "check";
+  readonly modules: readonly { readonly module: string; readonly files: readonly { readonly file: string; readonly source: string; readonly entry: unknown }[] }[];
+  readonly expect: "ok" | { readonly code: string; readonly module: string; readonly line: number; readonly pointer: string; readonly severity?: "warning" };
+}
+
+/** What the SDK makes of one case: "ok" with every entry, or the first refusal as module, code, file and line. */
+async function caseOutcome(item: ViewCase): Promise<{ readonly entries: Record<string, string> } | { readonly refused: string }> {
+  return withScratch(async (root) => {
+    const entries: Record<string, string> = {};
+    for (const { module, files } of item.modules) {
+      const dir = join(root, module);
+      writeModule(dir, Object.fromEntries(files.map((f) => [f.file, f.source])));
+      for (const { file } of files) {
+        const name = /^views\/([a-z][a-z0-9_]*)\.vue$/.exec(file)?.[1];
+        assert.ok(name !== undefined, `${item.name}: ${file} is not a view file name`);
+        try {
+          // The entry as the manifest writes it, key order included (a view's template is its last key).
+          entries[`${module}/${file}`] = JSON.stringify(viewFileOf(dir, module, name));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const at = /^(ZN-[A-Z]\d+): (views\/[^:]+):(\d+):/.exec(message);
+          return { refused: at === null ? `${module} ${message}` : `${module} ${at[1] ?? ""} ${at[2] ?? ""}:${at[3] ?? ""}` };
+        }
+      }
+    }
+    return { entries };
+  });
+}
+
+test("the shared view cases: every case the build runs gives its entries, or its code at its line (views.json)", async () => {
+  const { cases } = JSON.parse(readFileSync(join(SPEC, "vectors/views.json"), "utf8")) as { readonly cases: readonly ViewCase[] };
+  const ours = cases.filter((c) => c.side !== "check");
+  assert.ok(ours.length > 0 && ours.length < cases.length, "the file holds cases for each side");
+  // Every case is run and every mismatch listed at once.
+  const wrong: string[] = [];
+  for (const item of ours) {
+    const outcome = await caseOutcome(item);
+    if (item.expect === "ok") {
+      if ("refused" in outcome) wrong.push(`${item.name}: refused, ${outcome.refused}`);
+      else for (const { module, files } of item.modules) for (const f of files) if (outcome.entries[`${module}/${f.file}`] !== JSON.stringify(f.entry)) wrong.push(`${item.name}: ${module}/${f.file} gives ${outcome.entries[`${module}/${f.file}`] ?? "nothing"}`);
+      continue;
+    }
+    // The build names the module, file and line; the pointer is zn check's, and a build refusal is always an error.
+    const { code, module, line, severity } = item.expect;
+    if (severity !== undefined) wrong.push(`${item.name}: a warning on the build's side`);
+    const want = item.modules.find((m) => m.module === module)?.files.map((f) => `${module} ${code} ${f.file}:${String(line)}`) ?? [];
+    const got = "refused" in outcome ? outcome.refused : "accepted";
+    if (!want.includes(got)) wrong.push(`${item.name}: ${got}, not ${code} in ${module} at line ${String(line)}`);
+  }
+  assert.deepEqual(wrong, []);
+});
+
