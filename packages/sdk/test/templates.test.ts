@@ -72,6 +72,7 @@ test("report() refuses what zn check refuses, with ZN-E499", () => {
     ["unknown option", { paper: "a4" }, /unknown option "paper"/],
     ["blank label", { label: " " }, /label must be a non-empty string/],
     ["blank help", { help: "" }, /help must be a non-empty string/],
+    ["White_Space label", { label: "\u2028" }, /label must be a non-empty string/],
     ["model", { model: "lead" }, /model "lead" is not a model id/],
     ["records", { records: "all" }, /records "all"/],
     ["ai confirm", { ai: "confirm" }, /ai "confirm"\n {2}fix: use ai "never"/],

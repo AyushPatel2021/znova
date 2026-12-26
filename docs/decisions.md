@@ -6651,7 +6651,9 @@ by part 10. Nothing here is built.
   so the resolved closure is ten, and a test keeps it equal to the register's rows. The only API used is `parse` and
   `NodeTypes`, both stable since 3.4; the exception covers the three `@vue/` packages at rc.20 and ends on 2027-03-31
   or at the release of 3.6.0, whichever comes first (then 3.6.0, or the newest 3.5 if 3.6.0 is not out; decisions
-  10, "Vue 3.6"). It is called as `parse(text, {parseMode: "sfc", comments: false,
+  10, "Vue 3.6"); as built (#731), `tools/check_repo.py` reads the "at most YYYY-MM-DD" of every exception row of
+  `DEPENDENCIES.md` and fails from the day after it, so the date cannot pass unseen; it warns under 14 days before,
+  and `docs/status.md` "Routines" carries the date. It is called as `parse(text, {parseMode: "sfc", comments: false,
   prefixIdentifiers: false})`, only from `packages/sdk/src/view-parse.ts`, which exports our own types and no Vue
   type (decisions 10's wrapper rule, for TypeScript); a `check_repo.py` gate refuses, in any other file, an import
   of `@vue/` and of `vue` or `vue/` (the `vue` package re-exports the compilers), with an allowlist entry and its
@@ -6663,7 +6665,15 @@ by part 10. Nothing here is built.
   memory; rule 18 asks a timeout of every such boundary. The parent waits on a shared counter, so the build stays
   synchronous; one worker serves the build, and a new one starts after a stop. As built, the worker starts with an
   empty environment (rule 11), the build stops it when it ends (`closeViewParser`), so an in-process caller keeps no
-  thread, and a worker that cannot load Vue says so at once, a plain internal error, never a refusal of the view. A
+  thread, and a worker that cannot load Vue says so at once, a plain internal error, never a refusal of the view. As
+  built (#731), the worker's start (Node's boot of the thread, Vue's load and a warm-up parse, about 0.1 s cold) has
+  its own deadline, `VIEW_START_MS` (30 s), so `ZN_BUILD_VIEW_MS` times the parse alone, also for the first file and
+  after a stop: a cold start at the lowest `ZN_BUILD_VIEW_MS` (100 ms) parses, a test proves it, and a start past its
+  deadline is a plain internal error, never `ZN-E519` on the author's file. Reason for a constant over a setting: the
+  start reads no input, so the deadline bounds only a hang of the build itself, as `sandbox.ts`'s `WARM_TIMEOUT_MS`
+  and `PROBE_TIMEOUT_MS` do; nothing an operator tunes changes its cost, and 30 s is 300 times the cold start. The
+  build's end (`closeViewParser`) also waits for every worker stopped earlier (a file out of time, another heap) to
+  end, so no thread outlives the build. A
   worker past its heap ends without an answer, so the deadline bounds that case too: a test refuses a file whose tree
   needs more than 48 MiB under a 20 MiB heap, the same file parsing under the default. The build cache's tool hash
   adds the `package.json` hash and real path of every package of the parser's resolved closure (the ten above),
@@ -6704,7 +6714,15 @@ by part 10. Nothing here is built.
   `^` and `.` to its `on` and innerHTML patterns, refuses a `^` attribute and `v-pre` in `modules/` and `spec/`,
   takes a line form whose `=` is on the next line, and reads a `<template>` block that is indented. As built
   (hardening of the refused attribute forms): the build and the guard also refuse a plain `innerHTML` or `outerHTML`
-  attribute (any case, with `-`) and an `outerHTML` binding.
+  attribute (any case, with `-`) and an `outerHTML` binding. As built (#731): the build refuses `v-pre` too, so it and
+  the guard agree on module views. Vue's parser drops `v-pre` from the element's attributes once it reads the element
+  raw, so the walk finds it where Vue placed nothing, in the gaps of the start tag between its name, its attributes'
+  spans and its `>`, which hold only white space and `/` otherwise; anything else there is refused as syntax. It
+  reads no attribute itself, so it cannot disagree with Vue on where one ends. A view root's `label` is blank when it
+  holds only Unicode White_Space, the set of Rust's `char::is_whitespace` that `zn check` trims (JavaScript's `trim()`
+  strips U+FEFF and keeps U+0085), so both sides call the same label blank (`ZN-E119`); the SDK's other blank checks
+  (`requireText`: labels and help of fields, actions, roles and schedules; the label, help and subject of mails,
+  mailboxes and reports) use the same set, `errors.ts` `BLANK`.
 
 **11.2 The root.**
 
@@ -7006,9 +7024,11 @@ half writes the `ZN-E517`-`ZN-E519` rows and the Rust half's `contract.rs` run c
   The release's state document holds the manifests in the one write it makes today, larger by a few hundred bytes
   per view. `roundtrips.rs` is unchanged.
 - Rule 18: every bound here is a fixed structural limit of a declaration an author writes, with its reason (4.3
-  part 4's precedent), never a cap on data, and each gets a test on both sides of its edge. The parse runs in the
-  build's parent on input bounded by `MAX_VIEW_BYTES`, the folder by `ZN_BUILD_COPY_BYTES`; the registry's work is
-  linear in the views.
+  part 4's precedent), never a cap on data, and each gets a test on both sides of its edge. The parse runs in a
+  worker thread of the build's parent on a file bounded by `MAX_VIEW_BYTES`, under a deadline per file,
+  `ZN_BUILD_VIEW_MS`, and a heap limit, `ZN_BUILD_VIEW_HEAP_MB` (operator settings, 11.1), the worker's start under
+  its own `VIEW_START_MS`; the folder is bounded by `ZN_BUILD_COPY_BYTES`; the registry's work is linear in the
+  views.
 - Rule 19: no new endpoint, job, command, tool or AI path. A view grants nothing: every read it leads to goes
   through the one access path as the caller, and the read checks its default grouping again (field read rights,
   `ZN-H421`). A view cannot name a secret or sensitive field in its grouping or its window.
@@ -25119,7 +25139,7 @@ Settled by this review:
 | File checks and sanitisers (2026-12-20) | Our own type sniffing, image header readers and zip central directory reader (small, fixture tested); `miniz_oxide` to inflate archive entries with a counter; `html5ever` to parse inbound HTML into a `rich` tree (a standard HTML parser; our own HTML parser never; `ammonia` dropped when `rich` replaced `rich_text`, 7.12); `roxmltree` (DTD refused by default) under our own SVG allowlist; image decoders (`png`, `zune-jpeg`, `image-webp`, `gif`) only in the isolated preview worker; the scanner (`clamd`) is an operator service, never linked. Each gets its register row when its pull request lands. Section 7.8 |
 | Import and export formats (2026-12-21) | Our own CSV reader and writer, text encodings (UTF-8, UTF-16, Windows-1252, ISO-8859-1), CRC-32, zip writer, XLSX reader and writer and a bounded XML pull reader with no DTD code, in `zn-formats` beside 7.8's zip reader; `miniz_oxide` to inflate and deflate. Three reasoned exceptions to the 300-line rule, like SigV4: the XML reader (about 350 lines, a parser of untrusted input; `quick-xml` with default features off is the fallback), the XLSX reader (about 600 lines over our zip and XML readers; the only crate is rejected below) and the XLSX writer with the streamed zip writer (about 450 lines together, a guess; its state must survive between job runs, which no crate's writer offers); `calamine` rejected (monthly breaking releases, its own `zip` and `quick-xml`, checks we could not prove behind its API); `csv` not needed for a reader of about 200 lines. Section 3.1 "Dependencies" |
 | Headless UI library | Reka UI, used only inside core components |
-| Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register. As built (2026-12-26, #600): `@vue/compiler-dom`, `@vue/compiler-core` and `@vue/shared` at 3.6.0-rc.20; the only API used is `parse` and `NodeTypes`, both stable since 3.4, so the exception ends on 2027-03-31 or at the release of 3.6.0, whichever comes first: then the pin moves to 3.6.0, or, if it is not out, to the newest 3.5 release, which has both (section 4.2 part 11.1) |
+| Vue 3.6 | Still a release candidate: exact pin with a dated exception in the register. As built (2026-12-26, #600): `@vue/compiler-dom`, `@vue/compiler-core` and `@vue/shared` at 3.6.0-rc.20; the only API used is `parse` and `NodeTypes`, both stable since 3.4, so the exception ends on 2027-03-31 or at the release of 3.6.0, whichever comes first: then the pin moves to 3.6.0, or, if it is not out, to the newest 3.5 release, which has both (section 4.2 part 11.1); `tools/check_repo.py` fails from 2027-04-01 while a row's exception names that date (#731) |
 | axum in zn-auth | axum types may appear in `zn-server` and in `zn_auth::http` only (the framework's HTTP layer), so sign-in and session middleware live next to the code they guard. `deny.toml` allows axum only in `zn-auth` and `zn-server`, and argon2, sha2, base64 and getrandom only in `zn-auth` plus the upstream crate that already depends on each (`postgres-protocol` for sha2 and base64, `rand` for getrandom) |
 | rustls in zn-sql (2026-11-26) | TLS to Postgres (7.3): `zn-sql` uses the egress TLS stack (rustls, tokio-rustls, rustls-platform-verifier; rcgen in its tests) directly as the driver's connector, so the database client stays in one crate; no new crate |
 | `tracing`, `tracing-subscriber` | Logs to stderr now; the OpenTelemetry export (section 8) plugs into the same subscriber later |

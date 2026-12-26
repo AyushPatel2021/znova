@@ -14,7 +14,7 @@ import type { ManifestJson, ViewJson } from "../src/manifest.ts";
 import { toolsHash, viewParserClosure } from "../src/stamp.ts";
 import { VIEW_HEAP_MB, VIEW_MS } from "../src/settings.ts";
 import { groupBy, viewCaps, viewFolder, viewOf, withViews } from "../src/view-files.ts";
-import { closeViewParser, ViewParseError } from "../src/view-parse.ts";
+import { closeViewParser, VIEW_START_MS, ViewParseError, viewParsersEnding } from "../src/view-parse.ts";
 import { MAX_GROUP_DEFAULT_TERMS, MAX_VIEW_BYTES, MAX_VIEW_DEPTH, MAX_VIEW_NODES, MAX_VIEW_PAGE, MAX_VIEWS } from "../src/view-limits.ts";
 import { build, MODULE_TS, readJson, SPEC, withScratch, writeModule } from "./helpers.ts";
 
@@ -83,6 +83,11 @@ test("the root takes static attributes only, each known and written once", async
   await refused(VIEW('<list-view model="crm:lead" name="leads" />'), "ZN-E519", /name "leads" is not the file's name, lead_list/, 2);
   await refused(VIEW('<list-view model="crm:lead" label=" " />'), "ZN-E119", /label is blank/, 2);
   await refused(VIEW('<list-view model="crm:lead" label />'), "ZN-E119", /label is blank/, 2);
+  // Blank is Unicode White_Space, as zn check's Rust trim reads it: U+0085 is blank, U+FEFF is not.
+  await refused(VIEW('<list-view model="crm:lead" label="\u0085" />'), "ZN-E119", /label is blank/, 2);
+  await refused(VIEW('<list-view model="crm:lead" label=" \u0085\u2028\u3000 " />'), "ZN-E119", /label is blank/, 2);
+  assert.equal((await entry(VIEW('<list-view model="crm:lead" label="\uFEFF" />'))).label, "\uFEFF");
+  assert.equal((await entry(VIEW('<list-view model="crm:lead" label="\u200B" />'))).label, "\u200B", "not White_Space either side");
 });
 
 test("a size is a plain decimal from 1 to MAX_VIEW_PAGE, start and end are field names (ZN-E517)", async () => {
@@ -223,8 +228,18 @@ test("the template refuses what the guard refuses, and bindings that could set a
     ['<b v-pre V-HTML="x" />', /the plain attribute V-HTML/],
   ];
   for (const [child, why] of forms) await refused(at(child), "ZN-E519", why, 3);
-  // v-pre alone, with plain attributes and text, is not refused.
-  assert.equal((await entry(at('<p v-pre class="raw" data-x="1">{{ raw }}</p>'))).kind, "list");
+  // v-pre, which Vue's parser drops from the element once it reads the element raw, is refused as the guard
+  // refuses it in module views: alone, with plain attributes, with a value, a modifier or an argument.
+  for (const child of ['<p v-pre class="raw" data-x="1">{{ raw }}</p>', "<p v-pre />", '<p class="a" v-pre>x</p>', '<p v-pre="x" />', "<p v-pre.x />", "<p v-pre:y></p>", '<p\n  class="a" v-pre/>']) {
+    await refused(at(child), "ZN-E519", /v-pre(\S*), which rule 3 refuses/, child.includes("\n") ? 4 : 3);
+  }
+  // On the root, on the line it is written, and on the template block itself.
+  await refused(VIEW('<list-view model="crm:lead"\n    v-pre />'), "ZN-E519", /:3: v-pre, which rule 3 refuses/, 3);
+  await refused("<template v-pre>\n  <list-view model=\"crm:lead\" />\n</template>\n", "ZN-E519", /the <template> holds an attribute/, 1);
+  // Anything else in a start tag's gaps, where Vue placed nothing, is refused as syntax with its line.
+  await refused(at('<b class="a"</b>'), "ZN-E519", /:3: the start tag <b> holds "<", which the view reader cannot place/, 3);
+  // A `>` or v-pre inside an attribute's value is the value's: not refused.
+  assert.equal((await entry(at('<p title="a > v-pre" data-v-pre="1" />'))).kind, "list");
   // Deep in the tree, and on the root itself.
   await refused(VIEW('<list-view model="crm:lead"><group><group>\n<b v-html="x" /></group></group></list-view>'), "ZN-E519", /v-html/, 3);
   await refused(VIEW('<list-view model="crm:lead" style="x" />'), "ZN-E519", /a style attribute/, 2);
@@ -466,7 +481,6 @@ test("a view whose parse does not finish within ZN_BUILD_VIEW_MS is refused with
   const slow = VIEW(`<list-view model="crm:lead"><b v-for="${" ".repeat(200 * 1024)}" /></list-view>`);
   await withScratch(async (dir) => {
     writeModule(dir, { "views/lead_list.vue": fine, "views/lead_board.vue": slow });
-    // The worker is started (and Vue loaded) with the default caps, so the short cap below times the parse alone.
     assert.equal(viewOf(dir, "crm", "lead_list").kind, "list");
     const short = { ms: 200, heapMb: VIEW_HEAP_MB.fallback };
     assert.throws(
@@ -478,9 +492,42 @@ test("a view whose parse does not finish within ZN_BUILD_VIEW_MS is refused with
         return true;
       },
     );
+    // The stopped worker's thread is still ending: closeViewParser waits for it, so no thread outlives the build.
+    assert.equal(viewParsersEnding(), 1, "the stopped worker is ending");
+    assert.equal(await closeViewParser(), false, "no idle worker was left");
+    assert.equal(viewParsersEnding(), 0, "closeViewParser waited for the stopped worker's thread");
     // The stopped worker is replaced: the next view parses, under the same caps and under another heap.
     assert.equal(viewOf(dir, "crm", "lead_list").kind, "list");
     assert.equal(viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.fallback, heapMb: 128 }).kind, "list");
+    // Stopped for another heap: closeViewParser stops the idle one and waits for both.
+    assert.equal(viewParsersEnding(), 1, "the worker of the default heap is ending");
+    assert.equal(await closeViewParser(), true);
+    assert.equal(viewParsersEnding(), 0);
+  });
+});
+
+test("the worker's start has its own deadline: a cold start does not count against ZN_BUILD_VIEW_MS, and a slow one is our failure", async () => {
+  assert.equal(VIEW_START_MS, 30_000);
+  await withScratch(async (dir) => {
+    writeModule(dir, { "views/lead_list.vue": VIEW('<list-view model="crm:lead" label="Leads"><field name="name" :label="title" /></list-view>') });
+    // Cold, at the lowest ZN_BUILD_VIEW_MS: the start (about 0.1 s) is timed by VIEW_START_MS, the parse by 100 ms.
+    await closeViewParser();
+    assert.equal(viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.min, heapMb: VIEW_HEAP_MB.fallback }).label, "Leads");
+    // A start past its deadline is a plain error of ours, never ZN-E519 on the author's file.
+    await closeViewParser();
+    assert.throws(
+      () => viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.fallback, heapMb: VIEW_HEAP_MB.fallback, startMs: 1 }),
+      (e: unknown) => {
+        assert.ok(e instanceof Error && !(e instanceof ViewParseError), String(e));
+        assert.ok(!/ZN-/.test(e.message), e.message);
+        assert.match(e.message, /^the view parser did not start within 1 ms and 256 MiB$/);
+        return true;
+      },
+    );
+    assert.equal(await closeViewParser(), false, "the worker that did not start was stopped");
+    assert.equal(viewParsersEnding(), 0);
+    assert.equal(viewOf(dir, "crm", "lead_list", { ms: VIEW_MS.min, heapMb: VIEW_HEAP_MB.fallback }).kind, "list", "the next start serves");
+    await closeViewParser();
   });
 });
 
@@ -537,9 +584,9 @@ test("a parse past ZN_BUILD_VIEW_HEAP_MB is refused with ZN-E519, and the same f
     writeModule(dir, { "views/lead_list.vue": big, "views/lead_form.vue": VIEW('<form-view model="crm:lead" />') });
     // Under the default heap the parse finishes and Vue's own refusal (the repeated attribute) is the answer.
     assert.throws(() => viewOf(dir, "crm", "lead_list"), /ZN-E519: views\/lead_list\.vue:2: Duplicate attribute/);
-    // Under 20 MiB the worker runs out of heap: the parent gets no answer and refuses the file at its deadline
-    // (on a loaded runner the deadline may pass while the worker is still starting: refused the same way).
-    assert.throws(() => viewOf(dir, "crm", "lead_list", { ms: 3000, heapMb: 20 }), /ZN-E519: views\/lead_list\.vue:1: the (parse|view parser) did not (finish|start) within 3000 ms and 20 MiB/);
+    // Under 20 MiB the worker runs out of heap: the parent gets no answer and refuses the file at its deadline,
+    // which times the parse alone (the start has its own).
+    assert.throws(() => viewOf(dir, "crm", "lead_list", { ms: 3000, heapMb: 20 }), /ZN-E519: views\/lead_list\.vue:1: the parse did not finish within 3000 ms and 20 MiB/);
     assert.equal(viewOf(dir, "crm", "lead_form").kind, "form", "a new worker serves the next view");
     await closeViewParser();
   });
