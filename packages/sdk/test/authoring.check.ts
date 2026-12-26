@@ -74,6 +74,7 @@ export const WrongCaller = model("test:wrong_caller", {
     lines: f.children("test:line", "Lines").help("What is sold").inverse("order"),
     total: f.decimal("Total", 16, 2).help("Total").computed(),
     line: f.ref("test:line", "Line").help("The main line"),
+    code: f.string("Code").help("Set once").pii(false).readonly(),
   },
   computes: { total: { uses: (o) => [o.owner], get: () => "0" } },
   checks: {
@@ -82,6 +83,8 @@ export const WrongCaller = model("test:wrong_caller", {
     computed: { caller: (o, me) => o.total.gt(0).or(o.owner.is(me.user)), message: "x" },
     // @ts-expect-error: the field a failure points at is a field of the model
     pointed: { caller: (o, me) => o.owner.is(me.user), message: "x", field: "nope" },
+    // @ts-expect-error: the field a failure points at is editable, never readonly
+    fixed: { caller: (o, me) => o.owner.is(me.user).or(o.code.is("A")), message: "x", field: "code" },
     // @ts-expect-error: no path past the written row: a ref is its id
     through: { caller: (o, me) => o.line.kind.is("good").or(o.owner.is(me.user)), message: "x" },
     // @ts-expect-error: no children or ref_many field

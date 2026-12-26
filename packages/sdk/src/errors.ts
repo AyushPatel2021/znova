@@ -116,7 +116,7 @@ export const CODES = {
   callerRead: "ZN-M200",
   /** A caller check's condition names none of `me.user`, `me.company` and `me.companies`, or names `me.tenant`. */
   callerContext: "ZN-M201",
-  /** A caller check's `field` is not one its condition names, or is a system column. */
+  /** A caller check's `field` is not an editable field of the model its condition names. */
   callerField: "ZN-M202",
 } as const;
 

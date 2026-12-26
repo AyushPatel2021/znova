@@ -13,7 +13,7 @@ import type { LooseModel } from "../src/rows.ts";
 
 const HEAD = { label: "Order", help: "An order", display: "number" } as const;
 
-/** The fields every case shares: own stored fields of each kind, a list of records, and two computed fields. */
+/** The fields every case shares: own stored fields of each kind, a list of records, two computed fields, and a readonly and a numbered one. */
 const FIELDS = {
   number: f.string("Number").help("Reference").pii(false),
   state: f.enum("Status", { draft: "Draft", done: "Done" }).help("Where it is"),
@@ -24,6 +24,8 @@ const FIELDS = {
   lines: f.children("t:line", "Lines").help("What is sold").inverse("order"),
   total: f.decimal("Total", 16, 2).help("Sum of the lines").computed(),
   kept: f.decimal("Kept", 16, 2).help("A stored copy of the total").computed({ store: true }),
+  ref_no: f.string("Their reference").help("The customer's reference, set once").pii(false).readonly(),
+  code: f.string("Code").help("Numbered by the framework").pii(false).max(32).sequence({ format: "ORD-{n:4}" }),
 };
 const COMPUTES = { total: { uses: (o: Own) => [o.number], get: () => "0" }, kept: { formula: (o: Own) => o.total } } as never;
 
@@ -83,8 +85,8 @@ test("a caller check that never names the caller, or names the tenant anywhere, 
   for (const [what, caller] of cases) {
     assert.match(refusal(caller) as string, /ZN-M201: caller check mine of t:order names neither me\.user, me\.company nor me\.companies\n {2}fix: a caller check compares the written row with the caller/, what);
   }
-  // The tenant is never a key: refused alone and beside a branch that names the caller.
-  for (const caller of [(o: Own, me: Ctx) => o.owner.is(me.tenant), (o: Own, me: Ctx) => o.owner.is(me.user).or(o.company.is(me.tenant))]) {
+  // The tenant is never a key: refused alone, beside a branch that names the caller, and inside a list.
+  for (const caller of [(o: Own, me: Ctx) => o.owner.is(me.tenant), (o: Own, me: Ctx) => o.owner.is(me.user).or(o.company.is(me.tenant)), (o: Own, me: Ctx) => o.owner.is(me.user).or(o.number.in([me.tenant]))]) {
     assert.match(refusal(caller) as string, /ZN-M201: caller check mine of t:order names me\.tenant, which is never a key of a caller check\n {2}fix: every statement is filtered by the tenant already/);
   }
   // One branch naming the caller is enough.
@@ -94,11 +96,17 @@ test("a caller check that never names the caller, or names the tenant anywhere, 
 test("a caller check's field must be an editable field its condition names (ZN-M202)", () => {
   const caller = (o: Own, me: Ctx): unknown => o.owner.is(me.user).or(o.state.is("draft"));
   assert.equal(refusal(caller, "state"), "no refusal");
-  assert.match(refusal(caller, "number") as string, /ZN-M202: caller check mine of t:order points at number, which its condition does not name\n {2}fix: point at a field the condition names: owner, state/);
-  assert.match(refusal(caller, "nope") as string, /ZN-M202: .* points at nope/);
-  assert.match(refusal(caller, 3) as string, /ZN-M202: .* points at a number/);
-  // A system column the condition names is still no field to point the user at.
-  assert.match(refusal((o: Own, me: Ctx) => o.created_by.is(me.user), "created_by") as string, /ZN-M202: caller check mine of t:order points at created_by, a system column\n {2}fix: point at an editable field/);
+  assert.match(refusal(caller, "number") as string, /ZN-M202: caller check mine of t:order points at number, which its condition does not name\n {2}fix: point at an editable field the condition names: owner, state/);
+  assert.match(refusal(caller, "nope") as string, /ZN-M202: .* points at nope, which is not a field of the model/);
+  assert.match(refusal(caller, 3) as string, /ZN-M202: .* points at a number, not a field name/);
+  // Named by the condition and still no field a user can change: a system column, a readonly or a numbered field.
+  const named = (o: Own, me: Ctx): unknown => o.created_by.is(me.user).or(o.ref_no.is("A")).or(o.code.is("ORD-0001"));
+  assert.match(refusal(named, "created_by") as string, /ZN-M202: caller check mine of t:order points at created_by, a system column\n {2}fix: the condition names no editable field: leave field out/);
+  assert.match(refusal(named, "ref_no") as string, /ZN-M202: .* points at ref_no, a readonly field/);
+  assert.match(refusal(named, "code") as string, /ZN-M202: .* points at code, a numbered field/);
+  // A computed field is refused as a field before the condition is asked (it cannot name one, ZN-M200).
+  assert.match(refusal(caller, "total") as string, /ZN-M202: .* points at total, a computed field\n {2}fix: point at an editable field the condition names: owner, state/);
+  assert.match(refusal(caller, "kept") as string, /ZN-M202: .* points at kept, a computed field/);
 });
 
 test("a caller check is one form of a check, a recorded lambda, and an extension switches it off by name", () => {
@@ -114,5 +122,5 @@ test("a caller check is one form of a check, a recorded lambda, and an extension
 
 /** The record and caller as the recorder hands them to a lambda, loosely typed for the refusals above. */
 type Node = Where<LooseModel>[string] & { readonly name: Node; any(test: (row: Own) => Condition): Condition };
-type Own = { readonly [K in "number" | "state" | "due" | "company" | "owner" | "tags" | "lines" | "total" | "kept" | "created_by" | "nope"]: Node };
+type Own = { readonly [K in "number" | "state" | "due" | "company" | "owner" | "tags" | "lines" | "total" | "kept" | "ref_no" | "code" | "created_by" | "nope"]: Node };
 type Ctx = Me;

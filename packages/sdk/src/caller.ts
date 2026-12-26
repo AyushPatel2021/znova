@@ -9,10 +9,10 @@
 // The condition is recorded like a rule's (`condition.ts`) into the manifest constraint
 // `{ kind: "caller", name, filter, message, field? }`; `defineModel` has no builder for it. The SDK refuses at
 // authoring what `zn check` refuses as ZN-E540 to ZN-E542: a path past the written row (ZN-M200), a condition
-// that never names the caller or names the tenant (ZN-M201), and a `field` the condition does not name or that is
-// a system column (ZN-M202).
+// that never names the caller or names the tenant (ZN-M201), and a `field` that is not an editable field of the
+// model the condition names (ZN-M202).
 
-import { chainComputed, chainType, type FieldChain } from "./chain.ts";
+import { chainComputed, chainLock, chainType, type FieldChain } from "./chain.ts";
 import { recordCondition } from "./condition.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { isSystemColumnName } from "./fields.ts";
@@ -56,17 +56,12 @@ export function callerConstraint(model: string, name: string, lambda: unknown, m
       CODES.callerContext,
     );
   }
-  if (field !== undefined && !named.has(field as string)) {
+  const wrong = field === undefined ? undefined : fieldRefusal(field, named, fields);
+  if (wrong !== undefined) {
+    const editable = [...named].filter((name) => fieldRefusal(name, named, fields) === undefined).sort();
     throw new DefinitionError(
-      `${what} points at ${typeof field === "string" ? field : `a ${typeof field}`}, which its condition does not name`,
-      `point at a field the condition names: ${[...named].sort().join(", ")}`,
-      CODES.callerField,
-    );
-  }
-  if (typeof field === "string" && isSystemColumnName(field)) {
-    throw new DefinitionError(
-      `${what} points at ${field}, a system column`,
-      "point at an editable field the condition names, or leave field out",
+      `${what} points at ${wrong}`,
+      editable.length > 0 ? `point at an editable field the condition names: ${editable.join(", ")}` : "the condition names no editable field: leave field out",
       CODES.callerField,
     );
   }
@@ -103,4 +98,19 @@ function contextKeys(value: ValueJson, into: Set<string>): void {
   } else if (typeof value === "object" && value !== null && "$ctx" in value) {
     into.add(value.$ctx);
   }
+}
+
+/**
+ * What is wrong with `field` as the field a caller check's failure points at, or `undefined`: it must be a
+ * declared field of the model, editable (not a system column, computed, numbered or readonly) and named by the
+ * condition.
+ */
+function fieldRefusal(field: unknown, named: ReadonlySet<string>, fields: { readonly [name: string]: FieldChain }): string | undefined {
+  if (typeof field !== "string") return `a ${typeof field}, not a field name`;
+  if (isSystemColumnName(field)) return `${field}, a system column`;
+  const chain = Object.hasOwn(fields, field) ? fields[field] : undefined;
+  if (chain === undefined) return `${field}, which is not a field of the model`;
+  const lock = chainLock(chain);
+  if (lock !== undefined) return `${field}, a ${lock} field`;
+  return named.has(field) ? undefined : `${field}, which its condition does not name`;
 }

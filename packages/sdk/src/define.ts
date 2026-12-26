@@ -37,6 +37,8 @@ import type { Created, Draft, FieldsOf, FieldValue, InputOf, Paths, PathRef, Row
 export type ChainFields = { readonly [name: string]: FieldChain };
 
 type Names<F> = keyof F & string;
+/** The fields a write sets: neither computed nor `.readonly()` (a numbered field is refused at authoring). */
+type Editable<F> = { [K in Names<F>]: SpecOf<F[K]>["computed"] extends true ? never : SpecOf<F[K]>["readonly"] extends true ? never : K }[Names<F>];
 type Uses<F> = (record: Paths<F>) => readonly PathRef[];
 
 /** What computes receive besides the record: nothing that depends on who or when (decisions 2.1). */
@@ -104,8 +106,8 @@ export type CheckEntry<F> =
   | {
       readonly caller: CallerConditionOf<F>;
       readonly message: string;
-      /** The field a failure points the user at: one the condition names. */
-      readonly field?: Names<F>;
+      /** The field a failure points the user at: an editable field the condition names. */
+      readonly field?: Editable<F>;
     }
   /** Run in the sandbox for each record: `true` passes, `false` fails with `message`, a string fails with it. */
   | {

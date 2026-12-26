@@ -1168,9 +1168,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     `children`, no computed field; `ZN-E540`). It must name a `$ctx` key: `user`, `company` or `companies`
     (`tenant` is implicit in every statement and never a key). One that names none is refused (`ZN-E541`,
     lead, 2026-12-26), a filter of `today()` alone included: access belongs in a rule, and a message without
-    `$ctx` in a logic check. A filter that names `$ctx tenant` anywhere, even beside a branch that names the
-    caller, is refused the same way (`ZN-E541`, lead, 2026-12-27). `field` is an editable field the condition
-    names, never a system column (`ZN-E542`, lead, 2026-12-27); `$ctx user` or `$ctx company` on a
+    `$ctx` in a logic check. A filter that names `$ctx tenant` anywhere, inside a list or beside a branch that
+    names the caller, is refused the same way (`ZN-E541`, lead, 2026-12-27). `field` is a declared field of the
+    model that the condition names and that is editable: not a system column, not readonly, not computed and not
+    numbered by a sequence (`ZN-E542`, lead, 2026-12-27); `$ctx user` or `$ctx company` on a
     model a schedule's role writes is a warning, since such a write is refused unless another branch of the
     filter passes (`ZN-E543`). The SDK refuses the first three at authoring (`ZN-M200` to `ZN-M202`).
   - *An extending module* (lead, 2026-12-26) switches a caller check off with `checks: { name: false }`, as it
@@ -1234,7 +1235,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     typed `CallerConditionOf<F>`: the record holds the model's own stored fields and system columns, a `ref` is
     its id with no path through it, and `ref_many`, `children` and computed fields are absent, so the editor
     refuses what `ZN-M200` refuses. `ZN-M201` counts only the keys `user`, `company` and `companies`, and refuses
-    `me.tenant` wherever it stands; `ZN-M202` refuses a system column as `field`, as the type already does.
+    `me.tenant` wherever it stands; `ZN-M202` refuses a `field` that is not a declared, editable field the
+    condition names (`chainLock` in `chain.ts` says why a field is not editable), and the type of `field` already
+    leaves out computed and readonly fields.
     An extension's `checks: { name: false }` needed no change (the SDK cannot see the target's checks; the engine
     resolves the name). The manifest schema's `caller` branch comes with the engine pull request, so until it
     lands a module declaring a caller check builds no manifest; no example or module declares one yet, and the
