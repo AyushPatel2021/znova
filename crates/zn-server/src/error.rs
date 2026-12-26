@@ -313,6 +313,8 @@ impl ApiError {
                 tenant_share,
                 waited_ms,
             } => answer_memory_busy(*tenant_share, *waited_ms),
+            // Appended (#741): rows below a delete kept changing while its walk locked them.
+            DbError::Unsettled { tries } => walk_unsettled(*tries),
             _ => Self::internal(&e.to_string()),
         }
     }
@@ -377,6 +379,20 @@ fn answer_memory_busy(tenant_share: bool, waited_ms: u64) -> ApiError {
         StatusCode::SERVICE_UNAVAILABLE,
         code::BUSY,
         "the server is busy answering other reads; retry shortly",
+    )
+}
+
+// ── a delete's walk that did not settle | rows attached during a walk (#741) ──
+
+/// `409 ZN-H454` for [`DbError::Unsettled`]: other changes kept adding or moving rows below a
+/// deleted record while its walk locked them, `tries` walks in a row; nothing was deleted, and a
+/// retry shortly usually finds them done (`Retry-After` from [`DbError::retry_after`]).
+fn walk_unsettled(tries: u32) -> ApiError {
+    tracing::warn!(code = code::LOCKED, tries, "a delete's walk did not settle");
+    ApiError::new(
+        StatusCode::CONFLICT,
+        code::LOCKED,
+        "other changes kept adding or moving rows below this record; retry shortly",
     )
 }
 
@@ -574,6 +590,7 @@ mod tests {
                 message: "x".into(),
             },
             DbError::CommitUnknown("x".into()),
+            DbError::Unsettled { tries: 3 },
         ] {
             let response = ApiError::db(&e).into_response();
             let header = response
@@ -584,5 +601,29 @@ mod tests {
             let shared = e.retry_after().map(|d| d.as_secs().to_string());
             assert_eq!(header, shared, "{e}");
         }
+    }
+
+    // ── a delete's walk that did not settle | rows attached during a walk (#741) ──
+
+    #[test]
+    fn a_walk_that_did_not_settle_is_a_conflict_to_retry_shortly() {
+        let answer = ApiError::db(&DbError::Unsettled { tries: 3 });
+        assert_eq!(
+            (answer.status, answer.code),
+            (StatusCode::CONFLICT, code::LOCKED)
+        );
+        assert!(
+            answer.message.contains("retry shortly"),
+            "{}",
+            answer.message
+        );
+        let response = answer.into_response();
+        assert_eq!(
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .map(HeaderValue::as_bytes),
+            Some(&b"1"[..])
+        );
     }
 }

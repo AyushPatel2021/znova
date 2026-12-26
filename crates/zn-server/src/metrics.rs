@@ -490,6 +490,8 @@ fn lane_samples(out: &mut Collect<'_>, labels: &[(&'static str, &'static str)], 
     out.counter(LOCK_TIMEOUTS, labels, s.lock_timeouts as f64);
     out.counter(REOPENS, labels, s.reopens as f64);
     out.counter(CUT_DROPS, labels, s.cut_drops as f64);
+    out.counter(WALK_REDOS, labels, s.walk_redos as f64);
+    out.counter(WALK_REFUSALS, labels, s.walk_refusals as f64);
 }
 
 const WAVES: Family = Family {
@@ -1656,6 +1658,17 @@ impl Source for WriteAllowance {
         }
     }
 }
+
+// ── a delete walk's redo and refusal, by lane | rows attached during a walk (#741) ──
+
+const WALK_REDOS: Family = Family {
+    name: "zn_db_walk_redos_total",
+    help: "Delete walks run again because rows below the delete changed while its lock ran.",
+};
+const WALK_REFUSALS: Family = Family {
+    name: "zn_db_walk_refusals_total",
+    help: "Deletes refused because their walk never settled (ZN-S333, answered ZN-H454).",
+};
 
 #[cfg(test)]
 mod tests {

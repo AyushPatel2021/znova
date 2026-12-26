@@ -1361,7 +1361,14 @@ by runs", 5 *One branch per rule*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3
-"Writes in runs");
+"Writes in runs", and bounds the rows a
+delete's walk locks, decisions 2.2 "Rows
+attached during a walk"; the walk's lock
+costs about 4 to 8 us per row it locks, so
+past about 600,000 it runs over the writers'
+statement_timeout (WRITE_STATEMENT, 5 s) and
+such a delete answers 503 ZN-H453 on every
+retry);
 deletes, decisions 2.2 "On the write path":
 ZN_CASCADE_INLINE 10000 or ZN_LOCK_CAP if
 lower (1 to ZN_LOCK_CAP; the ids a delete's
@@ -1857,15 +1864,28 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   member named `write`, `_write` or `_writev` (through `.name`, also `||=`, `&&=`, `??=`, a quoted computed key, or
   inside a destructuring or parenthesized target such as `[s.write] = [f]`), calls `Reflect.set`,
   `Reflect.defineProperty`, `Object.defineProperty`, `defineProperties`, `mock.method` or `spyOn` with arguments
-  that name `stdout` or `stderr` or a quoted writer name, or hands `stdout` or `stderr` to `Object.assign`.
-  Comments, strings and templates are blanked first (a call's arguments are read whole), so a child script's text
-  passes. No allowlist: a test captures through a writer the command takes (zn-build's `main` takes `out` and
-  `err`) or runs it in a child process. Blind spot: a helper module outside `*.test.ts` that patches the stream.
+  that name `stdout` or `stderr` or a quoted writer name, hands `stdout` or `stderr` to `Object.assign`, or passes
+  `Object.assign`, `Object.defineProperties`, `Object.defineProperty`, `Object.setPrototypeOf` or
+  `Reflect.setPrototypeOf` (or a bare `assign` taken from Object by destructuring, never another object's `.assign`)
+  an object literal with a writer key at its own top level or in a `...{ }` spread there (`write:`, the shorthand
+  `{ write }`, a method, accessor, async or generator method, quoted or computed), so an alias handed over with the
+  key is caught too (#761). A call whose first argument is fresh (`{`, `[`, `new ...`) passes, as do a writer key
+  nested in a value and a writer name used as a value (#764). `Object.assign(config, { write: false })` is refused:
+  the gate cannot tell a config object from a stream, so rename the key. Comments, strings and templates are
+  blanked first, so a child script's text passes. No allowlist: a test captures through a writer the command takes
+  (zn-build's `main` takes `out` and `err`) or runs it in a child process. Blind spots: a helper module outside
+  `*.test.ts` that patches the stream, an object built first and then handed over, `Object["assign"]`, an aliased
+  `Object.assign`, `Object?.assign`, a key held in a variable, a target reached through a literal
+  (`[process.stdout][0]`, `{ s: process.stdout }.s`), `new Proxy(...)`, and a parenthesised or conditional argument;
+  the exact-count step below backs these up.
   In CI, the TypeScript job's step "every declared test reported" runs `tools/test_timings.py --counts` on Node's
   JUnit report, also after a failed run: each tracked `*.test.ts` must report exactly the top-level tests it
   declares (a literal `test(`, `it(`, `describe(` or `suite(` call, `.only`, `.skip`, `.todo` too, outside every
   bracket, on blanked text); a file missing from the report reports none. A file that makes top-level tests in a
-  loop or a helper states its count on a line of its own, `// tests: N`. Blind spots of the literal count, each
+  loop or a helper states its count on a line of its own, `// tests: N`: only a real comment counts (never the
+  same text in a template or a string), and a stated count equal to the literal count is refused (#761), as is a
+  real comment that reads like one but is not exactly `// tests: N` on a line of its own (indented, extra or
+  missing spaces or tabs, a trailing space, another case; #764). Blind spots of the literal count, each
   seen as a difference so the file states its count: a top-level `function test(...)` helper counts its
   declaration, `if (cond) test(...)` counts though it may not run, and a test called through an aliased import is
   not counted. Today every file reports exactly what it declares, with no stated count.

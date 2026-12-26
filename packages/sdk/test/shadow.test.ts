@@ -595,3 +595,25 @@ async function assertGone(listed: string, least: number): Promise<void> {
     }
   }
 }
+
+test("a parser gone before it reads its request fails as that batch, never as a stray write error (#766)", async () => {
+  // A request far past the pipe's buffer, so most of it is still being written when the parser exits unread.
+  const crash = new URL("./fixtures/shadow/crash.ts", import.meta.url).pathname;
+  const big = new Map([["a.ts", `export {};\n//${"x".repeat(1024 * 1024)}\n`]]);
+  const stray: unknown[] = [];
+  const keep = (error: unknown): void => {
+    stray.push(error);
+  };
+  process.on("uncaughtException", keep);
+  try {
+    await assert.rejects(() => findShadowedBuilders(big, { timeoutMs: FAR_MS, parser: crash }), /ZN-M036: the check of today, always and never failed \(exit code 3\):\nparser crashed/);
+    // A write error comes on a later turn than the parser's exit: give one every chance to land before looking.
+    await new Promise<void>((done) => {
+      setTimeout(() => done(), 200);
+    });
+  } finally {
+    process.removeListener("uncaughtException", keep);
+  }
+  assert.deepEqual(stray, [], "no error escaped the run");
+});
+

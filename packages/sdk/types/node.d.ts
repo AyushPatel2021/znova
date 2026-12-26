@@ -126,6 +126,8 @@ declare module "node:child_process" {
   }
   interface Writable {
     end(data: string): void;
+    destroy(): void;
+    on(event: "error", listener: (error: Error) => void): void;
   }
   export interface ChildProcess {
     readonly pid: number | undefined;
@@ -225,6 +227,7 @@ declare module "node:process" {
     kill(pid: number, signal: string): boolean;
     on(event: "uncaughtException" | "unhandledRejection", listener: (error: unknown) => void): void;
     on(event: "exit", listener: () => void): void;
+    removeListener(event: "uncaughtException" | "unhandledRejection", listener: (error: unknown) => void): void;
     readonly stdin: AsyncIterable<string> & { setEncoding(encoding: "utf8"): void };
     readonly stdout: Stream;
     readonly stderr: Stream;
