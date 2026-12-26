@@ -884,8 +884,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     not measured past the cap. Statements: every
     walk sends one more, the lock, in the declare's round trip, no round trip more, at or past the
     cap alike (the delete routes' budgets in `roundtrips.rs`, the purge pages' in `role_runs.rs`, a
-    fallen-back run's extra in `write_runs.rs` and `delete_walk.rs`'s write set rose by one
-    statement each); the lock of the linked tags rides in the same statement, so it moves no count;
+    fallen-back run's extra in `write_runs.rs`, `delete_walk.rs`'s write set and `logic.rs`'s
+    `settle_trace_product_delete` rose by one statement each); the lock of the linked tags rides in the same statement, so it moves no count;
     a delete with no edges of a model a link targets sends one statement and one round trip more,
     the lock alone (no budgeted route is such a delete: `roundtrips.rs`, `role_runs.rs` and
     `write_runs.rs` are unchanged by it); a walk that does not settle costs one walk more, in the

@@ -606,11 +606,12 @@ fn settle_trace_product_delete() -> Result {
         // Product 8: six orders and six contacts, one page per group: what the delete sent before
         // pages, 17 statements after the walk's: the walk, its notes, the delete; `total` 5 (what
         // exists, two loads: the orders, then their lines; the current values, the write), the
-        // contacts reached 1, `balance` 5, the constraint 3 (what exists, two loads).
+        // contacts reached 1, `balance` 5, the constraint 3 (what exists, two loads). The walk's
+        // lock rides in its declare's round trip: one statement, no round trip (decisions 2.2).
         let (small, one_page) = zn_testkit::measure(s.delete(ACME, mia, "sales:product", 8)).await;
         assert_eq!(small?.0, StatusCode::NO_CONTENT);
         zn_testkit::Budget {
-            statements: 22,
+            statements: 23,
             round_trips: 20,
         }
         .check("a delete settling one page per group", one_page)?;
