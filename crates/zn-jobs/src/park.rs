@@ -38,9 +38,9 @@ pub const UNPARK_PAGES: u32 = 100;
 /// The most unpark statements per round (`ZN_JOBS_UNPARK_PAGES`).
 pub const MAX_UNPARK_PAGES: u32 = 10_000;
 /// The time between two full passes by default (`ZN_JOBS_UNPARK_PASS_S`).
-pub const UNPARK_PASS: Duration = Duration::from_secs(60);
+pub const UNPARK_PASS: Duration = Duration::from_mins(1);
 /// The longest time between two full passes (`ZN_JOBS_UNPARK_PASS_S`): a day.
-pub const MAX_UNPARK_PASS: Duration = Duration::from_secs(86_400);
+pub const MAX_UNPARK_PASS: Duration = Duration::from_hours(24);
 
 /// How an [`Unparker`] paces its rounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
