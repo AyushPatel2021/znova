@@ -79,6 +79,8 @@ pub struct Plan {
     incoming: HashMap<ModelRef, Vec<Incoming>>,
     /// The stored computed columns of every model, by table ([`Plan::stored_columns`]).
     stored: StoredColumns,
+    /// The models some `ref_many` field targets ([`Plan::linked`]).
+    linked: HashSet<ModelRef>,
 }
 
 /// Columns by table: [`Plan::stored_columns`].
@@ -181,6 +183,7 @@ impl Plan {
             }
             plan.add_incoming(model);
             plan.add_stored(model);
+            plan.add_linked(model);
         }
         plan
     }
@@ -344,6 +347,25 @@ impl Plan {
                     .entry(model.table.clone())
                     .or_default()
                     .insert(column.clone());
+            }
+        }
+    }
+
+    // ── Link targets | rows attached during a delete's walk (#741) ──
+
+    /// Whether some `ref_many` field targets `model`: its link rows go with a deleted row of it by
+    /// the database's cascade, so a delete's walk locks such rows before it reads them
+    /// (docs/decisions.md 2.2 "Rows attached during a walk").
+    #[must_use]
+    pub fn linked(&self, model: ModelRef) -> bool {
+        self.linked.contains(&model)
+    }
+
+    /// Records the models `model`'s `ref_many` fields target.
+    fn add_linked(&mut self, model: &Model) {
+        for f in model.fields() {
+            if let (FieldKind::RefMany { .. }, Some(target)) = (&f.kind, f.target) {
+                self.linked.insert(target);
             }
         }
     }

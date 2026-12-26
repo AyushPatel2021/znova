@@ -1363,7 +1363,14 @@ by runs", 5 *One branch per rule*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3
-"Writes in runs");
+"Writes in runs", and bounds the rows a
+delete's walk locks, decisions 2.2 "Rows
+attached during a walk"; the walk's lock
+costs about 4 to 8 us per row it locks, so
+past about 600,000 it runs over the writers'
+statement_timeout (WRITE_STATEMENT, 5 s) and
+such a delete answers 503 ZN-H453 on every
+retry);
 deletes, decisions 2.2 "On the write path":
 ZN_CASCADE_INLINE 10000 or ZN_LOCK_CAP if
 lower (1 to ZN_LOCK_CAP; the ids a delete's

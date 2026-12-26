@@ -49,6 +49,7 @@ use super::writer::{TENANT, Writer};
 use crate::db::Row;
 use crate::db::Tx;
 use crate::error::{DbError, RenderError};
+use crate::ident::Ident;
 use crate::param::id_array_text;
 use crate::query::{Reach, ReachEdge, Statement, TenantId, Value};
 
@@ -59,6 +60,16 @@ use crate::query::{Reach, ReachEdge, Statement, TenantId, Value};
 /// `ZN-S302` no edges; `ZN-S309` an edge leaving from a tag that is neither the root nor any edge's
 /// tag (nothing reaches it, so its rows are not in scope).
 fn walk(q: &Reach, force_recursive: bool) -> Result<Writer, RenderError> {
+    let mut w = Writer::new(q.tenant.0);
+    walk_into(&mut w, q, force_recursive)?;
+    Ok(w)
+}
+
+/// Writes the walk's text ([`walk`]) into `w`.
+///
+/// # Errors
+/// As [`walk`].
+fn walk_into(w: &mut Writer, q: &Reach, force_recursive: bool) -> Result<(), RenderError> {
     if q.edges.is_empty() {
         return Err(RenderError::Empty("reach edges"));
     }
@@ -70,12 +81,11 @@ fn walk(q: &Reach, force_recursive: bool) -> Result<Writer, RenderError> {
     {
         return Err(RenderError::UnknownAlias(format!("reach tag {}", e.from)));
     }
-    let mut w = Writer::new(q.tenant.0);
     match levels(&q.edges).filter(|_| !force_recursive) {
-        Some(order) => by_levels(&mut w, q, &order),
-        None => recursive(&mut w, q),
+        Some(order) => by_levels(w, q, &order),
+        None => recursive(w, q),
     }
-    Ok(w)
+    Ok(())
 }
 
 /// The tags in an order where each comes after every tag an edge reaches it from, the root first;
@@ -236,6 +246,11 @@ pub fn close_reach(n: u32) -> Statement {
 pub struct ReachCursor {
     tenant: TenantId,
     n: u32,
+    /// What the lock statement's walk read ([`lock_reach`]) under `counted`; `None` when it reached
+    /// more rows than the lock cap, so nothing was locked.
+    reached: Option<Tally>,
+    /// The tags the lock took and counted ([`locked_tags`]).
+    counted: BTreeSet<i64>,
 }
 
 /// `(tag, id)` of each row of a walk.
@@ -307,6 +322,8 @@ impl Tx {
                 self.close_reach(ReachCursor {
                     tenant: cursor.tenant,
                     n,
+                    reached: None,
+                    counted: BTreeSet::new(),
                 })
                 .await
             }
@@ -344,17 +361,21 @@ impl Tx {
         } else {
             None
         };
+        let cap = self.lock_cap();
+        let lock = lock(q, force_recursive, cap)?;
         let firsts = match parked {
-            Some(parked) => vec![close_reach(parked), declare],
-            None => vec![declare],
+            Some(parked) => vec![close_reach(parked), lock, declare],
+            None => vec![lock, declare],
         };
-        let page = self
-            .counts_then_rows(q.tenant, &firsts, &fetch_reach(n, rows))
+        let (locked, page) = self
+            .counts_then_rows(q.tenant, &firsts, firsts.len() - 2, &fetch_reach(n, rows))
             .await?;
         Ok((
             ReachCursor {
                 tenant: q.tenant,
                 n,
+                reached: reached(&locked, cap)?,
+                counted: locked_tags(q),
             },
             tagged(&page)?,
         ))
@@ -368,6 +389,314 @@ fn declare(q: &Reach, n: u32, force_recursive: bool) -> Result<Statement, Render
         sql: format!("DECLARE {} NO SCROLL CURSOR FOR {sql}", cursor(n)),
         params,
     })
+}
+
+// ── the lock before the walk | rows attached during a walk (#741) ──
+
+/// How many rows a walk read under the tags its lock takes, and their mark: the exclusive or of
+/// every row's 64-bit hash, Postgres's `hashint8extended(id, tag)` ([`Tally::of`]). One row moving
+/// away while another attaches keeps the count but changes the mark, and so does any swap of equal
+/// counts unless the hashes of the rows that left and of those that came cancel exactly (one chance
+/// in 2^64 for rows that differ), so a walk is settled only when both agree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// The rows read.
+    pub rows: u64,
+    /// Their mark.
+    pub mark: i64,
+}
+
+impl Tally {
+    /// One row's tally: the lock statement computes the same mark as `hashint8extended("id",
+    /// "tag")` ([`hash_int8_extended`]).
+    #[must_use]
+    pub fn of(tag: i64, id: i64) -> Self {
+        Self {
+            rows: 1,
+            mark: hash_int8_extended(id, tag),
+        }
+    }
+}
+
+impl std::ops::AddAssign for Tally {
+    fn add_assign(&mut self, other: Self) {
+        self.rows += other.rows;
+        self.mark ^= other.mark;
+    }
+}
+
+impl ReachCursor {
+    /// What the lock statement's walk read under the tags it locks ([`lock_reach`]): the roots and
+    /// every tag some edge leaves from; `None` when they hold more rows than the lock cap, so the
+    /// lock took none and the walk is read as it is.
+    #[must_use]
+    pub fn reached(&self) -> Option<Tally> {
+        self.reached
+    }
+
+    /// Whether a walk whose pages tallied `read` ([`ReachCursor::counted`]) read the rows its lock
+    /// froze: always for a walk past the lock cap, which locked nothing, so there is nothing to
+    /// compare (the gap handed to deletes too big for one request, docs/decisions.md 2.2 "Rows
+    /// attached during a walk").
+    #[must_use]
+    pub fn settled(&self, read: Tally) -> bool {
+        self.reached.is_none_or(|reached| reached == read)
+    }
+
+    /// The rows of `rows` (a page of this walk) under the tags the lock counted: a walk whose pages
+    /// add up to [`ReachCursor::reached`] read the rows its lock froze; one that reads another
+    /// tally met a row attached below it, or moved away, while the lock ran, and is walked again.
+    #[must_use]
+    pub fn counted(&self, rows: &[(i64, i64)]) -> Tally {
+        let mut tally = Tally::default();
+        for (tag, id) in rows {
+            if self.counted.contains(tag) {
+                tally += Tally::of(*tag, *id);
+            }
+        }
+        tally
+    }
+}
+
+/// The tags a walk's lock takes and counts: the roots, every tag some edge leaves from (a row
+/// another transaction can attach rows below) and the tags of [`Reach::locked`] (deleted rows a
+/// link can point at). Any other tag (a row deleted with nothing below it and no link to it, an
+/// emptied reference) is left alone: nothing hangs from it that the delete removes, and a row of it
+/// moving away only makes its owners due once more.
+fn locked_tags(q: &Reach) -> BTreeSet<i64> {
+    let mut tags: BTreeSet<i64> = q.edges.iter().map(|e| e.from).collect();
+    tags.insert(Reach::ROOT);
+    tags.extend(q.locked.iter().copied());
+    tags
+}
+
+/// The walk's lock (docs/decisions.md 2.2 "Rows attached during a walk", #741): the walk over the
+/// edges into the tags it locks ([`locked_tags`]), materialized, and, when it holds at most `cap`
+/// rows (the pool's `lock_cap`, `ZN_LOCK_CAP`), each of its rows locked `FOR UPDATE` in id order,
+/// the roots in [`Reach::root`] and one locked read per tag in the edges' order (breadth first
+/// from the roots, as the plan's walk finds them); answers how many rows that walk read
+/// (counted up to `cap + 1`, so a walk past the cap is never read whole here), their mark
+/// ([`Tally`], zero past the cap) and how many rows it locked (none past the cap). Sent before
+/// [`declare_reach`] in its round trip: under `READ COMMITTED` the declare takes its snapshot
+/// after these locks, so a row another transaction attached below a locked row before them is in
+/// the walk, and one it attaches after them waits for this transaction (its key check takes `FOR
+/// KEY SHARE` on the row it hangs from, which `FOR UPDATE` holds off), as does a move of a locked
+/// row. The walk the cursor reads then counts the same rows under those tags unless one changed
+/// while the lock ran ([`ReachCursor::counted`]). Past the cap the gate (`"n" <= cap`, a constant
+/// for the planner) stops the mark and the locked reads before they read a row. With no edges
+/// the walk is the roots alone ([`Tx::lock_reach`]: a delete with nothing below it whose model a
+/// link targets).
+///
+/// ```text
+/// WITH "zn$w" ("tag", "id") AS MATERIALIZED (<the walk over the locked tags>),
+///   "zn$n" ("n") AS MATERIALIZED (SELECT count(*) FROM (SELECT 1 FROM "zn$w" LIMIT <cap + 1>) AS "zn$k")
+/// SELECT (SELECT "n" FROM "zn$n"),
+///   (SELECT coalesce(bit_xor(hashint8extended("id", "tag")), 0) FROM "zn$w"
+///     WHERE (SELECT "n" FROM "zn$n") <= <cap>),
+///   (SELECT count(*) FROM (
+///     SELECT 1 FROM (SELECT 1 FROM "order" AS "zn$c" WHERE "zn$c"."tenant_id" = $1::int8
+///       AND (SELECT "n" FROM "zn$n") <= <cap>
+///       AND "zn$c"."id" IN (SELECT "id" FROM "zn$w" WHERE "tag" = 0)
+///       ORDER BY "zn$c"."id" FOR UPDATE OF "zn$c") AS "zn$l0"
+///     UNION ALL SELECT 1 FROM (SELECT 1 FROM "line" AS "zn$c" WHERE ... "tag" = 1 ...) AS "zn$l1"
+///   ) AS "zn$l")
+/// ```
+///
+/// # Errors
+/// As [`declare_reach`], except that no edges is a lock of the roots alone; `ZN-S309` a tag of
+/// [`Reach::locked`] no edge reaches.
+pub fn lock_reach(q: &Reach, cap: u32) -> Result<Statement, RenderError> {
+    lock(q, false, cap)
+}
+
+/// The text of [`lock_reach`], the recursive form forced when `force_recursive`.
+fn lock(q: &Reach, force_recursive: bool, cap: u32) -> Result<Statement, RenderError> {
+    // The whole walk's checks first, so the lock refuses what the declare refuses; a delete with no
+    // edges locks its roots alone (no walk, no declare).
+    if !q.edges.is_empty() {
+        walk(q, force_recursive)?;
+    }
+    if let Some(t) = q
+        .locked
+        .iter()
+        .find(|t| **t != Reach::ROOT && !q.edges.iter().any(|e| e.tag == **t))
+    {
+        return Err(RenderError::UnknownAlias(format!("locked reach tag {t}")));
+    }
+    let tags = locked_tags(q);
+    let inner = Reach {
+        edges: q
+            .edges
+            .iter()
+            .filter(|e| tags.contains(&e.tag))
+            .cloned()
+            .collect(),
+        ..q.clone()
+    };
+    let gate = format!("(SELECT \"n\" FROM \"zn$n\") <= {cap}");
+    let mut w = Writer::new(q.tenant.0);
+    w.push("WITH \"zn$w\" (\"tag\", \"id\") AS MATERIALIZED (");
+    if inner.edges.is_empty() {
+        w.push("SELECT DISTINCT ");
+        w.push(&Reach::ROOT.to_string());
+        w.push("::int8, \"zn$r\".\"id\" FROM unnest(");
+        w.bound(Value::Text(id_array_text(&q.roots)), "int8", "[])");
+        w.push(" AS \"zn$r\" (\"id\")");
+    } else {
+        walk_into(&mut w, &inner, force_recursive)?;
+    }
+    w.push(&format!(
+        "), \"zn$n\" (\"n\") AS MATERIALIZED (SELECT count(*) FROM (SELECT 1 FROM \"zn$w\" LIMIT {}) \
+         AS \"zn$k\") SELECT (SELECT \"n\" FROM \"zn$n\"), (SELECT \
+         coalesce(bit_xor(hashint8extended(\"id\", \"tag\")), 0) FROM \"zn$w\" WHERE {gate}), \
+         (SELECT count(*) FROM (",
+        u64::from(cap) + 1
+    ));
+    locked_read(&mut w, Reach::ROOT, &q.root, &Ident::id(), &gate);
+    let mut seen = BTreeSet::new();
+    for e in &inner.edges {
+        if seen.insert((e.tag, &e.table, &e.pick)) {
+            w.push(" UNION ALL ");
+            locked_read(&mut w, e.tag, &e.table, &e.pick, &gate);
+        }
+    }
+    w.push(") AS \"zn$l\")");
+    w.finish()
+}
+
+/// `SELECT 1 FROM (SELECT 1 FROM <table> ... <gate> ... "tag" = <tag> ... ORDER BY <pick> FOR
+/// UPDATE OF "zn$c") AS "zn$l<tag>"`: the rows of `table` the materialized walk read under `tag`,
+/// named by their `pick` column, locked in its order (two deletes over the same rows take them in
+/// the same order, so they queue rather than deadlock), only while `gate` holds.
+fn locked_read(w: &mut Writer, tag: i64, table: &Ident, pick: &Ident, gate: &str) {
+    w.push("SELECT 1 FROM (SELECT 1 FROM ");
+    w.ident(table);
+    w.push(" AS \"zn$c\" WHERE \"zn$c\".\"tenant_id\" = ");
+    w.push(TENANT);
+    w.push(" AND ");
+    w.push(gate);
+    w.push(" AND \"zn$c\".");
+    w.ident(pick);
+    w.push(" IN (SELECT \"id\" FROM \"zn$w\" WHERE \"tag\" = ");
+    w.push(&tag.to_string());
+    w.push(") ORDER BY \"zn$c\".");
+    w.ident(pick);
+    w.push(&format!(" FOR UPDATE OF \"zn$c\") AS \"zn$l{tag}\""));
+}
+
+/// The walk's tally from the lock statement's one row (`count`, `mark`, `locked`); `None` when the
+/// count is past `cap` (nothing was locked).
+fn reached(rows: &[Row], cap: u32) -> Result<Option<Tally>, DbError> {
+    match rows {
+        [row] => match row.as_slice() {
+            [
+                Some(Value::Int(walk)),
+                Some(Value::Int(mark)),
+                Some(Value::Int(_)),
+            ] => {
+                let rows = u64::try_from(*walk)
+                    .map_err(|_| DbError::Decode("a walk's lock counted below zero".to_owned()))?;
+                Ok((rows <= u64::from(cap)).then_some(Tally { rows, mark: *mark }))
+            }
+            _ => Err(DbError::Decode(
+                "a walk's lock row that is not three numbers".to_owned(),
+            )),
+        },
+        _ => Err(DbError::Decode(
+            "a walk's lock that is not one row".to_owned(),
+        )),
+    }
+}
+
+/// Postgres's `hashint8extended(value, seed)`: the 64-bit seeded hash of an `int8`, the same on
+/// every server (hash partitioning stores rows by it, so it never changes across releases). The
+/// value's halves are folded into 32 bits as Postgres folds them (the high half, inverted for a
+/// negative value, into the low one), then hashed by Bob Jenkins's lookup3 with the seed
+/// (`hash_bytes_uint32_extended` of Postgres's `common/hashfn.c`). The tests compare it with the
+/// server's own answers.
+#[must_use]
+fn hash_int8_extended(value: i64, seed: i64) -> i64 {
+    let [l0, l1, l2, l3, h0, h1, h2, h3] = value.to_le_bytes();
+    let (low, high) = (
+        u32::from_le_bytes([l0, l1, l2, l3]),
+        u32::from_le_bytes([h0, h1, h2, h3]),
+    );
+    let folded = low ^ if value >= 0 { high } else { !high };
+    let [s0, s1, s2, s3, s4, s5, s6, s7] = seed.to_le_bytes();
+    let (seed_low, seed_high) = (
+        u32::from_le_bytes([s0, s1, s2, s3]),
+        u32::from_le_bytes([s4, s5, s6, s7]),
+    );
+    // 0x9e3779b9 + sizeof(uint32) + 3923095, Postgres's starting value for one 32-bit key.
+    let start = 0x9e37_79b9_u32.wrapping_add(4).wrapping_add(3_923_095);
+    let (mut a, mut b, mut c) = (start, start, start);
+    if seed != 0 {
+        a = a.wrapping_add(seed_high);
+        b = b.wrapping_add(seed_low);
+        mix(&mut a, &mut b, &mut c);
+    }
+    a = a.wrapping_add(folded);
+    finish(&mut a, &mut b, &mut c);
+    ((u64::from(b) << 32) | u64::from(c)).cast_signed()
+}
+
+/// lookup3's `mix`: every bit of `a`, `b` and `c` into the others, reversibly.
+fn mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+    *a = a.wrapping_sub(*c);
+    *a ^= c.rotate_left(4);
+    *c = c.wrapping_add(*b);
+    *b = b.wrapping_sub(*a);
+    *b ^= a.rotate_left(6);
+    *a = a.wrapping_add(*c);
+    *c = c.wrapping_sub(*b);
+    *c ^= b.rotate_left(8);
+    *b = b.wrapping_add(*a);
+    *a = a.wrapping_sub(*c);
+    *a ^= c.rotate_left(16);
+    *c = c.wrapping_add(*b);
+    *b = b.wrapping_sub(*a);
+    *b ^= a.rotate_left(19);
+    *a = a.wrapping_add(*c);
+    *c = c.wrapping_sub(*b);
+    *c ^= b.rotate_left(4);
+    *b = b.wrapping_add(*a);
+}
+
+/// lookup3's `final`: the last mixing of `a`, `b` and `c` before `b` and `c` are answered.
+fn finish(a: &mut u32, b: &mut u32, c: &mut u32) {
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(14));
+    *a ^= *c;
+    *a = a.wrapping_sub(c.rotate_left(11));
+    *b ^= *a;
+    *b = b.wrapping_sub(a.rotate_left(25));
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(16));
+    *a ^= *c;
+    *a = a.wrapping_sub(c.rotate_left(4));
+    *b ^= *a;
+    *b = b.wrapping_sub(a.rotate_left(14));
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(24));
+}
+
+// ── the roots locked alone | link rows attached during a delete (#741) ──
+
+impl Tx {
+    /// Runs [`lock_reach`] alone, for a delete with no edges whose model a `ref_many` link targets:
+    /// the roots locked `FOR UPDATE` (within the pool's lock cap), so a link row another transaction
+    /// adds to one of them waits for this transaction rather than being removed by the cascade
+    /// unnoted. One statement and round trip; nothing to compare after it, since the roots are
+    /// given and nothing is walked below them.
+    ///
+    /// # Errors
+    /// As [`Tx::select`]; as [`lock_reach`]; `ZN-S322` an answer that is not one row of three
+    /// numbers.
+    pub async fn lock_reach(&self, q: &Reach) -> Result<(), DbError> {
+        let cap = self.lock_cap();
+        let rows = self.rows(q.tenant, lock(q, false, cap)).await?;
+        reached(&rows, cap).map(drop)
+    }
 }
 
 #[cfg(test)]
