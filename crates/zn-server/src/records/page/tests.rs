@@ -175,3 +175,10 @@ fn largest_halves_to_the_edge() {
     assert_eq!(grouped(999), "999");
     assert_eq!(Reads::default().page_max, 10_000);
 }
+
+#[test]
+fn a_views_default_grouping_holds_what_the_group_route_takes() {
+    // docs/decisions.md 4.2 part 11.3: a view's default of at most 8 terms is read whole by the group
+    // route at its default `ZN_GROUP_TERMS`.
+    assert_eq!(zn_engine::manifest::MAX_GROUP_DEFAULT_TERMS, GROUP_TERMS);
+}

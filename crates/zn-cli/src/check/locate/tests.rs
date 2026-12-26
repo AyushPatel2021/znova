@@ -232,3 +232,65 @@ fn pointer_segments_are_unescaped_and_keys_matched_whole() {
     assert_eq!(entity("m:e"), Some("e"));
     assert_eq!(entity("me"), None);
 }
+
+#[test]
+fn view_pointers_find_the_root_attribute_as_written() {
+    let s = Scratch::new("locate-views");
+    let dir = s.path();
+    let board = "<template>\n  <board-view\n    model=\"sales:order\"\n    label=\"Pipeline\"\n    group-by=\"state, salesperson\"\n    lane-page=\"5\"\n    page=\"10\"\n  >\n    <field name=\"page\" />\n  </board-view>\n</template>\n";
+    let list = "<!-- the orders -->\n<template><list-view model=\"sales:order\" group-by=\"state\"><field name=\"number\" /></list-view></template>\n";
+    let views = dir.join("views");
+    if let Err(e) = std::fs::create_dir_all(&views)
+        .and_then(|()| std::fs::write(views.join("order_board.vue"), board))
+        .and_then(|()| std::fs::write(views.join("order_list.vue"), list))
+    {
+        panic!("{e}");
+    }
+    let text = "{\"views\": [{\"id\": \"sales:order_board\"}, {\"id\": \"sales:order_list\"}, {\"id\": \"sales:order_gone\"}, {\"id\": \"sales:../views/order_board\"}]}";
+    let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let board_at = |line| Place {
+        file: "views/order_board.vue".to_owned(),
+        line: Some(line),
+    };
+    let list_at = |line| Place {
+        file: "views/order_list.vue".to_owned(),
+        line: Some(line),
+    };
+    assert_eq!(place(dir, &value, text, "/views/0/group_by/1"), board_at(5));
+    assert_eq!(place(dir, &value, text, "/views/0/group_by"), board_at(5));
+    assert_eq!(place(dir, &value, text, "/views/0/lane_page"), board_at(6));
+    assert_eq!(place(dir, &value, text, "/views/0/page"), board_at(7));
+    assert_eq!(place(dir, &value, text, "/views/0/model"), board_at(3));
+    // No attribute, the id, the kind, or the view itself: the root's line.
+    for pointer in ["/views/0/start", "/views/0/id", "/views/0/kind", "/views/0"] {
+        assert_eq!(place(dir, &value, text, pointer), board_at(2), "{pointer}");
+    }
+    // A root on the `<template>` line.
+    assert_eq!(place(dir, &value, text, "/views/1/group_by/0"), list_at(2));
+    assert_eq!(place(dir, &value, text, "/views/1/kind"), list_at(2));
+    // A view whose file is not there: the manifest's line.
+    assert_eq!(
+        place(dir, &value, text, "/views/2/kind"),
+        Place {
+            file: "dist/manifest.json".to_owned(),
+            line: Some(1)
+        }
+    );
+    // A malformed id never names a path, even one that would reach a real view file.
+    assert_eq!(
+        place(dir, &value, text, "/views/3/kind"),
+        Place {
+            file: "dist/manifest.json".to_owned(),
+            line: Some(1)
+        }
+    );
+    assert!(opens_view("  <mail-timeline-view model=\"x:y\">"));
+    assert!(!opens_view("  <view-box>"));
+    assert!(!opens_view("  board-view"));
+    assert_eq!(
+        find_attribute(&["  data-page=\"1\" page=\"2\""], "page", 0, 1),
+        Some(0)
+    );
+    assert_eq!(find_attribute(&["  data-page=\"1\""], "page", 0, 1), None);
+    assert_eq!(find_attribute(&["page=\"1\""], "page", 0, 1), Some(0));
+}

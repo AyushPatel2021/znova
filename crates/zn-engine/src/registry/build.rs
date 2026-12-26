@@ -106,6 +106,11 @@ pub(crate) fn build(
     for m in &ordered {
         b.templates(m);
     }
+    b.reg.view_types = crate::view_types::ViewTypes::framework();
+    for m in &ordered {
+        b.views(m);
+    }
+    b.reg.offer();
     b.reg.plan_keys(manifests);
     b.reg.privacy = super::privacy::build(&b.reg, b.findings);
     b.reg

@@ -18,6 +18,8 @@ mod security;
 mod template;
 // Appended: gapless numbering (docs/decisions.md 7.17).
 mod sequence;
+// Appended: views and what each model offers (docs/decisions.md 4.2 part 11).
+mod views;
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,6 +29,7 @@ use zn_sql::Ident;
 pub(crate) use build::build;
 pub use graph::install_set;
 pub use privacy::{Edge, Erasure, Fate};
+pub use views::{Offer, Offered, View};
 
 use crate::check::Finding;
 use crate::filter::Filter;
@@ -403,6 +406,11 @@ pub struct Registry {
     report_index: HashMap<String, usize>,
     partials: Vec<TemplateFile>,
     template_patches: Vec<TemplateFile>,
+    views: Vec<View>,
+    view_index: HashMap<String, usize>,
+    view_types: crate::view_types::ViewTypes,
+    /// What each model offers, by [`ModelRef`].
+    offered: Vec<Offered>,
 }
 
 impl Registry {
