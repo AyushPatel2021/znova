@@ -483,6 +483,18 @@ impl<'a> Policy<'a> {
         at: &str,
     ) -> Result<(), Problem> {
         let rules = self.rules;
+        // A <template> renders no element: a global attribute on it would be lost.
+        if matches!(what, What::Template) {
+            if name == "key" {
+                return Ok(());
+            }
+            return Err(problem(
+                code::VIEW_POLICY,
+                at.to_owned(),
+                format!("a <template> takes no attribute {name}"),
+                "put the attribute on an element inside the <template>",
+            ));
+        }
         if rules.global.iter().any(|g| g == name) {
             return Ok(());
         }
@@ -540,17 +552,7 @@ impl<'a> Policy<'a> {
                     ),
                 ))
             }
-            What::Template => {
-                if name == "key" {
-                    return Ok(());
-                }
-                Err(problem(
-                    code::VIEW_POLICY,
-                    at.to_owned(),
-                    format!("a <template> takes no attribute {name}"),
-                    "put the attribute on an element inside the <template>",
-                ))
-            }
+            What::Template => Ok(()),
         }
     }
 

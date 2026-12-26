@@ -1701,8 +1701,13 @@ impl Merger<'_, '_> {
             }
             p = self.out.nodes.get(at).and_then(|n| n.parent);
         }
-        p.and_then(|at| self.el(at))
-            .is_some_and(|e| self.ctx.components.get(&e.tag).is_some())
+        // The view's root is a component (its kind's), as each file's own check counts it.
+        p.is_some_and(|at| {
+            matches!(self.out.nodes.get(at).map(|n| &n.kind), Some(Kind::Root))
+                || self
+                    .el(at)
+                    .is_some_and(|e| self.ctx.components.get(&e.tag).is_some())
+        })
     }
 
     /// The op that broke a single file's rule at `ix`, else the element itself.
