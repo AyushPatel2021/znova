@@ -4,7 +4,8 @@
 //! ten times the weight, plus one while the item is in a group; deleting the group empties every
 //! item's `group` (`set_null`), and deleting an item deletes its notes (`cascade`). A line another
 //! transaction attaches below a deleted shelf while the walk's lock waits is noted, and the walk
-//! runs again (#741).
+//! runs again (#741); a walk that changes on every try answers `409 ZN-H454` and deletes nothing,
+//! the lock holds to `ZN_LOCK_CAP`, and a leaf moved away during the walk stays.
 
 mod common;
 
@@ -230,24 +231,10 @@ fn shelves(sales: &mut Json) -> Result {
 /// (amounts 5, 10, 4 and 1; lines 1 to 3 in lots 1 to 3, line 4 in none), total 20; order 2 with no
 /// line, picking lines 1, 2 and 3, picked 19. Both orders are Alice's; Mia (a manager) changes them.
 async fn stocked(page: Option<u32>) -> Result<Server> {
-    let s = shop_patched(zn_sql::db::LOCK_CAP, &shelves).await?;
+    let s = stocked_capped(zn_sql::db::LOCK_CAP).await?;
     if let Some(rows) = page {
         s.state.set_cascade_inline(rows);
     }
-    let a = s.acme.0;
-    s.owner(&format!(
-        "INSERT INTO sales_shelf (tenant_id, name) VALUES ({a}, 'Gone'), ({a}, 'Kept');
-         INSERT INTO sales_lot (tenant_id, name, shelf) VALUES ({a}, 'L1', 1), ({a}, 'L2', 1),
-           ({a}, 'L3', 2);
-         INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state, total,
-           picked) VALUES ({a}, 'P1', 1, 1, 1, 'draft', 20, 0), ({a}, 'P2', 1, 1, 1, 'draft', 0, 19);
-         INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount, lot)
-           VALUES ({a}, 1, 'A', 1, 5, 5, 1), ({a}, 1, 'B', 1, 10, 10, 2), ({a}, 1, 'C', 1, 4, 4, 3),
-           ({a}, 1, 'D', 1, 1, 1, NULL);
-         INSERT INTO sales_order__picks (tenant_id, source, target) VALUES ({a}, 2, 1), ({a}, 2, 2),
-           ({a}, 2, 3);"
-    ))
-    .await?;
     Ok(s)
 }
 
@@ -436,6 +423,241 @@ fn a_row_attached_while_the_walk_locks_is_noted_and_its_order_recomputed() -> Re
             (once.statements + 6, once.round_trips + 3),
             "walked again: {below} against {once}"
         );
+        Ok(())
+    })?
+}
+
+// ── the lock cap, a walk that never settles, a leaf moved during the walk | delete walk race (#741) ──
+
+/// [`stocked`]'s rows on a server whose lock cap (`ZN_LOCK_CAP`) is `cap`.
+async fn stocked_capped(cap: u32) -> Result<Server> {
+    let s = shop_patched(cap, &shelves).await?;
+    let a = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO sales_shelf (tenant_id, name) VALUES ({a}, 'Gone'), ({a}, 'Kept');
+         INSERT INTO sales_lot (tenant_id, name, shelf) VALUES ({a}, 'L1', 1), ({a}, 'L2', 1),
+           ({a}, 'L3', 2);
+         INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state, total,
+           picked) VALUES ({a}, 'P1', 1, 1, 1, 'draft', 20, 0), ({a}, 'P2', 1, 1, 1, 'draft', 0, 19);
+         INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount, lot)
+           VALUES ({a}, 1, 'A', 1, 5, 5, 1), ({a}, 1, 'B', 1, 10, 10, 2), ({a}, 1, 'C', 1, 4, 4, 3),
+           ({a}, 1, 'D', 1, 1, 1, NULL);
+         INSERT INTO sales_order__picks (tenant_id, source, target) VALUES ({a}, 2, 1), ({a}, 2, 2),
+           ({a}, 2, 3);"
+    ))
+    .await?;
+    Ok(s)
+}
+
+#[test]
+fn the_walk_locks_up_to_the_lock_cap_and_reads_unlocked_past_it() -> Result {
+    zn_sql::block_on(async {
+        let calm = stocked(None).await?;
+        let (answer, once) = measure(calm.delete(ACME, MIA, "sales:shelf", 1)).await;
+        assert_eq!(answer?.0, StatusCode::NO_CONTENT);
+        // Deleting shelf 1, the lock's tags hold three rows (the shelf and lots 1 and 2): at a cap
+        // of three they are locked and checked, at two the walk is read as it is. Either way the
+        // delete sends what it sends at the default cap and recomputes every owner.
+        for cap in [3, 2, 1] {
+            let s = stocked_capped(cap).await?;
+            let (answer, sent) = measure(s.delete(ACME, MIA, "sales:shelf", 1)).await;
+            let (status, body) = answer?;
+            assert_eq!(status, StatusCode::NO_CONTENT, "cap {cap}: {body}");
+            assert_eq!(sent, once, "cap {cap}: {sent} against {once}");
+            assert_eq!(sums(&s, 1).await?.0, "5", "cap {cap}");
+            assert_eq!(sums(&s, 2).await?.1, "4", "cap {cap}");
+        }
+        Ok(())
+    })?
+}
+
+/// [`shelves`] with bins (`sales:bin`) that hold bins (`parent`, `cascade`): a walk below a bin
+/// follows the bins to any depth (the recursive form).
+fn bins(sales: &mut Json) -> Result {
+    shelves(sales)?;
+    sales["models"].as_array_mut().ok_or("no models")?.push(
+        json!({"id": "sales:bin", "stable_id": 52, "label": "Bin", "help": "Holds bins",
+                     "fields": [
+            {"name": "name", "stable_id": 1, "label": "Name", "help": "A name",
+             "type": {"kind": "string", "max": 40}, "required": true, "pii": false},
+            {"name": "parent", "stable_id": 2, "label": "Parent", "help": "The bin it is in",
+             "type": {"kind": "ref", "target": "sales:bin", "on_delete": "cascade"},
+             "required": false}]}),
+    );
+    sales["access"].as_array_mut().ok_or("no access")?.push(
+        json!({"role": "sales:manager", "model": "sales:bin", "read": true,
+                     "create": true, "update": true, "delete": true}),
+    );
+    Ok(())
+}
+
+/// Waits until the session running a delete walk's lock statement is blocked by the session named
+/// `name` (its `application_name`): one check a round trip, at most 100,000 checks.
+async fn walk_lock_blocked_by(watcher: &zn_sql::admin::Admin, name: &str) -> Result {
+    let check = format!(
+        "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_stat_activity w \
+         JOIN pg_stat_activity b ON b.pid = ANY (pg_blocking_pids(w.pid)) \
+         WHERE w.datname = current_database() AND w.query LIKE 'WITH \"zn$w\"%' \
+         AND b.application_name = '{name}') THEN RAISE EXCEPTION 'not blocked'; END IF; END $$"
+    );
+    for _ in 0..100_000 {
+        if watcher.script(&check).await.is_ok() {
+            return Ok(());
+        }
+        tokio::task::yield_now().await;
+    }
+    Err(format!("the walk's lock was never blocked by {name}").into())
+}
+
+#[test]
+fn a_walk_that_changes_on_every_try_answers_409_and_deletes_nothing() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &bins).await?;
+        let a = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO sales_bin (tenant_id, name) VALUES ({a}, 'P')"
+        ))
+        .await?;
+        // Six other sessions, each attaching one bin in its own transaction: `t1` and `t2` below
+        // P, `t3` and `t4` below A (`t1`'s bin), `t5` below C (`t3`'s bin).
+        let mut t = Vec::new();
+        for n in 1..=5 {
+            let session = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+            session
+                .script(&format!("SET application_name = 'zn_attach_{n}'"))
+                .await?;
+            t.push(session);
+        }
+        let [t1, t2, t3, t4, t5] = &t[..] else {
+            return Err("five sessions".into());
+        };
+        let attach = |name: &str, below: &str| {
+            format!(
+                "BEGIN; INSERT INTO sales_bin (tenant_id, name, parent) SELECT {a}, '{name}', id \
+                 FROM sales_bin WHERE tenant_id = {a} AND name = '{below}'"
+            )
+        };
+        t1.script(&attach("A", "P")).await?;
+        let watcher = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+        let request = axum::http::Request::builder()
+            .method(axum::http::Method::DELETE)
+            .uri("/api/v1/models/sales:bin/records/1")
+            .header(axum::http::header::HOST, ACME)
+            .header("x-test-user", MIA)
+            .body(axum::body::Body::empty())?;
+        // Each walk's lock waits on a key lock below it, and the bin under that lock is committed
+        // while it waits, so the lock counts the walk without it and the walk after it reads it:
+        // walk 1 waits on P (`t1`, then `t2`, which joined), so `t3` can take A before walk 2
+        // locks it; walk 2 waits on A (`t3`, then `t4`), so `t5` can take C; walk 3 waits on C.
+        let (deleted, raced) = tokio::join!(measure(s.send(request)), async {
+            walk_lock_blocked_by(&watcher, "zn_attach_1").await?;
+            t2.script(&attach("B", "P")).await?;
+            t1.script("COMMIT").await?;
+            walk_lock_blocked_by(&watcher, "zn_attach_2").await?;
+            t3.script(&attach("C", "A")).await?;
+            t2.script("COMMIT").await?;
+            walk_lock_blocked_by(&watcher, "zn_attach_3").await?;
+            t4.script(&attach("D", "A")).await?;
+            t3.script("COMMIT").await?;
+            walk_lock_blocked_by(&watcher, "zn_attach_4").await?;
+            t5.script(&attach("E", "C")).await?;
+            t4.script("COMMIT").await?;
+            walk_lock_blocked_by(&watcher, "zn_attach_5").await?;
+            t5.script("COMMIT").await?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        });
+        raced?;
+        let (answer, sent) = deleted;
+        let (status, headers, body) = answer?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "ZN-H454", "{body}");
+        assert_eq!(
+            headers
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        // Three walks, each its lock, declare and first page in one round trip, the second and the
+        // third with the close of the walk before: eleven statements in three round trips (no
+        // bin's change makes anything due, so no notes); the rest of the request in four.
+        assert_eq!((sent.statements, sent.round_trips), (16, 7), "{sent}");
+        // Rolled back: P and every bin attached below it are there.
+        let (status, body) = s.get(ACME, MIA, "sales:bin", 1).await?;
+        assert_eq!(status, StatusCode::OK, "the root is kept: {body}");
+        let (status, body) = s
+            .post(
+                ACME,
+                MIA,
+                "sales:bin",
+                "search",
+                &json!({"fields": ["name"]}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut names: Vec<String> = body["records"]
+            .as_array()
+            .ok_or("no records")?
+            .iter()
+            .filter_map(|r| r["name"].as_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["A", "B", "C", "D", "E", "P"]);
+        // Nothing of the delete holds a lock now: a bin attaches below P at once.
+        s.owner(&format!(
+            "SET lock_timeout = '1s'; INSERT INTO sales_bin (tenant_id, name, parent) VALUES ({a}, 'F', 1)"
+        ))
+        .await?;
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_leaf_moved_to_another_parent_during_the_walk_stays_and_its_owners_are_recomputed() -> Result {
+    zn_sql::block_on(async {
+        // Line 1 (amount 5, in lot 1 on shelf 1) is a leaf of the shelf's walk, which never locks
+        // it. Another transaction moves it to lot 3 (shelf 2) and holds it while the delete runs:
+        // the walk reads it below shelf 1 and notes it as deleted, the database's cascade waits
+        // on it, the move commits, and the cascade passes it by (it no longer hangs below lot 1).
+        // The walk's notes only make owners due: both orders are recomputed from what is there,
+        // and line 1 stays, in lot 3, never shown as deleted.
+        let s = stocked(None).await?;
+        let mover = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+        mover
+            .script(
+                "SET application_name = 'zn_mover'; BEGIN; \
+                 UPDATE sales_order_line SET lot = 3 WHERE id = 1",
+            )
+            .await?;
+        let watcher = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+        let waits = "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_stat_activity w \
+                     JOIN pg_stat_activity b ON b.pid = ANY (pg_blocking_pids(w.pid)) \
+                     WHERE w.datname = current_database() AND b.application_name = 'zn_mover') \
+                     THEN RAISE EXCEPTION 'not blocked'; END IF; END $$";
+        let (deleted, moved) = tokio::join!(s.delete(ACME, MIA, "sales:shelf", 1), async {
+            let mut blocked = false;
+            for _ in 0..100_000 {
+                if watcher.script(waits).await.is_ok() {
+                    blocked = true;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            mover.script("COMMIT").await?;
+            if blocked {
+                Ok::<(), Box<dyn std::error::Error>>(())
+            } else {
+                Err("the delete never waited on the moved line".into())
+            }
+        });
+        moved?;
+        let (status, body) = deleted?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (status, body) = s.get(ACME, MIA, "sales:order_line", 1).await?;
+        assert_eq!(status, StatusCode::OK, "line 1 stays: {body}");
+        assert_eq!(body["record"]["lot"], 3, "{body}");
+        // Order 1 keeps lines 1, 3 and 4 (5 + 4 + 1); order 2 picks lines 1 and 3 (5 + 4).
+        assert_eq!(sums(&s, 1).await?.0, "10");
+        assert_eq!(sums(&s, 2).await?.1, "9");
         Ok(())
     })?
 }

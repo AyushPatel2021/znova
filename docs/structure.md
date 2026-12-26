@@ -1336,7 +1336,9 @@ by runs", 5 *One branch per rule*);
 writes, decisions 8 "Waves":
 ZN_LOCK_CAP 10000 (1 to 1000000; also cuts
 a write set's runs, decisions 2.3
-"Writes in runs");
+"Writes in runs", and bounds the rows a
+delete's walk locks, decisions 2.2 "Rows
+attached during a walk");
 deletes, decisions 2.2 "On the write path":
 ZN_CASCADE_INLINE 10000 or ZN_LOCK_CAP if
 lower (1 to ZN_LOCK_CAP; the ids a delete's
