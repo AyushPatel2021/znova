@@ -298,7 +298,6 @@ impl<'a> EdgeHold<'a> {
             stuck: stuck.iter().map(|t| t.0).collect(),
             steps: self.steps.names.clone(),
             in_part,
-            contract: None,
         }
     }
 
@@ -665,15 +664,24 @@ impl CascadeWaits {
     }
 }
 
-// ── a contract waits for the tenants a walk would pass over | review of #768 ──
+// ── a contract refused for the tenants a walk would pass over | review of #768 ──
 
-/// The tenants with a job checking or deleting their records, of any of `tables` (the installed
-/// ones): the tenants the walk would pass over. One listing per [`MAX_CASCADE_LIMIT`] tenants with
-/// a live job of a slice of the tables, then one read per tenant listed (as the breaker): nothing
-/// more when none is listed.
-async fn phase_tenants(db: &Db, tables: &[String]) -> Result<Vec<TenantId>, InstallError> {
+/// The tenants of `run` with a job checking or deleting their records, of any of `tables` (the
+/// installed ones): the tenants the walk would pass over, which refuse a contract asked for
+/// (`ZN-M091`). One listing per [`MAX_CASCADE_LIMIT`] tenants with a live job of each slice of
+/// 1,000 tables (none without installed tables), then one read per tenant of `run` listed (a job
+/// `walking` or `fencing` relies on nothing yet, so the listing alone would refuse too much).
+///
+/// # Errors
+/// `ZN-M080`.
+pub(crate) async fn passed_over(
+    db: &Db,
+    tables: &[String],
+    run: &[TenantId],
+) -> Result<Vec<TenantId>, InstallError> {
+    let among: HashSet<TenantId> = run.iter().copied().collect();
     let listed = db
-        .cascade_pages(tables, MAX_CASCADE_LIMIT, |_| true)
+        .cascade_pages(tables, MAX_CASCADE_LIMIT, |t| among.contains(&t))
         .await
         .map_err(InstallError::db(
             "listing the tenants with live delete jobs before a contract (zn_cascade_tenants)",
@@ -685,48 +693,6 @@ async fn phase_tenants(db: &Db, tables: &[String]) -> Result<Vec<TenantId>, Inst
         }
     }
     Ok(found)
-}
-
-/// Whether delete jobs hold back a contract (decisions 5 "The install waits for delete jobs"): a
-/// tenant the walk would pass over has not finished the data steps of the release the contract
-/// closes, like a held one. `pending`: a new target would contract that release first, so the run
-/// waits for the jobs, polled like the drain, up to `wait` (the time on `waits`), and refuses with
-/// `ZN-M096` naming the tenants past it; otherwise (a contract asked for) the contract is held
-/// back at once and runs on a later run. Nothing is read when `tables` is empty.
-///
-/// # Errors
-/// `ZN-M096` for a pending release past the wait; `ZN-M080`.
-pub(crate) async fn contract_held(
-    db: &Db,
-    tables: &[String],
-    pending: Option<i64>,
-    wait: Duration,
-    waits: &mut CascadeWaits,
-) -> Result<bool, InstallError> {
-    let mut found = phase_tenants(db, tables).await?;
-    let Some(release) = pending else {
-        return Ok(!found.is_empty());
-    };
-    let began = Instant::now();
-    let deadline = began + wait;
-    let mut poll = Poll::default();
-    while !found.is_empty() {
-        let now = Instant::now();
-        if now >= deadline {
-            waits.wait(began.elapsed());
-            return Err(InstallError::DeleteJobs {
-                tenants: found.iter().map(|t| t.0).collect(),
-                stuck: vec![],
-                steps: vec![],
-                in_part: false,
-                contract: Some(release),
-            });
-        }
-        tokio::time::sleep(poll.pause(deadline - now)).await;
-        found = phase_tenants(db, tables).await?;
-    }
-    waits.wait(began.elapsed());
-    Ok(false)
 }
 
 #[cfg(test)]

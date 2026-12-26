@@ -180,21 +180,23 @@ pub enum InstallError {
     /// are the tenants with such a job, by id; `stuck`, those of them held with a job past its
     /// point of no return (`deleting` or `blocked`), which cannot move until the tenant does.
     /// `steps` are the foreign keys the schema half would add (constraint names; empty: the data
-    /// half, before a tenant's data step), `in_part` whether the phase ran in part. `contract`: the
-    /// release whose contract a new target would run first, held back by `tenants`' jobs checking
-    /// or deleting their records (their data steps would be passed over). Tenant ids and
+    /// half, before a tenant's data step), `in_part` whether the phase ran in part. Tenant ids and
     /// constraint names only, never a value.
     DeleteJobs {
         tenants: Vec<i64>,
         stuck: Vec<i64>,
         steps: Vec<String>,
         in_part: bool,
-        contract: Option<i64>,
     },
     /// `ZN-M102`: the install's wait for delete jobs (`ZN_INSTALL_CASCADE_WAIT_MS`, `zn migrate
     /// --cascade-wait-ms`) is not a whole number of milliseconds from [`crate::CascadeWait::MIN_MS`]
     /// to [`crate::CascadeWait::MAX_MS`]; `given` is the value as written.
     CascadeWaitMs { given: String },
+    /// `ZN-M091`: a run asked to contract (`zn migrate --contract`) while `tenants` of the run, by
+    /// id, have a delete job checking or deleting their records: the walk would pass them over, so
+    /// they would not finish the data steps of the release the contract closes (docs/decisions.md 5
+    /// "The install waits for delete jobs"). Refused before the schema half, nothing changed.
+    ContractJobs { tenants: Vec<i64> },
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -265,7 +267,7 @@ impl InstallError {
             Self::Data(_) => "ZN-M088",
             Self::DataBroken { .. } => "ZN-M089",
             Self::DataRefused { .. } => "ZN-M090",
-            Self::ContractHeld { .. } => "ZN-M091",
+            Self::ContractHeld { .. } | Self::ContractJobs { .. } => "ZN-M091",
             Self::PageRows { .. } => "ZN-M110",
             Self::PageLock { .. } => "ZN-M112",
             Self::PageLimit(_) => "ZN-M130",
@@ -417,6 +419,7 @@ impl fmt::Display for InstallError {
             | Self::ReleaseText { .. }
             | Self::ReleaseNotNow { .. } => self.fmt_hold(f),
             Self::DeleteJobs { .. } => self.fmt_delete_jobs(f),
+            Self::ContractJobs { tenants } => Self::fmt_contract_jobs(f, tenants),
         }
     }
 }
@@ -636,7 +639,6 @@ impl InstallError {
             stuck,
             steps,
             in_part,
-            contract,
         } = self
         else {
             return Ok(());
@@ -653,15 +655,7 @@ impl InstallError {
                 _ => named,
             }
         };
-        if let Some(release) = contract {
-            write!(
-                f,
-                "release {release} cannot be contracted while tenant(s) {} have delete jobs \
-                 checking or deleting their records (their data steps would be passed over); \
-                 nothing of the new release was applied",
-                first(tenants)
-            )?;
-        } else if steps.is_empty() {
+        if steps.is_empty() {
             write!(
                 f,
                 "tenant(s) {} have delete jobs checking or deleting their records, so their data \
@@ -693,6 +687,31 @@ impl InstallError {
             ". Run zn migrate again once their delete jobs end (GET /api/v1/jobs/{id}); a job \
              blocked (ZN-J732) needs its referrer removed, and a held tenant's job past its point \
              of no return needs a release without this change that moves the tenant first",
+        )
+    }
+
+    /// The text of a contract refused for delete jobs (`ZN-M091`): the first tenants by id, then
+    /// how many more.
+    fn fmt_contract_jobs(f: &mut fmt::Formatter<'_>, tenants: &[i64]) -> fmt::Result {
+        let named = tenants
+            .iter()
+            .take(DELETE_JOBS_NAMED)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = tenants.len().saturating_sub(DELETE_JOBS_NAMED);
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        write!(
+            f,
+            "the contract cannot run while tenant(s) {named}{more} have delete jobs checking or \
+             deleting their records (their data steps would be passed over); nothing was \
+             changed. Run zn migrate --contract again once their delete jobs end (GET \
+             /api/v1/jobs/{{id}}), or run without --contract: the tenants then move once their \
+             jobs end and the contract runs on a later run"
         )
     }
 }
@@ -1158,30 +1177,29 @@ mod tests {
                 stuck: vec![],
                 steps: vec![],
                 in_part: false,
-                contract: None,
             },
             InstallError::CascadeWaitMs { given: "x".into() },
         ]
     }
 
     #[test]
-    fn delete_jobs_holding_back_a_contract_name_the_release() {
-        let text = InstallError::DeleteJobs {
-            tenants: vec![1, 2],
-            stuck: vec![],
-            steps: vec![],
-            in_part: false,
-            contract: Some(3),
-        }
-        .to_string();
+    fn a_contract_refused_for_delete_jobs_names_the_first_tenants() {
+        let text = |n: i64| {
+            InstallError::ContractJobs {
+                tenants: (1..=n).collect(),
+            }
+            .to_string()
+        };
+        let one = text(1);
         assert!(
-            text.starts_with("ZN-M096: release 3 cannot be contracted while tenant(s) 1, 2 have"),
-            "{text}"
+            one.starts_with("ZN-M091: the contract cannot run while tenant(s) 1 have"),
+            "{one}"
         );
+        assert!(one.contains("nothing was changed"), "{one}");
+        let many = text(12);
         assert!(
-            text.contains("nothing of the new release was applied"),
-            "{text}"
+            many.contains("tenant(s) 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 and 2 more have"),
+            "{many}"
         );
-        assert!(text.contains("Run zn migrate again"), "{text}");
     }
 }

@@ -348,6 +348,8 @@ impl Executor {
             .filter(|f| options.demo || f.kind == shipped::Kind::Data)
             .collect();
         let (stale, skipped) = Self::stale(m, input, tenants, options).await?;
+        // A tenant the walk would pass over refuses a contract asked for (review of #768).
+        self.contract_jobs(&installed, &stale, options).await?;
         // A held tenant never has a finished target, so the holds are among the others. A hold an
         // operator released still holds its tenant but no longer the contract, nor does one for
         // repeated numbers (that tenant's data moves like any other's).
@@ -543,7 +545,6 @@ impl Executor {
             stuck: vec![],
             steps: vec![],
             in_part: false,
-            contract: None,
         })
     }
 
@@ -1207,6 +1208,32 @@ impl Executor {
                 Err(e)
             }
         }
+    }
+
+    /// With [`Options::contract`], `ZN-M091` when a tenant of the run (`stale`) has a delete job
+    /// checking or deleting its records ([`cascade::passed_over`], over the `installed` tables):
+    /// the walk would pass it over, so it would not finish the data steps of the release the
+    /// contract closes. Before the schema half, so nothing is changed; nothing read without it.
+    ///
+    /// # Errors
+    /// `ZN-M091`; `ZN-M080`.
+    async fn contract_jobs(
+        &self,
+        installed: &release::State,
+        stale: &[TenantId],
+        options: &Options,
+    ) -> Result<(), InstallError> {
+        if !options.contract {
+            return Ok(());
+        }
+        let tables: Vec<String> = installed.tables.iter().map(|t| t.table.clone()).collect();
+        let waiting = cascade::passed_over(&self.db, &tables, stale).await?;
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        Err(InstallError::ContractJobs {
+            tenants: waiting.iter().map(|t| t.0).collect(),
+        })
     }
 }
 

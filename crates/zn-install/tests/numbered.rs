@@ -1013,12 +1013,18 @@ async fn a_run_asked_to_contract_reuses_the_reads_of_the_tenants_held_outside_it
     };
     let quiet = measured(zn_install::Options::default()).await?;
     let asked = measured(contract()).await?;
-    assert_eq!(asked, quiet, "no second listing");
+    // No second listing of the holds; asked to contract, only the listing of the run's tenants with
+    // a live delete job (one statement; docs/decisions.md 5 "The install waits for delete jobs").
+    assert_eq!(
+        (asked.statements, asked.syncs, asked.round_trips),
+        (quiet.statements + 1, quiet.syncs + 1, quiet.round_trips + 1),
+        "no second listing: {asked:?} {quiet:?}"
+    );
     // The run's constant part, the repeats' count (the index waits) and the 7.17 reads: one listing
-    // and one statement for T1.
+    // and one statement for T1; and the delete jobs' listing.
     zn_testkit::Budget {
-        statements: 30,
-        round_trips: 16,
+        statements: 31,
+        round_trips: 17,
     }
     .check("a run for T3 asked to contract, T1 held outside it", asked)?;
     // A further tenant held outside the run: one statement more.

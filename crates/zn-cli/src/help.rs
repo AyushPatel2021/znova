@@ -191,7 +191,9 @@ this ran. Needs ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it):
                       statement and round trip of the whole run (the upgrade gate compares them)
   --confirm-risk SHA  approve exactly the plan with this SHA-256 (from zn plan) when its risk is
                       above R1
-  --contract          also run the contract steps now (no older release is still serving)
+  --contract          also run the contract steps now (no older release is still serving);
+                      refused with ZN-M091, nothing changed, while a tenant of the run has a
+                      delete job checking or deleting its records
   --downgrade         accept a target that removes installed modules or lowers their version
   --mark-dev          flag the database as a dev database first, the only kind a dev build (files
                       switched off in module.ts) is applied to; never do this in production
@@ -220,8 +222,7 @@ this ran. Needs ZN_ADMIN_DATABASE_URL, the database owner (ZN-C720 without it):
                       ZN-M096, naming the tenants (a held tenant's job that deleted nothing yet is
                       refused instead, and one past that point stops the run at once); a tenant
                       whose jobs are checking or deleting is passed over and tried again after the
-                      others, in one wait for the run, and holds back a contract (a new target
-                      waits for it first); the time waited and the jobs refused are
+                      others, in one wait for the run; the time waited and the jobs refused are
                       printed, and in --json as cascade_waited_ms and cascade_refused
   --compute-ms N      how long one recompute page's compute call may run for this run, 1 to 30000
                       ms (default ZN_INSTALL_COMPUTE_MS, else 1000; out of range is ZN-M131, and

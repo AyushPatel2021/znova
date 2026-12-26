@@ -305,3 +305,40 @@ async fn the_phase_key_is_free_after_a_moved_a_held_a_passed_over_and_a_failed_t
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_contract_reads_one_listing_per_slice_and_a_tenant_listed_once_each() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, _m, _probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let run = [TenantId(1), TenantId(2), TenantId(3)];
+    let tables = |n: usize| -> Vec<String> {
+        std::iter::once("zt_head".to_owned())
+            .chain((1..n).map(|i| format!("zt_more_{i}")))
+            .collect()
+    };
+    let count = |statements: u32| zn_testkit::Budget {
+        statements,
+        round_trips: statements,
+    };
+    // No installed table (a first install): nothing read.
+    let (found, sent) = zn_testkit::measure(super::passed_over(t.db(), &[], &run)).await;
+    assert_eq!(found?, []);
+    count(0).check("no table", sent)?;
+    // No job: one listing per slice of 1,000 tables.
+    let (found, sent) = zn_testkit::measure(super::passed_over(t.db(), &tables(1), &run)).await;
+    assert_eq!(found?, []);
+    count(1).check("one slice, no job", sent)?;
+    let (found, sent) = zn_testkit::measure(super::passed_over(t.db(), &tables(1_001), &run)).await;
+    assert_eq!(found?, []);
+    count(2).check("two slices, no job", sent)?;
+    // A walking job relies on nothing yet; a deleting one is passed over; a tenant outside the
+    // run is never read: the listing, then one read per tenant of the run listed.
+    job(&owner, 1, "walking").await?;
+    job(&owner, 2, "deleting").await?;
+    job(&owner, 4, "deleting").await?;
+    let (found, sent) = zn_testkit::measure(super::passed_over(t.db(), &tables(1), &run)).await;
+    assert_eq!(found?, [TenantId(2)]);
+    count(1 + 2).check("two tenants of the run listed", sent)?;
+    Ok(())
+}

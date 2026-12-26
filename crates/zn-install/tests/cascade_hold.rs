@@ -14,8 +14,9 @@
 //!    stays and the tenant moves, its job in `checking` is refused; a session holding the tenant's
 //!    phase key keeps the step out until the wait ends, with no hang and no lock error; a waiting
 //!    tenant is passed over and the walk goes on, with one wait for the run;
-//! 5. a tenant the walk would pass over holds back a contract asked for, and a new target waits for
-//!    its jobs before it contracts the pending release, then refuses with `ZN-M096` naming it.
+//! 5. a tenant the walk would pass over refuses a contract asked for (`zn migrate --contract`) with
+//!    `ZN-M091` naming it, before anything changes; without `--contract` the run moves the others
+//!    and ends with `ZN-M096` naming it.
 mod common;
 
 use std::time::Duration;
@@ -104,11 +105,6 @@ struct Fixture {
 }
 
 async fn fixture() -> Result<Fixture> {
-    fixture_contracted(true).await
-}
-
-/// The fixture, its release contracted when `contract`, else left pending.
-async fn fixture_contracted(contract: bool) -> Result<Fixture> {
     let (t, executor) = database().await?;
     let path = common::ModulePath::new()?;
     let outcome = executor
@@ -117,7 +113,7 @@ async fn fixture_contracted(contract: bool) -> Result<Fixture> {
             &BOTH,
             &Options {
                 // Contracted, so a held tenant holds back no contract of the release before.
-                contract,
+                contract: true,
                 ..Options::default()
             },
         )
@@ -466,55 +462,35 @@ async fn a_waiting_tenant_is_passed_over_and_the_walk_goes_on() -> Result {
 }
 
 #[tokio::test]
-async fn a_tenant_the_walk_would_pass_over_holds_back_the_contract() -> Result {
-    let f = fixture_contracted(false).await?;
+async fn a_contract_asked_for_is_refused_while_a_tenant_would_be_passed_over() -> Result {
+    let f = fixture().await?;
     let job = f.job(T1, &f.other, "deleting").await?;
-    // A new target contracts the pending release first: with no wait left, ZN-M096 for tenant 1,
-    // nothing of the new release applied.
-    let result = f.upgrade(&waiting(0)?).await;
-    let pending = match &result {
-        Err(InstallError::DeleteJobs {
-            tenants,
-            steps,
-            contract: Some(release),
-            ..
-        }) if tenants == &[1] && steps.is_empty() => *release,
-        other => return Err(format!("{other:?}").into()),
+    // A walking job of tenant 2 relies on nothing yet: it refuses nothing.
+    f.job(T2, &f.other, "walking").await?;
+    let contract = Options {
+        contract: true,
+        ..waiting(0)?
     };
+    let result = f.upgrade(&contract).await;
+    assert!(
+        matches!(&result, Err(InstallError::ContractJobs { tenants }) if tenants == &[1]),
+        "{result:?}"
+    );
     let text = result.err().map_or_default(|e| e.to_string());
     assert!(
-        text.starts_with(&format!(
-            "ZN-M096: release {pending} cannot be contracted while tenant(s) 1"
-        )),
+        text.starts_with("ZN-M091: the contract cannot run while tenant(s) 1 have"),
         "{text}"
     );
+    // Nothing changed: the release before is still installed, nothing recorded or contracted.
     let (state, _) = f.executor.installed().await?;
     assert!(state.target.iter().any(|m| m.module.version == "1.0.0"));
-    // The job ends inside the wait: the contract runs, then the release.
-    let finish = async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        f.set_state(T1, job, "done").await
-    };
-    let options = waiting(1_500)?;
-    let (outcome, finished) = tokio::join!(f.upgrade(&options), finish);
-    finished?;
-    let outcome = outcome?;
-    assert_eq!(outcome.contracted, Some(pending), "{outcome:?}");
-    assert!(outcome.cascade.waited_ms > 0, "{:?}", outcome.cascade);
-    let notes = outcome.release.ok_or("no release")?;
-    // Its own contract asked for: held back at once while a tenant's job checks its records,
-    // and run by the next run once the job ends.
-    let checking = f.job(T2, &f.other, "checking").await?;
-    let contract = |ms| -> Result<Options> {
-        Ok(Options {
-            contract: true,
-            ..waiting(ms)?
-        })
-    };
-    let held = f.upgrade(&contract(0)?).await?;
-    assert_eq!(held.contracted, None, "{held:?}");
-    f.set_state(T2, checking, "done").await?;
-    let ran = f.upgrade(&contract(0)?).await?;
-    assert_eq!(ran.contracted, Some(notes), "{ran:?}");
+    // Without --contract the same run moves tenant 2 and ends with ZN-M096 naming tenant 1.
+    let result = f.upgrade(&waiting(0)?).await;
+    assert!(refused(&result, &[1], &[], false), "{result:?}");
+    f.set_state(T1, job, "done").await?;
+    let outcome = f.upgrade(&contract).await?;
+    let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(moved, [T1], "tenant 2 moved in the run before: {outcome:?}");
+    assert!(outcome.contracted.is_some(), "{outcome:?}");
     Ok(())
 }

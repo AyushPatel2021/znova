@@ -358,7 +358,18 @@ pub(crate) async fn schema(
     // Every held tenant holds back a contract, the ones outside a run for some tenants too (#672):
     // read only when this run would contract (the pending release's, or its own when asked).
     let contracts = (pending.is_some() && (changed || gate.contract)) || (changed && gate.contract);
-    let blocked = held_back(&state, (pending, changed, contracts), holds, gate, &mut out).await?;
+    // `ZN-M091` names them only when a new release would contract the pending one first (#698).
+    let (held, blocked) = holds.when(contracts, pending.is_some() && changed).await?;
+    if let Some(release) = pending
+        && changed
+        && !held.is_empty()
+    {
+        // A new release contracts the one before first; that waits for the held tenants.
+        return Err(InstallError::ContractHeld {
+            release: release.id,
+            tenants: held,
+        });
+    }
     if let Some(release) = pending
         && (changed || gate.contract)
         && !blocked
@@ -1303,54 +1314,9 @@ async fn expand(
     relax(m, plan, id, view, gate).await?;
     let expanded = run(m, plan, Phase::Expand, gate, edges.as_mut()).await;
     if let Some(e) = &edges {
-        *cascade = cascade.and(e.waits());
+        *cascade = e.waits();
     }
     expanded
-}
-
-// ── delete jobs hold back a contract | review of #768 ──
-
-/// Whether the contract is held back, for a run that would contract (`contracts`): by a held
-/// tenant ([`crate::hold::ContractHolds::when`]; `ZN-M091` names them only when a new target,
-/// `changed`, would contract the `pending` release first, #698), then by delete jobs checking or
-/// deleting a tenant's records over the installed tables of `state`
-/// ([`crate::cascade::contract_held`]): a tenant the walk would pass over has not finished the
-/// data steps of the release the contract closes either. A new target waits for those jobs, up to
-/// the gate's wait.
-///
-/// # Errors
-/// `ZN-M091`; `ZN-M096` past the wait; `ZN-M080`.
-async fn held_back(
-    state: &State,
-    (pending, changed, contracts): (Option<&Release>, bool, bool),
-    holds: &mut crate::hold::ContractHolds<'_>,
-    gate: &Gate,
-    out: &mut Schema,
-) -> Result<bool, InstallError> {
-    let (held, blocked) = holds.when(contracts, pending.is_some() && changed).await?;
-    if let Some(release) = pending
-        && changed
-        && !held.is_empty()
-    {
-        // A new release contracts the one before first; that waits for the held tenants.
-        return Err(InstallError::ContractHeld {
-            release: release.id,
-            tenants: held,
-        });
-    }
-    if blocked || !contracts {
-        return Ok(blocked);
-    }
-    let tables: Vec<String> = state.tables.iter().map(|t| t.table.clone()).collect();
-    let pending = pending.filter(|_| changed).map(|r| r.id);
-    crate::cascade::contract_held(
-        holds.db(),
-        &tables,
-        pending,
-        gate.cascade_wait,
-        &mut out.cascade,
-    )
-    .await
 }
 
 #[cfg(test)]
