@@ -134,7 +134,8 @@ const SKIPPED: Family = Family {
     name: "zn_jobs_visits_skipped_total",
     help: "Listed tenants the worker did not visit because their last visits found nothing it \
            could lease, bury or tick (jobs of kinds it does not run, or rows other workers hold): \
-           skipped a poll, doubled per such visit up to ZN_JOBS_BARREN_MAX_MS.",
+           skipped a poll, doubled per such visit up to ZN_JOBS_BARREN_MAX_MS, or to the first \
+           burial of jobs no worker here runs (#776).",
 };
 const BARREN: Family = Family {
     name: "zn_jobs_barren_tenants",

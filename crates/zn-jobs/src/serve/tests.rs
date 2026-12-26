@@ -147,7 +147,7 @@ fn repeated_barren_visits_double_the_skip_up_to_its_limit() {
     let mut now = Instant::now();
     let mut seen = Vec::new();
     for _ in 0..9 {
-        mark(&mut skips, &due(10), true, now, POLL, MAX);
+        mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
         let skip = skips.skips.get(&1).copied();
         seen.push(skip.map(|s| s.length.as_secs()));
         // Skipped until its end, visited at it (the next barren visit), never lost.
@@ -185,7 +185,7 @@ fn more_due_jobs_listed_end_the_skip_and_start_the_back_off_over() {
     let mut skips = Barren::default();
     let now = Instant::now();
     for _ in 0..3 {
-        mark(&mut skips, &due(10), true, now, POLL, MAX);
+        mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
     }
     assert_eq!(length(&skips), Some(Duration::from_secs(4)));
     // Fewer or as many due jobs: still skipped (a job left, or nothing new).
@@ -195,7 +195,7 @@ fn more_due_jobs_listed_end_the_skip_and_start_the_back_off_over() {
     assert!(!skipped(&mut skips, &due(11), now));
     assert_eq!(length(&skips), None);
     // That visit finds nothing either: one poll again, not eight seconds.
-    mark(&mut skips, &due(11), true, now, POLL, MAX);
+    mark(&mut skips, &due(11), true, now, POLL, (MAX, None));
     assert_eq!(length(&skips), Some(POLL));
     assert_eq!(skips.skips.get(&1).map(|s| s.ready), Some(11));
 }
@@ -205,15 +205,15 @@ fn a_visit_that_finds_work_or_is_starved_is_never_skipped() {
     let mut skips = Barren::default();
     let now = Instant::now();
     for _ in 0..4 {
-        mark(&mut skips, &due(10), true, now, POLL, MAX);
+        mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
     }
     assert_eq!(length(&skips), Some(Duration::from_secs(8)));
     // Not barren (it leased, buried or enqueued, or got fewer effect slots than it wanted): no
     // skip, and the next barren visit starts at one poll.
-    mark(&mut skips, &due(10), false, now, POLL, MAX);
+    mark(&mut skips, &due(10), false, now, POLL, (MAX, None));
     assert!(!skipped(&mut skips, &due(10), now));
     assert_eq!(length(&skips), None);
-    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
     assert_eq!(length(&skips), Some(POLL));
     // Another tenant's skip is its own.
     assert!(!skipped(
@@ -230,8 +230,8 @@ fn a_visit_that_finds_work_or_is_starved_is_never_skipped() {
 fn an_ended_skip_is_kept_for_the_longest_skip_then_forgotten() {
     let mut skips = Barren::default();
     let now = Instant::now();
-    mark(&mut skips, &due(10), true, now, POLL, MAX);
-    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
+    mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
     let until = now + Duration::from_secs(2);
     // Ended, but kept: a late visit still doubles it.
     forget(
@@ -243,12 +243,12 @@ fn an_ended_skip_is_kept_for_the_longest_skip_then_forgotten() {
     assert_eq!(length(&skips), Some(Duration::from_secs(2)));
     let late = until + Duration::from_secs(30);
     assert!(!skipped(&mut skips, &due(10), late));
-    mark(&mut skips, &due(10), true, late, POLL, MAX);
+    mark(&mut skips, &due(10), true, late, POLL, (MAX, None));
     assert_eq!(length(&skips), Some(Duration::from_secs(4)));
     // Not visited for the longest skip after it ended: forgotten, the next one starts over.
     forget(&mut skips, late + Duration::from_secs(4) + MAX, POLL, MAX);
     assert!(skips.skips.is_empty());
-    mark(&mut skips, &due(10), true, late, POLL, MAX);
+    mark(&mut skips, &due(10), true, late, POLL, (MAX, None));
     assert_eq!(length(&skips), Some(POLL));
 }
 
@@ -256,8 +256,8 @@ fn an_ended_skip_is_kept_for_the_longest_skip_then_forgotten() {
 fn the_skip_keeps_the_fewest_due_jobs_seen() {
     let mut skips = Barren::default();
     let now = Instant::now();
-    mark(&mut skips, &due(10), true, now, POLL, MAX);
-    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
+    mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
     // Another worker leased six of them: still skipped, the count kept lowered to four.
     assert!(skipped(&mut skips, &due(4), now));
     assert_eq!(skips.skips.get(&1).map(|s| s.ready), Some(4));
@@ -274,13 +274,13 @@ fn a_tenant_at_the_listings_count_cap_is_never_backed_off() {
     // Its count cannot rise, so a job enqueued for it must not wait out a long skip: one poll
     // each time.
     for _ in 0..5 {
-        mark(&mut skips, &due(cap), true, now, POLL, MAX);
+        mark(&mut skips, &due(cap), true, now, POLL, (MAX, None));
         assert_eq!(length(&skips), Some(POLL));
     }
     // One below the cap can still show a new job: backed off as any other, doubling from the
     // one-poll skip the cap left (2, 4, 8 s).
     for _ in 0..3 {
-        mark(&mut skips, &due(cap - 1), true, now, POLL, MAX);
+        mark(&mut skips, &due(cap - 1), true, now, POLL, (MAX, None));
     }
     assert_eq!(length(&skips), Some(Duration::from_secs(8)));
 }
@@ -292,7 +292,7 @@ fn ended_skips_are_walked_at_most_once_a_poll() {
     // The first walk runs at once.
     assert_eq!(forget(&mut skips, now, POLL, MAX), Some(0));
     assert_eq!(skips.forgot, Some(now));
-    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
     let gone = now + POLL + MAX;
     // Past its end and the longest skip, but within a poll of the last walk: no walk, kept. (Far
     // more than a poll after `now` here, so set the last walk just before.)
@@ -326,7 +326,7 @@ fn another_admission_ends_the_skip_and_starts_the_back_off_over() {
     let now = Instant::now();
     // Held, its module jobs leased by nobody: backed off to 4 s.
     for _ in 0..3 {
-        mark(&mut skips, &held(10), true, now, POLL, MAX);
+        mark(&mut skips, &held(10), true, now, POLL, (MAX, None));
     }
     assert_eq!(length(&skips), Some(Duration::from_secs(4)));
     assert!(skipped(&mut skips, &held(10), now));
@@ -334,24 +334,24 @@ fn another_admission_ends_the_skip_and_starts_the_back_off_over() {
     assert!(!skipped(&mut skips, &due(10), now));
     assert_eq!(length(&skips), None);
     // The other way round too: skipped while admitted, held since.
-    mark(&mut skips, &due(10), true, now, POLL, MAX);
-    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
+    mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
     assert!(skipped(&mut skips, &due(10), now));
     assert!(!skipped(&mut skips, &held(10), now));
     assert_eq!(length(&skips), None);
     // A barren visit under another admission than its skip's (a due schedule's visit, which never
     // asks whether it is skipped) starts the back-off over at one poll, and keeps the new one.
     for _ in 0..3 {
-        mark(&mut skips, &due(10), true, now, POLL, MAX);
+        mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
     }
     assert_eq!(length(&skips), Some(Duration::from_secs(4)));
-    mark(&mut skips, &held(10), true, now, POLL, MAX);
+    mark(&mut skips, &held(10), true, now, POLL, (MAX, None));
     assert_eq!(length(&skips), Some(POLL));
     assert_eq!(
         skips.skips.get(&1).map(|s| s.admit),
         Some(Admit::FrameworkOnly)
     );
-    mark(&mut skips, &held(10), true, now, POLL, MAX);
+    mark(&mut skips, &held(10), true, now, POLL, (MAX, None));
     assert_eq!(length(&skips), Some(Duration::from_secs(2)));
 }
 
@@ -363,8 +363,8 @@ fn backed_off(tenants: &[i64], now: Instant) -> Barren {
             tenant: t(id),
             ..due(10)
         };
-        mark(&mut skips, &d, true, now, POLL, MAX);
-        mark(&mut skips, &d, true, now, POLL, MAX);
+        mark(&mut skips, &d, true, now, POLL, (MAX, None));
+        mark(&mut skips, &d, true, now, POLL, (MAX, None));
     }
     skips
 }
@@ -396,7 +396,12 @@ fn a_tenant_both_job_halves_walked_past_unlisted_keeps_no_due_job() {
     let mut skips = backed_off(&[1], now);
     // Its ten due jobs all left the set (another worker leased them): no job row is due anywhere,
     // so neither job half found a tenant. Its count drops to 0 ...
-    emptied(&mut skips, Resume::default(), &DuePage::default());
+    emptied(
+        &mut skips,
+        Resume::default(),
+        &DuePage::default(),
+        Instant::now(),
+    );
     assert_eq!(counts(&skips), [(1, 0)]);
     // ... so one job enqueued for it since is one more: visited now, the skip gone.
     assert!(!skipped(&mut skips, &due(1), now));
@@ -416,13 +421,18 @@ fn a_tenant_listed_or_not_walked_by_both_halves_keeps_its_count() {
     };
     // Listed with due jobs: its count is the listing's to lower ([`skipped`]), never 0.
     let mut skips = backed_off(&[1, 2], now);
-    emptied(&mut skips, Resume::default(), &page(&[(1, 4)], walked_all));
+    emptied(
+        &mut skips,
+        Resume::default(),
+        &page(&[(1, 4)], walked_all),
+        Instant::now(),
+    );
     assert_eq!(counts(&skips), [(1, 10), (2, 0)]);
     // Listed for a due schedule only (no due job): walked past, so 0 like an unlisted one.
     let mut skips = backed_off(&[1], now);
     let mut scheduled = page(&[(1, 0)], walked_all);
     scheduled.tenants[0].schedules = 1;
-    emptied(&mut skips, Resume::default(), &scheduled);
+    emptied(&mut skips, Resume::default(), &scheduled, Instant::now());
     assert_eq!(counts(&skips), [(1, 0)]);
     // The ready half walked past it but the lease half stopped before it: an expired lease of its
     // may still count, so it keeps its count; and the other way round.
@@ -439,7 +449,12 @@ fn a_tenant_listed_or_not_walked_by_both_halves_keeps_its_count() {
         },
     ] {
         let mut skips = backed_off(&[1], now);
-        emptied(&mut skips, Resume::default(), &page(&[], resume));
+        emptied(
+            &mut skips,
+            Resume::default(),
+            &page(&[], resume),
+            Instant::now(),
+        );
         assert_eq!(counts(&skips), [(1, 10)], "{resume:?}");
     }
 }
@@ -460,7 +475,7 @@ fn only_the_skips_inside_the_walked_range_drop_to_zero() {
         leases: Some(t(5)),
         schedules: None,
     };
-    emptied(&mut skips, before, &page(&[], resume));
+    emptied(&mut skips, before, &page(&[], resume), Instant::now());
     assert_eq!(
         counts(&skips),
         [(1, 10), (2, 10), (3, 10), (4, 0), (5, 0), (6, 10), (7, 10)]
@@ -477,14 +492,14 @@ fn only_the_skips_inside_the_walked_range_drop_to_zero() {
         leases: Some(t(2)),
         schedules: None,
     };
-    emptied(&mut skips, before, &page(&[], resume));
+    emptied(&mut skips, before, &page(&[], resume), Instant::now());
     assert_eq!(
         counts(&skips),
         [(1, 0), (2, 0), (3, 10), (4, 10), (5, 10), (6, 0), (7, 0)]
     );
     // Round to the marker itself: every tenant.
     let mut skips = backed_off(&tenants, now);
-    emptied(&mut skips, before, &page(&[], before));
+    emptied(&mut skips, before, &page(&[], before), Instant::now());
     assert!(counts(&skips).iter().all(|&(_, n)| n == 0));
     // From the start (no marker) to 3: 1 to 3. The lease half walked after 2 to 6: 3 is in both.
     let mut skips = backed_off(&tenants, now);
@@ -498,7 +513,7 @@ fn only_the_skips_inside_the_walked_range_drop_to_zero() {
         leases: Some(t(6)),
         schedules: None,
     };
-    emptied(&mut skips, before, &page(&[], resume));
+    emptied(&mut skips, before, &page(&[], resume), Instant::now());
     assert_eq!(
         counts(&skips),
         [(1, 10), (2, 10), (3, 0), (4, 10), (5, 10), (6, 10), (7, 10)]
@@ -550,7 +565,7 @@ fn a_whole_ready_half_reads_only_the_lease_halfs_range() {
         leases: Some(t(5)),
         schedules: None,
     };
-    emptied(&mut skips, before, &page(&[], resume));
+    emptied(&mut skips, before, &page(&[], resume), Instant::now());
     assert_eq!(
         counts(&skips),
         [(1, 10), (2, 10), (3, 10), (4, 0), (5, 0), (6, 10), (7, 10)]
@@ -562,7 +577,7 @@ fn the_walk_counts_the_skips_not_yet_ended() {
     let mut skips = Barren::default();
     let now = Instant::now();
     // Tenant 1 skipped from now (one poll), tenant 2 skipped long ago: ended, kept until `MAX`.
-    mark(&mut skips, &due(10), true, now, POLL, MAX);
+    mark(&mut skips, &due(10), true, now, POLL, (MAX, None));
     skips.skips.insert(
         2,
         super::Skip {
@@ -570,6 +585,8 @@ fn the_walk_counts_the_skips_not_yet_ended() {
             length: POLL,
             ready: 1,
             admit: Admit::All,
+            past_max: None,
+            capped: false,
         },
     );
     assert_eq!(forget(&mut skips, now, POLL, MAX), Some(1));
@@ -860,14 +877,7 @@ fn a_tenant_with_only_unrun_kinds_backs_off_to_its_first_burial_and_starts_over_
     let mut now = Instant::now();
     let mut seen = Vec::new();
     for _ in 0..14 {
-        mark(
-            &mut skips,
-            &due(10),
-            true,
-            now,
-            POLL,
-            skip_cap(MAX, Some(burial)),
-        );
+        mark(&mut skips, &due(10), true, now, POLL, (MAX, Some(burial)));
         let Some(skip) = skips.skips.get(&1).copied() else {
             panic!("no skip after a barren visit");
         };
@@ -886,14 +896,7 @@ fn a_tenant_with_only_unrun_kinds_backs_off_to_its_first_burial_and_starts_over_
     // A job enqueued since (one more due job): visited at once, and the back-off starts over.
     assert!(!skipped(&mut skips, &due(11), now));
     assert_eq!(length(&skips), None);
-    mark(
-        &mut skips,
-        &due(11),
-        true,
-        now,
-        POLL,
-        skip_cap(MAX, Some(burial)),
-    );
+    mark(&mut skips, &due(11), true, now, POLL, (MAX, Some(burial)));
     assert_eq!(length(&skips), Some(POLL));
     // Another admission ends it too.
     assert!(!skipped(&mut skips, &held(11), now));
@@ -901,16 +904,122 @@ fn a_tenant_with_only_unrun_kinds_backs_off_to_its_first_burial_and_starts_over_
     // A visit that saw a due job of the worker's own kinds (no burial time) is held to the minute
     // again, even after a long skip.
     for _ in 0..12 {
-        mark(
-            &mut skips,
-            &due(11),
-            true,
-            now,
-            POLL,
-            skip_cap(MAX, Some(burial)),
-        );
+        mark(&mut skips, &due(11), true, now, POLL, (MAX, Some(burial)));
     }
     assert_eq!(length(&skips), Some(Duration::from_secs(2048)));
-    mark(&mut skips, &due(11), true, now, POLL, skip_cap(MAX, None));
+    mark(&mut skips, &due(11), true, now, POLL, (MAX, None));
     assert_eq!(length(&skips), Some(MAX));
+}
+
+// ── a drop of the due count cuts a skip past the longest one (review of #790) ──
+
+/// Tenant 1 skipped to the burial (`burial` away), its skip as of `now`.
+fn to_the_burial(skips: &mut Barren, now: Instant, burial: Duration) -> super::Skip {
+    for _ in 0..13 {
+        mark(skips, &due(10), true, now, POLL, (MAX, Some(burial)));
+    }
+    let Some(skip) = skips.skips.get(&1).copied() else {
+        panic!("no skip after a barren visit");
+    };
+    assert_eq!(skip.length, burial);
+    assert_eq!(skip.past_max, Some(MAX));
+    skip
+}
+
+#[test]
+fn fewer_due_jobs_listed_cut_a_skip_past_the_longest_one_and_hold_the_next_to_it() {
+    let burial = Duration::from_secs(3500);
+    let mut skips = Barren::default();
+    let now = Instant::now();
+    to_the_burial(&mut skips, now, burial);
+    // Another worker leased one of its ten due jobs: the listing shows nine. Still skipped, but
+    // the skip now ends at most the longest skip from then.
+    let later = now + Duration::from_secs(10);
+    assert!(skipped(&mut skips, &due(9), later));
+    let Some(skip) = skips.skips.get(&1).copied() else {
+        panic!("the skip was dropped");
+    };
+    assert_eq!(skip.until, later + MAX);
+    assert!(skip.capped);
+    assert_eq!(skip.past_max, None);
+    // A job enqueued as another is leased (one in, one out): the listing still shows nine, so the
+    // skip goes on, and ends within the longest skip of the drop, never at the burial.
+    assert!(skipped(
+        &mut skips,
+        &due(9),
+        later + MAX.saturating_sub(POLL)
+    ));
+    assert!(!skipped(&mut skips, &due(9), later + MAX));
+    // A second drop cuts nothing more.
+    assert!(!skipped(&mut skips, &due(8), later + MAX));
+    assert_eq!(skips.skips.get(&1).map(|s| s.until), Some(later + MAX));
+    // The next barren visit is held to the longest skip once, then doubles to the burial again.
+    mark(
+        &mut skips,
+        &due(8),
+        true,
+        later + MAX,
+        POLL,
+        (MAX, Some(burial)),
+    );
+    assert_eq!(length(&skips), Some(MAX));
+    assert_eq!(skips.skips.get(&1).map(|s| s.capped), Some(false));
+    mark(
+        &mut skips,
+        &due(8),
+        true,
+        later + MAX,
+        POLL,
+        (MAX, Some(burial)),
+    );
+    assert_eq!(length(&skips), Some(2 * MAX));
+}
+
+#[test]
+fn a_walk_that_lowers_the_count_to_zero_cuts_a_skip_past_the_longest_one() {
+    let burial = Duration::from_secs(3500);
+    let mut skips = Barren::default();
+    let now = Instant::now();
+    let skip = to_the_burial(&mut skips, now, burial);
+    assert_eq!(skip.until, now + burial);
+    // Both halves walked past it unlisted (its due jobs all leased elsewhere): count 0, cut.
+    let later = now + Duration::from_secs(5);
+    emptied(&mut skips, Resume::default(), &DuePage::default(), later);
+    assert_eq!(counts(&skips), [(1, 0)]);
+    assert_eq!(skips.skips.get(&1).map(|s| s.until), Some(later + MAX));
+    // A skip within the longest one is never cut, only lowered.
+    let mut short = backed_off(&[1], now);
+    let until = short.skips.get(&1).map(|s| s.until);
+    emptied(&mut short, Resume::default(), &DuePage::default(), later);
+    assert_eq!(short.skips.get(&1).map(|s| s.until), until);
+    assert_eq!(short.skips.get(&1).map(|s| s.capped), Some(false));
+}
+
+#[test]
+fn a_cut_never_lengthens_a_skip_ending_sooner() {
+    let mut skip = super::Skip {
+        until: Instant::now(),
+        length: Duration::from_secs(3500),
+        ready: 3,
+        admit: Admit::All,
+        past_max: Some(MAX),
+        capped: false,
+    };
+    let until = skip.until;
+    super::cut(&mut skip, until);
+    assert_eq!(skip.until, until);
+    assert!(skip.capped);
+}
+
+#[test]
+fn the_backed_off_gauge_never_reads_above_the_tenants_kept() {
+    let now = Instant::now();
+    let mut skips = backed_off(&[1, 2], now);
+    // The walk counts both skips as backed off.
+    skips.backed_off = forget(&mut skips, now, POLL, MAX).unwrap_or_default();
+    assert_eq!(super::gauges(&skips), (2, 2));
+    // A visit of tenant 1 finds work: its skip goes; both gauges read 1 before the next walk.
+    mark(&mut skips, &due(10), false, now, POLL, (MAX, None));
+    assert_eq!(skips.backed_off, 2);
+    assert_eq!(super::gauges(&skips), (1, 1));
 }

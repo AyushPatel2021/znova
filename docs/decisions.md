@@ -1333,13 +1333,20 @@ only wake a worker sooner.
   of them, the earliest such ready job's `run_at` plus the grace (`zn_jobs::serve::skip_cap`). The lease
   answers that time in its last column (`zn_sql::queue::Leases::bury_in`, still one statement, 4 per
   visit): only when it took nothing, `dk` walks the tenant's distinct ready kinds with the oldest
-  `run_at` of each, one descent of `zn_job__kind_ready__ix` per kind, at most `KIND_WALK` of them (NULL
-  past it, and NULL when a due one is of a known kind or the running walk found a lease run out).
+  `run_at` of each, one descent of `zn_job__kind_ready__ix` per kind, at most the known kinds plus
+  `zn_sql::queue::KIND_WALK` of them, as the burial's walk above (NULL past it, and NULL when a due one is
+  of a known kind or the running walk found a lease run out).
   Reason: at one lease a minute, 5,000 such tenants still cost 84 leases a second for the whole grace
-  (the review of 2026-12-26d), for example during a rolling deploy that adds a kind. Nothing this worker
-  runs can come due for such a tenant before the burial without the listing counting more due jobs or
-  another admission, and both still end the skip at once; at the burial the visit buries the job and
-  the skip ends. Measured with 5,000 such tenants (one due job each), the default settings and the real
+  (the review of 2026-12-26d), for example during a rolling deploy that adds a kind. A job this worker
+  runs that comes due for such a tenant shows as more due jobs (or comes with another admission), which
+  ends the skip at once, unless another worker drains the tenant's jobs of a kind it runs (a mixed fleet)
+  in the same while: one out and one in leave the count as it was. So a listing with fewer due jobs than
+  the skip kept, or a walk that lowers that count to 0, cuts a skip past `ZN_JOBS_BARREN_MAX_MS` to end
+  at most that long after it, and holds the tenant's next skip to it (`serve::cut`, `Skip::capped`,
+  review of #790). What remains is exactly one out and one in within one listing interval with no drop
+  seen after it: that job waits up to the burial, at most the grace (`ZN_JOBS_UNHANDLED_GRACE_H`, an hour
+  by default), since the burial is the oldest unrun job's `run_at` plus the grace. At the burial the
+  visit buries the job and the skip ends. Measured with 5,000 such tenants (one due job each), the default settings and the real
   listing, both releases side by side for 25 minutes: over minutes 13 to 25, 4,615 leases a minute before
   (77 a second, 18,570 statements a minute) and 769 after (13 a second, 3,627 statements a minute, of
   them 550 listings), still falling as the skips double (computed: about 2.4 a second once they pass
@@ -1348,7 +1355,8 @@ only wake a worker sooner.
   skipped the relist (#733 below) lists up to 11 times a poll, one statement each. Tested: `tests/barren.rs`
   (a tenant three seconds from its burial is visited at most 12 times before it, against 56 with
   the longest skip as its cap), `serve/tests.rs` (the doubling to the burial, the start over on more due jobs and on
-  another admission, the minute's cap again without a burial time) and zn-sql `tests/queue_plans.rs`
+  another admission, the minute's cap again without a burial time, a skip to the burial cut by fewer due jobs
+  listed and by a walk to 0, then a net-zero enqueue ending within the minute and the next skip held to it) and zn-sql `tests/queue_plans.rs`
   (the time against 100,000 unrun jobs of three kinds in under 100 buffers, and NULL when the lease took a
   job, a due job is of a known kind, a lease ran out, the walk reached its bound, or no grace). The skip
   ends early, and the back-off

@@ -782,3 +782,28 @@ async fn a_tenant_with_only_unrun_kinds_backs_off_past_the_longest_skip_to_its_b
     assert_eq!(sample(&worker, "zn_jobs_unhandled_total"), 1.0);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_visit_whose_lease_fails_counts_a_failed_visit_and_the_loop_goes_on() -> common::Result {
+    let t = database().await?;
+    // The queue table gone from this test's own database: every lease fails with a database
+    // error, so every visit of the listed tenant fails (review of #790).
+    Admin::connect(t.owner_url())
+        .await?
+        .script("ALTER TABLE zn_job RENAME TO zn_job_gone")
+        .await?;
+    let mut config = quick();
+    config.poll = Duration::from_hours(1);
+    let worker = Worker::new(t.db().clone(), Handlers::new(), vec![], config)?;
+    let listed = Listed::default();
+    serve_while(&worker, &listed, rounds(&worker, &listed, 3)).await?;
+    let failed = sample(&worker, "zn_jobs_failures_total{failure=\"visit_failed\"}");
+    assert!(failed >= 1.0, "{failed} failed visits");
+    // A failed visit marks no skip: the listings after it visit again.
+    assert_eq!(sample(&worker, "zn_jobs_visits_skipped_total"), 0.0);
+    assert!(
+        failed >= 2.0,
+        "{failed} failed visits: the loop stopped visiting"
+    );
+    Ok(())
+}

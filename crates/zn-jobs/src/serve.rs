@@ -479,10 +479,11 @@ impl Worker {
     fn listed_barren(&self, before: Resume, page: &DuePage) {
         let config = &self.inner.config;
         let mut barren = self.barren();
-        if let Some(n) = forget(&mut barren, Instant::now(), config.poll, config.barren_max) {
+        let now = Instant::now();
+        if let Some(n) = forget(&mut barren, now, config.poll, config.barren_max) {
             barren.backed_off = n;
         }
-        emptied(&mut barren, before, page);
+        emptied(&mut barren, before, page, now);
         self.barren_gauges(&barren);
     }
 
@@ -492,7 +493,8 @@ impl Worker {
     /// of 2026-12-25b measured 10 a second); else no longer skipped. Never skipped after a visit
     /// short of effect slots ([`Visit::starved`]): its effect jobs may wait only for a slot, and the
     /// round a freed slot starts must lease them. When every due job it saw is of a kind outside the
-    /// worker's own, the skip keeps doubling up to the first burial of one of them ([`skip_cap`]).
+    /// worker's own, the skip keeps doubling up to the first burial of one of them ([`skip_cap`]),
+    /// unless a drop of its due count since cut the skip before ([`Skip::past_max`]).
     fn mark_barren(&self, d: &DueTenant, visit: &Visit) {
         let found = !visit.jobs.is_empty()
             || !visit.effects.is_empty()
@@ -508,7 +510,7 @@ impl Worker {
             barren,
             Instant::now(),
             config.poll,
-            skip_cap(config.barren_max, visit.bury_in),
+            (config.barren_max, visit.bury_in),
         );
         self.barren_gauges(&skips);
     }
@@ -524,8 +526,9 @@ impl Worker {
     /// never above the tenants kept now (a skip dropped since then is not backed off).
     fn barren_gauges(&self, barren: &Barren) {
         let metrics = &self.inner.metrics;
-        metrics.barren(barren.skips.len());
-        metrics.backed_off(barren.backed_off.min(barren.skips.len()));
+        let (kept, backed_off) = gauges(barren);
+        metrics.barren(kept);
+        metrics.backed_off(backed_off);
     }
 }
 
@@ -542,6 +545,13 @@ pub(crate) struct Skip {
     /// What the worker could run for it at that visit: a listing with another admission (released,
     /// reactivated, or the admission view read again) ends the skip (#732).
     pub(crate) admit: Admit,
+    /// The longest skip (`ZN_JOBS_BARREN_MAX_MS`) while this one runs past it to a burial (#776).
+    /// A listing with fewer due jobs than [`Skip::ready`], or a walk that lowers it to 0
+    /// ([`emptied`]), cuts the skip to end at most that long after it ([`cut`]): another worker
+    /// draining the tenant's jobs would otherwise hide a job enqueued meanwhile until the burial.
+    pub(crate) past_max: Option<Duration>,
+    /// Set by such a cut: the next barren visit's skip is held to the longest skip ([`mark`]).
+    pub(crate) capped: bool,
 }
 
 /// The skips of the barren tenants, and when [`forget`] last walked them.
@@ -569,7 +579,8 @@ pub(crate) fn next_skip(last: Option<Duration>, poll: Duration, max: Duration) -
 /// More (a job enqueued for it, or come due, since, from any process) or another admission (#732:
 /// released, reactivated, or the admission view read again, so jobs it could not run may run now)
 /// drops the skip, so it is visited now and its back-off starts over. Fewer (jobs another worker
-/// leased) lowers the count kept, so a job enqueued after them still shows as one more.
+/// leased) lowers the count kept, so a job enqueued after them still shows as one more, and cuts a
+/// skip past the longest one ([`cut`]).
 pub(crate) fn skipped(barren: &mut Barren, d: &DueTenant, now: Instant) -> bool {
     match barren.skips.get_mut(&d.tenant.0) {
         Some(skip) if d.ready > skip.ready || d.admit != skip.admit => {
@@ -577,6 +588,9 @@ pub(crate) fn skipped(barren: &mut Barren, d: &DueTenant, now: Instant) -> bool 
             false
         }
         Some(skip) => {
+            if d.ready < skip.ready {
+                cut(skip, now);
+            }
             skip.ready = d.ready;
             now < skip.until
         }
@@ -616,16 +630,18 @@ pub(crate) fn forget(
 }
 
 /// After a visit of the tenant listed as `d` at `now`: when `barren`, skipped for [`next_skip`]
-/// after the skip it had (kept by [`forget`]); else no longer skipped, its back-off over. Listed at
-/// the due listing's count cap (`zn_sql::across::READY_CAP`), its count can never rise, so a job
-/// enqueued for it would wait out a long skip: it is skipped one poll each time, never backed off.
+/// after the skip it had (kept by [`forget`]), up to [`skip_cap`] of `max` and the visit's
+/// `bury_in`, or up to `max` alone after a cut ([`Skip::capped`]); else no longer skipped, its
+/// back-off over. Listed at the due listing's count cap (`zn_sql::across::READY_CAP`), its count
+/// can never rise, so a job enqueued for it would wait out a long skip: it is skipped one poll each
+/// time, never backed off.
 pub(crate) fn mark(
     barren: &mut Barren,
     d: &DueTenant,
     is_barren: bool,
     now: Instant,
     poll: Duration,
-    max: Duration,
+    (max, bury_in): (Duration, Option<Duration>),
 ) {
     let skips = &mut barren.skips;
     if !is_barren {
@@ -641,7 +657,13 @@ pub(crate) fn mark(
             .filter(|s| s.admit == d.admit)
             .map(|s| s.length)
     };
-    let length = next_skip(last, poll, max);
+    // After a cut, held to the longest skip once (#776 review).
+    let cap = if skips.get(&d.tenant.0).is_some_and(|s| s.capped) {
+        max
+    } else {
+        skip_cap(max, bury_in)
+    };
+    let length = next_skip(last, poll, cap);
     // A skip past the clock's range is no skip: the tenant is visited, never lost.
     let Some(until) = now.checked_add(length) else {
         skips.remove(&d.tenant.0);
@@ -654,6 +676,8 @@ pub(crate) fn mark(
             length,
             ready: d.ready,
             admit: d.admit,
+            past_max: (length > max).then_some(max),
+            capped: false,
         },
     );
 }
@@ -668,8 +692,9 @@ pub(crate) fn mark(
 /// the whole skip. It reads only the skips inside the narrower of the two halves' walked ranges
 /// (either bounds the answer: a tenant must be in both), at most two ranges of the map in tenant
 /// order, and sends nothing; it reads the whole map only when both halves walked every id (each
-/// found no row of its state, or fewer tenants than its page and went round to its marker).
-pub(crate) fn emptied(barren: &mut Barren, before: Resume, page: &DuePage) {
+/// found no row of its state, or fewer tenants than its page and went round to its marker). A
+/// skip past the longest one whose count it lowers is cut at `now` ([`cut`]).
+pub(crate) fn emptied(barren: &mut Barren, before: Resume, page: &DuePage, now: Instant) {
     let listed: HashSet<i64> = page
         .tenants
         .iter()
@@ -687,6 +712,7 @@ pub(crate) fn emptied(barren: &mut Barren, before: Resume, page: &DuePage) {
         for (&id, skip) in barren.skips.range_mut(range) {
             if skip.ready > 0 && !listed.contains(&id) && passed(other.0, other.1, id) {
                 skip.ready = 0;
+                cut(skip, now);
             }
         }
     }
@@ -902,4 +928,27 @@ mod tests;
 /// Without it 5,000 such tenants were visited 84 times a second for the whole grace (#776).
 pub(crate) fn skip_cap(max: Duration, bury_in: Option<Duration>) -> Duration {
     bury_in.map_or(max, |b| b.max(max))
+}
+
+/// A drop of the due count of a tenant skipped past the longest skip ([`Skip::past_max`]), seen at
+/// `now`: the skip ends at most the longest skip from now, and the next barren visit is held to it
+/// ([`Skip::capped`]). Another worker leasing the tenant's jobs of a kind it runs could hide a job
+/// enqueued in the same while (one out, one in: the count stays), which then waits at most this
+/// long; only one out and one in within a single listing interval, with no drop seen after, still
+/// waits up to the burial (docs/decisions.md 2.3 "To the burial").
+pub(crate) fn cut(skip: &mut Skip, now: Instant) {
+    let Some(max) = skip.past_max.take() else {
+        return;
+    };
+    if let Some(end) = now.checked_add(max) {
+        skip.until = skip.until.min(end);
+    }
+    skip.capped = true;
+}
+
+/// The two barren gauges from one map (#772): the skips kept, and the backed-off count of the last
+/// walk never above them (a skip dropped since then is not backed off).
+pub(crate) fn gauges(barren: &Barren) -> (usize, usize) {
+    let kept = barren.skips.len();
+    (kept, barren.backed_off.min(kept))
 }

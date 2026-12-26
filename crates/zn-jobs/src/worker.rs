@@ -1760,7 +1760,11 @@ mod give_back_tests;
 
 /// The longest skip of a listed tenant whose visits find nothing this worker runs, by default
 /// (`ZN_JOBS_BARREN_MAX_MS`): such a tenant costs about one lease a minute once backed off, and a
-/// job enqueued for it that its due count cannot show waits at most this long.
+/// job enqueued for it that its due count cannot show waits at most this long. A tenant whose due
+/// jobs are all of kinds no worker here runs is skipped past it to their first burial (#776): there
+/// a listing with fewer due jobs cuts the skip back to this, so such a job waits longer only when
+/// one of its jobs left and one came in between two listings and no drop is seen after, and then
+/// at most until the burial (docs/decisions.md 2.3 "To the burial").
 pub const BARREN_SKIP: Duration = Duration::from_mins(1);
 /// The longest `ZN_JOBS_BARREN_MAX_MS`: one hour, the shortest unhandled grace, so the burial past
 /// the grace is never later than one more grace.
