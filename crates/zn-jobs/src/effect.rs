@@ -269,6 +269,7 @@ async fn put_back(
     slot: Option<Share<TenantId>>,
 ) -> Result<Outcome, DbError> {
     if slot.is_none() {
+        worker.failed(crate::metrics::Failure::VisitTimedOut);
         tracing::warn!(
             code = code::VISIT_TIMED_OUT,
             tenant = tenant.0,
@@ -440,6 +441,7 @@ async fn record<H: EffectHandler>(
             Err(Tried::Again(code)) => last = code,
         }
     }
+    worker.failed(crate::metrics::Failure::Record);
     tracing::warn!(
         code = code::RECORD_FAILED,
         cause = last,

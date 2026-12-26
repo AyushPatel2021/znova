@@ -101,6 +101,10 @@ pub struct Config {
     /// one poll after the first such visit, doubled on each next one up to this (#718); below the
     /// poll, one poll each time.
     pub barren_max: Duration,
+    /// Extra due listings per poll after a page of skipped tenants (`ZN_JOBS_RELIST_MAX`,
+    /// [`RELIST_MAX`] by default, 0 to [`MAX_RELIST`], `ZN-J721`; 0: none): a full page whose every
+    /// tenant was skipped lists again at once, up to one wrap of the walk (#733).
+    pub relist_max: u32,
 }
 
 impl Default for Config {
@@ -123,6 +127,7 @@ impl Default for Config {
             sweep: crate::SweepConfig::default(),
             unhandled_grace: UNHANDLED_GRACE,
             barren_max: BARREN_SKIP,
+            relist_max: RELIST_MAX,
         }
     }
 }
@@ -494,29 +499,7 @@ impl Worker {
     ) -> Result<Visit, JobsError> {
         let config = self.inner.config;
         let (ticked, tick_error) = if tick {
-            let ticked = tick_or_defer(
-                &self.inner.db,
-                tenant,
-                &self.inner.schedules,
-                config.spread,
-                admit,
-                &self.inner.handlers,
-            );
-            let ticked = match tokio::time::timeout(config.visit, ticked).await {
-                Ok(ticked) => ticked,
-                Err(_) => Err(JobsError::TimedOut(config.visit)),
-            };
-            match ticked {
-                Ok(ticked) => {
-                    // A tick owed to this tenant is paid.
-                    self.owed().remove(&tenant);
-                    (ticked, None)
-                }
-                Err(e) => {
-                    tracing::warn!(code = e.code(), tenant = tenant.0, error = %e, "the schedule tick failed; running due jobs anyway");
-                    (Ticked::default(), Some(e))
-                }
-            }
+            self.visit_tick(tenant, admit).await
         } else {
             (Ticked::default(), None)
         };
@@ -564,6 +547,9 @@ impl Worker {
             Ok::<_, DbError>((tx, leases))
         };
         let Ok(found) = tokio::time::timeout(config.visit, lease).await else {
+            self.inner
+                .metrics
+                .failed(crate::metrics::Failure::VisitTimedOut);
             tracing::warn!(
                 code = code::VISIT_TIMED_OUT,
                 tenant = tenant.0,
@@ -836,6 +822,7 @@ impl Worker {
                             given.fetch_add(rows.len(), Ordering::Relaxed);
                         }
                         Err(e) => {
+                            self.inner.metrics.failed(crate::metrics::Failure::ReleaseAtShutdown);
                             tracing::warn!(code = code::RELEASE_AT_SHUTDOWN, tenant = tenant.0, jobs = rows.len(), error = %e, "jobs cut at shutdown run again when their leases end");
                         }
                     }
@@ -848,6 +835,9 @@ impl Worker {
             .await
             .is_err()
         {
+            self.inner
+                .metrics
+                .failed(crate::metrics::Failure::ReleaseAtShutdown);
             tracing::warn!(
                 code = code::RELEASE_AT_SHUTDOWN,
                 jobs = total.saturating_sub(settled.load(Ordering::Relaxed)),
@@ -895,9 +885,11 @@ impl Worker {
         match tokio::time::timeout(self.inner.config.visit, ticked).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => {
+                self.inner.metrics.failed(crate::metrics::Failure::Tick);
                 tracing::warn!(code = code::DATABASE, tenant = tenant.0, error = %e, "the owed schedule tick failed");
             }
             Err(_) => {
+                self.inner.metrics.failed(crate::metrics::Failure::Tick);
                 tracing::warn!(
                     code = code::VISIT_TIMED_OUT,
                     tenant = tenant.0,
@@ -1040,6 +1032,9 @@ impl Worker {
         let wait = self.inner.config.visit;
         let slot = self.inner.slots.acquire(&tenant, 1, wait).await.ok();
         if slot.is_none() {
+            self.inner
+                .metrics
+                .failed(crate::metrics::Failure::VisitTimedOut);
             tracing::warn!(
                 code = code::VISIT_TIMED_OUT,
                 tenant = tenant.0,
@@ -1264,8 +1259,8 @@ pub const MAX_UNHANDLED_GRACE: Duration = Duration::from_hours(720);
 /// `ZN-J721` unless the due page is 1 to `zn_sql::across::MAX_DUE_LIMIT` tenants, the visit bound
 /// 1 ms to [`MAX_VISIT`] (five minutes, the default lease: a bound above it no longer bounds a visit
 /// in any useful sense), the burial page 1 to `zn_sql::queue::BURY_MAX` jobs, the unhandled grace 1
-/// to 720 hours, the longest barren skip 1 ms to [`MAX_BARREN_SKIP`] and the sweep's settings in
-/// their ranges (`crate::sweep::check_sweep`).
+/// to 720 hours, the longest barren skip 1 ms to [`MAX_BARREN_SKIP`], the relist cap 0 to
+/// [`MAX_RELIST`] and the sweep's settings in their ranges (`crate::sweep::check_sweep`).
 ///
 /// # Errors
 /// `ZN-J721` naming the setting, its value and its range.
@@ -1321,6 +1316,15 @@ pub(crate) fn check_poll(config: &Config) -> Result<(), JobsError> {
             value: barren,
             min: 1,
             max: max_barren,
+        });
+    }
+    let (relist, max_relist) = (u64::from(config.relist_max), u64::from(MAX_RELIST));
+    if relist > max_relist {
+        return Err(JobsError::Poll {
+            setting: "ZN_JOBS_RELIST_MAX",
+            value: relist,
+            min: 0,
+            max: max_relist,
         });
     }
     crate::sweep::check_sweep(&config.sweep)
@@ -1782,6 +1786,79 @@ mod barren_tests {
                         && e.contains("3600000")),
                 "{ms}: {refused:?}"
             );
+        }
+    }
+}
+
+// ── a page of skipped tenants lists again at once | relist (#733) ──
+
+/// Extra due listings per poll after a page of skipped tenants, by default (`ZN_JOBS_RELIST_MAX`):
+/// with the default page of 100, the first listing and 10 more walk 1,100 skipped tenants a poll.
+pub const RELIST_MAX: u32 = 10;
+/// The most extra due listings per poll (`ZN_JOBS_RELIST_MAX`).
+pub const MAX_RELIST: u32 = 1_000;
+
+#[cfg(test)]
+mod relist_tests {
+    use super::{Config, MAX_RELIST, RELIST_MAX, check_poll};
+
+    #[test]
+    fn the_relist_cap_is_checked_at_its_limits() {
+        let with = |n: u32| {
+            check_poll(&Config {
+                relist_max: n,
+                ..Config::default()
+            })
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(Config::default().relist_max, RELIST_MAX);
+        assert_eq!((RELIST_MAX, MAX_RELIST), (10, 1_000));
+        assert_eq!((with(0), with(MAX_RELIST)), (Ok(()), Ok(())));
+        let refused = with(MAX_RELIST + 1);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.starts_with("ZN-J721: ZN_JOBS_RELIST_MAX ") && e.contains("1000")),
+            "{refused:?}"
+        );
+    }
+}
+
+// ── failures logged and gone past | #665 ──
+
+impl Worker {
+    /// Counts `failure` in `zn_jobs_failures_total` (for the paths outside this module).
+    pub(crate) fn failed(&self, failure: crate::metrics::Failure) {
+        self.inner.metrics.failed(failure);
+    }
+
+    /// A visit's tick, bounded by the visit bound: what it did, or its failure, logged and counted
+    /// (moved out of [`Worker::visit`] to keep it short).
+    async fn visit_tick(&self, tenant: TenantId, admit: Admit) -> (Ticked, Option<JobsError>) {
+        let config = self.inner.config;
+        let ticked = tick_or_defer(
+            &self.inner.db,
+            tenant,
+            &self.inner.schedules,
+            config.spread,
+            admit,
+            &self.inner.handlers,
+        );
+        let ticked = match tokio::time::timeout(config.visit, ticked).await {
+            Ok(ticked) => ticked,
+            Err(_) => Err(JobsError::TimedOut(config.visit)),
+        };
+        match ticked {
+            Ok(ticked) => {
+                // A tick owed to this tenant is paid.
+                self.owed().remove(&tenant);
+                (ticked, None)
+            }
+            Err(e) => {
+                self.inner.metrics.failed(crate::metrics::Failure::Tick);
+                tracing::warn!(code = e.code(), tenant = tenant.0, error = %e, "the schedule tick failed; running due jobs anyway");
+                (Ticked::default(), Some(e))
+            }
         }
     }
 }

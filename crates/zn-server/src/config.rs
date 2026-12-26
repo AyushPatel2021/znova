@@ -363,6 +363,9 @@ pub struct Config {
     /// recomputes or checks (`zn_logic::Effects::recompute_page`); more due rows take more pages,
     /// never a refusal (docs/decisions.md 2.2 "Settle pages").
     pub recompute_page: u32,
+    /// `ZN_JOBS_RELIST_MAX` (10, 0 to 1,000; 0: none): extra due listings per poll after a full
+    /// page of skipped tenants, up to one wrap of the walk (docs/decisions.md 2.3 "Leases", #733).
+    pub jobs_relist_max: u32,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -507,6 +510,7 @@ impl fmt::Debug for Config {
             .field("cascade_inline", &self.cascade_inline)
             .field("jobs_barren_max", &self.jobs_barren_max)
             .field("recompute_page", &self.recompute_page)
+            .field("jobs_relist_max", &self.jobs_relist_max)
             .finish()
     }
 }
@@ -556,11 +560,6 @@ impl Config {
     /// # Errors
     /// `ZN-H430` naming the first bad variable.
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let required = |var: &'static str| {
-            get(var)
-                .filter(|v| !v.trim().is_empty())
-                .ok_or_else(|| err(var, "is required"))
-        };
         let listen = listen_addr(&get)?;
         let (app_role, control_role, across_role, audit_role) = roles(&get)?;
         let log = log_level(&get)?;
@@ -604,12 +603,12 @@ impl Config {
             idempotency: idempotency(&get)?,
             across_role,
             listen,
-            database_url: required("ZN_DATABASE_URL")?,
+            database_url: required(&get, "ZN_DATABASE_URL")?,
             admin_database_url: owner_url(&get)?,
-            control_database_url: required("ZN_CONTROL_DATABASE_URL")?,
+            control_database_url: required(&get, "ZN_CONTROL_DATABASE_URL")?,
             app_role,
             control_role,
-            module_path: module_paths(&required("ZN_MODULE_PATH")?),
+            module_path: module_paths(&required(&get, "ZN_MODULE_PATH")?),
             // After the required connection settings, so a bare environment names those first.
             auth: auth_settings(&get, &reads)?,
             logic: logic_settings(&get)?,
@@ -655,6 +654,7 @@ impl Config {
             cascade_inline: cascade_inline(&get, lock_cap(&get)?)?,
             jobs_barren_max: jobs_barren_max(&get)?,
             recompute_page: recompute_page(&get)?,
+            jobs_relist_max: jobs_relist_max(&get)?,
         };
         config.relax_fits()?;
         config.blocking_fits().map(|()| config)
@@ -2540,6 +2540,32 @@ fn db_lanes(get: &impl Fn(&str) -> Option<String>) -> Result<(usize, usize), Con
     let writers = usize_of(number(get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
     let scanners = usize_of(number(get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
     Ok((writers, scanners))
+}
+
+// ── a page of skipped tenants lists again at once | relist (#733) ──
+
+/// `ZN_JOBS_RELIST_MAX`: 0 to [`zn_jobs::MAX_RELIST`] extra due listings per poll,
+/// [`zn_jobs::RELIST_MAX`] by default.
+fn jobs_relist_max(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigError> {
+    let n = number(
+        get,
+        "ZN_JOBS_RELIST_MAX",
+        u64::from(zn_jobs::RELIST_MAX),
+        0,
+        u64::from(zn_jobs::MAX_RELIST),
+    )?;
+    u32::try_from(n).map_err(|_| err("ZN_JOBS_RELIST_MAX", "too large"))
+}
+
+/// The value of the required setting `var`: `ZN-H430` when unset or blank (moved out of
+/// `Config::from_vars` to keep it short).
+fn required(
+    get: &impl Fn(&str) -> Option<String>,
+    var: &'static str,
+) -> Result<String, ConfigError> {
+    get(var)
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| err(var, "is required"))
 }
 
 #[cfg(test)]
@@ -5481,6 +5507,28 @@ mod tests {
                     e.starts_with("ZN-H430: ZN_INSTALL_CASCADE_WAIT_MS: ZN-M102")
                 }),
                 "{bad:?}: {got:?}"
+            );
+        }
+    }
+
+    // ── a page of skipped tenants lists again at once | relist (#733) ──
+
+    #[test]
+    fn the_relist_cap_is_a_setting_checked_at_its_limits() {
+        let max = |v: &str| with(&[("ZN_JOBS_RELIST_MAX", v)]).map(|c| c.jobs_relist_max);
+        assert_eq!(
+            with(&[]).map(|c| c.jobs_relist_max),
+            Ok(zn_jobs::RELIST_MAX)
+        );
+        assert_eq!(max("0"), Ok(0));
+        assert_eq!(max("1000"), Ok(zn_jobs::MAX_RELIST));
+        for value in ["1001", "-1", "1.5"] {
+            let refused = max(value).map_err(|e| e.to_string());
+            assert!(
+                refused
+                    .as_ref()
+                    .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_RELIST_MAX")),
+                "{value}: {refused:?}"
             );
         }
     }

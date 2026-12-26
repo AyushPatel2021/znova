@@ -40,6 +40,8 @@ test("process APIs that read files or the machine are locked (ZN-M034)", async (
       ["load-env", `${any}.process.loadEnvFile("own.env");\n`, /ZN-M034: process\.loadEnvFile is not allowed/],
       ["report", `${any}.process.report.getReport();\n`, /ZN-M034: process\.report is not allowed/],
       ["kill", `${any}.process.kill(1, 0);\n`, /ZN-M034: process\.kill is not allowed/],
+      ["raw-kill", `${any}.process._kill(1, 0);\n`, /ZN-M034: process\._kill is not allowed/],
+      ["execve", `${any}.process.execve("/bin/true");\n`, /ZN-M034: process\.execve is not allowed/],
       ["restore", `Object.defineProperty(${any}.process, "getBuiltinModule", { value: () => 1 });\n`, /ZN-M036: .*TypeError: Cannot redefine property: getBuiltinModule/],
     ];
     for (const [name, code, message] of cases) {

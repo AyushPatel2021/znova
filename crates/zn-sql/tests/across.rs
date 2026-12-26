@@ -1590,3 +1590,43 @@ fn the_listing_reads_the_live_states_and_the_install_uses_the_shared_ones() {
             .all(|s| LIVE.contains(s))
     );
 }
+
+// ── what the jobs loop's relist reads from the listing (#733) ──
+
+#[tokio::test]
+async fn the_ready_half_answers_what_the_relist_reads() -> Result {
+    let (t, owner) = migrated().await?;
+    let mut setup = String::new();
+    for tenant in [21, 23, 25] {
+        setup.push_str(&jobs(tenant, 1, "ready", -60));
+    }
+    owner.script(&setup).await?;
+    let ready = |d: &Due| -> Vec<i64> {
+        d.tenants
+            .iter()
+            .filter(|t| t.ready > 0)
+            .map(|t| t.tenant.0)
+            .collect()
+    };
+    // Fewer due tenants than the limit, from the start: all of them, and the last one answered.
+    let all = listing(t.db(), None, 10, 100).await?;
+    assert_eq!(
+        (ready(&all), all.resume.ready),
+        (vec![21, 23, 25], Some(TenantId(25)))
+    );
+    // From a marker that holds no job, round the circle: the last tenant before it, in the walk's
+    // order, is answered (so the relist sees the wrap on its next listing, and a short page is
+    // never full).
+    let round = listing(t.db(), Some(24), 10, 100).await?;
+    assert_eq!(
+        (ready(&round), round.resume.ready),
+        (vec![21, 23, 25], Some(TenantId(23)))
+    );
+    // At the limit: exactly the limit's tenants (what makes a page full), and the last answered.
+    let full = listing(t.db(), Some(22), 2, 100).await?;
+    assert_eq!(
+        (ready(&full), full.resume.ready),
+        (vec![23, 25], Some(TenantId(25)))
+    );
+    Ok(())
+}
