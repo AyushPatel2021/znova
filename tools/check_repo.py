@@ -5436,9 +5436,10 @@ def check_note_dates(files: list[str], cwd: Path, staged: bool, base: str | None
     if not (staged or base):
         return []
     today = today or datetime.date.today()
-    # Fixed prefixes and no external differ: `diff.noprefix` or `diff.mnemonicPrefix` would hide every file.
-    plain = ["-U1", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
-             "--dst-prefix=b/"]
+    # Fixed prefixes and no external differ: `diff.noprefix` or `diff.mnemonicPrefix` would hide every file. A fixed
+    # inter-hunk context too: a user's `diff.interHunkContext` would merge hunks and add their context lines.
+    plain = ["-U1", "--inter-hunk-context=0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
+             "--src-prefix=a/", "--dst-prefix=b/"]
     # Only markdown files can hold a note (`note_doc`), so the diff and the log read nothing else: a branch commit's
     # other files (generated, binary or not UTF-8) are never decoded, and a long branch stays a small read.
     docs = ["--", "*.md"]
@@ -5818,8 +5819,9 @@ def check_status_review(files: list[str], cwd: Path, staged: bool, base: str | N
     del files  # the added lines come from the diff, not from the tree
     if not (staged or base):
         return []
-    plain = ["-U0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
-             "--dst-prefix=b/"]
+    # A fixed inter-hunk context: a user's `diff.interHunkContext` would merge hunks and shift the line numbers.
+    plain = ["-U0", "--inter-hunk-context=0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
+             "--src-prefix=a/", "--dst-prefix=b/"]
     try:
         diff = git("diff", "--cached" if staged else f"{base}...HEAD", *plain, "--", *STATUS_REVIEW_FILES, cwd=cwd)
     except (subprocess.CalledProcessError, UnicodeDecodeError):
@@ -5881,6 +5883,9 @@ def status_review_self_test() -> None:
         found = check_status_review([], root, False, "base")
         assert found == [f"docs/status-detail.md:2: {STATUS_REVIEW_FIX}", f"docs/status.md:5: {STATUS_REVIEW_FIX}"], \
             found
+        git("config", "diff.interHunkContext", "10", cwd=root)
+        assert check_status_review([], root, False, "base") == found, "a user's inter-hunk context changes nothing"
+        git("config", "--unset", "diff.interHunkContext", cwd=root)
         assert check_status_review([], root, False, None) == [], "a full run has no diff to read"
         assert "cannot diff it" in check_status_review([], root, False, "nowhere")[0]
         # Rewritten as merged, the branch passes; the same line staged is refused, unstaged it is not read.
@@ -5891,6 +5896,14 @@ def status_review_self_test() -> None:
         assert check_status_review([], root, True) == []
         git("add", "docs/status.md", cwd=root)
         assert check_status_review([], root, True) == [f"docs/status.md:6: {STATUS_REVIEW_FIX}"]
+        # Two hunks with unchanged lines between: a user's `diff.interHunkContext` would merge them, and the context
+        # lines inside would shift the reported line.
+        subprocess.run([*ident, "commit", "-q", "-m", "c"], cwd=root, check=True, capture_output=True)
+        git("branch", "-f", "base", cwd=root)
+        commit({"docs/status.md": "A\nPR 1 is in review\nb\nthe reviewer is rv1\nPR 3 merged in #3\nin review\n"
+                                  "PR 4 in review\n"})
+        git("config", "diff.interHunkContext", "10", cwd=root)
+        assert check_status_review([], root, False, "base") == [f"docs/status.md:7: {STATUS_REVIEW_FIX}"]
     assert "check_status_review(files, cwd, staged, base)" in inspect.getsource(run), \
         "run() must call check_status_review"
 
