@@ -201,7 +201,7 @@ fn not_relied(w: &mut Writer, p: &NotRelied) -> Result<(), RenderError> {
 
 /// The cast an overlaid column's text reads back with; `None` for a type the overlay cannot hold
 /// (`jsonb` reads its wrapped value instead, see [`overlay_select`]).
-fn cast(ty: &ColumnType) -> Option<&'static str> {
+fn cast(ty: ColumnType) -> Option<&'static str> {
     match ty {
         ColumnType::Text => Some("text"),
         ColumnType::Boolean => Some("boolean"),
@@ -249,7 +249,7 @@ fn shape(q: &OverlaySelect) -> Result<(), RenderError> {
         if matches!(column.as_str(), "id" | "tenant_id") {
             return Err(RenderError::Overlay("a key column overlaid"));
         }
-        if cast(ty).is_none() {
+        if cast(*ty).is_none() {
             return Err(RenderError::Overlay("a type the overlay cannot hold"));
         }
         if !s
@@ -279,7 +279,7 @@ fn shape(q: &OverlaySelect) -> Result<(), RenderError> {
 /// the wrapped value, `("zn$o"."vals" -> $k) -> 0`, so a JSON null value and SQL `NULL` (the
 /// JSON `null` the encoding writes for it, whose element 0 is `NULL`) stay apart
 /// ([`crate::cascade::encode`]).
-fn overlaid(w: &mut Writer, col: &Col, ty: &ColumnType) -> Result<(), RenderError> {
+fn overlaid(w: &mut Writer, col: &Col, ty: ColumnType) -> Result<(), RenderError> {
     let key = Value::Text(col.column.as_str().to_owned());
     w.push("CASE WHEN ");
     w.push(OVERLAY);
@@ -287,7 +287,7 @@ fn overlaid(w: &mut Writer, col: &Col, ty: &ColumnType) -> Result<(), RenderErro
     w.value(&key);
     w.push(" THEN (");
     w.push(OVERLAY);
-    if *ty == ColumnType::Jsonb {
+    if ty == ColumnType::Jsonb {
         w.push(".\"vals\" -> ");
         w.value(&key);
         w.push(") -> 0");
@@ -328,7 +328,7 @@ pub fn overlay_select(q: &OverlaySelect) -> Result<Statement, RenderError> {
             .then(|| o.columns.iter().find(|(name, _)| *name == c.column))
             .flatten();
         match ty {
-            Some((_, ty)) => overlaid(&mut w, c, ty)?,
+            Some((_, ty)) => overlaid(&mut w, c, *ty)?,
             None => w.col(c)?,
         }
     }

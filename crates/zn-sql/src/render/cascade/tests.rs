@@ -56,8 +56,8 @@ fn where_of(filter: Cond) -> (String, Vec<Option<Value>>) {
     (st.sql[head.len()..].to_owned(), st.params)
 }
 
-fn text(s: &str) -> Option<Value> {
-    Some(Value::Text(s.to_owned()))
+fn text(s: &str) -> Value {
+    Value::Text(s.to_owned())
 }
 
 const WORK_PROBE: &str = "EXISTS (SELECT FROM \"zn_cascade_work\" AS \"zn$w\" WHERE \"zn$w\".\"tenant_id\" = $1::int8 AND \"zn$w\".\"model\" = ";
@@ -80,9 +80,9 @@ fn a_jobs_own_hiding_term_probes_the_work_key_for_the_row_and_each_reference_wit
         params,
         [
             Some(Value::Int(7)),
-            text("shop_order"),
+            Some(text("shop_order")),
             Some(Value::Int(41)),
-            text("shop_customer"),
+            Some(text("shop_customer")),
             Some(Value::Int(41)),
         ]
     );
@@ -101,7 +101,7 @@ fn the_hiding_term_of_outside_writes_sits_behind_a_gate_and_joins_the_jobs_state
              \"zn$j\".\"id\" = \"zn$w\".\"job\" AND \"zn$j\".\"state\" {states}))))"
         )
     );
-    assert_eq!(params, [Some(Value::Int(7)), text("shop_order")]);
+    assert_eq!(params, [Some(Value::Int(7)), Some(text("shop_order"))]);
 }
 
 #[test]
@@ -118,7 +118,7 @@ fn the_not_relied_probe_reads_the_value_key_prefix_and_skips_the_writers_own_job
     );
     let (sql, params) = where_of(relied(None));
     assert_eq!(sql, format!("{gate} AND {job}"));
-    assert_eq!(params, [Some(Value::Int(7)), text("shop_order")]);
+    assert_eq!(params, [Some(Value::Int(7)), Some(text("shop_order"))]);
     let (sql, params) = where_of(relied(Some(41)));
     assert_eq!(
         sql,
@@ -128,7 +128,7 @@ fn the_not_relied_probe_reads_the_value_key_prefix_and_skips_the_writers_own_job
         params,
         [
             Some(Value::Int(7)),
-            text("shop_order"),
+            Some(text("shop_order")),
             Some(Value::Int(41))
         ]
     );
@@ -211,7 +211,7 @@ fn a_term_counts_a_node_per_probe_against_the_arm_budget() {
 fn overlay(columns: &[(&str, ColumnType)]) -> Overlay {
     Overlay {
         job: 41,
-        columns: columns.iter().map(|(c, t)| (id(c), t.clone())).collect(),
+        columns: columns.iter().map(|(c, t)| (id(c), *t)).collect(),
     }
 }
 
@@ -257,13 +257,13 @@ fn the_overlay_reads_each_overlaid_column_from_the_jobs_value_else_the_live_colu
         st.params,
         [
             Some(Value::Int(7)),
-            text("total"),
-            text("total"),
-            text("data"),
-            text("data"),
-            text("shop_order"),
+            Some(text("total")),
+            Some(text("total")),
+            Some(text("data")),
+            Some(text("data")),
+            Some(text("shop_order")),
             Some(Value::Int(41)),
-            text("{\"1\",\"2\"}"),
+            Some(text("{\"1\",\"2\"}")),
             Some(Value::Int(100)),
         ]
     );
@@ -381,6 +381,11 @@ fn an_overlay_out_of_shape_is_refused_with_s398() {
         nulls_first: true,
     }];
     assert_eq!(why(&ordered), on);
+}
+
+#[test]
+fn an_overlay_beside_other_columns_and_terms_renders() {
+    let n = || ColumnType::Bigint;
     // A filter on another column, a related table's column of the same name and a term on the id
     // are fine.
     let fine = Cond::And(vec![
