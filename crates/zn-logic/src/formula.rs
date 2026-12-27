@@ -39,6 +39,17 @@ pub enum Fault {
         pointer: String,
         why: &'static str,
     },
+    /// A cut to the currency's decimals evaluated without them (`ZN-S360`): [`eval`] given a formula
+    /// that needs [`eval_money`]; an internal error.
+    NoDecimals,
+    /// The record's currency has no decimals: no currency, or one the caller cannot read
+    /// (`ZN-H411`).
+    NoCurrency,
+    /// The record's currency declares decimals outside 0 to 18 (`ZN-S363`); the text found.
+    Decimals { found: String },
+    /// A sum of children's money mixes currencies (`ZN-H871`): into money a child in another
+    /// currency than the record's, into a decimal children in two currencies; the relation's path.
+    Mixed { path: String },
 }
 
 impl Fault {
@@ -48,6 +59,10 @@ impl Fault {
         match self {
             Self::Overflow(o) => o.code(),
             Self::Malformed { .. } => "ZN-E230",
+            Self::NoDecimals => "ZN-S360",
+            Self::NoCurrency => "ZN-H411",
+            Self::Decimals { .. } => "ZN-S363",
+            Self::Mixed { .. } => "ZN-H871",
         }
     }
 }
@@ -65,6 +80,29 @@ impl fmt::Display for Fault {
             Self::Malformed { pointer, why } => {
                 write!(f, "{}: the formula at {pointer:?} {why}", self.code())
             }
+            Self::NoDecimals => write!(
+                f,
+                "{}: a formula cuts to the currency's decimals, but its evaluator was given none \
+                 (internal)",
+                self.code()
+            ),
+            Self::NoCurrency => write!(
+                f,
+                "{}: this record's currency has no decimals (no currency, or one the caller cannot \
+                 read)",
+                self.code()
+            ),
+            Self::Decimals { found } => write!(
+                f,
+                "{}: a currency's decimals are {found:?}, not a whole number from 0 to \
+                 {MAX_CURRENCY_DECIMALS}",
+                self.code()
+            ),
+            Self::Mixed { path } => write!(
+                f,
+                "{}: the sum of {path:?} adds amounts in more than one currency",
+                self.code()
+            ),
         }
     }
 }
@@ -75,9 +113,13 @@ impl std::error::Error for Fault {}
 ///
 /// # Errors
 /// [`Fault::Overflow`] when an intermediate value leaves `numeric`'s range; [`Fault::Malformed`]
-/// for a formula `zn check` refuses.
+/// for a formula `zn check` refuses; [`Fault::NoDecimals`] for a cut to the currency, which needs
+/// [`eval_money`], refused before any operand is read, so an empty value or an empty sum refuses too.
 pub fn eval(f: &Formula, row: &impl RowSource) -> Result<Option<Dec>, Fault> {
-    node(f, row, "")
+    if f.has_currency_cut() {
+        return Err(Fault::NoDecimals);
+    }
+    node(f, row, "", None)
 }
 
 /// [`eval`], then the check against the target `decimal(precision, scale)` every write makes
@@ -104,7 +146,14 @@ fn malformed(pointer: &str, why: &'static str) -> Fault {
     }
 }
 
-fn node(f: &Formula, row: &impl RowSource, at: &str) -> Result<Option<Dec>, Fault> {
+/// `f`'s value over `row`; `places` is the record's currency decimals when the formula cuts to them
+/// (the owner's, also inside a sum's term).
+fn node(
+    f: &Formula,
+    row: &impl RowSource,
+    at: &str,
+    places: Option<u16>,
+) -> Result<Option<Dec>, Fault> {
     match f {
         Formula::Field(n) => Ok(row.value(&n.field)),
         Formula::Value(v) => v.value.parse::<Dec>().map(Some).map_err(|_| {
@@ -117,24 +166,29 @@ fn node(f: &Formula, row: &impl RowSource, at: &str) -> Result<Option<Dec>, Faul
             let mut total = Dec::zero();
             let mut terms = 0usize;
             for child in row.rows(&s.path) {
-                if let Some(v) = node(&s.of, child, &format!("{at}/of"))? {
+                if let Some(v) = node(&s.of, child, &format!("{at}/of"), places)? {
                     total = if terms == 0 { v } else { total.add(&v)? };
                     terms += 1;
                 }
             }
             Ok(Some(total))
         }
-        Formula::Op(o) => op(o, row, at),
+        Formula::Op(o) => op(o, row, at, places),
     }
 }
 
-fn op(o: &OpNode, row: &impl RowSource, at: &str) -> Result<Option<Dec>, Fault> {
+fn op(
+    o: &OpNode,
+    row: &impl RowSource,
+    at: &str,
+    places: Option<u16>,
+) -> Result<Option<Dec>, Fault> {
     if o.args.len() != o.op.arity() {
         return Err(malformed(at, "has the wrong number of arguments"));
     }
     let mut values = Vec::with_capacity(o.args.len());
     for (i, a) in o.args.iter().enumerate() {
-        match node(a, row, &format!("{at}/args/{i}"))? {
+        match node(a, row, &format!("{at}/args/{i}"), places)? {
             Some(v) => values.push(v),
             None => return Ok(None),
         }
@@ -143,14 +197,8 @@ fn op(o: &OpNode, row: &impl RowSource, at: &str) -> Result<Option<Dec>, Fault> 
     let scale = match o.scale {
         None => None,
         Some(FormulaScale::Digits(s)) => Some(s),
-        // The currency's decimals become an input with the currency vectors (docs/decisions.md 7.20
-        // part 5); until then no module builds such a cut (the SDK refuses it).
-        Some(FormulaScale::Currency) => {
-            return Err(malformed(
-                &format!("{at}/scale"),
-                "cuts to the currency's decimals, which this evaluator does not read yet",
-            ));
-        }
+        // The record's currency decimals, read once before any operand ([`eval_money`]).
+        Some(FormulaScale::Currency) => Some(places.ok_or(Fault::NoDecimals)?),
     };
     let (a, b) = match values.as_slice() {
         [a] => (a, None),
@@ -196,6 +244,7 @@ pub enum Relation<'a> {
 /// formula is not a `sum` over one `children` relation (optionally rounded to a scale every term
 /// already fits, as `round(sum(lines.amount), 2)`), the relation is a `ref_many`, the term holds a
 /// `sum` itself (a grandchild's write changes a child's term: the owners are recomputed in full),
+/// the term cuts to the currency (its decimals are the owner's, which the child row does not hold),
 /// or a term has more decimals than that scale.
 ///
 /// # Errors
@@ -219,7 +268,7 @@ pub fn delta<R: RowSource>(
         },
         _ => return Ok(None),
     };
-    if holds_sum(term) {
+    if holds_sum(term) || term.has_currency_cut() {
         return Ok(None);
     }
     let mut out: Vec<(i64, Dec)> = Vec::new();
@@ -234,7 +283,7 @@ pub fn delta<R: RowSource>(
             .to_string()
             .parse()
             .map_err(|_| malformed("", "names an owner that is not a record id"))?;
-        let Some(mut value) = node(term, row, "/of")? else {
+        let Some(mut value) = node(term, row, "/of", None)? else {
             continue;
         };
         if let Some(scale) = cut {
@@ -262,6 +311,135 @@ fn holds_sum(f: &Formula) -> bool {
         Formula::Field(_) | Formula::Value(_) => false,
         Formula::Sum(_) => true,
         Formula::Op(o) => o.args.iter().any(holds_sum),
+    }
+}
+
+// ── Money (docs/decisions.md 7.20 part 5) ──
+
+/// The most decimals a currency declares (docs/decisions.md 7.20 part 2): a cut to the currency at
+/// more is refused (`ZN-S363`).
+pub const MAX_CURRENCY_DECIMALS: u16 = 18;
+
+/// What a formula over money reads besides its operands: the path of the target currency's decimals,
+/// which every cut to the currency reads (once per record, before any operand), and, for the
+/// run-time mix check of a sum of children's money, the target's currency reference, each relation's
+/// currency reference on its rows, the money fields those rows hold and what the formula writes
+/// into. The JavaScript evaluator takes the same context (`FormulaMoney` in the SDK's records.ts).
+#[derive(Debug, Clone, Copy)]
+pub struct Money<'a> {
+    /// The path of the target currency's decimals (`currency.decimals`).
+    pub decimals: &'a str,
+    /// The target's currency reference (`currency`); `None` checks no sum.
+    pub currency: Option<&'a str>,
+    /// Each relation's currency reference on its rows (`("lines", "currency")`); a sum over a
+    /// relation not listed is not checked.
+    pub terms: &'a [(&'a str, &'a str)],
+    /// The money fields a sum's term may read, relative to the record (`lines.charge`): a sum whose
+    /// term reads one is checked, a sum of a decimal term never is.
+    pub money: &'a [&'a str],
+    /// What the formula writes into.
+    pub into: MoneyTarget,
+}
+
+/// The kind of field a formula over money writes into: into money every term of a checked sum is in
+/// the record's currency, into a decimal the terms share one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoneyTarget {
+    Money,
+    Decimal,
+}
+
+/// [`eval`] with the money context: when the formula cuts to the currency, the record's decimals are
+/// read and checked first, before any operand (so a refusal never depends on an empty operand);
+/// then every sum whose term reads a child's money is checked for currencies that mix (every child
+/// counts, also one whose term is empty, and an empty currency never mixes); then the formula is
+/// evaluated, every cut to the currency at the record's decimals, also inside a sum's term.
+///
+/// # Errors
+/// As [`eval`]; [`Fault::NoCurrency`] when the decimals are empty, [`Fault::Decimals`] when they are
+/// not a whole number from 0 to [`MAX_CURRENCY_DECIMALS`], [`Fault::Mixed`] for a sum that mixes
+/// currencies.
+pub fn eval_money(
+    f: &Formula,
+    row: &impl RowSource,
+    money: &Money<'_>,
+) -> Result<Option<Dec>, Fault> {
+    let places = if f.has_currency_cut() {
+        Some(decimals(row.value(money.decimals))?)
+    } else {
+        None
+    };
+    mixes(f, row, money)?;
+    node(f, row, "", places)
+}
+
+/// The record's currency decimals, checked.
+fn decimals(value: Option<Dec>) -> Result<u16, Fault> {
+    let value = value.ok_or(Fault::NoCurrency)?;
+    let text = value.to_string();
+    text.parse::<u16>()
+        .ok()
+        .filter(|d| *d <= MAX_CURRENCY_DECIMALS)
+        .ok_or(Fault::Decimals { found: text })
+}
+
+/// [`Fault::Mixed`] for the first sum of `f` whose term reads a child's money and whose children
+/// mix currencies; a sum inside a sum's term is not looked at (`zn check` refuses money read there,
+/// `ZN-E472`).
+fn mixes(f: &Formula, row: &impl RowSource, money: &Money<'_>) -> Result<(), Fault> {
+    match f {
+        Formula::Field(_) | Formula::Value(_) => Ok(()),
+        Formula::Op(o) => o.args.iter().try_for_each(|a| mixes(a, row, money)),
+        Formula::Sum(s) => {
+            let (Some(owner), Some((_, currency))) = (
+                money.currency,
+                money.terms.iter().find(|(path, _)| *path == s.path),
+            ) else {
+                return Ok(());
+            };
+            if !reads_money(&s.of, &s.path, money.money) {
+                return Ok(());
+            }
+            let children = row.rows(&s.path).iter().filter_map(|c| c.value(currency));
+            let mixed = match money.into {
+                MoneyTarget::Money => row.value(owner).is_some_and(|mine| {
+                    children
+                        .into_iter()
+                        .any(|c| c.compare(&mine) != std::cmp::Ordering::Equal)
+                }),
+                MoneyTarget::Decimal => {
+                    let mut first: Option<Dec> = None;
+                    let mut two = false;
+                    for c in children {
+                        match &first {
+                            None => first = Some(c),
+                            Some(one) => two |= c.compare(one) != std::cmp::Ordering::Equal,
+                        }
+                    }
+                    two
+                }
+            };
+            if mixed {
+                return Err(Fault::Mixed {
+                    path: s.path.clone(),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Whether `f`, a term over the rows at `prefix`, reads one of the `money` fields.
+fn reads_money(f: &Formula, prefix: &str, money: &[&str]) -> bool {
+    match f {
+        Formula::Field(n) => money.iter().any(|m| {
+            m.strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(|field| field == n.field)
+        }),
+        Formula::Value(_) => false,
+        Formula::Sum(s) => reads_money(&s.of, &format!("{prefix}.{}", s.path), money),
+        Formula::Op(o) => o.args.iter().any(|a| reads_money(a, prefix, money)),
     }
 }
 
