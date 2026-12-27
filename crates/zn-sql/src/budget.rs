@@ -25,3 +25,17 @@ pub(crate) fn check(q: &Read, max: u64) -> Result<(), DbError> {
 
 #[cfg(test)]
 mod tests;
+
+/// Refuses the grouped read `q` when its answer could hold more than `max` values
+/// ([`crate::query::GroupedRead::cells`]), like [`check`].
+///
+/// # Errors
+/// `ZN-S332` ([`DbError::AnswerCells`]) with the count asked for and the bound.
+pub(crate) fn check_grouped(q: &crate::query::GroupedRead, max: u64) -> Result<(), DbError> {
+    let asked = q.cells();
+    if asked > max {
+        Err(DbError::AnswerCells { asked, max })
+    } else {
+        Ok(())
+    }
+}

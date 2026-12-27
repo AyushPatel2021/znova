@@ -98,7 +98,7 @@ use crate::error::DbError;
 use crate::meter;
 use crate::param::texts;
 use crate::query::{
-    Aggregate, MAX_ANSWER_CELLS, Read, Select, Statement, TenantId, Value, Whole as _,
+    Aggregate, GroupedRead, MAX_ANSWER_CELLS, Read, Select, Statement, TenantId, Value, Whole as _,
 };
 use crate::render;
 use crate::tls::{self, Tls};
@@ -1680,6 +1680,82 @@ impl Db {
     #[must_use]
     pub fn aggregates(&self) -> Option<AggregateStats> {
         self.inner.aggregates.as_ref().map(Aggregates::stats)
+    }
+}
+
+// ── The grouped records read (docs/decisions.md 4.2 part 3, #602) ──
+
+pub use read::{GroupRow, GroupedRows};
+
+impl Db {
+    /// A page of groups with their counts, measures and first records ([`GroupedRead`]) in one
+    /// statement and one snapshot, on the range lane under the tenant's share (an aggregate: it
+    /// takes a slot of the aggregate share first, [`crate::query::Whole`]). The groups arrive one at
+    /// a time within the answer budget: the page ends early ([`GroupedRows::cut`]) at a group the
+    /// byte budget or answer memory has no room for, the first group always kept (with the records
+    /// that fit), and the answer holds its memory until it is dropped.
+    ///
+    /// # Errors
+    /// `ZN-S332` above the cell bound, `ZN-S337` when no aggregate slot comes and `ZN-S335` when no
+    /// answer memory comes, all with nothing sent; render errors; the statement's own errors.
+    pub async fn grouped(&self, q: &GroupedRead) -> Result<GroupedRows, DbError> {
+        crate::budget::check_grouped(q, self.inner.answer_cells)?;
+        let st = render::scoped_grouped_read(q)?;
+        self.grouped_sent(q, &mut Pick::one(&st)).await
+    }
+
+    /// [`Db::grouped`] of `trusted` when it goes out on a leased scanner before `trust.until`, else
+    /// of `closed`, as [`Db::read_trusting`] picks: the two differ only in which key columns may
+    /// hold nulls (the record branches and the page's keyset), so the groups are decoded as `closed`
+    /// reads them. One statement, two only when the trusted one's guard refuses it.
+    ///
+    /// # Errors
+    /// As [`Db::grouped`].
+    pub async fn grouped_trusting(
+        &self,
+        trusted: &GroupedRead,
+        closed: &GroupedRead,
+        trust: Trust<'_>,
+    ) -> Result<(GroupedRows, Sent), DbError> {
+        crate::budget::check_grouped(closed, self.inner.answer_cells)?;
+        let first = render::guarded_grouped_read(trusted, trust.until_db)?;
+        let other = render::scoped_grouped_read(closed)?;
+        let mut pick = Pick {
+            first: &first,
+            then: Some((trust.until, &other)),
+            first_sent: false,
+        };
+        match self.grouped_sent(closed, &mut pick).await {
+            Ok(rows) if pick.first_sent => Ok((rows, Sent::Trusted)),
+            Ok(rows) => Ok((rows, Sent::Closed)),
+            Err(e) if pick.first_sent && e.sqlstate() == Some(crate::control::GUARD_STATE) => {
+                let rows = self.grouped_sent(closed, &mut Pick::one(&other)).await?;
+                Ok((rows, Sent::Refused))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Db::grouped`] of an already rendered statement, picked by `pick` when it is sent.
+    async fn grouped_sent(
+        &self,
+        q: &GroupedRead,
+        pick: &mut Pick<'_>,
+    ) -> Result<GroupedRows, DbError> {
+        let tenant = q.groups.tenant;
+        let shape = Shape::Range(tenant);
+        let _slot = self.admit(tenant, q.whole()).await?;
+        let answers = &self.inner.answers;
+        let held = answers.memory.first(tenant).await?;
+        let mut sink = Sink::new(
+            read::Grouped::new(q, answers.bytes),
+            Some(held),
+            self.grow_wait(shape),
+            answers.memory.tenant_bytes(),
+        );
+        let cut = self.stream_read(pick, shape, &mut sink).await?;
+        let (grouped, memory) = sink.finish();
+        Ok(grouped.finish(cut, memory))
     }
 }
 

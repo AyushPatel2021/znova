@@ -137,7 +137,7 @@ fn count(w: &mut Writer, q: &Read, cap: u32, scoped: bool, reuse: bool) -> Resul
 }
 
 /// Writes `"c<n>"` and advances the output position.
-fn out(w: &mut Writer, n: &mut usize) {
+pub(super) fn out(w: &mut Writer, n: &mut usize) {
     w.push(" AS \"c");
     w.push(&n.to_string());
     w.push("\"");
@@ -145,7 +145,7 @@ fn out(w: &mut Writer, n: &mut usize) {
 }
 
 /// `, <id> AS "c<n>"[, <display> AS "c<n+1>"]` for each join.
-fn ref_columns(w: &mut Writer, refs: &[RefJoin], n: &mut usize) {
+pub(super) fn ref_columns(w: &mut Writer, refs: &[RefJoin], n: &mut usize) {
     for r in refs {
         w.push(", ");
         w.ident(&r.from.alias);
@@ -264,7 +264,7 @@ fn page(w: &mut Writer, q: &Read, scoped: bool, chain: Option<&[Cond]>) -> Resul
 
 /// `[LEFT] JOIN <table> AS <alias> ON <tenant> AND <alias>.id = <column> AND <alias>.tenant_id =
 /// <parent>.tenant_id AND <filter>`. The alias stays in scope for the select list.
-fn ref_join(w: &mut Writer, r: &RefJoin) -> Result<(), RenderError> {
+pub(super) fn ref_join(w: &mut Writer, r: &RefJoin) -> Result<(), RenderError> {
     w.enter(&r.from.alias)?;
     w.push(if r.inner { " JOIN " } else { " LEFT JOIN " });
     w.ident(&r.from.table);
@@ -284,7 +284,7 @@ fn ref_join(w: &mut Writer, r: &RefJoin) -> Result<(), RenderError> {
     and_filter(w, &r.filter)
 }
 
-fn direction(w: &mut Writer, o: &OrderBy) {
+pub(super) fn direction(w: &mut Writer, o: &OrderBy) {
     w.push(match o.dir {
         Dir::Asc => " ASC",
         Dir::Desc => " DESC",
@@ -666,7 +666,7 @@ pub fn guarded_read(q: &Read, until: &str) -> Result<Statement, RenderError> {
 /// `LEFT JOIN "zn_file" AS <file> ON <tenant> AND <file>.id = <column> AND <file>.tenant_id =
 /// <parent>.tenant_id LEFT JOIN "zn_blob" AS <blob> ON <tenant> AND <blob>.id = <file>.blob_id AND
 /// <blob>.tenant_id = <file>.tenant_id`. Both aliases stay in scope for the select list.
-fn file_join(w: &mut Writer, f: &FileJoin) -> Result<(), RenderError> {
+pub(super) fn file_join(w: &mut Writer, f: &FileJoin) -> Result<(), RenderError> {
     w.enter(&f.file)?;
     w.push(" LEFT JOIN \"");
     w.push(crate::files::FILE_TABLE);
@@ -704,7 +704,7 @@ fn file_join(w: &mut Writer, f: &FileJoin) -> Result<(), RenderError> {
 
 /// `, <file>.id, <file>.name, <file>.type, <blob>.size, <blob>.state` (each `AS "c<n>"`) for each
 /// file join: [`FILE_WIDTH`] values.
-fn file_columns(w: &mut Writer, files: &[FileJoin], n: &mut usize) {
+pub(super) fn file_columns(w: &mut Writer, files: &[FileJoin], n: &mut usize) {
     for f in files {
         for (alias, column) in [
             (&f.file, "id"),

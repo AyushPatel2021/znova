@@ -67,6 +67,9 @@ mod callers;
 #[doc(hidden)]
 pub use callers::judge;
 
+// Appended: each group with its first records (docs/decisions.md 4.2 part 3, #602).
+mod grouped;
+
 use axum::Router;
 use axum::routing::{any, get, post};
 use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};
@@ -103,6 +106,8 @@ pub use page::{
 
 pub use key::{Idempotency, KeyMeter, KeyStat};
 pub use ops::{RunMeter, RunStat};
+// Appended: the grouped read's fit to the answer's cells, public for its bench (#602).
+pub use page::fit_grouped;
 
 /// The record routes, to nest under `/api/v1`.
 pub fn routes() -> Router<AppState> {

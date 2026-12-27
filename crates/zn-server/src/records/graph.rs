@@ -31,10 +31,10 @@ use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};
 use zn_engine::manifest::FieldKind;
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
-use zn_sql::db::{Deferred, FileMeta, Joined, NestedRows, ReadRows};
+use zn_sql::db::{Deferred, FileMeta, GroupedRows, Joined, NestedRows, ReadRows};
 use zn_sql::query::{
-    Col, Cond, Dir, FileJoin, Names, Nested, NestedNames, OrderBy, Read, RefJoin, Select, TableRef,
-    Value,
+    Col, Cond, Dir, FileJoin, GroupRecords, Names, Nested, NestedNames, OrderBy, Read, RefJoin,
+    Select, TableRef, Value,
 };
 use zn_sql::{Ident, keyset};
 
@@ -878,4 +878,203 @@ fn file(out: &mut Out, meta: Option<&FileMeta>) {
     out.key(&mut first, "type");
     out.string(&f.media_type);
     out.raw("}");
+}
+
+// ── The grouped records read (docs/decisions.md 4.2 part 3, #602) ──
+
+/// The joins of a group page's `ref` keys: per `(column, target)`, the record the group's key names
+/// under the target's read scope (an unreadable one comes back as no id), aliased `k1`, `k2`, ...
+/// (names neither the compiler nor [`plan`] gives), with the target model's id for the `refs` side
+/// table. All the scopes come from `compiler`.
+///
+/// # Errors
+/// Compile errors of a target's scope; internal errors for a broken registry.
+pub fn key_refs<'a>(
+    reg: &'a Registry,
+    caller: &Caller,
+    compiler: &mut Compiler<'a>,
+    keys: &[(Col, ModelRef)],
+) -> Result<Vec<(RefJoin, &'a str)>, ApiError> {
+    let mut b = Builder {
+        reg,
+        caller,
+        compiler,
+        scopes: HashMap::new(),
+        next: 0,
+        cap: 0,
+    };
+    keys.iter()
+        .map(|(column, target)| {
+            let m = model(reg, *target)?;
+            let alias = b.alias("k")?;
+            let display = m
+                .display
+                .as_deref()
+                .and_then(|d| m.field(d))
+                .filter(|f| !f.secret)
+                .and_then(Field::column)
+                .cloned();
+            let filter = b.rows_at(*target, &alias)?;
+            Ok((
+                RefJoin {
+                    column: column.clone(),
+                    from: TableRef {
+                        table: m.table.clone(),
+                        alias,
+                    },
+                    filter,
+                    display,
+                    inner: false,
+                },
+                m.id.as_str(),
+            ))
+        })
+        .collect()
+}
+
+impl<'a> Plan<'a> {
+    /// The records of each group of a grouped read, from this plan of a search of the same model
+    /// (its columns, joins, files and order, the joins under their targets' scopes) moved from the
+    /// root alias to `alias`: `keys` the group terms' columns at the root alias with whether each
+    /// may hold nulls, `filter` the rows the groups count (the caller's scope and filter, without
+    /// the group page's keyset) at the root alias, `cap` records a group.
+    ///
+    /// # Errors
+    /// Internal, for a plan with related lists (a grouped read refuses them first).
+    pub fn group_records(
+        &self,
+        alias: &Ident,
+        keys: &[(Col, bool)],
+        filter: &Cond,
+        cap: u32,
+    ) -> Result<GroupRecords, ApiError> {
+        if !self.read.nested.is_empty() {
+            return Err(ApiError::internal("a grouped read lists no related rows"));
+        }
+        let root = root_alias()?;
+        let moved = |c: &Col| {
+            if c.alias == root {
+                at(alias, &c.column)
+            } else {
+                c.clone()
+            }
+        };
+        Ok(GroupRecords {
+            from: TableRef {
+                table: self.read.root.from.table.clone(),
+                alias: alias.clone(),
+            },
+            columns: self.read.root.columns.iter().map(moved).collect(),
+            keys: keys.iter().map(|(c, n)| (moved(c), *n)).collect(),
+            filter: filter.rebase(&root, alias),
+            refs: self
+                .read
+                .refs
+                .iter()
+                .map(|r| RefJoin {
+                    column: moved(&r.column),
+                    ..r.clone()
+                })
+                .collect(),
+            files: self
+                .read
+                .files
+                .iter()
+                .map(|f| FileJoin {
+                    column: moved(&f.column),
+                    ..f.clone()
+                })
+                .collect(),
+            order: rebase_order(self.read.root.order.clone(), &root, alias),
+            cap,
+            names: self.read.names.root.clone(),
+        })
+    }
+
+    /// The answer of a grouped read as JSON bytes, in one pass over the groups:
+    /// `{"groups": [{"count", "key", "next", "records", "values"}], "next", "refs"}`. Each group's
+    /// `count` is its first value, `values` the rest (its measures, as asked); `key` its keys as
+    /// stored (a `ref` key's raw id); `records` as a search writes them; `next` the search cursor
+    /// after its last record when its records were cut (from the start when none was kept), else
+    /// `null`. The page's `next` is the cursor after the last group's keys (`page`) when `paged`
+    /// says the page may continue (`Some(limit)` with a grouping) and the page came back full or
+    /// ended early. `refs` names every record a record's `ref` or a `ref` key names, the key joins'
+    /// targets in `key_targets`. The body keeps the groups' answer memory.
+    ///
+    /// # Errors
+    /// Internal, for a row without its sort keys (never sent: the read selects them).
+    pub fn write_group(
+        &self,
+        found: GroupedRows,
+        key_targets: &[&'a str],
+        page: &Keys,
+        paged: Option<u32>,
+    ) -> Result<Body, ApiError> {
+        let next = match (paged, found.groups.last()) {
+            (Some(n), Some(g))
+                if found.cut || (n > 0 && usize::try_from(n).ok() == Some(found.groups.len())) =>
+            {
+                Some(page.after(&g.keys)?)
+            }
+            _ => None,
+        };
+        let mut out = Out::for_size(found.bytes);
+        let mut refs = Refs::new();
+        out.raw("{\"groups\":[");
+        let mut groups = First::new();
+        for g in &found.groups {
+            out.next(&mut groups);
+            out.raw("{\"count\":");
+            out.value(g.values.first().and_then(Option::as_ref));
+            out.raw(",\"key\":[");
+            let mut first = First::new();
+            for v in &g.keys {
+                out.next(&mut first);
+                out.value(v.as_ref());
+            }
+            out.raw("],\"next\":");
+            if g.records.more {
+                out.string(&continuing(&self.keys, &g.records)?);
+            } else {
+                out.raw("null");
+            }
+            out.raw(",\"records\":[");
+            let mut records = First::new();
+            for row in &g.records.rows {
+                out.next(&mut records);
+                let parts = Parts {
+                    columns: &row.columns,
+                    joined: &row.refs,
+                    files: &row.files,
+                    deferred: &row.deferred,
+                    nested: &[],
+                };
+                self.record(&mut out, &mut refs, &self.layout, &self.refs, &parts);
+            }
+            out.raw("],\"values\":[");
+            let mut first = First::new();
+            for v in g.values.iter().skip(1) {
+                out.next(&mut first);
+                out.value(v.as_ref());
+            }
+            out.raw("]}");
+            for (j, t) in g.key_refs.iter().zip(key_targets) {
+                if let Some(id) = j.id {
+                    refs.entry(*t)
+                        .or_default()
+                        .insert(id_key(id), j.display.as_ref());
+                }
+            }
+        }
+        out.raw("],\"next\":");
+        match &next {
+            Some(cursor) => out.string(cursor),
+            None => out.raw("null"),
+        }
+        out.raw(",\"refs\":");
+        Self::refs(&mut out, &refs);
+        out.raw("}");
+        drop(refs);
+        Ok(out.body(found.bytes, found.memory))
+    }
 }

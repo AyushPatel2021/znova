@@ -182,3 +182,96 @@ fn a_views_default_grouping_holds_what_the_group_route_takes() {
     // route at its default `ZN_GROUP_TERMS`.
     assert_eq!(zn_engine::manifest::MAX_GROUP_DEFAULT_TERMS, GROUP_TERMS);
 }
+
+// ── The grouped records read (docs/decisions.md 4.2 part 3, #602) ──
+
+/// A grouped read of `groups` groups by one key with a count, each listing `cap` records of
+/// `columns` columns: a group is 1 + 1 + 1 + (cap + 1) x columns values.
+fn grouped_read(groups: u32, cap: u32, columns: usize) -> GroupedRead {
+    use zn_sql::query::{Agg, Aggregate, GroupRecords};
+    GroupedRead {
+        groups: Aggregate {
+            tenant: TenantId(1),
+            from: table("t0"),
+            group_by: vec![col("t0", "k")],
+            measures: vec![(Agg::Count, None)],
+            filter: Cond::True,
+            limit: Some(groups),
+        },
+        key_refs: vec![],
+        records: GroupRecords {
+            from: table("g1"),
+            columns: (0..columns).map(|i| col("g1", &format!("c{i}"))).collect(),
+            keys: vec![(col("g1", "k"), false)],
+            filter: Cond::True,
+            refs: vec![],
+            files: vec![],
+            order: vec![],
+            cap,
+            names: vec![],
+        },
+    }
+}
+
+fn group_shape(q: &GroupedRead) -> (Option<u32>, u32) {
+    (q.groups.limit, q.records.cap)
+}
+
+#[test]
+fn a_grouped_read_at_the_bound_is_left_alone() {
+    // 20 groups of 3 + 21 x 10 = 213 values: 4,260.
+    let mut q = grouped_read(20, 20, 10);
+    assert_eq!(q.cells(), 4_260);
+    let before = q.clone();
+    assert!(fit_grouped(&mut q, 4_260).is_ok());
+    assert_eq!(q, before);
+}
+
+#[test]
+fn a_grouped_read_cuts_every_groups_records_alike_first() {
+    // One value below: every group lists 19 records (each so cut says so with its next).
+    let mut q = grouped_read(20, 20, 10);
+    assert!(fit_grouped(&mut q, 4_259).is_ok());
+    assert_eq!(group_shape(&q), (Some(20), 19));
+    assert_eq!(q.cells(), 20 * (3 + 20 * 10));
+    // Down to one record a group at the whole page: 20 x 23 = 460.
+    let mut q = grouped_read(20, 20, 10);
+    assert!(fit_grouped(&mut q, 460).is_ok());
+    assert_eq!(group_shape(&q), (Some(20), 1));
+}
+
+#[test]
+fn a_grouped_read_then_cuts_the_groups() {
+    // Below one record each for the page: one record a group, as many groups as fit (the page then
+    // carries next).
+    let mut q = grouped_read(20, 20, 10);
+    assert!(fit_grouped(&mut q, 459).is_ok());
+    assert_eq!(group_shape(&q), (Some(19), 1));
+    let mut q = grouped_read(20, 20, 10);
+    assert!(fit_grouped(&mut q, 23).is_ok());
+    assert_eq!(group_shape(&q), (Some(1), 1));
+    // Without a grouping the page is one group, whatever its limit.
+    let mut whole = grouped_read(80, 20, 10);
+    whole.groups.group_by.clear();
+    whole.records.keys.clear();
+    assert_eq!(whole.cells(), 2 + 21 * 10);
+    assert!(fit_grouped(&mut whole, 2 + 2 * 10).is_ok());
+    assert_eq!(whole.records.cap, 1);
+}
+
+#[test]
+fn one_group_with_one_record_too_wide_is_refused() {
+    let mut q = grouped_read(20, 20, 10);
+    let e = fit_grouped(&mut q, 22).err();
+    assert_eq!(
+        e.as_ref().map(|e| (e.status, e.code)),
+        Some((StatusCode::UNPROCESSABLE_ENTITY, "ZN-H450"))
+    );
+    // Its limits name the one group with one record it priced.
+    let limits = e.and_then(|e| e.extra).map(|x| x.1.clone());
+    assert_eq!(limits, Some(serde_json::json!({"cells": 22, "asked": 23})));
+    // An empty page fits whatever its width.
+    let mut empty = grouped_read(0, 20, 300_000);
+    assert!(fit_grouped(&mut empty, 1).is_ok());
+    assert_eq!(group_shape(&empty), (Some(0), 20));
+}

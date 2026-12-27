@@ -203,3 +203,66 @@ test("the bundle's formula evaluator gives every formula result, overflow refuse
     assert.equal(got === null || fits(got, c.field) ? got : "overflow", c.expect, where(c));
   }
 });
+
+// ── Money (docs/decisions.md 7.20 part 5) ──
+
+interface MoneyCase {
+  readonly formula: unknown;
+  readonly inputs: Readonly<Record<string, Kind>>;
+  readonly money: unknown;
+  readonly field: Kind;
+  readonly row: Readonly<Record<string, Text>>;
+  readonly related: Readonly<Record<string, Text>>;
+  readonly children: Readonly<Record<string, readonly Related[]>>;
+  readonly expect: Text;
+}
+
+interface FitCase {
+  readonly value: string;
+  readonly decimals: number;
+  readonly expect: string;
+}
+
+interface RecutCase extends FitCase {
+  readonly mode: Rounding | null;
+}
+
+const money = vectors as unknown as { readonly currency: readonly MoneyCase[]; readonly fit: readonly FitCase[]; readonly recut: readonly RecutCase[] };
+const MONEY = { decimals: "currency.decimals", currency: "currency", terms: { lines: "currency" } };
+const REFUSALS = ["mixed", "decimals", "no_currency"];
+const digits = (t: string): number => t.split(".")[1]?.length ?? 0;
+
+test("the money groups have the shape their consumers read", () => {
+  assert.ok(money.currency.length >= 450 && money.fit.length >= 80 && money.recut.length >= 240, `${money.currency.length} currency, ${money.fit.length} fit, ${money.recut.length} recut`);
+  for (const c of money.currency) {
+    assert.equal(Object.keys(c).sort().join(","), "children,expect,field,formula,inputs,money,related,row", where(c));
+    assert.deepEqual(c.money, MONEY, where(c));
+    assert.equal(c.inputs["currency"]?.kind, "ref", where(c));
+    assert.equal(c.inputs["currency.decimals"]?.kind, "int", where(c));
+    assert.ok(c.field.kind === "money" || (c.field.kind === "decimal" && c.field.scale !== undefined), where(c));
+    assert.ok(c.expect === null || REFUSALS.includes(c.expect) || isText(c.expect), where(c));
+    const d = Number(c.related["currency.decimals"]);
+    if (c.expect !== null && isText(c.expect)) {
+      assert.ok(d >= 0 && d <= 18, where(c));
+      assert.ok(digits(c.expect) <= (c.field.kind === "money" ? d : (c.field.scale ?? 0)), where(c));
+    }
+  }
+  for (const d of [0, 1, 2, 3, 4, 6, 18]) {
+    assert.ok(money.currency.some((c) => c.related["currency.decimals"] === String(d) && c.expect !== null && isText(c.expect) && digits(c.expect) === d), `a value cut to ${d}`);
+  }
+  for (const expect of [null, ...REFUSALS]) assert.ok(money.currency.some((c) => c.expect === expect), `a ${expect} case`);
+  assert.ok(money.currency.some((c) => c.field.kind === "decimal"), "a decimal target");
+  for (const c of money.fit) {
+    assert.equal(Object.keys(c).sort().join(","), "decimals,expect,value", where(c));
+    assert.ok(isText(c.value) && c.decimals >= 0 && c.decimals <= 18, where(c));
+    assert.ok(c.expect === "refused" || (isText(c.expect) && digits(c.expect) === c.decimals), where(c));
+  }
+  assert.ok(money.fit.some((c) => c.expect === "refused") && money.fit.some((c) => digits(c.value) < c.decimals), "a refusal and a padding");
+  for (const c of money.recut) {
+    assert.equal(Object.keys(c).sort().join(","), "decimals,expect,mode,value", where(c));
+    assert.ok(isText(c.value) && (c.mode === null || ROUNDINGS.includes(c.mode)), where(c));
+    if (digits(c.value) <= c.decimals) assert.equal(c.expect, c.value, where(c));
+    else assert.ok((c.expect === "refused" && c.mode === null) || (isText(c.expect) && digits(c.expect) === c.decimals), where(c));
+  }
+  assert.ok(money.recut.some((c) => c.expect === "refused") && money.recut.some((c) => digits(c.value) <= c.decimals), "a refusal and an unchanged value");
+});

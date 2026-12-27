@@ -1499,3 +1499,8 @@ mod tests {
         assert_eq!(nested_cells(&page), 1 + 2 + 5);
     }
 }
+
+// ── The grouped records read (docs/decisions.md 4.2 part 3, #602) ──
+mod grouped;
+pub(crate) use grouped::Grouped;
+pub use grouped::{GroupRow, GroupedRows};
