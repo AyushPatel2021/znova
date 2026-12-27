@@ -1349,6 +1349,7 @@ fn contract_check<'a>(
         run: holds.run(),
         wait: gate.cascade_wait,
         new_target,
+        asked: gate.contract,
     }
 }
 

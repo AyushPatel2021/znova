@@ -36,7 +36,7 @@
 //!
 //! A new logic constraint does not check existing rows; it holds from the next write of each.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 #[cfg(feature = "test-clock")]
@@ -279,6 +279,11 @@ pub(crate) struct Job<'a> {
     pub page_statement: Duration,
     /// What times a page's hold against `page_budget`.
     pub clock: &'a Clock,
+    /// Whether a page's write refuses a computed reference it newly points at a record a delete job
+    /// is deleting, passing the tenant over ([`InstallError::Frozen`]): on for every tenant but a
+    /// held one, whose jobs cannot move until its data does (docs/decisions.md 2.2 "Deletes too
+    /// big for one request").
+    pub frozen_refs: bool,
 }
 
 /// What the recompute pages of one tenant's run did (rule 20), for picking `ZN_INSTALL_PAGE_ROWS`
@@ -367,6 +372,10 @@ pub(crate) async fn run(job: &Job<'_>, due: Due, paging: &mut Paging) -> Result<
         columns: &columns,
         tree: &tree,
         step: &step,
+        refs: job.frozen_refs
+            && fields
+                .iter()
+                .any(|f| matches!(f.kind, zn_engine::manifest::FieldKind::Ref { .. })),
     };
     let mut written = 0;
     let retry = page_retry(job.retry, job.page_lock);
@@ -518,6 +527,9 @@ struct Pass<'a> {
     tree: &'a load::Tree,
     /// The step key of the cursor.
     step: &'a str,
+    /// Whether the page's writes check the references they newly set ([`Job::frozen_refs`] and a
+    /// reference among the group's fields).
+    refs: bool,
 }
 
 /// One committed page: its last id, the rows it changed, how long it took and how long its compute
@@ -594,28 +606,20 @@ async fn one_page(
         }
     };
     let compute_took = computing.elapsed();
-    let mut to_write = changed(model, p.fields, p.specs, &result, &page)?;
+    let to_write = changed(model, p.fields, p.specs, &result, &page)?;
     let written = to_write.len() as u64;
-    // One statement, or more when the page's values pass the protocol's bind parameters.
-    let most = write_rows(p.columns.len());
-    let per = job.write_rows.map_or(most, |n| n.get().min(most));
-    while !to_write.is_empty() {
-        let rest = to_write.split_off(to_write.len().min(per));
-        tx.update(&Update {
-            tenant: job.tenant,
-            from: TableRef {
-                table: model.table.clone(),
-                alias: ident("r")?,
-            },
-            columns: p.columns.to_vec(),
-            computed: Vec::new(),
-            rows: to_write,
-            filter: Cond::True,
-            old: Vec::new(),
-        })
-        .await
-        .map_err(refused(model, &page))?;
-        to_write = rest;
+    if let Some(checked) = write_changed(job, p, &tx, &page, to_write).await? {
+        // The page's read locked its rows, so none went meanwhile: a row the write left out points
+        // at a record being deleted, and no read is needed to tell. The page rolls back and the
+        // tenant is passed over.
+        tx.rollback()
+            .await
+            .map_err(InstallError::db("ending a page that met a delete job"))?;
+        return Err(InstallError::Frozen {
+            model: model.id.clone(),
+            target: checked.first().map_or_default(|c| c.target.clone()),
+            checked,
+        });
     }
     record::advance(&tx, &p.group.module, p.step, last).await?;
     tx.commit().await.map_err(InstallError::db(format!(
@@ -663,11 +667,14 @@ fn past_limit(e: InstallError, model: &Model, page: &Page, rows: NonZeroU32) -> 
 }
 
 /// Rows one page write sends in one statement: each row binds its id and one value per output
-/// column, and the statement binds the tenant, within the protocol's `zn_sql::render::MAX_PARAMS`.
-/// A page of [`crate::PageRows::DEFAULT`] rows is one statement up to 31 output columns, a page of
-/// [`crate::PageRows::MAX`] up to 5.
-fn write_rows(columns: usize) -> usize {
-    ((zn_sql::render::MAX_PARAMS - 1) / columns.saturating_add(1)).max(1)
+/// column, and the statement binds the tenant and, for each of `checked_refs` reference columns
+/// whose new targets its filter checks ([`Pass::refs`]), two more (the work rows' model and the
+/// array of ids, whatever the rows), within the protocol's `zn_sql::render::MAX_PARAMS`. A page of
+/// [`crate::PageRows::DEFAULT`] rows is one statement up to 31 output columns, a page of
+/// [`crate::PageRows::MAX`] up to 5, checked references or not.
+fn write_rows(columns: usize, checked_refs: usize) -> usize {
+    let fixed = checked_refs.saturating_mul(2).saturating_add(1);
+    (zn_sql::render::MAX_PARAMS.saturating_sub(fixed) / columns.saturating_add(1)).max(1)
 }
 
 /// The retries of a page whose transaction waits `lock` for a held row: `retry` (made for the install
@@ -1111,4 +1118,76 @@ async fn wait_out_build(job: &Job<'_>, step: &str, e: &InstallError, wait: Durat
         "a recompute page's compute call met a refused build; waiting it out once"
     );
     tokio::time::sleep(wait).await;
+}
+
+// ── computed references to records being deleted | docs/decisions.md 2.2 "Deletes too big for one request" ──
+
+/// Writes a page's `to_write` rows: one statement, or more when the values and the filter's binds
+/// pass the protocol's bind parameters ([`write_rows`]). With [`Pass::refs`], each write refuses a
+/// reference it newly sets that points at a record a delete job is deleting, in its own filter
+/// ([`zn_logic::effects::ref_checks`], no statement more); `Some` with every checked column's new
+/// targets as soon as a write leaves rows out, the rest unwritten: the write cannot tell which
+/// check left a row out, so the tenant waits until none of them is being deleted.
+async fn write_changed(
+    job: &Job<'_>,
+    p: &Pass<'_>,
+    tx: &zn_sql::Tx,
+    page: &Page,
+    mut to_write: Vec<Changed>,
+) -> Result<Option<Vec<zn_logic::effects::Checked>>, InstallError> {
+    let model = p.model;
+    // The stored values the references are compared with, only when they are checked.
+    let current: HashMap<i64, Vec<Option<Value>>> = if p.refs {
+        page.ids
+            .iter()
+            .copied()
+            .zip(page.current.iter().cloned())
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let checked = if p.refs {
+        p.columns
+            .iter()
+            .filter(|c| {
+                model.fields().iter().any(|f| {
+                    f.column() == Some(*c)
+                        && matches!(f.kind, zn_engine::manifest::FieldKind::Ref { .. })
+                })
+            })
+            .count()
+    } else {
+        0
+    };
+    let most = write_rows(p.columns.len(), checked);
+    let per = job.write_rows.map_or(most, |n| n.get().min(most));
+    while !to_write.is_empty() {
+        let rest = to_write.split_off(to_write.len().min(per));
+        let (filter, checked) = if p.refs {
+            zn_logic::effects::ref_checks(job.registry, model, p.columns, &to_write, &current)?
+        } else {
+            (Cond::True, Vec::new())
+        };
+        let sent = to_write.len();
+        let wrote = tx
+            .update(&Update {
+                tenant: job.tenant,
+                from: TableRef {
+                    table: model.table.clone(),
+                    alias: ident("r")?,
+                },
+                columns: p.columns.to_vec(),
+                computed: Vec::new(),
+                rows: to_write,
+                filter,
+                old: Vec::new(),
+            })
+            .await
+            .map_err(refused(model, page))?;
+        if !checked.is_empty() && usize::try_from(wrote).ok() != Some(sent) {
+            return Ok(Some(checked));
+        }
+        to_write = rest;
+    }
+    Ok(None)
 }

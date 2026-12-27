@@ -472,20 +472,22 @@ async fn a_waiting_tenant_is_passed_over_and_the_walk_goes_on() -> Result {
 async fn a_contract_asked_for_is_refused_while_a_tenant_would_be_passed_over() -> Result {
     let f = fixture().await?;
     let job = f.job(T1, &f.other, "deleting").await?;
-    // A walking job of tenant 2 relies on nothing yet: it refuses nothing.
-    f.job(T2, &f.other, "walking").await?;
+    // A walking job of tenant 2 relies on nothing yet, but its records may meet a reference the
+    // tenant's logic sets, which would pass the tenant over too: it refuses as well
+    // (docs/decisions.md 2.2 "The install's own references").
+    let walking = f.job(T2, &f.other, "walking").await?;
     let contract = Options {
         contract: true,
         ..waiting(0)?
     };
     let result = f.upgrade(&contract).await;
     assert!(
-        matches!(&result, Err(InstallError::ContractJobs { release: None, tenants, new_target: false, .. }) if tenants == &[1]),
+        matches!(&result, Err(InstallError::ContractJobs { release: None, tenants, new_target: false, .. }) if tenants == &[1, 2]),
         "{result:?}"
     );
     let text = result.err().map_or_default(|e| e.to_string());
     assert!(
-        text.starts_with("ZN-M091: the contract cannot run while tenant(s) 1 have"),
+        text.starts_with("ZN-M091: the contract cannot run while tenant(s) 1, 2 have"),
         "{text}"
     );
     // Nothing changed: the release before is still installed, nothing recorded or contracted.
@@ -495,6 +497,7 @@ async fn a_contract_asked_for_is_refused_while_a_tenant_would_be_passed_over() -
     let result = f.upgrade(&waiting(0)?).await;
     assert!(refused(&result, &[1], &[], false), "{result:?}");
     f.set_state(T1, job, "done").await?;
+    f.set_state(T2, walking, "done").await?;
     let outcome = f.upgrade(&contract).await?;
     let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
     assert_eq!(moved, [T1], "tenant 2 moved in the run before: {outcome:?}");

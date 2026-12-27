@@ -143,7 +143,7 @@ fn a_page_write_stays_within_the_bind_parameters() {
     let max = zn_sql::render::MAX_PARAMS;
     // Postgres tables hold at most 1,600 columns.
     for columns in [1, 5, 6, 31, 32, 1000, 1600] {
-        let per = write_rows(columns);
+        let per = write_rows(columns, 0);
         assert!(
             per * (columns + 1) < max,
             "{columns}: {per} rows fit with the tenant"
@@ -155,9 +155,11 @@ fn a_page_write_stays_within_the_bind_parameters() {
     }
     let default = crate::PageRows::DEFAULT.get().get() as usize;
     let most = crate::PageRows::MAX as usize;
-    assert!(write_rows(31) >= default && write_rows(32) < default);
-    assert!(write_rows(5) >= most && write_rows(6) < most);
-    assert_eq!(write_rows(usize::MAX), 1, "never zero");
+    assert!(write_rows(31, 0) >= default && write_rows(32, 0) < default);
+    assert!(write_rows(5, 0) >= most && write_rows(6, 0) < most);
+    assert!(write_rows(5, 5) >= most && write_rows(6, 1) < most);
+    assert_eq!(write_rows(usize::MAX, 0), 1, "never zero");
+    assert_eq!(write_rows(1, usize::MAX), 1, "never zero");
 }
 
 #[test]
@@ -716,4 +718,65 @@ fn a_script_of_refused_builds_answers_the_calls_in_turn_then_lets_them_through()
         answers,
         [Some((LogicCode::Unavailable, Some(ms(7)))), None, None]
     );
+}
+
+/// An update of `rows` rows of `columns` values each, the first `refs` of them references whose
+/// new targets (every row's own id, so as many as rows) its filter checks as a recompute page's
+/// write does, rendered.
+fn checked_write(
+    columns: usize,
+    refs: usize,
+    rows: usize,
+) -> Result<zn_sql::query::Statement, Box<dyn std::error::Error>> {
+    let names: Vec<Ident> = (0..columns)
+        .map(|i| ident(&format!("c{i}")))
+        .collect::<Result<_, _>>()?;
+    let rows: Vec<(i64, Vec<Option<Value>>)> = (1..=i64::try_from(rows)?)
+        .map(|id| (id, vec![Some(Value::Int(id)); columns]))
+        .collect();
+    let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    let mut checks = Vec::with_capacity(refs);
+    for i in 0..refs {
+        checks.push(zn_sql::cascade::free_targets(
+            &ident(&format!("target_{i}"))?,
+            &ids,
+        )?);
+    }
+    let update = Update {
+        tenant: zn_sql::query::TenantId(1),
+        from: TableRef {
+            table: ident("demo_item")?,
+            alias: ident("r")?,
+        },
+        columns: names,
+        computed: Vec::new(),
+        rows,
+        filter: if checks.is_empty() {
+            Cond::True
+        } else {
+            Cond::And(checks)
+        },
+        old: Vec::new(),
+    };
+    Ok(zn_sql::render::update(&update)?)
+}
+
+#[test]
+fn a_page_write_checking_references_reserves_their_binds() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Rule 18 at the limit: the rows `write_rows` gives render within the bind parameters with
+    // every checked reference's two binds, and one row more does not, for one reference among 6
+    // columns (a page of 10,000 rows is many statements) and for several among more.
+    let max = zn_sql::render::MAX_PARAMS;
+    for (columns, refs) in [(6, 1), (6, 6), (31, 3), (1600, 1)] {
+        let per = write_rows(columns, refs);
+        let at = checked_write(columns, refs, per)?;
+        assert!(at.params.len() <= max, "{columns}/{refs}: {per} rows fit");
+        assert!(
+            checked_write(columns, refs, per + 1).is_err(),
+            "{columns}/{refs}: {per} rows is the most that fits"
+        );
+    }
+    assert!(write_rows(6, 1) < crate::PageRows::MAX as usize);
+    Ok(())
 }
