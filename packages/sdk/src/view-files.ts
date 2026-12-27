@@ -61,18 +61,26 @@ function refuse(why: string, fix: string, code: Code): never {
  * `<name>.vue` or the `<name>.ts` or `<name>.css` of one beside it, every name a view's file name
  * (`isViewName`); at most {@link MAX_VIEWS} views and {@link MAX_VIEW_PATCHES} patches, so at most their sum
  * of `.vue` files before any is read (each kind is counted once the files are read, {@link withViews}).
- * Anything else is ZN-E519.
+ * Only a missing `views` (ENOENT) is no views: a folder that cannot be read (a parent that is a file, no
+ * permission) is refused, never read as empty. Anything else is ZN-E519.
  */
 export function viewFolder(dir: string): string[] {
   const root = join(dir, "views");
   let stat: Stats;
   try {
     stat = lstatSync(root);
-  } catch {
-    return [];
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return [];
+    unreadable("views", error);
   }
   if (!stat.isDirectory()) refuse("views is not a folder", FOLDER_FIX, CODES.view);
-  const files = readdirSync(root).sort();
+  let listed: string[];
+  try {
+    listed = readdirSync(root);
+  } catch (error) {
+    unreadable("views", error);
+  }
+  const files = listed.sort();
   const views = files.filter((f) => f.endsWith(".vue")).map((f) => f.slice(0, -".vue".length));
   if (views.length > MAX_VIEWS + MAX_VIEW_PATCHES) {
     refuse(
@@ -364,4 +372,17 @@ function exists(path: string): boolean {
   } catch {
     return false;
   }
+}
+
+// ── A view folder that cannot be read | #828 ──
+
+/** The `code` of a file system error, or "" for anything else. */
+function errorCode(error: unknown): string {
+  const code: unknown = typeof error === "object" && error !== null ? Reflect.get(error, "code") : undefined;
+  return typeof code === "string" ? code : "";
+}
+
+/** Refuse a views path the file system would not read (ZN-E519), with the error's code, never its absolute path. */
+function unreadable(what: string, error: unknown): never {
+  refuse(`${what} cannot be read (${errorCode(error) || "an unknown error"})`, "make the module's views/ folder readable, or remove it if the module has no views", CODES.view);
 }
