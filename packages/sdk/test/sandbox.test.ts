@@ -60,6 +60,46 @@ test("process APIs that read files or the machine are locked (ZN-M034)", async (
   });
 });
 
+test("globals that schedule work, keep the event loop alive, wait on the clock or compile code are locked (ZN-M034)", async () => {
+  await withScratch(async (dir) => {
+    const g = any;
+    const wasm = "new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])";
+    const cases: readonly [string, string, RegExp][] = [
+      ["abort-timeout", `${g}.AbortSignal.timeout(5);\n`, /ZN-M034: AbortSignal\.timeout is not allowed/],
+      // A delay awaited at the top level: an open port keeps the loop alive while a timed signal fires.
+      ["delay", `const { port1 } = new ${g}.MessageChannel();\nport1.on("message", () => undefined);\nawait new Promise((resolve) => ${g}.AbortSignal.timeout(5).addEventListener("abort", resolve));\nport1.close();\n`, /ZN-M034: MessageChannel is not allowed/],
+      ["port", `new ${g}.MessagePort();\n`, /ZN-M034: MessagePort is not allowed/],
+      ["broadcast", `new ${g}.BroadcastChannel("x");\n`, /ZN-M034: BroadcastChannel is not allowed/],
+      ["wait-async", `${g}.Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);\n`, /ZN-M034: Atomics\.waitAsync is not allowed/],
+      ["wait", `${g}.Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);\n`, /ZN-M034: Atomics\.wait is not allowed/],
+      ["finalization", `new ${g}.FinalizationRegistry(() => undefined);\n`, /ZN-M034: FinalizationRegistry is not allowed/],
+      ["observer", `new ${g}.PerformanceObserver(() => undefined);\n`, /ZN-M034: PerformanceObserver is not allowed/],
+      ["wasm-compile", `await ${g}.WebAssembly.compile(${wasm});\n`, /ZN-M034: WebAssembly is not allowed/],
+      ["wasm-instantiate", `await ${g}.WebAssembly.instantiate(${wasm});\n`, /ZN-M034: WebAssembly is not allowed/],
+      ["clear", `${g}.clearTimeout(undefined);\n`, /ZN-M034: clearTimeout is not allowed/],
+      ["unlock", `Object.defineProperty(${g}.AbortSignal, "timeout", { value: () => undefined });\n`, /ZN-M036: .*TypeError: Cannot redefine property: timeout/],
+    ];
+    for (const [name, code, message] of cases) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/lead.ts": `${lead}${code}` });
+      await assert.rejects(() => build({ dir: root }), message, name);
+    }
+    // The allowed platform types still work, also where they load more of Node's own code on first use.
+    const fine = [
+      `await new ${g}.Response("x").text();`,
+      `new ${g}.Request("http://example.invalid/");`,
+      `await new ${g}.Response(new ${g}.ReadableStream({ start(c) { c.enqueue(new Uint8Array(1)); c.close(); } })).arrayBuffer();`,
+      `await new ${g}.Blob(["x"]).text();`,
+      `${g}.structuredClone({ a: 1 });`,
+      `${g}.AbortSignal.any([new ${g}.AbortController().signal]);`,
+      `${g}.performance.now();`,
+      `${g}.crypto.randomUUID();`,
+      `await new Promise((resolve) => ${g}.queueMicrotask(resolve));`,
+    ].join("\n");
+    const root = writeModule(join(dir, "fine"), { "module.ts": MODULE_TS("crm"), "models/lead.ts": `${lead}${fine}\n` });
+    assert.equal((await build({ dir: root })).manifest.module.name, "crm");
+  });
+});
+
 test("an error thrown later in the run, in a tick, a microtask or a listener, fails it (ZN-M036) through the sandbox's own handler", async () => {
   await withScratch(async (dir) => {
     const cases: readonly [string, string, RegExp][] = [
