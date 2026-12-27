@@ -232,6 +232,10 @@ pub fn show(cond: &Cond) -> String {
                 .collect();
             format!("({}) IN [{}]", cols.join(", "), rows.join(", "))
         }
+        Cond::Cascade(t) => {
+            let cols: Vec<String> = t.cols().into_iter().map(col).collect();
+            format!("CASCADE({})", cols.join(", "))
+        }
     }
 }
 

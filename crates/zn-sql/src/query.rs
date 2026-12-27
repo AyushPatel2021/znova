@@ -133,6 +133,10 @@ pub enum Cond {
         op: CmpOp,
         at: LocalTime,
     },
+    /// A condition about delete jobs on a row of the enclosing statement ([`CascadeTerm`]: the
+    /// rows a job's records hide, the `ZN-H446` probe), rendered by zn-sql alone from the job
+    /// tables' constants (docs/decisions.md 2.2 "Deletes too big for one request", part 3b).
+    Cascade(Box<CascadeTerm>),
 }
 
 /// A correlated subquery used for related-record paths such as `group.name`.
@@ -437,6 +441,7 @@ impl Cond {
                 cols: cols.iter().map(col).collect(),
                 rows: rows.clone(),
             },
+            Self::Cascade(t) => Self::Cascade(Box::new(t.map_cols(&col))),
         }
     }
 }
@@ -1097,4 +1102,119 @@ impl Whole for GroupedRead {
     fn whole(&self) -> bool {
         true
     }
+}
+
+// ── delete jobs: the hiding term, the `ZN-H446` probe and the overlay read (#833 step 2) ──
+
+/// A condition about delete jobs on one row of the enclosing statement ([`Cond::Cascade`]). Each
+/// term probes a key prefix of a job table on the row's own columns and costs no statement: the
+/// caller composes it into a statement it already sends (docs/decisions.md 2.2 "Deletes too big
+/// for one request", part 3b). A new kind of term is a new variant here, never of [`Cond`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CascadeTerm {
+    /// The row is not hidden by the jobs' records ([`Without`]).
+    Without(Without),
+    /// No delete job but the caller's own relies on the row's computed values ([`NotRelied`]).
+    NotRelied(NotRelied),
+}
+
+impl CascadeTerm {
+    /// Every column of the enclosing statement the term reads, so a caller walking a [`Cond`]
+    /// for the columns it reads (a stored compute, an alias) sees the term's too.
+    #[must_use]
+    pub fn cols(&self) -> Vec<&Col> {
+        match self {
+            Self::Without(w) => w
+                .row
+                .iter()
+                .map(|(_, id)| id)
+                .chain(w.refs.iter().map(|(c, _)| c))
+                .collect(),
+            Self::NotRelied(p) => vec![&p.id],
+        }
+    }
+
+    /// The same term with every column it reads passed through `col` ([`Cond::rebase`]).
+    fn map_cols(&self, col: &dyn Fn(&Col) -> Col) -> Self {
+        match self {
+            Self::Without(w) => Self::Without(Without {
+                jobs: w.jobs,
+                row: w.row.as_ref().map(|(table, id)| (table.clone(), col(id))),
+                refs: w.refs.iter().map(|(c, t)| (col(c), t.clone())).collect(),
+            }),
+            Self::NotRelied(p) => Self::NotRelied(NotRelied {
+                table: p.table.clone(),
+                id: col(&p.id),
+                own_job: p.own_job,
+            }),
+        }
+    }
+}
+
+/// Which delete jobs' records a [`Without`] term hides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Jobs {
+    /// One job's, whatever its state: the job's own check pass and delete pages.
+    One(i64),
+    /// Every job of the tenant past its point of no return (`zn_sql::cascade::HIDING`:
+    /// `deleting`, and `blocked`, which is deleting, waiting): what an outside write's logic loads
+    /// read, so a write sees the tree as gone, as the check pass did. Behind one uncorrelated
+    /// gate, evaluated once per statement, so with no such job the term costs that probe alone.
+    Hiding,
+}
+
+/// `Visibility::Without(job)`: the row is not hidden by the records of [`Without::jobs`]. A row
+/// is hidden when it is one of the records (a work row names it: a member or a root), or when one
+/// of [`Without::refs`] points at one (an attached row's cascade reference to a member, a link
+/// row's source or target). Which columns those are is the catalog's knowledge, so the caller
+/// names them; the renderer knows only the job tables. One work-key probe per named column,
+/// composed into the read (docs/decisions.md 2.2, part 3b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Without {
+    pub jobs: Jobs,
+    /// The row's own record, `(its table, its id column)`; `None` for a link row, no record.
+    pub row: Option<(Ident, Col)>,
+    /// The row's columns that point at a record a job may hold, each with that record's table.
+    pub refs: Vec<(Col, Ident)>,
+}
+
+/// The `ZN-H446` probe: no delete job in `zn_sql::cascade::PHASE` (`checking`, `deleting`,
+/// `blocked`) other than `own_job` holds a check-pass value of the row (`zn_cascade_value`), so a
+/// write may change the row's computed values. Composed into a recompute `UPDATE`'s filter and a
+/// constraint load's root filter: a row it leaves out is a row a job relies on, told by the rows
+/// affected falling short (`LogicFault::Relied`, `409 ZN-H446`). It reads the value table's
+/// primary key prefix `(tenant_id, model, id)`, behind one uncorrelated gate on the tenant's jobs
+/// in the phase, so with no such job it costs the gate alone (docs/decisions.md 2.2, part 3b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotRelied {
+    /// The row's table, as the value rows name it.
+    pub table: Ident,
+    /// The row's id column.
+    pub id: Col,
+    /// The job whose own pages write: its values never refuse its own writes. `None` outside a
+    /// job (a request, an import, an action, a schedule).
+    pub own_job: Option<i64>,
+}
+
+/// The overlay of a delete job's check pass: the stored computed columns of [`OverlaySelect`]'s
+/// table, each read from the job's value of the row (`zn_cascade_value.vals`) when it holds one,
+/// else from the live column. Private to the job's own check-pass loads: every other read reads
+/// the live column (docs/decisions.md 2.2, part 3b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overlay {
+    /// The job whose values the read takes.
+    pub job: i64,
+    /// The overlaid columns of the root table, each with its type (`CASE WHEN vals ? key THEN
+    /// (vals ->> key)::<type> ELSE <column> END`; `jsonb` reads its wrapped value). At most once
+    /// each, never `id` or `tenant_id`, each one the select reads from its root table.
+    pub columns: Vec<(Ident, crate::ddl::ColumnType)>,
+}
+
+/// A [`Select`] whose root table reads [`Overlay`]'s columns through the job's values: one
+/// `LEFT JOIN` on the value table's primary key per row, no statement more. Rendered by
+/// `zn_sql::render::overlay_select`; an overlay out of shape is `ZN-S398`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlaySelect {
+    pub select: Select,
+    pub overlay: Overlay,
 }

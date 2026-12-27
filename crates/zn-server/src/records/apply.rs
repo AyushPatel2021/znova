@@ -1617,7 +1617,9 @@ pub(crate) fn reads_any(cond: &Cond, tables: &[&Ident]) -> bool {
         | Cond::IsNull { .. }
         | Cond::Like { .. }
         | Cond::Row { .. }
-        | Cond::RowIn { .. } => false,
+        | Cond::RowIn { .. }
+        // A delete job term reads the job tables only, never a module table.
+        | Cond::Cascade(_) => false,
     }
 }
 

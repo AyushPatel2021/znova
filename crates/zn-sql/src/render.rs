@@ -1042,3 +1042,7 @@ mod bucket;
 // ── The grouped records read (docs/decisions.md 4.2 part 3, #602) ──
 mod grouped;
 pub use grouped::{GATED_NULL_TERMS, grouped_read, guarded_grouped_read, scoped_grouped_read};
+
+// Appended: delete jobs inside a read, the hiding term, the `ZN-H446` probe and the overlay (#833).
+mod cascade;
+pub use cascade::overlay_select;

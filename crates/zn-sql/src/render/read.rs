@@ -647,6 +647,11 @@ fn cond_names<'q>(c: &'q Cond, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
                 name(c, alias, out);
             }
         }
+        Cond::Cascade(t) => {
+            for c in t.cols() {
+                name(c, alias, out);
+            }
+        }
     }
 }
 
@@ -914,6 +919,13 @@ fn within(c: &Cond, left: &mut usize) -> bool {
         Cond::And(cs) | Cond::Or(cs) => cs.iter().all(|c| within(c, left)),
         Cond::Not(c) => within(c, left),
         Cond::Exists(e) => within(&e.filter, left),
+        // A probe a column, each one node more.
+        Cond::Cascade(t) => t.cols().iter().all(|_| {
+            left.checked_sub(1).is_some_and(|rest| {
+                *left = rest;
+                true
+            })
+        }),
         Cond::True
         | Cond::False
         | Cond::Cmp { .. }

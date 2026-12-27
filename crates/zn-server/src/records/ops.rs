@@ -938,6 +938,7 @@ fn reads_stored<'c>(
         | Cond::Like { col, .. } => read(col, aliases),
         Cond::Row { terms, .. } => terms.iter().any(|(col, _)| read(col, aliases)),
         Cond::RowIn { cols, .. } => cols.iter().any(|col| read(col, aliases)),
+        Cond::Cascade(t) => t.cols().into_iter().any(|col| read(col, aliases)),
         Cond::And(parts) | Cond::Or(parts) => {
             parts.iter().any(|c| reads_stored(c, aliases, stored))
         }

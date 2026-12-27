@@ -58,6 +58,11 @@ pub enum RenderError {
     /// the grammar, a width out of range, a start out of range, nothing to draw); refused before
     /// anything is sent.
     Sequence(String),
+    /// `ZN-S398`: a delete job's overlay read ([`crate::query::OverlaySelect`]) or term
+    /// ([`crate::query::CascadeTerm`]) asked out of shape (`why` says how: no column, a column
+    /// twice, a key column, a type the overlay cannot hold, a column the select does not read, a
+    /// filter or order on an overlaid column, a job id below 1, a term naming nothing).
+    Overlay(&'static str),
 }
 
 impl RenderError {
@@ -81,6 +86,7 @@ impl RenderError {
             Self::TooManyRows { .. } => "ZN-S314",
             Self::WrongMethod(_) => "ZN-S315",
             Self::Sequence(_) => "ZN-S350",
+            Self::Overlay(_) => "ZN-S398",
         }
     }
 }
@@ -121,6 +127,7 @@ impl fmt::Display for RenderError {
             }
             Self::WrongMethod(why) => write!(f, "sent through the wrong method: {why}"),
             Self::Sequence(what) => write!(f, "a sequence draw cannot be rendered: {what}"),
+            Self::Overlay(why) => write!(f, "a delete job's overlay or term is malformed: {why}"),
         }
     }
 }
