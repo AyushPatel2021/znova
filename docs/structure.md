@@ -1965,9 +1965,17 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `docs/` (not `docs/generated/`) dates a note at most on the day it is committed. A note's date is the first
   thing in its parentheses, or follows `owner` or `lead` and a comma there ("(owner, 2026-12-15)",
   "(2026-12-24, #561"), also when the line wraps right after that opening. The day is today's local day with
-  `--staged`, and with `--base` the latest committer day of `base..HEAD` (an amend keeps the author day, not this
-  one), each read in the commit's own time zone. The diff uses fixed prefixes and no external differ, so a user's
-  `diff.noprefix` or `diff.mnemonicPrefix` changes nothing. A due date ("by 2027-01-09", "(until 2027-01-01)", "at
+  `--staged`. With `--base`, each added line of the net diff (`base...HEAD`) is read against the committer day of
+  the branch commit that added it (`git log --no-merges -p base..HEAD`; an amend keeps the author day, not this
+  one; a line added again takes the later commit's day), in the commit's own time zone. Merge commits date no line:
+  CI's HEAD is GitHub's merge commit, dated the run day, and a branch's own merge of main is dated the day it is made,
+  so the latest day of `base..HEAD` let every note through. A line only a merge wrote (its conflict resolution)
+  takes the latest day of the branch's own commits; rewriting a flagged line in a new commit clears it, so a fix
+  needs no rebase; so does editing a wrapped note's opening line, after which its date line matches no commit and
+  takes that latest day. Both reads are limited to `*.md` files, so a branch commit's other files (binary or not
+  UTF-8) are never decoded; a document that cannot be read as UTF-8 fails like a `--base` that cannot be diffed.
+  The diff uses fixed prefixes and no external differ, so a user's `diff.noprefix` or `diff.mnemonicPrefix`
+  changes nothing. A due date ("by 2027-01-09", "(until 2027-01-01)", "at
   most 2027-03-31") is not read. A full run (no flag) has no diff and checks nothing; a `--base` that cannot be
   diffed fails.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
