@@ -113,7 +113,8 @@ Caller checks (#783; decisions 2.2 "Caller checks"): the contract and the SDK ha
 manifest schema, `zn check`, compile, vectors) and then the server half (the statement, `ZN-H950`) follow.
 A date compared with a datetime is its local midnights in the caller's zone, each date in its own offset (#810;
 decisions 7.1 "A date's midnight in its own offset"): `Ctx` carries the zone and the compiler emits `Cond::Local`,
-resolved by Postgres's zone data in `zn-sql`'s `render/bucket.rs`, which VK2's date buckets (#601) grow.
+resolved by Postgres's zone data in `zn-sql`'s `render/bucket.rs` (its gap and repeated-hour rules pinned in
+`tests/local_time.rs`), which VK2's date buckets (#601) grow.
 
 ## Tooling, private research, release checklist
 
