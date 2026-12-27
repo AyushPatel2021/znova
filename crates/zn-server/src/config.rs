@@ -581,7 +581,7 @@ impl Config {
         let (app_role, control_role, across_role, audit_role) = roles(&get)?;
         let log = log_level(&get)?;
         let jobs = jobs_switch(&get)?;
-        let (writers, scanners) = db_lanes(&get)?;
+        let (readers, writers, scanners) = db_lanes(&get)?;
         // No scanner: the writers lease ranges alone.
         let leased = writers.min(if scanners == 0 { writers } else { scanners });
         let share = u64::try_from(Waits::share(leased)).unwrap_or(1);
@@ -631,7 +631,7 @@ impl Config {
             logic: logic_settings(&get)?,
             compile: compile_settings(&get)?,
             reads,
-            readers: usize_of(number(&get, "ZN_DB_READERS", 2, 1, 64)?, "ZN_DB_READERS")?,
+            readers,
             writers,
             request_timeout: request_timeout(&get)?,
             body_limit: body_limit(&get)?,
@@ -673,7 +673,7 @@ impl Config {
             recompute_page: recompute_page(&get)?,
             jobs_relist_max: jobs_relist_max(&get)?,
             jobs_unpark: jobs_unpark(&get)?,
-            aggregates: aggregate_share(&get, scanners)?,
+            aggregates: aggregate_share(&get, if scanners == 0 { readers } else { scanners })?,
         };
         config.relax_fits()?;
         config.blocking_fits()?;
@@ -2556,11 +2556,13 @@ fn recompute_page(get: &impl Fn(&str) -> Option<String>) -> Result<u32, ConfigEr
         .map_err(|e| err(e.var, format!("ZN-H508: {}", e.reason)))
 }
 
-/// `ZN_DB_WRITERS` (1 to 256, 4 when unset) and then `ZN_DB_SCANNERS` (0 to 256, 4 when unset).
-fn db_lanes(get: &impl Fn(&str) -> Option<String>) -> Result<(usize, usize), ConfigError> {
+/// `ZN_DB_READERS` (1 to 64, 2 when unset), `ZN_DB_WRITERS` (1 to 256, 4 when unset) and then
+/// `ZN_DB_SCANNERS` (0 to 256, 4 when unset), each read once.
+fn db_lanes(get: &impl Fn(&str) -> Option<String>) -> Result<(usize, usize, usize), ConfigError> {
+    let readers = usize_of(number(get, "ZN_DB_READERS", 2, 1, 64)?, "ZN_DB_READERS")?;
     let writers = usize_of(number(get, "ZN_DB_WRITERS", 4, 1, 256)?, "ZN_DB_WRITERS")?;
     let scanners = usize_of(number(get, "ZN_DB_SCANNERS", 4, 0, 256)?, "ZN_DB_SCANNERS")?;
-    Ok((writers, scanners))
+    Ok((readers, writers, scanners))
 }
 
 // ── a page of skipped tenants lists again at once | relist (#733) ──
@@ -2624,19 +2626,14 @@ fn jobs_unpark(
 // ── the aggregate share | docs/decisions.md 8 "Aggregate share" (#606) ──
 
 /// `ZN_AGGREGATE_IN_FLIGHT`, `ZN_AGGREGATE_PER_TENANT` and `ZN_AGGREGATE_WAIT_MS`
-/// ([`Config::aggregates`]), each out of its range `ZN-H733` inside `ZN-H430`. The lane is the
-/// scanners, or the readers when there are none. The wait's sum with the range bound is
+/// ([`Config::aggregates`]), each out of its range `ZN-H733` inside `ZN-H430`. `lane` is the range
+/// lane: the scanners, or the readers when there are none. The wait's sum with the range bound is
 /// [`aggregate_fits`]'s, once every setting is read.
 fn aggregate_share(
     get: &impl Fn(&str) -> Option<String>,
-    scanners: usize,
+    lane: usize,
 ) -> Result<zn_sql::db::AggregateShare, ConfigError> {
     let coded = |e: ConfigError| err(e.var, format!("ZN-H733: {}", e.reason));
-    let lane = if scanners == 0 {
-        usize_of(number(get, "ZN_DB_READERS", 2, 1, 64)?, "ZN_DB_READERS")?
-    } else {
-        scanners
-    };
     let defaults = zn_sql::db::AggregateShare::for_lane(lane);
     let in_flight = number(
         get,
@@ -2674,8 +2671,9 @@ fn aggregate_share(
 }
 
 /// `ZN-H733` inside `ZN-H430` naming `ZN_AGGREGATE_WAIT_MS` unless the aggregate wait and
-/// `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS` stay below `ZN_REQUEST_TIMEOUT_MS`: a read admitted at the end
-/// of its wait still ends before its request does (1 + 8 < 10 s by default).
+/// `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS` stay below `ZN_REQUEST_TIMEOUT_MS` (1 + 8 < 10 s by default).
+/// The answer memory and scanner waits come on top, so the request deadline stays the backstop
+/// that ends a read waiting longer.
 fn aggregate_fits(config: &Config) -> Result<(), ConfigError> {
     let wait = config.aggregates.wait;
     if wait.saturating_add(config.range_statement) < config.request_timeout {
@@ -2685,8 +2683,8 @@ fn aggregate_fits(config: &Config) -> Result<(), ConfigError> {
         "ZN_AGGREGATE_WAIT_MS",
         format!(
             "ZN-H733: {} ms and ZN_DB_RANGE_STATEMENT_TIMEOUT_MS ({} ms) must stay below \
-             ZN_REQUEST_TIMEOUT_MS ({} ms), so an aggregate read admitted at the end of its wait \
-             ends before its request",
+             ZN_REQUEST_TIMEOUT_MS ({} ms); the request deadline is the backstop for the answer \
+             memory and scanner waits that come on top",
             wait.as_millis(),
             config.range_statement.as_millis(),
             config.request_timeout.as_millis()

@@ -566,8 +566,8 @@ impl DbConfig {
         {
             return Err(DbError::Limits(format!(
                 "the aggregate wait ({} ms) and the range lane's statement_timeout ({} ms) are not \
-                 below the request deadline ({ms} ms): an aggregate read admitted at the end of its \
-                 wait would outlive its request",
+                 below the request deadline ({ms} ms), the backstop for the answer memory and \
+                 scanner waits that come on top",
                 share.wait.as_millis(),
                 self.range.statement.as_millis()
             )));

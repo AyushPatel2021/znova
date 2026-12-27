@@ -963,9 +963,8 @@ pub struct LocalTime {
 
 /// Whether a statement must read every row its filter matches before it answers, and so takes a
 /// slot of the pool's aggregate share before anything else (docs/decisions.md 8 "Aggregate share").
-/// Derived from the statement's own shape, never passed by a caller: an aggregate node (a group, a
-/// count, an `array_agg`, in a CTE, a lateral or a subquery) over an input with no `LIMIT` makes it
-/// whole.
+/// Fixed by the statement's type, never passed by a caller: every [`Aggregate`] is whole and every
+/// [`Read`] is not, for the reasons each impl gives. A new statement type answers for itself here.
 pub trait Whole {
     fn whole(&self) -> bool;
 }

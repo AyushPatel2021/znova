@@ -1059,8 +1059,11 @@ fn aggregate_reads_are_counted_by_route_and_outcome_never_by_tenant() -> Result 
     logs();
     zn_sql::block_on(async {
         let canary = ["canary", "agg", "7c3e21"].join("-");
-        // One slot, refusing at once, so a second exact count while one is held is refused.
+        // One slot, refusing at once, so a second exact count while one is held is refused; the
+        // scanners wait 7 s for a table lock (below the 8 s statement bound), so the held count keeps
+        // its slot until the holder commits, never for a window the test must finish in.
         let s = Server::with_pool(&|c| {
+            c.range.lock = Duration::from_secs(7);
             c.aggregates = zn_sql::db::AggregateSetting::Share(zn_sql::db::AggregateShare {
                 in_flight: 1,
                 per_tenant: 1,

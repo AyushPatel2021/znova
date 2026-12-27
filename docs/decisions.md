@@ -25549,8 +25549,8 @@ measurement asks for one).
     `ZN_AGGREGATE_IN_FLIGHT` half of `ZN_DB_SCANNERS` (of `ZN_DB_READERS` without scanners), at least 1, from 1 to
     that lane's size, so lists always keep the other half; `ZN_AGGREGATE_PER_TENANT` half of that, at least 1, from 1
     to it; `ZN_AGGREGATE_WAIT_MS` 1,000, from 0 (refuse at once) to 5,000, refused unless it and the range statement
-    bound stay below `ZN_REQUEST_TIMEOUT_MS` (1 + 8 < 10 s), so a read admitted at the end of its wait still ends
-    before its request. `zn_sql::DbConfig::aggregates` carries them (`AggregateSetting::Lane` follows the pool's
+    bound stay below `ZN_REQUEST_TIMEOUT_MS` (1 + 8 < 10 s); the answer memory and scanner waits come on top, so
+    the request deadline stays the backstop. `zn_sql::DbConfig::aggregates` carries them (`AggregateSetting::Lane` follows the pool's
     lane by default, `Share` the server's values) and `DbConfig::check` refuses a share that does not fit its lane.
   - *No shorter statement bound*: `statement_timeout` is armed when a statement starts, so a shorter bound for
     aggregates alone needs a `SET LOCAL` transaction (a round trip, rule 17) or a client-side drop that closes the

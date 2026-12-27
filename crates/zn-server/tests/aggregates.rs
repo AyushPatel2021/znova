@@ -2,7 +2,8 @@
 //! exact count or a group finding no slot answers `503 ZN-H731` with `Retry-After: 1` and nothing
 //! sent, one answer whether the tenant held its share or every slot was in use; pages and capped
 //! counts never wait on it; a dropped read gives its slot back; a suspended tenant is refused at
-//! admission without touching a slot. Proved by counters and zero waits, never a wall-clock bound.
+//! admission without touching a slot, and so is a held one. Proved by counters and zero waits,
+//! never a wall-clock bound.
 mod common;
 
 use std::time::Duration;
@@ -14,9 +15,12 @@ use zn_testkit::{Budget, measure};
 
 use common::{ACME, BETA, Result, Server, USER};
 
-/// A server whose request pool shares one aggregate slot, refusing at once.
+/// A server whose request pool shares one aggregate slot, refusing at once. Its scanners wait 7 s
+/// for a table lock (below the 8 s statement bound), so a count held behind [`lock`] keeps its slot
+/// until the holder commits, never for a window the test must finish in.
 async fn one_slot() -> Result<Server> {
     Server::with_pool(&|c| {
+        c.range.lock = Duration::from_secs(7);
         c.aggregates = AggregateSetting::Share(AggregateShare {
             in_flight: 1,
             per_tenant: 1,
@@ -156,7 +160,7 @@ fn a_busy_share_answers_503_with_nothing_sent_and_one_answer_for_both_bounds() -
             (1, 2, 1),
             "{share:?}"
         );
-        // The held count ends (its lock wait passes or the lock goes) and gives its slot back.
+        // The lock goes: the held count ends and gives its slot back.
         holder.script("COMMIT").await?;
         let _ = count.await?;
         let share = s.state.db().aggregates().ok_or("a share")?;
@@ -212,6 +216,44 @@ fn a_suspended_tenant_is_refused_before_any_slot() -> Result {
         );
         let after = s.state.db().aggregates().ok_or("a share")?;
         assert_eq!(before, after, "no slot touched");
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_held_tenant_is_refused_before_any_slot() -> Result {
+    zn_sql::block_on(async {
+        let s = one_slot().await?;
+        // Served before, which also warms the host lookup, so the refusal counts only its own work.
+        let (status, _, body) = post(&s, ACME, "demo:group", "count", &exact()).await?;
+        assert_eq!(status, StatusCode::OK, "served before: {body}");
+        // Held, as an install run leaves it: refused at admission, the handler never runs.
+        let hold = zn_install::Hold {
+            tenant: s.acme,
+            code: "ZN-M089".to_owned(),
+            message: "held for the test".to_owned(),
+        };
+        s.state
+            .replace_holds(zn_server::admission::Holds::new(vec![hold], 2));
+        let before = s.state.db().aggregates().ok_or("a share")?;
+        let (refused, sent) = measure(post(&s, ACME, "demo:group", "count", &exact())).await;
+        let (status, _, body) = refused?;
+        assert_eq!(
+            (status, answer(&body).0),
+            (StatusCode::SERVICE_UNAVAILABLE, "ZN-H426"),
+            "{body}"
+        );
+        Budget {
+            statements: 0,
+            round_trips: 0,
+        }
+        .check("an exact count of a held tenant", sent)?;
+        let after = s.state.db().aggregates().ok_or("a share")?;
+        assert_eq!(before, after, "no slot touched");
+        // Released: served again, through the same share.
+        s.state.replace_holds(zn_server::admission::Holds::none());
+        let (status, _, body) = post(&s, ACME, "demo:group", "count", &exact()).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
         Ok(())
     })?
 }

@@ -1344,7 +1344,10 @@ least 1; 1..in flight), ZN_AGGREGATE_WAIT_MS
 1000 (0..5000, 0 refuses at once; then 503
 ZN-H731; the wait plus
 ZN_DB_RANGE_STATEMENT_TIMEOUT_MS below
-ZN_REQUEST_TIMEOUT_MS);
+ZN_REQUEST_TIMEOUT_MS; upgrading: a range
+statement bound of 9000 or more, valid before,
+now refuses the start naming
+ZN_AGGREGATE_WAIT_MS, so lower one of them);
 jobs, decisions 2.3: ZN_JOBS on,
 ZN_JOBS_WRITERS 2, ZN_JOBS_GRACE 10,
 ZN_JOBS_PER_TENANT (writers - 1),
