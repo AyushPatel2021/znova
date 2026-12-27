@@ -195,9 +195,13 @@ function forbiddenKey(value: unknown, at: string): string | undefined {
   return undefined;
 }
 
-/** The `spec/` folder of the repository: the JSON schemas the finished manifest is checked against (`stamp.ts` hashes them). */
-export const SPEC = fileURLToPath(new URL("../../../spec/", import.meta.url));
-const schemas = new SchemaSet(SPEC);
+/**
+ * The SDK's own `schema/` folder: the JSON schemas the finished manifest is checked against (`stamp.ts` hashes them),
+ * copies of the repository's `spec/*.schema.json` that ship with the package, so a build reads nothing outside it.
+ * `test/schema-copies.test.ts` and `tools/check_repo.py` fail when a copy differs from its source.
+ */
+export const SCHEMAS = fileURLToPath(new URL("../schema/", import.meta.url));
+const schemas = new SchemaSet(SCHEMAS);
 
 /** The finished manifest must match `spec/manifest.schema.json` exactly: no unknown keys, right types. */
 export function checkManifest(manifest: ManifestJson): void {

@@ -284,7 +284,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_decimal_context(files, cwd) + check_review_section(files, cwd)
                 + check_code_settings(files, cwd) + check_bench_measure(files, cwd) + check_vue_imports(files, cwd)
                 + check_dependency_exceptions(files, cwd) + check_test_stdout(files, cwd)
-                + check_note_dates(files, cwd, staged, base))
+                + check_note_dates(files, cwd, staged, base) + check_schema_copies(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -602,6 +602,7 @@ def self_test() -> None:
     test_stdout_self_test()
     note_dates_self_test()
     test_only_forward_self_test()
+    schema_copies_self_test()
     print("check_repo self-test passed")
 
 
@@ -5598,6 +5599,63 @@ def test_only_forward_self_test() -> None:
             "Cargo.toml: [workspace.dependencies] zn-f feature 'meter' reaches normal builds; set it only in a crate's "
             "dev-dependencies, which turns on zn-sql/meter",
         ], found
+
+
+
+# ── the SDK's schema copies | #340 ──
+
+# The SDK ships the JSON schemas it checks every manifest against in its own folder (docs/decisions.md 4 "Modules"):
+# each spec/*.schema.json has a byte-identical copy there and the folder holds nothing else, both read from the
+# index, so a schema changed in a commit without its copy (a Rust contract change, say) fails before it is pushed.
+# packages/sdk/test/schema-copies.test.ts holds the same rule.
+SCHEMA_SOURCE = "spec/"
+SCHEMA_COPIES = "packages/sdk/schema/"
+
+
+def check_schema_copies(files: list[str], cwd: Path) -> list[str]:
+    sources = {f[len(SCHEMA_SOURCE):] for f in files
+               if f.startswith(SCHEMA_SOURCE) and f.endswith(".schema.json") and "/" not in f[len(SCHEMA_SOURCE):]}
+    copies = {f[len(SCHEMA_COPIES):] for f in files if f.startswith(SCHEMA_COPIES)}
+    errors = []
+    for name in sorted(sources | copies):
+        if name not in copies:
+            errors.append(f"{SCHEMA_SOURCE}{name} has no copy in {SCHEMA_COPIES}: cp {SCHEMA_SOURCE}{name} {SCHEMA_COPIES}")
+        elif name not in sources:
+            errors.append(f"{SCHEMA_COPIES}{name} is not a copy of a {SCHEMA_SOURCE}*.schema.json: remove it, or add its "
+                          "source")
+        elif read(f"{SCHEMA_SOURCE}{name}", cwd) != read(f"{SCHEMA_COPIES}{name}", cwd):
+            errors.append(f"{SCHEMA_COPIES}{name} differs from {SCHEMA_SOURCE}{name}: cp {SCHEMA_SOURCE}{name} "
+                          f"{SCHEMA_COPIES}")
+    return errors
+
+
+def schema_copies_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "spec" / "vectors").mkdir(parents=True)
+        (root / "packages" / "sdk" / "schema").mkdir(parents=True)
+        for name, body in (("a.schema.json", "{}\n"), ("b.schema.json", "{\"x\": 1}\n")):
+            (root / "spec" / name).write_text(body)
+            (root / "packages" / "sdk" / "schema" / name).write_text(body)
+        (root / "spec" / "vectors" / "c.schema.json").write_text("{}\n")
+        (root / "spec" / "tsconfig.json").write_text("{}\n")
+        git("add", ".", cwd=root)
+        assert check_schema_copies(git("ls-files", cwd=root).splitlines(), root) == [], "equal copies pass"
+        (root / "packages" / "sdk" / "schema" / "b.schema.json").write_text("{\"x\": 2}\n")
+        git("add", ".", cwd=root)
+        found = check_schema_copies(git("ls-files", cwd=root).splitlines(), root)
+        assert found == ["packages/sdk/schema/b.schema.json differs from spec/b.schema.json: cp spec/b.schema.json "
+                         "packages/sdk/schema/"], found
+        (root / "packages" / "sdk" / "schema" / "b.schema.json").write_text("{\"x\": 1}\n")
+        (root / "spec" / "d.schema.json").write_text("{}\n")
+        (root / "packages" / "sdk" / "schema" / "e.json").write_text("{}\n")
+        git("add", ".", cwd=root)
+        found = check_schema_copies(git("ls-files", cwd=root).splitlines(), root)
+        assert found == ["spec/d.schema.json has no copy in packages/sdk/schema/: cp spec/d.schema.json "
+                         "packages/sdk/schema/",
+                         "packages/sdk/schema/e.json is not a copy of a spec/*.schema.json: remove it, or add its "
+                         "source"], found
 
 
 if __name__ == "__main__":

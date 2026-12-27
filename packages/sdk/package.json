@@ -8,7 +8,8 @@
     ".": "./src/index.ts",
     "./decimal": "./src/decimal.ts",
     "./testing": "./src/testing.ts",
-    "./api": "./src/api.ts"
+    "./api": "./src/api.ts",
+    "./manifest.schema.json": "./schema/manifest.schema.json"
   },
   "bin": {
     "zn-build": "./src/cli/zn-build.ts"

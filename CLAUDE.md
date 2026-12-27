@@ -218,7 +218,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   wall-clock bound asserted in a Rust or TypeScript test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN`
   the older ones (#612) and only shrinks), and a tracked Python file that imports `decimal` installs a context trapping
   Inexact and Rounded, and a dated exception row of `DEPENDENCIES.md` ("at most YYYY-MM-DD"; the verdict read in any
-  case after any punctuation) warns 14 days before its day and fails once it has passed.
+  case after any punctuation) warns 14 days before its day and fails once it has passed, and every `spec/*.schema.json`
+  has a byte-identical copy in `packages/sdk/schema/`, which holds nothing else (the schemas the SDK ships, #340).
   Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
   `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`, `DECIMAL_CONTEXT_ALLOWED`,
   `VUE_IMPORT_ALLOWED`)
