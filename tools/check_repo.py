@@ -6411,9 +6411,9 @@ def test_output_self_test() -> None:
                                             "process.stderr.write(`${a}`);\nprocess.stdout.write('');\n", [1, 2, 3, 4]),
             # The code of a template's `${...}` is read, at any depth, and every way of reaching a console method.
             "packages/sdk/test/b.test.ts": ('const m = `fixture ${process.stderr.write("x")}`;\nconsole?.log(x);\n'
-                                            'console["log"](x);\nconsole?.["error"](x); process?.stdout?.write(y);\n'
+                                            'console["log"](x);\nconsole?.["error"](x);\nprocess?.stdout?.write(y);\n'
                                             "const n = `a ${`b ${console.warn(1)}`}`;\nconsole.info?.(z);\n",
-                                            [1, 2, 3, 4, 5, 6]),
+                                            [1, 2, 3, 4, 5, 6, 7]),
             f"crates/{TESTKIT}/tests/t.rs": ('fn t() { eprintln!("left over"); }\n', [1]),
         }
         for path, (text, lines) in cases.items():
