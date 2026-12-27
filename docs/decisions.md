@@ -6191,8 +6191,9 @@ measured unless marked as a guess.
       the last stage; each setting at its bounds and one past them.
       The parser starts under `prlimit` like the sandbox children (`prlimit.ts` `prlimitArgs`): a core limit of
       0, soft and hard, and an address space of `PARSER_ADDRESS_SPACE_BYTES` (2 GiB, the sandbox's) plus
-      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of its request (`parserAddressSpace`). Measured on the VM
-      with the pinned Node and TypeScript: on `modules/base` (340 KB) the parser peaks at 111 MB resident and its
+      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of its request (`parserAddressSpace`); a parser that runs out
+      of memory under it fails as `ZN-M036` naming its address space, and is not tried again. Measured with the
+      pinned Node and TypeScript: on `modules/base` (340 KB) the parser peaks at 111 MB resident and its
       compiler at 21 MB, but the compiler reserves about 1.2 GiB of address space from the start, so the pair
       stops at 1 GiB and passes at 1.25 GiB; 2 GiB leaves 60 % over that. A batch at the 32 MB bound (54 files)
       peaks at 1.5 GB resident in the parser and 1.9 to 2.5 GB in the compiler (3.2 to 3.7 GiB of address

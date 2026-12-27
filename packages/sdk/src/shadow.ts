@@ -216,7 +216,8 @@ async function askOnce(
   // The request, written whole once the parser runs: its size in bytes sets the parser's address space.
   const body = new TextEncoder().encode(JSON.stringify({ ...request, requestMs, ...(bounds.compiler === undefined ? {} : { compiler: bounds.compiler }) }));
   const argv = ["--disable-warning=ExperimentalWarning", bounds.parser ?? PARSER];
-  const child = spawn(prlimitPath(), prlimitArgs(parserAddressSpace(body.length), argv), { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+  const space = parserAddressSpace(body.length);
+  const child = spawn(prlimitPath(), prlimitArgs(space, argv), { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
   const stop = (): void => {
     // The whole group: the parser and the compiler it started.
     try {
@@ -255,7 +256,10 @@ async function askOnce(
         resolve(outcome);
       };
       const failed = (why: string, stalled = false): void => {
-        if (!settled) done({ error: parserFailed(why, err.end(), where, err.stage), stalled });
+        if (settled) return;
+        const stderr = err.end();
+        const memory = /heap out of memory|Array buffer allocation failed/i.test(stderr) ? ` (out of memory within its address space of ${String(Math.floor(space / 1024 / 1024))} MiB; split very large files)` : "";
+        done({ error: parserFailed(`${why}${memory}`, stderr, where, err.stage), stalled });
       };
       const timer = setTimeout(() => {
         stop();

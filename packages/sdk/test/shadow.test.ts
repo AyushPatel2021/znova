@@ -655,3 +655,27 @@ test("the parser runs with an address space for its request and a core limit of 
   assert.equal(uses.length, prlimitSpawns.length + 1, `a spawn that is not prlimit with prlimitArgs:\n${uses.join("\n")}`);
   assert.equal((source.match(/--as=|--core=/g) ?? []).length, 0, "a limit outside prlimitArgs");
 });
+
+test("a parser that runs out of memory under its address space fails once, coded, with the out-of-memory hint", async () => {
+  await withScratch(async (dir) => {
+    const log = join(dir, "parser.log");
+    writeFileSync(log, "");
+    const memory = new URL("./fixtures/shadow/memory.ts", import.meta.url).pathname;
+    const sources = new Map([["parser-log.ts", `// ${log}\n`]]);
+    const error = await findShadowedBuilders(sources, { timeoutMs: FAR_MS, parser: memory }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    assert.ok(error instanceof DefinitionError, String(error));
+    assert.equal(error.code, "ZN-M036");
+    // The parser's own exit, never the time bound: it failed at once with V8's allocation error.
+    assert.match(error.message, /^ZN-M036: the check of today, always and never failed \(exit code 1\) \(out of memory within its address space of (\d+) MiB; split very large files\)/);
+    const mib = Number(/address space of (\d+) MiB/.exec(error.message)?.[1]);
+    // The limit it names is the parser's: the base and, for a request of under 4 KB, at most 1 MiB more.
+    const base = PARSER_ADDRESS_SPACE_BYTES / 1024 / 1024;
+    assert.ok(mib >= base && mib <= base + (4096 * PARSER_ADDRESS_SPACE_PER_BYTE) / 1024 / 1024, error.message);
+    assert.match(error.message, /Array buffer allocation failed/);
+    // A parser that failed is never tried again: only a stalled compiler is (CHECK_TRIES).
+    assert.equal(readFileSync(log, "utf8"), "started\n");
+  });
+});
