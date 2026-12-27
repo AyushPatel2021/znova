@@ -512,15 +512,6 @@ mod tests {
                 "install-0009-release-sync"
             ]
         );
-        // The release's key: a nullable column, no default, nothing rewritten (#849).
-        assert_eq!(
-            lists[10]
-                .ops
-                .iter()
-                .flat_map(DdlOp::statements)
-                .collect::<Vec<_>>(),
-            ["ALTER TABLE \"zn_schema_release\" ADD COLUMN \"sync_sha256\" text"]
-        );
         let relaxed: Vec<String> = lists[6].ops.iter().flat_map(DdlOp::statements).collect();
         let relaxed = relaxed.join("\n");
         assert!(relaxed.contains("\"zn_relaxed_column\""), "{relaxed}");
@@ -621,5 +612,26 @@ mod tests {
         // Its indexes are built concurrently, op by op like the queue's, each skipped when present,
         // so a stopped run resumes.
         assert!(!files.ops.iter().all(DdlOp::in_transaction));
+    }
+
+    /// The release's key (#849): last in the list, a nullable column with no default, so nothing is
+    /// rewritten or backfilled.
+    #[test]
+    fn the_release_key_is_a_nullable_column_added_last() {
+        let role = Ident::new("zn_app").ok().and_then(|i| AppRole::new(i).ok());
+        let Some(lists) = role.and_then(|r| framework_migrations(&r).ok()) else {
+            panic!("the lists build");
+        };
+        let Some(last) = lists.last() else {
+            panic!("no list");
+        };
+        assert_eq!(last.id, RELEASE_SYNC_MIGRATION);
+        assert_eq!(
+            last.ops
+                .iter()
+                .flat_map(DdlOp::statements)
+                .collect::<Vec<_>>(),
+            ["ALTER TABLE \"zn_schema_release\" ADD COLUMN \"sync_sha256\" text"]
+        );
     }
 }

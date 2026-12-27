@@ -236,13 +236,14 @@ fn an_across_role_that_could_read_across_tenants_never_serves() -> Result {
         ))
         .await?;
         let checks = async {
-            // A role fit in itself still owns none of the functions: refused for that, last.
+            // A role fit in itself still owns none of the functions: refused for that, last (the
+            // first reviewed signature by name, #849).
             let owns_none = across_refusal(&s, &role).await?;
             assert!(
                 refused_for(
                     owns_none.as_deref(),
                     &role,
-                    "function \"zn_cascade_tenants(text[], int8, int4)\""
+                    "function \"zn_behind_tenants(int8, int8, int4)\""
                 ),
                 "{owns_none:?}"
             );

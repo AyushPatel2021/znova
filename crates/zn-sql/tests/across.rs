@@ -25,8 +25,9 @@
 //!    exclusive, each tenant's phase key, and the delete action of a foreign key;
 //! 10. the parked jobs' listing (#753);
 //! 11. the listing of the tenants behind a release answers the ids of the tenants under no hold with
-//!    no finished data half since the release and nothing else, in keyset walks of at most 10,000
-//!    tenants with a marker row, one statement a walk, to the application role only (#849).
+//!     no finished data half since the release (nor one of its own target) and nothing else, in
+//!     keyset walks of at most 10,000 tenants with a marker row, one statement a walk, to the
+//!     application role only (#849).
 mod common;
 
 use std::error::Error;

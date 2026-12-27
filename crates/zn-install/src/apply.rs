@@ -417,14 +417,7 @@ pub(crate) async fn schema(
         // Recorded first, so a run that stops part way can only be resumed toward this target.
         // Marked in the same statement, so a run that stops right after resumes it as this
         // framework's own release.
-        None => m
-            .insert_release_marked(
-                (ReleasePhase::Expanding, &sha, &gate.sync_key),
-                next.to_json()?,
-                view.own_ms,
-            )
-            .await
-            .map_err(InstallError::db("recording the schema release"))?,
+        None => record(m, (&sha, &gate.sync_key), next.to_json()?, view.own_ms).await?,
     };
     out.ran += expand(m, &plan, (id, &view), gate, edges, &mut out.cascade).await?;
     (out.release, out.numbered) = (Some(id), r.expanding.is_none() || r.numbered.expanding);
@@ -1462,6 +1455,23 @@ async fn refuse_behind(
         tenants: behind.iter().map(|t| t.0).collect(),
         new_target,
     })
+}
+
+/// Records the release of plan `sha` expanding toward `state`, with the key of the run's target
+/// (`key`: a tenant whose finished target holds it is not behind this release) and the framework's
+/// mark of G `wait_ms`, in one statement; its id.
+///
+/// # Errors
+/// `ZN-M080`.
+async fn record(
+    m: &Migrator,
+    (sha, key): (&str, &str),
+    state: serde_json::Value,
+    wait_ms: i64,
+) -> Result<i64, InstallError> {
+    m.insert_release_marked((ReleasePhase::Expanding, sha, key), state, wait_ms)
+        .await
+        .map_err(InstallError::db("recording the schema release"))
 }
 
 #[cfg(test)]
