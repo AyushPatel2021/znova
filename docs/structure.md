@@ -238,7 +238,11 @@ znova/
                                   `tests/view_vectors.rs` (`spec/vectors/views.json`),
                                   `benches/views_merge.rs`,
                                   `check/callers.rs` (caller checks, decisions 2.2: `ZN-E540`-`E543`)
-                                  and `tests/callers.rs` with `spec/vectors/checks.json`
+                                  and `tests/callers.rs` with `spec/vectors/checks.json`,
+                                  money and languages (decisions 7.20): `registry/currency.rs` (the
+                                  currency model, `Registry::currency`), the principal's language in
+                                  `registry/principal.rs` (`ZN-E478`), `check/money.rs` (`ZN-E470`,
+                                  `E472`-`E474`, `E479`; `E471` in `check/formula.rs`), `tests/money.rs`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
