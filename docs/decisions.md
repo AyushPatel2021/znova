@@ -5656,7 +5656,10 @@ measured unless marked as a guess.
   filter call too). Backstop on reads only (`ApiError::read`): a class 22 SQLSTATE that still reaches a
   search, count, group, grouped, read, related or audit read is `400 ZN-F204` with generic text, no
   pointer, logged at warn with its SQLSTATE and never the value. Not in `db_answer`: there it would also
-  turn a fault of a write path into a client 400; writes keep their own mapping (`422`). A hand-made
+  turn a fault of a write path into a client 400; writes keep their own mapping (`422`), and a write's
+  read-back of the committed record (`records::read::one`, which shares the read's `fetch`) maps with
+  `ApiError::db`, because `fetch` takes its mapper from the caller: a refusal after the commit is a server
+  fault, never a client 400 (tested with a policy that refuses only that read). A hand-made
   cursor key past these bounds stays `400 ZN-H457`.
 - **Visibility:** a module references models, roles and fields of its own and of the modules it lists
   directly in `depends`; transitive dependencies are not enough, and a module never sees fields a

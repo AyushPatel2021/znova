@@ -1205,10 +1205,18 @@ fn a_refused_value_reaches_neither_answer_nor_log() -> Result {
         )
         .await?;
         assert_eq!(made.0, StatusCode::CREATED, "{}", made.2);
-        s.owner(
+        // Its database message echoes a canary: 22P02 quotes the text that is not an integer.
+        let boom = "zq-boom844";
+        let echoed = s
+            .owner(&format!("SELECT ('{boom}-' || 1)::int"))
+            .await
+            .err()
+            .ok_or("the cast passed")?;
+        assert!(echoed.to_string().contains(boom), "{echoed}");
+        s.owner(&format!(
             "CREATE POLICY zn_boom ON demo_item AS RESTRICTIVE FOR SELECT \
-             USING (1 / (id - id) = 1)",
-        )
+             USING (('{boom}-' || id)::int = 1)"
+        ))
         .await?;
         sends.push(search(json!(["title", "=", "a"]))?);
         let mut ids = Vec::new();
@@ -1216,13 +1224,13 @@ fn a_refused_value_reaches_neither_answer_nor_log() -> Result {
             let (status, headers, body) = send(&s.app, req).await?;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
             assert!(body.contains("ZN-F204"), "{body}");
-            for canary in [text.as_str(), "84488448", "09:31:07+16"] {
+            for canary in [text.as_str(), "84488448", "09:31:07+16", boom] {
                 assert!(!body.contains(canary), "{canary} in {body}");
             }
             ids.push(request_id(&headers));
         }
         let written = log_text();
-        for canary in [text.as_str(), "84488448", "09:31:07+16"] {
+        for canary in [text.as_str(), "84488448", "09:31:07+16", boom] {
             assert!(!written.contains(canary), "{canary} reached the log");
         }
         for id in ids {

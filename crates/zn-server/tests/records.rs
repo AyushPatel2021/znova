@@ -1069,6 +1069,72 @@ fn a_hand_made_cursor_value_is_refused() -> Result {
                 answer.1
             );
         }
+        // A read and a related list page in a fixed order: demo:item's (title, id) and the notes'
+        // (id). A cursor of any other order is refused before its keys are read, so neither can
+        // carry a decimal or an instant key; each is proven with a key of its own kinds that the
+        // database would refuse (a NUL text, 22021) or that is out of its column's range.
+        let (status, first) = s
+            .post(ACME, USER, "demo:item", "search", &json!({"limit": 1}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let next = first["next"].as_str().ok_or("no search next")?;
+        let id = first["records"][0]["id"].as_i64().ok_or("no id")?;
+        // The real cursor reads; only the swapped key is refused.
+        let real = json!({"ids": [id], "after": next});
+        let (status, page) = s.post(ACME, USER, "demo:item", "read", &real).await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let read = json!({"ids": [id], "after": with_first_key(next, "a\u{0}")?});
+        let answer = s.post(ACME, USER, "demo:item", "read", &read).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H457", Some("/after")),
+            "read: {}",
+            answer.1
+        );
+        for text in ["one", "two"] {
+            s.create(ACME, USER, "demo:note", &json!({"item": id, "text": text}))
+                .await?;
+        }
+        let related = format!("/api/v1/models/demo:item/records/{id}/related/notes");
+        let (status, first) = s
+            .call(
+                axum::http::Method::POST,
+                ACME,
+                &related,
+                Some(USER),
+                Some(&json!({"limit": 1})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let next = first["next"].as_str().ok_or("no related next")?;
+        let (status, page) = s
+            .call(
+                axum::http::Method::POST,
+                ACME,
+                &related,
+                Some(USER),
+                Some(&json!({"limit": 1, "after": next})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let mut body: Json = serde_json::from_slice(&unbase64url(next).ok_or("not a cursor")?)?;
+        body["k"][0] = json!(u64::MAX);
+        let asked = json!({"limit": 1, "after": base64url(body.to_string().as_bytes())});
+        let answer = s
+            .call(
+                axum::http::Method::POST,
+                ACME,
+                &related,
+                Some(USER),
+                Some(&asked),
+            )
+            .await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H457", Some("/after")),
+            "related: {}",
+            answer.1
+        );
         Ok(())
     })?
 }
@@ -1081,9 +1147,8 @@ fn a_read_the_database_refuses_is_400_on_every_read_route() -> Result {
         let id = s
             .create(ACME, USER, "demo:item", &json!({"title": "a"}))
             .await?;
-        s.create(ACME, USER, "demo:note", &json!({"item": id, "body": "n"}))
-            .await
-            .ok();
+        s.create(ACME, USER, "demo:note", &json!({"item": id, "text": "n"}))
+            .await?;
         // Every row read now divides by zero (22012).
         s.owner(
             "CREATE POLICY zn_boom ON demo_item AS RESTRICTIVE FOR SELECT \
@@ -1124,6 +1189,38 @@ fn a_read_the_database_refuses_is_400_on_every_read_route() -> Result {
                 answer.1
             );
         }
+        // A write's read-back keeps the server's mapping: only a row titled "boom" read outside a
+        // writing transaction divides by zero, so the write itself passes (its transaction has an
+        // id) and the read after it, its own statement, is what the database refuses.
+        s.owner(
+            "DROP POLICY zn_boom ON demo_item; \
+             CREATE POLICY zn_boom ON demo_item AS RESTRICTIVE FOR SELECT \
+             USING (title IS DISTINCT FROM 'boom' \
+             OR pg_current_xact_id_if_assigned() IS NOT NULL OR 1 / (id - id) = 1)",
+        )
+        .await?;
+        let written = s
+            .patch(
+                ACME,
+                USER,
+                "demo:item",
+                id,
+                &json!({"version": 1, "values": {"title": "boom"}}),
+            )
+            .await?;
+        assert_eq!(
+            err(&written),
+            (StatusCode::INTERNAL_SERVER_ERROR, "ZN-H499", None),
+            "{}",
+            written.1
+        );
+        // The write committed: the refusal came from the read after it.
+        s.owner("DROP POLICY zn_boom ON demo_item").await?;
+        let (status, body) = s.get(ACME, USER, "demo:item", id).await?;
+        assert_eq!(
+            (status, &body["record"]["title"], &body["record"]["version"]),
+            (StatusCode::OK, &json!("boom"), &json!(2))
+        );
         Ok(())
     })?
 }

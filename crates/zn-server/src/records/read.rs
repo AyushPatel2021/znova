@@ -104,13 +104,16 @@ impl Fetched<'_> {
 /// # Errors
 /// Field, order, cursor (`400 ZN-H457`) and database errors; `422 ZN-H450` when one record with
 /// these fields could hold more values than one answer may, and `503 ZN-H452` when no answer
-/// memory comes (nothing is sent then).
+/// memory comes (nothing is sent then). Any other database error is answered by `db_error`: a
+/// read route passes [`ApiError::read`], a write's read-back [`ApiError::db`], so a value the
+/// database refuses after a write committed is never a client `400` (#844).
 pub async fn fetch<'a>(
     state: &'a AppState,
     caller: &'a Caller,
     model: &'a Model,
     scope: &Scope,
     q: Query<'a>,
+    db_error: fn(&DbError) -> ApiError,
 ) -> Result<Fetched<'a>, ApiError> {
     let reg = state.registry();
     let sel = select(reg, model, q.fields.as_deref(), q.defaults)?;
@@ -210,7 +213,7 @@ pub async fn fetch<'a>(
         Ok(rows) => rows,
         // `fit` keeps every read within the bound; should one slip past, it is the same answer.
         Err(DbError::AnswerCells { asked, max }) => return Err(page::too_wide(asked, max)),
-        Err(e) => return Err(ApiError::read(&e)),
+        Err(e) => return Err(db_error(&e)),
     };
     Ok(Fetched { plan, rows, paged })
 }
@@ -241,7 +244,8 @@ pub async fn one(
         after: None,
         paging: Paging::One,
     };
-    let found = fetch(state, caller, model, &scope, q).await?;
+    // A write's read-back: the write committed, so a database refusal here is a server fault.
+    let found = fetch(state, caller, model, &scope, q, ApiError::db).await?;
     if found.is_empty() {
         return Ok(None);
     }
@@ -325,7 +329,7 @@ pub async fn search(
         after,
         paging: Paging::Search,
     };
-    let found = fetch(&state, &caller, model, &scope, q).await?;
+    let found = fetch(&state, &caller, model, &scope, q, ApiError::read).await?;
     Ok(response(StatusCode::OK, found.body(true)?))
 }
 
@@ -361,7 +365,7 @@ pub async fn read_many(
         after: opt_after(b)?,
         paging: Paging::Ids(ids.len()),
     };
-    let found = fetch(&state, &caller, model, &scope, q).await?;
+    let found = fetch(&state, &caller, model, &scope, q, ApiError::read).await?;
     Ok(response(StatusCode::OK, found.body(true)?))
 }
 
@@ -389,7 +393,7 @@ pub async fn read_one(
         after: None,
         paging: Paging::One,
     };
-    let found = fetch(&state, &caller, model, &scope, q).await?;
+    let found = fetch(&state, &caller, model, &scope, q, ApiError::read).await?;
     if found.is_empty() {
         return Err(ApiError::no_record(id));
     }

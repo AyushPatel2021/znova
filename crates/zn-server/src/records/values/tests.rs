@@ -66,6 +66,10 @@ fn every_kind_accepts_its_form() {
         &json!("2026-01-31T09:30:00.123+05:30"),
         Value::Timestamp("2026-01-31T09:30:00.123+05:30".into()),
     );
+    // The widest offsets Postgres takes, one minute inside the refused 16:00 (#844).
+    for edge in ["2026-01-31T09:30:00+15:59", "2026-01-31T09:30:00-15:59"] {
+        ok("seen_at", &json!(edge), Value::Timestamp(edge.into()));
+    }
     ok("state", &json!("ready"), Value::Text("ready".into()));
     ok(
         "data",
