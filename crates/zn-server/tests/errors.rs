@@ -627,7 +627,8 @@ fn on_tenant_table(template: &str, role: &str) -> String {
 /// session then asks for the line, and Postgres ends the deadlock by rolling the change back (the
 /// session waits out a minute before it looks, so the change, at the default second, is always the
 /// one chosen; the write lane's lock bound, 2 s, is longer). The change answers `409 ZN-H454` with
-/// `Retry-After: 1` and wrote nothing; repeated, it is saved.
+/// `Retry-After: 1`, the write lane counts one lost deadlock, and nothing was written; repeated, it
+/// is saved.
 #[test]
 fn a_write_lost_to_a_deadlock_answers_a_conflict_to_retry() -> Result {
     zn_sql::block_on(async {
@@ -691,6 +692,20 @@ fn a_write_lost_to_a_deadlock_answers_a_conflict_to_retry() -> Result {
                 .and_then(|v| v.to_str().ok()),
             Some("1")
         );
+        // A lost deadlock, not a lock wait past its bound (also `409 ZN-H454`): the server's own
+        // counter says so, which no other test's server can move.
+        let text = zn_server::metrics::Metrics::new(
+            zn_server::metrics::sources(&s.state, None),
+            None,
+            zn_server::metrics::Limits {
+                per_window: 1,
+                window: std::time::Duration::from_secs(60),
+                timeout: std::time::Duration::from_secs(1),
+            },
+        )
+        .render();
+        let lost = "zn_db_deadlocks_total{pool=\"requests\",lane=\"write\"} 1";
+        assert!(text.contains(lost), "{lost}: {text}");
         // Nothing was written; nothing in the answer names the statement, a table or a pid.
         for hidden in ["sales_", "deadlock", "process", "SELECT", "UPDATE"] {
             assert!(!body.to_string().contains(hidden), "{hidden}: {body}");

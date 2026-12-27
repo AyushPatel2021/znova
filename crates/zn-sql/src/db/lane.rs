@@ -29,7 +29,7 @@ use tokio_postgres::Client;
 
 use super::generic::Slots;
 use super::{Owned, lock};
-use crate::error::{DEADLOCK_DETECTED, DbError};
+use crate::error::{DEADLOCK_DETECTED, DbError, LOCK_NOT_AVAILABLE};
 use crate::query::TenantId;
 
 /// A lane of connections, as errors, logs and metrics name it.
@@ -196,8 +196,17 @@ impl Counters {
                 sqlstate: Some(s),
                 message,
                 ..
-            } if (s == "55P03" || s == DEADLOCK_DETECTED) && lane != Lane::Write => {
-                DbError::ReadLocked { lane, message }
+            } if (s == LOCK_NOT_AVAILABLE || s == DEADLOCK_DETECTED) && lane != Lane::Write => {
+                let sqlstate = if s == DEADLOCK_DETECTED {
+                    DEADLOCK_DETECTED
+                } else {
+                    LOCK_NOT_AVAILABLE
+                };
+                DbError::ReadLocked {
+                    lane,
+                    sqlstate,
+                    message,
+                }
             }
             other => other,
         });
@@ -863,6 +872,7 @@ mod tests {
                 read,
                 Some(DbError::ReadLocked {
                     lane: Lane::Point,
+                    sqlstate: "55P03",
                     ..
                 })
             ),
@@ -936,6 +946,7 @@ mod tests {
                 read,
                 Some(DbError::ReadLocked {
                     lane: Lane::Point,
+                    sqlstate: "40P01",
                     ..
                 })
             ),

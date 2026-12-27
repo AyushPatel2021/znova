@@ -247,24 +247,11 @@ impl ApiError {
                     "the database is busy; retry shortly",
                 )
             }
-            // A read waits only behind a schema change holding its table: busy, not a conflict
-            // over a record.
-            DbError::ReadLocked { lane, .. } => {
-                tracing::warn!(
-                    code = code::BUSY,
-                    lane = lane.name(),
-                    sqlstate = "55P03",
-                    "a read waited past its lock bound behind a schema change"
-                );
-                Self::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    code::BUSY,
-                    "the database is busy; retry shortly",
-                )
-            }
+            // A read waits only behind a schema change holding its table.
+            DbError::ReadLocked { lane, sqlstate, .. } => read_locked(*lane, sqlstate),
             DbError::Query {
                 sqlstate: Some(s), ..
-            } if s == "57014" => {
+            } if s == zn_sql::QUERY_CANCELED => {
                 tracing::warn!(code = code::SLOW, sqlstate = %s, "a statement ran past its bound");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -275,7 +262,15 @@ impl ApiError {
             }
             DbError::Query {
                 sqlstate: Some(s), ..
-            } if s == "55P03" || s == "40P01" || s == "40001" => lost_to_another(s),
+            } if [
+                zn_sql::LOCK_NOT_AVAILABLE,
+                zn_sql::DEADLOCK_DETECTED,
+                zn_sql::SERIALIZATION_FAILURE,
+            ]
+            .contains(&s.as_str()) =>
+            {
+                lost_to_another(s)
+            }
             DbError::Ended(_) => {
                 tracing::warn!(code = code::TIMEOUT, error = %e, "the server ended the transaction");
                 Self::new(
@@ -452,7 +447,7 @@ fn aggregate_busy(tenant_share: bool, waited_ms: u64) -> ApiError {
 /// `409 ZN-H454`: a write's lock wait ran past its bound (`55P03`), or the write lost a deadlock
 /// (`40P01`) or a serialization conflict (`40001`) and was rolled back; the log line says which.
 fn lost_to_another(sqlstate: &str) -> ApiError {
-    let what = if sqlstate == "55P03" {
+    let what = if sqlstate == zn_sql::LOCK_NOT_AVAILABLE {
         "a lock wait ran past its bound"
     } else {
         "a transaction lost to another"
@@ -462,6 +457,22 @@ fn lost_to_another(sqlstate: &str) -> ApiError {
         StatusCode::CONFLICT,
         code::LOCKED,
         "another change holds this record; retry shortly",
+    )
+}
+
+/// `503`, busy: a read waited behind a schema change (`55P03`) or lost a deadlock there (`40P01`),
+/// never a conflict over a record; the log line names the SQLSTATE it saw.
+fn read_locked(lane: zn_sql::Lane, sqlstate: &str) -> ApiError {
+    let what = if sqlstate == zn_sql::DEADLOCK_DETECTED {
+        "a read lost a deadlock behind a schema change"
+    } else {
+        "a read waited past its lock bound behind a schema change"
+    };
+    tracing::warn!(code = code::BUSY, lane = lane.name(), sqlstate, "{what}");
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::BUSY,
+        "the database is busy; retry shortly",
     )
 }
 
@@ -567,6 +578,7 @@ mod tests {
             (
                 DbError::ReadLocked {
                     lane: zn_sql::Lane::Range,
+                    sqlstate: zn_sql::LOCK_NOT_AVAILABLE,
                     message: "canceling statement due to lock timeout".into(),
                 },
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -658,6 +670,7 @@ mod tests {
             },
             DbError::ReadLocked {
                 lane: zn_sql::Lane::Point,
+                sqlstate: zn_sql::DEADLOCK_DETECTED,
                 message: "x".into(),
             },
             DbError::CommitUnknown("x".into()),

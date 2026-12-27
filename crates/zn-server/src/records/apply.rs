@@ -864,11 +864,15 @@ impl<'a> Writer<'a> {
 }
 
 /// A credential error of the write path as an answer, keeping its `ZN-A5xx` code; a database
-/// failure (also the audit record's append) answers as every channel's ([`ApiError::db`]), so a lock
-/// wait or a lost deadlock is `409 ZN-H454` with `Retry-After`, not a `500` (#762).
+/// failure answers as every channel's ([`ApiError::db`]), so a lock wait or a lost deadlock is `409
+/// ZN-H454` with `Retry-After`, not a `500` (#762).
 pub(crate) fn auth_error(e: &zn_auth::AuthError) -> ApiError {
     use zn_auth::AuthError;
     use zn_sql::audit::AuditError;
+    // `Audit(Append)` is defensive: a lock wait or a lost deadlock at the audit append comes back
+    // as `AuthError::Database` (zn-auth's `store.rs` `write_error`), so today this arm sees only the
+    // append's shape error (`DbError::Decode`), a `500` either way. It stays so a future path that
+    // keeps the audit wrapper still answers as every channel does.
     if let AuthError::Database(db) | AuthError::Audit(AuditError::Append(db)) = e {
         return ApiError::db(db);
     }
@@ -2877,7 +2881,7 @@ mod tests {
         for e in [
             AuthError::Database(lost("40P01")),
             AuthError::Database(lost("55P03")),
-            AuthError::Audit(AuditError::Append(lost("40P01"))),
+            AuthError::Database(lost("40001")),
         ] {
             let answer = super::auth_error(&e);
             assert_eq!(
@@ -2893,6 +2897,13 @@ mod tests {
         // Any other database failure stays a 500, and a credential refusal keeps its own code.
         let other = super::auth_error(&AuthError::Database(lost("23505")));
         assert_eq!(other.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        // The audit append's own error, the one shape that reaches its arm, answers as
+        // `ApiError::db` does: a `500` without its text.
+        let shape = DbError::Decode("the audit append answered another shape than one seq".into());
+        let audit = super::auth_error(&AuthError::Audit(AuditError::Append(shape.clone())));
+        let db = crate::error::ApiError::db(&shape);
+        assert_eq!((audit.status, audit.code), (db.status, db.code));
+        assert_eq!(audit.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
         let taken = super::auth_error(&AuthError::LoginTaken);
         assert_eq!(taken.code, "ZN-A517");
     }

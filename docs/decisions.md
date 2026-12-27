@@ -17820,7 +17820,9 @@ on the same events and run through the same job kinds and the same access path.
   than deadlock. A lock not granted within `ZN_DB_LOCK_TIMEOUT_MS` (`55P03`) answers `409 ZN-H454` with
   `Retry-After`, as any write does; a lost deadlock (`40P01`) and a serialization failure (`40001`) answer the same
   `409 ZN-H454` with `Retry-After: 1` (as built, #762: `ApiError::db`, also for a credential write through
-  `auth_error`; the transaction was rolled back, so nothing was saved), and the write's normal retry
+  `auth_error`, where a lock wait or a lost deadlock, the audit append's included, arrives as
+  `AuthError::Database`; its `Audit(Append)` arm only ever sees the append's shape error and stays as a defence;
+  the transaction was rolled back, so nothing was saved), and the write's normal retry
   rule applies: a client retries after `Retry-After`, with its `Idempotency-Key` when it sent one (section 3
   "Request keys"); in a job they are transient and retry.
 - **Recursion and loops, in the transaction.** A commit trigger's ops may fire commit triggers again: each level is
@@ -25891,7 +25893,8 @@ measurement asks for one).
   channel built on them): `57014` `503 ZN-H453` `Retry-After: 2` with the fix to narrow the request or
   use the capped count; `55P03` on a writer, and a transaction lost to another (a deadlock `40P01` or a
   serialization failure `40001`, rolled back; #762), `409 ZN-H454` `Retry-After: 1` (another change holds the
-  record); `55P03` or `40P01` on a reader or scanner (`DbError::ReadLocked`: a read takes no row lock, so a
+  record); `55P03` or `40P01` on a reader or scanner (`DbError::ReadLocked`, which keeps the SQLSTATE it saw for its
+  text, its log line and retries: a read takes no row lock, so a
   schema change holds its table; 7.14's mapping is for writes) and `ZN-S327` `503 ZN-H452` `Retry-After: 1`
   (busy, not a conflict over a record); the transaction ended by the server (`25P03`, `25P04`, `57P01`-`57P03`, the connection
   lost inside it or at `ROLLBACK`: `DbError::Ended`, `ZN-S320`, nothing committed) `503 ZN-H419` like
