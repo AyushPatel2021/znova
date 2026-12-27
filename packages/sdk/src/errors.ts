@@ -112,6 +112,12 @@ export const CODES = {
   view: "ZN-E519",
   /** A view root's `label` is blank. */
   blank: "ZN-E119",
+  /** The element policy of a view's markup (decisions 4.4 part 5): an element, attribute, URL, directive, argument or modifier refused, a name outside its grammar, two forms of one key. */
+  viewPolicy: "ZN-E530",
+  /** An explicit id of a view's markup is malformed, bound, or written twice in one file (decisions 4.4 part 4). */
+  viewId: "ZN-E533",
+  /** A view patch file is malformed (decisions 4.4 part 6): its root, blocks, ops, op attributes, target grammar, place and index, counts, set keys, wrap content. */
+  viewPatch: "ZN-E535",
   /** A caller check reads past the written row: another model, a `ref_many` or `children` field, or a computed field. */
   callerRead: "ZN-M200",
   /** A caller check's condition names none of `me.user`, `me.company` and `me.companies`, or names `me.tenant`. */
