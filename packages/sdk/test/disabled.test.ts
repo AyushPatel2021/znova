@@ -6,8 +6,9 @@ import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { requireDisabled } from "../src/disabled.ts";
+import { requireDisabled, requireNoDisabledReferences } from "../src/disabled.ts";
 import { requireModelFiles } from "../src/load.ts";
+import type { ManifestJson } from "../src/manifest.ts";
 import { defineModule } from "../src/module.ts";
 import { build, copyExample, MODEL_TS, withScratch, writeModule } from "./helpers.ts";
 
@@ -249,4 +250,32 @@ test("a disabled extension follows its owner's rename through the owner's stable
     const back = await build({ dir: ext, frozen: true });
     assert.deepEqual(back.manifest.extensions?.[0]?.fields.map((f) => [f.name, f.stable_id]), [["note", 1], ["memo", 2]]);
   });
+});
+
+test("a caller check reaching a disabled extension's field is refused like a where check", () => {
+  // A hand-built manifest: model() refuses a path through a reference in a caller check first (ZN-M200), so
+  // only a manifest built another way reaches this, and the refusal must hold there too.
+  const field = (name: string, type: object): object => ({ name, stable_id: 1, label: name, help: "h", type });
+  const manifest = (filter: unknown): ManifestJson =>
+    ({
+      format: 1,
+      module: { name: "crm", version: "0.1.0", framework: "^0.1", label: "CRM", summary: "Leads", depends: ["contacts"] },
+      models: [
+        {
+          id: "crm:lead",
+          stable_id: 1,
+          label: "Lead",
+          help: "h",
+          fields: [field("contact", { kind: "ref", target: "contacts:contact" }), field("owner", { kind: "int" })],
+          constraints: [{ kind: "caller", name: "mine", filter, message: "Not yours" }],
+        },
+      ],
+    }) as ManifestJson;
+  const kept = { models: [], extensions: [{ module: "contacts", model: 1, target: "contacts:contact", fields: ["rank"] }] };
+  assert.throws(
+    () => requireNoDisabledReferences(manifest({ or: [["contact.rank", "=", 1], ["owner", "=", { $ctx: "user" }]] }), ["models/contacts_contact.ts"], kept),
+    /ZN-M042: [^]*caller check mine of crm:lead uses contacts:contact\.rank/,
+  );
+  // A caller check on the row's own fields reaches nothing switched off.
+  requireNoDisabledReferences(manifest(["owner", "=", { $ctx: "user" }]), ["models/contacts_contact.ts"], kept);
 });

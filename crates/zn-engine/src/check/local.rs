@@ -33,7 +33,8 @@ pub(super) fn check(m: &Manifest, findings: &mut Vec<Finding>) {
         for (k, constraint) in model.constraints.iter().enumerate() {
             let (crate::manifest::Constraint::Unique { name, message, .. }
             | crate::manifest::Constraint::Check { name, message, .. }
-            | crate::manifest::Constraint::Logic { name, message, .. }) = constraint;
+            | crate::manifest::Constraint::Logic { name, message, .. }
+            | crate::manifest::Constraint::Caller { name, message, .. }) = constraint;
             let cat = format!("{at}/constraints/{k}");
             if !is_snake(name) {
                 c.error(

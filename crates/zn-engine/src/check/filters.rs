@@ -62,7 +62,7 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
     }
 }
 
-fn compile(
+pub(super) fn compile(
     reg: &Registry,
     ctx: &Ctx,
     model: &Model,

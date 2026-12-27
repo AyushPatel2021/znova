@@ -56,6 +56,7 @@ znova/
   spec/vectors/views.json                                 ● shared cases of the views pipeline: sources, entries, expected findings (decisions 4.4 part 3)
   spec/vectors/url.json                                   ● static link cases of zn_template::url's mail and app modes (decisions 4.4 part 5)
   spec/vectors/grammars.json                              ● names the view policy's grammars take and refuse, Rust + TS; patterns outside the subset (decisions 4.4 part 3)
+  spec/vectors/checks.json                                ● caller checks: refusals with their findings and the meaning per caller kind, Rust + TS + server (decisions 2.2)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
     zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
@@ -234,8 +235,10 @@ znova/
                                   `check/view_tree.rs` (each file's tree, `ZN-E519`, `E530`-`E533`),
                                   `check/view_patches.rs` (patch files and the merged trees,
                                   `E532`-`E538`), `tests/view_tree.rs`, `tests/view_patches.rs`,
-                                  `tests/view_vectors.rs` (`spec/vectors/views.json`) and
-                                  `benches/views_merge.rs`
+                                  `tests/view_vectors.rs` (`spec/vectors/views.json`),
+                                  `benches/views_merge.rs`,
+                                  `check/callers.rs` (caller checks, decisions 2.2: `ZN-E540`-`E543`)
+                                  and `tests/callers.rs` with `spec/vectors/checks.json`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in

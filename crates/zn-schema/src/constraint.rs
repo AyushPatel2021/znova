@@ -42,9 +42,11 @@ impl Planner<'_> {
                             Some(zn_engine::manifest::CHECK_UNPLANNED_FIX.into()),
                         ));
                     }
-                    // Logic constraints are checked on write; nothing in the schema (a check the planner
-                    // renders would be planned here).
-                    Constraint::Logic { .. } | Constraint::Check { .. } => {}
+                    // Logic and caller checks are judged on write; nothing in the schema (risk R0,
+                    // decisions 2.2 "Caller checks"; a check the planner renders would be planned here).
+                    Constraint::Logic { .. }
+                    | Constraint::Caller { .. }
+                    | Constraint::Check { .. } => {}
                     Constraint::Unique { name, fields, .. } => {
                         let Some(columns) = self.unique_columns(&key, fields, entry.module, &at)
                         else {

@@ -253,7 +253,7 @@ struct Checks<'a, 'f> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rule {
     /// Equality, `in` and null tests on a lookup field, null tests on any other (record rules,
-    /// `immutable_when`, schedule filters: the compiler hashes the operand).
+    /// `immutable_when`, schedule filters, caller checks: the compiler hashes the operand).
     Lookup,
     /// Null tests only: a database check cannot hash its operand.
     NullOnly,
@@ -458,6 +458,11 @@ impl Checks<'_, '_> {
                 Constraint::Check { filter, .. } => {
                     let at = format!("{base}/constraints/{k}/filter");
                     self.filter(filter, &at, &module, Rule::NullOnly);
+                }
+                // Compiled like a record rule, under the caller's context (decisions 2.2).
+                Constraint::Caller { filter, .. } => {
+                    let at = format!("{base}/constraints/{k}/filter");
+                    self.filter(filter, &at, &module, Rule::Lookup);
                 }
                 Constraint::Logic { .. } => {}
             }
