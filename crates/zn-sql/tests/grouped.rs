@@ -605,3 +605,108 @@ async fn a_read_over_the_cell_bound_is_refused_before_it_is_sent() -> Result {
     assert_eq!(Db::connect(&c).await?.grouped(&q).await?.groups.len(), 3);
     Ok(())
 }
+
+// ── A ref key read only after the tenant is set, whatever the join method | #848 ──
+
+/// Each group's key id and display as one read answers them.
+type Keys = Vec<(Option<i64>, Option<String>)>;
+
+/// The owner key of [`a_ref_key_names_its_target_only_under_its_scope`], read scoped on one
+/// connection as `zn_app` after `methods` (`SET` statements telling the planner which joins to
+/// avoid): each group's key id and display, and the statement's plan.
+async fn keys_avoiding(t: &TestDb, methods: &str) -> Result<(Keys, Vec<String>)> {
+    let mut q = cards(&[("owner", true)], 20, 1);
+    q.key_refs = vec![RefJoin {
+        column: col("t0", "owner"),
+        from: table("person", "k1"),
+        filter: Cond::True,
+        display: Some(id("name")),
+        inner: false,
+    }];
+    let st = scoped_grouped_read(&q)?;
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    c.batch_execute(methods).await?;
+    let params = texts(&st)?;
+    let refs: Vec<(&(dyn ToSql + Sync), Type)> = params
+        .iter()
+        .map(|p| (p as &(dyn ToSql + Sync), Type::TEXT))
+        .collect();
+    let lines = c
+        .query_typed(&format!("EXPLAIN (COSTS OFF, VERBOSE) {}", st.sql), &refs)
+        .await?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect::<std::result::Result<_, _>>()?;
+    let keys = c
+        .query_typed(&st.sql, &refs)
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get("j0")?, r.try_get("j1")?)))
+        .collect::<std::result::Result<_, tokio_postgres::Error>>()?;
+    Ok((keys, lines))
+}
+
+/// The name of the nearest join node above plan node `at`; `None` when no join is above it.
+fn join_above(lines: &[String], at: usize) -> Option<&str> {
+    let indent = |l: &str| l.len() - l.trim_start_matches([' ', '-', '>']).len();
+    let node = |l: &str| l.trim_start().starts_with("->") || !l.starts_with(' ');
+    let mut depth = indent(&lines[at]);
+    for line in lines[..at].iter().rev() {
+        if !node(line) || indent(line) >= depth {
+            continue;
+        }
+        depth = indent(line);
+        let name = line.trim_start_matches([' ', '-', '>']);
+        if name.starts_with("Nested Loop") || name.contains(" Join") {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Told to avoid a nested loop (so free to pick a hash or merge join), then a hash join too, then
+/// a merge join instead: the plan shape is the proof. The key's target is still read per group, by
+/// a nested loop under the tenant lateral, behind a gate holding the tenant setting's `set_config`,
+/// so its row level policy (an init plan reading the setting) cannot run before the setting is set
+/// (#848: a plain join beside the lateral, or a lateral Postgres pulls up into one, could become a
+/// merge or hash join whose target side read the policy with no gate before it). The values are
+/// checked too, but prove nothing alone: the old renderer still returned them in this fixture.
+#[tokio::test]
+async fn a_ref_key_keeps_its_display_under_every_join_method() -> Result {
+    let t = TestDb::new("sql", &schema()).await?;
+    let named = vec![
+        (Some(1), Some("Ada".to_owned())),
+        (Some(2), Some("Hid".to_owned())),
+        (None, None),
+    ];
+    for methods in [
+        "SET enable_nestloop = off",
+        "SET enable_nestloop = off; SET enable_hashjoin = off",
+        "SET enable_nestloop = off; SET enable_mergejoin = off",
+    ] {
+        let (keys, lines) = keys_avoiding(&t, methods).await?;
+        let shown = lines.join("\n");
+        assert_eq!(keys, named, "{methods}\n{shown}");
+        let at = lines
+            .iter()
+            .position(|l| l.contains("public.person k1"))
+            .ok_or_else(|| format!("{methods}: no scan of the key's target\n{shown}"))?;
+        assert!(
+            join_above(&lines, at).is_some_and(|j| j.starts_with("Nested Loop")),
+            "{methods}: the key's target is read per group\n{shown}"
+        );
+        let gate = lines[..at]
+            .iter()
+            .rev()
+            .find(|l| l.contains("One-Time Filter:"))
+            .ok_or_else(|| format!("{methods}: no gate above the key's target\n{shown}"))?;
+        assert!(
+            gate.contains("set_config"),
+            "{methods}: the key's target waits behind the tenant setting: {gate}\n{shown}"
+        );
+    }
+    Ok(())
+}
