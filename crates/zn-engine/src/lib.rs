@@ -12,3 +12,7 @@ pub mod physical;
 pub mod registry;
 // Appended: the view types registry (docs/decisions.md 4.2 part 11.4).
 pub mod view_types;
+// Appended: the views pipeline (docs/decisions.md 4.4): ids, the element policy, the merge of patches,
+// and the components registry.
+pub mod view_components;
+pub mod views;
