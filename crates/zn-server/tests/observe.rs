@@ -1051,3 +1051,108 @@ fn walks_scraped(text: &str) {
         }
     }
 }
+
+// ── the aggregate share | docs/decisions.md 8 "Aggregate share" (#606) ──
+
+#[test]
+fn aggregate_reads_are_counted_by_route_and_outcome_never_by_tenant() -> Result {
+    logs();
+    zn_sql::block_on(async {
+        let canary = ["canary", "agg", "7c3e21"].join("-");
+        // One slot, refusing at once, so a second exact count while one is held is refused; the
+        // scanners wait 7 s for a table lock (below the 8 s statement bound), so the held count keeps
+        // its slot until the holder commits, never for a window the test must finish in.
+        let s = Server::with_pool(&|c| {
+            c.range.lock = Duration::from_secs(7);
+            c.aggregates = zn_sql::db::AggregateSetting::Share(zn_sql::db::AggregateShare {
+                in_flight: 1,
+                per_tenant: 1,
+                wait: Duration::ZERO,
+            });
+        })
+        .await?;
+        let before = scrape(&s);
+        let count = || {
+            request(
+                Method::POST,
+                "/api/v1/models/demo:item/count",
+                Some(USER),
+                Some(&json!({"exact": true, "filter": ["title", "=", canary]})),
+            )
+        };
+        // Admitted: its line carries the wait, never a refusal.
+        let (status, headers, body) = send(&s.app, count()?).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let line = line_of(&request_id(&headers)).ok_or("no line for the count")?;
+        assert!(line["aggregate_wait_ms"].is_number(), "{line}");
+        assert!(line.get("aggregate_refused").is_none(), "{line}");
+        assert_eq!(line["tenant"], s.acme.0);
+        // Refused while another count holds the slot.
+        let holder = lock(&s, "demo:unit").await?;
+        let held = tokio::spawn({
+            let app = s.app.clone();
+            let req = request(
+                Method::POST,
+                "/api/v1/models/demo:unit/count",
+                Some(USER),
+                Some(&json!({"exact": true})),
+            )?;
+            async move { app.oneshot(req).await.ok().map(|r| r.status()) }
+        });
+        let mut holding = false;
+        for _ in 0..4_000 {
+            holding = s.state.db().aggregates().is_some_and(|a| a.in_use == 1);
+            if holding {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(holding, "the held count never took the slot");
+        let (status, headers, body) = send(&s.app, count()?).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(!body.contains(&canary), "{body}");
+        let line = line_of(&request_id(&headers)).ok_or("no line for the refusal")?;
+        assert_eq!(
+            (line["code"].clone(), line["aggregate_refused"].clone()),
+            ("ZN-H731".into(), 1.into()),
+            "{line}"
+        );
+        holder.script("COMMIT").await?;
+        let _ = held.await;
+        // The series: by route and outcome, the wait for the process, the share as a fair pool.
+        let text = scrape(&s);
+        let route = "POST /api/v1/models/{model}/count";
+        for (outcome, least) in [("admitted", 2.0), ("refused_tenant", 1.0)] {
+            let series =
+                format!("zn_aggregate_reads_total{{route=\"{route}\",outcome=\"{outcome}\"}}");
+            assert!(
+                sample(&text, &series) - sample(&before, &series) >= least,
+                "{series}: {text}"
+            );
+        }
+        assert!(
+            sample(&text, "zn_aggregate_wait_seconds_count") >= 3.0,
+            "{text}"
+        );
+        assert_eq!(
+            sample(&text, "zn_fair_permits{pool=\"aggregates_requests\"}"),
+            1.0
+        );
+        assert_eq!(
+            sample(&text, "zn_fair_in_use{pool=\"aggregates_requests\"}"),
+            0.0
+        );
+        // No aggregate series names a tenant; no line, series or answer holds the canary.
+        let series: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && l.contains("aggregate"))
+            .collect();
+        assert!(series.len() >= 10, "{series:?}");
+        for l in series {
+            assert!(!l.contains("tenant=") && !l.contains("tenant_id"), "{l}");
+        }
+        assert!(!text.contains(&canary), "the scrape holds the canary");
+        assert!(!log_text().contains(&canary), "a line holds the canary");
+        Ok(())
+    })?
+}

@@ -292,6 +292,10 @@ znova/
                                   the server writes, keys, cursors and side tables included) and
                                   the answer memory per pool, a tenant at most
                                   half (`db/memory.rs`, `ZN-S335`), live in `tests/stream.rs`;
+                                  `db/aggregate.rs` (the aggregate share: a `zn_fair` slot per
+                                  `query::Whole` statement, a group or an exact count, before answer
+                                  memory and the scanner, `ZN-S337`; decisions 8 "Aggregate share"),
+                                  live in `tests/aggregate.rs`;
                                   `db/bounded.rs` (`ReadBudget`, `Tx::select_within`: the reads of
                                   one logic batch under one byte budget, counted in the caller's
                                   measure as rows decode, decisions 2.1 "Input budget"), live in
@@ -1336,6 +1340,20 @@ ZN_DB_STATEMENT_TIMEOUT_MS 5000,
 ZN_DB_LOCK_TIMEOUT_MS 2000,
 ZN_DB_IDLE_IN_TRANSACTION_MS 15000,
 ZN_DB_TRANSACTION_TIMEOUT_MS 12000;
+the aggregate share, decisions 8 "Aggregate
+share" (groups and exact counts; out of range
+ZN-H733): ZN_AGGREGATE_IN_FLIGHT (half the
+range lane, ZN_DB_SCANNERS or ZN_DB_READERS
+without scanners, at least 1; 1..lane),
+ZN_AGGREGATE_PER_TENANT (in flight / 2, at
+least 1; 1..in flight), ZN_AGGREGATE_WAIT_MS
+1000 (0..5000, 0 refuses at once; then 503
+ZN-H731; the wait plus
+ZN_DB_RANGE_STATEMENT_TIMEOUT_MS below
+ZN_REQUEST_TIMEOUT_MS; upgrading: a range
+statement bound of 9000 or more, valid before,
+now refuses the start naming
+ZN_AGGREGATE_WAIT_MS, so lower one of them);
 jobs, decisions 2.3: ZN_JOBS on,
 ZN_JOBS_WRITERS 2, ZN_JOBS_GRACE 10,
 ZN_JOBS_PER_TENANT (writers - 1),

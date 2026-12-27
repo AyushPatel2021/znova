@@ -234,6 +234,12 @@ pub enum DbError {
     /// them (docs/decisions.md 2.2 "Rows attached during a walk"). Nothing was deleted; retry
     /// shortly.
     Unsettled { tries: u32 },
+    /// `ZN-S337`: an aggregate read (a group, an exact count) found no slot of the request pool's
+    /// aggregate share within its wait ([`crate::DbConfig::aggregates`]; docs/decisions.md 8
+    /// "Aggregate share"); nothing was sent. `tenant_share` when the tenant held its share, else
+    /// every slot was in use: for the log and the metrics only, never the caller's answer. Busy, not
+    /// too big: retry shortly.
+    AggregateBusy { tenant_share: bool, waited_ms: u64 },
 }
 
 impl DbError {
@@ -264,6 +270,7 @@ impl DbError {
             Self::Series { .. } => "ZN-S353",
             Self::CounterMax => "ZN-S351",
             Self::Unsettled { .. } => "ZN-S333",
+            Self::AggregateBusy { .. } => "ZN-S337",
         }
     }
 
@@ -290,7 +297,8 @@ impl DbError {
             Self::Busy { .. }
             | Self::ReadLocked { .. }
             | Self::AnswerMemory { .. }
-            | Self::Unsettled { .. } => Some(Duration::from_secs(1)),
+            | Self::Unsettled { .. }
+            | Self::AggregateBusy { .. } => Some(Duration::from_secs(1)),
             _ => match self.sqlstate() {
                 Some(LOCK_NOT_AVAILABLE) => Some(Duration::from_secs(1)),
                 Some(QUERY_CANCELED) => Some(Duration::from_secs(2)),
@@ -356,6 +364,25 @@ impl DbError {
                  issues or keeps is {}); nothing was committed",
                 crate::sequence::COUNTER_MAX,
                 crate::sequence::COUNTER_MAX - 1
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The text of [`DbError::AggregateBusy`] after its code (#606).
+    fn fmt_aggregate(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AggregateBusy {
+                tenant_share,
+                waited_ms,
+            } => write!(
+                f,
+                "no aggregate slot came within {waited_ms} ms ({}); nothing was sent, retry shortly",
+                if *tenant_share {
+                    "the tenant holds its share"
+                } else {
+                    "every slot is in use"
+                }
             ),
             _ => Ok(()),
         }
@@ -462,6 +489,7 @@ impl fmt::Display for DbError {
                 "the rows below a delete kept changing while it locked them ({tries} walks); \
                  nothing was deleted, retry shortly"
             ),
+            Self::AggregateBusy { .. } => self.fmt_aggregate(f),
         }
     }
 }
@@ -837,5 +865,29 @@ mod tests {
         );
         assert_eq!(e.sqlstate(), None);
         assert_eq!(e.retry_after(), Some(Duration::from_secs(1)));
+    }
+
+    // ── the aggregate share (#606) ──
+
+    #[test]
+    fn aggregate_busy_is_retried_shortly_and_names_its_bound() {
+        for (tenant_share, says) in [
+            (true, "the tenant holds its share"),
+            (false, "every slot is in use"),
+        ] {
+            let e = DbError::AggregateBusy {
+                tenant_share,
+                waited_ms: 1000,
+            };
+            assert_eq!(e.code(), "ZN-S337");
+            assert_eq!(e.sqlstate(), None);
+            assert_eq!(e.retry_after(), Some(Duration::from_secs(1)));
+            let text = e.to_string();
+            assert!(
+                text.starts_with("ZN-S337: no aggregate slot came within 1000 ms (")
+                    && text.contains(says),
+                "{text}"
+            );
+        }
     }
 }

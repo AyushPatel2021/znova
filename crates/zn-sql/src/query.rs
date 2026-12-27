@@ -982,3 +982,31 @@ pub struct LocalTime {
     /// of one condition, so a list of days allocates it once.
     pub zone: std::sync::Arc<str>,
 }
+
+// ── Aggregate reads: statements that read every row their filter matches (#606) ──
+
+/// Whether a statement must read every row its filter matches before it answers, and so takes a
+/// slot of the pool's aggregate share before anything else (docs/decisions.md 8 "Aggregate share").
+/// Fixed by the statement's type, never passed by a caller: every [`Aggregate`] is whole and every
+/// [`Read`] is not, for the reasons each impl gives. A new statement type answers for itself here.
+pub trait Whole {
+    fn whole(&self) -> bool;
+}
+
+impl Whole for Aggregate {
+    /// Always: its groups and measures are computed over the whole filter; `limit` cuts the groups
+    /// it returns, never the rows it reads.
+    fn whole(&self) -> bool {
+        true
+    }
+}
+
+impl Whole for Read {
+    /// Never: its page is limited, its count stops one row past its cap (`LIMIT cap + 1` under the
+    /// `count(*)`), each nested list reads `LIMIT cap + 1` rows under its `array_agg`, and its
+    /// references are joined per row. A page sorted on an order no index covers is still a page, so
+    /// the main list never waits on an aggregate slot.
+    fn whole(&self) -> bool {
+        false
+    }
+}
