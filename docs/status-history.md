@@ -658,3 +658,13 @@ handlers are checked before success (`sandboxHandlers`): a removed handler, or s
 ending the run, fails it. `packages/sdk/test/seal.test.ts` enumerates the live `process` of a process started with the
 sandbox's flags on the pinned Node and fails on a member in neither list, so a Node release that adds one is reviewed
 first. Decisions 4 "Modules" (the sandbox).
+
+## The sandbox's globals seal as an allowlist (2026-12-27)
+
+Both build sandboxes now seal the globals by an allowlist too (`packages/sdk/src/seal.ts` `sealGlobals`):
+`GLOBALS_ALLOWED` names each global left working with its reason, `GLOBALS_LOCKED` the ones reviewed and locked
+(the timers, `MessageChannel`, `MessagePort`, `BroadcastChannel`, `FinalizationRegistry`, `PerformanceObserver`,
+`WebAssembly`, `fetch`, `WebSocket`, web storage), and every global neither names becomes a `ZN-M034` thrower.
+`MEMBERS_LOCKED` locks `AbortSignal.timeout`, `Atomics.waitAsync` and `Atomics.wait`, so module code can no longer
+wait on the clock or keep the event loop alive. `packages/sdk/test/seal-globals.test.ts` enumerates the globals of
+the sandbox on the pinned Node and fails on one in neither list. Decisions 4 "Modules" (the sandbox).
