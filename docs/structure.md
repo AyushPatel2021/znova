@@ -2143,7 +2143,17 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   directory (`cd`, `pushd`, `popd`, a subshell); a posting `gh` under `xargs` is refused; `bash -c`, `sh -c` and
   `eval` are unwrapped as for git, and an inner string that cannot be parsed is refused; `gh pr create --fill`
   passes (the commit-msg hook checks commit messages). Its limits are in decisions 9. It guards the agents; CI is
-  the backstop.
+  the backstop. Lessons as gates (RO6, #348; each self-tested and mutation-checked): `gh pr edit` and `gh issue
+  view` without `--json` (both fail on the Projects classic GraphQL field; `gh issue view N --json ...` works) and
+  `gh api` with `-R` or `--repo` anywhere (the repository goes in the endpoint path) are refused with the call to
+  use (`gh_broken_reason`, read from the parsed call); a test run (`cargo test`, `cargo nextest`, `pnpm test`, `npm
+  test`, `node --test`) piped, at any later stage of its pipeline, into `head`, `grep -q`, `grep -m` (or `--quiet`,
+  `--silent`, `--max-count`) is refused, since the run stops at the first lines and the pipeline exits 0
+  (`cut_run_reason`, on the command with quoted text blanked; a plain `grep`, `grep -c` or `tail` passes); and a
+  target directory (`CARGO_TARGET_DIR=`, also exported or under `env`, or `--target-dir`) is refused unless it is
+  the worktree's own: relative, under the worktree (`git rev-parse --show-toplevel` of the hook's `cwd`),
+  `$PWD`-based, or with the worktree's folder name in one of its path parts (`target_dir_reason`; one directory
+  for several worktrees mixed their branches' crates and built falsely green).
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it
