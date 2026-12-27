@@ -61,18 +61,26 @@ function refuse(why: string, fix: string, code: Code): never {
  * `<name>.vue` or the `<name>.ts` or `<name>.css` of one beside it, every name a view's file name
  * (`isViewName`); at most {@link MAX_VIEWS} views and {@link MAX_VIEW_PATCHES} patches, so at most their sum
  * of `.vue` files before any is read (each kind is counted once the files are read, {@link withViews}).
- * Anything else is ZN-E519.
+ * Only a missing `views` (ENOENT) is no views: a folder that cannot be read (a parent that is a file, no
+ * permission) is refused, never read as empty. Anything else is ZN-E519.
  */
 export function viewFolder(dir: string): string[] {
   const root = join(dir, "views");
   let stat: Stats;
   try {
     stat = lstatSync(root);
-  } catch {
-    return [];
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return [];
+    unreadable("views", error);
   }
   if (!stat.isDirectory()) refuse("views is not a folder", FOLDER_FIX, CODES.view);
-  const files = readdirSync(root).sort();
+  let listed: string[];
+  try {
+    listed = readdirSync(root);
+  } catch (error) {
+    unreadable("views", error);
+  }
+  const files = listed.sort();
   const views = files.filter((f) => f.endsWith(".vue")).map((f) => f.slice(0, -".vue".length));
   if (views.length > MAX_VIEWS + MAX_VIEW_PATCHES) {
     refuse(
@@ -83,7 +91,15 @@ export function viewFolder(dir: string): string[] {
   }
   const names = new Set(views);
   for (const file of files) {
-    if (!lstatSync(join(root, file)).isFile()) refuse(`views/${file} is not a regular file`, FOLDER_FIX, CODES.view);
+    // A folder that can be listed but not searched (read without execute permission) lists its names, then
+    // refuses each lstat.
+    let entry: Stats;
+    try {
+      entry = lstatSync(join(root, file));
+    } catch (error) {
+      unreadable(`views/${file}`, error);
+    }
+    if (!entry.isFile()) refuse(`views/${file} is not a regular file`, FOLDER_FIX, CODES.view);
     const dot = file.lastIndexOf(".");
     const name = dot < 0 ? "" : file.slice(0, dot);
     const extension = dot < 0 ? "" : file.slice(dot);
@@ -209,7 +225,7 @@ export function viewFileOf(dir: string, module: string, name: string, caps: View
   refuseForms(file, root);
   if (root.tag === "patch") {
     for (const beside of [".ts", ".css"]) {
-      if (exists(join(dir, "views", `${name}${beside}`))) refuse(`views/${name}${beside} is beside a view patch`, "a patch brings no script or style: remove the file", CODES.viewPatch);
+      if (exists(join(dir, "views", `${name}${beside}`), `views/${name}${beside}`)) refuse(`views/${name}${beside} is beside a view patch`, "a patch brings no script or style: remove the file", CODES.viewPatch);
     }
     return patchOf({ file, bounds: CODES.viewPatch, ids: new Map() }, module, name, root);
   }
@@ -356,12 +372,31 @@ export function viewCaps(env: Env = process.env): ViewParseCaps {
   return { ms: wholeSetting(VIEW_MS, undefined, env), heapMb: wholeSetting(VIEW_HEAP_MB, undefined, env) };
 }
 
-/** Whether anything is at `path` (not followed if it is a link). */
-function exists(path: string): boolean {
+/**
+ * Whether anything is at `path` (not followed if it is a link): only ENOENT is nothing there; any other error
+ * is refused as `what` cannot be read (ZN-E519), like the folder itself. No test reaches that refusal: the one
+ * caller looks beside a view file it has just read from the same folder, whose names are checked, so the folder
+ * is searchable and the name is short; only a change of permissions between the two calls would.
+ */
+function exists(path: string, what: string): boolean {
   try {
     lstatSync(path);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    return unreadable(what, error);
   }
+}
+
+// ── A view folder that cannot be read | #828 ──
+
+/** The `code` of a file system error, or "" for anything else. */
+function errorCode(error: unknown): string {
+  const code: unknown = typeof error === "object" && error !== null ? Reflect.get(error, "code") : undefined;
+  return typeof code === "string" ? code : "";
+}
+
+/** Refuse a views path the file system would not read (ZN-E519), with the error's code, never its absolute path. */
+function unreadable(what: string, error: unknown): never {
+  refuse(`${what} cannot be read (${errorCode(error) || "an unknown error"})`, "make the module's views/ folder readable, or remove it if the module has no views", CODES.view);
 }
