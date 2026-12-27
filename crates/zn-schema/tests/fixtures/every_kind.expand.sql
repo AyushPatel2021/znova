@@ -41,7 +41,7 @@ CREATE TABLE "demo_item" (
   "enabled" boolean DEFAULT true,
   "weight" bigint DEFAULT 0,
   "ratio" numeric(5, 2) DEFAULT 10.50,
-  "unit" bigint,
+  "unit" bigint NOT NULL,
   "amount" numeric DEFAULT 0,
   "due" date DEFAULT E'2026-12-31',
   "seen_at" timestamptz,
@@ -73,6 +73,7 @@ CREATE TABLE "demo_unit" (
   "created_by" bigint,
   "updated_by" bigint,
   "code" text NOT NULL,
+  "decimals" bigint NOT NULL DEFAULT 2,
   CONSTRAINT "demo_unit__id__pk" PRIMARY KEY ("tenant_id", "id"),
   CONSTRAINT "demo_unit__code__ck" CHECK (char_length("code") <= 3)
 );
@@ -275,6 +276,9 @@ COMMENT ON COLUMN "demo_item"."label" IS E'Extra label from another module';
 
 -- expand R0 demo:unit.code: help text
 COMMENT ON COLUMN "demo_unit"."code" IS E'Short code';
+
+-- expand R0 demo:unit.decimals: help text
+COMMENT ON COLUMN "demo_unit"."decimals" IS E'Decimals an amount keeps';
 
 -- expand R0 demo:tag.name: help text
 COMMENT ON COLUMN "demo_tag"."name" IS E'Tag name';

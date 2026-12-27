@@ -89,7 +89,7 @@ fn op(o: CmpOp) -> &'static str {
 /// Renders a folded condition. `Not` and a negated `Like` use `(x) IS NOT TRUE`, so a NULL column
 /// counts as "not matching" and its negation matches, as two-valued logic requires. A negated `In` is
 /// plain SQL `NOT IN` (see the `In` arm).
-fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
+pub(crate) fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
     match c {
         Cond::True => w.push("TRUE"),
         Cond::False => w.push("FALSE"),

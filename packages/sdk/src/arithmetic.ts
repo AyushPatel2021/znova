@@ -49,7 +49,7 @@ import {
 } from "typescript/ast/is";
 
 import { type BuildWarning, CODES, MODEL_ID, SNAKE } from "./errors.ts";
-import { FORMULA_METHODS, type FormulaJson, formulaPaths, MAX_FORMULA_SCALE, recordFormulaSource, ROUNDINGS } from "./formula.ts";
+import { CURRENCY_SCALE, FORMULA_METHODS, type ManifestFormulaJson, formulaPaths, MAX_FORMULA_SCALE, recordFormulaSource, ROUNDINGS } from "./formula.ts";
 import type { FieldJson, FieldTypeJson, ManifestJson } from "./manifest.ts";
 
 /** Deepest expression node (the returned expression is 1) and longest `uses` path (in hops) a hint reads. */
@@ -382,7 +382,7 @@ function confirmed(hint: ArithmeticHint, fields: ReadonlyMap<string, FieldJson>)
     // A column only: a formula read is inlined (its size and cycles are zn check's), and a compute logic runs on read has no column (ZN-E230).
     if (read.compute !== undefined && (read.compute.formula !== undefined || read.compute.store !== true)) return false;
   }
-  let ast: FormulaJson;
+  let ast: ManifestFormulaJson;
   try {
     ast = recordFormulaSource(`${hint.model}.${hint.field}`, hint.formula, [...fields.keys()]);
   } catch {
@@ -394,29 +394,34 @@ function confirmed(hint: ArithmeticHint, fields: ReadonlyMap<string, FieldJson>)
     const type = fields.get(path)?.type;
     return type?.kind === "decimal" ? type.scale : undefined;
   });
-  return scale !== undefined && (target.type.kind !== "decimal" || scale <= target.type.scale);
+  return scale !== undefined && (target.type.kind !== "decimal" || (typeof scale === "number" && scale <= target.type.scale));
 }
 
 /** How many literals `ast` holds. */
-function literals(ast: FormulaJson): number {
+function literals(ast: ManifestFormulaJson): number {
   if ("field" in ast) return 0;
   if ("value" in ast) return 1;
   if (ast.op === "sum") return literals(ast.of);
   return ast.args.reduce((n, arg) => n + literals(arg), 0);
 }
 
+/** A result scale: digits, the target's currency's decimals, or `undefined` for unknown. */
+export type ResultScale = number | "currency" | undefined;
+
 /**
  * The static result scale of `ast` as `zn check` works it out, `undefined` for unknown: a field what
- * `input` gives for its path (`lines.amount` inside a sum over `lines`; a `money` field is unknown), a
- * literal its decimals, `add` and `sub` the larger, an exact `mul` the sum, a node with a `scale` that
- * scale, `sum` its term's. An exact `mul` anywhere whose scale passes MAX_FORMULA_SCALE makes the whole
- * formula unknown, even under a cut. A copy of zn-engine `Formula::scale`
+ * `input` gives for its path (`lines.amount` inside a sum over `lines`; a `money` field in the target's
+ * currency `"currency"`, any other unknown), a literal its decimals, `add` and `sub` the larger, an exact
+ * `mul` the sum, a node with a `scale` that scale (a currency cut `"currency"`), `sum` its term's. `add`
+ * and `sub` of `"currency"` with `"currency"` or 0, and an exact `mul` of `"currency"` by 0, give
+ * `"currency"`; any other mix with it is unknown (decisions 7.20 part 5). An exact `mul` anywhere whose
+ * scale passes MAX_FORMULA_SCALE makes the whole formula unknown, even under a cut. A copy of zn-engine `Formula::scale`
  * (`crates/zn-engine/src/manifest/formula.rs`): change both together. `test/arithmetic.test.ts` runs it
  * over every case of `spec/vectors/formula.json`, whose expected values carry the result scale.
  */
-export function resultScale(ast: FormulaJson, input: (path: string) => number | undefined): number | undefined {
+export function resultScale(ast: ManifestFormulaJson, input: (path: string) => ResultScale): ResultScale {
   let passed = false;
-  const at = (node: FormulaJson, prefix: string): number | undefined => {
+  const at = (node: ManifestFormulaJson, prefix: string): ResultScale => {
     if ("field" in node) return input(`${prefix}${node.field}`);
     if ("value" in node) {
       const dot = node.value.indexOf(".");
@@ -425,9 +430,18 @@ export function resultScale(ast: FormulaJson, input: (path: string) => number | 
     }
     if (node.op === "sum") return at(node.of, `${prefix}${node.path}.`);
     const scales = node.args.map((arg) => at(arg, prefix));
-    if ("scale" in node && node.scale !== undefined) return node.scale <= MAX_FORMULA_SCALE ? node.scale : undefined;
+    if ("scale" in node && node.scale !== undefined) {
+      if (node.scale === CURRENCY_SCALE) return CURRENCY_SCALE;
+      return node.scale <= MAX_FORMULA_SCALE ? node.scale : undefined;
+    }
     const [a, b] = scales;
     if (a === undefined || b === undefined) return undefined;
+    if (a === CURRENCY_SCALE || b === CURRENCY_SCALE) {
+      const other = a === CURRENCY_SCALE ? b : a;
+      const additive = node.op === "add" || node.op === "sub";
+      if (other === CURRENCY_SCALE) return additive ? CURRENCY_SCALE : undefined;
+      return other === 0 && (additive || node.op === "mul") ? CURRENCY_SCALE : undefined;
+    }
     if (node.op === "mul") {
       if (a + b > MAX_FORMULA_SCALE) passed = true;
       return passed ? undefined : a + b;

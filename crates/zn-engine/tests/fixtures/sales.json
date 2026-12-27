@@ -5,9 +5,16 @@
   "models": [
     {"id": "sales:currency", "stable_id": 1, "label": "Currency", "help": "A currency orders use",
      "display": "code",
+     "capabilities": {"currency": {"code": "code", "decimals": "decimals"}},
+     "constraints": [
+       {"kind": "unique", "name": "code_unique", "fields": ["code"],
+        "message": "This currency already exists"}
+     ],
      "fields": [
        {"name": "code", "stable_id": 1, "label": "Code", "help": "ISO 4217 code",
-        "type": {"kind": "string", "max": 3}, "required": true, "pii": false}
+        "type": {"kind": "string", "max": 3}, "required": true, "pii": false},
+       {"name": "decimals", "stable_id": 2, "label": "Decimals", "help": "Decimals its amounts keep",
+        "type": {"kind": "int"}, "required": true, "default": 2}
      ]},
     {"id": "sales:order", "stable_id": 2, "label": "Order", "help": "A customer order",
      "display": "number",
@@ -54,7 +61,7 @@
        {"name": "quantity", "stable_id": 3, "label": "Quantity", "help": "How many",
         "type": {"kind": "decimal", "precision": 12, "scale": 3}, "default": 1},
        {"name": "currency", "stable_id": 4, "label": "Currency", "help": "Currency of the line",
-        "type": {"kind": "ref", "target": "sales:currency"}},
+        "type": {"kind": "ref", "target": "sales:currency"}, "required": true},
        {"name": "subtotal", "stable_id": 5, "label": "Subtotal", "help": "Quantity times price",
         "type": {"kind": "money", "currency": "currency"}}
      ]}

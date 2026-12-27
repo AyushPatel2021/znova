@@ -332,14 +332,15 @@ async fn a_contract_reads_one_listing_per_slice_and_a_tenant_listed_once_each() 
     let (found, sent) = zn_testkit::measure(super::passed_over(t.db(), &tables(1_001), &run)).await;
     assert_eq!(found?, []);
     count(2).check("two slices, no job", sent)?;
-    // A walking job relies on nothing yet; a deleting one is passed over; a tenant outside the
-    // run is never read: the listing, then one read per tenant of the run listed.
+    // A job in any live state refuses a contract asked for (a walking one holds records a reference
+    // the tenant's logic sets may meet); a tenant outside the run is never named: the listing
+    // alone, no read per tenant.
     job(&owner, 1, "walking").await?;
     job(&owner, 2, "deleting").await?;
     job(&owner, 4, "deleting").await?;
     let (found, sent) = zn_testkit::measure(super::passed_over(t.db(), &tables(1), &run)).await;
-    assert_eq!(found?, [TenantId(2)]);
-    count(1 + 2).check("two tenants of the run listed", sent)?;
+    assert_eq!(found?, [TenantId(1), TenantId(2)]);
+    count(1).check("two tenants of the run listed", sent)?;
     Ok(())
 }
 
@@ -368,6 +369,7 @@ async fn the_contract_lock_checks_again_under_it_and_is_free_after_every_path() 
         run: &run,
         wait: std::time::Duration::from_millis(wait_ms),
         new_target: false,
+        asked: true,
     };
     let mut waits = super::CascadeWaits::default();
     // No job: the try and the check again (one listing), then held until the release.
@@ -405,6 +407,7 @@ async fn the_contract_lock_checks_again_under_it_and_is_free_after_every_path() 
     // The pending release's contract a new target runs first refuses the same way, saying so.
     let first = super::ContractCheck {
         new_target: true,
+        asked: false,
         ..check(0)
     };
     let refused = super::lock_contract(&m, &first, 5, &mut waits).await;
@@ -443,6 +446,7 @@ async fn a_contract_step_that_fails_releases_the_contract_lock() -> TestResult {
         run: &run,
         wait: std::time::Duration::ZERO,
         new_target: false,
+        asked: true,
     };
     // One contract step adding a foreign key into a table that does not exist: it fails under the
     // lock.
@@ -563,10 +567,11 @@ async fn a_new_targets_contract_waits_for_a_job_that_ends_and_an_asked_one_never
         run: &run,
         wait: std::time::Duration::from_secs(60),
         new_target,
+        asked: !new_target,
     };
     job(&owner, 1, "checking").await?;
-    // Asked for: refused at the first check, however long the wait: the try, the listing, the
-    // tenant's read and the release, then no poll.
+    // Asked for: refused at the first check, however long the wait: the try, the listing (which
+    // alone answers for a contract asked for) and the release, then no poll.
     let mut waits = super::CascadeWaits::default();
     let (refused, sent) =
         zn_testkit::measure(super::lock_contract(&m, &check(false), 5, &mut waits)).await;
@@ -575,8 +580,8 @@ async fn a_new_targets_contract_waits_for_a_job_that_ends_and_an_asked_one_never
         "{refused:?}"
     );
     zn_testkit::Budget {
-        statements: 4,
-        round_trips: 4,
+        statements: 3,
+        round_trips: 3,
     }
     .check("a contract asked for, one check", sent)?;
     assert!(!contract_held(&probe).await?, "free after the refusal");
@@ -616,6 +621,7 @@ async fn a_new_targets_contract_refuses_a_job_outliving_the_wait_with_the_lock_f
         run: &run,
         wait: std::time::Duration::from_millis(300),
         new_target: true,
+        asked: false,
     };
     job(&owner, 1, "deleting").await?;
     let mut waits = super::CascadeWaits::default();
@@ -653,10 +659,12 @@ async fn job_on(owner: &zn_sql::admin::Admin, tenant: i64, model: &str, state: &
 
 #[test]
 fn blocked_sorts_below_every_other_phase_state() {
-    // phase_state reads a tenant's states in descending order and judges the first.
-    use zn_sql::cascade::PHASE;
+    // phase_state reads a tenant's states in descending order and judges the first, of the phase
+    // states or of every live one.
+    use zn_sql::cascade::{LIVE, PHASE};
     assert!(PHASE.contains(&super::BLOCKED));
-    for state in PHASE.iter().filter(|s| **s != super::BLOCKED) {
+    assert!(PHASE.iter().all(|s| LIVE.contains(s)));
+    for state in LIVE.iter().filter(|s| **s != super::BLOCKED) {
         assert!(*state > super::BLOCKED, "{state}");
         assert!(state.bytes().all(|b| b.is_ascii_lowercase()), "{state}");
     }
@@ -674,6 +682,7 @@ async fn a_new_targets_contract_refuses_at_once_when_every_job_found_is_blocked(
         run: &run,
         wait: std::time::Duration::from_secs(60),
         new_target: true,
+        asked: false,
     };
     job_on(&owner, 1, "zt_head", "blocked").await?;
     job_on(&owner, 2, "zt_head", "blocked").await?;
@@ -708,6 +717,7 @@ async fn a_new_targets_contract_waits_while_one_job_found_is_checking() -> TestR
         run: &run,
         wait: std::time::Duration::from_secs(60),
         new_target: true,
+        asked: false,
     };
     // Tenant 1: a blocked job beside a checking one, which its read finds first; tenant 2: blocked.
     job_on(&owner, 1, "zt_head", "blocked").await?;
@@ -745,5 +755,71 @@ async fn a_new_targets_contract_waits_while_one_job_found_is_checking() -> TestR
         sent.statements
     );
     assert!(!contract_held(&probe).await?, "free after the refusal");
+    Ok(())
+}
+
+// ── a tenant passed over for its own references | review of #832 ──
+
+#[tokio::test]
+async fn a_frozen_tenants_probe_is_one_statement_each_poll_until_its_targets_go() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, _m, _probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    // Tenant 1: a fencing job holding record 7 of zt_head.
+    owner
+        .script(
+            "SELECT set_config('zn.tenant_id', '1', false); \
+             WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges) \
+               VALUES (1, 'zt_head', 'fencing', decode(repeat('ab', 32), 'hex')) RETURNING id) \
+             INSERT INTO zn_cascade_work (tenant_id, model, id, job) \
+             SELECT 1, 'zt_head', 7, id FROM job",
+        )
+        .await?;
+    let checked = |table: &str, ids: &[i64]| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(vec![zn_logic::effects::Checked {
+            target: "demo:head".to_owned(),
+            table: zn_sql::Ident::new(table)?,
+            ids: ids.to_vec(),
+        }])
+    };
+    let met = checked("zt_head", &[5, 7, 9])?;
+    let one = zn_testkit::Budget {
+        statements: 1,
+        round_trips: 1,
+    };
+    // The job unchanged: every poll is the probe alone, and it still finds the record.
+    for poll in 1..=2 {
+        let (frozen, sent) =
+            zn_testkit::measure(super::still_frozen(t.db(), TenantId(1), &met)).await;
+        assert!(frozen?, "poll {poll}");
+        one.check(&format!("poll {poll}"), sent)?;
+    }
+    // Other ids, another table, another tenant: nothing being deleted.
+    assert!(!super::still_frozen(t.db(), TenantId(1), &checked("zt_head", &[5, 9])?).await?);
+    assert!(!super::still_frozen(t.db(), TenantId(1), &checked("zt_more_1", &[7])?).await?);
+    assert!(!super::still_frozen(t.db(), TenantId(2), &met).await?);
+    // No ids: nothing to probe, nothing sent.
+    let (frozen, sent) = zn_testkit::measure(super::still_frozen(
+        t.db(),
+        TenantId(1),
+        &checked("zt_head", &[])?,
+    ))
+    .await;
+    assert!(!frozen?);
+    zn_testkit::Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check("no ids", sent)?;
+    // The job goes, its work rows with it: the probe lets the tenant be visited again.
+    owner
+        .script(
+            "SELECT set_config('zn.tenant_id', '1', false); \
+             DELETE FROM zn_cascade WHERE tenant_id = 1",
+        )
+        .await?;
+    let (frozen, sent) = zn_testkit::measure(super::still_frozen(t.db(), TenantId(1), &met)).await;
+    assert!(!frozen?, "the job went");
+    one.check("after the job", sent)?;
     Ok(())
 }

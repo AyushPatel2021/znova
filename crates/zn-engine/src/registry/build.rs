@@ -113,6 +113,7 @@ pub(crate) fn build(
     b.reg.bases();
     b.reg.offer();
     b.reg.plan_keys(manifests);
+    b.reg.resolve_currency();
     b.reg.privacy = super::privacy::build(&b.reg, b.findings);
     b.reg
 }

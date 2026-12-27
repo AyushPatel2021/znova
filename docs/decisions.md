@@ -1052,7 +1052,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     covers that record's new references although the record leaves the last check. Deletes in their look-up
     (`matches`) and a delete run in its locking read, so a run holding such a record goes op by op and that op
     answers. A recompute's write of a computed reference that changes, in the write's own filter
-    (`zn_logic::Effects::frozen_refs`, set by the server's writers). The install executor's shipped loads read a
+    (`zn_logic::Effects::frozen_refs`, set by the server's writers, and by the install for a tenant not held:
+    "The install's own references" below). The install executor's shipped loads read a
     record being deleted as gone in the read that already tells them which shipped records exist: a load neither
     writes it nor points a new reference at it, exactly as for a record the tenant deleted (decision: a load is
     never refused or held for it; a reshipped change to such a record is skipped but left unrecorded as shipped,
@@ -1088,16 +1089,60 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     it again and decides them once the job ends: the real target when it was refused, the reference's own rule
     (an optional one emptied, a required one kept) once it is gone. Each such reference costs one read, once
     per record and load, only when its target reads as gone.
-  - *Left for part 3:* the install wait (`ZN-M096`) landed in part 3a (section 5 "The install waits for delete
-    jobs"). Part 3
-    starts no job until two more paths check computed references: the install executor's recompute pages and a
-    shipped load's own recomputes write computed references without `Effects::frozen_refs` today (harmless while
-    no job can exist), and nor do the static defaults a shipped load's `prepare` fills in. The job's `cursor` gets
-    an octet bound when part 3 defines its shape. Part 3c (the request switch, which sends such a walk to a
-    job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached during a walk", #741): such a walk is read without
-    its lock, so a row another transaction attaches below it after the walk can go with the cascade unnoted
-    until the delete runs as a job; so does a redo walk grown past the cap by the rows attached during the
-    walk before it, which settles unchecked.
+  - *The install's own references* (part 3b step 1, 2026-12-27, lead under autopilot). The install wait
+    (`ZN-M096`) landed in part 3a (section 5 "The install waits for delete jobs"); a tenant's data step can
+    still write a reference its logic sets, which no shipped key reads as gone. So, for every tenant but a held
+    one, each such write is checked, and a hit passes the tenant over like a tenant whose job relies on its data
+    (section 5, "The data half"): what met it rolls back, the steps committed before it stay, and the run's one
+    wait tries the tenant again; still waiting at its end, `ZN-M096` names it.
+    - *Recompute pages* (`zn_install::recompute`) ride `zn_logic::effects::ref_checks` in their `UPDATE`'s filter,
+      as the server's settle does, when a reference is among the group's fields. A page locks its rows as it reads
+      them, so a write that leaves rows out met a record being deleted: no read tells it, and the page rolls back
+      (`InstallError::Frozen`, the walk's pass-over). The filter binds two parameters per checked reference
+      column (the work rows' model and the array of ids, whatever the rows), so a write's rows per statement
+      reserve them (`write_rows`; review of #832: 6 columns with a reference at 10,000 rows per page passed the
+      protocol's bind limit). The write cannot tell which check left a row out, so the refusal keeps every
+      checked column's new targets and names the first column's target model.
+    - *A shipped load* (`shipped/load.rs`) sets `Effects::frozen_refs`, so its settle refuses as the server's
+      does (`LogicFault::Deleting`, now `InstallError::Frozen`; the refusal path's one read as on the server).
+      The references `prepare` sets on the records it creates (a function default, a stored compute: a column the
+      shipped values did not supply) are read before the insert, one statement per target model they name, only
+      for a batch that has them (`zn_logic::effects::frozen_now`). Not the request path's insert guard: on the
+      install a refused insert aborts the module's transaction, so telling a missing target (`ZN-M090`, which
+      holds the tenant) from one being deleted would need a second transaction after it, racing the job's end;
+      the install runs outside every request, and the read is sent only for that shape. Only these: a static
+      default can never be a reference (`zn check` refuses one), and part 3a's rule for a shipped reference (left
+      empty while its target is being deleted) does not fit them, since an emptied computed reference or default
+      would be stored as a wrong value no later run fills in; so a hit passes the tenant over instead.
+    - *A held tenant* keeps every check off: its jobs cannot move until its data does, so waiting would never end
+      (section 5 "A held tenant never waits"). Its data step may then point a reference at a record a job holds:
+      a job in `walking` or `fencing` checks the moved data, one in `deleting` or `blocked` meets the reference as
+      its foreign key action decides, the stated case of section 5.
+    - *A tenant passed over* keeps the targets its write met and is visited again only once no work row of them
+      is left: one probe per poll until then (section 5 "The data half"). A contract asked for refuses a tenant
+      with a live job in any state, since any job may hold records such a reference meets (section 5 "A
+      contract asked for is refused instead").
+    - *Superseded:* the part 3 design had kept the install out of the check (its loads read a record being
+      deleted as gone, and `InstallError`'s mapping treated `LogicFault::Deleting` there as a bug). That held for
+      shipped references only; references its logic computes or defaults have no key to read, which left the gap
+      this closes. The job's `ZN-H446` probe (part 3b) stays off for the install.
+    - *Round trips* (rule 17): a recompute page and a settle send nothing more on success; a refused page sends
+      nothing more, a refused settle one read (as on the server). A shipped create whose own logic sets a
+      reference: one read per target model, not per record, only then; a held tenant sends none.
+      `tests/cascade_refs.rs` counts it against the same load whose logic sets no reference. `tests/budget.rs`
+      and `tests/skip.rs` unchanged.
+    - *Tests* (zn-install `tests/cascade_refs.rs`, Postgres 18 as `zn_app`): a recompute page, a shipped record's
+      computed reference and a shipped change's recompute each meeting a record being deleted pass the tenant
+      over (`ZN-M096` with no wait, nothing of what met it written, the other tenant moved), and the tenant moves
+      once the job goes; a held tenant moves with the reference written. Each check switched off alone fails its
+      test. A contract asked for with a fencing job is refused (`ZN-M091`, nothing changed), and a tenant passed
+      over moves inside the run's wait once its job goes; `cascade/tests.rs` counts the probe, and
+      `recompute/tests.rs` renders a checked write at its most rows and one more.
+  - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
+    switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
+    during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it
+    after the walk can go with the cascade unnoted until the delete runs as a job; so does a redo walk grown past
+    the cap by the rows attached during the walk before it, which settles unchecked.
 - **Settle pages** (2026-12-26, #742; lead under autopilot). Before, `Effects::settle` took every due owner of a
   group as one batch (one read of what exists, one load, one call, one read of the current values, one
   `UPDATE`), so a write that made many owners due, a delete's cascade above all, failed on its size alone with
@@ -1292,6 +1337,48 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     `ZN-M042` like a `where` check. The upgrade that brings this runs every tenant's data half once: the
     shipped-data loader (`shipped/load.rs`, in `zn_install::sync::SOURCES`) names a constraint through
     `Constraint::name`, so its source hash changes.
+  - *As built, the server half* (2026-12-27, #783). `zn_sql::query::Failing` holds one `FailingCheck` per
+    (model, constraint): the table, the written rows as `(id, position)` and the compiled condition.
+    `render::failing` sends one branch per check joined by `UNION ALL`: `unnest(ids, positions)` joined to the
+    table on `(tenant_id, id)`, `WHERE (<condition>) IS NOT TRUE ORDER BY position LIMIT 1`, so each check
+    returns at most one row and nothing raises; a statement with no check, a check with no row or a number
+    above `int4` is refused before it is sent (`ZN-S317`), and `Tx::failing` reads the answer back as
+    (branch, position), refusing a malformed one (`ZN-S322`). In zn-server, `records/callers.rs` says which
+    checks a written row runs (`on_create`: all, in constraint order; `on_update`: `caller_runs` over the
+    fields and `ref_many` links the update names; nothing is allocated for a model without a caller check),
+    compiles each with `Compiler::filter` under the caller's `Ctx` (a check that folds to `TRUE` is dropped, one
+    that does not compile is a `500`), and builds the `ZN-H950` answer. `Writer::check_scopes` takes the
+    written rows with their place (`Written`: model, scope, id, position, place, the checks it runs) and sends
+    the statement with `tokio::join!` beside the scope aggregates, in their round trip; it reads the scope
+    answer first, so `ZN-H403` and `ZN-H444` still answer before `ZN-H950`. Positions: a single create is its
+    record at 0 and its new children from 1 (`/values/<field>/<i>`), an update its record at 0, a write set
+    each row at its op (`/ops/<i>/values`, with the create's `tmp` label kept only for a row a check judges);
+    deletes run no caller check. Each `check_scopes` call sends its own statement, so a write set split into
+    waves judges each wave in it. A row a write set creates or updates and later deletes, while the scope of the op
+    that wrote it (create or update) or the delete scope reads a stored compute, has its scope judged only after
+    the write (#702), when the
+    row is gone, so its caller checks cannot ride that scope aggregate: `ops::check_before_delete` judges them
+    before the delete. When rows of the same run are checked then, they join that check's caller-check statement
+    (`Writer::check_scopes_and`), which reads the scopes first, so a scope refusal of those rows still answers
+    before `ZN-H950`: at most one statement more (none when a row of the run already runs a check), in no more
+    round trips. When every row of the run waits,
+    `Writer::check_callers` sends them alone: one statement and one round trip more, only on that path and only
+    when a check runs on such a row, and that row's `ZN-H950` then answers before its own scope check after the
+    write. No route of `tests/roundtrips.rs` reaches this path, so every budget stays as it was (rule 17). A
+    job's run log names the check and the op, and the run is never retried.
+    Budgets (`tests/roundtrips.rs`): a contact create 9 statements in 7 round trips (8 before), a people create
+    14 (13), an update naming only the name or the tags unchanged, one setting the company 9 in 7 (the
+    reference check and the caller check); no new metric (the meter counts the statement, the code counts in
+    the error counter). Tests: `render/tests/failing.rs` (the SQL and the refusals); `records/callers/tests.rs`
+    (every `runs` vector through `on_create` and `on_update`, the arbitration by position then constraint order,
+    the answer for each place); `tests/callers.rs` against Postgres: every `meaning` vector judged by the write
+    path's own compile and statement (`records::judge`, a rolled-back read, never a route) for a user with the
+    companies bound as one array and through the membership `EXISTS`, and as a role run (the six portal cases
+    wait for the portal caller, #502, and are counted), the contacts' `own_company` on a create, a child, an
+    update and a write set, 5,001 companies at `ZN_COMPANIES_INLINE` 1,000, 100,000 and 0, an unreadable
+    record answering like a missing one, a held or suspended tenant refused before any check, and the written
+    values never in the answer. Toolkit as the contract says; no data is capped (rule 18): the rows of a call
+    are bound as two arrays, as many as it writes.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -5237,7 +5324,8 @@ measured unless marked as a guess.
   links. The copy is evaluated in a child Node process under the permission model: read access to the
   copy and the SDK sources only, no file writes, child processes, workers, addons or network, an empty
   environment, `prlimit --as` at 2 GiB (V8's heap flag does not cover ArrayBuffers; the build refuses to
-  run without prlimit, so it is Linux-only for now), a 60 s timeout, and 4 MB caps on stdout and stderr.
+  run without prlimit, so it is Linux-only for now) and a core limit of 0, soft and hard (`sandbox.ts`
+  `prlimitArgs` builds every sandbox child's whole `prlimit` argument list), a 60 s timeout, and 4 MB caps on stdout and stderr.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
   locks the process exit functions, and seals the globals by an allowlist (`seal.ts` `sealGlobals`, lead under
   autopilot, 2026-12-27): `GLOBALS_ALLOWED` names each global left working with its reason (the language's
@@ -6295,7 +6383,7 @@ measured unless marked as a guess.
     (`Formula::scale`, `ResultScale::Known(k) | Unknown`: a `decimal(p,s)` field gives `s`, `int` 0,
     `money` unknown; `add`/`sub` the larger, an exact `mul` the sum, unknown past 255; a node with a
     `scale` that scale; `sum` its term's) and refuses (ZN-E270) a `decimal(p,s)` target unless the
-    result is known and at most `s`, and a `money` target unless it is known: a `numeric(p,s)` column
+    result is known and at most `s`, and a `money` target unless it is known (`ZN-E471` since MO0, 7.20): a `numeric(p,s)` column
     rounds more decimals silently on store, which JavaScript and Rust would not, so the database never
     has to round. Precision (`p`) is checked at run time like every write (`22003`, `Overflow`, both
     `ZN-H409`). ZN-E271 keeps a formula inside one statement: at most 32 literals
@@ -10189,18 +10277,29 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     entering the phase that relies on computed values takes it exclusive for a moment), then reads its jobs. A
     tenant with a job in `checking`, `deleting` or `blocked` is passed over (the key released, nothing of it
     changed) and the walk goes on with the tenants after it (review of #768: waiting in place let one tenant hold
-    back every tenant after it, run after run). The tenants passed over are tried again after the walk's first
+    back every tenant after it, run after run). So is a tenant whose data step would point a reference its logic
+    sets at a record a delete job is deleting, in any live state (section 2.2 "The install's own references"):
+    the page or the module's load that met it rolls back, the steps committed before it stay, and its next visit
+    resumes after them. Such a tenant keeps the targets its write met (each checked reference column's target
+    table and new ids, `zn_logic::effects::Checked`); before visiting it again, each poll sends one probe
+    (`cascade::still_frozen`: is a work row of any of them left) and visits it only once none is, so it never
+    reruns its data step nor takes its phase key while the job still holds those records (review of #832: a
+    revisit per poll held the key shared up to every second and starved the job it waited for). The tenants
+    passed over are tried again after the walk's first
     pass, polled like the drain, in one wait for the whole run (`ZN_INSTALL_CASCADE_WAIT_MS` from the end of the
     first pass), so N waiting tenants cost one wait, not N; those still waiting at its end are left unmoved, their
     targets not recorded, so every later run visits them (like a tenant a crash stopped, not held, so they are
     served), and the run ends with `ZN-M096` naming them, after recording the tenants it moved. **A contract
     asked for is refused instead** (review of #768, lead FINAL 2026-12-26): with `Options::contract` (`zn
     migrate --contract`), before the schema half, the run lists its tenants with a live job of an installed table
-    (`zn_cascade_tenants`, one call per slice of 1,000 tables, keep = the run's tenants) and reads each listed
-    one's jobs in `checking`, `deleting` or `blocked` (`cascade::passed_over`); any found refuses the whole run
-    with `ZN-M091` naming them, nothing changed. Reason: the contract runs in the schema half before the walk,
-    and a tenant the walk passes over would not have finished the data steps of the release it closes; a refusal
-    with a code beats quietly changing what `--contract` does. Without `--contract` this first listing is not
+    (`zn_cascade_tenants`, one call per slice of 1,000 tables, keep = the run's tenants; `cascade::passed_over`),
+    in any live state; any found refuses the whole run with `ZN-M091` naming them, nothing changed. Reason: the
+    contract runs in the schema half before the walk, and a tenant the walk passes over would not have finished
+    the data steps of the release it closes; a refusal with a code beats quietly changing what `--contract`
+    does. Any live state, not only `checking`, `deleting` or `blocked` (review of #832, lead FINAL, option (a)):
+    a job `walking` or `fencing` holds records a reference the tenant's logic sets may meet, which passes the
+    tenant over too (section 2.2 "The install's own references"), and which jobs hold such records cannot be
+    told before the data step runs; refusing more contracts beats contracting past an unfinished tenant. Without `--contract` this first listing is not
     read. **The contract lock** closes the window between that listing and the contract steps (for the run's own release it
     spans the expand and every index build; review of #768, lead FINAL): `zn_sql::cascade::CONTRACT_LOCK`, one key
     for the database. Every move of a job into `checking` sends `Tx::phase_entry` first, in its own transaction:
@@ -10211,8 +10310,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     first by a new target with or without `--contract`, and the run's own, asked for), the install takes the
     lock exclusive on its
     connection (try, polled like the drain up to `ZN_INSTALL_CASCADE_WAIT_MS`, one more wait point), repeats the
-    check under it (the listing and the reads) and refuses with `ZN-M091` naming the release and the tenants when
-    one shows up; else it runs the contract steps and releases the lock on every path (moved, failed, and the
+    check under it (for a contract asked for the listing alone, any live state; else the listing and the reads)
+    and refuses with `ZN-M091` naming the release and the tenants when one shows up; else it runs the contract steps and releases the lock on every path (moved, failed, and the
     connection's end on a panic or drop; a release that finds it not held is `ZN-M079`). Past the wait while a
     move holds it shared: `ZN-M091` naming the release and no tenant. A refused own release is left `Expanded`,
     as a contract not asked for, so it serves and a later run contracts it. **The pending release's contract a
@@ -10249,7 +10348,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     waits:** its jobs in `deleting` or `blocked` stay and resume after the move (it is a stated case: the run
     succeeds, then the job finishes), its `checking` jobs are refused (their check pass read data the step
     changes), and `walking` and `fencing` jobs wait and check the moved data (refusing them would fail deletes for
-    nothing). The key is released once the tenant's release or hold row is written, on every path. What a tenant
+    nothing); its data step checks no reference its logic sets (section 2.2 "The install's own references"). The key
+    is released once the tenant's release or hold row is written, on every path. What a tenant
     keeps does not change, so `SYNC_VERSION` stays (`cascade.rs` is in `sync::SOURCES`).
   - *Round trips* (rule 17). A plan with no `AddForeignKey` into an installed table: 0 statements more; each such
     key costs its presence read (one statement). With triggers and no live job: the listing at the pre-check, then
@@ -10257,21 +10357,24 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     listing per poll, one unlock. The breaker: one held listing per 10,000 held tenants and one statement (and its
     transaction) per held tenant listed. **The data half: +3 statements per tenant** (the try on the owner
     connection, one select that sets the tenant itself, the unlock), 0 per page or record; a tenant that waits adds
-    one read and one try and unlock per poll, a held tenant with a `checking` job one refusal. The per-tenant budget
+    one read and one try and unlock per poll, a held tenant with a `checking` job one refusal. A tenant passed
+    over for its own references adds one probe per poll (one statement, no key) while its targets are still
+    being deleted, and its visit (+3 and its data step from where it stopped) once they are not
+    (`cascade/tests.rs` counts 1 for each of two polls with the job unchanged). The per-tenant budget
     of a run (`tests/skip.rs`, `PER_TENANT`) rose from 18 statements in 14 round trips to 21 in 17, and the held
     tenant run of `tests/release.rs` from 55 in 47 to 58 in 50, for this reason (59 in 51 with the `--contract`
     listing below). The data half's +3 is measured
     by those two tests; the schema half's (0 without a trigger; 4 in 4 with one and no live job) by
     `cascade/tests.rs`. **A `--contract` run:** one listing per 1,000 installed tables (none for a first
-    install), plus one read per tenant of the run listed with a live job (a `walking` or `fencing` job relies on
-    nothing, so the listing alone would refuse too much); 0 without `--contract` (`cascade/tests.rs` counts 0, 1,
-    2 and 1 + 2). Every contract a run runs, with or without `--contract`, adds the lock's try and release (+2)
+    install), and no read per tenant since every live state refuses (review of #832: one read per listed tenant
+    fewer); 0 without `--contract` (`cascade/tests.rs` counts 0, 1, 2 and 1). Every contract a run runs, with or without `--contract`, adds the lock's try and release (+2)
     and the check again under it (the same listing and reads; 2 for the lock and its check plus 1 for the release
     with no job, `cascade/tests.rs`); a run of a new target that contracts the pending release first sends these
     3 more than before. The expand adds its waits to those of the contract before it in the same run, so both
     reach the outcome (`cascade/tests.rs`). The wait of a new target's contract (#793): each poll sends the try,
     the listing (one per 1,000 tables), one read per tenant of the run listed and the release, 4 statements in 4
-    round trips with one tenant (`cascade/tests.rs` counts 4 for a contract asked for, which never polls, 8 to 20
+    round trips with one tenant (`cascade/tests.rs` counts 3 for a contract asked for, which never polls and
+    reads no tenant (4 before #832), 8 to 20
     and a multiple of 4 for a 300 ms wait that runs out, and 5 for two tenants whose jobs are all `blocked`,
     refused at the first check). **A refused run reports its wait** (#793): `ZN-M091` and `ZN-M096`
     carry `waited_ms`, what the run waited for delete jobs before it (`InstallError::with_waits`: in the schema half
@@ -10307,9 +10410,11 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     needs a new condition of the query model and comes with them in part 3b.
 - **Reserved zn-sql migration ids** (2026-12-27, lead under autopilot, #753): the cascade part 3b plan holds
   `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
-  listing of section 7.1 took `sql-0016-parked-tenants`. A pull request that needs a zn-sql id before those land
-  takes the next free one after the highest reserved here, and a reservation is removed in the change that
-  builds it. Grep `sql-00` in `crates/` and this file before choosing one.
+  listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) and
+  `sql-0018-money` (MO2, #430) are held too, since both designs picked 0017, and `sql-0019-role-rights` for the
+  framework right grants (#822). A pull request that needs a zn-sql id before those land takes the next free one
+  after the highest reserved here, and a reservation is removed in the change that builds it. Grep `sql-00` in
+  `crates/` and this file before choosing one.
 
 ## 6. AI
 
@@ -21675,6 +21780,51 @@ values are Not now), replication, leader election (job leases as today), API gat
 **As built.** Each build pull request records here what it settled where this design left room (exact statement
 counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 
+- MO0, the contract (#428). The manifest: a formula node's `scale` is `FormulaScale` (`Digits(u16)` or `Currency`,
+  written as an integer or `"currency"`, `CURRENCY_SCALE`), `capabilities.currency` is `CurrencyCapability` (`code`,
+  `decimals`, an optional `symbol`), `principal.language` is `PrincipalLanguage` (`model`, `user`, `path`) and a
+  module's `language` an optional tag; both schema copies say the same. The registry resolves the currency once
+  (`Registry::currency()`, a `registry::Currency`, only when exactly one model declares it and its fields fit) and
+  the principal's language while it builds (`registry::Language`, at most `MAX_LANGUAGE_HOPS` = 2 hops, `ZN-E478`).
+  `zn check`: `check/money.rs` holds `ZN-E470`, `ZN-E472` to `ZN-E474` and `ZN-E479`; `ZN-E471` sits with `ZN-E270`
+  in `check/formula.rs` and takes over its money clause; `ResultScale::Currency` follows part 5 (a cut to the
+  currency, the record's own money in the target's currency, added to itself or to a whole number, or times one).
+  The work is linear in models and fields, allocates nothing for an installation without money (a finding's pointer
+  is written only for the finding), and sends no statement: every round-trip budget is unchanged. The SDK records
+  `.round("currency")` (and `times`/`div` with it), checks the three options and the module language as `zn check`
+  does, and refuses a second currency model in one module. Settled here:
+  - D1: `ZN-E471` refuses only an unknown scale; a fixed number of digits passes until MO2 renders the cut (its
+    refusal of `Known(k > 0)` comes then). The spec examples keep `.round(2)` until then, since a cut neither compiles
+    to SQL (the compiler answers it as internal) nor runs in a logic bundle (the glue refuses it, `ZN-M047`) before
+    MO1 and MO2. So `zn check` refuses any cut to the currency until MO2 as well: into a money target `ZN-E471` at the
+    cut's `scale` ("a currency cut lands with MO2"), elsewhere `ZN-E470`, since an install that answers internal is
+    worse than an early refusal with a code (lead). MO2 removes the `ZN-E471` trigger, and the plan's move of the
+    examples to `.round("currency")` is MO2's.
+  - D2: `modules/base` declares the capability and `principal.language` in MO0b, its own pull request; here only the
+    spec examples' base does (`base:currency` gains `decimals`, required, default 2; 0.2.0 to 0.3.0). That is an
+    exception to 4.2 part 11.3, under which `spec/examples` write a new key only after the pull request that reads
+    it: the reader (`ZN-E473`) refuses a money field whose currency model holds no capability, so without the
+    writer in the same pull request the money fields of the spec examples' sales and invoicing would stop passing
+    `zn check`. The exception is safe because the upgrade gate never installs `spec/examples` and no release before
+    this one serves them; `modules/` and the gate's fixture keep the order (MO0b writes base's key).
+  - D3: the catalog format is written with its code in MO6, nothing before.
+  - D4: `ZN-E479`, a module `language` that is not a tag of base's grammar, or `en`, which is the default and never
+    written (the plan named only `ZN-E470` to `ZN-E474` and `ZN-E478`).
+  - D5: in `ZN-E472`, a child's money in a `sum` counts as the target's currency into a money target (the run-time
+    check holds it, part 5) and as its own currency field into a decimal; a money target's own currency is the first
+    currency met, so one read of another currency is already a mix. `ZN-E473` stays silent while the capability itself
+    is refused (`ZN-E474`), and `decimals` may not be computed: it changes only through the decimals change (part 7).
+  - The TypeScript formula type splits: `ManifestFormulaJson` (scale a number or `"currency"`) is what a manifest
+    holds, `FormulaJson` (digits only) what `records.ts` evaluates, so the logic glue and every committed dist keep
+    their bytes until MO1.
+- MO0b, base (#428): `modules/base` 0.6.0 declares `capabilities.currency` on `base:currency` (`code`, `decimals`,
+  `symbol`, the fields as they were: `code` unique on its own through `code_unique`, `decimals` a required `int`
+  with default 2 and base's 0 to 6 check, `symbol` optional) and `principal.language` as part 8 names it, `{ model:
+  "base:user_preference", user: "user", path: "language.code" }` (`user` unique on its own through `user_unique`,
+  `language.code` a stored string that is not secret). It lands after MO0's reader, the order 4.2 part 11.3 asks
+  for. No field, constraint or table changes, so the schema lock and the data half stay as they were (`SYNC_VERSION`
+  unchanged); the bundle changes only by the two declarations. Nothing reads the language before MO5.
+
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
 - MO0, the contract: the manifest schema and SDK for `capabilities.currency`, `scale: "currency"` (the IR's scale
@@ -26447,7 +26597,7 @@ Settled by this review:
 | `writes` for creates of other models (`ctx.create`) and the 2-round-trip plan it enables | the round-trip write path |
 | Recompute fan-out at scale: a benchmark of one change reaching 1,000,000 dependent rows, and a fan-out above 10,000 rows run as a job that marks the records stale until done (4 "Module authoring", round trips) | the round-trip write path, with the jobs queue |
 | The authored logic benchmark (2.1: formula, sum, check through a ref, action per 10,000 records) as a CI gate (CLAUDE.md rule 20): run on every pull request on a quiet runner and failing on a regression past a set margin; today it runs by hand | the CI benchmark job of the rule 20 gates |
-| Per-currency rounding of money formulas: an IR addition `scale: "currency"` that cuts to the record's currency decimals, replacing the fixed scale (`ZN-E270` asks a money formula for a known scale until then) | R3, the currency declaration (status background item 10, required): designed in section 7.20 (2026-12-23), built by its MO0 to MO2 |
+| Per-currency rounding of money formulas: an IR addition `scale: "currency"` that cuts to the record's currency decimals, replacing the fixed scale (`ZN-E471` asks a money formula for a known scale until then) | R3, the currency declaration (status background item 10, required): designed in section 7.20 (2026-12-23), built by its MO0 to MO2 |
 | Formula engine deviations from contracts-next 1.5-1.6, accepted 2026-12-11 (section 4 "Formula scale checks, compile and the Rust evaluator"): `Dec` scale `u16` (money inputs hold any scale), `eval` returns `Fault` (`Overflow` or `Malformed`), `ResultScale` (name), `Compiler::for_formulas`, ZN-E230 for `created_at`/`updated_at` and non-stored `get` computes | settled; C4c builds on them |
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |

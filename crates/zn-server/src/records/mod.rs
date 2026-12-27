@@ -61,6 +61,12 @@ pub(crate) mod audit;
 // Appended: the audit records of writes to user records (docs/decisions.md 7.7).
 mod user_audit;
 
+// Appended: caller checks on the write path (docs/decisions.md 2.2 "Caller checks"); `judge` is
+// the meaning vectors' seam, never a route.
+mod callers;
+#[doc(hidden)]
+pub use callers::judge;
+
 // Appended: each group with its first records (docs/decisions.md 4.2 part 3, #602).
 mod grouped;
 

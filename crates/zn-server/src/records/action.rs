@@ -45,6 +45,7 @@ use zn_sql::request_key::Stored;
 
 use super::apply::{Refused, Writer, fault, int};
 use super::args::args;
+use super::callers::{Judged, Written};
 use super::changes;
 use super::key::{self, Keyed, Opened, Route};
 use super::ops::{self, Origin};
@@ -332,7 +333,7 @@ async fn execute(
     let applied = ops::apply(w, &origin, &set, &mut checks).await?;
     w.settle(None).await?;
     // Every written record's scope, one statement per model and scope (rule 17).
-    let checks: Vec<(&Model, &Scope, i64)> = checks.iter().map(|(m, s, id)| (*m, s, *id)).collect();
+    let checks: Vec<Written<'_>> = checks.iter().map(Judged::written).collect();
     w.check_scopes(&checks).await?;
     let mut answer = applied.json();
     answer["action"] = json!(action.name);

@@ -191,7 +191,7 @@ fn follow_names_a_ref_field_of_the_model() {
 fn follow_never_goes_round() {
     let mut m = following(ORDER, "currency");
     if let Some(fields) = m[SALES]["models"][0]["fields"].as_array_mut() {
-        fields.push(json!({"name": "order", "stable_id": 2, "label": "Order", "help": "An order in this currency",
+        fields.push(json!({"name": "order", "stable_id": 3, "label": "Order", "help": "An order in this currency",
                            "type": {"kind": "ref", "target": "sales:order", "on_delete": "set_null"}}));
     }
     m[SALES]["models"][0]["follow"] = json!("order");

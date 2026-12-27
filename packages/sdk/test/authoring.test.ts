@@ -13,7 +13,7 @@ import { test } from "node:test";
 import { functionName, readBehaviour } from "../src/behaviour.ts";
 import * as decimal from "../src/decimal.ts";
 import { DefinitionError } from "../src/errors.ts";
-import { formulaPaths } from "../src/formula.ts";
+import { digitsOnly, formulaPaths } from "../src/formula.ts";
 import { glue, visibleFields } from "../src/glue.ts";
 import { always, extend, f, me, model, never, today } from "../src/index.ts";
 import type { ManifestJson } from "../src/manifest.ts";
@@ -166,7 +166,9 @@ test("a formula is recorded, lists what it reads, and evaluates exactly", () => 
   assert.deepEqual(entry.formula, { op: "round", args: [{ op: "mul", args: [{ field: "quantity" }, { field: "price" }] }], scale: 2 });
   assert.deepEqual(formulaPaths({ op: "sum", path: "lines", of: { op: "add", args: [{ field: "amount" }, { field: "amount" }] } }), ["lines.amount"]);
   const shape = { quantity: { k: "decimal" }, price: { k: "decimal" } } as const;
-  const out = records.formula(entry.formula, "amount", { k: "decimal" }, shape, lineBatch([["2", "3.335"], ["1.5", null], ["0.333", "3"]]), decimal);
+  const digits = digitsOnly(entry.formula);
+  assert.ok(digits !== undefined);
+  const out = records.formula(digits, "amount", { k: "decimal" }, shape, lineBatch([["2", "3.335"], ["1.5", null], ["0.333", "3"]]), decimal);
   // The results the logic/ functions of the sales example gave before the contract (half away from zero).
   assert.deepEqual(out, { cols: { amount: ["6.67", null, "1.00"] } });
 });
@@ -297,25 +299,33 @@ test("the typed registry lists every model's fields with their kinds", () => {
 /** A manifest with what the contract changes on purpose taken out. */
 /** Actions the contract's examples added (`<model> <action>`): new behaviour, not a changed one. */
 const NEW_ACTIONS: ReadonlySet<string> = new Set(["sales:order reopen", "sales:order send_quote"]);
-/** Fields the privacy contract's examples added (`<model> <field>`): a sensitive field with lookup; the sequences contract's order company, the number's scope; and the brand fields of base's company (decisions 7.24, #554). */
-const NEW_FIELDS: ReadonlySet<string> = new Set(["contacts:contact tax_number", "sales:order company", "base:company logo", "base:company color", "base:company accent"]);
+/** Fields the privacy contract's examples added (`<model> <field>`): a sensitive field with lookup; the sequences contract's order company, the number's scope; the brand fields of base's company (decisions 7.24, #554); and the decimals of the spec base's currency (decisions 7.20 part 2, #428). */
+const NEW_FIELDS: ReadonlySet<string> = new Set(["contacts:contact tax_number", "sales:order company", "base:company logo", "base:company color", "base:company accent", "base:currency decimals"]);
 /** Constraints added since (`<model> <constraint>`): the hex form of base's brand colours (#554), the layout store contract of base's preferences (#607), and the caller check of the contacts example (#783). */
 const NEW_CONSTRAINTS: ReadonlySet<string> = new Set(["base:company color_format", "base:company accent_format", "base:user_preference panes_layout", "contacts:contact own_company"]);
 /** Keys the privacy contract added (decisions 7.11), `ai` only as a field's `true`, never an action's mode; the sequences contract's `sequence` (decisions 7.17); and the templates contract's `capabilities.brand` (decisions 7.24), on base's company since #554. */
 const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "subject", "person", "retention", "sequence", "brand"]);
 
 /**
- * Versions raised since (`<module>` to `[before, now]`): the sales example gained its views (decisions 4.2 part
- * 11.3) and their templates, sales_invoicing its view patch (decisions 4.4 part 11), base its glue (#784), and the
- * contacts example its caller check (decisions 2.2).
+ * Versions raised since (the fixture file to `[before, now]`; modules/base and the spec base share a name): the
+ * sales example gained its views (decisions 4.2 part 11.3) and their templates, sales_invoicing its view patch
+ * (decisions 4.4 part 11), modules/base its glue (#784) and then the currency capability and the principal's
+ * language (decisions 7.20 parts 2 and 8, #428), the contacts example its caller check (decisions 2.2), and the spec
+ * base the currency capability (decisions 7.20 part 2).
  */
-const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = { sales: ["0.2.0", "0.2.2"], sales_invoicing: ["0.1.0", "0.1.1"], base: ["0.5.0", "0.5.1"], contacts: ["0.1.0", "0.1.1"] };
+const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = {
+  "examples-sales.json": ["0.2.0", "0.2.2"],
+  "examples-sales_invoicing.json": ["0.1.0", "0.1.1"],
+  "modules-base.json": ["0.5.0", "0.6.0"],
+  "examples-contacts.json": ["0.1.0", "0.1.1"],
+  "examples-base.json": ["0.2.0", "0.3.0"],
+};
 
-function comparable(m: ManifestJson): unknown {
+function comparable(m: ManifestJson, fixture: string): unknown {
   const json = JSON.parse(JSON.stringify(m)) as Record<string, unknown> & {
     access?: { model: string; role: string }[];
     rules?: { model: string; name: string }[];
-    models?: { id: string; actions?: { name: string }[]; constraints?: { name: string }[]; fields: { name: string }[] }[];
+    models?: { id: string; actions?: { name: string }[]; constraints?: { name: string }[]; fields: { name: string }[]; capabilities?: Record<string, unknown> }[];
   };
   delete json["logic"];
   // Mail definitions are new in the mail contract; `timeline: true` now reads back as `{}`.
@@ -329,13 +339,23 @@ function comparable(m: ManifestJson): unknown {
   // them raises its version.
   delete json["views"];
   delete json["view_patches"];
-  const raised = RAISED_VERSIONS[m.module.name];
+  // A user's language is new in the money and languages contract (decisions 7.20 part 8): only that key of the
+  // principal.
+  const principal = json["principal"];
+  if (typeof principal === "object" && principal !== null) Reflect.deleteProperty(principal, "language");
+  const raised = RAISED_VERSIONS[fixture];
   if (raised !== undefined && m.module.version === raised[1]) json["module"] = { ...m.module, version: raised[0] };
   json.access?.sort((a, b) => `${a.model} ${a.role}`.localeCompare(`${b.model} ${b.role}`));
   json.rules?.sort((a, b) => `${a.model} ${a.name}`.localeCompare(`${b.model} ${b.name}`));
   for (const model of json.models ?? []) {
     if (model.actions !== undefined) model.actions = model.actions.filter((a) => !NEW_ACTIONS.has(`${model.id} ${a.name}`));
     model.fields = model.fields.filter((f) => !NEW_FIELDS.has(`${model.id} ${f.name}`));
+    // The currency capability is new in the money contract (decisions 7.20 part 2): only that key, since a
+    // "currency" key elsewhere is a money field's reference.
+    if (model.capabilities !== undefined && "currency" in model.capabilities) {
+      Reflect.deleteProperty(model.capabilities, "currency");
+      if (Object.keys(model.capabilities).length === 0) Reflect.deleteProperty(model, "capabilities");
+    }
     if (model.constraints?.some((c) => NEW_CONSTRAINTS.has(`${model.id} ${c.name}`)) === true) {
       model.constraints = model.constraints.filter((c) => !NEW_CONSTRAINTS.has(`${model.id} ${c.name}`));
       if (model.constraints.length === 0) Reflect.deleteProperty(model, "constraints");
@@ -384,7 +404,7 @@ test("every example and modules/base build the manifest they built before the co
   const fixtures = join(REPO, "packages/sdk/test/fixtures/before-authoring");
   const pairs: [string, string][] = [...EXAMPLES.map((n): [string, string] => [`examples-${n}.json`, join(SPEC, "examples", n, "dist/manifest.json")]), ["modules-base.json", join(REPO, "modules/base/dist/manifest.json")]];
   for (const [fixture, built] of pairs) {
-    assert.deepEqual(comparable(readJson(built) as ManifestJson), comparable(readJson(join(fixtures, fixture)) as ManifestJson), fixture);
+    assert.deepEqual(comparable(readJson(built) as ManifestJson, fixture), comparable(readJson(join(fixtures, fixture)) as ManifestJson, fixture), fixture);
     assert.deepEqual(misnamed(readJson(built) as ManifestJson), [], fixture);
   }
 });

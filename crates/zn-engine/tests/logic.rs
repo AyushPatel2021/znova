@@ -346,8 +346,10 @@ fn action_params_resolve_with_their_reference_targets() {
             reason(),
             json!({"name": "customer", "label": "Customer", "help": "Who", "required": true,
                    "type": {"kind": "ref", "target": "contacts:contact"}}),
+            json!({"name": "currency", "label": "Currency", "help": "Of the fee", "required": true,
+                   "type": {"kind": "ref", "target": "sales:currency"}}),
             json!({"name": "fee", "label": "Fee", "help": "A fee", "default": "0.00",
-                   "type": {"kind": "money", "currency": "customer"}}),
+                   "type": {"kind": "money", "currency": "currency"}}),
         ],
     );
     let manifests: Vec<_> = m.into_iter().map(manifest).collect();
@@ -362,7 +364,7 @@ fn action_params_resolve_with_their_reference_targets() {
         .and_then(|o| o.action("confirm"))
         .unwrap_or_else(|| panic!("no action"));
     let names: Vec<_> = confirm.params.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(names, ["reason", "customer", "fee"]);
+    assert_eq!(names, ["reason", "customer", "currency", "fee"]);
     let contact = reg
         .model("contacts:contact")
         .map(zn_engine::registry::Model::handle);
@@ -372,7 +374,7 @@ fn action_params_resolve_with_their_reference_targets() {
         (confirm.params[0].target, confirm.params[0].pii),
         (None, false)
     );
-    assert_eq!(confirm.params[2].default, Some(json!("0.00")));
+    assert_eq!(confirm.params[3].default, Some(json!("0.00")));
 }
 
 #[test]

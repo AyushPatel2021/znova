@@ -11,7 +11,7 @@
 
 use std::fmt;
 
-use zn_engine::manifest::{Arith, Formula, OpNode, Rounding};
+use zn_engine::manifest::{Arith, Formula, FormulaScale, OpNode, Rounding};
 
 use crate::decimal::{Dec, Overflow};
 
@@ -140,7 +140,18 @@ fn op(o: &OpNode, row: &impl RowSource, at: &str) -> Result<Option<Dec>, Fault> 
         }
     }
     let mode = o.mode.unwrap_or(Rounding::HalfUp);
-    let scale = o.scale;
+    let scale = match o.scale {
+        None => None,
+        Some(FormulaScale::Digits(s)) => Some(s),
+        // The currency's decimals become an input with the currency vectors (docs/decisions.md 7.20
+        // part 5); until then no module builds such a cut (the SDK refuses it).
+        Some(FormulaScale::Currency) => {
+            return Err(malformed(
+                &format!("{at}/scale"),
+                "cuts to the currency's decimals, which this evaluator does not read yet",
+            ));
+        }
+    };
     let (a, b) = match values.as_slice() {
         [a] => (a, None),
         [a, b] => (a, Some(b)),
@@ -201,7 +212,9 @@ pub fn delta<R: RowSource>(
     let (term, cut) = match f {
         Formula::Sum(s) if !s.path.contains('.') => (&*s.of, None),
         Formula::Op(o) if o.op == Arith::Round => match (o.args.as_slice(), o.scale) {
-            ([Formula::Sum(s)], Some(scale)) if !s.path.contains('.') => (&*s.of, Some(scale)),
+            ([Formula::Sum(s)], Some(FormulaScale::Digits(scale))) if !s.path.contains('.') => {
+                (&*s.of, Some(scale))
+            }
             _ => return Ok(None),
         },
         _ => return Ok(None),

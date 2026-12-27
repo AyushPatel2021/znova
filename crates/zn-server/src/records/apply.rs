@@ -35,6 +35,7 @@ use zn_sql::query::{
 use zn_sql::{Ident, Tx};
 
 use super::attach::Attaching;
+use super::callers::{self, Written};
 use super::changes::{self, Changes, Links};
 use super::sequence;
 use super::user_audit::UserAudits;
@@ -1028,12 +1029,67 @@ impl Writer<'_> {
     /// when the count falls short, one more statement, on that path only, tells `409 ZN-H444` from
     /// a scope miss ([`Writer::being_deleted`]).
     ///
+    /// The caller checks each written row runs ([`Written::fires`]) are judged by one more
+    /// statement, sent in the same round trip as the first scope statement and only when one runs
+    /// ([`callers::failing`]): it never raises, so a scope refusal still answers first, then the
+    /// failing row at the lowest position answers `422 ZN-H950` (docs/decisions.md 2.2 "Caller
+    /// checks").
+    ///
     /// # Errors
-    /// `ZN-H403`, `ZN-H444`, database errors.
-    pub async fn check_scopes(&self, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
+    /// `ZN-H403`, `ZN-H444`, `ZN-H950`, a caller check that does not compile (`500`), database
+    /// errors.
+    pub async fn check_scopes(&self, written: &[Written<'_>]) -> Result<(), ApiError> {
+        self.check_scopes_and(written, &[]).await
+    }
+
+    /// [`Writer::check_scopes`] over `written`, judging in the same caller-check statement the caller
+    /// checks of `callers_only` too, rows whose scope waits for after the write
+    /// (`ops::check_before_delete`): no round trip of their own, and a scope refusal of `written`
+    /// still answers before any `ZN-H950`.
+    ///
+    /// # Errors
+    /// As [`Writer::check_scopes`].
+    pub async fn check_scopes_and(
+        &self,
+        written: &[Written<'_>],
+        callers_only: &[Written<'_>],
+    ) -> Result<(), ApiError> {
         let taken = self.take_targets();
         let targets = free_targets(&taken)?;
-        every_target_checked(checks.len(), &targets)?;
+        every_target_checked(written.len(), &targets)?;
+        let joined: Vec<Written<'_>>;
+        let judged_rows = if callers_only.is_empty() {
+            written
+        } else {
+            joined = written.iter().chain(callers_only).copied().collect();
+            &joined
+        };
+        let judging = callers::failing(self.state, self.caller, judged_rows)?;
+        let checks: Vec<(&Model, &Scope, i64)> =
+            written.iter().map(|w| (w.model, w.scope, w.id)).collect();
+        let judged = async {
+            match &judging {
+                Some(statement) => self.tx.failing(&statement.query).await.map(Some),
+                None => Ok(None),
+            }
+        };
+        let (scoped, judged) = tokio::join!(self.scopes_inside(&checks, &targets, &taken), judged);
+        scoped?;
+        if let (Some(statement), Some(found)) = (&judging, judged?)
+            && let Some(refused) = statement.refusal(&found, judged_rows)
+        {
+            return Err(refused);
+        }
+        Ok(())
+    }
+
+    /// The scope half of [`Writer::check_scopes`]: one aggregate per model and scope.
+    async fn scopes_inside(
+        &self,
+        checks: &[(&Model, &Scope, i64)],
+        targets: &Cond,
+        taken: &Targets,
+    ) -> Result<(), ApiError> {
         for ((model, scope), ids) in scope_groups(checks) {
             // The ids are distinct (`scope_groups`), so all are inside when the count matches: one
             // row back whatever their number. Nothing written or newly pointed at may be a record a
@@ -1057,11 +1113,31 @@ impl Writer<'_> {
                 .await?;
             let inside = int(rows.first().and_then(|r| r.first()));
             if inside != i64::try_from(ids.len()).ok() {
-                let deleting = self.being_deleted(model, &ids, Some(&taken)).await?;
+                let deleting = self.being_deleted(model, &ids, Some(taken)).await?;
                 return Err(deleting.unwrap_or_else(out_of_scope));
             }
         }
         Ok(())
+    }
+
+    /// The caller-check half of [`Writer::check_scopes`] alone, for rows whose scope is judged
+    /// later: a row a write set deletes after creating or updating it, while its scope still waits
+    /// for after the write (`ops::check_before_delete`), when no row of the run is checked before the
+    /// delete ([`Writer::check_scopes_and`] judges them otherwise). Gone by then, the row would match
+    /// no check, so its caller checks are judged here, before the delete. One statement, only when a
+    /// check runs on one of `written`.
+    ///
+    /// # Errors
+    /// `ZN-H950`, a caller check that does not compile (`500`), database errors.
+    pub async fn check_callers(&self, written: &[Written<'_>]) -> Result<(), ApiError> {
+        let Some(statement) = callers::failing(self.state, self.caller, written)? else {
+            return Ok(());
+        };
+        let found = self.tx.failing(&statement.query).await?;
+        match statement.refusal(&found, written) {
+            Some(refused) => Err(refused),
+            None => Ok(()),
+        }
     }
 }
 

@@ -1232,7 +1232,9 @@ fn a_write_sends_the_same_for_one_child_or_a_hundred() -> Result {
         }
         // Before SV-1 the creates sent one statement more per line (its scope check) and four more
         // per person (its scope check, its two link checks, its links' insert): 120 and 411 at 100.
-        let creates = [budget(21, 20), budget(13, 12)];
+        // The contact and its people run the caller check `own_company` (#783): one statement more,
+        // in the scope check's round trip, for one person or a hundred (13 before).
+        let creates = [budget(21, 20), budget(14, 12)];
         // A confirm sends 8 for one order (its version read and update) and 9 in the same 7 round
         // trips for 100: the run's savepoint sent with its locking read, and one update (decisions
         // 2.3 "Writes in runs"); 206 at 100 before, two statements per order, and 305 before the
@@ -1924,6 +1926,90 @@ fn the_audit_read_stays_within_its_budget() -> Result {
         // The warm-up: fills the host and time-zone caches.
         s.get(ACME, ALICE, "contacts:contact", 1).await?;
         run(&s, &audit_cases(), false).await?;
+        Ok(())
+    })?
+}
+
+// ── Caller checks (#783; docs/decisions.md 2.2 "Caller checks") ──
+
+/// The contacts' caller check `own_company` reads `company`: a create runs it, one statement more
+/// in the scope check's round trip (8 before); an update naming only other fields (the tags, the
+/// name) runs nothing more, and one setting the company runs it: 9 statements in 7 round trips
+/// against the name's 7 in 6, the company's reference check (one statement, one round trip, as
+/// before) and the caller check (one statement in the scope check's round trip).
+fn caller_cases(id: i64, version: &Json) -> Vec<Case> {
+    let contact = |what, route, budget, method, path: String, body: Json, want| Case {
+        what,
+        route,
+        budget,
+        method,
+        path: api(&path),
+        user: ALICE.to_owned(),
+        body: Some(body),
+        want,
+    };
+    let records = "/models/contacts:contact/records";
+    vec![
+        contact(
+            "create a contact of the caller's company",
+            CREATE,
+            budget(9, 7),
+            Method::POST,
+            records.to_owned(),
+            json!({ "values": { "name": "Checked", "company": 1 } }),
+            StatusCode::CREATED,
+        ),
+        contact(
+            "update a contact's tags only",
+            PATCH,
+            budget(11, 10),
+            Method::PATCH,
+            format!("{records}/{id}"),
+            json!({ "version": version, "values": { "tags": [1] } }),
+            StatusCode::OK,
+        ),
+        contact(
+            "update a contact's name only",
+            PATCH,
+            budget(7, 6),
+            Method::PATCH,
+            format!("{records}/{id}"),
+            json!({ "version": version.as_i64().map_or(0, |v| v + 1), "values": { "name": "Renamed" } }),
+            StatusCode::OK,
+        ),
+        contact(
+            "update a contact setting its company",
+            PATCH,
+            budget(9, 7),
+            Method::PATCH,
+            format!("{records}/{id}"),
+            json!({ "version": version.as_i64().map_or(0, |v| v + 2), "values": { "company": 1 } }),
+            StatusCode::OK,
+        ),
+    ]
+}
+
+#[test]
+fn a_caller_check_costs_one_statement_and_no_round_trip() -> Result {
+    zn_sql::block_on(async {
+        let s = common::shop::shop_patched(zn_sql::db::LOCK_CAP, &common::shop::companies_readable)
+            .await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO contacts_tag (tenant_id, name) VALUES ({t}, 'a')"
+        ))
+        .await?;
+        // The warm-up: fills the host and time-zone caches and starts the module's runtime.
+        let id = s
+            .create(
+                ACME,
+                ALICE,
+                "contacts:contact",
+                &json!({ "name": "Warm", "company": 1, "owner": 1 }),
+            )
+            .await?;
+        let (_, read) = s.get(ACME, ALICE, "contacts:contact", id).await?;
+        run(&s, &caller_cases(id, &read["record"]["version"]), false).await?;
         Ok(())
     })?
 }
