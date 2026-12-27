@@ -17779,8 +17779,9 @@ on the same events and run through the same job kinds and the same access path.
   7.11 PV1a), so the read sees defaults and computes. Trigger ops are applied in (model, id) order, like every lock
   the write path takes (section 8 "Waves", *Locks*), so two writes firing triggers on overlapping rows queue rather
   than deadlock. A lock not granted within `ZN_DB_LOCK_TIMEOUT_MS` (`55P03`) answers `409 ZN-H454` with
-  `Retry-After`, as any write does; a lost deadlock (`40P01`) and a serialization failure (`40001`), which the write
-  path does not map yet, answer the same `409 ZN-H454` (the build PR maps them there), and the write's normal retry
+  `Retry-After`, as any write does; a lost deadlock (`40P01`) and a serialization failure (`40001`) answer the same
+  `409 ZN-H454` with `Retry-After: 1` (as built, #762: `ApiError::db`, also for a credential write through
+  `auth_error`; the transaction was rolled back, so nothing was saved), and the write's normal retry
   rule applies: a client retries after `Retry-After`, with its `Idempotency-Key` when it sent one (section 3
   "Request keys"); in a job they are transient and retry.
 - **Recursion and loops, in the transaction.** A commit trigger's ops may fire commit triggers again: each level is
@@ -25820,10 +25821,11 @@ measurement asks for one).
   migrations all sleep `Retry::wait`: the backoff delay with equal jitter (half fixed, half random).
   **Answers** (`zn_server::error::ApiError::db`, the one mapping for the record API, actions and every
   channel built on them): `57014` `503 ZN-H453` `Retry-After: 2` with the fix to narrow the request or
-  use the capped count; `55P03` on a writer `409 ZN-H454` `Retry-After: 1` (another change holds the
-  record); `55P03` on a reader or scanner (`DbError::ReadLocked`: a read takes no row lock, so a schema
-  change holds its table) and `ZN-S327` `503 ZN-H452` `Retry-After: 1` (busy, not a conflict over a
-  record); the transaction ended by the server (`25P03`, `25P04`, `57P01`-`57P03`, the connection
+  use the capped count; `55P03` on a writer, and a transaction lost to another (a deadlock `40P01` or a
+  serialization failure `40001`, rolled back; #762), `409 ZN-H454` `Retry-After: 1` (another change holds the
+  record); `55P03` or `40P01` on a reader or scanner (`DbError::ReadLocked`: a read takes no row lock, so a
+  schema change holds its table; 7.14's mapping is for writes) and `ZN-S327` `503 ZN-H452` `Retry-After: 1`
+  (busy, not a conflict over a record); the transaction ended by the server (`25P03`, `25P04`, `57P01`-`57P03`, the connection
   lost inside it or at `ROLLBACK`: `DbError::Ended`, `ZN-S320`, nothing committed) `503 ZN-H419` like
   the request deadline. **A lost `COMMIT`** (the connection closed, a fatal answer or a terminated
   session after `COMMIT` was sent and before its answer) is `DbError::CommitUnknown`, `ZN-S329`,
@@ -25834,7 +25836,8 @@ measurement asks for one).
   `Idempotency-Key` repeats with it and resolves exactly (section 3 "Request keys"); one sent without
   reads first. `Tx::commit` runs the `COMMIT` in a task of its own, so a request cut off by its deadline (or any cancelled caller) never cuts it short: it runs to its answer, the connection goes back to the lane and the outcome is logged; the deadline middleware runs each request under a `CommitWatch`, and a request past its deadline after its `COMMIT` was sent answers `503 ZN-H455`, not `ZN-H419`. A `COMMIT`
   the server refuses on a healthy session (a deferred constraint, `40001`) is passed on as `ZN-S321`
-  and the connection goes back to the lane. A `BEGIN` that meets a dead idle connection drops it
+  and the connection goes back to the lane, counted by its lane like any statement's (a lock timeout or a
+  deadlock at `COMMIT`, #762). A `BEGIN` that meets a dead idle connection drops it
   first, so its place is free for the new one even on a full lane. The wait comes from one place,
   `DbError::retry_after`, which `ApiError::db` copies into its `Retry-After` and the sign-in routes of zn-auth
   (their own `503 ZN-A512`) use for their `Retry-After` too. The answer never names a tenant or a statement; the log line carries the
@@ -25842,8 +25845,9 @@ measurement asks for one).
   request runs in a span with its declared path). **Metrics** (rule 20): `Db::lanes` gives per lane
   the size, connections in use, connections open (`open`: on a leased lane those open or opening,
   the census; on the readers those the server has not closed), waits and their total
-  (`lane_wait_seconds`), refusals, statement and lock timeouts (`statement_timeouts_total`) and
-  reopens; the lane is their only label (never the
+  (`lane_wait_seconds`), refusals, statement and lock timeouts (`statement_timeouts_total`), deadlocks
+  lost (`zn_db_deadlocks_total`, `40P01` only, a read's counted before it is mapped to a lock wait; #762)
+  and reopens; the lane is their only label (never the
   tenant, never the route: per-route numbers come from the error counters of the observability work,
   which also brings the exporter).
   **Connections per process** (owner question 3, accepted 2026-12-02 on the lead's recommendation): 2
