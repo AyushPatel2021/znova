@@ -1292,6 +1292,37 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     `ZN-M042` like a `where` check. The upgrade that brings this runs every tenant's data half once: the
     shipped-data loader (`shipped/load.rs`, in `zn_install::sync::SOURCES`) names a constraint through
     `Constraint::name`, so its source hash changes.
+  - *As built, the server half* (2026-12-27, #783). `zn_sql::query::Failing` holds one `FailingCheck` per
+    (model, constraint): the table, the written rows as `(id, position)` and the compiled condition.
+    `render::failing` sends one branch per check joined by `UNION ALL`: `unnest(ids, positions)` joined to the
+    table on `(tenant_id, id)`, `WHERE (<condition>) IS NOT TRUE ORDER BY position LIMIT 1`, so each check
+    returns at most one row and nothing raises; a statement with no check, a check with no row or a number
+    above `int4` is refused before it is sent (`ZN-S317`), and `Tx::failing` reads the answer back as
+    (branch, position), refusing a malformed one (`ZN-S322`). In zn-server, `records/callers.rs` says which
+    checks a written row runs (`on_create`: all, in constraint order; `on_update`: `caller_runs` over the
+    fields and `ref_many` links the update names; nothing is allocated for a model without a caller check),
+    compiles each with `Compiler::filter` under the caller's `Ctx` (a check that folds to `TRUE` is dropped, one
+    that does not compile is a `500`), and builds the `ZN-H950` answer. `Writer::check_scopes` takes the
+    written rows with their place (`Written`: model, scope, id, position, place, the checks it runs) and sends
+    the statement with `tokio::join!` beside the scope aggregates, in their round trip; it reads the scope
+    answer first, so `ZN-H403` and `ZN-H444` still answer before `ZN-H950`. Positions: a single create is its
+    record at 0 and its new children from 1 (`/values/<field>/<i>`), an update its record at 0, a write set
+    each row at its op (`/ops/<i>/values`, with the create's `tmp` label kept only for a row a check judges);
+    deletes run no caller check. Each `check_scopes` call sends its own statement, so a write set split into
+    waves judges each wave in it. A job's run log names the check and the op, and the run is never retried.
+    Budgets (`tests/roundtrips.rs`): a contact create 9 statements in 7 round trips (8 before), a people create
+    14 (13), an update naming only the name or the tags unchanged, one setting the company 9 in 7 (the
+    reference check and the caller check); no new metric (the meter counts the statement, the code counts in
+    the error counter). Tests: `render/tests/failing.rs` (the SQL and the refusals); `records/callers/tests.rs`
+    (every `runs` vector through `on_create` and `on_update`, the arbitration by position then constraint order,
+    the answer for each place); `tests/callers.rs` against Postgres: every `meaning` vector judged by the write
+    path's own compile and statement (`records::judge`, a rolled-back read, never a route) for a user with the
+    companies bound as one array and through the membership `EXISTS`, and as a role run (the six portal cases
+    wait for the portal caller, #502, and are counted), the contacts' `own_company` on a create, a child, an
+    update and a write set, 5,001 companies at `ZN_COMPANIES_INLINE` 1,000, 100,000 and 0, an unreadable
+    record answering like a missing one, a held or suspended tenant refused before any check, and the written
+    values never in the answer. Toolkit as the contract says; no data is capped (rule 18): the rows of a call
+    are bound as two arrays, as many as it writes.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 

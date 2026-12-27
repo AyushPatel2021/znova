@@ -273,3 +273,46 @@ fn refusal(model: &Model, index: usize, spot: Option<Spot<'_>>) -> ApiError {
     e.extra = Some(Box::new(("caller_check", Json::Object(member))));
     e
 }
+
+// ── The meaning vectors' seam (`tests/callers.rs`) ──
+
+/// Whether record `id` of `model` passes `filter` as a caller check judged under `ctx`, by the
+/// write path's own compile and statement, in a transaction of its own that is rolled back: the
+/// seam the meaning vectors of `spec/vectors/checks.json` run through on a real row. Never a route
+/// and never a write.
+///
+/// # Errors
+/// `500` for an unknown model or a filter that does not compile; database errors.
+#[doc(hidden)]
+pub async fn judge(
+    state: &AppState,
+    ctx: &zn_engine::compile::Ctx,
+    model: &str,
+    filter: &zn_engine::filter::Filter,
+    id: i64,
+) -> Result<bool, ApiError> {
+    let Some(model) = state.registry().model(model) else {
+        return Err(ApiError::internal(&format!("no model {model:?}")));
+    };
+    let pass = Compiler::new(state.registry(), ctx)
+        .filter(model.handle(), filter, &model.origin.module)
+        .map_err(|errors| ApiError::internal(&format!("does not compile: {errors:?}")))?;
+    let tenant = zn_sql::query::TenantId(ctx.tenant());
+    let tx = state.db().begin(tenant).await?;
+    let found = tx
+        .failing(&Failing {
+            tenant,
+            checks: vec![FailingCheck {
+                from: root(model)?,
+                rows: vec![(id, 0)],
+                pass,
+            }],
+        })
+        .await;
+    // Read only: nothing to keep.
+    let _ = tx.rollback().await;
+    Ok(found?.is_empty())
+}
+
+#[cfg(test)]
+mod tests;

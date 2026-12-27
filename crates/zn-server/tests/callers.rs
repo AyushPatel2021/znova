@@ -1,0 +1,492 @@
+//! Caller checks on the write path (#783; docs/decisions.md 2.2 "Caller checks"), against Postgres
+//! as `zn_app`, on the example contacts' `own_company` (the company empty or one of the caller's,
+//! `field: "company"`):
+//!
+//! 1. the meaning vectors of `spec/vectors/checks.json`, each judged by the write path's own
+//!    statement on a real row: a signed-in user with `$ctx companies` bound as an array and read
+//!    through the membership `EXISTS`, and a run as a role; the portal cases wait for the portal
+//!    caller (#502) and are counted, so a new one is not missed;
+//! 2. the record API: an empty or own company passes, another answers `422 ZN-H950` with the
+//!    check's message, a pointer at the field and the member `caller_check`, never an id, and writes
+//!    nothing; a failing child points at its place; an update naming no field the check reads sends
+//!    no statement more, one naming it (even with the value it holds) one more in no more round
+//!    trips; a company moved out of the caller's reach answers the scope's `ZN-H403` first;
+//! 3. an action's write set: the failing op's position and `tmp` label;
+//! 4. a user in 5,001 companies, `$ctx companies` read as one array (`ZN_COMPANIES_INLINE` 100,000)
+//!    or through the membership `EXISTS` (1,000 and 0), refused and allowed alike;
+//! 5. an unreadable record answers exactly like a missing one; a held and a suspended tenant get
+//!    their own answers before any check; the written values never reach the answer.
+
+mod common;
+
+use std::net::SocketAddr;
+
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request};
+use axum::http::{Method, StatusCode, header};
+use serde_json::{Value as Json, json};
+use zn_engine::compile::{Ctx, Date};
+use zn_engine::filter::Filter;
+use zn_testkit::measure;
+
+use common::shop::{
+    ALICE, MIA, RICH, companies_readable, order, shop_patched, shop_signed_patched,
+};
+use common::{ACME, Result, Server, err};
+
+const CONTACT: &str = "contacts:contact";
+const VECTOR: &str = "sales:vector";
+const RECORDS: &str = "/api/v1/models/contacts:contact/records";
+const LOGIN: &str = "/api/v1/auth/login";
+const MESSAGE: &str = "Pick one of your companies";
+
+/// Fails unless no contact is named `name` (read as the owner): a refused write wrote nothing.
+async fn none_named(s: &Server, name: &str) -> Result {
+    let t = s.acme.0;
+    s.owner(&format!(
+        "DO $$ BEGIN IF EXISTS (SELECT 1 FROM contacts_contact WHERE tenant_id = {t} \
+         AND name = '{name}') THEN RAISE EXCEPTION 'a contact named {name} was written'; \
+         END IF; END $$"
+    ))
+    .await
+}
+
+/// The `ZN-H950` body of `own_company`, `pointer` where it points, `extra` the op and label.
+fn refused(pointer: &str, extra: &[(&str, Json)]) -> Json {
+    let mut member = json!({ "model": CONTACT, "check": "own_company", "field": "company" });
+    for (k, v) in extra {
+        member[*k] = v.clone();
+    }
+    json!({
+        "code": "ZN-H950",
+        "message": MESSAGE,
+        "pointer": pointer,
+        "caller_check": member,
+    })
+}
+
+/// `answer`'s body without the members every error carries besides these (`fix` when absent).
+fn body_of(answer: &Json) -> Json {
+    let mut out = answer.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.retain(|k, _| matches!(k.as_str(), "code" | "message" | "pointer" | "caller_check"));
+    }
+    out
+}
+
+/// The shop with companies readable to its callers, so a contact's company can be written.
+async fn fixture() -> Result<Server> {
+    shop_patched(zn_sql::db::LOCK_CAP, &companies_readable).await
+}
+
+// ── 2. the record API ──
+
+#[test]
+fn an_empty_or_own_company_passes_and_another_is_refused_with_the_checks_message() -> Result {
+    zn_sql::block_on(async {
+        let s = fixture().await?;
+        s.create(
+            ACME,
+            ALICE,
+            CONTACT,
+            &json!({ "name": "Own", "company": 1 }),
+        )
+        .await?;
+        s.create(ACME, ALICE, CONTACT, &json!({ "name": "None" }))
+            .await?;
+        let values = json!({ "values": { "name": "Other", "company": 2 } });
+        let answer = s.post(ACME, ALICE, CONTACT, "records", &values).await?;
+        assert_eq!(answer.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", answer.1);
+        assert_eq!(body_of(&answer.1), refused("/values/company", &[]));
+        assert!(answer.1.get("id").is_none() && answer.1.get("record").is_none());
+        none_named(&s, "Other").await?;
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_failing_child_points_at_its_place() -> Result {
+    zn_sql::block_on(async {
+        let s = fixture().await?;
+        let values = json!({ "values": {
+            "name": "Org", "kind": "organisation", "company": 1,
+            "people": [{ "name": "Kept", "company": 1 }, { "name": "Moved", "company": 2 }],
+        } });
+        let answer = s.post(ACME, ALICE, CONTACT, "records", &values).await?;
+        assert_eq!(
+            body_of(&answer.1),
+            refused("/values/people/1/company", &[]),
+            "{}",
+            answer.1
+        );
+        none_named(&s, "Org").await?;
+        none_named(&s, "Kept").await?;
+        // The parent fails too: the lowest position answers, the parent's own values.
+        let values = json!({ "values": {
+            "name": "Org", "kind": "organisation", "company": 2,
+            "people": [{ "name": "Kept", "company": 1 }, { "name": "Moved", "company": 2 }],
+        } });
+        let answer = s.post(ACME, ALICE, CONTACT, "records", &values).await?;
+        assert_eq!(
+            body_of(&answer.1),
+            refused("/values/company", &[]),
+            "{}",
+            answer.1
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn an_update_runs_the_check_only_when_it_names_a_field_the_check_reads() -> Result {
+    zn_sql::block_on(async {
+        let s = fixture().await?;
+        let id = s
+            .create(
+                ACME,
+                ALICE,
+                CONTACT,
+                &json!({ "name": "Mine", "company": 1, "owner": 1 }),
+            )
+            .await?;
+        let patch = |version: i64, values: Json| {
+            let s = &s;
+            async move {
+                let body = json!({ "version": version, "values": values });
+                measure(s.patch(ACME, ALICE, CONTACT, id, &body)).await
+            }
+        };
+        // The warm-up: the same owner-only write, so every cache is filled for the two measured.
+        let (answer, _) = patch(1, json!({ "owner": 1 })).await;
+        assert_eq!(answer?.0, StatusCode::OK);
+        // A reference the check does not read: its reference check, and nothing more.
+        let (answer, plain) = patch(2, json!({ "owner": 1 })).await;
+        assert_eq!(answer?.0, StatusCode::OK);
+        // The company, with the value it holds: its reference check as the owner's, and the check
+        // runs (no old value is read): one statement more, riding the scope check's round trip.
+        let (answer, checked) = patch(3, json!({ "company": 1 })).await;
+        assert_eq!(answer?.0, StatusCode::OK);
+        assert_eq!(
+            checked.statements,
+            plain.statements + 1,
+            "{plain} {checked}"
+        );
+        assert_eq!(checked.round_trips, plain.round_trips, "{plain} {checked}");
+        // Out of the caller's reach: the update scope answers first, then nothing else is said.
+        let (answer, _) = patch(4, json!({ "company": 2 })).await;
+        let answer = answer?;
+        assert_eq!(err(&answer).1, "ZN-H403", "{}", answer.1);
+        Ok(())
+    })?
+}
+
+// ── 3. an action's write set ──
+
+#[test]
+fn a_failing_op_names_its_position_and_label() -> Result {
+    zn_sql::block_on(async {
+        let s = fixture().await?;
+        let first = s
+            .create(
+                ACME,
+                ALICE,
+                "sales:order",
+                &order("A1", RICH, &[("Pen", "1", "1")]),
+            )
+            .await?;
+        let ops = json!([
+            { "op": "update", "model": "sales:order", "id": first.to_string(), "values": { "terms": "x" } },
+            { "op": "create", "model": CONTACT, "tmp": "c", "values": { "name": "Op", "company": 2 } },
+        ]);
+        let body = json!({ "ids": [first], "args": { "ops": ops.to_string() } });
+        let answer = s
+            .post(ACME, MIA, "sales:order", "actions/run_ops", &body)
+            .await?;
+        assert_eq!(answer.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", answer.1);
+        assert_eq!(
+            body_of(&answer.1),
+            refused(
+                "/ops/1/values/company",
+                &[("op", json!(1)), ("label", json!("c"))]
+            )
+        );
+        none_named(&s, "Op").await?;
+        Ok(())
+    })?
+}
+
+// ── 4. a user in 5,001 companies ──
+
+/// A same-origin request from a client socket, with the session `cookie`.
+async fn call(
+    s: &Server,
+    method: Method,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<&Json>,
+) -> Result<(StatusCode, Option<String>, Json)> {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, ACME)
+        .header("sec-fetch-site", "same-origin");
+    if let Some(c) = cookie {
+        req = req.header(header::COOKIE, c);
+    }
+    let mut req = match body {
+        Some(b) => req
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(b.to_string()))?,
+        None => req.body(Body::empty())?,
+    };
+    let addr: SocketAddr = "192.0.2.10:50000".parse()?;
+    req.extensions_mut().insert(ConnectInfo(addr));
+    let (status, headers, body) = s.send(req).await?;
+    let cookie = headers
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|c| c.trim().to_owned());
+    Ok((status, cookie, body))
+}
+
+/// Alice in companies 1 and 3 to 5,002 (5,001, past `ZN_COMPANIES_INLINE`'s default 1,000), with
+/// `$ctx companies` bound as one array up to `inline` companies: a contact of company 5,002 is
+/// created, one of company 2 (not hers) refused with `ZN-H950`, whichever form the check takes.
+async fn five_thousand_companies(inline: usize) -> Result {
+    let (s, auth) = shop_signed_patched(&companies_readable).await?;
+    let auth = auth.ok_or("no auth")?;
+    s.state.set_reads(zn_server::records::Reads {
+        companies_inline: inline,
+        ..zn_server::records::Reads::default()
+    });
+    let t = s.acme.0;
+    s.owner(&format!(
+        "INSERT INTO base_company (tenant_id, name)
+           SELECT {t}, 'Company ' || g FROM generate_series(1, 5000) AS g;
+         INSERT INTO base_user__companies (tenant_id, source, target)
+           SELECT {t}, 1, id FROM base_company WHERE tenant_id = {t} AND id > 2"
+    ))
+    .await?;
+    let password = ["fixture", "alice", "opaque", "value"].join("-");
+    auth.set_password(
+        s.acme,
+        1,
+        "alice@example.org",
+        &password,
+        false,
+        &common::by()?,
+    )
+    .await?;
+    let login = json!({ "login": "alice@example.org", "password": password });
+    let (status, cookie, answer) = call(&s, Method::POST, LOGIN, None, Some(&login)).await?;
+    let (StatusCode::OK, Some(alice)) = (status, cookie) else {
+        return Err(format!("sign-in: {status} {answer}").into());
+    };
+    let create = |name: &str, company: i64| {
+        let (s, alice) = (&s, alice.clone());
+        let body = json!({ "values": { "name": name, "company": company } });
+        async move { call(s, Method::POST, RECORDS, Some(&alice), Some(&body)).await }
+    };
+    let (status, _, answer) = create("Hers", 5002).await?;
+    assert_eq!(status, StatusCode::CREATED, "inline {inline}: {answer}");
+    let (status, _, answer) = create("Theirs", 2).await?;
+    assert_eq!(
+        (status, body_of(&answer)),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            refused("/values/company", &[])
+        ),
+        "inline {inline}"
+    );
+    none_named(&s, "Theirs").await
+}
+
+/// Read through the membership `EXISTS` on her company links (the default 1,000).
+#[test]
+fn five_thousand_companies_through_the_membership_exists() -> Result {
+    zn_sql::block_on(five_thousand_companies(
+        zn_engine::compile::INLINE_COMPANIES,
+    ))?
+}
+
+/// Bound as one array of 5,001 (`ZN_COMPANIES_INLINE` 100,000).
+#[test]
+fn five_thousand_companies_bound_as_one_array() -> Result {
+    zn_sql::block_on(five_thousand_companies(100_000))?
+}
+
+/// Every caller through the membership `EXISTS` (`ZN_COMPANIES_INLINE` 0).
+#[test]
+fn five_thousand_companies_with_nothing_inline() -> Result {
+    zn_sql::block_on(five_thousand_companies(0))?
+}
+
+// ── 5. what the answer never says ──
+
+/// An update of a record the caller cannot read (Hidden, contact 4, in company 2) answers exactly
+/// what an update of a missing one answers, though its values fail the check: the scope is judged
+/// first and the check never runs on it.
+#[test]
+fn an_unreadable_record_answers_like_a_missing_one() -> Result {
+    zn_sql::block_on(async {
+        let s = fixture().await?;
+        let body = json!({ "version": 1, "values": { "company": 2 } });
+        let hidden = s.patch(ACME, ALICE, CONTACT, 4, &body).await?;
+        let missing = s.patch(ACME, ALICE, CONTACT, 999, &body).await?;
+        assert_eq!(err(&hidden).0, StatusCode::NOT_FOUND, "{}", hidden.1);
+        let mut h = hidden.1.clone();
+        let mut m = missing.1.clone();
+        for b in [&mut h, &mut m] {
+            if let Some(o) = b.as_object_mut() {
+                o.remove("request");
+                o.remove("message");
+            }
+        }
+        assert_eq!((hidden.0, h), (missing.0, m));
+        Ok(())
+    })?
+}
+
+/// A held tenant answers its hold and a suspended one an unknown host, before anything is checked.
+#[test]
+fn a_held_or_suspended_tenant_is_refused_before_any_check() -> Result {
+    zn_sql::block_on(async {
+        let s = fixture().await?;
+        let values = json!({ "values": { "name": "Held", "company": 2 } });
+        let hold = zn_install::Hold {
+            tenant: s.acme,
+            code: "ZN-M089".to_owned(),
+            message: "held for the test".to_owned(),
+        };
+        s.state
+            .replace_holds(zn_server::admission::Holds::new(vec![hold], 2));
+        let on_hold = s.post(ACME, ALICE, CONTACT, "records", &values).await?;
+        assert_eq!(err(&on_hold).1, "ZN-H426", "{}", on_hold.1);
+        s.state.replace_holds(zn_server::admission::Holds::none());
+        s.state
+            .replace_suspended(zn_server::suspended::Suspended::new([s.acme]));
+        let suspended = s.post(ACME, ALICE, CONTACT, "records", &values).await?;
+        assert_eq!(suspended.0, StatusCode::NOT_FOUND, "{}", suspended.1);
+        assert_ne!(err(&suspended).1, "ZN-H950");
+        none_named(&s, "Held").await
+    })?
+}
+
+/// The values of a refused write never reach its answer: the check names its model, its name and
+/// its field, never a value or an id.
+#[test]
+fn the_written_values_never_reach_the_answer() -> Result {
+    zn_sql::block_on(async {
+        let s = fixture().await?;
+        let canary = "canary-c4a7e19b";
+        let values = json!({ "values": {
+            "name": canary, "email": format!("{canary}@example.org"), "company": 2,
+        } });
+        let answer = s.post(ACME, ALICE, CONTACT, "records", &values).await?;
+        // The refusal it is, so a broken run cannot pass for a clean one.
+        assert_eq!(err(&answer).1, "ZN-H950", "{}", answer.1);
+        let text = answer.1.to_string();
+        assert!(!text.contains(canary), "{text}");
+        assert!(!text.contains("\"id\""), "{text}");
+        Ok(())
+    })?
+}
+
+// ── 1. the meaning vectors ──
+
+/// The cases of `spec/vectors/checks.json` under `key`.
+fn vectors(key: &str) -> Result<Json> {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/checks.json");
+    let all: Json = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    Ok(all[key].clone())
+}
+
+/// The vectors' model as `sales:vector`, with the fields the meaning cases read (`company` and
+/// `owner`, plain ids) and its `name`, in the sales manifest of the test's fixture.
+fn vector_model(sales: &mut Json) -> Result {
+    let module = vectors("module")?;
+    let mut model = module["models"][0].clone();
+    model["id"] = json!(VECTOR);
+    model["stable_id"] = json!(900);
+    if let Some(fields) = model["fields"].as_array_mut() {
+        fields.retain(|f| matches!(f["name"].as_str(), Some("name" | "company" | "owner")));
+    }
+    sales["models"]
+        .as_array_mut()
+        .ok_or("no models")?
+        .push(model);
+    Ok(())
+}
+
+/// Every meaning case, on a row of `sales:vector` holding its values (company and owner), in a tenant whose companies
+/// 3, 4 and 9 exist besides the fixture's: a user (7, company 3, companies 3 and 4) with `$ctx
+/// companies` bound as an array (the default 1,000) and read through the membership `EXISTS` on
+/// the user's company links (0), and a run as a role. The portal caller comes with #502: its cases
+/// are counted, never judged here.
+#[test]
+fn every_meaning_vector_judges_the_same_on_the_write_paths_statement() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &|sales| {
+            companies_readable(sales)?;
+            vector_model(sales)
+        })
+        .await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO base_company (tenant_id, id, name) VALUES
+               ({t}, 3, 'Three'), ({t}, 4, 'Four'), ({t}, 9, 'Nine');
+             INSERT INTO base_user (tenant_id, id, name, login, active, company) VALUES
+               ({t}, 7, 'Seven', 'seven@example.org', true, 3);
+             INSERT INTO base_user__companies (tenant_id, source, target) VALUES
+               ({t}, 7, 3), ({t}, 7, 4)"
+        ))
+        .await?;
+        let today = Date::new(2026, 12, 27).ok_or("a date")?;
+        let user = Ctx::for_user(t, 7, 3, vec![3, 4], today, 0).ok_or("a user context")?;
+        let callers = [
+            ("user", user.clone()),
+            ("user", user.with_inline_companies(0)),
+            ("role_run", Ctx::role_run(t, today)),
+        ];
+        let (mut judged, mut portal) = (0, 0);
+        for (i, case) in vectors("meaning")?
+            .as_array()
+            .ok_or("no cases")?
+            .iter()
+            .enumerate()
+        {
+            let kind = case["caller"]["kind"].as_str().ok_or("a caller kind")?;
+            if kind == "portal" {
+                portal += 1;
+                continue;
+            }
+            let id = 100 + i64::try_from(i)?;
+            let value = |key: &str| {
+                case["row"][key]
+                    .as_i64()
+                    .map_or("NULL".to_owned(), |v| v.to_string())
+            };
+            s.owner(&format!(
+                "INSERT INTO sales_vector (tenant_id, id, name, company, owner) \
+                 VALUES ({t}, {id}, 'Vector', {}, {})",
+                value("company"),
+                value("owner")
+            ))
+            .await?;
+            let filter: Filter = serde_json::from_value(case["filter"].clone())?;
+            let want = case["passes"].as_bool().ok_or("passes")?;
+            for (_, ctx) in callers.iter().filter(|(k, _)| *k == kind) {
+                let passes = zn_server::records::judge(&s.state, ctx, VECTOR, &filter, id)
+                    .await
+                    .map_err(|e| format!("{}: {e:?}", case["name"]))?;
+                assert_eq!(passes, want, "{}", case["name"]);
+                judged += 1;
+            }
+        }
+        // 12 user cases twice (array and EXISTS) and 7 role-run cases; 6 portal cases wait for #502.
+        assert_eq!((judged, portal), (31, 6));
+        Ok(())
+    })?
+}

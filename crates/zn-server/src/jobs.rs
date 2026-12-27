@@ -221,12 +221,14 @@ fn failure(e: &ApiError) -> Failure {
     let message = match (e.code, e.extra.as_deref()) {
         // The run log names the check and the op, since a job has no body to point into.
         (c::CALLER_CHECK, Some(("caller_check", member))) => format!(
-            "{}: {} (check {}/{}, op {})",
+            "{}: {} (check {}/{}{})",
             e.code,
             e.message,
             member["model"].as_str().unwrap_or_default(),
             member["check"].as_str().unwrap_or_default(),
             member["op"]
+                .as_u64()
+                .map_or_else(String::new, |op| format!(", op {op}"))
         ),
         _ => format!("{}: {}", e.code, e.message),
     };
@@ -555,5 +557,33 @@ mod tests {
         let all = schedules(&Registry::default()).map_err(|e| e.to_string());
         let names = all.map(|a| a.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
         assert_eq!(names, Ok(vec![zn_jobs::SWEEP_SCHEDULE.to_owned()]));
+    }
+
+    #[test]
+    fn a_caller_check_refusal_is_never_retried_and_names_its_check_and_op() {
+        let refused = |member: Option<serde_json::Value>| {
+            let mut e = ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                crate::error::code::CALLER_CHECK,
+                "Only your companies",
+            );
+            e.extra = member.map(|m| Box::new(("caller_check", m)));
+            match failure(&e) {
+                Failure::Never(m) => m,
+                Failure::Retry(m) => panic!("retried: {m}"),
+                Failure::Later(_) => panic!("put off"),
+            }
+        };
+        let member = serde_json::json!({ "model": "sales:deal", "check": "own", "op": 2 });
+        assert_eq!(
+            refused(Some(member)),
+            "ZN-H950: Only your companies (check sales:deal/own, op 2)"
+        );
+        let no_op = serde_json::json!({ "model": "sales:deal", "check": "own" });
+        assert_eq!(
+            refused(Some(no_op)),
+            "ZN-H950: Only your companies (check sales:deal/own)"
+        );
+        assert_eq!(refused(None), "ZN-H950: Only your companies");
     }
 }
