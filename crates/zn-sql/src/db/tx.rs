@@ -721,6 +721,24 @@ fn unpark(v: u64) -> Option<u32> {
     v.checked_sub(1).and_then(|n| u32::try_from(n).ok())
 }
 
+// ── Caller checks (docs/decisions.md 2.2 "Caller checks") ──
+
+impl Tx {
+    /// Runs a [`crate::query::Failing`] inside the transaction (it sees the transaction's own
+    /// writes): `(check number, op position)` of each check with a row that does not pass, in check
+    /// order, the lowest position of each. One statement that never raises, so a caller can send it
+    /// together with another statement of the transaction (both awaited at once ride one round
+    /// trip) and the transaction stays usable whatever it answers.
+    ///
+    /// # Errors
+    /// `ZN-S317` for no check or a check listing no row (nothing sent); as [`Tx::select`];
+    /// `ZN-S322` for an answer of another shape.
+    pub async fn failing(&self, q: &crate::query::Failing) -> Result<Vec<(usize, u32)>, DbError> {
+        let rows = self.rows(q.tenant, render::failing(q)).await?;
+        render::failing_rows(&rows, q.checks.len())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1030,3 +1030,8 @@ mod reach;
 pub use reach::{ReachCursor, close_reach, declare_reach, fetch_reach};
 // Appended: the lock before a delete's walk (#741).
 pub use reach::{Tally, lock_reach};
+
+// Appended: the first failing written row of each caller check (docs/decisions.md 2.2 "Caller checks").
+mod failing;
+pub use failing::failing;
+pub(crate) use failing::failing_rows;

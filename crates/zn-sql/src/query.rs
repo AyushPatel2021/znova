@@ -927,3 +927,27 @@ pub struct ReachEdge {
     pub pick: Ident,
     pub tag: i64,
 }
+
+// ── Caller checks: the first failing written row of each (docs/decisions.md 2.2 "Caller checks") ──
+
+/// One caller check of a [`Failing`]: the rows of `from` a write judged by it, each with the
+/// position of the op that wrote it, and the check's condition `pass` on `from.alias`, compiled
+/// with allowing polarity. A row fails when `pass` is not true for it (false or null).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailingCheck {
+    pub from: TableRef,
+    /// `(id, op position)` of every row the check judges; a row written by two ops is listed
+    /// twice, and the lowest position of a failing row is answered.
+    pub rows: Vec<(i64, u32)>,
+    pub pass: Cond,
+}
+
+/// For each check, the lowest op position of a listed row for which `pass` is not true, or
+/// nothing when every row passes: one `SELECT`, a `UNION ALL` branch per check (`LIMIT 1` each),
+/// that never raises, so the transaction stays usable and a scope refusal can still be told first.
+/// Rendered by [`crate::render::failing`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Failing {
+    pub tenant: TenantId,
+    pub checks: Vec<FailingCheck>,
+}
