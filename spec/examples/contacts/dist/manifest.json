@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "contacts",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "framework": "^0.1",
     "label": "Contacts",
     "summary": "People and organisations you work with",
@@ -237,6 +237,28 @@
             ]
           },
           "message": "Only people have a birthday"
+        },
+        {
+          "kind": "caller",
+          "name": "own_company",
+          "filter": {
+            "or": [
+              [
+                "company",
+                "=",
+                null
+              ],
+              [
+                "company",
+                "in",
+                {
+                  "$ctx": "companies"
+                }
+              ]
+            ]
+          },
+          "message": "Pick one of your companies",
+          "field": "company"
         }
       ],
       "person": true

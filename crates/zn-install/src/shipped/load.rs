@@ -946,11 +946,7 @@ impl<'a> Load<'a> {
                 let id = model.map_or("?", |m| m.id.as_str());
                 let name = model
                     .and_then(|m| m.constraints.get(b.constraint))
-                    .map_or("?", |c| match c {
-                        Constraint::Unique { name, .. }
-                        | Constraint::Check { name, .. }
-                        | Constraint::Logic { name, .. } => name.as_str(),
-                    });
+                    .map_or("?", Constraint::name);
                 let key = model
                     .and_then(|m| {
                         self.index.iter().find(|((module, s, _), e)| {

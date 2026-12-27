@@ -1195,8 +1195,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     the condition names: the verdict depends on who writes, and judging untouched fields again would stop a
     colleague with fewer companies from editing a note. A field is set when the op names it, even with the value
     it already holds, so no old value is read (lead, 2026-12-26). System columns count when the write path sets
-    them: `created_by` and `created_at` on a create, `updated_by` and `updated_at` on every update, so a check
-    naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
+    them: `created_by` and `created_at` on a create, `version`, `updated_at` and `updated_by` on every update, so
+    a check naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
     child. Shipped data, demo data, generators and the install's recomputes have no caller, so caller checks
     never run there. Every channel with a caller (UI, API, import, AI proposals, actions, jobs) runs them
     through the one write path (rule 9).
@@ -1253,10 +1253,45 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     condition names (`chainLock` in `chain.ts` says why a field is not editable), and the type of `field` already
     leaves out computed and readonly fields.
     An extension's `checks: { name: false }` needed no change (the SDK cannot see the target's checks; the engine
-    resolves the name). The manifest schema's `caller` branch comes with the engine pull request, so until it
-    lands a module declaring a caller check builds no manifest; no example or module declares one yet, and the
-    end-to-end build test (a module with a caller check through zn-build) lands with that pull request: the
-    engine PR adds a test of the `disabled.ts` caller case and a template test that flips from the schema refusal.
+    resolves the name). The manifest schema's `caller` branch came with the engine pull request, with the
+    end-to-end build test, a test of the `disabled.ts` caller case and the template test (below).
+  - *As built, the engine half* (2026-12-27, #783). `Constraint::Caller { name, filter, message, field }` in the
+    manifest and the `caller` branch of `spec/manifest.schema.json`; `Constraint::caller_depends` derives the
+    depends (the distinct paths the filter reads, in reading order), `Constraint::caller_runs` says whether a
+    write runs the check (every create; an update when the op names a path the filter reads, or the path is
+    `version`, `updated_at` or `updated_by`, which the write path sets on every update: `manifest::UPDATE_SETS`,
+    as `records/apply.rs` bumps them), for the
+    server half to call, and `Constraint::name` names any kind. A caller check carrying `depends` is not read
+    (the depends are derived, never stored).
+    `check/callers.rs` runs after every other check: the filter type-checked by the rules' `Compiler::filter`, as
+    a record rule's, and `ZN-E540` (a path through a reference, a `ref_many` or `children` field, a computed field;
+    the compiler's own refusal of a path `ZN-E540` refused is dropped, one mistake one finding), `ZN-E541` (no
+    caller key, at the filter; every `$ctx tenant`, at its value, in a list or beside a branch naming the caller
+    too), `ZN-E542` (`field` not named by the condition, or a system column, readonly, computed or numbered: a
+    field the user edits) and the warning `ZN-E543` at a schedule's `run_as` for each caller check naming
+    `$ctx user` or `$ctx company` on a model its role may create, or update when an update can run the check,
+    whether or not another branch passes (the checks gathered once, then matched per schedule). An update can
+    run it when the filter reads a field an op can name (any but a system column) or `version`, `updated_at` or
+    `updated_by`; a check reading only `created_by`, `created_at` and other system columns runs on a create
+    alone, so a role that only updates is not warned for it (wider than "every person-key path is
+    `created_by`": a check that also reads `state` runs on an update setting `state`, and its `created_by`
+    branch folds to false there too). The privacy check judges a caller check's
+    filter as a record rule's (`ZN-E262`); the planner renders nothing (R0); `registry/disable.rs` switches a
+    caller check off like a logic check and names both in its texts. `spec/vectors/checks.json` holds the
+    refusals (`check`, each with every finding), the meaning (`meaning`: a filter, a row, a caller of kind
+    user, role run or portal, and whether it passes, judged in a tenant whose companies are 3, 4 and 9) and when
+    it runs (`runs`: a filter, an op, the fields it sets, and whether it runs). It serves the engine and the
+    server half; the SDK refuses the same as `check` at authoring, but no SDK test reads the file yet (a
+    follow-up). `zn check` passes every meaning and runs case, each meaning case compiles for a user and a role
+    run, a failing role run case naming `$ctx user` or `$ctx company` compiles to false whatever the row (a
+    negation too) and a passing one does not, and `caller_runs` gives every runs case. `ZN-E544` stays free. End to end:
+    `spec/examples/contacts` declares `own_company` on `contacts:contact` (the company empty or one of the
+    caller's; version raised to 0.1.1, dists rebuilt), which zn-build records, the schema takes and `zn check`
+    passes (`tests/contract.rs`); `template.test.ts` checks the schema takes a caller check with exactly its keys
+    and refuses another key, and `disabled.test.ts` that a caller check reaching a disabled extension's field is
+    `ZN-M042` like a `where` check. The upgrade that brings this runs every tenant's data half once: the
+    shipped-data loader (`shipped/load.rs`, in `zn_install::sync::SOURCES`) names a constraint through
+    `Constraint::name`, so its source hash changes.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -25871,6 +25906,13 @@ measurement asks for one).
   the release binary's inlining across crates. When the gate moves with no change to a benched path,
   re-measure through `bench-measure.yml`, and revisit `codegen-units` if that recurs. The cache key holds
   no profile, so a later `[profile.bench]` change renames it again.
+- **The bench environment is recorded, not pinned** (lead, 2026-12-27, autopilot; #800, rule 20). Installing the
+  pinned valgrind brings libc6-dbg from the distribution's updates, which upgrades libc6, so the C library under
+  the counts moves (guess until measured: how far it moves a count). `tools/bench.py` prints the versions of
+  libc6, libc6-dbg and valgrind and the baselines file holds those of its numbers (`environment`). A count out
+  of range under other versions still fails, and names the change: passing it would let a real regression in
+  with any package update. Other versions with counts in range are a note, so an update alone breaks nothing.
+  Pinning libc was not chosen: the archive drops superseded updates, so a pinned version stops installing.
 - **Heap blocks are exact** (b-flake, 2026-12-26, autopilot; #728, rule 20). The gate's heap-block check
   stays exact (to 0.01 per iteration), so every allocation a bench makes, start-up included, must not depend
   on timing: `tools/bench.py` subtracts a 0-iteration run from an N-iteration run, and a block made in only
@@ -25890,6 +25932,18 @@ measurement asks for one).
   so the baseline is unchanged. A bench whose start-up starts a thread, waits on a channel or touches a
   lazily made global must make it in the same way in every order; the cure for a fraction is the
   allocation that depends on timing, never a looser check.
+- **A seeded start-up needs enough iterations** (b-788, 2026-12-27, autopilot; #406, rule 20). The host cache
+  picks a host's shard and keys each shard's index with hashers seeded per process (`tenant/cache.rs`,
+  `tenant/clock.rs`), on purpose, so nobody can aim hosts at one shard. `zn-server/host` looked up one fixed
+  host, so the seed chose its shard and probe sequence and the count moved by over 4 % (1,397 against 1,456;
+  main red twice). Looking up each of the 1,000 cached hosts in turn averages the lookups, but three
+  `bench-measure.yml` runs of one commit still spread by 2.3 % (1,385.7, 1,392.2, 1,417.7 at 10,000
+  iterations): the 0-iteration run and the N-iteration run are two processes with two seeds, so filling the
+  cache (each shard's size and growth follow the seed) costs a different amount in each, and that remainder
+  reaches the count divided by N. At 100,000 iterations three runs read 1,401.9, 1,403.7 and 1,402.3 (0.13 %),
+  and the baseline holds the median. The production seeds stay (a fixed seed would let hosts be aimed at a
+  shard); a bench whose start-up depends on a per-process seed runs enough iterations that its start-up's
+  spread, divided by N, stays far below the gate's 2 %, measured over at least three runs of one commit.
 
 ## 9. Repository
 

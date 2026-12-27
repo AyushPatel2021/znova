@@ -90,3 +90,17 @@ test("the finished manifest must match spec/manifest.schema.json", () => {
     assert.throws(() => checkManifest(value as ManifestJson), /ZN-M036: the definitions produced a manifest that does not match/);
   }
 });
+
+test("a caller check is a constraint the manifest schema takes, with exactly its keys", () => {
+  const contacts = readJson(join(SPEC, "examples", "contacts", "dist/manifest.json")) as ManifestJson;
+  const contact = contacts.models?.find((m) => m.id === "contacts:contact");
+  const caller = contact?.constraints?.find((c) => c.kind === "caller");
+  assert.deepEqual(caller && Object.keys(caller), ["kind", "name", "filter", "message", "field"]);
+  checkManifest(contacts);
+  const withCaller = (c: object): ManifestJson => ({ ...contacts, models: contacts.models?.map((m) => (m === contact ? { ...m, constraints: [c] } : m)) }) as ManifestJson;
+  const { field: _field, ...bare } = caller ?? {};
+  checkManifest(withCaller(bare));
+  for (const bad of [{ ...bare, depends: ["company"] }, { ...bare, field: 3 }, { kind: "caller", name: "x", message: "m" }]) {
+    assert.throws(() => checkManifest(withCaller(bad)), /ZN-M036: the definitions produced a manifest that does not match/);
+  }
+});
