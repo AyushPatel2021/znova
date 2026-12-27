@@ -20,7 +20,7 @@ use super::memory::{
     self, ANSWER_BYTES_LIMIT, ANSWER_MEMORY, ANSWER_MEMORY_LIMIT, MAX_ANSWER_BYTES,
     MIN_ANSWER_BYTES,
 };
-use super::{DbConfig, Endpoint, Owned, open_owned};
+use super::{AggregateSetting, AggregateShare, DbConfig, Endpoint, Owned, open_owned};
 use crate::error::DbError;
 use crate::query::{MAX_ANSWER_CELLS, TenantId};
 use crate::render;
@@ -388,6 +388,7 @@ impl DbConfig {
             answer_bytes: MAX_ANSWER_BYTES,
             answer_memory: ANSWER_MEMORY,
             application_name: None,
+            aggregates: AggregateSetting::Lane,
         }
     }
 
@@ -412,6 +413,7 @@ impl DbConfig {
             answer_bytes: MAX_ANSWER_BYTES,
             answer_memory: ANSWER_MEMORY,
             application_name: None,
+            aggregates: AggregateSetting::Off,
         }
     }
 
@@ -436,6 +438,7 @@ impl DbConfig {
             answer_bytes: MAX_ANSWER_BYTES,
             answer_memory: ANSWER_MEMORY,
             application_name: None,
+            aggregates: AggregateSetting::Off,
         }
     }
 
@@ -497,6 +500,9 @@ impl DbConfig {
                 self.lock_cap
             )));
         }
+        if let Some(share) = self.aggregate_share() {
+            share.check(self.range_lane())?;
+        }
         self.check_answers()
     }
 
@@ -555,6 +561,17 @@ impl DbConfig {
                 t.as_millis()
             )));
         }
+        if let Some(share) = self.aggregate_share()
+            && share.wait.saturating_add(self.range.statement) >= deadline
+        {
+            return Err(DbError::Limits(format!(
+                "the aggregate wait ({} ms) and the range lane's statement_timeout ({} ms) are not \
+                 below the request deadline ({ms} ms), the backstop for the answer memory and \
+                 scanner waits that come on top",
+                share.wait.as_millis(),
+                self.range.statement.as_millis()
+            )));
+        }
         Ok(())
     }
 
@@ -572,6 +589,26 @@ impl DbConfig {
                 t.map_or_else(|| "off".to_owned(), |t| format!("{} ms", t.as_millis())),
                 lease.as_millis()
             ))),
+        }
+    }
+
+    /// The aggregate share [`DbConfig::aggregates`] gives this pool: `None` when off, the defaults
+    /// for its range lane ([`AggregateShare::for_lane`]) when [`AggregateSetting::Lane`].
+    #[must_use]
+    pub fn aggregate_share(&self) -> Option<AggregateShare> {
+        match self.aggregates {
+            AggregateSetting::Off => None,
+            AggregateSetting::Lane => Some(AggregateShare::for_lane(self.range_lane())),
+            AggregateSetting::Share(share) => Some(share),
+        }
+    }
+
+    /// The connections range reads run on: the scanners, or the readers when there are none.
+    fn range_lane(&self) -> usize {
+        if self.scanners == 0 {
+            self.readers
+        } else {
+            self.scanners
         }
     }
 }
@@ -989,8 +1026,10 @@ mod tests {
     #[test]
     fn request_bounds_end_before_the_deadline_and_the_backstop_after_it() {
         let deadline = Duration::from_secs(10);
+        // Without the aggregate share, whose wait adds to the range bound (its own test below).
         let with = |f: &dyn Fn(&mut DbConfig)| {
             let mut c = DbConfig::requests("host=h");
+            c.aggregates = AggregateSetting::Off;
             f(&mut c);
             c
         };
@@ -1224,5 +1263,92 @@ mod tests {
             assert!(says.contains("jit = off"), "{says}");
             assert!(says.contains(seen.unwrap_or("nothing")), "{says}");
         }
+    }
+
+    // ── the aggregate share (#606) ──
+
+    #[test]
+    fn the_aggregate_share_fits_its_lane_and_the_request_deadline() {
+        let share = |in_flight, per_tenant, wait| AggregateShare {
+            in_flight,
+            per_tenant,
+            wait: ms(wait),
+        };
+        let set = |s| AggregateSetting::Share(s);
+        let with = |f: &dyn Fn(&mut DbConfig)| {
+            let mut c = DbConfig::requests("host=h");
+            f(&mut c);
+            c
+        };
+        // The request pool shares by its lane, whatever size it is given; the job and install
+        // pools do not share.
+        let requests = DbConfig::requests("host=h");
+        assert_eq!(requests.aggregates, AggregateSetting::Lane);
+        assert_eq!(requests.aggregate_share(), Some(share(2, 1, 1_000)));
+        let lane = |scanners, readers| {
+            with(&|c| {
+                c.scanners = scanners;
+                c.readers = readers;
+            })
+        };
+        assert_eq!(lane(1, 2).aggregate_share(), Some(share(1, 1, 1_000)));
+        assert_eq!(lane(1, 2).check(), Ok(()));
+        assert_eq!(lane(0, 6).aggregate_share(), Some(share(3, 1, 1_000)));
+        assert_eq!(lane(0, 1).check(), Ok(()));
+        assert_eq!(DbConfig::jobs("host=h", 2).aggregate_share(), None);
+        assert_eq!(DbConfig::install("host=h").aggregate_share(), None);
+        // A set share: at the lane, then one past it; the scanners, or the readers without them.
+        assert_eq!(
+            with(&|c| c.aggregates = set(share(4, 4, 0))).check(),
+            Ok(())
+        );
+        refused(
+            &with(&|c| c.aggregates = set(share(5, 1, 0))),
+            "in_flight of 5: 1 to the 4",
+        );
+        let readers = |n| {
+            with(&|c| {
+                c.scanners = 0;
+                c.aggregates = set(share(n, 1, 0));
+            })
+        };
+        assert_eq!(readers(2).check(), Ok(()));
+        refused(&readers(3), "in_flight of 3: 1 to the 2");
+        refused(
+            &with(&|c| c.aggregates = set(share(2, 1, 5_001))),
+            "at most 5000 ms",
+        );
+        assert_eq!(
+            with(&|c| c.aggregates = AggregateSetting::Off).check(),
+            Ok(())
+        );
+        // The wait and the range bound below the deadline: 1 s + 8 s under 10 s; at it, refused.
+        let deadline = Duration::from_secs(10);
+        assert_eq!(requests.check_requests(deadline), Ok(()));
+        let at = |wait, range| {
+            with(&|c| {
+                c.aggregates = set(share(2, 1, wait));
+                c.range.statement = ms(range);
+            })
+        };
+        assert_eq!(at(1_999, 8_000).check_requests(deadline), Ok(()));
+        let over = at(2_000, 8_000).check_requests(deadline);
+        assert_eq!(code(over.clone()), Some("ZN-S326"));
+        assert!(
+            over.err()
+                .is_some_and(|e| e.to_string().contains("aggregate wait (2000 ms)")),
+        );
+        assert_eq!(at(0, 9_999).check_requests(deadline), Ok(()));
+        assert_eq!(code(at(1, 9_999).check_requests(deadline)), Some("ZN-S326"));
+        // The default share counts too; without a share the range bound alone does.
+        assert_eq!(
+            code(with(&|c| c.range.statement = ms(9_000)).check_requests(deadline)),
+            Some("ZN-S326")
+        );
+        let off = with(&|c| {
+            c.aggregates = AggregateSetting::Off;
+            c.range.statement = ms(9_999);
+        });
+        assert_eq!(off.check_requests(deadline), Ok(()));
     }
 }

@@ -127,6 +127,11 @@ the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E47
 `packages/sdk/test/money.test.ts`); the spec examples' base declares the currency capability. Next: MO0b
 (`modules/base` declares the capability and `principal.language`), then MO1 (vectors and evaluators).
 
+Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
+`zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's
+aggregates never hold the scanners every list needs; insights reuse it (decisions 4.1 part 5). Tested in
+`crates/zn-sql/tests/aggregate.rs` and `crates/zn-server/tests/aggregates.rs`.
+
 ## Tooling, private research, release checklist
 
 Node is pinned in `.nvmrc`; CI is GitHub-hosted only; research lives in a private repository. Full text:

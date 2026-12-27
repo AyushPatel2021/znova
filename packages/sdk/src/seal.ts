@@ -18,10 +18,14 @@ export function impure(what: string): DefinitionError {
 }
 
 /**
- * Replace every global that reaches outside the process, or schedules work for later, with one that
- * throws ZN-M034. The replacements are non-writable and non-configurable, so definition code cannot put
- * the originals back, and they are never undone: the sandbox process exits after one evaluation. Seal
- * `process` by its allowlist (`sealProcess`). Then freeze and lock every other global, `process` and the
+ * Seal the globals by their allowlist ({@link GLOBALS_ALLOWED}): every global it does not name, one that reaches
+ * outside the process, schedules work for later or keeps the event loop alive (`fetch`, the timers,
+ * `MessageChannel`, `BroadcastChannel`, `WebAssembly`, ...; {@link GLOBALS_LOCKED}) and one a later Node adds,
+ * becomes one that throws ZN-M034, and so do the members of an allowed global that wait on the clock
+ * ({@link MEMBERS_LOCKED}: `AbortSignal.timeout`, `Atomics.waitAsync`, `Atomics.wait`). The replacements are
+ * non-writable and non-configurable, so definition code cannot put the originals back, and they are never undone:
+ * the sandbox process exits after one evaluation. Seal `process` by its allowlist (`sealProcess`). Then freeze and
+ * lock every allowed global, `process` and the
  * global object's own names (`globalThis`, `global`) excepted: `--frozen-intrinsics` freezes the
  * language's built-ins but leaves their bindings on `globalThis` writable and leaves the platform's
  * own globals open (`URL`, `URLSearchParams`, `TextDecoder`, `EventTarget`, `AbortController`, `Blob`,
@@ -30,7 +34,7 @@ export function impure(what: string): DefinitionError {
  * the SDK. Frozen, for every global but those three: the value and its whole prototype chain; for a
  * constructor, its `prototype` and that one's chain; and one level deeper, every value, getter and
  * setter on the value's and the `prototype`'s own properties (static methods such as `URL.canParse`,
- * methods such as `MessagePort.prototype.postMessage`), each with its chain. Each binding is made
+ * methods such as `TextDecoder.prototype.decode`), each with its chain. Each binding is made
  * non-writable and non-configurable (a lazy one read once and kept as a value), the names are read
  * again until a pass finds none left, and then the global object's prototype chain is frozen and the
  * global object made non-extensible: assigning or adding a global now throws, and the file fails to
@@ -42,16 +46,15 @@ export function sealGlobals(): void {
     function denied(): never {
       throw impure(what);
     };
-  const lock = (target: object, name: string, what: string, asGetter = false): void => {
+  const lock = (target: object, name: PropertyKey, what: string, asGetter = false): void => {
     const value = deny(what);
     Object.defineProperty(target, name, asGetter ? { get: value, configurable: false } : { value, writable: false, configurable: false });
   };
-  for (const name of ["fetch", "WebSocket", "EventSource", "setTimeout", "setInterval", "setImmediate"]) {
-    lock(globalThis, name, name);
-  }
+  // Before the freeze below, which would leave them as they are.
+  for (const [holder, name, what] of MEMBERS_LOCKED_AT) lock(holder, name, what);
+  cloneWithoutTransfer();
   sealProcess();
-  // Web storage would write files; the sandbox has no use for it.
-  for (const name of ["localStorage", "sessionStorage"]) lock(globalThis, name, name, true);
+  sealStdio();
   const isObject = (value: unknown): value is object => typeof value === "function" || (typeof value === "object" && value !== null);
   /** `value` and every object on its prototype chain. */
   const freezeChain = (value: unknown): void => {
@@ -78,11 +81,13 @@ export function sealGlobals(): void {
       }
     }
   };
-  // Reading a lazy global can define another one, so pass over the names until a pass changes nothing.
+  // The allowed globals first, and every one of them made: reading a lazy global can define another one, so pass
+  // over the names until a pass changes nothing, and making one can use a global the allowlist locks (`Response`
+  // loads code that makes a `FinalizationRegistry`), so none is locked before all are made.
   for (let changed = true; changed; ) {
     changed = false;
     for (const key of Reflect.ownKeys(globalThis)) {
-      if (key === "process" || key === "globalThis" || key === "global") continue;
+      if (key === "process" || key === "globalThis" || key === "global" || !P.hasOwn(GLOBALS_ALLOWED, String(key))) continue;
       const found = P.getOwnPropertyDescriptor(globalThis, key);
       if (found === undefined || found.configurable !== true) continue;
       // oxlint-disable-next-line typescript/unbound-method -- the getter is applied with an explicit receiver
@@ -93,6 +98,14 @@ export function sealGlobals(): void {
       Object.defineProperty(globalThis, key, { value, writable: false, configurable: false, enumerable: found.enumerable === true });
       changed = true;
     }
+  }
+  // Then every other global, never read, so a lazy one is not made: a function is replaced by a thrower (so `new`
+  // reaches the throw too), anything else by a throwing getter.
+  for (const key of Reflect.ownKeys(globalThis)) {
+    if (key === "process" || key === "globalThis" || key === "global") continue;
+    const found = P.getOwnPropertyDescriptor(globalThis, key);
+    if (found === undefined || found.configurable !== true) continue;
+    lock(globalThis, key, String(key), !(P.hasOwn(found, "value") && typeof found.value === "function"));
   }
   // The global object's own prototype chain, and no new global names.
   freezeChain(Object.getPrototypeOf(globalThis));
@@ -367,4 +380,296 @@ export function sandboxHandlers(onError: (error: unknown) => void): () => string
     }
     return seen === undefined ? undefined : `an ${seen} event was emitted that the sandbox's handler did not end the run on`;
   };
+}
+
+// ── The globals allowlist ──
+
+/**
+ * The globals left working, each with its reason; {@link sealGlobals} replaces every other one with a ZN-M034
+ * thrower. `process`, `globalThis` and `global` are not listed: `process` has its own allowlist and the other two
+ * are the global object itself. `test/seal-globals.test.ts` enumerates the globals of the sandbox on the pinned
+ * Node and fails on a global in neither list, so a Node release that adds one is reviewed first.
+ */
+export const GLOBALS_ALLOWED: Readonly<Record<string, string>> = {
+  // The language's own built-ins, frozen by `--frozen-intrinsics`.
+  ...Object.fromEntries(
+    [
+      "AggregateError", "Array", "ArrayBuffer", "AsyncDisposableStack", "BigInt", "BigInt64Array", "BigUint64Array", "Boolean", "DataView", "Date",
+      "DisposableStack", "Error", "EvalError", "Float16Array", "Float32Array", "Float64Array", "Infinity", "Int16Array", "Int32Array", "Int8Array",
+      "Intl", "Iterator", "JSON", "Map", "Math", "NaN", "Number", "Object", "Promise", "Proxy", "RangeError", "ReferenceError", "Reflect", "RegExp",
+      "Set", "SharedArrayBuffer", "String", "Symbol", "SuppressedError", "SyntaxError", "Temporal", "TypeError", "URIError", "Uint16Array",
+      "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakSet", "decodeURI", "decodeURIComponent", "encodeURI",
+      "encodeURIComponent", "escape", "unescape", "isFinite", "isNaN", "parseFloat", "parseInt", "undefined",
+    ].map((name) => [name, LANGUAGE()]),
+  ),
+  Function: "a language built-in; `--disallow-code-generation-from-strings` refuses a body given as a string",
+  eval: "a language built-in; `--disallow-code-generation-from-strings` refuses every string it is given",
+  WeakRef: "a language built-in; `deref` only reads, it calls nothing back (unlike `FinalizationRegistry`)",
+  Atomics: "the language's shared-memory operations; `wait` and `waitAsync`, which wait on the clock, are locked",
+  "Symbol(Symbol.toStringTag)": "the global object's tag",
+  // The platform's data types.
+  ...Object.fromEntries(
+    [
+      "AbortController", "Blob", "Buffer", "CloseEvent", "CustomEvent", "DOMException", "ErrorEvent", "Event", "EventTarget", "File", "FormData",
+      "Headers", "MessageEvent", "QuotaExceededError", "Request", "Response", "TextDecoder", "TextEncoder", "URL", "URLPattern",
+      "URLSearchParams", "atob", "btoa", "Performance", "PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceObserverEntryList",
+      "PerformanceResourceTiming", "Navigator", "Storage", "Crypto", "CryptoKey", "SubtleCrypto",
+    ].map((name) => [name, PLATFORM()]),
+  ),
+  AbortSignal: "a platform type: a signal is aborted by its controller or by `AbortSignal.any`; `timeout`, which waits on the clock, is locked",
+  structuredClone: "copies a value at once, only without a transfer list (`cloneWithoutTransfer`): transferring a stream makes a message channel that keeps the process alive",
+  queueMicrotask: "a microtask runs before the evaluation ends, as a promise job does",
+  console: "writes through the process's `stdout` and `stderr`, which the parent caps; `console.time` reads `process.hrtime`",
+  performance: "a clock and marks, as `process.hrtime` is; `PerformanceObserver`, which delivers later, is locked",
+  navigator: "facts about the runtime; a `locks` request waiting on a held lock keeps nothing alive and ends with the run",
+  crypto: "hashes, random values and `subtle`, whose work ends when it is done, as a loop would; no clock, nothing kept alive",
+  // Web streams.
+  ...Object.fromEntries(
+    [
+      "ByteLengthQueuingStrategy", "CountQueuingStrategy", "ReadableByteStreamController", "ReadableStream", "ReadableStreamBYOBReader",
+      "ReadableStreamBYOBRequest", "ReadableStreamDefaultController", "ReadableStreamDefaultReader", "TextDecoderStream", "TextEncoderStream",
+      "TransformStream", "TransformStreamDefaultController", "WritableStream", "WritableStreamDefaultController", "WritableStreamDefaultWriter",
+      "CompressionStream", "DecompressionStream",
+    ].map((name) => [name, STREAMS()]),
+  ),
+};
+
+/** The reason a language built-in stays. */
+function LANGUAGE(): string {
+  return "a language built-in, frozen by `--frozen-intrinsics`: it computes and holds values, it schedules nothing";
+}
+
+/** The reason a platform data type stays. */
+function PLATFORM(): string {
+  return "a platform data type: it parses, encodes or holds values in memory; it schedules nothing and keeps nothing alive";
+}
+
+/** The reason a web stream type stays. */
+function STREAMS(): string {
+  return "web streams run on promise jobs and end with the work they do (compression too, on a worker thread): no clock, nothing kept alive";
+}
+
+/** The globals reviewed and locked, each with its reason; every global not in {@link GLOBALS_ALLOWED} is locked. */
+export const GLOBALS_LOCKED: Readonly<Record<string, string>> = {
+  fetch: "an outbound request",
+  WebSocket: "an outbound connection",
+  setTimeout: "schedules work for later",
+  setInterval: "schedules work for later",
+  setImmediate: "schedules work for later",
+  clearTimeout: "nothing to cancel: the timers are locked",
+  clearInterval: "nothing to cancel: the timers are locked",
+  clearImmediate: "nothing to cancel: the timers are locked",
+  localStorage: "web storage writes files",
+  sessionStorage: "web storage, no use in a sandbox",
+  MessageChannel: "an open port keeps the event loop alive and delivers messages later",
+  MessagePort: "a port keeps the event loop alive and delivers messages later",
+  BroadcastChannel: "keeps the event loop alive and delivers messages later",
+  FinalizationRegistry: "calls back later, after a garbage collection",
+  PerformanceObserver: "delivers its entries later",
+  WebAssembly: "definitions and data logic have no use for it, and it is a second code path past `--disallow-code-generation-from-strings`",
+};
+
+/** The members of allowed globals that wait on the clock, locked before the globals are frozen. */
+export const MEMBERS_LOCKED: Readonly<Record<string, string>> = {
+  "AbortSignal.timeout": "aborts after a delay on the clock, a timer",
+  "Atomics.waitAsync": "resolves after a delay on the clock, a timer",
+  "Atomics.wait": "sleeps the thread on the clock; definitions have no shared memory to wait on",
+};
+
+/** {@link MEMBERS_LOCKED} as holder and name. */
+const MEMBERS_LOCKED_AT: readonly (readonly [object, string, string])[] = [
+  [AbortSignal, "timeout", "AbortSignal.timeout"],
+  [Atomics, "waitAsync", "Atomics.waitAsync"],
+  [Atomics, "wait", "Atomics.wait"],
+];
+
+// ── structuredClone without a transfer list ──
+
+/**
+ * Replace `structuredClone` with one that refuses a transfer list (ZN-M034): transferring a `ReadableStream`,
+ * `WritableStream` or `TransformStream` makes a message channel inside Node that keeps the process alive. The
+ * options are read once and never passed on, so a getter cannot answer one list to the check and another to the
+ * clone. Left configurable here: `sealGlobals` pins it with the other allowed globals.
+ */
+function cloneWithoutTransfer(): void {
+  const clone = Reflect.get(globalThis, "structuredClone") as (value: unknown) => unknown;
+  Object.defineProperty(globalThis, "structuredClone", {
+    value: function structuredClone(value: unknown, options?: { readonly transfer?: unknown }): unknown {
+      const transfer = options === undefined || options === null ? undefined : options.transfer;
+      if (transfer !== undefined && !(P.isArray(transfer) && transfer.length === 0)) throw impure("structuredClone with a transfer list");
+      return clone(value);
+    },
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
+
+// ── The console streams ──
+
+/**
+ * The members left working on the prototypes of `process.stdout` and `process.stderr` below the stream classes
+ * `freezeStreams` freezes, and on the prototypes of their native handle, each with its reason, keyed
+ * `Class.prototype.member`. `sealStdio` replaces every other member with a ZN-M034 thrower. The sandbox's parent
+ * gives both streams as pipes, so the chain is a socket's (`Socket`, then the handle's `Pipe`, `LibuvStreamWrap`,
+ * `HandleWrap`, `AsyncWrap`); a member of another class (a terminal's or a file's stream) is locked as unlisted.
+ * `test/seal-stdio.test.ts` enumerates the chain on the pinned Node and fails on a member in neither list.
+ */
+export const STDIO_ALLOWED: Readonly<Record<string, string>> = {
+  "Socket.prototype._unrefTimer": "Node calls it on every write; it refreshes only a timer `setTimeout` made, and that is locked",
+  "Socket.prototype._final": "ends the writable side when the stream ends",
+  "Socket.prototype.end": "ends console output; nothing scheduled, nothing kept alive",
+  "Socket.prototype.destroySoon": "the stream's own close path",
+  "Socket.prototype._destroy": "the stream's own close path, after a write error",
+  "Socket.prototype._writeGeneric": "console writes go through it",
+  "Socket.prototype._writev": "console writes go through it",
+  "Socket.prototype._write": "console writes go through it",
+  "Socket.prototype.Symbol(kAfterAsyncWrite)": "Node calls it when a write completes",
+  "Socket.prototype.Symbol(kUpdateTimer)": STDIO_FIXED(),
+  "Socket.prototype._handle": STDIO_FIXED(),
+  "Socket.prototype._connecting": STDIO_FIXED(),
+  "Socket.prototype.readyState": STDIO_FIXED(),
+  "Socket.prototype.bufferSize": STDIO_FIXED(),
+  "Socket.prototype.bytesRead": STDIO_FIXED(),
+  "Socket.prototype.remoteAddress": STDIO_FIXED(),
+  "Socket.prototype.remoteFamily": STDIO_FIXED(),
+  "Socket.prototype.remotePort": STDIO_FIXED(),
+  "Socket.prototype.localAddress": STDIO_FIXED(),
+  "Socket.prototype.localPort": STDIO_FIXED(),
+  "Socket.prototype.localFamily": STDIO_FIXED(),
+  "Socket.prototype._bytesDispatched": STDIO_FIXED(),
+  "Socket.prototype.bytesWritten": STDIO_FIXED(),
+  "Socket.prototype.pending": "a getter: whether the socket has a handle; reads only",
+  "LibuvStreamWrap.prototype.writev": "console writes go through it",
+  "LibuvStreamWrap.prototype.writeBuffer": "console writes go through it",
+  "LibuvStreamWrap.prototype.writeAsciiString": "console writes go through it",
+  "LibuvStreamWrap.prototype.writeUtf8String": "console writes go through it",
+  "LibuvStreamWrap.prototype.writeUcs2String": "console writes go through it",
+  "LibuvStreamWrap.prototype.writeLatin1String": "console writes go through it",
+  "LibuvStreamWrap.prototype.shutdown": "ends the writable side when the stream ends",
+  "LibuvStreamWrap.prototype.readStop": "stops reading; keeps nothing alive",
+  "LibuvStreamWrap.prototype.setBlocking": "makes writes to the pipe synchronous; schedules nothing, keeps nothing alive",
+  "LibuvStreamWrap.prototype.isStreamBase": "a flag Node reads on the handle",
+  "LibuvStreamWrap.prototype.writeQueueSize": STDIO_FIXED(),
+  "LibuvStreamWrap.prototype.fd": STDIO_FIXED(),
+  "LibuvStreamWrap.prototype._externalStream": STDIO_FIXED(),
+  "LibuvStreamWrap.prototype.bytesRead": STDIO_FIXED(),
+  "LibuvStreamWrap.prototype.bytesWritten": STDIO_FIXED(),
+  "LibuvStreamWrap.prototype.onread": STDIO_FIXED(),
+  "HandleWrap.prototype.close": "the stream's own close path",
+  "HandleWrap.prototype.hasRef": "reads whether the handle holds the loop; it holds nothing",
+  "HandleWrap.prototype.unref": "only lets the loop end sooner",
+  "AsyncWrap.prototype.getAsyncId": "Node reads the handle's async id when it writes",
+};
+
+/** The reason a member Node defines non-configurable stays: it cannot be replaced, and it is a getter that reads. */
+function STDIO_FIXED(): string {
+  return "a getter Node defines non-configurable, so it cannot be replaced; it reads the socket's state only";
+}
+
+/** The members of the console streams' chain reviewed and locked, each with its reason. */
+export const STDIO_LOCKED: Readonly<Record<string, string>> = {
+  "Socket.prototype.constructor": "makes a new socket, which has no use in a sandbox",
+  "Socket.prototype.setTimeout": "makes a timer on the socket, whose class makes more timers",
+  "Socket.prototype._onTimeout": "the socket timer's callback",
+  "Socket.prototype.setNoDelay": "a network setting",
+  "Socket.prototype.setKeepAlive": "a network setting",
+  "Socket.prototype.setTypeOfService": "a network setting",
+  "Socket.prototype.getTypeOfService": "a network setting",
+  "Socket.prototype.address": "network facts",
+  "Socket.prototype._getpeername": "network facts",
+  "Socket.prototype._getsockname": "network facts",
+  "Socket.prototype.connect": "an outbound connection",
+  "Socket.prototype.ref": "keeps the event loop alive",
+  "Socket.prototype.unref": "changes whether the stream holds the loop; no use in a sandbox",
+  "Socket.prototype._read": "reading starts the handle, which can keep the loop alive",
+  "Socket.prototype.read": "reading starts the handle, which can keep the loop alive",
+  "Socket.prototype.resume": "reading starts the handle, which can keep the loop alive",
+  "Socket.prototype.pause": "the reading side, no use for console output",
+  "Socket.prototype.resetAndDestroy": "resets the connection",
+  "Socket.prototype._reset": "resets the connection",
+  "Socket.prototype.Symbol(kReinitializeHandle)": "swaps the socket's handle",
+  "Socket.prototype.Symbol(messaging_transfer_list_symbol)": "transfers the socket to another thread",
+  "Socket.prototype.Symbol(messaging_transfer_symbol)": "transfers the socket to another thread",
+  "Socket.prototype.Symbol(messaging_deserialize_symbol)": "transfers the socket to another thread",
+  "Pipe.prototype.constructor": "makes a new pipe handle",
+  "Pipe.prototype.bind": "binds a socket file",
+  "Pipe.prototype.listen": "listens for connections, keeping the loop alive",
+  "Pipe.prototype.connect": "an outbound connection",
+  "Pipe.prototype.open": "opens a descriptor as a pipe",
+  "Pipe.prototype.fchmod": "changes a socket file's mode",
+  "LibuvStreamWrap.prototype.constructor": "the handle class, no use in a sandbox",
+  "LibuvStreamWrap.prototype.readStart": "reading keeps the loop alive",
+  "LibuvStreamWrap.prototype.hasPendingRead": "the reading side, no use for console output",
+  "LibuvStreamWrap.prototype.useUserBuffer": "the reading side, no use for console output",
+  "HandleWrap.prototype.constructor": "the handle class, no use in a sandbox",
+  "HandleWrap.prototype.ref": "keeps the event loop alive",
+  "AsyncWrap.prototype.constructor": "the handle class, no use in a sandbox",
+  "AsyncWrap.prototype.asyncReset": "changes the handle's async identity",
+  "AsyncWrap.prototype.getAsyncContextFrameForDebuggingOnly": "a debugging hook",
+  "AsyncWrap.prototype.getProviderType": "the handle's internal kind, no use in a sandbox",
+};
+
+/** The class name of each prototype of the console streams' chain, as it was when first seen. */
+const STDIO_CLASS_NAMES = new WeakMap<object, string>();
+
+/** Where the walk up a console stream's chain stops: the stream classes `freezeStreams` freezes, and above them. */
+function stdioStops(): Set<unknown> {
+  return new Set<unknown>([Stream, Readable, Writable, Duplex, Transform, PassThrough].map((stream) => stream.prototype).concat([EventEmitter.prototype, Object.prototype, null]));
+}
+
+/**
+ * Every member of the console streams' chain, keyed `Class.prototype.member`: the prototypes of `process.stdout`
+ * and `process.stderr` up to the stream classes, and of their native handles up to `Object.prototype`.
+ */
+export function stdioMembers(): Map<string, { readonly holder: object; readonly key: PropertyKey; readonly found: PropertyDescriptor }> {
+  const stops = stdioStops();
+  const prototypes = new Set<object>();
+  const climb = (start: unknown): void => {
+    for (let at: unknown = start; (typeof at === "object" || typeof at === "function") && at !== null && !stops.has(at); at = Object.getPrototypeOf(at)) prototypes.add(at);
+  };
+  for (const stream of [process.stdout, process.stderr]) {
+    climb(Object.getPrototypeOf(stream));
+    climb(Object.getPrototypeOf(Reflect.get(stream, "_handle") ?? null));
+  }
+  const members = new Map<string, { readonly holder: object; readonly key: PropertyKey; readonly found: PropertyDescriptor }>();
+  for (const holder of prototypes) {
+    // Named once, from the constructor it had before the seal replaced it.
+    let className = STDIO_CLASS_NAMES.get(holder);
+    if (className === undefined) {
+      const named: unknown = P.getOwnPropertyDescriptor(holder, "constructor")?.value;
+      className = typeof named === "function" ? named.name : "?";
+      STDIO_CLASS_NAMES.set(holder, className);
+    }
+    for (const key of Reflect.ownKeys(holder)) {
+      const found = P.getOwnPropertyDescriptor(holder, key);
+      if (found !== undefined) members.set(`${className}.prototype.${String(key)}`, { holder, key, found });
+    }
+  }
+  return members;
+}
+
+/**
+ * Seal the console streams' chain by {@link STDIO_ALLOWED}: an allowed member is pinned (non-writable,
+ * non-configurable), every other member becomes a non-configurable ZN-M034 thrower, a function value or a getter.
+ * A member already not configurable is left as it is (the test names each). Run before any module code: a socket's
+ * `setTimeout` would leave a timer whose class makes new timers on the stream.
+ */
+function sealStdio(): void {
+  for (const [name, { holder, key, found }] of stdioMembers()) {
+    if (found.configurable !== true) continue;
+    if (P.hasOwn(STDIO_ALLOWED, name)) {
+      if (P.hasOwn(found, "value")) Object.defineProperty(holder, key, { value: found.value, writable: false, configurable: false, enumerable: found.enumerable === true });
+      else {
+        // oxlint-disable-next-line typescript/unbound-method -- the accessors are moved, never called here
+        const { get, set } = found;
+        Object.defineProperty(holder, key, { ...(get === undefined ? {} : { get }), ...(set === undefined ? {} : { set }), configurable: false, enumerable: found.enumerable === true });
+      }
+      continue;
+    }
+    const refused = function refused(): never {
+      throw impure(name);
+    };
+    Object.defineProperty(holder, key, P.hasOwn(found, "value") && typeof found.value === "function" ? { value: refused, writable: false, configurable: false, enumerable: found.enumerable === true } : { get: refused, configurable: false, enumerable: found.enumerable === true });
+  }
 }

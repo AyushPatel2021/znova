@@ -264,6 +264,10 @@ impl Tx {
         self.rows(q.tenant, render::select(q)).await
     }
 
+    /// Takes no aggregate slot (docs/decisions.md 8 "Aggregate share"): its one caller is the
+    /// scope check of `records/apply.rs`, bounded by the ids it names, on the writer lane. A read
+    /// path never uses it; it goes through [`Db::aggregate`](crate::db::Db::aggregate).
+    ///
     /// # Errors
     /// As [`Tx::select`].
     pub async fn aggregate(&self, q: &Aggregate) -> Result<Vec<Row>, DbError> {
