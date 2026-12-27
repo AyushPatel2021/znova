@@ -493,7 +493,8 @@ impl Executor {
     /// The walk of [`Executor::move_tenants`]: each tenant's data half, then its release or its hold,
     /// under the tenant's delete phase key held shared on `m` ([`cascade::try_enter`]), released
     /// once its release or hold row is written, on every path. A tenant with a delete job checking
-    /// or deleting its records (a held one never) is passed over and the walk goes on; the tenants
+    /// or deleting its records, or whose logic would point a reference at a record a delete job is
+    /// deleting (a held one never), is passed over and the walk goes on; the tenants
     /// passed over are tried again after it, in one wait for the whole run
     /// (`ZN_INSTALL_CASCADE_WAIT_MS`, from the end of the first pass), and those still waiting at
     /// its end are left unmoved, their targets not recorded, and named by `ZN-M096`.
@@ -566,7 +567,8 @@ impl Executor {
         {
             // Boxed: the data steps' future is large, and the executor's future stays small.
             let mut paging = recompute::Paging::default();
-            match Box::pin(tenant::sync(context, tenant, &mut paging)).await {
+            let held = before.contains_key(&tenant);
+            match Box::pin(tenant::sync(context, tenant, held, &mut paging)).await {
                 Ok(report) => {
                     let p = report.paging;
                     tracing::info!(
@@ -1187,7 +1189,9 @@ impl Numbers {
 impl Executor {
     /// One tenant of [`Executor::walk`] when it is ready ([`cascade::try_enter`]): its data half,
     /// then its release or its hold, its phase key released after on every path. `false` when it is
-    /// not ready (nothing of it changed).
+    /// not ready (nothing of it changed), or when a reference its logic sets would point at a record
+    /// a delete job is deleting ([`InstallError::Frozen`]: the page or load that met it rolled
+    /// back; steps committed before it stay and the next visit resumes after them).
     async fn visit_tenant(
         &self,
         m: &Migrator,
@@ -1206,6 +1210,18 @@ impl Executor {
             .await;
         match stepped {
             Ok(()) => cascade::leave(m, tenant).await.map(|()| true),
+            // Its logic would point a reference at a record a delete job is deleting: what met it
+            // rolled back, the tenant waits for the job like one whose job relies on its data.
+            Err(InstallError::Frozen { model, target }) => {
+                tracing::info!(
+                    tenant = tenant.0,
+                    model,
+                    target,
+                    "tenant passed over: a reference its logic sets points at a record a delete \
+                     job is deleting"
+                );
+                cascade::leave(m, tenant).await.map(|()| false)
+            }
             Err(e) => {
                 cascade::leave_quietly(m, tenant).await;
                 Err(e)

@@ -654,7 +654,7 @@ impl<'a> Effects<'a> {
         // transaction (a silent skip, as without the check): one statement, on this path only, tells.
         if let Some(target) = targets
             && usize::try_from(written).ok() != Some(changed.len())
-            && self.frozen_now(model, &changed, filter).await?
+            && frozen_now(self.tx, model, &changed, filter).await?
         {
             return Err(LogicFault::Deleting {
                 model: model.id.clone(),
@@ -959,8 +959,9 @@ fn linked_tags(plan: &Plan, meanings: &[Meaning]) -> Result<Vec<i64>, LogicFault
 impl Effects<'_> {
     /// From now on a recompute's write refuses a computed reference it newly points at a record a
     /// delete job is deleting ([`LogicFault::Deleting`]): the check rides in the write's own filter,
-    /// no statement more. The server's writers set it; the install executor's loads do not (they
-    /// read such a record as gone, `zn_install`'s shipped data).
+    /// no statement more. The server's writers set it, and so does the install's shipped load for
+    /// a tenant that is not held, which passes the tenant over on the refusal (docs/decisions.md
+    /// 2.2 "Deletes too big for one request").
     pub fn frozen_refs(&mut self) {
         self.frozen_refs = true;
     }
@@ -983,46 +984,57 @@ impl Effects<'_> {
     }
 }
 
-impl Effects<'_> {
-    /// Whether a recompute's write of rows `ids` of `model`, filtered by `free` (its
-    /// [`Effects::free_refs`]), fell short because a record it points at is being deleted: one of
-    /// the rows still exists and `free` does not hold.
-    async fn frozen_now(&self, model: &Model, ids: &[i64], free: Cond) -> Result<bool, LogicFault> {
-        let found = self
-            .tx
-            .select(&Select {
-                tenant: self.tx.tenant(),
-                from: TableRef {
-                    table: model.table.clone(),
-                    alias: ident(ROOT_ALIAS)?,
+/// Whether a write of rows `ids` of `model`, filtered by `free` (a [`ref_checks`] condition),
+/// fell short because a record it points at is being deleted: one of the rows still exists and
+/// `free` does not hold. One statement, sent only on the short path (the server's writes through
+/// [`Effects`], the install's shipped records).
+///
+/// # Errors
+/// [`LogicFault::Db`] reading `model`.
+pub async fn frozen_now(
+    tx: &Tx,
+    model: &Model,
+    ids: &[i64],
+    free: Cond,
+) -> Result<bool, LogicFault> {
+    let found = tx
+        .select(&Select {
+            tenant: tx.tenant(),
+            from: TableRef {
+                table: model.table.clone(),
+                alias: ident(ROOT_ALIAS)?,
+            },
+            columns: vec![col(&ident("id")?)?],
+            filter: Cond::And(vec![
+                Cond::In {
+                    col: col(&ident("id")?)?,
+                    values: ids.iter().map(|&i| Value::Int(i)).collect(),
+                    negated: false,
                 },
-                columns: vec![col(&ident("id")?)?],
-                filter: Cond::And(vec![
-                    Cond::In {
-                        col: col(&ident("id")?)?,
-                        values: ids.iter().map(|&i| Value::Int(i)).collect(),
-                        negated: false,
-                    },
-                    Cond::Not(Box::new(free)),
-                ]),
-                order: vec![],
-                limit: Some(1),
-                offset: None,
-            })
-            .await
-            .map_err(LogicFault::db(format!("reading {}", model.id)))?;
-        Ok(!found.is_empty())
-    }
+                Cond::Not(Box::new(free)),
+            ]),
+            order: vec![],
+            limit: Some(1),
+            offset: None,
+        })
+        .await
+        .map_err(LogicFault::db(format!("reading {}", model.id)))?;
+    Ok(!found.is_empty())
 }
 
 /// [`Effects::free_refs`] once it is on: one probe per reference column of `model` among `columns`
-/// whose new targets are not empty, over the table of the column's target model.
-fn ref_checks(
+/// whose new targets are not empty, over the table of the column's target model. Public for the
+/// install's recompute pages, which write stored computes without an [`Effects`] and ride the same
+/// filter in their `UPDATE` (docs/decisions.md 2.2 "Deletes too big for one request").
+///
+/// # Errors
+/// [`LogicFault::Value`] for a table name the check cannot render.
+pub fn ref_checks<S: std::hash::BuildHasher>(
     registry: &Registry,
     model: &Model,
     columns: &[Ident],
     rows: &[(i64, Vec<Option<Value>>)],
-    current: &HashMap<i64, Vec<Option<Value>>>,
+    current: &HashMap<i64, Vec<Option<Value>>, S>,
 ) -> Result<(Cond, Option<String>), LogicFault> {
     let mut checks = Vec::new();
     let mut first = None;
@@ -1058,9 +1070,9 @@ fn ref_checks(
 
 /// The distinct ids column `i` of `rows` newly points at: a value that differs from the row's
 /// `current` one (an unchanged reference is never checked).
-fn new_targets(
+fn new_targets<S: std::hash::BuildHasher>(
     rows: &[(i64, Vec<Option<Value>>)],
-    current: &HashMap<i64, Vec<Option<Value>>>,
+    current: &HashMap<i64, Vec<Option<Value>>, S>,
     i: usize,
 ) -> Vec<i64> {
     let ids: BTreeSet<i64> = rows

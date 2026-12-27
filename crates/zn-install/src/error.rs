@@ -212,6 +212,13 @@ pub enum InstallError {
         new_target: bool,
         waited_ms: u64,
     },
+    /// `ZN-M096`, never the run's own answer: a tenant's data step would point a reference of
+    /// `model` its logic sets (a recompute's write, a shipped record's function default or stored
+    /// compute) at a record of `target` a delete job is deleting (docs/decisions.md 2.2 "Deletes too
+    /// big for one request"). The page or the module's load is rolled back and the walk passes the
+    /// tenant over, trying it again in the run's one wait; a tenant still waiting at its end is
+    /// named by [`InstallError::DeleteJobs`]. Model ids only, never a value.
+    Frozen { model: String, target: String },
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -298,7 +305,7 @@ impl InstallError {
             Self::LockNotHeld => "ZN-M166",
             Self::Audit(e) => e.code(),
             Self::NumberedDuplicates { .. } | Self::NumbersHeld { .. } => "ZN-H819",
-            Self::DeleteJobs { .. } => "ZN-M096",
+            Self::DeleteJobs { .. } | Self::Frozen { .. } => "ZN-M096",
             Self::CascadeWaitMs { .. } => "ZN-M102",
         }
     }
@@ -338,8 +345,9 @@ impl From<zn_logic::LogicFault> for InstallError {
                 function: "reading its records".to_owned(),
                 error: zn_logic::error::over_input(limit, read),
             },
-            // The executor's loads never ask for the check (`Effects::frozen_refs`): a bug.
-            e @ zn_logic::LogicFault::Deleting { .. } => Self::Record(e.to_string()),
+            // A shipped load of a tenant not held asks for the check (`Effects::frozen_refs`): the
+            // walk passes the tenant over.
+            zn_logic::LogicFault::Deleting { model, target } => Self::Frozen { model, target },
         }
     }
 }
@@ -434,6 +442,7 @@ impl fmt::Display for InstallError {
             | Self::ReleaseText { .. }
             | Self::ReleaseNotNow { .. } => self.fmt_hold(f),
             Self::DeleteJobs { .. } => self.fmt_delete_jobs(f),
+            Self::Frozen { model, target } => Self::fmt_frozen(f, model, target),
             Self::ContractJobs {
                 release,
                 tenants,
@@ -936,6 +945,18 @@ impl InstallError {
             }
             _ => Ok(()),
         }
+    }
+}
+
+// ── a tenant passed over for a reference to a record being deleted | docs/decisions.md 2.2 ──
+
+impl InstallError {
+    fn fmt_frozen(f: &mut fmt::Formatter<'_>, model: &str, target: &str) -> fmt::Result {
+        write!(
+            f,
+            "{model}: a reference its logic sets would point at a record of {target} that a \
+             delete job is deleting; the tenant waits for the job"
+        )
     }
 }
 

@@ -18,7 +18,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::SystemTime;
 
 use serde_json::{Map, Value as Json, json};
-use zn_engine::manifest::Constraint;
+use zn_engine::compile::ROOT_ALIAS;
+use zn_engine::manifest::{Constraint, FieldKind};
 use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Storage};
 use zn_logic::{Broken, Change, Create, Effects, Halving, LogicFault, NewRow, prepare, values};
@@ -51,10 +52,19 @@ struct Entry {
 
 /// Loads `c.files` for `tenant`, module by module in install order.
 ///
+/// With `frozen_refs` (every tenant but a held one), a reference the records' own logic sets (a
+/// function default, a stored compute, a recompute of what watches them) that would point at a
+/// record a delete job is deleting rolls the module back with [`InstallError::Frozen`], so the
+/// walk passes the tenant over (docs/decisions.md 2.2 "Deletes too big for one request").
+///
 /// # Errors
 /// `ZN-M089` broken logic constraints or a batch over the logic input limit, `ZN-M090` records the
-/// database refuses, `ZN-M080`, `ZN-M081`.
-pub(crate) async fn run(c: &Context<'_>, tenant: TenantId) -> Result<Loaded, InstallError> {
+/// database refuses, `ZN-M096` ([`InstallError::Frozen`]), `ZN-M080`, `ZN-M081`.
+pub(crate) async fn run(
+    c: &Context<'_>,
+    tenant: TenantId,
+    frozen_refs: bool,
+) -> Result<Loaded, InstallError> {
     let kinds: &[Kind] = if c.demo {
         &[Kind::Data, Kind::Demo]
     } else {
@@ -65,7 +75,8 @@ pub(crate) async fn run(c: &Context<'_>, tenant: TenantId) -> Result<Loaded, Ins
         let files: Vec<&File> = c.files.iter().filter(|f| f.module == module.name).collect();
         let step = format!("loading the shipped data of {}", module.name);
         // One transaction per module, tried again from scratch (a new `Load`) after a lost deadlock.
-        let attempt = async || load_module(c, tenant, &module.name, &files, kinds, &step).await;
+        let attempt =
+            async || load_module(c, tenant, &module.name, &files, kinds, &step, frozen_refs).await;
         total.add(retrying(c.retry, &step, attempt).await?);
     }
     Ok(total)
@@ -197,16 +208,28 @@ struct Load<'a> {
     report: Loaded,
     /// The records the load numbers before its commit (docs/decisions.md 7.17).
     numbering: Numbering,
+    /// Whether references the records' own logic sets are checked against delete jobs
+    /// ([`run`]'s `frozen_refs`).
+    frozen_refs: bool,
 }
 
 impl<'a> Load<'a> {
-    fn new(c: &'a Context<'a>, tx: &'a Tx, module: &'a str, rows: Vec<Row>) -> Self {
+    fn new(
+        c: &'a Context<'a>,
+        tx: &'a Tx,
+        module: &'a str,
+        rows: Vec<Row>,
+        frozen_refs: bool,
+    ) -> Self {
         let params = params();
         // Settle pages as large as the install's recompute pages, halved past any limit
         // (docs/decisions.md 2.2 "Settle pages").
         let mut effects = Effects::new(tx, c.registry, c.plan, c.runtime, params.clone());
         effects.recompute_page(c.rows.get());
         effects.halving(Halving::Install);
+        if frozen_refs {
+            effects.frozen_refs();
+        }
         let mut visible = vec![module];
         if let Some(m) = c.registry.module(module) {
             visible.extend(m.depends.iter().map(String::as_str));
@@ -239,6 +262,7 @@ impl<'a> Load<'a> {
             params,
             report: Loaded::default(),
             numbering: Numbering::default(),
+            frozen_refs,
         }
     }
 
@@ -478,9 +502,20 @@ impl<'a> Load<'a> {
             runtime: self.c.runtime,
             params: &self.params,
         };
+        // What the drafts supplied, so the references the records' own logic sets are known.
+        let supplied: Vec<BTreeSet<String>> = if self.frozen_refs {
+            rows.iter()
+                .map(|r| r.values.keys().cloned().collect())
+                .collect()
+        } else {
+            Vec::new()
+        };
         prepare(&create, model, &mut rows)
             .await
             .map_err(limited(self.module))?;
+        if self.frozen_refs {
+            self.own_refs_free(model, &rows, &supplied).await?;
+        }
         let (numbered, due, fills) = numbering_rows(model, &mut rows)?;
         let names: BTreeSet<&String> = rows.iter().flat_map(|r| r.values.keys()).collect();
         let mut columns = Vec::with_capacity(names.len());
@@ -960,7 +995,8 @@ impl<'a> Load<'a> {
     }
 }
 
-/// Loads `module`'s `files` for `tenant` in one transaction; returns what it did.
+/// Loads `module`'s `files` for `tenant` in one transaction; returns what it did. With
+/// `frozen_refs`, references its records' own logic sets are checked against delete jobs ([`run`]).
 async fn load_module(
     c: &Context<'_>,
     tenant: TenantId,
@@ -968,6 +1004,7 @@ async fn load_module(
     files: &[&File],
     kinds: &[Kind],
     step: &str,
+    frozen_refs: bool,
 ) -> Result<Loaded, InstallError> {
     let tx = c.db.begin(tenant).await.map_err(InstallError::db(step))?;
     let rows = store::read(&tx).await?;
@@ -978,7 +1015,7 @@ async fn load_module(
         tx.rollback().await.map_err(InstallError::db(step))?;
         return Ok(Loaded::default());
     }
-    let mut load = Load::new(c, &tx, module, rows);
+    let mut load = Load::new(c, &tx, module, rows, frozen_refs);
     for &file in files {
         load.file(file).await?;
     }
@@ -1179,4 +1216,55 @@ fn current_columns(columns: &[&Field], moved: &[Numbered]) -> Result<Vec<Col>, I
         });
     }
     Ok(select)
+}
+
+// ── references a created record's own logic sets | docs/decisions.md 2.2 "Deletes too big for one request" ──
+
+impl Load<'_> {
+    /// That no reference `prepare` set in `rows` of `model` (a function default or a stored compute:
+    /// a column the draft did not supply, by `supplied`) points at a record a delete job is
+    /// deleting, else [`InstallError::Frozen`]: the module rolls back and the walk passes the tenant
+    /// over. A shipped reference was resolved already, a record being deleted read as gone. One
+    /// statement per target model those references name, only for rows that have them.
+    async fn own_refs_free(
+        &self,
+        model: &Model,
+        rows: &[NewRow],
+        supplied: &[BTreeSet<String>],
+    ) -> Result<(), InstallError> {
+        let mut targets: BTreeMap<ModelRef, BTreeSet<i64>> = BTreeMap::new();
+        for (row, given) in rows.iter().zip(supplied) {
+            for (name, value) in &row.values {
+                let Some(Value::Int(id)) = value else {
+                    continue;
+                };
+                let target = model
+                    .field(name)
+                    .filter(|f| !given.contains(name) && matches!(f.kind, FieldKind::Ref { .. }))
+                    .and_then(|f| f.target);
+                if let Some(target) = target {
+                    targets.entry(target).or_default().insert(*id);
+                }
+            }
+        }
+        for (target, ids) in targets {
+            let Some(target) = self.c.registry.get(target) else {
+                return Err(InstallError::Record(format!("{} has no target", model.id)));
+            };
+            let ids: Vec<i64> = ids.into_iter().collect();
+            let id = Col {
+                alias: ident(ROOT_ALIAS)?,
+                column: ident("id")?,
+            };
+            let free = zn_sql::cascade::free_row(&target.table, id)
+                .map_err(|e| InstallError::Record(e.to_string()))?;
+            if zn_logic::effects::frozen_now(self.tx, target, &ids, free).await? {
+                return Err(InstallError::Frozen {
+                    model: model.id.clone(),
+                    target: target.id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
