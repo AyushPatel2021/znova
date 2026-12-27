@@ -403,7 +403,7 @@ pub(crate) async fn schema(
     }
     // A foreign key into a table a live delete job may delete from waits for the job, before the
     // release is recorded (docs/decisions.md 5 "The install waits for delete jobs").
-    let edges = prechecked(m, &plan, &state, holds.db(), gate).await?;
+    let edges = prechecked(m, &plan, &state, holds.db(), gate, &mut out.cascade).await?;
     let mut next = state.next(target, retired, &plan.catalog);
     // As the older framework recorded it (none), so its contract plans again without them.
     next.path_indexes = next.path_indexes.take().filter(|_| !older_expanding);
@@ -1284,24 +1284,30 @@ fn log_repeats(step: &Step, repeated: &[(i64, u64)]) {
 
 /// The hold of a plan whose expand steps add a foreign key into an installed table, after its
 /// pre-check (the listing, and the breaker and the drain when it finds live jobs); `None` without
-/// such a step, at no statement more.
+/// such a step, at no statement more. A refused pre-check adds what its waits cost to `cascade`
+/// and reports the run's waits so far (#793); else the hold keeps them for [`expand`].
 async fn prechecked<'d>(
     m: &Migrator,
     plan: &Plan,
     installed: &State,
     db: &'d zn_sql::Db,
     gate: &Gate,
+    cascade: &mut crate::cascade::CascadeWaits,
 ) -> Result<Option<crate::cascade::EdgeHold<'d>>, InstallError> {
     let Some(steps) = crate::cascade::edge_steps(m, plan, installed).await? else {
         return Ok(None);
     };
     let mut hold = crate::cascade::EdgeHold::new(db, steps, gate.cascade_wait);
-    hold.precheck(m).await?;
+    if let Err(e) = hold.precheck(m).await {
+        *cascade = cascade.and(hold.waits());
+        return Err(e.with_waits(*cascade));
+    }
     Ok(Some(hold))
 }
 
 /// Release `id`'s relaxes ([`relax`]), then its expand steps ([`run`]) under `edges`, with what
-/// the waits cost added to `cascade` whether the steps succeed or not.
+/// the waits cost added to `cascade` whether the steps succeed or not; a refusal reports the run's
+/// waits so far (#793).
 pub(crate) async fn expand(
     m: &Migrator,
     plan: &Plan,
@@ -1316,7 +1322,7 @@ pub(crate) async fn expand(
         // Added: the pending release's contract lock may have waited before in the same run.
         *cascade = cascade.and(e.waits());
     }
-    expanded
+    expanded.map_err(|e| e.with_waits(*cascade))
 }
 
 // ── every contract runs under the contract lock | review of #768 ──

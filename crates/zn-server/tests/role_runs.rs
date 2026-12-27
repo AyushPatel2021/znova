@@ -519,7 +519,8 @@ fn a_suspended_tenant_runs_its_sweep_but_no_module_schedule() -> Result {
         stop.send_replace(true);
         tokio::time::timeout(Duration::from_secs(10), running).await??;
         assert_eq!(swept, "done", "the sweep runs for a suspended tenant");
-        assert_eq!(job(&s, expire).await?.0, "ready", "module work waits");
+        // Module work waits, parked until the tenant is admitted again (#753).
+        assert_eq!(job(&s, expire).await?.0, "parked", "module work waits");
         assert_eq!(order_state(&s, s.acme, old).await?, "draft");
         Ok(())
     })?

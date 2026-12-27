@@ -88,6 +88,9 @@ struct Inner {
     cascade_inline: OnceLock<u32>,
     /// The due ids per settle page ([`AppState::set_recompute_page`]); the default until set.
     recompute_page: OnceLock<u32>,
+    /// Notified after each read of the suspended tenants that succeeded
+    /// ([`AppState::suspended_read`], #753).
+    suspended_read: tokio::sync::Notify,
 }
 
 impl AppState {
@@ -156,6 +159,7 @@ impl AppState {
                 writes: OnceLock::new(),
                 cascade_inline: OnceLock::new(),
                 recompute_page: OnceLock::new(),
+                suspended_read: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -600,6 +604,16 @@ impl AppState {
             .inner
             .recompute_page
             .get_or_init(|| zn_logic::effects::RECOMPUTE_PAGE)
+    }
+
+    // ── a suspended tenant's parked jobs | unpark (#753) ──
+
+    /// Notified (one permit kept, never more) after each read of the suspended tenants that
+    /// succeeded ([`crate::suspended::start`], [`crate::suspended::refresh`]): the job worker's
+    /// unpark rounds follow it ([`crate::jobs::unpark`]).
+    #[must_use]
+    pub fn suspended_read(&self) -> &tokio::sync::Notify {
+        &self.inner.suspended_read
     }
 }
 

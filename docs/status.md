@@ -112,6 +112,10 @@ Caller checks (#783; decisions 2.2 "Caller checks"): the contract and the SDK ha
 `caller.ts`, typed to the written row's own stored fields, `ZN-M200` to `ZN-M202`) are in; the engine half
 (`Constraint::Caller`, the schema's `caller` branch, `zn check` `ZN-E540` to `ZN-E543` in `check/callers.rs`,
 `spec/vectors/checks.json`) is in; the server half (the statement, `ZN-H950`) follows.
+Parked jobs (#753; decisions 2.3 "Parked jobs of a suspended tenant"): `zn_job.state` gains `parked` and `held`
+(`jobs-0010-parked`; `held` is #749's, written by nothing yet); a suspended tenant's lease parks its other jobs and
+`zn_jobs::Unparker` (`park.rs`, tested in `crates/zn-jobs/tests/parked.rs`) makes them ready again once it is
+admitted, after each read of the suspended tenants (`zn_server::jobs::Unparking`, `crates/zn-server/tests/parked.rs`).
 A date compared with a datetime is its local midnights in the caller's zone, each date in its own offset (#810;
 decisions 7.1 "A date's midnight in its own offset"): `Ctx` carries the zone and the compiler emits `Cond::Local`,
 resolved by Postgres's zone data in `zn-sql`'s `render/bucket.rs` (its gap and repeated-hour rules pinned in

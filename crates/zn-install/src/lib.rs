@@ -422,7 +422,8 @@ impl Executor {
             };
             let numbered = numbers.walk(schema.numbered);
             self.move_tenants(m, input.key, &context, todo, (holds, numbered))
-                .await?
+                .await
+                .map_err(|e| e.with_waits(schema.cascade))?
         };
         moved.add_numbers(numbers.held);
         Ok(Outcome {
@@ -482,7 +483,8 @@ impl Executor {
             .map(|r| r.tenant)
             .collect();
         let marked = m.mark_synced(&done, key).await;
-        walked?;
+        // A refusal says what the data half waited (#793); the caller adds the schema half's.
+        walked.map_err(|e| e.with_waits(moved.cascade))?;
         marked.map_err(InstallError::db("recording the tenants' finished target"))?;
         moved.holds = todo.iter().filter_map(|t| before.remove(t)).collect();
         Ok(moved)
@@ -545,6 +547,7 @@ impl Executor {
             stuck: vec![],
             steps: vec![],
             in_part: false,
+            waited_ms: 0,
         })
     }
 
@@ -1235,6 +1238,7 @@ impl Executor {
             release: None,
             tenants: waiting.iter().map(|t| t.0).collect(),
             new_target: false,
+            waited_ms: 0,
         })
     }
 }

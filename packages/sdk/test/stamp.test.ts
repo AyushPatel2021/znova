@@ -273,7 +273,7 @@ test("the tools include every JSON schema of spec/: a changed schema byte builds
     writeFileSync(join(spec, "notes.md"), "x\n");
     const limits = { depth: 64, nodes: 100_000 };
     const before = toolsHash(limits, undefined, spec);
-    assert.equal(toolsHash(limits, undefined), before, "by default the repository's spec/, with the same schemas");
+    assert.equal(toolsHash(limits, undefined), before, "by default the SDK's schema/, the same schemas as spec/");
     writeFileSync(join(spec, "notes.md"), "y\n");
     assert.equal(toolsHash(limits, undefined, spec), before, "a file that is not a schema is not a tool");
     const schema = join(spec, "filter-ast.schema.json");
