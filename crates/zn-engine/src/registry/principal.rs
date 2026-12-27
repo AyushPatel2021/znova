@@ -1,7 +1,9 @@
 //! The principal declaration (docs/decisions.md section 7.1): exactly one installed module names the
 //! model users live in and which of its own fields hold the login, the active flag, the roles and the
 //! companies. The registry keeps it only when every part resolves, so a loaded registry's
-//! [`Registry::principal`](super::Registry::principal) is always usable by the server's reader.
+//! [`Registry::principal`](super::Registry::principal) is always usable by the server's reader. Its
+//! optional `language` says where a user's language is read (docs/decisions.md 7.20 part 8,
+//! `ZN-E478`).
 
 use super::build::Builder;
 use super::{Field, Model, ModelRef, Principal, Registry};
@@ -42,11 +44,29 @@ impl Builder<'_> {
                 return;
             }
         };
-        let (resolved, problems) = resolve(&self.reg, module, user, decl);
+        let (mut resolved, problems) = resolve(&self.reg, module, user, decl);
         for (key, message, fix) in problems {
             let at = format!("/principal/{key}");
             self.findings
                 .push(Finding::error(code::PRINCIPAL_FIELD, module, at, message).fix(fix));
+        }
+        if let Some(wanted) = &decl.language {
+            match language(&self.reg, module, user, wanted) {
+                Ok(found) => {
+                    if let Some(p) = resolved.as_mut() {
+                        p.language = Some(found);
+                    }
+                }
+                Err(problems) => {
+                    for (key, message, fix) in problems {
+                        let at = format!("/principal/language/{key}");
+                        let finding =
+                            Finding::error(code::PRINCIPAL_LANGUAGE, module, at, message).fix(fix);
+                        self.findings.push(finding);
+                    }
+                    resolved = None;
+                }
+            }
         }
         self.reg.principal = resolved;
     }
@@ -180,6 +200,7 @@ fn resolve(
                 company: company.name.clone(),
                 companies: companies.name.clone(),
                 tz: tz.flatten().map(|f| f.name.clone()),
+                language: None,
             }),
             problems,
         ),
@@ -300,4 +321,125 @@ fn candidates(model: &Model, module: &str, ok: &dyn Fn(&Field) -> bool) -> Strin
             .filter(|f| own_field(model, module, &f.name).is_some() && ok(f))
             .map(|f| f.name.as_str()),
     )
+}
+
+// ── A user's language (docs/decisions.md 7.20 part 8) ──
+
+/// `principal.language`, resolved: the model with one row per user, its reference to the user, and
+/// the path from that row to the `string` field holding the user's BCP 47 tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Language {
+    pub model: ModelRef,
+    pub user: String,
+    pub path: String,
+}
+
+/// Most `ref` hops of a language path: the principal reader joins each one in its statement.
+pub const MAX_LANGUAGE_HOPS: usize = 2;
+
+/// `principal.language` checked against the principal model `principal`.
+fn language(
+    reg: &Registry,
+    module: &str,
+    principal: ModelRef,
+    decl: &manifest::PrincipalLanguage,
+) -> Result<Language, Vec<Problem>> {
+    let model = match reg.model(&decl.model) {
+        Some(m) if m.origin.module == module => m,
+        found => {
+            let message = match found {
+                Some(m) => format!(
+                    "{:?} belongs to {:?}; the language model must be a model of {module:?}",
+                    m.id, m.origin.module
+                ),
+                None => format!("unknown model {:?}", decl.model),
+            };
+            let own = list(
+                reg.models()
+                    .iter()
+                    .filter(|m| m.origin.module == module)
+                    .map(|m| m.id.as_str()),
+            );
+            return Err(vec![(
+                "model",
+                message,
+                format!("name one of {module:?}'s own models: {own}"),
+            )]);
+        }
+    };
+    let mut problems = Vec::new();
+    let user_ok = |f: &Field| {
+        matches!(f.kind, FieldKind::Ref { .. })
+            && f.target == Some(principal)
+            && f.required
+            && unique_alone(model, &f.name)
+    };
+    if let Err((message, fix)) = pick(
+        model,
+        module,
+        &decl.user,
+        "a required ref field to the principal model with a unique constraint on it alone",
+        &user_ok,
+    ) {
+        problems.push(("user", message, fix));
+    }
+    if let Err(message) = language_path(reg, model, &decl.path) {
+        problems.push((
+            "path",
+            message,
+            format!(
+                "write the path as at most {MAX_LANGUAGE_HOPS} stored ref fields, then a non-secret string field holding a BCP 47 tag, such as language.code"
+            ),
+        ));
+    }
+    if problems.is_empty() {
+        Ok(Language {
+            model: model.handle(),
+            user: decl.user.clone(),
+            path: decl.path.clone(),
+        })
+    } else {
+        Err(problems)
+    }
+}
+
+/// Every hop a stored `ref`, at most [`MAX_LANGUAGE_HOPS`] of them, ending in a stored, non-secret
+/// `string` field.
+fn language_path(reg: &Registry, model: &Model, path: &str) -> Result<(), String> {
+    let hops = path.split('.').count().saturating_sub(1);
+    if hops > MAX_LANGUAGE_HOPS {
+        return Err(format!(
+            "{path:?} takes {hops} ref hops; at most {MAX_LANGUAGE_HOPS}"
+        ));
+    }
+    let stored = |f: &Field| f.compute.as_ref().is_none_or(|c| c.store);
+    let mut at = model;
+    let mut segments = path.split('.').peekable();
+    while let Some(name) = segments.next() {
+        let Some(field) = at.field(name) else {
+            return Err(format!("{:?} has no field {name:?}", at.id));
+        };
+        if !stored(field) {
+            return Err(format!("{name:?} of {:?} is not stored", at.id));
+        }
+        if segments.peek().is_none() {
+            return if matches!(field.kind, FieldKind::String { .. }) && !field.secret {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{name:?} of {:?} is not a non-secret string field",
+                    at.id
+                ))
+            };
+        }
+        let target = match field.kind {
+            FieldKind::Ref { .. } => field.target.and_then(|t| reg.get(t)),
+            _ => None,
+        };
+        let Some(next) = target else {
+            return Err(format!("{name:?} of {:?} is not a ref field", at.id));
+        };
+        at = next;
+    }
+    Err(format!("{path:?} names no field"))
 }

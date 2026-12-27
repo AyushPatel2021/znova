@@ -22,7 +22,7 @@ use zn_sql::render::MAX_EXPR_NODES;
 
 use super::{CompileError, Compiler, Ctx, Date, INLINE_COMPANIES};
 use crate::check::code;
-use crate::manifest::{Arith, FieldKind, Formula, OpNode, Rounding};
+use crate::manifest::{Arith, FieldKind, Formula, FormulaScale, OpNode, Rounding};
 use crate::physical::{LINK_SOURCE, LINK_TARGET};
 use crate::registry::{Field, Model, ModelRef, Registry, Storage};
 
@@ -179,11 +179,22 @@ impl<'a> Compiler<'a> {
             )?));
         }
         let mode = sql_mode(o.mode.unwrap_or_default());
-        let scale = match o.scale.map(u8::try_from) {
+        let scale = match o.scale {
             None => None,
-            Some(Ok(s)) => Some(s),
-            Some(Err(_)) => {
-                self.internal(&format!("{at}/scale"), "the scale is above 255".to_owned());
+            Some(FormulaScale::Digits(s)) => match u8::try_from(s) {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    self.internal(&format!("{at}/scale"), "the scale is above 255".to_owned());
+                    return None;
+                }
+            },
+            // The decimals operand of a currency cut comes with its SQL rendering
+            // (docs/decisions.md 7.20 part 5); until then a module cannot build one (the SDK refuses it).
+            Some(FormulaScale::Currency) => {
+                self.internal(
+                    &format!("{at}/scale"),
+                    "a cut to the currency's decimals does not compile to SQL yet".to_owned(),
+                );
                 return None;
             }
         };

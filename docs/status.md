@@ -116,6 +116,11 @@ Parked jobs (#753; decisions 2.3 "Parked jobs of a suspended tenant"): `zn_job.s
 (`jobs-0010-parked`; `held` is #749's, written by nothing yet); a suspended tenant's lease parks its other jobs and
 `zn_jobs::Unparker` (`park.rs`, tested in `crates/zn-jobs/tests/parked.rs`) makes them ready again once it is
 admitted, after each read of the suspended tenants (`zn_server::jobs::Unparking`, `crates/zn-server/tests/parked.rs`).
+Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
+(`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
+the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
+`registry/currency.rs`); the spec examples' base declares the currency capability. Next: MO0b (`modules/base`
+declares the capability and `principal.language`), then MO1 (vectors and evaluators).
 
 ## Tooling, private research, release checklist
 

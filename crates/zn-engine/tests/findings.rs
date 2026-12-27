@@ -499,6 +499,7 @@ fn every_code_has_a_test() {
         include_str!("view_tree.rs"),
         include_str!("view_patches.rs"),
         include_str!("callers.rs"),
+        include_str!("money.rs"),
     ]
     .concat();
     let docs = include_str!("../../../docs/error-codes.md");
@@ -688,12 +689,13 @@ fn a_formula_keeps_at_most_the_decimals_of_its_field() {
 
 #[test]
 fn a_money_formula_needs_a_known_scale() {
-    // `total` is money: any known scale is kept as computed (until per-currency rounding).
+    // `total` is money: any known scale is kept as computed (until the currency cut renders, MO2),
+    // and an unknown one is `ZN-E471` (docs/decisions.md 7.20 part 5).
     let at = formula_at("total");
     let charges = json!({"op": "sum", "path": "lines", "of": field("charge")});
     assert_eq!(
         formula_findings(&[("total", charges.clone())]),
-        vec![(code::FORMULA_SCALE, at)]
+        vec![(code::MONEY_TARGET, at)]
     );
     let rounded = json!({"op": "round", "args": [charges], "scale": 2});
     assert_eq!(formula_findings(&[("total", rounded)]), vec![]);
@@ -710,7 +712,7 @@ fn a_formula_scale_is_at_most_255() {
         formula_findings(&[("total", cut(256))]),
         vec![(code::FORMULA_SCALE_MAX, format!("{at}/scale"))]
     );
-    // An exact product past 255 decimals has no known scale (ZN-E270), cut or not: every
+    // An exact product past 255 decimals has no known scale (ZN-E471 on money), cut or not: every
     // intermediate value stays at 255 decimals or fewer, so no evaluator can differ.
     let wide = format!("0.{}", "1".repeat(39));
     let product = (0..6).fold(
@@ -719,12 +721,12 @@ fn a_formula_scale_is_at_most_255() {
     );
     assert_eq!(
         formula_findings(&[("total", product.clone())]),
-        vec![(code::FORMULA_SCALE, at.clone())]
+        vec![(code::MONEY_TARGET, at.clone())]
     );
     let cut_product = json!({"op": "round", "args": [product], "scale": 2});
     assert_eq!(
         formula_findings(&[("total", cut_product)]),
-        vec![(code::FORMULA_SCALE, at)]
+        vec![(code::MONEY_TARGET, at)]
     );
     // At 255 exactly, the cut product is fine: 6 x 39 + 21.
     let at_limit = (0..6).fold(

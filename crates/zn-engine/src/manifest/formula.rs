@@ -6,12 +6,13 @@
 //! Exact decimal arithmetic only, a fixed set of operations: a field of the record (a dotted path
 //! through `ref` fields), a decimal literal, `add`, `sub`, `mul` (exact, or rounded to `scale`), `div`
 //! (rounded to `scale`), `round` (to `scale`), and `sum` of an expression over a `children` or `ref_many`
-//! relation. A cut to `scale` rounds by `mode` ([`Rounding`], default half away from zero; the SDK writes
+//! relation. A `scale` is a number of digits or `"currency"`, the decimals of the target money field's
+//! currency (docs/decisions.md 7.20 part 5). A cut to `scale` rounds by `mode` ([`Rounding`], default half away from zero; the SDK writes
 //! it only when it is not the default). An operand without a value makes the result empty, a division by
 //! zero too; `sum` skips related records without a value and is 0 over none. `spec/vectors/formula.json`
 //! is the one exact specification every evaluator is tested against.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// One node of a formula.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,12 +61,73 @@ pub struct OpNode {
     pub op: Arith,
     pub args: Vec<Formula>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scale: Option<u16>,
+    pub scale: Option<FormulaScale>,
     /// How the cut to `scale` rounds; absent is [`Rounding::HalfUp`], which is never written. Only `mul`
     /// with a scale, `div` and `round` take one (the schema and `zn check`, `ZN-E272`, refuse the rest).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<Rounding>,
 }
+
+/// What a cut rounds to: a number of digits, or the decimals of the currency of the money field the
+/// formula computes (`"currency"`, docs/decisions.md 7.20 part 5), the only string the manifest takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FormulaScale {
+    Digits(u16),
+    Currency,
+}
+
+impl FormulaScale {
+    /// The number of digits; `None` for a cut to the currency.
+    #[must_use]
+    pub const fn digits(self) -> Option<u16> {
+        match self {
+            Self::Digits(d) => Some(d),
+            Self::Currency => None,
+        }
+    }
+}
+
+impl Serialize for FormulaScale {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Digits(d) => s.serialize_u16(*d),
+            Self::Currency => s.serialize_str(CURRENCY_SCALE),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FormulaScale {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl serde::de::Visitor<'_> for Visit {
+            type Value = FormulaScale;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a whole number of digits or \"{CURRENCY_SCALE}\"")
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<FormulaScale, E> {
+                u16::try_from(v)
+                    .map(FormulaScale::Digits)
+                    .map_err(|_| E::custom(format!("scale {v} is too large")))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<FormulaScale, E> {
+                u64::try_from(v)
+                    .map_err(|_| E::custom(format!("scale {v} is below 0")))
+                    .and_then(|v| self.visit_u64(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<FormulaScale, E> {
+                if v == CURRENCY_SCALE {
+                    Ok(FormulaScale::Currency)
+                } else {
+                    Err(E::invalid_value(serde::de::Unexpected::Str(v), &self))
+                }
+            }
+        }
+        d.deserialize_any(Visit)
+    }
+}
+
+/// The string a cut to the currency's decimals writes as its `scale`.
+pub const CURRENCY_SCALE: &str = "currency";
 
 /// How a cut to a scale rounds: the names of `@znova/sdk/decimal` `Rounding`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -159,12 +221,16 @@ impl Formula {
 }
 
 /// The scale a formula's result has, worked out without data (contracts-next 1.5): what `zn check`
-/// compares with the target field (`ZN-E270`).
+/// compares with the target field (`ZN-E270`, `ZN-E471`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultScale {
     /// Every value the formula gives has at most this many decimals (a `sum` over no rows has 0).
     Known(u8),
-    /// A `money` input (stored at any scale), or an exact `mul` whose scale passes [`MAX_SCALE`].
+    /// At most the decimals of the target money field's currency (docs/decisions.md 7.20 part 5): a
+    /// cut to the currency, or a money input in the target's currency.
+    Currency,
+    /// A `money` input of another currency (stored at any scale), or an exact `mul` whose scale passes
+    /// [`MAX_SCALE`].
     Unknown,
 }
 
@@ -172,8 +238,10 @@ impl Formula {
     /// The static result scale: a field gives what `input` says for its path (`lines.amount` inside
     /// a sum over `lines`; a `decimal(p,s)` field `s`, an `int` 0, a `money` field
     /// [`ResultScale::Unknown`]); a literal its decimals; `add` and `sub` the larger; an exact `mul`
-    /// the sum; a node with a `scale` that scale; `sum` its term's. Any unknown operand makes `add`,
-    /// `sub` and an exact `mul` unknown. An exact `mul` anywhere in the formula whose scale passes
+    /// the sum; a node with a `scale` that scale (a cut to the currency [`ResultScale::Currency`]);
+    /// `sum` its term's. `add` and `sub` of `Currency` with `Currency` or `Known(0)` give `Currency`,
+    /// an exact `mul` of `Currency` by `Known(0)` too (docs/decisions.md 7.20 part 5); any other mix
+    /// with `Currency`, and any unknown operand, makes `add`, `sub` and an exact `mul` unknown. An exact `mul` anywhere in the formula whose scale passes
     /// [`MAX_SCALE`] makes the whole formula unknown, even under a cut: every intermediate value
     /// then has at most 255 decimals, far inside what Rust, JavaScript and Postgres compute exactly,
     /// so the three evaluators can never differ. A malformed node (wrong arguments, a scale past
@@ -217,13 +285,31 @@ impl Formula {
                 if o.args.len() != o.op.arity() {
                     return Some(ResultScale::Unknown);
                 }
-                if let Some(scale) = o.scale {
-                    return Some(known(scale));
+                match o.scale {
+                    Some(FormulaScale::Digits(scale)) => return Some(known(scale)),
+                    Some(FormulaScale::Currency) => return Some(ResultScale::Currency),
+                    None => {}
                 }
-                let (Some(ResultScale::Known(a)), Some(ResultScale::Known(b))) =
-                    (scales.first().copied(), scales.get(1).copied())
+                let (Some(first), Some(second)) = (scales.first().copied(), scales.get(1).copied())
                 else {
                     return Some(ResultScale::Unknown);
+                };
+                let (a, b) = match (first, second) {
+                    (ResultScale::Known(a), ResultScale::Known(b)) => (a, b),
+                    (ResultScale::Currency, ResultScale::Currency) => {
+                        return Some(match o.op {
+                            Arith::Add | Arith::Sub => ResultScale::Currency,
+                            Arith::Mul | Arith::Div | Arith::Round => ResultScale::Unknown,
+                        });
+                    }
+                    (ResultScale::Currency, ResultScale::Known(0))
+                    | (ResultScale::Known(0), ResultScale::Currency) => {
+                        return Some(match o.op {
+                            Arith::Add | Arith::Sub | Arith::Mul => ResultScale::Currency,
+                            Arith::Div | Arith::Round => ResultScale::Unknown,
+                        });
+                    }
+                    _ => return Some(ResultScale::Unknown),
                 };
                 match o.op {
                     Arith::Mul => {
@@ -305,6 +391,28 @@ mod tests {
     }
 
     #[test]
+    fn a_scale_is_digits_or_the_currency_and_nothing_else() -> Result<(), serde_json::Error> {
+        let json = serde_json::json!({ "op": "round", "args": [{ "field": "a" }], "scale": "currency", "mode": "down" });
+        let f = parse(json.clone())?;
+        assert!(matches!(&f, Formula::Op(o) if o.scale == Some(FormulaScale::Currency)));
+        assert_eq!(serde_json::to_value(&f)?, json);
+        assert_eq!(FormulaScale::Currency.digits(), None);
+        assert_eq!(FormulaScale::Digits(3).digits(), Some(3));
+        for bad in [
+            serde_json::json!("Currency"),
+            serde_json::json!("2"),
+            serde_json::json!(-1),
+            serde_json::json!(70_000),
+            serde_json::json!(1.5),
+        ] {
+            let formula =
+                serde_json::json!({ "op": "round", "args": [{ "field": "a" }], "scale": bad });
+            assert!(parse(formula.clone()).is_err(), "{formula}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn arity_and_scale_per_operation() {
         assert_eq!(Arith::Round.arity(), 1);
         assert_eq!(Arith::Add.arity(), 2);
@@ -318,19 +426,22 @@ mod tests {
         use serde_json::json;
         let mut input = |path: &str| match path {
             "a" => ResultScale::Known(2),
+            "amount" => ResultScale::Currency,
             "n" => ResultScale::Known(0),
             "lines.amount" => ResultScale::Known(3),
             "big" => ResultScale::Known(200),
+            "lines.cut" => ResultScale::Currency,
             _ => ResultScale::Unknown,
         };
         let mut scale = |v: serde_json::Value| -> Result<ResultScale, serde_json::Error> {
             Ok(parse(v)?.scale(&mut input))
         };
-        let (a, n, fee, big) = (
+        let (a, n, fee, big, amt) = (
             || json!({ "field": "a" }),
             || json!({ "field": "n" }),
             || json!({ "field": "fee" }),
             || json!({ "field": "big" }),
+            || json!({ "field": "amount" }),
         );
         let digits55 = || format!("0.{}", "1".repeat(55));
         let digits56 = || format!("0.{}", "1".repeat(56));
@@ -398,6 +509,64 @@ mod tests {
             (
                 json!({ "op": "add", "args": [n(), { "op": "sum", "path": "lines", "of": { "field": "nope" } }] }),
                 ResultScale::Unknown,
+            ),
+            // The currency (docs/decisions.md 7.20 part 5).
+            (json!({ "field": "amount" }), ResultScale::Currency),
+            (
+                json!({ "op": "round", "args": [fee()], "scale": "currency" }),
+                ResultScale::Currency,
+            ),
+            (
+                json!({ "op": "div", "args": [a(), fee()], "scale": "currency", "mode": "down" }),
+                ResultScale::Currency,
+            ),
+            (
+                json!({ "op": "mul", "args": [fee(), a()], "scale": "currency" }),
+                ResultScale::Currency,
+            ),
+            (
+                json!({ "op": "add", "args": [amt(), amt()] }),
+                ResultScale::Currency,
+            ),
+            (
+                json!({ "op": "sub", "args": [amt(), n()] }),
+                ResultScale::Currency,
+            ),
+            (
+                json!({ "op": "add", "args": [{ "value": "3" }, amt()] }),
+                ResultScale::Currency,
+            ),
+            (
+                json!({ "op": "add", "args": [amt(), a()] }),
+                ResultScale::Unknown,
+            ),
+            (
+                json!({ "op": "add", "args": [amt(), fee()] }),
+                ResultScale::Unknown,
+            ),
+            (
+                json!({ "op": "mul", "args": [amt(), n()] }),
+                ResultScale::Currency,
+            ),
+            (
+                json!({ "op": "mul", "args": [n(), amt()] }),
+                ResultScale::Currency,
+            ),
+            (
+                json!({ "op": "mul", "args": [amt(), a()] }),
+                ResultScale::Unknown,
+            ),
+            (
+                json!({ "op": "mul", "args": [amt(), amt()] }),
+                ResultScale::Unknown,
+            ),
+            (
+                json!({ "op": "round", "args": [amt()], "scale": 2 }),
+                ResultScale::Known(2),
+            ),
+            (
+                json!({ "op": "sum", "path": "lines", "of": { "field": "cut" } }),
+                ResultScale::Currency,
             ),
         ];
         for (formula, want) in cases {
