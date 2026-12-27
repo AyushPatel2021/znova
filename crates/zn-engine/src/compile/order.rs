@@ -288,7 +288,7 @@ mod tests {
             companies: crate::compile::Companies::Listed(vec![3, 4]),
             tenant: 1,
             today: Date::UNIX_EPOCH,
-            utc_offset_minutes: 0,
+            zone: std::borrow::Cow::Borrowed(crate::compile::UTC),
             inline_companies: crate::compile::INLINE_COMPANIES,
             filter_limits: crate::compile::FilterLimits::DEFAULT,
         };
@@ -333,7 +333,7 @@ mod tests {
             companies: crate::compile::Companies::Listed(vec![3, 4]),
             tenant: 1,
             today: Date::UNIX_EPOCH,
-            utc_offset_minutes: 0,
+            zone: std::borrow::Cow::Borrowed(crate::compile::UTC),
             inline_companies: crate::compile::INLINE_COMPANIES,
             filter_limits: crate::compile::FilterLimits::DEFAULT,
         };
@@ -361,7 +361,7 @@ mod tests {
             companies: crate::compile::Companies::Listed(vec![3, 4]),
             tenant: 1,
             today: Date::UNIX_EPOCH,
-            utc_offset_minutes: 0,
+            zone: std::borrow::Cow::Borrowed(crate::compile::UTC),
             inline_companies: crate::compile::INLINE_COMPANIES,
             filter_limits: crate::compile::FilterLimits::DEFAULT,
         };
@@ -432,7 +432,7 @@ mod tests {
             companies: crate::compile::Companies::Listed(vec![3, 4]),
             tenant: 1,
             today: Date::UNIX_EPOCH,
-            utc_offset_minutes: 0,
+            zone: std::borrow::Cow::Borrowed(crate::compile::UTC),
             inline_companies: crate::compile::INLINE_COMPANIES,
             filter_limits: crate::compile::FilterLimits::DEFAULT,
         };
@@ -581,7 +581,7 @@ mod tests {
             companies: crate::compile::Companies::Listed(vec![3, 4]),
             tenant: 1,
             today: Date::UNIX_EPOCH,
-            utc_offset_minutes: 0,
+            zone: std::borrow::Cow::Borrowed(crate::compile::UTC),
             inline_companies: crate::compile::INLINE_COMPANIES,
             filter_limits: crate::compile::FilterLimits::DEFAULT,
         };

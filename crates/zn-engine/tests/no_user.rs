@@ -449,9 +449,9 @@ fn a_role_run_has_no_user_and_every_company() {
             run.companies(),
             run.tenant(),
             run.today(),
-            run.utc_offset_minutes()
+            run.zone()
         ),
-        (None, None, CompanyScope::Every, 1, today(), 0)
+        (None, None, CompanyScope::Every, 1, today(), "UTC")
     );
 }
 
@@ -465,7 +465,7 @@ fn a_user_works_in_one_of_its_companies() {
             c.companies(),
             c.tenant(),
             c.today(),
-            c.utc_offset_minutes()
+            c.zone()
         ),
         (
             Some(7),
@@ -473,10 +473,16 @@ fn a_user_works_in_one_of_its_companies() {
             CompanyScope::Listed(&[3, 4]),
             1,
             today(),
-            60
+            "Europe/Brussels"
         )
     );
     // A current company outside the list, or no company at all: no caller.
-    assert_eq!(Ctx::for_user(1, 7, 5, vec![3, 4], today(), 60), None);
-    assert_eq!(Ctx::for_user(1, 7, 3, Vec::new(), today(), 60), None);
+    assert_eq!(
+        Ctx::for_user(1, 7, 5, vec![3, 4], today(), "Europe/Brussels".to_owned()),
+        None
+    );
+    assert_eq!(
+        Ctx::for_user(1, 7, 3, Vec::new(), today(), "Europe/Brussels".to_owned()),
+        None
+    );
 }

@@ -221,13 +221,15 @@ impl Compiler<'_> {
             (Class::Datetime, FilterValue::String(s)) if is_timestamp(s) => {
                 Value::Timestamp(s.clone())
             }
-            (Class::Datetime, FilterValue::String(s)) if parse_date(s).is_some() => {
-                Value::Timestamp(self.midnight(s))
-            }
+            // A day for a datetime is a range in the caller's zone, which `days` builds for every
+            // condition whose values are days or instants (#810). One reaches here only beside a
+            // value refused here (or a null in its list), which is reported: it adds no finding of
+            // its own, and no value, so no instant is ever made from a date in Rust.
+            (Class::Datetime, FilterValue::String(s)) if parse_date(s).is_some() => return None,
             (Class::Date | Class::Datetime, FilterValue::Date(expr)) => {
                 match date::relative(expr, self.ctx.today) {
                     Ok(day) if matches!(class, Class::Date) => Value::Date(day.to_string()),
-                    Ok(day) => Value::Timestamp(self.midnight(&day.to_string())),
+                    Ok(_) => return None,
                     Err(message) => {
                         self.error(code::DATE_EXPR, at, message, Some("write today, or today with an offset such as today-30d, today+2w, today+1m, today-1y".to_owned()));
                         return None;
@@ -255,17 +257,6 @@ impl Compiler<'_> {
             }
         };
         Some(value)
-    }
-
-    /// `YYYY-MM-DD` at the user's local midnight, as an RFC 3339 instant.
-    pub(crate) fn midnight(&self, day: &str) -> String {
-        let off = self.ctx.utc_offset_minutes;
-        if off == 0 {
-            return format!("{day}T00:00:00Z");
-        }
-        let sign = if off < 0 { '-' } else { '+' };
-        let abs = off.unsigned_abs();
-        format!("{day}T00:00:00{sign}{:02}:{:02}", abs / 60, abs % 60)
     }
 
     /// The values of an `in` / `not_in` list.
@@ -409,7 +400,7 @@ impl Compiler<'_> {
     }
 }
 
-fn cmp(op: Op) -> CmpOp {
+pub(super) fn cmp(op: Op) -> CmpOp {
     match op {
         Op::Ne => CmpOp::Ne,
         Op::Lt => CmpOp::Lt,
