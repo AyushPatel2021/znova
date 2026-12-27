@@ -106,15 +106,14 @@ pub(crate) fn like_escape(text: &str) -> String {
     out
 }
 
-/// `-?digits(.digits)?`: the canonical decimal form bound as `numeric`.
+/// `-?digits(.digits)?` within `numeric`'s limits: the canonical decimal form bound as `numeric`,
+/// the one bound a filter, a cursor and a write share (`zn_sql::ddl::Decimal`, #844).
 pub(crate) fn is_decimal(s: &str) -> bool {
-    let body = s.strip_prefix('-').unwrap_or(s);
-    let (int, frac) = body.split_once('.').unwrap_or((body, "0"));
-    let digits = |p: &str| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit());
-    digits(int) && digits(frac)
+    zn_sql::ddl::Decimal::new(s).is_some()
 }
 
-/// RFC 3339 instant: `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)`.
+/// RFC 3339 instant: `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)`, its offset at most 15:59
+/// either way, the most Postgres's `timestamptz` input takes (`+16:00` raises `22008`, #844).
 pub fn is_timestamp(s: &str) -> bool {
     let (Some(day), Some(rest)) = (s.get(..10), s.get(10..)) else {
         return false;
@@ -149,7 +148,7 @@ pub fn is_timestamp(s: &str) -> bool {
         || (zone.len() == 6
             && matches!(zone.as_bytes().first(), Some(b'+' | b'-'))
             && zone.as_bytes().get(3) == Some(&b':')
-            && two(zone.get(1..3), 23)
+            && two(zone.get(1..3), 15)
             && two(zone.get(4..6), 59));
     parse_date(day).is_some() && time_ok && zone_ok
 }
@@ -320,6 +319,16 @@ impl Compiler<'_> {
             return Cond::False;
         }
         let vat = format!("{at}/2");
+        // Before any arm, the enum's among them, that would echo the value (#844).
+        if let Some(pointer) = nul_at(&c.value, &vat) {
+            self.error(
+                code::VALUE_TYPE,
+                pointer,
+                "a value cannot hold a NUL character",
+                None,
+            );
+            return Cond::False;
+        }
         if matches!(class, Class::Datetime)
             && let Some(cond) = self.days(&col, c, &vat)
         {
@@ -527,6 +536,23 @@ impl Compiler<'_> {
     }
 }
 
+// ── values Postgres would refuse | #844 ──
+
+/// The pointer of the first string of `value` (`at` itself, or `at/k` for item `k` of a list)
+/// that holds a NUL character, which no text column takes (`22021`).
+fn nul_at(value: &FilterValue, at: &str) -> Option<String> {
+    match value {
+        FilterValue::String(s) | FilterValue::Date(s) => s.contains('\0').then(|| at.to_owned()),
+        FilterValue::List(items) => items
+            .iter()
+            .enumerate()
+            .find_map(|(k, item)| nul_at(item, &format!("{at}/{k}"))),
+        FilterValue::Null | FilterValue::Bool(_) | FilterValue::Number(_) | FilterValue::Ctx(_) => {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,6 +577,30 @@ mod tests {
         for bad in ["", "-", "1.", ".5", "1e5", "+1", "1.2.3", "1,5", "NaN"] {
             assert!(!is_decimal(bad), "{bad}");
         }
+        // `numeric`'s limits: integer digits without leading zeros, every fraction digit.
+        let int = |n: usize| format!("-00{}", "9".repeat(n));
+        let frac = |n: usize| format!("0.{}", "0".repeat(n));
+        assert!(is_decimal(&int(131_072)) && is_decimal(&frac(16_383)));
+        assert!(!is_decimal(&int(131_073)) && !is_decimal(&frac(16_384)));
+    }
+
+    #[test]
+    fn a_nul_is_found_at_its_value_or_list_item() {
+        use crate::filter::FilterValue as V;
+        let text = |t: &str| V::String(t.to_owned());
+        assert_eq!(nul_at(&text("a\0b"), "/2"), Some("/2".to_owned()));
+        assert_eq!(nul_at(&text("ab"), "/2"), None);
+        assert_eq!(
+            nul_at(&V::List(vec![text("a"), text("b\0")]), "/2"),
+            Some("/2/1".to_owned())
+        );
+        assert_eq!(nul_at(&V::List(vec![text("a")]), "/2"), None);
+        assert_eq!(
+            nul_at(&V::Date("today\0".to_owned()), "/2"),
+            Some("/2".to_owned())
+        );
+        assert_eq!(nul_at(&V::Null, "/2"), None);
+        assert_eq!(nul_at(&V::Bool(true), "/2"), None);
     }
 
     #[test]
@@ -559,6 +609,8 @@ mod tests {
             "2026-11-20T09:30:00Z",
             "2026-11-20T23:59:59.123456789+05:30",
             "2026-11-20T00:00:00-08:00",
+            "2026-11-20T00:00:00+15:59",
+            "2026-11-20T00:00:00-15:59",
         ] {
             assert!(is_timestamp(ok), "{ok}");
         }
@@ -572,6 +624,8 @@ mod tests {
             "2026-11-20T09:30:00.1234567890Z",
             "2026-11-20T09:30:00+0530",
             "2026-11-20T09:30:00+24:00",
+            "2026-11-20T09:30:00+16:00",
+            "2026-11-20T09:30:00-16:00",
             "2026-02-30T09:30:00Z",
             "2026-11-20T9:30:00Z",
         ] {

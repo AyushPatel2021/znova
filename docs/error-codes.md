@@ -189,7 +189,7 @@ retired. `tools/check_repo.py` fails if code uses a code that is not listed here
 | `ZN-F201` | Path names an unknown field; to a caller also a secret field or a relation into a model it cannot read, with the same message and fix (unreadable looks missing) | Use one of the listed fields (only those the caller may filter on) |
 | `ZN-F202` | Path continues past a field that is not a relation | End the path at that field |
 | `ZN-F203` | Operator does not apply to the field kind | Use one of the listed operators |
-| `ZN-F204` | Value does not match the field kind | Use a value of the stated type |
+| `ZN-F204` | Value does not match the field kind, or one Postgres would refuse for it: a filter string or list item holding a NUL character, a decimal past `numeric`'s limits (131,072 integer digits, 16,383 fraction digits), an instant whose offset is past 15:59 either way (each with its pointer). Also a read (search, count, group, grouped, read, related list, audit) whose value the database still refuses for its type or range (SQLSTATE class 22): `400` with generic text and no pointer, never the value (decisions 4 "Filters") | Use a value of the stated type within those limits |
 | `ZN-F205` | Value is not a key of the enum | Use one of the listed keys |
 | `ZN-F206` | `$date` expression is invalid or out of range | Write `today`, `today-30d`, `today+1m`, ... (units d w m y) |
 | `ZN-F207` | `$ctx` value does not fit the field or operator | Use `$ctx` ids with int and reference fields; `companies` with `in` |

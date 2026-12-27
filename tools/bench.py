@@ -243,6 +243,8 @@ def verdict(baselines: dict, measured: dict, environment: dict[str, str]) -> tup
     moved = any(isinstance(base := baselines.get(name, {}).get("ir"), (int, float))
                 and compare(name, baselines[name], got) for name, got in measured.items())
     if not isinstance(recorded, dict):
+        # Defence only: tools/check_repo.py refuses a baselines file without its environment since #827, so a
+        # committed file always records one; this keeps a hand-edited or older file from crashing the verdict.
         if moved:
             errors.append("environment unknown: the baselines record none, so a count may differ because of "
                           f"{', '.join(PACKAGES)}: re-measure with bench-measure")

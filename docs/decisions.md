@@ -5646,6 +5646,21 @@ measured unless marked as a guess.
   related row the role cannot read compares as empty, as for any caller).
   Sorts put nulls last and always end in `id`. Caller filters are capped (200 nodes, 1000 values per
   list, 5000 in total) so a statement stays far below Postgres' 65535 parameters.
+  Values Postgres would refuse are refused first (2026-12-27, #844; rules 18 and 19): a filter string,
+  list item or relative date holding a NUL character (`22021` in Postgres) is `ZN-F204` at its pointer,
+  checked in the compiler's one leaf before any arm that would echo the value (an enum key's); a decimal
+  past `numeric`'s text limits (131,072 integer digits, leading zeros not counted; 16,383 fraction digits,
+  every zero counted; measured on Postgres 18) is refused by `zn_sql::ddl::Decimal::new`, the one bound a
+  filter, a cursor key and a write share; an instant's offset may be at most 15:59 either way
+  (`zn_engine::compile::is_timestamp`, which the record API's write and cursor checks and the audit
+  filter call too). Backstop on reads only (`ApiError::read`): a class 22 SQLSTATE that still reaches a
+  search, count, group, grouped, read, related or audit read is `400 ZN-F204` with generic text, no
+  pointer, logged at warn with its SQLSTATE and never the value. Not in `db_answer`: there it would also
+  turn a fault of a write path into a client 400; writes keep their own mapping (`422`), and a write's
+  read-back of the committed record (`records::read::one`, which shares the read's `fetch`) maps with
+  `ApiError::db`, because `fetch` takes its mapper from the caller: a refusal after the commit is a server
+  fault, never a client 400 (tested with a policy that refuses only that read). A hand-made
+  cursor key past these bounds stays `400 ZN-H457`.
 - **Visibility:** a module references models, roles and fields of its own and of the modules it lists
   directly in `depends`; transitive dependencies are not enough, and a module never sees fields a
   dependent module added to its models (also inside its record rules and constraints). A bridge with a
@@ -26724,6 +26739,27 @@ measurement asks for one).
     does not run doctests (`cargo test --doc` stays). Recorded in section 10's table; adopted only through section
     10's rules (a release binary with its checksum pinned, as cargo-deny is, the 7-day cooldown, a row in
     `DEPENDENCIES.md`) when the shard measurements above ask for it.
+- **Lessons a script could catch** (RO6, #348; a draft list, 2026-12-28). A lesson that repeats becomes a gate
+  (CLAUDE.md "Routines"). These recorded lessons have no gate yet and a script could catch them. Each one that is
+  built goes in `tools/guard.sh`, `tools/check_repo.py` or `tools/hooks/pre_bash.py` with a self-test, and moves
+  to the RO6 row of `docs/status.md`. Lessons that need judgement (a design traced through the gates, a check of
+  every caller of a refused route) stay with the reviews. Built and moved out: a module's dist changed without a
+  version raise, two branches taking one migration number and debug output left in a test (`check_repo.py`,
+  `docs/structure.md` section 8 "Lessons as gates"), and a builder commit whose subject ends in `(#N)` (`guard.sh`
+  rule 8).
+  - *A `gh` command that cannot work here.* `gh pr edit` and `gh issue view` without `--json` fail on the Projects
+    classic GraphQL field (`gh issue view N --json title,body,comments` works), and `gh api` takes no `-R` (the
+    repository goes in the endpoint path). Each of these made a loop or a monitor spin on an error. Gate:
+    `pre_bash.py` refuses `gh pr edit`, `gh issue view` without `--json` and `gh api -R`, and names the call to use
+    instead; its self-test's allowed cases (`gh issue view 7`, `gh pr edit 3 --body-file=...`) change with it.
+  - *A piped test run cut short.* `cargo test ... | head -N` stops the run at line N and exits 0. The pipe check
+    (`check_unchecked_pipes`) covers scripts, not an agent's own shell. Gate: `pre_bash.py` refuses `cargo test`,
+    `pnpm test` or `node --test` piped into `head`, `grep -q` or `grep -m` (a plain `grep` or `tail` reads the
+    whole run).
+  - *A shared Cargo target directory.* One `CARGO_TARGET_DIR` across worktrees mixed the workspace crates of
+    different branches, and a build went falsely green. Gate: `pre_bash.py` refuses a `CARGO_TARGET_DIR` shared
+    across worktrees (the same path whichever worktree runs it, such as `/tmp/target`); a directory of the
+    worktree's own, inside it or outside, passes.
 
 ## 10. Dependencies and supply chain
 
