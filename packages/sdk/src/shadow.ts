@@ -12,7 +12,8 @@
 // no hash, and the sandbox refuses it with the reason.
 //
 // The parser runs in a child process of its own (which starts the TypeScript compiler), under `prlimit`
-// with a core limit of 0 and an address space for its request (`parserAddressSpace`), in a process group the
+// with a core limit of 0 and an address space for the source it reads (`parserAddressSpace`, at most
+// `ZN_BUILD_CHECK_ADDRESS_MB`: a batch that needs more is refused before it starts), in a process group the
 // build stops: within SHADOW_TIMEOUT_MS (`ZN_BUILD_CHECK_MS`), as soon as the child exits, and
 // when the answer is in. Its stderr is kept up to SHADOW_STDERR_BYTES for the error message, apart from
 // its stage marks (`STAGE_MARK`), of which the last names where a failed parser was; its answer is capped
@@ -36,7 +37,7 @@ import { type FileHint, type HintList, MAX_HINTS, readHint } from "./arithmetic.
 import { type Code, CODES, DefinitionError } from "./errors.ts";
 import { prlimitArgs, prlimitPath } from "./prlimit.ts";
 import type { PurityCode } from "./purity.ts";
-import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS } from "./settings.ts";
+import { CHECK_ADDRESS_MB, CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS } from "./settings.ts";
 
 /**
  * Most time the parser may take over one module folder (it is capped at 32 MB by `copy.ts`); a batch of
@@ -88,16 +89,17 @@ export const SHADOW_BATCH_FOLDERS = CHECK_BATCH_FOLDERS.fallback;
 /** Deepest syntax tree node the check reads (the file is 0, a statement 1); deeper is ZN-M092. */
 export const MAX_SHADOW_DEPTH = 1_000;
 /**
- * The parser's address space (`prlimit --as`, `prlimit.ts`) before its request: 2 GiB, the sandbox's own. Its
+ * The parser's address space (`prlimit --as`, `prlimit.ts`) before its source: 2 GiB, the sandbox's own. Its
  * compiler alone reserves about 1.2 GiB from the start, and on `modules/base` the parser stops at 1 GiB and
  * passes at 1.25 GiB (decisions 4 "The check's own bounds").
  */
 export const PARSER_ADDRESS_SPACE_BYTES = 2 * 1024 * 1024 * 1024;
 /**
- * The parser's address space per byte of its request, on top of {@link PARSER_ADDRESS_SPACE_BYTES}, so the limit
- * grows with the batch the parser reads and never refuses one the batch bounds let through: V8 sizes its heap
- * from the address space (about a quarter), and a 32 MB batch needs a heap of about 1.5 GB (it stops at 6 GiB and passes
- * at 8 GiB; decisions 4 "The check's own bounds").
+ * The parser's address space per byte of the source it reads (the UTF-8 bytes of the files' text, never of the
+ * request's JSON, whose escapes would count some characters six times), on top of {@link PARSER_ADDRESS_SPACE_BYTES},
+ * so the limit grows with the batch the parser reads: V8 sizes its heap from the address space (about a quarter),
+ * and a 32 MB batch needs a heap of about 1.5 GB (it stops at 6 GiB and passes at 8 GiB; decisions 4 "The check's
+ * own bounds"). The whole is capped by `ZN_BUILD_CHECK_ADDRESS_MB`, whose default is what the default batch needs.
  */
 export const PARSER_ADDRESS_SPACE_PER_BYTE = 256;
 
@@ -148,7 +150,7 @@ function parserFailed(why: string, stderr: string, where = "", stage?: string): 
  */
 export async function findShadowedBuilders(
   sources: ReadonlyMap<string, string>,
-  bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly parser?: string; readonly compiler?: string } = {},
+  bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly addressMb?: number; readonly parser?: string; readonly compiler?: string } = {},
 ): Promise<Map<string, Shadow | undefined>> {
   return (await readSources(sources, bounds)).found;
 }
@@ -160,9 +162,9 @@ export interface Read {
 }
 
 /** {@link findShadowedBuilders}, with the arithmetic hints of the same parse. */
-export async function readSources(sources: ReadonlyMap<string, string>, bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly parser?: string; readonly compiler?: string } = {}): Promise<Read> {
+export async function readSources(sources: ReadonlyMap<string, string>, bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly addressMb?: number; readonly parser?: string; readonly compiler?: string } = {}): Promise<Read> {
   if (sources.size === 0) return { found: new Map(), hints: { hints: [], more: 0 } };
-  const { parsed, stderr } = await ask({ files: [...sources] }, bounds, 1);
+  const { parsed, stderr } = await ask({ files: [...sources] }, bounds, 1, sourceBytes([sources]));
   return readAnswer(parsed, sources, stderr);
 }
 
@@ -170,6 +172,8 @@ export async function readSources(sources: ReadonlyMap<string, string>, bounds: 
 interface AskBounds {
   readonly timeoutMs?: number;
   readonly requestMs?: number;
+  /** The most address space the parser may be given (MiB); default `ZN_BUILD_CHECK_ADDRESS_MB`'s. */
+  readonly addressMb?: number;
   readonly parser?: string;
   /** A test seam: another program the parser starts in place of the TypeScript compiler. */
   readonly compiler?: string;
@@ -179,16 +183,27 @@ interface AskBounds {
 
 /**
  * Send `request` (`files` or `groups`) to a new parser process and return its answer as JSON, with the
- * stderr it printed. Bounded by the timeout and output cap of one folder times `folders`; when the compiler
- * stalls (the parser exits with COMPILER_STALLED) the batch is sent again to a new parser, up to CHECK_TRIES
- * times in all, each try with the whole time bound.
+ * stderr it printed. Bounded by the timeout and output cap of one folder times `folders`, and by the address
+ * space of the `bytes` of source it holds (`parserAddressSpace`); when the compiler stalls (the parser exits
+ * with COMPILER_STALLED) the batch is sent again to a new parser, up to CHECK_TRIES times in all, each try with
+ * the whole time bound.
  *
- * @throws {DefinitionError} ZN-M036 when the parser fails, answers too much or something not JSON, does
- * not answer in time, or its compiler stalls on every try.
+ * @throws {DefinitionError} ZN-M036 when the batch needs more address space than `ZN_BUILD_CHECK_ADDRESS_MB`
+ * (before any parser starts), when the parser fails, answers too much or something not JSON, does not answer
+ * in time, or its compiler stalls on every try.
  */
-async function ask(request: object, bounds: AskBounds, folders: number, where = ""): Promise<{ readonly parsed: unknown; readonly stderr: string }> {
+async function ask(request: object, bounds: AskBounds, folders: number, bytes: number, where = ""): Promise<{ readonly parsed: unknown; readonly stderr: string }> {
+  const space = parserAddressSpace(bytes);
+  const ceiling = (bounds.addressMb ?? CHECK_ADDRESS_MB.fallback) * 1024 * 1024;
+  if (space > ceiling) {
+    throw new DefinitionError(
+      `the check of today, always and never${where} needs an address space of ${String(Math.ceil(space / 1024 / 1024))} MiB for its ${String(bytes)} bytes of source, more than ZN_BUILD_CHECK_ADDRESS_MB (${String(ceiling / 1024 / 1024)} MiB)`,
+      "split the largest files of the module folder, or raise ZN_BUILD_CHECK_ADDRESS_MB",
+      CODES.evaluation,
+    );
+  }
   for (let tries = 1; ; tries += 1) {
-    const outcome = await askOnce(request, bounds, folders, where, tries);
+    const outcome = await askOnce(request, bounds, folders, space, where, tries);
     if ("parsed" in outcome || !outcome.stalled || tries >= CHECK_TRIES) {
       if ("parsed" in outcome) return outcome;
       throw outcome.error;
@@ -201,6 +216,7 @@ async function askOnce(
   request: object,
   bounds: AskBounds,
   folders: number,
+  space: number,
   where: string,
   tries: number,
 ): Promise<{ readonly parsed: unknown; readonly stderr: string } | { readonly error: DefinitionError; readonly stalled: boolean }> {
@@ -213,10 +229,9 @@ async function askOnce(
   // module code, so it writes the entries of the SDK and TypeScript files it loads (and flushes them
   // before it answers).
   const env = { GOMAXPROCS: String(COMPILER_THREADS), ...(bounds.compileCache === undefined ? {} : { NODE_COMPILE_CACHE: bounds.compileCache }) };
-  // The request, written whole once the parser runs: its size in bytes sets the parser's address space.
+  // The request, written whole once the parser runs (its address space, `space`, comes from its source bytes).
   const body = new TextEncoder().encode(JSON.stringify({ ...request, requestMs, ...(bounds.compiler === undefined ? {} : { compiler: bounds.compiler }) }));
   const argv = ["--disable-warning=ExperimentalWarning", bounds.parser ?? PARSER];
-  const space = parserAddressSpace(body.length);
   const child = spawn(prlimitPath(), prlimitArgs(space, argv), { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
   const stop = (): void => {
     // The whole group: the parser and the compiler it started.
@@ -336,7 +351,7 @@ export interface ModuleFiles extends CheckedFiles {
  * An unreadable file the definitions never load (a logic file, which the bundle reads and reports itself,
  * or a disabled one) fails nothing. `bounds` is for tests, as in {@link readSources}.
  */
-export async function checkModuleFiles(dir: string, bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly parser?: string } = {}): Promise<ModuleFiles> {
+export async function checkModuleFiles(dir: string, bounds: { readonly timeoutMs?: number; readonly requestMs?: number; readonly addressMb?: number; readonly parser?: string } = {}): Promise<ModuleFiles> {
   const [files] = await checkFolders([dir], bounds);
   if (files === undefined) throw parserFailed(`gave no result for ${dir}`, "");
   return files;
@@ -373,6 +388,8 @@ export interface FolderBounds {
   readonly timeoutMs?: number;
   /** One compiler request's deadline; default `SHADOW_REQUEST_MS` (zn-build: `ZN_BUILD_CHECK_REQUEST_MS`). */
   readonly requestMs?: number;
+  /** The most address space one parser may be given (MiB); default `ZN_BUILD_CHECK_ADDRESS_MB`'s. */
+  readonly addressMb?: number;
   readonly parser?: string;
   /** Default `SHADOW_BATCH_BYTES` (zn-build: `ZN_BUILD_CHECK_BATCH_BYTES`). */
   readonly batchBytes?: number;
@@ -399,12 +416,7 @@ export interface FolderSize {
  * gets an empty answer without a parser.
  */
 export async function readFolders(folders: readonly ReadonlyMap<string, string>[], bounds: FolderBounds = {}, shown: readonly string[] = folders.map((_, i) => `folder ${String(i + 1)}`)): Promise<Read[]> {
-  const encoder = new TextEncoder();
-  const sizes = folders.map((sources): FolderSize => {
-    let bytes = 0;
-    for (const text of sources.values()) bytes += encoder.encode(text).length;
-    return { files: sources.size, bytes };
-  });
+  const sizes = folders.map((sources): FolderSize => ({ files: sources.size, bytes: sourceBytes([sources]) }));
   const reads: Read[] = folders.map(() => ({ found: new Map(), hints: { hints: [], more: 0 } }));
   await readBatches(sizes, (i) => folders[i] ?? new Map(), bounds, shown, (i, read) => {
     reads[i] = read;
@@ -432,7 +444,7 @@ async function readBatches(
       for (const i of batch) done(i, { found: new Map(), hints: { hints: [], more: 0 } });
       continue;
     }
-    const { parsed, stderr } = await ask({ groups: sources.map((files) => [...files]) }, bounds, batch.length, where);
+    const { parsed, stderr } = await ask({ groups: sources.map((files) => [...files]) }, bounds, batch.length, sourceBytes(sources), where);
     const groups = typeof parsed === "object" && parsed !== null ? (parsed as { readonly groups?: unknown }).groups : undefined;
     if (!Array.isArray(groups) || groups.length !== batch.length) throw parserFailed("answered without one result per module folder", stderr, where);
     batch.forEach((index, at) => {
@@ -613,7 +625,15 @@ function decodeChunks(chunks: readonly Uint8Array[]): string {
 
 // ── The parser's limits ──
 
-/** The parser's address space for a request of `requestBytes` bytes: {@link PARSER_ADDRESS_SPACE_BYTES} and {@link PARSER_ADDRESS_SPACE_PER_BYTE} per byte. */
-export function parserAddressSpace(requestBytes: number): number {
-  return PARSER_ADDRESS_SPACE_BYTES + PARSER_ADDRESS_SPACE_PER_BYTE * requestBytes;
+/** The parser's address space for `bytes` of source ({@link sourceBytes}): {@link PARSER_ADDRESS_SPACE_BYTES} and {@link PARSER_ADDRESS_SPACE_PER_BYTE} per byte. */
+export function parserAddressSpace(bytes: number): number {
+  return PARSER_ADDRESS_SPACE_BYTES + PARSER_ADDRESS_SPACE_PER_BYTE * bytes;
+}
+
+/** The UTF-8 bytes of the text of every file of `folders` (file name to text): what sets the parser's address space. */
+export function sourceBytes(folders: readonly ReadonlyMap<string, string>[]): number {
+  const encoder = new TextEncoder();
+  let bytes = 0;
+  for (const files of folders) for (const text of files.values()) bytes += encoder.encode(text).length;
+  return bytes;
 }

@@ -6215,18 +6215,25 @@ measured unless marked as a guess.
       the last stage; each setting at its bounds and one past them.
       The parser starts under `prlimit` like the sandbox children (`prlimit.ts` `prlimitArgs`): a core limit of
       0, soft and hard, and an address space of `PARSER_ADDRESS_SPACE_BYTES` (2 GiB, the sandbox's) plus
-      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of its request (`parserAddressSpace`); a parser that runs out
+      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of the source it reads (`parserAddressSpace`); a parser that runs out
       of memory under it fails as `ZN-M036` naming its address space, and is not tried again. Measured with the
       pinned Node and TypeScript: on `modules/base` (340 KB) the parser peaks at 111 MB resident and its
       compiler at 21 MB, but the compiler reserves about 1.2 GiB of address space from the start, so the pair
       stops at 1 GiB and passes at 1.25 GiB; 2 GiB leaves 60 % over that. A batch at the 32 MB bound (54 files)
       peaks at 1.5 GB resident in the parser and 1.9 to 2.5 GB in the compiler (3.2 to 3.7 GiB of address
       space); V8 sizes its heap from the address space (about a quarter, by these runs), so a fixed limit stops it (at 4 and at 6 GiB)
-      and 8 GiB passes; at 256 per byte it gets 10.5 GiB. So the limit grows with the batch, as the batch's time
-      and output bounds do, and never refuses a batch those bounds let through; it is a constant, not a setting,
-      like the sandbox's own address space. Tests: the parser reads its own limits (the core limit 0 and the
-      address space for two requests a megabyte apart, counted in bytes), and every spawn of `shadow.ts` is
-      `prlimit` with `prlimitArgs` (mutation-checked).
+      and 8 GiB passes; at 256 per byte it gets 10 GiB. So the limit grows with the batch, as the batch's time
+      and output bounds do. It counts the UTF-8 bytes of the files' text, not the bytes of the JSON request,
+      whose escapes count some characters up to six times. Its growth has a top, the operator setting
+      `ZN_BUILD_CHECK_ADDRESS_MB` (rule 18: a limit is a setting): a folder over the batch bound goes alone, so
+      with a raised `ZN_BUILD_COPY_BYTES` the space would otherwise grow without end. A batch that needs more is
+      refused as `ZN-M036` before its parser starts, the fix naming the setting. Its default, 10240 MiB, is what
+      a batch of 32 MB of source needs (the default copy limit of one folder and the default batch bound), so the
+      defaults never refuse what they let through; 2048 (no source at all) to 264192 (a folder at the copy
+      limit's most, 1 GiB). Tests: the parser reads its own limits (the core limit 0 and the address space for
+      requests a megabyte of two-byte characters apart, and for source the JSON escapes six times, counted in
+      source bytes); a batch at the ceiling runs and one byte over is refused without a parser; the defaults
+      agree; and every spawn of `shadow.ts` is `prlimit` with `prlimitArgs` (mutation-checked).
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through

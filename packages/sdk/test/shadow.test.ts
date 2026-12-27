@@ -13,8 +13,9 @@ import { test } from "node:test";
 import * as url from "node:url";
 
 import { DefinitionError } from "../src/errors.ts";
-import { batchesOf, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, PARSER_ADDRESS_SPACE_BYTES, PARSER_ADDRESS_SPACE_PER_BYTE, parserAddressSpace, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
-import { REPO, withScratch, writeModule } from "./helpers.ts";
+import { CHECK_ADDRESS_MB, CHECK_BATCH_BYTES, COPY_BYTES, wholeSetting } from "../src/settings.ts";
+import { batchesOf, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, PARSER_ADDRESS_SPACE_BYTES, PARSER_ADDRESS_SPACE_PER_BYTE, parserAddressSpace, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_STDERR_BYTES, sourceBytes } from "../src/shadow.ts";
+import { build, MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
 
@@ -619,15 +620,18 @@ test("a parser gone before it reads its request fails as that batch, never as a 
 
 // ── The parser's limits ──
 
-test("the parser runs with an address space for its request and a core limit of 0, and every spawn of shadow.ts is prlimit with prlimitArgs", async () => {
+test("the parser runs with an address space for its source and a core limit of 0, and every spawn of shadow.ts is prlimit with prlimitArgs", async () => {
   assert.equal(PARSER_ADDRESS_SPACE_BYTES, 2 * 1024 * 1024 * 1024);
   assert.equal(parserAddressSpace(0), PARSER_ADDRESS_SPACE_BYTES);
   assert.equal(parserAddressSpace(1000), PARSER_ADDRESS_SPACE_BYTES + 1000 * PARSER_ADDRESS_SPACE_PER_BYTE);
-  // The limits as the parser itself reads them, for a request of a few bytes and one of a megabyte more, in
-  // two-byte characters, so the request is counted in bytes, never in characters.
+  // The limits as the parser itself reads them, for a source of a few bytes, one of a megabyte more in two-byte
+  // characters (counted in bytes, never in characters), and one of 64 KiB more that the request's JSON escapes
+  // six times (counted as the source's bytes, never the request's).
   const limits = new URL("./fixtures/shadow/limits.ts", import.meta.url).pathname;
   const asked: number[] = [];
-  for (const sources of [new Map([["a.ts", "export {};\n"]]), new Map([["a.ts", `export {};\n${"\u00e9".repeat(512 * 1024)}`]])]) {
+  const escaped = `export {};\n${"\u0001".repeat(64 * 1024)}`;
+  assert.equal(JSON.stringify(escaped).length > 6 * 64 * 1024, true, "the JSON escapes every added character");
+  for (const sources of [new Map([["a.ts", "export {};\n"]]), new Map([["a.ts", `export {};\n${"\u00e9".repeat(512 * 1024)}`]]), new Map([["a.ts", escaped]])]) {
     const error = await findShadowedBuilders(sources, { timeoutMs: FAR_MS, parser: limits }).then(
       () => "the parser did not fail",
       (e: unknown) => String(e),
@@ -639,8 +643,10 @@ test("the parser runs with an address space for its request and a core limit of 
     assert.ok(bytes > PARSER_ADDRESS_SPACE_BYTES && (bytes - PARSER_ADDRESS_SPACE_BYTES) % PARSER_ADDRESS_SPACE_PER_BYTE === 0, error);
     asked.push((bytes - PARSER_ADDRESS_SPACE_BYTES) / PARSER_ADDRESS_SPACE_PER_BYTE);
   }
-  // The second request is the first with a megabyte more of source.
-  assert.equal((asked[1] ?? 0) - (asked[0] ?? 0), 1024 * 1024, `request bytes ${asked.join(", ")}`);
+  // The second request is the first with a megabyte more of source, the third with 64 KiB more.
+  assert.equal(asked[0], "export {};\n".length, `source bytes ${asked.join(", ")}`);
+  assert.equal((asked[1] ?? 0) - (asked[0] ?? 0), 1024 * 1024, `source bytes ${asked.join(", ")}`);
+  assert.equal((asked[2] ?? 0) - (asked[0] ?? 0), 64 * 1024, `source bytes ${asked.join(", ")}`);
   // The one spawn of shadow.ts starts prlimit with prlimitArgs as its whole argument list. Every other use of
   // `spawn` (a call, a copy of it under another name) or of another child process function fails here.
   const source = readFileSync(join(REPO, "packages/sdk/src/shadow.ts"), "utf8");
@@ -677,5 +683,66 @@ test("a parser that runs out of memory under its address space fails once, coded
     assert.match(error.message, /Array buffer allocation failed/);
     // A parser that failed is never tried again: only a stalled compiler is (CHECK_TRIES).
     assert.equal(readFileSync(log, "utf8"), "started\n");
+  });
+});
+
+// ── The parser's address space ceiling (ZN_BUILD_CHECK_ADDRESS_MB) ──
+
+test("the address space ceiling's defaults admit what the default bounds let through, and its range is the parser's own", () => {
+  const MIB = 1024 * 1024;
+  // The default is what a batch at the default batch bound, and a folder at the default copy limit, needs.
+  assert.equal(CHECK_ADDRESS_MB.fallback * MIB, parserAddressSpace(CHECK_BATCH_BYTES.fallback));
+  assert.equal(CHECK_ADDRESS_MB.fallback * MIB, parserAddressSpace(COPY_BYTES.fallback));
+  // The least is a parser with no source; the most, a folder at the copy limit's most (it goes alone in its batch).
+  assert.equal(CHECK_ADDRESS_MB.min * MIB, parserAddressSpace(0));
+  assert.equal(CHECK_ADDRESS_MB.max * MIB, parserAddressSpace(COPY_BYTES.max));
+  // The setting at its bounds and one past them.
+  assert.equal(wholeSetting(CHECK_ADDRESS_MB, undefined, {}), 10_240);
+  assert.equal(wholeSetting(CHECK_ADDRESS_MB, undefined, { ZN_BUILD_CHECK_ADDRESS_MB: "2048" }), 2048);
+  assert.equal(wholeSetting(CHECK_ADDRESS_MB, undefined, { ZN_BUILD_CHECK_ADDRESS_MB: "264192" }), 264_192);
+  for (const out of ["2047", "264193"]) {
+    assert.throws(() => wholeSetting(CHECK_ADDRESS_MB, undefined, { ZN_BUILD_CHECK_ADDRESS_MB: out }), new RegExp(`ZN-M122: ZN_BUILD_CHECK_ADDRESS_MB is "${out}"`));
+  }
+  // Source bytes are the UTF-8 bytes of the texts of every folder, never of the names.
+  assert.equal(sourceBytes([new Map([["a-long-file-name.ts", "ab\u00e9"]]), new Map([["b.ts", "\u{1f600}"]])]), 4 + 4);
+});
+
+test("a batch at the address space ceiling runs under exactly it, and one byte of source over is refused before any parser starts (ZN-M036)", async () => {
+  const limits = new URL("./fixtures/shadow/limits.ts", import.meta.url).pathname;
+  // 2048 MiB and 256 bytes per byte of source: 4096 bytes need exactly 2049 MiB.
+  const ceiling = 2049;
+  const at = (bytes: number): Map<string, string> => new Map([["a.ts", `//${"x".repeat(bytes - 2)}`]]);
+  const ran = await findShadowedBuilders(at(4096), { timeoutMs: FAR_MS, parser: limits, addressMb: ceiling }).then(
+    () => "the parser did not fail",
+    (e: unknown) => String(e),
+  );
+  const space = /^Max address space\s+(\d+)\s+(\d+)\s+bytes\s*$/m.exec(ran);
+  assert.equal(Number(space?.[1]), ceiling * 1024 * 1024, ran);
+  // One byte more: refused with the setting named, and the parser (which prints its limits) never ran.
+  const over = await findShadowedBuilders(at(4097), { timeoutMs: FAR_MS, parser: limits, addressMb: ceiling }).then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  assert.ok(over instanceof DefinitionError, String(over));
+  assert.equal(over.code, "ZN-M036");
+  assert.equal(over.reason, "the check of today, always and never needs an address space of 2050 MiB for its 4097 bytes of source, more than ZN_BUILD_CHECK_ADDRESS_MB (2049 MiB)");
+  assert.equal(over.fix, "split the largest files of the module folder, or raise ZN_BUILD_CHECK_ADDRESS_MB");
+  // A batch of many folders counts the source of all of them, and names them.
+  const two = (bytes: number): Map<string, string>[] => [at(2048), at(bytes)];
+  const batched = await readFolders(two(2048), { timeoutMs: FAR_MS, parser: limits, addressMb: ceiling }).then(
+    () => "the parser did not fail",
+    (e: unknown) => String(e),
+  );
+  assert.equal(Number(/^Max address space\s+(\d+)/m.exec(batched)?.[1]), ceiling * 1024 * 1024, batched);
+  await assert.rejects(
+    () => readFolders(two(2049), { timeoutMs: FAR_MS, parser: limits, addressMb: ceiling }),
+    (e: unknown) => e instanceof DefinitionError && e.code === "ZN-M036" && e.reason === "the check of today, always and never of folder 1, folder 2 needs an address space of 2050 MiB for its 4097 bytes of source, more than ZN_BUILD_CHECK_ADDRESS_MB (2049 MiB)",
+  );
+});
+
+test("a build passes its address space ceiling to the parser: a module folder over it fails as ZN-M036 naming the setting", async () => {
+  await withScratch(async (dir) => {
+    const root = writeModule(join(dir, "m"), { "module.ts": MODULE_TS("crm") });
+    await assert.rejects(() => build({ dir: root, checkAddressMb: 2048 }), /ZN-M036: the check of today, always and never needs an address space of \d+ MiB for its \d+ bytes of source, more than ZN_BUILD_CHECK_ADDRESS_MB \(2048 MiB\)/);
   });
 });
