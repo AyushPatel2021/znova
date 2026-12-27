@@ -5,6 +5,8 @@
 //! logic bundle the manifests name is there, and that `spec/vectors/encoding.json` matches
 //! `zn_engine::encoding`.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -612,6 +614,8 @@ fn the_view_vectors_entries_are_in_the_contract_s_form() {
             .flatten()
             .flat_map(|m| m["files"].as_array().into_iter().flatten());
         for file in files {
+            let mut file = file.clone();
+            common::expand_fill(&mut file).unwrap_or_else(|e| panic!("{name}: fill: {e}"));
             let entry = &file["entry"];
             let back = if entry.get("ops").is_some() {
                 serde_json::from_value::<ViewPatch>(entry.clone())
