@@ -46,3 +46,7 @@ meter = []
 [[bench]]
 name = "declare"
 harness = false
+
+[[bench]]
+name = "currency_cut"
+harness = false
