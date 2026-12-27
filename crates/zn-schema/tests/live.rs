@@ -403,21 +403,12 @@ async fn check_isolation(t: &TestDb, owner: &Admin) -> Result {
         )?)
         .await?,
     )?;
-    let unit = returned_id(
-        tx.insert(&insert(
-            "demo_unit",
-            &["code"],
-            vec![Value::Text("kg".into())],
-        )?)
-        .await?,
-    )?;
+    let kg = vec![Value::Text("kg".into())];
+    let unit = returned_id(tx.insert(&insert("demo_unit", &["code"], kg)?).await?)?;
+    let row = vec![Value::Int(group), Value::Int(unit)];
     let item = returned_id(
-        tx.insert(&insert(
-            "demo_item",
-            &["group", "unit"],
-            vec![Value::Int(group), Value::Int(unit)],
-        )?)
-        .await?,
+        tx.insert(&insert("demo_item", &["group", "unit"], row)?)
+            .await?,
     )?;
     tx.insert(&insert(
         "demo_tag",
@@ -454,8 +445,7 @@ async fn check_isolation(t: &TestDb, owner: &Admin) -> Result {
         .ok_or("writing another tenant's row must fail")?;
     assert!(err.to_string().contains("row-level security"), "{err}");
 
-    // As the owner (no RLS): a tenant-2 item pointing at tenant 1's group cannot be stored (its
-    // unit is tenant 2's own, so only the group's key refuses it).
+    // As the owner (no RLS): a tenant-2 item (own unit) pointing at tenant 1's group cannot be stored.
     let err = owner
         .script(&format!(
             "WITH u AS (INSERT INTO demo_unit (tenant_id, code) VALUES (2, 'kg') RETURNING id) \

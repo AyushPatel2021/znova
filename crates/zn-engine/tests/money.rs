@@ -116,8 +116,19 @@ fn formula_at(model: usize, name: &str) -> String {
 const RECORD: usize = 0;
 const LINE: usize = 3;
 
+/// An operator node `op` over `args`, with `scale` when given (the values moved in, not copied).
+fn op(op: &str, args: Vec<Json>, scale: Option<Json>) -> Json {
+    let mut node = serde_json::Map::new();
+    node.insert("op".to_owned(), Json::from(op));
+    node.insert("args".to_owned(), Json::Array(args));
+    if let Some(scale) = scale {
+        node.insert("scale".to_owned(), scale);
+    }
+    Json::Object(node)
+}
+
 fn cut(arg: Json, scale: Json) -> Json {
-    json!({"op": "round", "args": [arg], "scale": scale})
+    op("round", vec![arg], Some(scale))
 }
 
 fn sum(path: &str, of: &str) -> Json {
@@ -125,7 +136,7 @@ fn sum(path: &str, of: &str) -> Json {
 }
 
 fn add(a: Json, b: Json) -> Json {
-    json!({"op": "add", "args": [a, b]})
+    op("add", vec![a, b], None)
 }
 
 // ── ZN-E470 and ZN-E471: the currency cut and a money target's scale ──
@@ -395,7 +406,7 @@ fn the_capability_names_fields_that_fit_their_keys() {
                 s,
                 "/models/0/capabilities/currency/symbol",
                 json!("decimals"),
-            )
+            );
         },
         "symbol",
     );
@@ -585,7 +596,7 @@ fn the_principal_language_is_refused_at_its_key() {
                 p,
                 "/principal/language/path",
                 json!("language.parent.parent.code"),
-            )
+            );
         },
         "path",
     );

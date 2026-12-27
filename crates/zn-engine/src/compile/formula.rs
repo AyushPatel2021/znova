@@ -181,13 +181,14 @@ impl<'a> Compiler<'a> {
         let mode = sql_mode(o.mode.unwrap_or_default());
         let scale = match o.scale {
             None => None,
-            Some(FormulaScale::Digits(s)) => match u8::try_from(s) {
-                Ok(s) => Some(s),
-                Err(_) => {
+            Some(FormulaScale::Digits(s)) => {
+                if let Ok(s) = u8::try_from(s) {
+                    Some(s)
+                } else {
                     self.internal(&format!("{at}/scale"), "the scale is above 255".to_owned());
                     return None;
                 }
-            },
+            }
             // The decimals operand of a currency cut comes with its SQL rendering
             // (docs/decisions.md 7.20 part 5); until then a module cannot build one (the SDK refuses it).
             Some(FormulaScale::Currency) => {

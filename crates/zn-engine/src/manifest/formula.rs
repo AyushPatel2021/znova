@@ -426,22 +426,19 @@ mod tests {
         use serde_json::json;
         let mut input = |path: &str| match path {
             "a" => ResultScale::Known(2),
-            "amount" => ResultScale::Currency,
             "n" => ResultScale::Known(0),
             "lines.amount" => ResultScale::Known(3),
             "big" => ResultScale::Known(200),
-            "lines.cut" => ResultScale::Currency,
             _ => ResultScale::Unknown,
         };
         let mut scale = |v: serde_json::Value| -> Result<ResultScale, serde_json::Error> {
             Ok(parse(v)?.scale(&mut input))
         };
-        let (a, n, fee, big, amt) = (
+        let (a, n, fee, big) = (
             || json!({ "field": "a" }),
             || json!({ "field": "n" }),
             || json!({ "field": "fee" }),
             || json!({ "field": "big" }),
-            || json!({ "field": "amount" }),
         );
         let digits55 = || format!("0.{}", "1".repeat(55));
         let digits56 = || format!("0.{}", "1".repeat(56));
@@ -510,7 +507,34 @@ mod tests {
                 json!({ "op": "add", "args": [n(), { "op": "sum", "path": "lines", "of": { "field": "nope" } }] }),
                 ResultScale::Unknown,
             ),
-            // The currency (docs/decisions.md 7.20 part 5).
+        ];
+        for (formula, want) in cases {
+            assert_eq!(scale(formula.clone())?, want, "{formula}");
+        }
+        Ok(())
+    }
+
+    /// The currency's decimals as a result scale (docs/decisions.md 7.20 part 5): `amount` is money in
+    /// the target's currency, `fee` money of another.
+    #[test]
+    fn result_scale_with_the_currency() -> Result<(), serde_json::Error> {
+        use serde_json::json;
+        let mut input = |path: &str| match path {
+            "a" => ResultScale::Known(2),
+            "n" => ResultScale::Known(0),
+            "amount" | "lines.cut" => ResultScale::Currency,
+            _ => ResultScale::Unknown,
+        };
+        let mut scale = |v: serde_json::Value| -> Result<ResultScale, serde_json::Error> {
+            Ok(parse(v)?.scale(&mut input))
+        };
+        let (a, n, fee, amt) = (
+            || json!({ "field": "a" }),
+            || json!({ "field": "n" }),
+            || json!({ "field": "fee" }),
+            || json!({ "field": "amount" }),
+        );
+        let cases = [
             (json!({ "field": "amount" }), ResultScale::Currency),
             (
                 json!({ "op": "round", "args": [fee()], "scale": "currency" }),
