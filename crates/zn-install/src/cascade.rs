@@ -33,7 +33,7 @@ use zn_sql::cascade::{BEFORE_NO_RETURN, JOB_TABLE, PHASE};
 use zn_sql::control::Migrator;
 use zn_sql::control::migrator::Poll;
 use zn_sql::ddl::{DdlOp, ForeignKey, OnDelete};
-use zn_sql::query::{Col, Cond, Select, TableRef, TenantId, Value};
+use zn_sql::query::{Col, Cond, Dir, OrderBy, Select, TableRef, TenantId, Value};
 
 use crate::error::InstallError;
 use crate::pages::{number, quoted};
@@ -43,6 +43,9 @@ use crate::release::State;
 const REFUSED_BY: &str = "ZN-M096";
 /// The state a held tenant's job is refused in before its data step.
 const CHECKING: &str = "checking";
+/// The state of a job waiting for an outside referrer to go: no wait of the install brings that,
+/// so a contract finding only such jobs refuses at once (#793).
+const BLOCKED: &str = "blocked";
 /// How long a wait goes before its first log line, then between two.
 const LOG_FIRST: Duration = Duration::from_secs(5);
 const LOG_EVERY: Duration = Duration::from_secs(60);
@@ -298,6 +301,7 @@ impl<'a> EdgeHold<'a> {
             stuck: stuck.iter().map(|t| t.0).collect(),
             steps: self.steps.names.clone(),
             in_part,
+            waited_ms: 0,
         }
     }
 
@@ -679,20 +683,7 @@ pub(crate) async fn passed_over(
     tables: &[String],
     run: &[TenantId],
 ) -> Result<Vec<TenantId>, InstallError> {
-    let among: HashSet<TenantId> = run.iter().copied().collect();
-    let listed = db
-        .cascade_pages(tables, MAX_CASCADE_LIMIT, |t| among.contains(&t))
-        .await
-        .map_err(InstallError::db(
-            "listing the tenants with live delete jobs before a contract (zn_cascade_tenants)",
-        ))?;
-    let mut found = Vec::new();
-    for tenant in listed {
-        if has_job(db, tenant, &PHASE).await? {
-            found.push(tenant);
-        }
-    }
-    Ok(found)
+    jobs_found(db, tables, run).await.map(|found| found.tenants)
 }
 
 // ── the contract lock: no job enters checking while a contract runs | review of #768 ──
@@ -711,13 +702,21 @@ pub(crate) struct ContractCheck<'a> {
 }
 
 /// Right before the contract of `release`: [`zn_sql::cascade::CONTRACT_LOCK`] taken exclusive on
-/// `m` (tried, polled like the drain up to the check's wait, the time on `waits`), so no delete job
-/// moves into `checking` until [`unlock_contract`], then the check of the run's tenants read again
-/// under it. `Ok`: held, the contract may run. A refusal leaves the lock free.
+/// `m` (tried, polled like the drain up to the check's wait), so no delete job moves into
+/// `checking` until [`unlock_contract`], then the check of the run's tenants read again under it.
+/// For the pending release's contract a new target runs first ([`ContractCheck::new_target`]),
+/// tenants found are waited for (#793): the lock freed, then taken, listed and freed again, polled
+/// like the drain, until none is found or the same wait runs out, so one tenant's delete job that
+/// ends within it no longer refuses the deploy. It waits only while a job found is checking or
+/// deleting: when every one is `blocked` (waiting for an outside referrer to go) it refuses at once.
+/// A contract asked for refuses at once (running without `--contract` is its way out). One wait point: the time spent, from the first try, goes
+/// on `waits` (the run's schema half's) on every path, and a refusal reports them all (#793).
+/// `Ok`: held, the contract may run. A refusal leaves the lock free.
 ///
 /// # Errors
 /// `ZN-M091` naming the release: past the wait while a move into `checking` holds the lock shared
-/// (no tenant named), or naming the tenants with such a job under it; `ZN-M080`.
+/// (the tenants of the last check named, none before one), or naming the tenants with such a job
+/// under it; `ZN-M080`.
 pub(crate) async fn lock_contract(
     m: &Migrator,
     check: &ContractCheck<'_>,
@@ -725,30 +724,61 @@ pub(crate) async fn lock_contract(
     waits: &mut CascadeWaits,
 ) -> Result<(), InstallError> {
     let began = Instant::now();
-    let taken = take_contract(m, began + check.wait).await;
+    let held = hold_contract(m, check, release, began + check.wait).await;
     waits.wait(began.elapsed());
-    if !taken? {
-        return Err(InstallError::ContractJobs {
-            release: Some(release),
-            tenants: vec![],
-            new_target: check.new_target,
-        });
-    }
-    let found = passed_over(check.db, &check.tables, check.run).await;
-    match found {
-        Ok(found) if found.is_empty() => Ok(()),
-        Ok(found) => {
-            unlock_contract(m).await?;
-            Err(InstallError::ContractJobs {
-                release: Some(release),
-                tenants: found.iter().map(|t| t.0).collect(),
-                new_target: check.new_target,
-            })
+    held.map_err(|e| e.with_waits(*waits))
+}
+
+/// [`lock_contract`]'s body, timed by it.
+async fn hold_contract(
+    m: &Migrator,
+    check: &ContractCheck<'_>,
+    release: i64,
+    deadline: Instant,
+) -> Result<(), InstallError> {
+    let refused = |found: &[TenantId]| InstallError::ContractJobs {
+        release: Some(release),
+        tenants: found.iter().map(|t| t.0).collect(),
+        new_target: check.new_target,
+        waited_ms: 0,
+    };
+    let (start, mut logged) = (Instant::now(), None::<Instant>);
+    let mut poll = Poll::default();
+    let mut found = Vec::new();
+    loop {
+        if !take_contract(m, deadline).await? {
+            return Err(refused(&found));
         }
-        Err(e) => {
-            unlock_contract_quietly(m).await;
-            Err(e)
+        let moving;
+        (found, moving) = match jobs_found(check.db, &check.tables, check.run).await {
+            Ok(Found { tenants, moving }) => (tenants, moving),
+            Err(e) => {
+                unlock_contract_quietly(m).await;
+                return Err(e);
+            }
+        };
+        if found.is_empty() {
+            return Ok(());
         }
+        unlock_contract(m).await?;
+        let now = Instant::now();
+        // A blocked job waits for an outside referrer to go, which no wait here brings: with no
+        // job found checking or deleting, the run is refused at once (#793).
+        if !check.new_target || !moving || now >= deadline {
+            return Err(refused(&found));
+        }
+        let due = logged.map_or(start + LOG_FIRST, |at| at + LOG_EVERY);
+        if now >= due {
+            logged = Some(now);
+            tracing::warn!(
+                release,
+                tenants = found.len(),
+                first = found.first().map_or(0, |t| t.0),
+                waited_ms = now.duration_since(start).as_millis(),
+                "waiting for delete jobs before the contract a new target runs first"
+            );
+        }
+        tokio::time::sleep(poll.pause(deadline - now)).await;
     }
 }
 
@@ -790,6 +820,87 @@ pub(crate) async fn unlock_contract(m: &Migrator) -> Result<(), InstallError> {
 pub(crate) async fn unlock_contract_quietly(m: &Migrator) {
     if let Err(error) = unlock_contract(m).await {
         tracing::warn!(%error, "the contract lock was not released cleanly");
+    }
+}
+
+// ── a contract waits only while a job it finds can end | review of #796 ──
+
+/// What [`jobs_found`] found: the tenants [`passed_over`] names, and whether any of them has a job
+/// checking or deleting (one that ends without anyone's help), not only `blocked` ones.
+struct Found {
+    tenants: Vec<TenantId>,
+    moving: bool,
+}
+
+/// [`passed_over`]'s listing and reads, each tenant's read telling a job checking or deleting from
+/// one blocked ([`phase_state`]); the same statements, one read per tenant listed.
+///
+/// # Errors
+/// `ZN-M080`.
+async fn jobs_found(db: &Db, tables: &[String], run: &[TenantId]) -> Result<Found, InstallError> {
+    let among: HashSet<TenantId> = run.iter().copied().collect();
+    let listed = db
+        .cascade_pages(tables, MAX_CASCADE_LIMIT, |t| among.contains(&t))
+        .await
+        .map_err(InstallError::db(
+            "listing the tenants with live delete jobs before a contract (zn_cascade_tenants)",
+        ))?;
+    let mut found = Found {
+        tenants: Vec::new(),
+        moving: false,
+    };
+    for tenant in listed {
+        if let Some(moving) = phase_state(db, tenant).await? {
+            found.tenants.push(tenant);
+            found.moving |= moving;
+        }
+    }
+    Ok(found)
+}
+
+/// Whether `tenant` has a job in [`PHASE`], and if so whether one of them is checking or deleting
+/// (`Some(true)`) or every one is blocked (`Some(false)`): one statement that sets the tenant
+/// itself, its jobs' states in descending order, so `deleting` and `checking` come before
+/// [`BLOCKED`] (lowercase ASCII words, so in every collation), one row at most.
+async fn phase_state(db: &Db, tenant: TenantId) -> Result<Option<bool>, InstallError> {
+    let ident = |name: &str| {
+        zn_sql::Ident::new(name).map_err(|e| InstallError::Record(format!("{name}: {e}")))
+    };
+    let alias = ident("c")?;
+    let state = Col {
+        alias: alias.clone(),
+        column: ident("state")?,
+    };
+    let select = Select {
+        tenant,
+        from: TableRef {
+            table: ident(JOB_TABLE)?,
+            alias,
+        },
+        columns: vec![state.clone()],
+        filter: Cond::In {
+            col: state.clone(),
+            values: PHASE.iter().map(|s| Value::Text((*s).to_owned())).collect(),
+            negated: false,
+        },
+        order: vec![OrderBy {
+            col: state,
+            dir: Dir::Desc,
+            nulls_first: false,
+        }],
+        limit: Some(1),
+        offset: None,
+    };
+    let rows = db
+        .select(&select)
+        .await
+        .map_err(InstallError::db("reading the tenant's delete jobs"))?;
+    match rows.first().map(|row| row.first()) {
+        None => Ok(None),
+        Some(Some(Some(Value::Text(first)))) => Ok(Some(first != BLOCKED)),
+        Some(_) => Err(InstallError::Record(
+            "a delete job's state is not text".to_owned(),
+        )),
     }
 }
 
