@@ -10459,8 +10459,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     the view, a stale view is not ready until a success; 10,000 suspended in two statements and
     10,001 in two; the background loop; the index migration once; a start that cannot read is
     refused, `ZN-H512`), `crates/zn-server/tests/role_runs.rs` and `jobs.rs` (a suspended tenant runs
-    its sweep but no module schedule, one statement per poll; a stale view runs framework work only
-    for every tenant),
+    its sweep but no module schedule, its module jobs parked (#753), one statement per poll; a stale
+    view runs framework work only for every tenant),
     `crates/zn-sql/tests/control.rs` (keyset pages, the active tenant left out, the limits, the
     application role refused).
 - **Three connections, three roles:** the owner (`ZN_ADMIN_DATABASE_URL`) only runs framework
