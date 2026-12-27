@@ -607,6 +607,7 @@ fn the_operator_listener_is_guarded_and_sends_nothing() -> Result {
         write_runs_scraped(&text);
         settle_scraped(&text);
         walks_scraped(&text);
+        deadlocks_scraped(&text);
         audit_writes_scraped(&text);
         // Module logic: its series exactly when a module has logic.
         assert_eq!(
@@ -1238,4 +1239,15 @@ fn a_deletes_walk_moves_its_route_series_and_its_line_never_by_tenant() -> Resul
         assert!(observe::registry().series() < zn_obs::MAX_SERIES);
         Ok(())
     })?
+}
+
+// ── transactions lost to a deadlock | #762 ──
+
+/// Transactions Postgres rolled back to end a deadlock: the series on every lane of the request
+/// pool, at 0 with none lost.
+fn deadlocks_scraped(text: &str) {
+    for lane in ["point", "range", "write"] {
+        let series = format!("zn_db_deadlocks_total{{pool=\"requests\",lane=\"{lane}\"}} 0");
+        assert!(text.contains(&series), "{series}: {text}");
+    }
 }

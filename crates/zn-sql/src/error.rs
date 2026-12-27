@@ -289,8 +289,9 @@ impl DbError {
     }
 
     /// How soon a retry may get past this error, for every channel's answer (`Retry-After`): every
-    /// connection busy, a lock wait and a delete's walk that did not settle 1 s, a statement past
-    /// its bound 2 s; `None` for anything a quick retry does not fix.
+    /// connection busy, a lock wait, a transaction lost to another (a deadlock `40P01` or a
+    /// serialization failure `40001`, #762) and a delete's walk that did not settle 1 s, a statement
+    /// past its bound 2 s; `None` for anything a quick retry does not fix.
     #[must_use]
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
@@ -300,7 +301,9 @@ impl DbError {
             | Self::Unsettled { .. }
             | Self::AggregateBusy { .. } => Some(Duration::from_secs(1)),
             _ => match self.sqlstate() {
-                Some(LOCK_NOT_AVAILABLE) => Some(Duration::from_secs(1)),
+                Some(LOCK_NOT_AVAILABLE | DEADLOCK_DETECTED | SERIALIZATION_FAILURE) => {
+                    Some(Duration::from_secs(1))
+                }
                 Some(QUERY_CANCELED) => Some(Duration::from_secs(2)),
                 _ => None,
             },
@@ -310,6 +313,10 @@ impl DbError {
 
 /// `lock_not_available`: a lock wait ran past `lock_timeout`.
 const LOCK_NOT_AVAILABLE: &str = "55P03";
+/// `deadlock_detected`: the transaction was chosen to end a deadlock and rolled back (#762).
+pub(crate) const DEADLOCK_DETECTED: &str = "40P01";
+/// `serialization_failure`: the transaction lost a serialization conflict and rolled back (#762).
+const SERIALIZATION_FAILURE: &str = "40001";
 /// `query_canceled`: a statement ran past `statement_timeout`.
 const QUERY_CANCELED: &str = "57014";
 
@@ -754,6 +761,9 @@ mod tests {
         };
         assert_eq!(secs(&failed("57014")), Some(2));
         assert_eq!(secs(&failed("55P03")), Some(1));
+        // A transaction lost to another is retried like a lock wait (#762).
+        assert_eq!(secs(&failed("40P01")), Some(1));
+        assert_eq!(secs(&failed("40001")), Some(1));
         assert_eq!(all.last().and_then(secs), Some(1));
         assert_eq!(
             secs(&DbError::Busy {

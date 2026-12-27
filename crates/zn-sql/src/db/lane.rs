@@ -29,7 +29,7 @@ use tokio_postgres::Client;
 
 use super::generic::Slots;
 use super::{Owned, lock};
-use crate::error::DbError;
+use crate::error::{DEADLOCK_DETECTED, DbError};
 use crate::query::TenantId;
 
 /// A lane of connections, as errors, logs and metrics name it.
@@ -87,6 +87,8 @@ pub struct LaneStat {
     pub statement_timeouts: u64,
     /// Lock waits ended by `lock_timeout` (`55P03`).
     pub lock_timeouts: u64,
+    /// Transactions Postgres rolled back to end a deadlock (`40P01`, #762).
+    pub deadlocks: u64,
     /// Connections opened after the pool started (a lost or closed one replaced).
     pub reopens: u64,
     /// Scanners dropped in the middle of an answer (a page the answer budget cut, or a read
@@ -116,6 +118,7 @@ pub(crate) struct Counters {
     busy: AtomicU64,
     statement_timeouts: AtomicU64,
     lock_timeouts: AtomicU64,
+    deadlocks: AtomicU64,
     reopens: AtomicU64,
     in_flight: AtomicUsize,
     cut_drops: AtomicU64,
@@ -135,6 +138,7 @@ impl Counters {
             busy: get(&self.busy),
             statement_timeouts: get(&self.statement_timeouts),
             lock_timeouts: get(&self.lock_timeouts),
+            deadlocks: get(&self.deadlocks),
             reopens: get(&self.reopens),
             cut_drops: get(&self.cut_drops),
             walk_redos: get(&self.walk_redos),
@@ -178,20 +182,33 @@ impl Counters {
         Flying(self)
     }
 
-    /// Counts a timeout of `lane` and logs it with the lane and the SQLSTATE (never the tenant or
-    /// the statement, rule 19); passes the result on.
+    /// Counts a timeout or a lost deadlock of `lane` and logs it with the lane and the SQLSTATE
+    /// (never the tenant, the statement or Postgres's detail, which names relations, rule 19);
+    /// passes the result on.
     pub(crate) fn seen<T>(&self, lane: Lane, r: Result<T, DbError>) -> Result<T, DbError> {
-        // A read waits only behind a schema change (it takes `AccessShareLock`): say so, so the
-        // answer is "busy", never "another change holds the record".
+        // Counted before a read's is mapped below, which reads as a lock timeout after.
+        let deadlocked = matches!(&r, Err(e) if e.sqlstate() == Some(DEADLOCK_DETECTED));
+        // A read waits only behind a schema change (it takes `AccessShareLock`), also when it
+        // loses a deadlock there: say so, so the answer is "busy", never "another change holds
+        // the record".
         let r = r.map_err(|e| match e {
             DbError::Query {
                 sqlstate: Some(s),
                 message,
                 ..
-            } if s == "55P03" && lane != Lane::Write => DbError::ReadLocked { lane, message },
+            } if (s == "55P03" || s == DEADLOCK_DETECTED) && lane != Lane::Write => {
+                DbError::ReadLocked { lane, message }
+            }
             other => other,
         });
-        if let Err(e) = &r {
+        if deadlocked {
+            self.deadlocks.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                lane = lane.name(),
+                sqlstate = DEADLOCK_DETECTED,
+                "a transaction lost a deadlock and was rolled back"
+            );
+        } else if let Err(e) = &r {
             match e.sqlstate() {
                 Some("57014") => {
                     self.statement_timeouts.fetch_add(1, Ordering::Relaxed);
@@ -896,5 +913,37 @@ mod tests {
         let s = c.snapshot(1, 0, 1);
         assert_eq!((s.walk_redos, s.walk_refusals), (2, 1));
         assert_eq!((s.lock_timeouts, s.waits), (0, 0));
+    }
+
+    // ── a transaction lost to a deadlock | #762 ──
+
+    #[test]
+    fn counters_count_a_lost_deadlock_apart_from_lock_timeouts() {
+        let c = Counters::default();
+        let failed = |s: &str| -> Result<(), DbError> {
+            Err(DbError::Query {
+                sqlstate: Some(s.to_owned()),
+                constraint: None,
+                message: "x".into(),
+            })
+        };
+        let write = c.seen(Lane::Write, failed("40P01")).err();
+        assert_eq!(write.as_ref().and_then(DbError::sqlstate), Some("40P01"));
+        // A read's is mapped as a lock wait behind a schema change, and still counted a deadlock.
+        let read = c.seen(Lane::Point, failed("40P01")).err();
+        assert!(
+            matches!(
+                read,
+                Some(DbError::ReadLocked {
+                    lane: Lane::Point,
+                    ..
+                })
+            ),
+            "{read:?}"
+        );
+        // A serialization failure is no deadlock.
+        let _ = c.seen(Lane::Write, failed("40001"));
+        let s = c.snapshot(1, 0, 1);
+        assert_eq!((s.deadlocks, s.lock_timeouts), (2, 0));
     }
 }

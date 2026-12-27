@@ -863,8 +863,15 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// A credential error of the write path as an answer, keeping its `ZN-A5xx` code.
+/// A credential error of the write path as an answer, keeping its `ZN-A5xx` code; a database
+/// failure (also the audit record's append) answers as every channel's ([`ApiError::db`]), so a lock
+/// wait or a lost deadlock is `409 ZN-H454` with `Retry-After`, not a `500` (#762).
 pub(crate) fn auth_error(e: &zn_auth::AuthError) -> ApiError {
+    use zn_auth::AuthError;
+    use zn_sql::audit::AuditError;
+    if let AuthError::Database(db) | AuthError::Audit(AuditError::Append(db)) = e {
+        return ApiError::db(db);
+    }
     let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     if status.is_server_error() {
         return ApiError::internal(&e.to_string());
@@ -2852,5 +2859,41 @@ mod tests {
         assert_eq!(super::answered(1, 249), 250);
         assert_eq!(super::answered(0, 249), 0);
         assert_eq!(super::answered(u64::MAX, 1), u64::MAX);
+    }
+
+    // ── a credential write that lost to another transaction | #762 ──
+
+    #[test]
+    fn a_credential_writes_lost_deadlock_is_a_conflict_to_retry() {
+        use std::time::Duration;
+        use zn_auth::AuthError;
+        use zn_sql::DbError;
+        use zn_sql::audit::AuditError;
+        let lost = |s: &str| DbError::Query {
+            sqlstate: Some(s.to_owned()),
+            constraint: None,
+            message: "deadlock detected".into(),
+        };
+        for e in [
+            AuthError::Database(lost("40P01")),
+            AuthError::Database(lost("55P03")),
+            AuthError::Audit(AuditError::Append(lost("40P01"))),
+        ] {
+            let answer = super::auth_error(&e);
+            assert_eq!(
+                (answer.status, answer.code, answer.retry_after),
+                (
+                    axum::http::StatusCode::CONFLICT,
+                    crate::error::code::LOCKED,
+                    Some(Duration::from_secs(1))
+                ),
+                "{e:?}"
+            );
+        }
+        // Any other database failure stays a 500, and a credential refusal keeps its own code.
+        let other = super::auth_error(&AuthError::Database(lost("23505")));
+        assert_eq!(other.status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        let taken = super::auth_error(&AuthError::LoginTaken);
+        assert_eq!(taken.code, "ZN-A517");
     }
 }

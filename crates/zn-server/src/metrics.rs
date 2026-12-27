@@ -496,6 +496,7 @@ fn lane_samples(out: &mut Collect<'_>, labels: &[(&'static str, &'static str)], 
     out.counter(CUT_DROPS, labels, s.cut_drops as f64);
     out.counter(WALK_REDOS, labels, s.walk_redos as f64);
     out.counter(WALK_REFUSALS, labels, s.walk_refusals as f64);
+    out.counter(DEADLOCKS, labels, s.deadlocks as f64);
 }
 
 const WAVES: Family = Family {
@@ -2115,3 +2116,10 @@ mod tests {
         std::fs::remove_dir_all(&dir)
     }
 }
+
+// ── transactions lost to a deadlock, by lane | #762 ──
+
+const DEADLOCKS: Family = Family {
+    name: "zn_db_deadlocks_total",
+    help: "Transactions Postgres rolled back to end a deadlock (40P01, answered ZN-H454 or ZN-H452).",
+};

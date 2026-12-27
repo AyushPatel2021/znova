@@ -210,7 +210,9 @@ impl ApiError {
 
     /// A database failure that no handler expected, for every channel (`docs/decisions.md` section
     /// 8, "Limits per lane"): every connection busy `503 ZN-H452`, a statement past its bound `503
-    /// ZN-H453`, a lock wait past its bound `409 ZN-H454`, the transaction ended by the server `503
+    /// ZN-H453`, a lock wait past its bound or a transaction lost to another (a deadlock `40P01`, a
+    /// serialization failure `40001`; rolled back, so nothing was saved, #762) `409 ZN-H454`, the
+    /// transaction ended by the server `503
     /// ZN-H419` (as the request deadline), the connection lost before a commit was answered `503
     /// ZN-H455` (no `Retry-After`: read before repeating), Postgres unreachable `503 ZN-H420`,
     /// anything else `500`. `Retry-After` comes from [`DbError::retry_after`]. The log line carries
@@ -273,8 +275,12 @@ impl ApiError {
             }
             DbError::Query {
                 sqlstate: Some(s), ..
-            } if s == "55P03" => {
-                tracing::warn!(code = code::LOCKED, sqlstate = %s, "a lock wait ran past its bound");
+            } if s == "55P03" || s == "40P01" || s == "40001" => {
+                if s == "55P03" {
+                    tracing::warn!(code = code::LOCKED, sqlstate = %s, "a lock wait ran past its bound");
+                } else {
+                    tracing::warn!(code = code::LOCKED, sqlstate = %s, "a transaction lost to another");
+                }
                 Self::new(
                     StatusCode::CONFLICT,
                     code::LOCKED,
@@ -542,6 +548,19 @@ mod tests {
                 code::LOCKED,
                 Some("1"),
             ),
+            // A transaction lost to another, rolled back: retried like a lock wait (#762).
+            (
+                query("40P01"),
+                StatusCode::CONFLICT,
+                code::LOCKED,
+                Some("1"),
+            ),
+            (
+                query("40001"),
+                StatusCode::CONFLICT,
+                code::LOCKED,
+                Some("1"),
+            ),
             (
                 DbError::Ended(
                     "terminating connection due to idle-in-transaction timeout (25P03)".into(),
@@ -613,6 +632,8 @@ mod tests {
         for e in [
             query("57014"),
             query("55P03"),
+            query("40P01"),
+            query("40001"),
             DbError::Busy {
                 lane: zn_sql::Lane::Write,
                 waited_ms: 1,
