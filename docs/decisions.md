@@ -25789,6 +25789,18 @@ measurement asks for one).
   so the baseline is unchanged. A bench whose start-up starts a thread, waits on a channel or touches a
   lazily made global must make it in the same way in every order; the cure for a fraction is the
   allocation that depends on timing, never a looser check.
+- **A seeded start-up needs enough iterations** (b-788, 2026-12-27, autopilot; #406, rule 20). The host cache
+  picks a host's shard and keys each shard's index with hashers seeded per process (`tenant/cache.rs`,
+  `tenant/clock.rs`), on purpose, so nobody can aim hosts at one shard. `zn-server/host` looked up one fixed
+  host, so the seed chose its shard and probe sequence and the count moved by over 4 % (1,397 against 1,456;
+  main red twice). Looking up each of the 1,000 cached hosts in turn averages the lookups, but three
+  `bench-measure.yml` runs of one commit still spread by 2.3 % (1,385.7, 1,392.2, 1,417.7 at 10,000
+  iterations): the 0-iteration run and the N-iteration run are two processes with two seeds, so filling the
+  cache (each shard's size and growth follow the seed) costs a different amount in each, and that remainder
+  reaches the count divided by N. At 100,000 iterations three runs read 1,401.9, 1,403.7 and 1,402.3 (0.13 %),
+  and the baseline holds the median. The production seeds stay (a fixed seed would let hosts be aimed at a
+  shard); a bench whose start-up depends on a per-process seed runs enough iterations that its start-up's
+  spread, divided by N, stays far below the gate's 2 %, measured over at least three runs of one commit.
 
 ## 9. Repository
 
