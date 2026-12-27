@@ -39,15 +39,16 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// The caller for `principal` at `now`, whose time zone is `offset` seconds from UTC now; `None`
-    /// when the principal's current company is not among its companies (`Ctx::for_user` fails closed;
-    /// the principal reader never yields one).
+    /// The caller for `principal` at `now`, whose time zone is `offset` seconds from UTC now, or
+    /// unknown to the zone table (`None`: `today` and the zone in UTC, #810); `None` when the
+    /// principal's current company is not among its companies (`Ctx::for_user` fails closed; the
+    /// principal reader never yields one).
     #[must_use]
     pub fn new(
         registry: &Registry,
         principal: Principal,
         now: SystemTime,
-        offset: i32,
+        offset: Option<i32>,
     ) -> Option<Self> {
         let roles = Arc::new(registry.role_set(principal.roles.iter().map(String::as_str)));
         Self::shared(Arc::new(principal), roles, now, offset)
@@ -59,8 +60,16 @@ impl Caller {
         principal: Arc<Principal>,
         roles: Arc<RoleSet>,
         now: SystemTime,
-        offset: i32,
+        offset: Option<i32>,
     ) -> Option<Self> {
+        // A date's midnight is resolved in the zone by Postgres (decisions 7.1, #810): only a name
+        // the zone table knows is passed on; the offset gives `today` alone.
+        let zone = if offset.is_some() {
+            principal.tz.clone()
+        } else {
+            zn_engine::compile::UTC.to_owned()
+        };
+        let offset = offset.unwrap_or(0);
         let shift = Duration::from_secs(u64::from(offset.unsigned_abs()));
         let local = if offset >= 0 {
             now.checked_add(shift)
@@ -73,7 +82,7 @@ impl Caller {
             principal.company,
             principal.companies.clone(),
             clock::date(local.unwrap_or(now)),
-            i16::try_from(offset / 60).unwrap_or(0),
+            zone,
         )?;
         Some(Self {
             tenant: principal.tenant,
@@ -147,8 +156,7 @@ impl FromRequestParts<AppState> for Caller {
             let offset = state
                 .zones()
                 .offset_at(state.db(), &principal.tz, now)
-                .await?
-                .unwrap_or(0);
+                .await?;
             let (tenant, user) = (principal.tenant.0, principal.user);
             let roles = roles.unwrap_or_else(|| {
                 Arc::new(
@@ -321,7 +329,7 @@ mod tests {
         assert_eq!(code(&parts(None, None)), refused);
     }
 
-    fn caller(principal: Principal, now: SystemTime, offset: i32) -> Caller {
+    fn caller(principal: Principal, now: SystemTime, offset: Option<i32>) -> Caller {
         Caller::new(&Registry::default(), principal, now, offset)
             .unwrap_or_else(|| panic!("the principal's company is among its companies"))
     }
@@ -330,7 +338,7 @@ mod tests {
     fn the_ctx_comes_from_the_principal() {
         let principal = principal();
         let now = UNIX_EPOCH + Duration::from_secs(86_400 * 3 + 5);
-        let c = caller(principal.clone(), now, 0);
+        let c = caller(principal.clone(), now, Some(0));
         assert_eq!(
             (
                 c.ctx.user(),
@@ -341,20 +349,30 @@ mod tests {
             (Some(4), Some(2), 9, CompanyScope::Listed(&[2, 3]))
         );
         assert_eq!(c.ctx.today().to_string(), "1970-01-04");
-        assert_eq!(c.ctx.utc_offset_minutes(), 0);
+        assert_eq!(c.ctx.zone(), "UTC");
         assert_eq!(c.tenant(), TenantId(9));
         assert_eq!(*c.roles, RoleSet::default());
         assert_eq!(c.user, Some(4));
-        // Five seconds into day 3 UTC is still day 2 an hour west, and the offset is in minutes.
-        let west = caller(principal.clone(), now, -3600);
+        // Five seconds into day 3 UTC is still day 2 an hour west; the zone is the principal's.
+        let in_zone = |tz: &str| Principal {
+            tz: tz.to_owned(),
+            ..principal.clone()
+        };
+        let west = caller(in_zone("Atlantic/Azores"), now, Some(-3600));
         assert_eq!(
-            (west.ctx.today().to_string(), west.ctx.utc_offset_minutes()),
-            ("1970-01-03".to_owned(), -60)
+            (west.ctx.today().to_string(), west.ctx.zone()),
+            ("1970-01-03".to_owned(), "Atlantic/Azores")
         );
-        let east = caller(principal, now, 5 * 3600 + 1800);
+        let east = caller(in_zone("Asia/Kolkata"), now, Some(5 * 3600 + 1800));
         assert_eq!(
-            (east.ctx.today().to_string(), east.ctx.utc_offset_minutes()),
-            ("1970-01-04".to_owned(), 330)
+            (east.ctx.today().to_string(), east.ctx.zone()),
+            ("1970-01-04".to_owned(), "Asia/Kolkata")
+        );
+        // A name the zone table does not know is never passed on: UTC, for today and midnights.
+        let unknown = caller(in_zone("Mars/Olympus"), now, None);
+        assert_eq!(
+            (unknown.ctx.today().to_string(), unknown.ctx.zone()),
+            ("1970-01-04".to_owned(), "UTC")
         );
     }
 
@@ -365,12 +383,12 @@ mod tests {
             company: 5,
             ..principal()
         };
-        assert!(Caller::new(&Registry::default(), stray, now, 0).is_none());
+        assert!(Caller::new(&Registry::default(), stray, now, Some(0)).is_none());
         let none = Principal {
             companies: Vec::new(),
             ..principal()
         };
-        assert!(Caller::new(&Registry::default(), none, now, 0).is_none());
+        assert!(Caller::new(&Registry::default(), none, now, Some(0)).is_none());
     }
 
     #[test]

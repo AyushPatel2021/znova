@@ -16,7 +16,7 @@ pub(super) fn check_ctx() -> Ctx {
         companies: crate::compile::Companies::Listed(vec![0]),
         tenant: 0,
         today: Date::UNIX_EPOCH,
-        utc_offset_minutes: 0,
+        zone: crate::compile::UTC.to_owned(),
         inline_companies: crate::compile::INLINE_COMPANIES,
         filter_limits: crate::compile::FilterLimits::DEFAULT,
     }

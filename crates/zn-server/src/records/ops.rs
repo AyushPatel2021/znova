@@ -877,6 +877,7 @@ fn reads_stored<'c>(
     match cond {
         Cond::True | Cond::False => false,
         Cond::Cmp { col, .. }
+        | Cond::Local { col, .. }
         | Cond::In { col, .. }
         | Cond::IsNull { col, .. }
         | Cond::Like { col, .. } => read(col, aliases),

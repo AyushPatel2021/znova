@@ -111,6 +111,9 @@ A hidden `ref` target reads as empty or null on every channel. Open follow-ups: 
 Caller checks (#783; decisions 2.2 "Caller checks"): the contract and the SDK half (`model()`'s `caller` form in
 `caller.ts`, typed to the written row's own stored fields, `ZN-M200` to `ZN-M202`) are in; the engine half (the
 manifest schema, `zn check`, compile, vectors) and then the server half (the statement, `ZN-H950`) follow.
+A date compared with a datetime is its local midnights in the caller's zone, each date in its own offset (#810;
+decisions 7.1 "A date's midnight in its own offset"): `Ctx` carries the zone and the compiler emits `Cond::Local`,
+resolved by Postgres's zone data in `zn-sql`'s `render/bucket.rs`, which VK2's date buckets (#601) grow.
 
 ## Tooling, private research, release checklist
 

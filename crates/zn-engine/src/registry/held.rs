@@ -229,7 +229,7 @@ mod tests {
             companies: Companies::Listed(vec![3]),
             tenant: 1,
             today: Date::UNIX_EPOCH,
-            utc_offset_minutes: 0,
+            zone: crate::compile::UTC.to_owned(),
             inline_companies: INLINE_COMPANIES,
             filter_limits: FilterLimits::DEFAULT,
         }

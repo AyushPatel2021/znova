@@ -1,6 +1,9 @@
-//! A date compared with a datetime: the whole day in the user's time zone.
+//! A date compared with a datetime: the whole day in the user's time zone, each date at its own
+//! midnight in the offset it has that day (docs/decisions.md 7.1 "A date's midnight in its own
+//! offset", #810). The instants are resolved by Postgres's zone data ([`Cond::Local`]), never by an
+//! offset in Rust: a CET user in December filtering 1 July gets 30 June 22:00Z up to 1 July 22:00Z.
 
-use zn_sql::query::{CmpOp, Col, Cond, Value};
+use zn_sql::query::{CmpOp, Col, Cond, LocalTime, Value};
 
 use super::date::{self, parse_date};
 use super::value::is_timestamp;
@@ -8,23 +11,33 @@ use super::{Compiler, or};
 use crate::check::code;
 use crate::filter::{Condition, FilterValue, Op};
 
+/// One value of a day condition: a whole day (its local midnight and the next one) or an instant
+/// given beside days in a list (compared as it is).
+enum Item {
+    Day(LocalTime, LocalTime),
+    At(Value),
+}
+
 impl Compiler<'_> {
     /// A whole day given for a datetime (a date string or `$date`) means the instants from its local
-    /// midnight up to the next one. `None` when the value is not a day (or a list of days).
+    /// midnight up to the next one. A list may mix days and RFC 3339 instants (an instant matches
+    /// itself). `None` when no value is a day, or a value is neither (`scalar` reports it), or a
+    /// `$date` does not read (`scalar` reports it too).
     pub(crate) fn days(&mut self, col: &Col, c: &Condition, vat: &str) -> Option<Cond> {
         let items: Vec<&FilterValue> = match &c.value {
             FilterValue::List(items) if !items.is_empty() => items.iter().collect(),
             FilterValue::List(_) => return None,
             v => vec![v],
         };
-        let mut ranges = Vec::with_capacity(items.len());
+        let mut values = Vec::with_capacity(items.len());
         for (k, item) in items.iter().enumerate() {
             let day = match item {
-                FilterValue::String(s) if !is_timestamp(s) => parse_date(s)?,
-                FilterValue::Date(expr) => match date::relative(expr, self.ctx.today) {
-                    Ok(day) => day,
-                    Err(_) => return None, // reported by `scalar`
-                },
+                FilterValue::String(s) if is_timestamp(s) => {
+                    values.push(Item::At(Value::Timestamp(s.clone())));
+                    continue;
+                }
+                FilterValue::String(s) => parse_date(s)?,
+                FilterValue::Date(expr) => date::relative(expr, self.ctx.today).ok()?,
                 _ => return None,
             };
             let Some(next) = day.add_days(1) else {
@@ -41,54 +54,48 @@ impl Compiler<'_> {
                 );
                 return Some(Cond::False);
             };
-            let from = Value::Timestamp(self.midnight(&day.to_string()));
-            let to = Value::Timestamp(self.midnight(&next.to_string()));
-            ranges.push((from, to));
+            values.push(Item::Day(self.midnight(day), self.midnight(next)));
         }
-        let within = |(from, to): (Value, Value)| {
-            Cond::And(vec![
-                Cond::Cmp {
-                    col: col.clone(),
-                    op: CmpOp::Ge,
-                    value: from,
-                },
-                Cond::Cmp {
-                    col: col.clone(),
-                    op: CmpOp::Lt,
-                    value: to,
-                },
-            ])
+        if !values.iter().any(|v| matches!(v, Item::Day(..))) {
+            return None;
+        }
+        let local = |op: CmpOp, at: LocalTime| Cond::Local {
+            col: col.clone(),
+            op,
+            at,
         };
-        let mut ranges = ranges.into_iter();
-        let first = ranges.next()?;
-        Some(match c.op {
-            Op::Eq => within(first),
-            Op::Ne => Cond::Not(Box::new(within(first))),
-            Op::In => or(std::iter::once(first).chain(ranges).map(within).collect()),
-            Op::NotIn => Cond::Not(Box::new(or(std::iter::once(first)
-                .chain(ranges)
+        let cmp = |op: CmpOp, value: Value| Cond::Cmp {
+            col: col.clone(),
+            op,
+            value,
+        };
+        let within = |item: Item| match item {
+            Item::Day(from, to) => Cond::And(vec![local(CmpOp::Ge, from), local(CmpOp::Lt, to)]),
+            Item::At(value) => cmp(CmpOp::Eq, value),
+        };
+        let mut values = values.into_iter();
+        let first = values.next()?;
+        Some(match (c.op, first) {
+            (Op::Eq, first) => within(first),
+            (Op::Ne, first) => Cond::Not(Box::new(within(first))),
+            (Op::In, first) => or(std::iter::once(first).chain(values).map(within).collect()),
+            (Op::NotIn, first) => Cond::Not(Box::new(or(std::iter::once(first)
+                .chain(values)
                 .map(within)
                 .collect()))),
-            Op::Lt => Cond::Cmp {
-                col: col.clone(),
-                op: CmpOp::Lt,
-                value: first.0,
-            },
-            Op::Le => Cond::Cmp {
-                col: col.clone(),
-                op: CmpOp::Lt,
-                value: first.1,
-            },
-            Op::Gt => Cond::Cmp {
-                col: col.clone(),
-                op: CmpOp::Ge,
-                value: first.1,
-            },
-            _ => Cond::Cmp {
-                col: col.clone(),
-                op: CmpOp::Ge,
-                value: first.0,
-            },
+            (Op::Lt, Item::Day(from, _)) => local(CmpOp::Lt, from),
+            (Op::Le, Item::Day(_, to)) => local(CmpOp::Lt, to),
+            (Op::Gt, Item::Day(_, to)) => local(CmpOp::Ge, to),
+            (_, Item::Day(from, _)) => local(CmpOp::Ge, from),
+            (op, Item::At(value)) => cmp(super::value::cmp(op), value),
         })
+    }
+
+    /// `day`'s local midnight in the caller's zone, for Postgres to resolve.
+    fn midnight(&self, day: date::Date) -> LocalTime {
+        LocalTime {
+            local: day.to_string(),
+            zone: self.ctx.zone.clone(),
+        }
     }
 }

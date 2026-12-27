@@ -80,8 +80,11 @@ pub struct Ctx {
     pub(crate) tenant: i64,
     /// What `{"$date": "today"}` means, in the user's time zone.
     pub(crate) today: Date,
-    /// The user's offset from UTC on `today`, for `$date` compared with a datetime (local midnight).
-    pub(crate) utc_offset_minutes: i16,
+    /// The user's IANA time zone ([`UTC`] for a run as a role): a date compared with a datetime
+    /// means its local midnight in this zone, each date in the offset it has that day, resolved by
+    /// Postgres (`zn_sql::query::Cond::Local`; docs/decisions.md 7.1 "A date's midnight in its own
+    /// offset"). zn-server passes only a name its zone table knows, else `UTC`.
+    pub(crate) zone: String,
     /// Above this many `companies`, a caller with a user compiles `$ctx companies` to a membership
     /// `EXISTS` on the principal's company links instead of one bound array
     /// ([`Ctx::with_inline_companies`], [`INLINE_COMPANIES`] by default).
@@ -92,6 +95,9 @@ pub struct Ctx {
 
 /// [`Ctx::with_inline_companies`] by default: up to this many companies are bound as one array.
 pub const INLINE_COMPANIES: usize = 1000;
+
+/// The zone of a run as a role, and of a user whose zone is unknown ([`Ctx::zone`]).
+pub const UTC: &str = "UTC";
 
 /// What `{"$ctx": "companies"}` holds (owned, inside [`Ctx`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,7 +341,7 @@ impl Ctx {
     /// The `Ctx` for a run as a role (a schedule; `docs/decisions.md` sections 2.3 and 7.1): no user,
     /// so `$ctx user` matches nothing; no current company, so `$ctx company` matches nothing either
     /// (a stand-in id would let `!=` and `not_in` match rows); every company of the tenant
-    /// ([`CompanyScope::Every`]), never read or listed; `today` and the offset in UTC. With
+    /// ([`CompanyScope::Every`]), never read or listed; `today` and the zone in UTC. With
     /// [`Ctx::for_user`] the only constructor. Its filter limits are [`FilterLimits::DEFAULT`]: a role
     /// run compiles filters from module code. A role run that takes a filter a user supplied must
     /// apply the operator's with [`Ctx::with_filter_limits`].
@@ -347,14 +353,15 @@ impl Ctx {
             companies: Companies::Every,
             tenant,
             today,
-            utc_offset_minutes: 0,
+            zone: UTC.to_owned(),
             inline_companies: INLINE_COMPANIES,
             filter_limits: FilterLimits::DEFAULT,
         }
     }
 
     /// The `Ctx` for a caller with a user (zn-server builds it from the principal, decisions 7.1):
-    /// `today` and `utc_offset_minutes` in the user's time zone. `None` when `companies` is empty or
+    /// `today` in the user's time zone `zone`, an IANA name the database knows. `None` when
+    /// `companies` is empty or
     /// does not hold `company`: a current company the user does not work in, or a stand-in for none,
     /// would let `$ctx company` reach rows of another company (`!=` and `not_in` most of all), so such
     /// a caller fails closed. With [`Ctx::role_run`] the only constructor.
@@ -365,7 +372,7 @@ impl Ctx {
         company: i64,
         companies: Vec<i64>,
         today: Date,
-        utc_offset_minutes: i16,
+        zone: String,
     ) -> Option<Ctx> {
         if !companies.contains(&company) {
             return None;
@@ -376,7 +383,7 @@ impl Ctx {
             companies: Companies::Listed(companies),
             tenant,
             today,
-            utc_offset_minutes,
+            zone,
             inline_companies: INLINE_COMPANIES,
             filter_limits: FilterLimits::DEFAULT,
         })
@@ -417,10 +424,10 @@ impl Ctx {
         self.today
     }
 
-    /// The offset from UTC on `today`, in minutes.
+    /// The caller's IANA time zone, [`UTC`] for a run as a role: where a date's midnight is.
     #[must_use]
-    pub fn utc_offset_minutes(&self) -> i16 {
-        self.utc_offset_minutes
+    pub fn zone(&self) -> &str {
+        &self.zone
     }
 
     /// The same caller with `$ctx companies` bound as one array only up to `max` companies; above it

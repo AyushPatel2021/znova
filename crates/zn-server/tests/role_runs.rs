@@ -213,8 +213,15 @@ fn a_role_run_reads_what_every_company_listed_read() -> Result {
             let companies = ids(&s, tenant, &ident("base_company"), Cond::True).await?;
             let first = *companies.first().ok_or("no company")?;
             // The form replaced: no user (an id nobody has), every company id bound as one array.
-            let listed = Ctx::for_user(tenant.0, NOBODY, first, companies.clone(), today, 0)
-                .ok_or("a listed caller")?;
+            let listed = Ctx::for_user(
+                tenant.0,
+                NOBODY,
+                first,
+                companies.clone(),
+                today,
+                zn_engine::compile::UTC.to_owned(),
+            )
+            .ok_or("a listed caller")?;
             let every = Ctx::role_run(tenant.0, today);
             for roles in [&["contacts:manager"][..], &["contacts:user"][..]] {
                 let (want, old) =
