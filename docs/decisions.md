@@ -5239,9 +5239,17 @@ measured unless marked as a guess.
   environment, `prlimit --as` at 2 GiB (V8's heap flag does not cover ArrayBuffers; the build refuses to
   run without prlimit, so it is Linux-only for now), a 60 s timeout, and 4 MB caps on stdout and stderr.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
-  locks the process exit functions, and replaces `fetch`, `WebSocket`, `EventSource`, timers and
-  `process.getBuiltinModule`/`binding`/`_linkedBinding`/`dlopen`/`loadEnvFile`/`chdir`/`report`/`kill`/`_kill`/`execve`/`abort`/`_debugProcess`/`_debugEnd` with non-configurable
-  throwers (`ZN-M034`); an import hook that is never removed allows only `@znova/sdk` and the copy's own
+  locks the process exit functions, and replaces `fetch`, `WebSocket`, `EventSource` and timers with
+  non-configurable throwers (`ZN-M034`). `process` is sealed by an allowlist (`seal.ts` `sealProcess`, lead under
+  autopilot, 2026-12-27): `PROCESS_ALLOWED` names each member left working with its reason (Node's own event, tick
+  and warning paths, console's `stdout` and `stderr`, `cwd` for path resolution, read-only facts), its functions
+  and accessors pinned as non-writable, non-configurable own properties so module code cannot swap them; every
+  other member, own or inherited, becomes a non-configurable `ZN-M034` thrower, one a later Node adds included.
+  `PROCESS_LOCKED` lists the members reviewed and locked (`getBuiltinModule`, `binding`, `kill`, `execve`,
+  `openStdin`, the uncaught-error capture callbacks, `_getActiveHandles`, the `setuid` family, ...), and
+  `test/seal.test.ts` enumerates the live `process` of a process started with the sandbox's flags on the pinned
+  Node and fails on a member in neither list, so a Node release that adds one is reviewed before it ships. An
+  import hook that is never removed allows only `@znova/sdk` and the copy's own
   files. The single result goes out on file descriptor 3, which definitions cannot reach; a child killed
   by a signal or over a cap has its result discarded. The parent alone writes `dist/manifest.json` and
   `schema.lock.json`, and checks the child's output as untrusted data (definition code can still shape

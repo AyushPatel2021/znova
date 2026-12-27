@@ -42,6 +42,12 @@ test("process APIs that read files or the machine are locked (ZN-M034)", async (
       ["kill", `${any}.process.kill(1, 0);\n`, /ZN-M034: process\.kill is not allowed/],
       ["raw-kill", `${any}.process._kill(1, 0);\n`, /ZN-M034: process\._kill is not allowed/],
       ["execve", `${any}.process.execve("/bin/true");\n`, /ZN-M034: process\.execve is not allowed/],
+      // Locked by the allowlist (`seal.ts` `sealProcess`), and what it allows is pinned.
+      ["open-stdin", `${any}.process.openStdin();\n`, /ZN-M034: process\.openStdin is not allowed/],
+      ["handles", `${any}.process._getActiveHandles();\n`, /ZN-M034: process\._getActiveHandles is not allowed/],
+      ["capture", `${any}.process.setUncaughtExceptionCaptureCallback(() => undefined);\n`, /ZN-M034: process\.setUncaughtExceptionCaptureCallback is not allowed/],
+      ["setuid", `${any}.process.setuid(0);\n`, /ZN-M034: process\.setuid is not allowed/],
+      ["swap-tick", `${any}.process.nextTick = () => undefined;\n`, /ZN-M036: .*TypeError: Cannot assign to read only property 'nextTick'/],
       ["restore", `Object.defineProperty(${any}.process, "getBuiltinModule", { value: () => 1 });\n`, /ZN-M036: .*TypeError: Cannot redefine property: getBuiltinModule/],
     ];
     for (const [name, code, message] of cases) {

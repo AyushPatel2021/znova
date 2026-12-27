@@ -42,4 +42,4 @@ for (const [name, { key, found }] of after) {
     states[name] = fixed && message.startsWith(`ZN-M034: process.${name} is not allowed`) ? "locked" : `replaced: ${message.split("\n")[0] ?? ""}`;
   }
 }
-console.log(JSON.stringify({ node: process.versions.node, before: [...before.keys()], states }));
+process.stdout.write(`${JSON.stringify({ node: process.versions.node, before: [...before.keys()], states })}\n`);

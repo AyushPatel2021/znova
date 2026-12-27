@@ -37,8 +37,10 @@ async function probe(...args: string[]): Promise<Probed> {
   const child = spawn(process.execPath, [...sandboxFlags(SDK_SRC), `--allow-fs-read=${PROBE}`, PROBE, ...args], { cwd: SDK_SRC, env: {}, stdio: ["ignore", "pipe", "pipe"] });
   let out = "";
   let err = "";
-  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (out += chunk));
-  child.stderr.setEncoding("utf8").on("data", (chunk: string) => (err += chunk));
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => (out += chunk));
+  child.stderr.on("data", (chunk: string) => (err += chunk));
   const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
   assert.equal(code, 0, `the probe failed: ${err}`);
   return JSON.parse(out) as Probed;
@@ -64,8 +66,8 @@ test("every member of the sandbox's process is allowed or locked, and the seal d
 
 test("a member no list names, as a later Node may add, is locked: the seal allows only what it lists", async () => {
   const { states } = await probe("later");
-  assert.equal(states.laterMethod, "locked");
-  assert.equal(states.laterValue, "locked");
+  assert.equal(states["laterMethod"], "locked");
+  assert.equal(states["laterValue"], "locked");
 });
 
 test("no member that ends the process, reaches outside it, reads the machine or takes its error path is allowed", () => {
