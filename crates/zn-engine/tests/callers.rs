@@ -447,6 +447,11 @@ fn a_role_that_only_updates_is_warned_only_when_an_update_runs_the_check() {
         role_run_warnings_in(update_only(), &json!(["updated_by", "=", {"$ctx": "user"}])),
         warned
     );
+    // The write path bumps version on every update too.
+    assert_eq!(
+        role_run_warnings_in(update_only(), &json!({"or": [["version", "=", 1], mine]})),
+        warned
+    );
     // A role that creates is warned whatever the check reads.
     assert_eq!(role_run_warnings(&mine), warned);
 }

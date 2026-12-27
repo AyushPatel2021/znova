@@ -1195,8 +1195,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     the condition names: the verdict depends on who writes, and judging untouched fields again would stop a
     colleague with fewer companies from editing a note. A field is set when the op names it, even with the value
     it already holds, so no old value is read (lead, 2026-12-26). System columns count when the write path sets
-    them: `created_by` and `created_at` on a create, `updated_by` and `updated_at` on every update, so a check
-    naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
+    them: `created_by` and `created_at` on a create, `version`, `updated_at` and `updated_by` on every update, so
+    a check naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
     child. Shipped data, demo data, generators and the install's recomputes have no caller, so caller checks
     never run there. Every channel with a caller (UI, API, import, AI proposals, actions, jobs) runs them
     through the one write path (rule 9).
@@ -1259,7 +1259,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     manifest and the `caller` branch of `spec/manifest.schema.json`; `Constraint::caller_depends` derives the
     depends (the distinct paths the filter reads, in reading order), `Constraint::caller_runs` says whether a
     write runs the check (every create; an update when the op names a path the filter reads, or the path is
-    `updated_by` or `updated_at`, which the write path sets on every update: `manifest::UPDATE_SETS`), for the
+    `version`, `updated_at` or `updated_by`, which the write path sets on every update: `manifest::UPDATE_SETS`,
+    as `records/apply.rs` bumps them), for the
     server half to call, and `Constraint::name` names any kind. A caller check carrying `depends` is not read
     (the depends are derived, never stored).
     `check/callers.rs` runs after every other check: the filter type-checked by the rules' `Compiler::filter`, as
@@ -1270,8 +1271,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     field the user edits) and the warning `ZN-E543` at a schedule's `run_as` for each caller check naming
     `$ctx user` or `$ctx company` on a model its role may create, or update when an update can run the check,
     whether or not another branch passes (the checks gathered once, then matched per schedule). An update can
-    run it when the filter reads a field an op can name (any but a system column) or `updated_by` or
-    `updated_at`; a check reading only `created_by`, `created_at` and other system columns runs on a create
+    run it when the filter reads a field an op can name (any but a system column) or `version`, `updated_at` or
+    `updated_by`; a check reading only `created_by`, `created_at` and other system columns runs on a create
     alone, so a role that only updates is not warned for it (wider than "every person-key path is
     `created_by`": a check that also reads `state` runs on an update setting `state`, and its `created_by`
     branch folds to false there too). The privacy check judges a caller check's

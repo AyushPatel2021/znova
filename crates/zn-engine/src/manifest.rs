@@ -418,8 +418,8 @@ pub const CHECK_UNPLANNED_FIX: &str =
     "enforce it in a constraint function in logic until the planner renders filter checks";
 
 /// The system columns the write path sets on every update, whatever the op names (decisions 2.2
-/// "Caller checks", "When it runs").
-pub const UPDATE_SETS: [&str; 2] = ["updated_by", "updated_at"];
+/// "Caller checks", "When it runs"): the row's `version` and who changed it when.
+pub const UPDATE_SETS: [&str; 3] = ["version", "updated_at", "updated_by"];
 
 impl Constraint {
     /// Whether the schema planner can render this constraint today. A `where` check cannot until the
