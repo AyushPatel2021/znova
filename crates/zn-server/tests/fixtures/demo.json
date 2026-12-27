@@ -6,9 +6,12 @@
                "summary": "Server fixture: every field kind, two roles, record rules"},
     "models": [
       {"id": "demo:unit", "stable_id": 1, "label": "Unit", "help": "A unit of measure", "display": "code",
+       "capabilities": {"currency": {"code": "code", "decimals": "decimals"}},
        "fields": [
          {"name": "code", "stable_id": 1, "label": "Code", "help": "Short code",
-          "type": {"kind": "string", "max": 3}, "required": true, "pii": false}
+          "type": {"kind": "string", "max": 3}, "required": true, "pii": false},
+         {"name": "decimals", "stable_id": 2, "label": "Decimals", "help": "Decimals an amount keeps",
+          "type": {"kind": "int"}, "required": true, "default": 2}
        ],
        "constraints": [
          {"kind": "unique", "name": "code", "fields": ["code"], "message": "Code already used"}
@@ -44,7 +47,7 @@
          {"name": "unit", "stable_id": 7, "label": "Unit", "help": "Unit of the amount",
           "type": {"kind": "ref", "target": "demo:unit"}},
          {"name": "amount", "stable_id": 8, "label": "Amount", "help": "Measured in the unit",
-          "type": {"kind": "money", "currency": "unit"}},
+          "type": {"kind": "decimal", "precision": 16, "scale": 4}},
          {"name": "due", "stable_id": 9, "label": "Due", "help": "A calendar day",
           "type": {"kind": "date"}, "pii": false},
          {"name": "seen_at", "stable_id": 10, "label": "Seen at", "help": "An instant",
@@ -210,6 +213,13 @@
          {"name": "precise_measured_amount_017", "stable_id": 118, "label": "Amount 17", "help": "A long decimal", "type": {"kind": "decimal", "precision": 60, "scale": 20}},
          {"name": "precise_measured_amount_018", "stable_id": 119, "label": "Amount 18", "help": "A long decimal", "type": {"kind": "decimal", "precision": 60, "scale": 20}},
          {"name": "precise_measured_amount_019", "stable_id": 120, "label": "Amount 19", "help": "A long decimal", "type": {"kind": "decimal", "precision": 60, "scale": 20}}
+       ]},
+      {"id": "demo:price", "stable_id": 8, "label": "Price", "help": "An amount of money in a unit (a money field's currency is required)",
+       "fields": [
+         {"name": "unit", "stable_id": 1, "label": "Unit", "help": "Currency of the amount",
+          "type": {"kind": "ref", "target": "demo:unit"}, "required": true},
+         {"name": "amount", "stable_id": 2, "label": "Amount", "help": "Money in the unit",
+          "type": {"kind": "money", "currency": "unit"}}
        ]}
     ],
     "roles": [
@@ -226,7 +236,8 @@
       {"model": "demo:unit", "role": "demo:user", "read": true, "create": true, "delete": true},
       {"model": "demo:note", "role": "demo:user", "read": true, "create": true, "update": true, "delete": true},
       {"model": "demo:vault", "role": "demo:manager", "read": true, "create": true},
-      {"model": "demo:wide", "role": "demo:user", "read": true}
+      {"model": "demo:wide", "role": "demo:user", "read": true},
+      {"model": "demo:price", "role": "demo:user", "read": true, "create": true}
     ],
     "rules": [
       {"name": "own_items", "model": "demo:item", "roles": ["demo:user"],

@@ -18,7 +18,7 @@
 import { type BehaviourJson, type EntryJson, functionName } from "./behaviour.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { isSystemColumnName, SYSTEM_COLUMN_CLASSES } from "./fields.ts";
-import { formulaPaths } from "./formula.ts";
+import { formulaPaths, hasCurrencyCut, type ManifestFormulaJson } from "./formula.ts";
 import type { FieldJson, ManifestJson } from "./manifest.ts";
 import type { Col, Shape } from "./records.ts";
 
@@ -147,6 +147,7 @@ export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: 
         break;
       }
       case "formula": {
+        refuseCurrencyCut(entry.formula, what);
         const out = at(colOf(field(visible, entry.model, entry.name, what)));
         const paths = formulaPaths(entry.formula);
         const shape = at(shapeOf(visible, entry.model, paths, what));
@@ -202,4 +203,16 @@ export function glueStandIn(entries: readonly EntryJson[]): string {
 /** The fields of `model` the module sees that `shape` leaves out: reading one in a record throws ZN-M052. */
 function absentFrom(visible: Visible, model: string, shape: Shape): string[] {
   return [...(visible.get(model)?.keys() ?? [])].filter((name) => !Object.hasOwn(shape, name)).sort();
+}
+
+// ── A cut to the currency (decisions 7.20 part 5) ──
+
+/**
+ * A cut to the currency's decimals needs the decimals as an input of the bundle's evaluator, which comes
+ * with the currency vectors (7.20's build plan, MO1); until then the build refuses one, so no bundle
+ * carries a formula its evaluator cannot run.
+ */
+function refuseCurrencyCut(ast: ManifestFormulaJson, what: string): void {
+  if (!hasCurrencyCut(ast)) return;
+  throw new DefinitionError(`${what} cuts to the currency's decimals, which a logic bundle cannot evaluate yet`, "cut to a number of digits, such as .round(2), for now", CODES.authoring);
 }

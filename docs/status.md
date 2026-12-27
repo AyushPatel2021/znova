@@ -122,6 +122,12 @@ A date compared with a datetime is its local midnights in the caller's zone, eac
 decisions 7.1 "A date's midnight in its own offset"): `Ctx` carries the zone and the compiler emits `Cond::Local`,
 resolved by Postgres's zone data in `zn-sql`'s `render/bucket.rs` (its gap and repeated-hour rules pinned in
 `tests/local_time.rs`), which VK2's date buckets (#601) grow.
+Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
+(`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
+the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
+`registry/currency.rs`, each code tested in `zn-engine/tests/money.rs`, the SDK's half in
+`packages/sdk/test/money.test.ts`); the spec examples' base declares the currency capability. Next: MO0b
+(`modules/base` declares the capability and `principal.language`), then MO1 (vectors and evaluators).
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's

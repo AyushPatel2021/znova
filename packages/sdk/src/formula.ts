@@ -27,16 +27,45 @@ import { findRecordingOperator } from "./scan.ts";
 
 const OPERATOR_FIX = "use methods, not operators: o.quantity.times(o.price, 2), o.total.minus(o.discount)";
 
-/** The recorded expression, as the manifest holds it. */
-export type FormulaJson =
+/**
+ * What a cut rounds to: a number of digits, or `"currency"`, the decimals of the currency of the money
+ * field the formula computes (decisions 7.20 part 5).
+ */
+export type FormulaScale = number | "currency";
+
+/** A formula expression whose cuts round to `S`. */
+type FormulaOf<S> =
   | { readonly field: string }
   | { readonly value: string }
-  | { readonly op: "add" | "sub"; readonly args: readonly [FormulaJson, FormulaJson] }
-  | { readonly op: "mul"; readonly args: readonly [FormulaJson, FormulaJson] }
-  | { readonly op: "mul"; readonly args: readonly [FormulaJson, FormulaJson]; readonly scale: number; readonly mode?: Rounding }
-  | { readonly op: "div"; readonly args: readonly [FormulaJson, FormulaJson]; readonly scale: number; readonly mode?: Rounding }
-  | { readonly op: "round"; readonly args: readonly [FormulaJson]; readonly scale: number; readonly mode?: Rounding }
-  | { readonly op: "sum"; readonly path: string; readonly of: FormulaJson };
+  | { readonly op: "add" | "sub"; readonly args: readonly [FormulaOf<S>, FormulaOf<S>] }
+  | { readonly op: "mul"; readonly args: readonly [FormulaOf<S>, FormulaOf<S>] }
+  | { readonly op: "mul"; readonly args: readonly [FormulaOf<S>, FormulaOf<S>]; readonly scale: S; readonly mode?: Rounding }
+  | { readonly op: "div"; readonly args: readonly [FormulaOf<S>, FormulaOf<S>]; readonly scale: S; readonly mode?: Rounding }
+  | { readonly op: "round"; readonly args: readonly [FormulaOf<S>]; readonly scale: S; readonly mode?: Rounding }
+  | { readonly op: "sum"; readonly path: string; readonly of: FormulaOf<S> };
+
+/** The recorded expression, as the manifest holds it: a cut's scale is digits or `"currency"`. */
+export type ManifestFormulaJson = FormulaOf<FormulaScale>;
+
+/**
+ * The expression a logic bundle evaluates (`records.ts`): every cut to a number of digits. The build
+ * refuses a cut to the currency until the bundle's evaluator takes the decimals as an input (`glue.ts`,
+ * decisions 7.20 part 5).
+ */
+export type FormulaJson = FormulaOf<number>;
+
+/** `ast` when every cut in it is to a number of digits; `undefined` when one cuts to the currency. */
+export function digitsOnly(ast: ManifestFormulaJson): FormulaJson | undefined {
+  return hasCurrencyCut(ast) ? undefined : (ast as FormulaJson);
+}
+
+/** Whether a cut in `ast` rounds to the currency's decimals. */
+export function hasCurrencyCut(ast: ManifestFormulaJson): boolean {
+  if ("field" in ast || "value" in ast) return false;
+  if (ast.op === "sum") return hasCurrencyCut(ast.of);
+  if ("scale" in ast && ast.scale === CURRENCY_SCALE) return true;
+  return ast.args.some(hasCurrencyCut);
+}
 
 /** A decimal literal (`"0.5"`) or a whole number. */
 export type Literal = string | number;
@@ -55,7 +84,7 @@ function isNum(value: unknown): value is Num {
 const KEY: unique symbol = Symbol("num");
 
 /** A formula value of `ast`, deep-frozen so a kept reference cannot change what was recorded. */
-function num(ast: FormulaJson): Num {
+function num(ast: ManifestFormulaJson): Num {
   return new Num(KEY, ast);
 }
 
@@ -67,10 +96,10 @@ function own(self: unknown, method: string): Num {
 
 /** A number in a formula. */
 export class Num {
-  readonly ast: FormulaJson;
+  readonly ast: ManifestFormulaJson;
 
   /** Built by the recording only (`KEY`). */
-  constructor(key: symbol, ast: FormulaJson) {
+  constructor(key: symbol, ast: ManifestFormulaJson) {
     if (key !== KEY) throw new DefinitionError("a formula value was built with new", "build formulas from fields: o.quantity.times(o.price, 2)", CODES.recordedCall);
     this.ast = frozen(ast);
     nums.add(this);
@@ -85,9 +114,9 @@ export class Num {
     return num({ op: "sub", args: [own(this, "minus").ast, operand(other)] });
   }
 
-  /** Exact, or the exact product cut to `scale` digits by `mode` (default `half_up`, half away from zero). */
-  times(other: Num | Literal, scale?: number, mode?: Rounding): Num {
-    const args: [FormulaJson, FormulaJson] = [own(this, "times").ast, operand(other)];
+  /** Exact, or the exact product cut to `scale` digits (or the currency's, `"currency"`) by `mode` (default `half_up`, half away from zero). */
+  times(other: Num | Literal, scale?: FormulaScale, mode?: Rounding): Num {
+    const args: [ManifestFormulaJson, ManifestFormulaJson] = [own(this, "times").ast, operand(other)];
     if (scale === undefined) {
       if (mode !== undefined) throw new DefinitionError(`times() has the rounding mode ${printed(mode)} but no scale: an exact product is never cut`, 'give the scale first: o.quantity.times(o.price, 2, "half_even")', CODES.authoring);
       return num({ op: "mul", args });
@@ -96,12 +125,12 @@ export class Num {
   }
 
   /** The exact quotient cut to `scale` digits by `mode` (default `half_up`); a zero divisor empties the result. */
-  div(other: Num | Literal, scale: number, mode?: Rounding): Num {
+  div(other: Num | Literal, scale: FormulaScale, mode?: Rounding): Num {
     return num({ op: "div", args: [own(this, "div").ast, operand(other)], scale: checkScale(scale), ...checkMode(mode) });
   }
 
-  /** `scale` digits: padded with zeros, or cut by `mode` (default `half_up`). */
-  round(scale: number, mode?: Rounding): Num {
+  /** `scale` digits (or the currency's, `"currency"`): padded with zeros, or cut by `mode` (default `half_up`). */
+  round(scale: FormulaScale, mode?: Rounding): Num {
     return num({ op: "round", args: [own(this, "round").ast], scale: checkScale(scale), ...checkMode(mode) });
   }
 
@@ -137,7 +166,7 @@ const FORMULA_GRAMMAR: RecordingGrammar = {
 
 const DECIMAL = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/;
 
-function operand(value: unknown): FormulaJson {
+function operand(value: unknown): ManifestFormulaJson {
   if (isNum(value)) return value.ast;
   if (typeof value === "number" && P.isSafeInteger(value)) return { value: String(value) };
   if (typeof value === "string" && DECIMAL.test(value)) return { value };
@@ -153,9 +182,13 @@ function operand(value: unknown): FormulaJson {
  */
 export const MAX_FORMULA_SCALE = 255;
 
-function checkScale(scale: unknown): number {
+/** The one string a scale may be: the currency's decimals (decisions 7.20 part 5). */
+export const CURRENCY_SCALE = "currency";
+
+function checkScale(scale: unknown): FormulaScale {
+  if (scale === CURRENCY_SCALE) return CURRENCY_SCALE;
   if (typeof scale !== "number" || !P.isSafeInteger(scale) || scale < 0 || scale > MAX_FORMULA_SCALE) {
-    throw new DefinitionError(`a formula scale is ${printed(scale)}`, `use a whole number of digits from 0 to ${MAX_FORMULA_SCALE}`, CODES.authoring);
+    throw new DefinitionError(`a formula scale is ${printed(scale)}`, `use a whole number of digits from 0 to ${MAX_FORMULA_SCALE}, or "${CURRENCY_SCALE}"`, CODES.authoring);
   }
   return scale;
 }
@@ -204,12 +237,12 @@ export interface FormulaEntry<F> {
 }
 
 /** Fields a formula reads, as dotted paths from the record (sums contribute `<relation>.<path>`). */
-export function formulaPaths(ast: FormulaJson, prefix = ""): string[] {
+export function formulaPaths(ast: ManifestFormulaJson, prefix = ""): string[] {
   // Each path once, in the order first read: `zn check` compares `depends` with exactly this list.
   return [...new Set(allPaths(ast, prefix))];
 }
 
-function allPaths(ast: FormulaJson, prefix: string): string[] {
+function allPaths(ast: ManifestFormulaJson, prefix: string): string[] {
   if ("field" in ast) return [prefix + ast.field];
   if ("value" in ast) return [];
   if (ast.op === "sum") return allPaths(ast.of, `${prefix}${ast.path}.`);
@@ -282,7 +315,7 @@ function formulaRecorder(what: string, fields: readonly string[] | undefined): R
 }
 
 /** The expression of a formula lambda of `what`, interpreted from its parse (ZN-M047 when it is not one). */
-export function recordFormula(what: string, lambda: unknown, fields: readonly string[] | undefined): FormulaJson {
+export function recordFormula(what: string, lambda: unknown, fields: readonly string[] | undefined): ManifestFormulaJson {
   if (typeof lambda !== "function") throw new DefinitionError(`${what} has no formula lambda`, "formula: (o) => o.quantity.times(o.price, 2)", CODES.authoring);
   const parsed = parseRecorded(`the formula of ${what}`, lambda as (...args: never[]) => unknown, CODES.authoring, OPERATOR_FIX, FORMULA_GRAMMAR);
   const result = interpreted(parsed, [ROOT], formulaRecorder(what, fields), (reason) => `the formula of ${what} failed: ${reason}`, CODES.authoring, OPERATOR_FIX);
@@ -297,7 +330,7 @@ export function recordFormula(what: string, lambda: unknown, fields: readonly st
  * A formula value of `ast` for the SDK's own tests. Not part of the package (`@znova/sdk` exports `Num`
  * as a type only), so module code cannot reach it.
  */
-export function formulaValue(ast: FormulaJson): Num {
+export function formulaValue(ast: ManifestFormulaJson): Num {
   return num(ast);
 }
 
@@ -306,7 +339,7 @@ export function formulaValue(ast: FormulaJson): Num {
  * that the formula a ZN-M111 hint prints records (`arithmetic.ts`). The same operator scan, grammar and
  * recorder as a module's own formula; a refusal is a `DefinitionError` like there.
  */
-export function recordFormulaSource(what: string, source: string, fields: readonly string[] | undefined): FormulaJson {
+export function recordFormulaSource(what: string, source: string, fields: readonly string[] | undefined): ManifestFormulaJson {
   const found = findRecordingOperator(source);
   if (found !== undefined) throw new DefinitionError(`the formula of ${what} uses the operator ${found.operator}`, OPERATOR_FIX, CODES.authoring);
   const parsed = parseRecordedLambda(source, FORMULA_GRAMMAR);

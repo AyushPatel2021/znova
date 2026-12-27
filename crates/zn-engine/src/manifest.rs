@@ -14,10 +14,13 @@ mod view;
 use serde::{Deserialize, Serialize};
 
 pub use formula::{
-    Arith, FieldNode, Formula, MAX_SCALE, OpNode, ResultScale, Rounding, Scale, SumNode, SumOp,
-    ValueNode,
+    Arith, CURRENCY_SCALE, FieldNode, Formula, FormulaScale, MAX_SCALE, OpNode, ResultScale,
+    Rounding, Scale, SumNode, SumOp, ValueNode,
 };
-pub use logic::{Action, Ai, LOGIC_FILE, Logic, LogicFile, Param, Principal, Records, Schedule};
+pub use logic::{
+    Action, Ai, LOGIC_FILE, Logic, LogicFile, Param, Principal, PrincipalLanguage, Records,
+    Schedule,
+};
 pub use mail::{
     Accept, MAX_MAIL_EXPIRES_S, MAX_MAIL_TO, Mail, MailFrom, MailRecords, Mailbox, Replies, Stream,
     Timeline,
@@ -131,6 +134,10 @@ pub struct ModuleInfo {
     /// build, which is never applied to a non-dev database (docs/decisions.md section 5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled: Vec<String>,
+    /// The BCP 47 tag of the language the module's labels are written in (docs/decisions.md 7.20
+    /// part 8); absent is `en`, which is never written (`ZN-E479`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -372,6 +379,10 @@ pub struct Capabilities {
     /// The company model's logo and colours for templates (docs/decisions.md 7.24 part 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brand: Option<Brand>,
+    /// The model that holds currencies, and which of its fields hold the code, the decimals and the
+    /// symbol (docs/decisions.md 7.20 part 2; `ZN-E474`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<CurrencyCapability>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -541,6 +552,19 @@ pub struct RuleOps {
     pub update: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub delete: bool,
+}
+
+/// `capabilities.currency` (docs/decisions.md 7.20 part 2): field names of the declaring model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrencyCapability {
+    /// A required `string` field with a unique constraint on it alone: the ISO 4217 code.
+    pub code: String,
+    /// A required `int` field: the currency's minor unit, the decimals its amounts keep.
+    pub decimals: String,
+    /// An optional `string` field: the symbol shown beside an amount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
 }
 
 impl Capabilities {

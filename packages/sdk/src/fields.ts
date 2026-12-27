@@ -5,7 +5,7 @@
 import { type Base, chains, type FieldChain } from "./chain.ts";
 import { type Code, CODES, DefinitionError, requireFunction, requireModelId, requireSnake, requireText, SNAKE } from "./errors.ts";
 import type { CtxList, CtxValue, DateValue, EqOp, ListOp, LooseFields, Op, OrderOp } from "./filter.ts";
-import type { FormulaJson } from "./formula.ts";
+import type { ManifestFormulaJson } from "./formula.ts";
 import type { ComputeJson, FieldTypeJson, Json, OnDelete, SequenceJson, SubjectJson } from "./manifest.ts";
 
 declare const traitsKey: unique symbol;
@@ -113,7 +113,7 @@ export interface ComputeOptions {
   /** Write the result to a column, so it can be filtered and sorted on. */
   readonly store?: boolean;
   /** The recorded expression of a `formula` compute (`formula.ts`), which `function` evaluates. */
-  readonly formula?: FormulaJson;
+  readonly formula?: ManifestFormulaJson;
 }
 
 interface Common<D> {

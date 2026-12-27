@@ -57,6 +57,13 @@
           "type": "array",
           "minItems": 1,
           "items": { "type": "string", "pattern": "^((models|logic)/[a-z][a-z0-9]*(_[a-z0-9]+)*\\.ts|views/(?=[a-z0-9_]{1,70}\\.vue$)[a-z][a-z0-9]*(_[a-z0-9]+)*\\.vue)$" }
+        },
+        "language": {
+          "description": "The BCP 47 tag of the language the module's labels are written in (decisions 7.20 part 8). Absent is en, which is never written (ZN-E479).",
+          "type": "string",
+          "maxLength": 35,
+          "pattern": "^(?:[a-z]{2,3}|[a-z]{5,8})(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|[0-9]{3}))?(?:-(?:[0-9a-z]{5,8}|[0-9][0-9a-z]{3}))*$",
+          "not": { "const": "en" }
         }
       }
     },
@@ -287,7 +294,10 @@
         }
       ]
     },
-    "formula_scale": { "description": "Decimals of a cut (rule 18: at most 255, zn_sql::query::Expr scales are one byte).", "type": "integer", "minimum": 0, "maximum": 255 },
+    "formula_scale": {
+      "description": "Decimals of a cut (rule 18: at most 255, zn_sql::query::Expr scales are one byte), or \"currency\": the decimals of the target money field's currency (decisions 7.20 part 5).",
+      "oneOf": [{ "type": "integer", "minimum": 0, "maximum": 255 }, { "const": "currency" }]
+    },
     "rounding": {
       "description": "How a cut rounds (@znova/sdk/decimal Rounding). Absent: half_up, half away from zero, the default, which is never written (one form per formula).",
       "enum": ["half_even", "down", "up", "floor", "ceiling"]
@@ -309,7 +319,8 @@
         "files": { "type": "boolean" },
         "analytics": { "type": "boolean" },
         "immutable_when": { "$ref": "filter-ast.schema.json" },
-        "brand": { "$ref": "#/$defs/brand" }
+        "brand": { "$ref": "#/$defs/brand" },
+        "currency": { "$ref": "#/$defs/currency_capability" }
       }
     },
     "brand": {
@@ -321,6 +332,17 @@
         "logo": { "description": "A file field.", "$ref": "#/$defs/snake" },
         "color": { "description": "A string field holding a six-digit hex colour.", "$ref": "#/$defs/snake" },
         "accent": { "description": "A string field holding a six-digit hex colour.", "$ref": "#/$defs/snake" }
+      }
+    },
+    "currency_capability": {
+      "description": "On the model that holds currencies: the fields with the code, the decimals and the symbol (decisions 7.20 part 2). At most one installed model declares it (ZN-E474).",
+      "type": "object",
+      "required": ["code", "decimals"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "description": "A required string field with a unique constraint on it alone.", "$ref": "#/$defs/snake" },
+        "decimals": { "description": "A required int field that is not computed: the decimals the currency's amounts keep.", "$ref": "#/$defs/snake" },
+        "symbol": { "description": "A string field.", "$ref": "#/$defs/snake" }
       }
     },
     "constraint": {
@@ -456,7 +478,23 @@
         },
         "company": { "description": "ref field: the current company.", "$ref": "#/$defs/snake" },
         "companies": { "description": "ref_many field to the model of company.", "$ref": "#/$defs/snake" },
-        "tz": { "description": "Optional string field with the user's IANA time zone; calls use UTC without it.", "$ref": "#/$defs/snake" }
+        "tz": { "description": "Optional string field with the user's IANA time zone; calls use UTC without it.", "$ref": "#/$defs/snake" },
+        "language": { "$ref": "#/$defs/principal_language" }
+      }
+    },
+    "principal_language": {
+      "description": "Where a user's language is read (decisions 7.20 part 8, ZN-E478): a model of this module with one row per user.",
+      "type": "object",
+      "required": ["model", "user", "path"],
+      "additionalProperties": false,
+      "properties": {
+        "model": { "$ref": "#/$defs/qualified" },
+        "user": { "description": "Required ref field to the principal model, unique on its own.", "$ref": "#/$defs/snake" },
+        "path": {
+          "description": "At most two stored ref hops, then a non-secret string field holding a BCP 47 tag, such as language.code.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9]*(_[a-z0-9]+)*(\\.[a-z][a-z0-9]*(_[a-z0-9]+)*){0,2}$"
+        }
       }
     },
     "role": {

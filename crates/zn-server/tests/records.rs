@@ -751,6 +751,26 @@ fn the_largest_filter_settings_run_on_every_route() -> Result {
     })?
 }
 
+/// A money field keeps every digit it is given (an unconstrained `numeric`) beside its required
+/// currency, and the currency model's `decimals` takes its default when a create leaves it out.
+#[test]
+fn money_is_written_and_read_back_in_its_currency() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let (unit, _, _) = basics(&s).await?;
+        let (status, body) = s.get(ACME, USER, "demo:unit", unit).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["record"]["decimals"], json!(2), "{body}");
+        let values = json!({"unit": unit, "amount": "1234567.8900"});
+        let id = s.create(ACME, USER, "demo:price", &values).await?;
+        let (status, body) = s.get(ACME, USER, "demo:price", id).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["record"]["unit"], json!(unit), "{body}");
+        assert_eq!(body["record"]["amount"], json!("1234567.8900"), "{body}");
+        Ok(())
+    })?
+}
+
 // ── a date's midnight in the caller's own zone, each date in its offset (#810) ──
 
 /// The titles of the items whose `seen_at` matches `filter`, searched by a user in `zone`, in

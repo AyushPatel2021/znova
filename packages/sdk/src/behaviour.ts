@@ -4,7 +4,7 @@
 // Module code never shapes the glue's text, only these checked values.
 
 import { CODES, DefinitionError, MODEL_ID, SNAKE } from "./errors.ts";
-import { type FormulaJson, MAX_FORMULA_SCALE, ROUNDINGS } from "./formula.ts";
+import { CURRENCY_SCALE, type ManifestFormulaJson, type FormulaScale, MAX_FORMULA_SCALE, ROUNDINGS } from "./formula.ts";
 import type { Rounding } from "./decimal.ts";
 
 /** One per-record function of a section, and how the glue calls it. */
@@ -12,7 +12,7 @@ export type EntryJson =
   /** `computes.<field>` with `get`: one value per record. */
   | { readonly kind: "compute"; readonly model: string; readonly name: string; readonly uses: readonly string[] }
   /** `computes.<field>` with `formula`: evaluated by the bundle's runtime, no module code. */
-  | { readonly kind: "formula"; readonly model: string; readonly name: string; readonly formula: FormulaJson }
+  | { readonly kind: "formula"; readonly model: string; readonly name: string; readonly formula: ManifestFormulaJson }
   /** `defaults.<field>`: a value for each new record. */
   | { readonly kind: "default"; readonly model: string; readonly name: string }
   /** `checks.<name>` with `test` (per record) or `batch` (the rows together). */
@@ -108,21 +108,22 @@ export function readBehaviour(value: unknown): BehaviourJson {
 }
 
 /** A formula expression, checked node by node (depth capped). */
-export function readFormula(value: unknown, at: string, bad: (why: string) => never, depth = 0): FormulaJson {
+export function readFormula(value: unknown, at: string, bad: (why: string) => never, depth = 0): ManifestFormulaJson {
   if (depth > 64) bad(`${at} nests too deeply`);
   const node = typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : bad(`${at} is not an object`);
   const keys = Object.keys(node).sort().join(",");
   if (keys === "field") return { field: typeof node["field"] === "string" && PATH.test(node["field"]) ? node["field"] : bad(`${at}.field`) };
   if (keys === "value") return { value: typeof node["value"] === "string" && DECIMAL.test(node["value"]) ? node["value"] : bad(`${at}.value`) };
   const op = typeof node["op"] === "string" && FORMULA_OPS.has(node["op"]) ? node["op"] : bad(`${at}.op`);
-  const scale = (): number => (Number.isSafeInteger(node["scale"]) && (node["scale"] as number) >= 0 && (node["scale"] as number) <= MAX_FORMULA_SCALE ? (node["scale"] as number) : bad(`${at}.scale`));
+  const scale = (): FormulaScale =>
+    node["scale"] === CURRENCY_SCALE ? CURRENCY_SCALE : Number.isSafeInteger(node["scale"]) && (node["scale"] as number) >= 0 && (node["scale"] as number) <= MAX_FORMULA_SCALE ? (node["scale"] as number) : bad(`${at}.scale`);
   // A mode is written only when it is not the default (`formula.ts`), so `half_up` here is malformed too.
   const mode = (): { readonly mode?: Rounding } => {
     if (node["mode"] === undefined) return {};
     const m = node["mode"];
     return typeof m === "string" && m !== "half_up" && ROUNDINGS.includes(m as Rounding) ? { mode: m as Rounding } : bad(`${at}.mode`);
   };
-  const args = (n: number): FormulaJson[] => {
+  const args = (n: number): ManifestFormulaJson[] => {
     const list = Array.isArray(node["args"]) && node["args"].length === n ? (node["args"] as unknown[]) : bad(`${at}.args`);
     return list.map((a, i) => readFormula(a, `${at}.args/${i}`, bad, depth + 1));
   };
@@ -131,17 +132,17 @@ export function readFormula(value: unknown, at: string, bad: (why: string) => ne
     case "add":
     case "sub":
       if (keys !== "args,op") bad(`${at} keys`);
-      return { op, args: [a as FormulaJson, b as FormulaJson] };
+      return { op, args: [a as ManifestFormulaJson, b as ManifestFormulaJson] };
     case "mul":
       if (keys !== "args,op" && keys !== "args,op,scale" && keys !== "args,mode,op,scale") bad(`${at} keys`);
-      return node["scale"] === undefined ? { op, args: [a as FormulaJson, b as FormulaJson] } : { op, args: [a as FormulaJson, b as FormulaJson], scale: scale(), ...mode() };
+      return node["scale"] === undefined ? { op, args: [a as ManifestFormulaJson, b as ManifestFormulaJson] } : { op, args: [a as ManifestFormulaJson, b as ManifestFormulaJson], scale: scale(), ...mode() };
     case "div":
       if (keys !== "args,op,scale" && keys !== "args,mode,op,scale") bad(`${at} keys`);
-      return { op, args: [a as FormulaJson, b as FormulaJson], scale: scale(), ...mode() };
+      return { op, args: [a as ManifestFormulaJson, b as ManifestFormulaJson], scale: scale(), ...mode() };
     case "round": {
       if (keys !== "args,op,scale" && keys !== "args,mode,op,scale") bad(`${at} keys`);
       const [x] = args(1);
-      return { op, args: [x as FormulaJson], scale: scale(), ...mode() };
+      return { op, args: [x as ManifestFormulaJson], scale: scale(), ...mode() };
     }
     default: {
       if (keys !== "of,op,path") bad(`${at} keys`);

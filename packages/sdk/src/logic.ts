@@ -12,7 +12,7 @@ import { sentence } from "./emit.ts";
 import { DefinitionError, requireFunction, requireModelId, requireSnake, requireText } from "./errors.ts";
 import type { FieldDef } from "./fields.ts";
 import type { Path } from "./filter.ts";
-import type { ActionJson, AiMode, ParamJson, PrincipalJson, RecordsMode } from "./manifest.ts";
+import type { ActionJson, AiMode, ParamJson, PrincipalJson, PrincipalLanguageJson, RecordsMode } from "./manifest.ts";
 import { type Constraint, type Fields, requireColumnName } from "./model.ts";
 import type { Role } from "./security.ts";
 
@@ -127,6 +127,12 @@ export interface PrincipalOptions<F extends Fields> {
   readonly companies: keyof F & string;
   /** `string` field with the user's IANA time zone (`Europe/Brussels`); without it calls use UTC. */
   readonly tz?: keyof F & string;
+  /**
+   * Where a user's language is read (decisions 7.20 part 8): `model`, a model of this module with one
+   * row per user; `user`, its required `ref` to this model, unique on its own; `path`, at most two `ref`
+   * hops then a `string` field holding a BCP 47 tag (`language.code`). `zn check` resolves it (`ZN-E478`).
+   */
+  readonly language?: { readonly model: string; readonly user: string; readonly path: string };
 }
 
 /** The principal entry of the manifest; checks what can be checked on the model itself. */
@@ -158,7 +164,8 @@ export function principalJson(model: string, fields: Fields, options: PrincipalO
     if (fields[options.tz]?.secret === true) throw new DefinitionError(`principal tz ${options.tz} of ${model} cannot be secret`);
   }
   const json = { model, login: options.login, active: options.active, roles: options.roles, company: options.company, companies: options.companies };
-  return options.tz === undefined ? json : { ...json, tz: options.tz };
+  const withTz = options.tz === undefined ? json : { ...json, tz: options.tz };
+  return options.language === undefined ? withTz : { ...withTz, language: principalLanguage(model, options.language) };
 }
 
 // ── Action arguments ──
@@ -195,4 +202,27 @@ function paramsJson(action: string, params: { readonly [name: string]: FieldDef 
       ...(def.default !== undefined ? { default: def.default } : {}),
     };
   });
+}
+
+// ── A user's language (decisions 7.20 part 8) ──
+
+const LANGUAGE_PATH = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:\.[a-z][a-z0-9]*(?:_[a-z0-9]+)*){0,2}$/;
+
+/** `principal.language`, its form checked here; the model, the reference and the path are `zn check`'s. */
+function principalLanguage(model: string, language: unknown): PrincipalLanguageJson {
+  const fix = 'write language: { model: "<module>:<model>", user: "<ref field to the user>", path: "language.code" }';
+  if (typeof language !== "object" || language === null || Array.isArray(language)) {
+    throw new DefinitionError(`principal language of ${model} is ${JSON.stringify(language)}`, fix);
+  }
+  const keys = Object.keys(language).sort();
+  if (JSON.stringify(keys) !== JSON.stringify(["model", "path", "user"])) {
+    throw new DefinitionError(`principal language of ${model} has the options ${keys.join(", ") || "(none)"}`, fix);
+  }
+  const { model: of, user, path } = language as Record<string, unknown>;
+  requireModelId(`principal language model of ${model}`, of as string);
+  requireSnake(`principal language user of ${model}`, user as string);
+  if (typeof path !== "string" || !LANGUAGE_PATH.test(path)) {
+    throw new DefinitionError(`principal language path of ${model} is ${JSON.stringify(path)}`, "write at most two ref fields then the string field holding the tag, such as language.code");
+  }
+  return { model: of as string, user: user as string, path };
 }

@@ -6337,7 +6337,7 @@ measured unless marked as a guess.
     (`Formula::scale`, `ResultScale::Known(k) | Unknown`: a `decimal(p,s)` field gives `s`, `int` 0,
     `money` unknown; `add`/`sub` the larger, an exact `mul` the sum, unknown past 255; a node with a
     `scale` that scale; `sum` its term's) and refuses (ZN-E270) a `decimal(p,s)` target unless the
-    result is known and at most `s`, and a `money` target unless it is known: a `numeric(p,s)` column
+    result is known and at most `s`, and a `money` target unless it is known (`ZN-E471` since MO0, 7.20): a `numeric(p,s)` column
     rounds more decimals silently on store, which JavaScript and Rust would not, so the database never
     has to round. Precision (`p`) is checked at run time like every write (`22003`, `Overflow`, both
     `ZN-H409`). ZN-E271 keeps a formula inside one statement: at most 32 literals
@@ -10305,9 +10305,10 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     needs a new condition of the query model and comes with them in part 3b.
 - **Reserved zn-sql migration ids** (2026-12-27, lead under autopilot, #753): the cascade part 3b plan holds
   `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
-  listing of section 7.1 took `sql-0016-parked-tenants`. A pull request that needs a zn-sql id before those land
-  takes the next free one after the highest reserved here, and a reservation is removed in the change that
-  builds it. Grep `sql-00` in `crates/` and this file before choosing one.
+  listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) and
+  `sql-0018-money` (MO2, #430) are held too, since both designs picked 0017. A pull request that needs a zn-sql
+  id before those land takes the next free one after the highest reserved here, and a reservation is removed in
+  the change that builds it. Grep `sql-00` in `crates/` and this file before choosing one.
 
 ## 6. AI
 
@@ -21673,6 +21674,44 @@ values are Not now), replication, leader election (job leases as today), API gat
 **As built.** Each build pull request records here what it settled where this design left room (exact statement
 counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 
+- MO0, the contract (#428). The manifest: a formula node's `scale` is `FormulaScale` (`Digits(u16)` or `Currency`,
+  written as an integer or `"currency"`, `CURRENCY_SCALE`), `capabilities.currency` is `CurrencyCapability` (`code`,
+  `decimals`, an optional `symbol`), `principal.language` is `PrincipalLanguage` (`model`, `user`, `path`) and a
+  module's `language` an optional tag; both schema copies say the same. The registry resolves the currency once
+  (`Registry::currency()`, a `registry::Currency`, only when exactly one model declares it and its fields fit) and
+  the principal's language while it builds (`registry::Language`, at most `MAX_LANGUAGE_HOPS` = 2 hops, `ZN-E478`).
+  `zn check`: `check/money.rs` holds `ZN-E470`, `ZN-E472` to `ZN-E474` and `ZN-E479`; `ZN-E471` sits with `ZN-E270`
+  in `check/formula.rs` and takes over its money clause; `ResultScale::Currency` follows part 5 (a cut to the
+  currency, the record's own money in the target's currency, added to itself or to a whole number, or times one).
+  The work is linear in models and fields, allocates nothing for an installation without money (a finding's pointer
+  is written only for the finding), and sends no statement: every round-trip budget is unchanged. The SDK records
+  `.round("currency")` (and `times`/`div` with it), checks the three options and the module language as `zn check`
+  does, and refuses a second currency model in one module. Settled here:
+  - D1: `ZN-E471` refuses only an unknown scale; a fixed number of digits passes until MO2 renders the cut (its
+    refusal of `Known(k > 0)` comes then). The spec examples keep `.round(2)` until then, since a cut neither compiles
+    to SQL (the compiler answers it as internal) nor runs in a logic bundle (the glue refuses it, `ZN-M047`) before
+    MO1 and MO2. So `zn check` refuses any cut to the currency until MO2 as well: into a money target `ZN-E471` at the
+    cut's `scale` ("a currency cut lands with MO2"), elsewhere `ZN-E470`, since an install that answers internal is
+    worse than an early refusal with a code (lead). MO2 removes the `ZN-E471` trigger, and the plan's move of the
+    examples to `.round("currency")` is MO2's.
+  - D2: `modules/base` declares the capability and `principal.language` in MO0b, its own pull request; here only the
+    spec examples' base does (`base:currency` gains `decimals`, required, default 2; 0.2.0 to 0.3.0). That is an
+    exception to 4.2 part 11.3, under which `spec/examples` write a new key only after the pull request that reads
+    it: the reader (`ZN-E473`) refuses a money field whose currency model holds no capability, so without the
+    writer in the same pull request the money fields of the spec examples' sales and invoicing would stop passing
+    `zn check`. The exception is safe because the upgrade gate never installs `spec/examples` and no release before
+    this one serves them; `modules/` and the gate's fixture keep the order (MO0b writes base's key).
+  - D3: the catalog format is written with its code in MO6, nothing before.
+  - D4: `ZN-E479`, a module `language` that is not a tag of base's grammar, or `en`, which is the default and never
+    written (the plan named only `ZN-E470` to `ZN-E474` and `ZN-E478`).
+  - D5: in `ZN-E472`, a child's money in a `sum` counts as the target's currency into a money target (the run-time
+    check holds it, part 5) and as its own currency field into a decimal; a money target's own currency is the first
+    currency met, so one read of another currency is already a mix. `ZN-E473` stays silent while the capability itself
+    is refused (`ZN-E474`), and `decimals` may not be computed: it changes only through the decimals change (part 7).
+  - The TypeScript formula type splits: `ManifestFormulaJson` (scale a number or `"currency"`) is what a manifest
+    holds, `FormulaJson` (digits only) what `records.ts` evaluates, so the logic glue and every committed dist keep
+    their bytes until MO1.
+
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
 - MO0, the contract: the manifest schema and SDK for `capabilities.currency`, `scale: "currency"` (the IR's scale
@@ -26445,7 +26484,7 @@ Settled by this review:
 | `writes` for creates of other models (`ctx.create`) and the 2-round-trip plan it enables | the round-trip write path |
 | Recompute fan-out at scale: a benchmark of one change reaching 1,000,000 dependent rows, and a fan-out above 10,000 rows run as a job that marks the records stale until done (4 "Module authoring", round trips) | the round-trip write path, with the jobs queue |
 | The authored logic benchmark (2.1: formula, sum, check through a ref, action per 10,000 records) as a CI gate (CLAUDE.md rule 20): run on every pull request on a quiet runner and failing on a regression past a set margin; today it runs by hand | the CI benchmark job of the rule 20 gates |
-| Per-currency rounding of money formulas: an IR addition `scale: "currency"` that cuts to the record's currency decimals, replacing the fixed scale (`ZN-E270` asks a money formula for a known scale until then) | R3, the currency declaration (status background item 10, required): designed in section 7.20 (2026-12-23), built by its MO0 to MO2 |
+| Per-currency rounding of money formulas: an IR addition `scale: "currency"` that cuts to the record's currency decimals, replacing the fixed scale (`ZN-E471` asks a money formula for a known scale until then) | R3, the currency declaration (status background item 10, required): designed in section 7.20 (2026-12-23), built by its MO0 to MO2 |
 | Formula engine deviations from contracts-next 1.5-1.6, accepted 2026-12-11 (section 4 "Formula scale checks, compile and the Rust evaluator"): `Dec` scale `u16` (money inputs hold any scale), `eval` returns `Fault` (`Overflow` or `Malformed`), `ResultScale` (name), `Compiler::for_formulas`, ZN-E230 for `created_at`/`updated_at` and non-stored `get` computes | settled; C4c builds on them |
 | A bounded synchronous wait for a call's answer inside an action (D3, section 2.3 "External calls in a business flow"; not now) | realtime |
 | Optimistic saves for records (decisions 4.1 part 9): deferred by the owner (2026-12-22), at most tiny safe clicks such as starring | the owner's discussion |

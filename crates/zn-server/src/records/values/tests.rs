@@ -1,4 +1,5 @@
-//! Values between JSON and the query model, for every field kind of the demo fixture.
+//! Values between JSON and the query model: every field kind of the demo fixture's `demo:item`, and
+//! money on `demo:price`.
 
 use serde_json::{Value as Json, json};
 
@@ -209,6 +210,34 @@ fn a_file_field_takes_a_positive_file_id() {
                 .err()
                 .map(|e| (e.code, e.pointer)),
             Some(("ZN-H409", Some("/x".to_owned()))),
+            "{bad}"
+        );
+    }
+}
+
+// ── Money keeps every digit it is given ──
+
+#[test]
+fn money_takes_a_decimal_string_of_any_scale() {
+    let reg = demo();
+    let Some(amount) = reg.model("demo:price").and_then(|m| m.field("amount")) else {
+        panic!("no demo:price amount");
+    };
+    let long = "1.123456789012345678901234567890";
+    assert_eq!(
+        from_json(amount, &json!(long), "/values/amount").ok(),
+        Some(Some(Value::Decimal(long.into())))
+    );
+    assert_eq!(
+        from_json(amount, &json!("-0.5"), "/values/amount").ok(),
+        Some(Some(Value::Decimal("-0.5".into())))
+    );
+    for bad in [json!("abc"), json!("1e3"), json!(1.5), json!(true)] {
+        assert_eq!(
+            from_json(amount, &bad, "/values/amount")
+                .err()
+                .map(|e| (e.code, e.pointer)),
+            Some(("ZN-H409", Some("/values/amount".into()))),
             "{bad}"
         );
     }

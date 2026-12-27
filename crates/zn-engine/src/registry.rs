@@ -20,6 +20,8 @@ mod template;
 mod sequence;
 // Appended: views and what each model offers (docs/decisions.md 4.2 part 11).
 mod views;
+// Appended: the currency capability (docs/decisions.md 7.20 part 2).
+pub(crate) mod currency;
 
 use std::collections::{HashMap, HashSet};
 
@@ -27,7 +29,9 @@ use serde_json::Value as Json;
 use zn_sql::Ident;
 
 pub(crate) use build::build;
+pub use currency::Currency;
 pub use graph::install_set;
+pub use principal::Language;
 pub use privacy::{Edge, Erasure, Fate};
 pub use views::{Offer, Offered, View, ViewPatch};
 
@@ -251,6 +255,8 @@ pub struct Principal {
     pub companies: String,
     /// `string` field with the user's IANA time zone, when declared.
     pub tz: Option<String>,
+    /// Where a user's language is read, when declared (docs/decisions.md 7.20 part 8).
+    pub language: Option<Language>,
 }
 
 /// A module schedule (manifest `schedules`), its cron, role and model resolved.
@@ -416,6 +422,8 @@ pub struct Registry {
     /// Each module's bases, every module it depends on directly or not (4.4 part 6): built once at
     /// load, and only when a module patches a view, the merge being its one reader.
     bases: HashMap<String, HashSet<String>>,
+    /// The currency capability, resolved ([`Registry::currency`]).
+    currency: Option<Currency>,
 }
 
 impl Registry {

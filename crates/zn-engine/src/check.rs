@@ -42,6 +42,8 @@ mod view_patches;
 mod view_tree;
 // Appended: caller checks (docs/decisions.md 2.2 "Caller checks").
 mod callers;
+// Appended: money and languages (docs/decisions.md 7.20).
+mod money;
 
 /// A view merged as `zn check` merges it, for `Registry::merged`.
 pub(crate) use view_patches::merged as merged_view;
@@ -313,6 +315,22 @@ pub mod code {
     /// A caller check names `$ctx user` or `$ctx company` on a model a schedule's role writes (a
     /// warning).
     pub const CALLER_ROLE_RUN: &str = "ZN-E543";
+    // Money and languages (docs/decisions.md 7.20); `ZN-E475`-`ZN-E477` stay reserved for catalogs.
+    /// A cut to the currency's decimals in a formula whose target is not money.
+    pub const CURRENCY_CUT: &str = "ZN-E470";
+    /// A money target whose formula's result scale is not known.
+    pub const MONEY_TARGET: &str = "ZN-E471";
+    /// A formula into money or a decimal reading money of two currencies, or through a reference.
+    pub const MONEY_MIX: &str = "ZN-E472";
+    /// A money field's currency reference not a required reference to the currency model, or no
+    /// currency model.
+    pub const CURRENCY_REF: &str = "ZN-E473";
+    /// The currency capability declared twice, or naming a field that is not what its key needs.
+    pub const CURRENCY_CAPABILITY: &str = "ZN-E474";
+    /// `principal.language`: its model, its user reference or its path.
+    pub const PRINCIPAL_LANGUAGE: &str = "ZN-E478";
+    /// A module's source `language` that is not a language tag, or written as `en`.
+    pub const MODULE_LANGUAGE: &str = "ZN-E479";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -399,6 +417,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     for manifest in manifests {
         local::check(manifest, &mut findings);
         bundle::check(manifest, &mut findings);
+        money::language(manifest, &mut findings);
     }
     let registry = crate::registry::build(manifests, catalog, &mut findings);
     models::check(&registry, &mut findings);
@@ -416,6 +435,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     let clean_views = view_tree::check(&registry, &mut findings);
     view_patches::check(&registry, &clean_views, &mut findings);
     callers::check(&registry, &mut findings);
+    money::check(&registry, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();
     (registry, findings)

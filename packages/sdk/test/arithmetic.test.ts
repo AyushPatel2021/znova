@@ -449,7 +449,7 @@ test("resultScale gives every formula vector's own result scale, as zn check wor
       const input = c.inputs[path];
       return input?.kind === "int" ? 0 : input?.kind === "decimal" ? input.scale : undefined;
     });
-    assert.ok(scale !== undefined, `case ${i}: the result scale is known`);
+    assert.ok(typeof scale === "number", `case ${i}: the result scale is known digits`);
     if (c.field.kind === "decimal") assert.ok(scale <= (c.field.scale ?? -1), `case ${i}: fits decimal(p,${String(c.field.scale)})`);
     if (c.expect === null || c.expect === "overflow") continue;
     const dot = c.expect.indexOf(".");

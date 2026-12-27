@@ -21,7 +21,7 @@
          {"name": "enabled", "stable_id": 7, "label": "Enabled", "help": "Switched on", "type": {"kind": "bool"}, "default": true},
          {"name": "weight", "stable_id": 8, "label": "Weight", "help": "Heavier sorts later", "type": {"kind": "int"}, "default": 0},
          {"name": "ratio", "stable_id": 9, "label": "Ratio", "help": "A fixed-point number", "type": {"kind": "decimal", "precision": 5, "scale": 2}, "default": "10.50"},
-         {"name": "unit", "stable_id": 10, "label": "Unit", "help": "Unit of the amount", "type": {"kind": "ref", "target": "demo:unit"}},
+         {"name": "unit", "stable_id": 10, "label": "Unit", "help": "Unit of the amount", "type": {"kind": "ref", "target": "demo:unit"}, "required": true},
          {"name": "amount", "stable_id": 11, "label": "Amount", "help": "Measured in the unit", "type": {"kind": "money", "currency": "unit"}, "default": 0},
          {"name": "due", "stable_id": 12, "label": "Due", "help": "A calendar day", "type": {"kind": "date"}, "default": "2026-12-31", "pii": false},
          {"name": "seen_at", "stable_id": 13, "label": "Seen at", "help": "An instant", "type": {"kind": "datetime"}, "pii": false},
@@ -40,8 +40,10 @@
          {"kind": "unique", "name": "email", "fields": ["email"], "message": "Email already used"}
        ]},
       {"id": "demo:unit", "stable_id": 3, "label": "Unit", "help": "A unit of measure",
+       "capabilities": {"currency": {"code": "code", "decimals": "decimals"}},
        "fields": [
-         {"name": "code", "stable_id": 1, "label": "Code", "help": "Short code", "type": {"kind": "string", "max": 3}, "required": true, "pii": false}
+         {"name": "code", "stable_id": 1, "label": "Code", "help": "Short code", "type": {"kind": "string", "max": 3}, "required": true, "pii": false},
+         {"name": "decimals", "stable_id": 2, "label": "Decimals", "help": "Decimals an amount keeps", "type": {"kind": "int"}, "required": true, "default": 2}
        ],
        "constraints": [
          {"kind": "unique", "name": "code", "fields": ["code"], "message": "Code already used"}

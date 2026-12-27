@@ -149,6 +149,20 @@ pub struct Principal {
     /// for a null or unknown value, calls use `UTC`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tz: Option<String>,
+    /// Where a user's language is read (docs/decisions.md 7.20 part 8; `ZN-E478`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<PrincipalLanguage>,
+}
+
+/// `principal.language`: a model of the declaring module holding one row per user (`user`, its
+/// required `ref` to the principal model, unique on its own) and the path from that row to a `string`
+/// field holding a BCP 47 tag, through at most two `ref` hops (`language.code`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrincipalLanguage {
+    pub model: String,
+    pub user: String,
+    pub path: String,
 }
 
 /// Logic the framework runs on a timetable (`schedules.ts`): one job per firing, run as `run_as`
