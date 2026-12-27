@@ -55,14 +55,26 @@ fn has_nul(value: &serde_json::Value) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decimal(String);
 
+/// The most digits before the point Postgres's `numeric` takes from text, leading zeros not
+/// counted (131,073 raise `22003`; measured on Postgres 18, #844).
+pub const DECIMAL_INTEGER_DIGITS_MAX: usize = 131_072;
+/// The most digits after the point Postgres's `numeric` takes from text, every zero counted
+/// (16,384 raise `22003`; measured on Postgres 18, #844).
+pub const DECIMAL_FRACTION_DIGITS_MAX: usize = 16_383;
+
 impl Decimal {
-    /// `None` unless `text` is `-?digits(.digits)?`.
+    /// `None` unless `text` is `-?digits(.digits)?` within `numeric`'s limits
+    /// ([`DECIMAL_INTEGER_DIGITS_MAX`], [`DECIMAL_FRACTION_DIGITS_MAX`]).
     #[must_use]
     pub fn new(text: &str) -> Option<Self> {
         let digits = text.strip_prefix('-').unwrap_or(text);
         let (int, frac) = digits.split_once('.').unwrap_or((digits, "0"));
         let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-        (all_digits(int) && all_digits(frac)).then(|| Self(text.to_owned()))
+        (all_digits(int)
+            && all_digits(frac)
+            && int.trim_start_matches('0').len() <= DECIMAL_INTEGER_DIGITS_MAX
+            && frac.len() <= DECIMAL_FRACTION_DIGITS_MAX)
+            .then(|| Self(text.to_owned()))
     }
 
     #[must_use]

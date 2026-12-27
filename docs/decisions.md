@@ -5646,6 +5646,21 @@ measured unless marked as a guess.
   related row the role cannot read compares as empty, as for any caller).
   Sorts put nulls last and always end in `id`. Caller filters are capped (200 nodes, 1000 values per
   list, 5000 in total) so a statement stays far below Postgres' 65535 parameters.
+  Values Postgres would refuse are refused first (2026-12-27, #844; rules 18 and 19): a filter string,
+  list item or relative date holding a NUL character (`22021` in Postgres) is `ZN-F204` at its pointer,
+  checked in the compiler's one leaf before any arm that would echo the value (an enum key's); a decimal
+  past `numeric`'s text limits (131,072 integer digits, leading zeros not counted; 16,383 fraction digits,
+  every zero counted; measured on Postgres 18) is refused by `zn_sql::ddl::Decimal::new`, the one bound a
+  filter, a cursor key and a write share; an instant's offset may be at most 15:59 either way
+  (`zn_engine::compile::is_timestamp`, which the record API's write and cursor checks and the audit
+  filter call too). Backstop on reads only (`ApiError::read`): a class 22 SQLSTATE that still reaches a
+  search, count, group, grouped, read, related or audit read is `400 ZN-F204` with generic text, no
+  pointer, logged at warn with its SQLSTATE and never the value. Not in `db_answer`: there it would also
+  turn a fault of a write path into a client 400; writes keep their own mapping (`422`), and a write's
+  read-back of the committed record (`records::read::one`, which shares the read's `fetch`) maps with
+  `ApiError::db`, because `fetch` takes its mapper from the caller: a refusal after the commit is a server
+  fault, never a client 400 (tested with a policy that refuses only that read). A hand-made
+  cursor key past these bounds stays `400 ZN-H457`.
 - **Visibility:** a module references models, roles and fields of its own and of the modules it lists
   directly in `depends`; transitive dependencies are not enough, and a module never sees fields a
   dependent module added to its models (also inside its record rules and constraints). A bridge with a
@@ -26724,6 +26739,31 @@ measurement asks for one).
     does not run doctests (`cargo test --doc` stays). Recorded in section 10's table; adopted only through section
     10's rules (a release binary with its checksum pinned, as cargo-deny is, the 7-day cooldown, a row in
     `DEPENDENCIES.md`) when the shard measurements above ask for it.
+- **Lessons a script could catch** (RO6, #348; a draft list, 2026-12-28). A lesson that repeats becomes a gate
+  (CLAUDE.md "Routines"). These recorded lessons have no gate yet and a script could catch them. Each one that is
+  built goes in `tools/guard.sh`, `tools/check_repo.py` or `tools/hooks/pre_bash.py` with a self-test, and moves
+  to the RO6 row of `docs/status.md`. Lessons that need judgement (a design traced through the gates, a check of
+  every caller of a refused route) stay with the reviews. Built and moved out: a `gh` command that cannot work
+  here, a piped test run cut short and a shared Cargo target directory (`pre_bash.py`, `docs/structure.md` section 8,
+  its bullet).
+  - *A module's dist changes without a version raise.* Editing `records.ts` (the glue) or any module source moves
+    the `logic.js` sha, and the upgrade test's check 3 then fails in CI (ZN-H495), a job that is not yet required.
+    Gate: `check_repo.py --staged` and `--base` refuse a change to a module's or fixture's
+    `dist/logic.js` or `dist/manifest.json` when the `version` of its `module.ts` equals the one at the merge base
+    with `main` (in both modes), so a second dist change on a branch that already raised the version passes.
+  - *Two branches take the same migration number.* Two steps named `jobs-0005-...` met at a merge (#704). Gate:
+    `check_repo.py` refuses two framework migration ids with the same `<prefix>-<number>` defined in non-test code
+    of `crates/` (tests repeat ids on purpose), so the clash fails on the branch that merges `main`, before CI.
+  - *Debug output left in a test.* A loop printing to stderr reached a pushed commit. The temporary debug mark
+    (guard rule 5) catches only a tagged comment, and clippy's `print_stdout` does not cover stderr. Gate:
+    `check_repo.py` refuses `eprintln!` in Rust test code and `console.log`, `console.error` or
+    `process.stderr.write` in a `*.test.ts`, with an allowlist and a reason for each kept one. String literals are
+    blanked before the scan, so module code a test builds as a fixture (`confinement.test.ts`, `sandbox.test.ts`)
+    is not read as the test's own output. The first allowlist entry: `zn-engine/tests/modules.rs`, which prints the
+    shipped modules' check warnings on purpose.
+  - *A builder commit whose subject ends in `(#N)`.* `check_status_rows` reads that as already merged, and only
+    the squash merge adds it. Gate: `guard.sh --msg` (the commit-msg hook, never `--history`, since every squash
+    commit on `main` ends this way) refuses a subject ending in `(#<number>)`.
 
 ## 10. Dependencies and supply chain
 

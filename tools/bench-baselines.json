@@ -1,62 +1,67 @@
 {
+  "environment": {
+    "libc6": "2.39-0ubuntu8.14",
+    "libc6-dbg": "2.39-0ubuntu8.14",
+    "valgrind": "1:3.22.0-0ubuntu3"
+  },
   "zn-engine/views_merge": {
     "blocks": 1346355.0,
-    "iterations": 2,
-    "ir": 903709850.5
+    "ir": 904800256.5,
+    "iterations": 2
   },
   "zn-logic/currency_cut": {
     "blocks": 20.33,
-    "iterations": 10000,
-    "ir": 6916.4
+    "ir": 6916.4,
+    "iterations": 10000
   },
   "zn-obs/render": {
     "blocks": 29.0,
-    "iterations": 50,
-    "ir": 1489827.4
+    "ir": 1489925.4,
+    "iterations": 50
   },
   "zn-obs/request": {
     "blocks": 0.0,
-    "iterations": 10000,
-    "ir": 2989.8
+    "ir": 2989.8,
+    "iterations": 10000
   },
   "zn-runtime/instantiate": {
     "blocks": 280.0,
-    "iterations": 50,
-    "ir": 20190508.9
+    "ir": 20184741.5,
+    "iterations": 50
   },
   "zn-runtime/pool_call": {
     "blocks": 8.0,
-    "iterations": 10000,
-    "ir": 28105.8
+    "ir": 28062.7,
+    "iterations": 10000
   },
   "zn-server/grouped": {
     "blocks": 342.0,
-    "iterations": 1000,
-    "ir": 164908.2
+    "ir": 166342.2,
+    "iterations": 1000
   },
   "zn-server/host": {
     "blocks": 0.0,
-    "iterations": 100000,
-    "ir": 1402.3
+    "ir": 1417.7,
+    "iterations": 100000
   },
   "zn-server/layer": {
     "blocks": 34.03,
-    "iterations": 10000,
-    "ir": 22059.3
+    "ir": 22235.1,
+    "iterations": 10000
   },
   "zn-server/line": {
     "blocks": 1.0,
-    "iterations": 10000,
-    "ir": 3332.0
+    "ir": 3342.1,
+    "iterations": 10000
   },
   "zn-server/listener": {
     "blocks": 16.01,
-    "iterations": 2000,
-    "ir": 17377.4
+    "ir": 17242.9,
+    "iterations": 2000
   },
   "zn-sql/declare": {
     "blocks": 0.0,
-    "iterations": 10000,
-    "ir": 6700.0
+    "ir": 6700.0,
+    "iterations": 10000
   }
 }

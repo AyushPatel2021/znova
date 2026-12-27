@@ -211,18 +211,18 @@ detail" (read the matching bullet before changing a gate or when one fails).
   pools from `DbConfig::requests|jobs|install`, every `Semaphore::new` through `zn-fair` or `SEMAPHORE_ALLOWED`,
   secrets in `Debug` (write `Debug` by hand like zn-auth's `Token`), private paths, password-like literals and account
   file paths, check commands and `git` piped without `pipefail`, session-ending calls in a condition, null bench
-  baselines, guide and code settings, tool self-tests, status rows and numbers, the review log section, and raised
-  codes (a code row of `docs/error-codes.md` must be raised in code or say reserved), test-only crate features (also
-  forwarded through another crate's `[features]`) only in dev-dependencies, and no tokio `test-util` in any
-  manifest, `Cargo.lock` naming the dependencies of each member's manifest, one row per error code and no upper
-  wall-clock bound asserted in a Rust or TypeScript test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN`
-  the older ones (#612) and only shrinks), and a tracked Python file that imports `decimal` installs a context trapping
-  Inexact and Rounded, and a dated exception row of `DEPENDENCIES.md` ("at most YYYY-MM-DD"; the verdict read in any
-  case after any punctuation) warns 14 days before its day and fails once it has passed, and every `spec/*.schema.json`
-  has a byte-identical copy in `packages/sdk/schema/`, which holds nothing else (the schemas the SDK ships, #340).
-  Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
-  `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`, `DECIMAL_CONTEXT_ALLOWED`,
-  `VUE_IMPORT_ALLOWED`)
+  baselines or baselines without their environment, guide and code settings, tool self-tests, status rows and numbers,
+  the review log section, and raised codes (a code row of `docs/error-codes.md` must be raised in code or say
+  reserved), test-only crate features (also forwarded through another crate's `[features]`) only in dev-dependencies,
+  and no tokio `test-util` in any manifest, `Cargo.lock` naming the dependencies of each member's manifest, one row per
+  error code and no upper wall-clock bound asserted in a Rust or TypeScript test (`CLOCK_BOUND_ALLOWED` holds hang
+  guards, `CLOCK_BOUND_OPEN` the older ones (#612) and only shrinks), and a tracked Python file that imports `decimal`
+  installs a context trapping Inexact and Rounded, and a dated exception row of `DEPENDENCIES.md` ("at most
+  YYYY-MM-DD"; the verdict read in any case after any punctuation) warns 14 days before its day and fails once it has
+  passed, and every `spec/*.schema.json` has a byte-identical copy in `packages/sdk/schema/`, which holds nothing else
+  (the schemas the SDK ships, #340). Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`,
+  `UNRAISED_ALLOWED`, `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`,
+  `DECIMAL_CONTEXT_ALLOWED`, `VUE_IMPORT_ALLOWED`)
   entry needs its reason, and a stale entry fails. Also: build scripts only from an allowlist (a workspace crate with
   one in `BUILD_SCRIPT_ALLOWED` and in `deny.toml`'s `[bans.build] allow-build-scripts`, whose every name is in
   `Cargo.lock`), rule 5 (no non-test framework code under `crates/` or `packages/sdk/src` reads or imports a path into

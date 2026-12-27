@@ -53,10 +53,6 @@ const FILTER_KEYS: [&str; 5] = ["kind", "actor", "subject", "from", "to"];
 /// without the right never learns from an `Idempotency-Key` refusal that they exist.
 pub(crate) const PATHS: [&str; 2] = ["/api/v1/audit/search", "/api/v1/audit/count"];
 
-/// The longest offset an instant takes, in minutes: Postgres holds `+15:59` at most, so a later
-/// one is refused here with its pointer instead of failing in the database.
-const OFFSET_MINUTES_MAX: u32 = 15 * 60 + 59;
-
 /// `POST /audit/search` (every method reaches it: another than `POST` answers past the gate).
 pub async fn search(
     State(state): State<AppState>,
@@ -76,7 +72,8 @@ pub async fn search(
     let page = state
         .db()
         .audit_page(caller.tenant(), &filter, after, limit, count)
-        .await?;
+        .await
+        .map_err(|e| ApiError::read(&e))?;
     Ok(json::response(StatusCode::OK, written(page)))
 }
 
@@ -96,7 +93,8 @@ pub async fn count(
     let c = state
         .db()
         .audit_count(caller.tenant(), &filter, cap)
-        .await?;
+        .await
+        .map_err(|e| ApiError::read(&e))?;
     Ok(respond(
         StatusCode::OK,
         &json!({ "count": c.n, "capped": c.capped }),
@@ -178,9 +176,7 @@ fn filter(b: &Map<String, Json>) -> Result<Filter, ApiError> {
 fn instant(b: &Map<String, Json>, key: &str) -> Result<Option<String>, ApiError> {
     match b.get(key) {
         None | Some(Json::Null) => Ok(None),
-        Some(Json::String(s)) if zn_engine::compile::is_timestamp(s) && offset_held(s) => {
-            Ok(Some(s.clone()))
-        }
+        Some(Json::String(s)) if zn_engine::compile::is_timestamp(s) => Ok(Some(s.clone())),
         Some(_) => Err(refused(
             &format!("/{key}"),
             format!(
@@ -188,22 +184,6 @@ fn instant(b: &Map<String, Json>, key: &str) -> Result<Option<String>, ApiError>
                  within +-15:59"
             ),
         )),
-    }
-}
-
-/// Whether the offset of an instant `is_timestamp` took is one Postgres holds: `Z`, or `+HH:MM` /
-/// `-HH:MM` of at most [`OFFSET_MINUTES_MAX`] minutes.
-fn offset_held(s: &str) -> bool {
-    if s.ends_with('Z') {
-        return true;
-    }
-    let Some(zone) = s.len().checked_sub(6).and_then(|at| s.get(at..)) else {
-        return false;
-    };
-    let minutes = |p: Option<&str>| p.and_then(|p| p.parse::<u32>().ok());
-    match (minutes(zone.get(1..3)), minutes(zone.get(4..6))) {
-        (Some(h), Some(m)) => h * 60 + m <= OFFSET_MINUTES_MAX,
-        _ => false,
     }
 }
 
