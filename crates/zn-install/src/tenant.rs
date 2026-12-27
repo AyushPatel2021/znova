@@ -91,10 +91,13 @@ pub(crate) struct Context<'a> {
 /// reads a field another due compute writes) is recomputed in dependency order before any module is
 /// recorded, so a run that stopped part way recomputes the same set again, resuming each step.
 /// The recompute pages add to `paging` as they go, so a caller still reads them when the steps
-/// fail (the executor logs them with a hold); the report holds them too.
+/// fail (the executor logs them with a hold); the report holds them too. Unless the tenant is
+/// `held`, a reference its logic sets that would point at a record a delete job is deleting ends
+/// the steps with [`InstallError::Frozen`], the page or load that met it rolled back.
 pub(crate) async fn sync(
     c: &Context<'_>,
     tenant: TenantId,
+    held: bool,
     paging: &mut recompute::Paging,
 ) -> Result<TenantReport, InstallError> {
     let begin = || InstallError::db(format!("opening a transaction for tenant {}", tenant.0));
@@ -112,7 +115,7 @@ pub(crate) async fn sync(
         Ok((before, roles))
     })
     .await?;
-    let data = Box::pin(shipped::load::run(c, tenant)).await?;
+    let data = Box::pin(shipped::load::run(c, tenant, !held)).await?;
     let mut report = TenantReport {
         tenant,
         roles,
@@ -169,6 +172,7 @@ pub(crate) async fn sync(
         page_budget: c.page_budget,
         page_statement: c.page_statement,
         clock: &c.clock,
+        frozen_refs: !held,
     };
     for &call in &scheduled {
         report.recomputed += recompute::run(&job, call, paging).await?;

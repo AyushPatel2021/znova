@@ -1700,9 +1700,10 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   `crates/zn-install/tests/cascade_hold.rs`). Left: the start (its edge guard and the comparison of a job's
   edges with `pg_constraint`), the job, the overlay and the jobs route (part 3b), the request switch and the
   answer's contract change (part 3c, which also closes the two unlocked walks #741 left: one past
-  `ZN_LOCK_CAP`, and a redo grown past it; decisions 2.2 "Left for part 3"), the trash and purge on the same walk (part 4). Prerequisite of part 3b:
-  no job starts until the install executor's recompute pages and a shipped load's own recomputes check
-  computed references against records being deleted (decisions 2.2).
+  `ZN_LOCK_CAP`, and a redo grown past it; decisions 2.2 "Left for part 3"), the trash and purge on the same walk (part 4). Part 3b step 1:
+  the install executor's recompute pages and a shipped load's settle and created records check the references
+  their logic sets against records being deleted, and a hit passes the tenant over (decisions 2.2 "The install's
+  own references"; tests in `crates/zn-install/tests/cascade_refs.rs`); the rest of part 3b follows its plan.
   Follow-up (P2, with part 3b): a retired reference keeps its foreign key until the next release's contract,
   so a delete too big for one request through its table will answer `ZN-H445` for a release cycle; the remedy
   is `zn migrate --contract` once the old release stopped, and the start's refusal should say so.
