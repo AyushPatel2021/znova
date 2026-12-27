@@ -39,7 +39,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, Config, Connection, NoTls};
 
 pub use lane::{BACKOFF_FIRST, BACKOFF_MAX, Lane, LaneStat, LaneStats, jitter};
@@ -96,7 +95,7 @@ use aggregate::{AggregateSlot, Aggregates};
 use crate::decode::Cell;
 use crate::error::DbError;
 use crate::meter;
-use crate::param::texts;
+use crate::param::{texts, typed};
 use crate::query::{
     Aggregate, GroupedRead, MAX_ANSWER_CELLS, Read, Select, Statement, TenantId, Value, Whole as _,
 };
@@ -595,14 +594,6 @@ where
     .abort_handle()
 }
 
-/// Every parameter is declared `text`; the cast in the SQL gives it its type.
-fn text_params(texts: &[Option<String>]) -> Vec<(&(dyn ToSql + Sync), Type)> {
-    texts
-        .iter()
-        .map(|t| (t as &(dyn ToSql + Sync), Type::TEXT))
-        .collect()
-}
-
 /// Runs a rendered statement and decodes every row.
 pub(crate) async fn run(client: &Client, st: &Statement) -> Result<Vec<Row>, DbError> {
     let rows = run_raw(client, st).await?;
@@ -615,7 +606,7 @@ pub(crate) async fn run_raw(
     st: &Statement,
 ) -> Result<Vec<tokio_postgres::Row>, DbError> {
     let texts = texts(&st.params);
-    let refs = text_params(&texts);
+    let refs = typed(&texts, &st.sql);
     let _sent = meter::send(1);
     Ok(client.query_typed(&st.sql, &refs).await?)
 }
@@ -623,7 +614,7 @@ pub(crate) async fn run_raw(
 /// Runs a rendered statement that returns no rows; returns the affected row count.
 pub(crate) async fn execute(client: &Client, st: &Statement) -> Result<u64, DbError> {
     let texts = texts(&st.params);
-    let refs = text_params(&texts);
+    let refs = typed(&texts, &st.sql);
     let _sent = meter::send(1);
     Ok(client.execute_typed(&st.sql, &refs).await?)
 }
@@ -1346,7 +1337,7 @@ pub(crate) async fn stream_raw(
     st: &Statement,
 ) -> Result<(tokio_postgres::RowStream, meter::Sent), DbError> {
     let texts = texts(&st.params);
-    let refs = text_params(&texts);
+    let refs = typed(&texts, &st.sql);
     let sent = meter::send(1);
     let rows = client.query_typed_raw(&st.sql, refs).await?;
     Ok((rows, sent))

@@ -169,7 +169,7 @@ impl Writer {
     }
 
     /// Binds `v` and writes `$n::<cast>`, for a value whose SQL type is not its own kind's (a local
-    /// time bound as text and cast to `timestamp`); shared like [`Writer::value`].
+    /// time sent as text, declared `timestamp`); shared like [`Writer::value`].
     pub(crate) fn typed(&mut self, v: Value, cast: &'static str) {
         self.shared(v, cast, false, "");
     }
