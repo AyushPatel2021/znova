@@ -854,9 +854,11 @@ impl<'s> ScopeChecks<'s> {
 /// `ZN-H403`, and so does every check of the run when the delete's own scope (`delete_scope`)
 /// reads one, since the delete would then match on old values: a record never leaves its scope
 /// unchecked. The caller checks of every such record run before the delete in both cases: those
-/// whose scope stays for after the write by one statement of their own ([`Writer::check_callers`]),
-/// sent only when a check runs on one. One statement per model and scope, only when such a record
-/// is deleted (rule 17).
+/// whose scope stays for after the write ride the caller-check statement of the records checked
+/// now ([`Writer::check_scopes_and`]), so a scope refusal of those answers first, or, when every
+/// record waits, take one statement of their own ([`Writer::check_callers`]), sent only when a check
+/// runs on one; a waiting record's `ZN-H950` then answers before its own scope check after the
+/// write. One statement per model and scope, only when such a record is deleted (rule 17).
 async fn check_before_delete<'s>(
     w: &Writer<'s>,
     model: &Model,
@@ -890,19 +892,26 @@ async fn check_before_delete<'s>(
     }
     // The caller checks of a row whose scope waits run now all the same: gone after the delete, it
     // would match no check (decisions 2.2 "Caller checks": they run before any delete of the call).
-    if later.iter().any(|j| !j.fires.is_empty()) {
-        let now: Vec<Written<'_>> = later.iter().map(Judged::written).collect();
-        w.check_callers(&now).await?;
+    // With rows due they ride the scope check's caller-check statement, which reads the scopes
+    // first, so a scope refusal of a due row answers before `ZN-H950`; alone they take one statement.
+    {
+        let now: Vec<Written<'_>> = later
+            .iter()
+            .filter(|j| !j.fires.is_empty())
+            .map(Judged::written)
+            .collect();
+        let due: Vec<Written<'_>> = due.iter().map(Judged::written).collect();
+        if due.is_empty() {
+            w.check_callers(&now).await?;
+        } else {
+            w.check_scopes_and(&due, &now).await?;
+        }
     }
     for mut judged in later {
         judged.fires.clear();
         checks.check(judged);
     }
-    if due.is_empty() {
-        return Ok(());
-    }
-    let due: Vec<Written<'_>> = due.iter().map(Judged::written).collect();
-    w.check_scopes(&due).await
+    Ok(())
 }
 
 /// Whether `cond` reads a stored computed column (`stored`, by table) on any path: its own columns

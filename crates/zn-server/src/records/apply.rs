@@ -1039,10 +1039,32 @@ impl Writer<'_> {
     /// `ZN-H403`, `ZN-H444`, `ZN-H950`, a caller check that does not compile (`500`), database
     /// errors.
     pub async fn check_scopes(&self, written: &[Written<'_>]) -> Result<(), ApiError> {
+        self.check_scopes_and(written, &[]).await
+    }
+
+    /// [`Writer::check_scopes`] over `written`, judging in the same caller-check statement the caller
+    /// checks of `callers_only` too, rows whose scope waits for after the write
+    /// (`ops::check_before_delete`): no round trip of their own, and a scope refusal of `written`
+    /// still answers before any `ZN-H950`.
+    ///
+    /// # Errors
+    /// As [`Writer::check_scopes`].
+    pub async fn check_scopes_and(
+        &self,
+        written: &[Written<'_>],
+        callers_only: &[Written<'_>],
+    ) -> Result<(), ApiError> {
         let taken = self.take_targets();
         let targets = free_targets(&taken)?;
         every_target_checked(written.len(), &targets)?;
-        let judging = callers::failing(self.state, self.caller, written)?;
+        let joined: Vec<Written<'_>>;
+        let judged_rows = if callers_only.is_empty() {
+            written
+        } else {
+            joined = written.iter().chain(callers_only).copied().collect();
+            &joined
+        };
+        let judging = callers::failing(self.state, self.caller, judged_rows)?;
         let checks: Vec<(&Model, &Scope, i64)> =
             written.iter().map(|w| (w.model, w.scope, w.id)).collect();
         let judged = async {
@@ -1054,7 +1076,7 @@ impl Writer<'_> {
         let (scoped, judged) = tokio::join!(self.scopes_inside(&checks, &targets, &taken), judged);
         scoped?;
         if let (Some(statement), Some(found)) = (&judging, judged?)
-            && let Some(refused) = statement.refusal(&found, written)
+            && let Some(refused) = statement.refusal(&found, judged_rows)
         {
             return Err(refused);
         }
@@ -1100,9 +1122,10 @@ impl Writer<'_> {
 
     /// The caller-check half of [`Writer::check_scopes`] alone, for rows whose scope is judged
     /// later: a row a write set deletes after creating or updating it, while its scope still waits
-    /// for after the write (`ops::check_before_delete`). Gone by then, the row would match no check,
-    /// so its caller checks are judged here, before the delete. One statement, only when a check
-    /// runs on one of `written`.
+    /// for after the write (`ops::check_before_delete`), when no row of the run is checked before the
+    /// delete ([`Writer::check_scopes_and`] judges them otherwise). Gone by then, the row would match
+    /// no check, so its caller checks are judged here, before the delete. One statement, only when a
+    /// check runs on one of `written`.
     ///
     /// # Errors
     /// `ZN-H950`, a caller check that does not compile (`500`), database errors.
