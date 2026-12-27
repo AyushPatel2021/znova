@@ -110,7 +110,9 @@ znova/
                                   one related list paged on its own (`records/related.rs`,
                                   `.../records/{id}/related/{field}`), paged groups
                                   (`records/group.rs`, groupable by zn-engine's `compile::group::term`,
-                                  the rule `zn check` applies to a view's default grouping);
+                                  the rule `zn check` applies to a view's default grouping), each
+                                  group with its first records (`records/grouped.rs`, the `records`
+                                  part; `tests/grouped.rs`);
                                   `tests/answers.rs`;
                                   answers written in one pass into bytes that own their
                                   answer memory until freed (`records/json.rs`; decisions 3
@@ -190,8 +192,9 @@ znova/
                                   roles: `manifest/mail.rs`, `registry/mail.rs` (ids, shape, expiry,
                                   model and roles: `ZN-E301`-`E303`), `check/mail.rs` (paths,
                                   subject slots, sends, mailboxes: `E300`, `E303`-`E306`),
-                                  `tests/mail.rs`; `paths.rs`: declared filter, sort and login
-                                  paths and the index that covers each (`paths/tests.rs`), read by
+                                  `tests/mail.rs`; `paths.rs`: declared filter, sort, login and
+                                  view grouping paths (`paths/grouped.rs`) and the index that covers
+                                  each (`paths/tests.rs`), read by
                                   `check/indexes.rs` (warnings `ZN-E330`, `E331`) and the planner
                                   (`check/models.rs` `unplanned`, run by `check()` only: `ZN-E335` for a `where` check the
                                   planner refuses, `ZN-M060`; `manifest` exports `CHECK_UNPLANNED_FIX` and
@@ -245,7 +248,10 @@ znova/
                                   `render/read.rs` (a continued page split by runs as a chain of
                                   parts, `keyset::split`; walked live in `tests/keyset.rs`),
                                   nested `record[]` decoded in `decode/records.rs`,
-                                  the answer typed in `db/read.rs`; `render/adjust.rs`: `Adjust`, a
+                                  the answer typed in `db/read.rs`; each group with its first
+                                  records, `query::GroupedRead` rendered in `render/grouped.rs` and
+                                  decoded in `db/read/grouped.rs` (`Db::grouped`, `tests/grouped.rs`);
+                                  `render/adjust.rs`: `Adjust`, a
                                   stored sum moved by its owners' deltas; `render/links.rs`:
                                   `InsertLinks`, the links of many records of one `ref_many` field in
                                   one statement (two arrays); point lookups prepared per reader

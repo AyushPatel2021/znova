@@ -130,7 +130,8 @@ Grouped records read (#602, VK3 PR 1; decisions 4.2 part 3): the group route's `
 `zn-server` `records/grouped.rs` (search's fields, order and joins; cut by `page::fit_grouped`), indexed by a
 view's default grouping (`zn_engine::paths` `grouped.rs`: its shown terms, then the default order), tested in
 `crates/zn-sql/tests/grouped.rs` (answers, the byte cut, the plans: one index range per group, the null group too)
-and `crates/zn-server/tests/grouped.rs` (search continues a group, cuts with `next`, refusals, trust, admission).
+and `crates/zn-server/tests/grouped.rs` (search continues a group, cuts with `next`, refusals, trust, admission);
+bench `zn-server/grouped` (fit and render, 20 groups of 20).
 
 ## Tooling, private research, release checklist
 

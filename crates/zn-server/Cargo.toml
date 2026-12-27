@@ -63,3 +63,11 @@ harness = false
 [[bench]]
 name = "listener"
 harness = false
+
+[[bench]]
+name = "grouped"
+harness = false
+
+# The iterations of a bench measured before its baseline exists (tools/bench.py).
+[package.metadata.zn-bench.iterations]
+grouped = 1000
