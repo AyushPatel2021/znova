@@ -125,7 +125,7 @@ declare module "node:child_process" {
     destroy(): void;
   }
   interface Writable {
-    end(data: string): void;
+    end(data: string | Uint8Array): void;
     destroy(): void;
     on(event: "error", listener: (error: Error) => void): void;
   }
