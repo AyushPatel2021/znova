@@ -474,3 +474,24 @@ test("the hint cap is per folder when one parser reads many folders", async () =
   );
   assert.equal(small?.hints.more, 0);
 });
+
+test("resultScale gives every currency vector a scale its target takes: the currency's or 0 into money, digits within the scale into a decimal", () => {
+  const vectors = JSON.parse(readFileSync(join(REPO, "spec", "vectors", "formula.json"), "utf8")) as {
+    readonly currency: readonly {
+      readonly formula: FormulaJson;
+      readonly inputs: Readonly<Record<string, { readonly kind: string; readonly scale?: number }>>;
+      readonly field: { readonly kind: string; readonly scale?: number };
+    }[];
+  };
+  for (const [i, c] of vectors.currency.entries()) {
+    // The record's own money is in the target's currency; a child's money is not known statically.
+    const scale = resultScale(c.formula, (path) => {
+      const input = c.inputs[path];
+      if (input?.kind === "money") return path.includes(".") ? undefined : "currency";
+      return input?.kind === "int" ? 0 : input?.kind === "decimal" ? input.scale : undefined;
+    });
+    if (c.field.kind === "money") assert.ok(scale === "currency" || scale === 0, `case ${i}: ${JSON.stringify(c.formula)} has scale ${String(scale)}`);
+    else assert.ok(typeof scale === "number" && scale <= (c.field.scale ?? -1), `case ${i}: ${JSON.stringify(c.formula)} has scale ${String(scale)}`);
+  }
+  assert.ok(vectors.currency.length >= 450);
+});

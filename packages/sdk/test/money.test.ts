@@ -12,6 +12,10 @@ import { CURRENCY_SCALE, hasCurrencyCut, type ManifestFormulaJson, recordFormula
 import { currencyOf, glue, visibleFields, withCurrencyDepends } from "../src/glue.ts";
 import { defineModel, f, unique } from "../src/index.ts";
 import type { ManifestJson } from "../src/manifest.ts";
+import type { Batch } from "../src/logic-types.ts";
+import * as decimal from "../src/decimal.ts";
+import * as records from "../src/records.ts";
+import type { FormulaMoney } from "../src/records.ts";
 import { defineModule, MAX_LANGUAGE_TAG } from "../src/module.ts";
 import { build, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
@@ -196,4 +200,27 @@ export const O = model("crm:order", {
     assert.match(logic, /__znRecords\.formula\(__znS\[\d+\], "total", __znS\[\d+\], __znS\[\d+\], batch, __znDecimal, __znS\[\d+\]\);/);
     assert.ok(logic.includes(String.raw`{\"decimals\":\"currency.decimals\"}`), "the money context in the glue's data");
   });
+});
+
+test("the bundle's evaluator cuts to the record's own decimals, also inside a sum over rows in another currency, and through the batch path", () => {
+  const money: FormulaMoney = { decimals: "currency.decimals" };
+  // A cut inside a sum's term over rows whose currency (with other decimals) is not the record's: the term reads
+  // no money, so nothing mixes, and every cut takes the record's 2 decimals, never a row's 4.
+  const ast = formula((o) => o.lines.sum((l: O) => l.weight.round("currency")));
+  const row = { currency: { id: "7", decimals: "2" }, lines: [{ weight: "1.005", currency: { id: "9", decimals: "4" } }, { weight: "2.125", currency: { id: "9", decimals: "4" } }] };
+  assert.equal(records.evaluate(ast, row, decimal, money), "3.14");
+  // Without the context a cut to the currency is an internal error; a formula without one needs none.
+  assert.throws(() => records.evaluate(ast, row, decimal), /^Error: ZN-S360: /);
+  assert.equal(records.evaluate(formula((o) => o.q.round(2)), { q: "1.005" }, decimal), "1.01");
+  // The decimals as the server loads an int (a bigint), and their bounds.
+  const cut = formula((o) => o.q.round("currency"));
+  assert.equal(records.evaluate(cut, { q: "1.5", currency: { decimals: 0n } }, decimal, money), "2");
+  assert.equal(records.evaluate(cut, { q: "1.5", currency: { decimals: 18n } }, decimal, money), "1.500000000000000000");
+  for (const d of [19n, -1n, "2.0", "x", 2.5]) assert.throws(() => records.evaluate(cut, { q: "1.5", currency: { decimals: d } }, decimal, money), /^Error: ZN-S363: /, String(d));
+  assert.throws(() => records.evaluate(cut, { q: "1.5", currency: null }, decimal, money), /^Error: ZN-H411: /);
+  // The batch path: the decimals through the currency reference the shape loads.
+  const shape = { q: { k: "decimal" }, currency: { k: "ref", s: { decimals: { k: "int" } } } } as const;
+  const currency = { length: 1, offsets: Uint32Array.from([0, 1]), cols: { id: BigInt64Array.from([7n]), decimals: BigInt64Array.from([1n]) }, valid: {} };
+  const batch = { length: 1, cols: { id: BigInt64Array.from([1n]), q: ["1.25"], currency }, valid: {} } as unknown as Batch;
+  assert.deepEqual(records.formula(cut, "total", { k: "money" }, shape, batch, decimal, money), { cols: { total: ["1.3"] } });
 });

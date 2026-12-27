@@ -2452,8 +2452,7 @@ TOOL_TEST_REASONS = {
     "tools/base_data.py": "a generator run by hand on a downloaded, hash-pinned data set; zn-build's data check "
                           "checks every file it writes on every build of modules/",
     "tools/formula_vectors.py": "a generator: check_vectors runs it and compares spec/vectors/formula.json byte for "
-                                "byte, and packages/sdk/test/formula-vectors.test.ts runs every ops and formulas "
-                                "vector and checks the money groups' shape until MO1b consumes them",
+                                "byte, and packages/sdk/test/formula-vectors.test.ts runs every vector",
     "tools/generate_vectors.py": "a generator: check_vectors runs it and compares spec/vectors/generate.json byte "
                                  "for byte, and packages/sdk/test/generate-vectors.test.ts runs every vector",
 }
