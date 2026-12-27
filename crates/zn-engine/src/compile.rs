@@ -364,11 +364,10 @@ impl Ctx {
     /// The `Ctx` for a caller with a user (zn-server builds it from the principal, decisions 7.1):
     /// `today` in the user's time zone `zone`, an IANA name the database knows: take it only from the
     /// database's zone table (zn-server checks the principal's `tz` there, else passes [`UTC`]), since
-    /// an unchecked name reaches Postgres in every day filter and fails there as 22023, a 500. `None` when
-    /// `companies` is empty or
-    /// does not hold `company`: a current company the user does not work in, or a stand-in for none,
-    /// would let `$ctx company` reach rows of another company (`!=` and `not_in` most of all), so such
-    /// a caller fails closed. With [`Ctx::role_run`] the only constructor.
+    /// an unchecked name reaches Postgres in every day filter and fails there as 22023, a 500. `None`
+    /// when `companies` is empty or does not hold `company`: a current company the user does not work
+    /// in, or a stand-in for none, would let `$ctx company` reach rows of another company (`!=` and
+    /// `not_in` most of all), so such a caller fails closed. With [`Ctx::role_run`] the only constructor.
     #[must_use]
     pub fn for_user(
         tenant: i64,
