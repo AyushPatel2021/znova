@@ -853,7 +853,10 @@ impl<'s> ScopeChecks<'s> {
 /// path ([`reads_stored`]) stays for after the write, where a deleted record still answers
 /// `ZN-H403`, and so does every check of the run when the delete's own scope (`delete_scope`)
 /// reads one, since the delete would then match on old values: a record never leaves its scope
-/// unchecked. One statement per model and scope, only when such a record is deleted (rule 17).
+/// unchecked. The caller checks of every such record run before the delete in both cases: those
+/// whose scope stays for after the write by one statement of their own ([`Writer::check_callers`]),
+/// sent only when a check runs on one. One statement per model and scope, only when such a record
+/// is deleted (rule 17).
 async fn check_before_delete<'s>(
     w: &Writer<'s>,
     model: &Model,
@@ -871,7 +874,7 @@ async fn check_before_delete<'s>(
         &mut vec![(ROOT_ALIAS, &model.table)],
         stored,
     );
-    let mut due = Vec::new();
+    let (mut due, mut later) = (Vec::new(), Vec::new());
     for judged in taken {
         if deletes_on_stored
             || reads_stored(
@@ -880,10 +883,20 @@ async fn check_before_delete<'s>(
                 stored,
             )
         {
-            checks.check(judged);
+            later.push(judged);
         } else {
             due.push(judged);
         }
+    }
+    // The caller checks of a row whose scope waits run now all the same: gone after the delete, it
+    // would match no check (decisions 2.2 "Caller checks": they run before any delete of the call).
+    if later.iter().any(|j| !j.fires.is_empty()) {
+        let now: Vec<Written<'_>> = later.iter().map(Judged::written).collect();
+        w.check_callers(&now).await?;
+    }
+    for mut judged in later {
+        judged.fires.clear();
+        checks.check(judged);
     }
     if due.is_empty() {
         return Ok(());

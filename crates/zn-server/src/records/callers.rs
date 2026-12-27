@@ -309,7 +309,9 @@ pub async fn judge(
             }],
         })
         .await;
-    // Read only: nothing to keep.
+    // Read only: nothing to keep. A rollback the server is not told of (`ZN-S321`) closes the
+    // connection, which rolls back as well, as dropping the transaction would: either way nothing
+    // of it stays, so its answer is not needed.
     let _ = tx.rollback().await;
     Ok(found?.is_empty())
 }

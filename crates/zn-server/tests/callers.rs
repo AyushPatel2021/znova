@@ -15,7 +15,10 @@
 //! 4. a user in 5,001 companies, `$ctx companies` read as one array (`ZN_COMPANIES_INLINE` 100,000)
 //!    or through the membership `EXISTS` (1,000 and 0), refused and allowed alike;
 //! 5. an unreadable record answers exactly like a missing one; a held and a suspended tenant get
-//!    their own answers before any check; the written values never reach the answer.
+//!    their own answers before any check; the written values never reach the answer;
+//! 6. a record the caller may update but not read is refused exactly like a readable one;
+//! 7. a row a write set updates and then deletes runs its caller checks before the delete, whether
+//!    its scope is checked then or, reading a stored compute, after the write.
 
 mod common;
 
@@ -335,6 +338,19 @@ fn an_unreadable_record_answers_like_a_missing_one() -> Result {
         let hidden = s.patch(ACME, ALICE, CONTACT, 4, &body).await?;
         let missing = s.patch(ACME, ALICE, CONTACT, 999, &body).await?;
         assert_eq!(err(&hidden).0, StatusCode::NOT_FOUND, "{}", hidden.1);
+        // The message names the id asked for, nothing more; the rest is the same to the byte.
+        assert_eq!(
+            hidden.1["message"],
+            json!("record 4 is not found"),
+            "{}",
+            hidden.1
+        );
+        assert_eq!(
+            missing.1["message"],
+            json!("record 999 is not found"),
+            "{}",
+            missing.1
+        );
         let mut h = hidden.1.clone();
         let mut m = missing.1.clone();
         for b in [&mut h, &mut m] {
@@ -421,9 +437,9 @@ fn vector_model(sales: &mut Json) -> Result {
 }
 
 /// Every meaning case, on a row of `sales:vector` holding its values (company and owner), in a tenant whose companies
-/// 3, 4 and 9 exist besides the fixture's: a user (7, company 3, companies 3 and 4) with `$ctx
-/// companies` bound as an array (the default 1,000) and read through the membership `EXISTS` on
-/// the user's company links (0), and a run as a role. The portal caller comes with #502: its cases
+/// 3, 4 and 9 exist besides the fixture's: as the user its `caller` names (its company and
+/// companies) with `$ctx companies` bound as an array (the default 1,000) and read through the
+/// membership `EXISTS` on that user's company links (0), or as a run as a role. The portal caller comes with #502: its cases
 /// are counted, never judged here.
 #[test]
 fn every_meaning_vector_judges_the_same_on_the_write_paths_statement() -> Result {
@@ -436,20 +452,12 @@ fn every_meaning_vector_judges_the_same_on_the_write_paths_statement() -> Result
         let t = s.acme.0;
         s.owner(&format!(
             "INSERT INTO base_company (tenant_id, id, name) VALUES
-               ({t}, 3, 'Three'), ({t}, 4, 'Four'), ({t}, 9, 'Nine');
-             INSERT INTO base_user (tenant_id, id, name, login, active, company) VALUES
-               ({t}, 7, 'Seven', 'seven@example.org', true, 3);
-             INSERT INTO base_user__companies (tenant_id, source, target) VALUES
-               ({t}, 7, 3), ({t}, 7, 4)"
+               ({t}, 3, 'Three'), ({t}, 4, 'Four'), ({t}, 9, 'Nine')"
         ))
         .await?;
         let today = Date::new(2026, 12, 27).ok_or("a date")?;
-        let user = Ctx::for_user(t, 7, 3, vec![3, 4], today, 0).ok_or("a user context")?;
-        let callers = [
-            ("user", user.clone()),
-            ("user", user.with_inline_companies(0)),
-            ("role_run", Ctx::role_run(t, today)),
-        ];
+        // Each user a case names, with its companies as links for the membership `EXISTS`.
+        let mut seeded: Vec<(i64, i64, Vec<i64>)> = Vec::new();
         let (mut judged, mut portal) = (0, 0);
         for (i, case) in vectors("meaning")?
             .as_array()
@@ -457,11 +465,21 @@ fn every_meaning_vector_judges_the_same_on_the_write_paths_statement() -> Result
             .iter()
             .enumerate()
         {
-            let kind = case["caller"]["kind"].as_str().ok_or("a caller kind")?;
-            if kind == "portal" {
-                portal += 1;
-                continue;
-            }
+            let caller = &case["caller"];
+            let ctxs = match caller["kind"].as_str().ok_or("a caller kind")? {
+                "portal" => {
+                    portal += 1;
+                    continue;
+                }
+                "role_run" => vec![Ctx::role_run(t, today)],
+                "user" => {
+                    let user = user_of(&s, caller, &mut seeded).await?;
+                    let ctx = Ctx::for_user(t, user.0, user.1, user.2, today, 0)
+                        .ok_or("a user context")?;
+                    vec![ctx.clone(), ctx.with_inline_companies(0)]
+                }
+                other => return Err(format!("{}: caller kind {other}", case["name"]).into()),
+            };
             let id = 100 + i64::try_from(i)?;
             let value = |key: &str| {
                 case["row"][key]
@@ -477,7 +495,7 @@ fn every_meaning_vector_judges_the_same_on_the_write_paths_statement() -> Result
             .await?;
             let filter: Filter = serde_json::from_value(case["filter"].clone())?;
             let want = case["passes"].as_bool().ok_or("passes")?;
-            for (_, ctx) in callers.iter().filter(|(k, _)| *k == kind) {
+            for ctx in &ctxs {
                 let passes = zn_server::records::judge(&s.state, ctx, VECTOR, &filter, id)
                     .await
                     .map_err(|e| format!("{}: {e:?}", case["name"]))?;
@@ -489,4 +507,218 @@ fn every_meaning_vector_judges_the_same_on_the_write_paths_statement() -> Result
         assert_eq!((judged, portal), (31, 6));
         Ok(())
     })?
+}
+
+/// The user `caller` names (`user`, `company`, `companies`), its row and company links written the
+/// first time it is met (each company too, when the fixture lacks it), so the membership `EXISTS`
+/// reads what the array binds. A user named again with other companies fails the test.
+async fn user_of(
+    s: &Server,
+    caller: &Json,
+    seeded: &mut Vec<(i64, i64, Vec<i64>)>,
+) -> Result<(i64, i64, Vec<i64>)> {
+    let id = caller["user"].as_i64().ok_or("a caller user")?;
+    let company = caller["company"].as_i64().ok_or("a caller company")?;
+    let companies = caller["companies"]
+        .as_array()
+        .ok_or("caller companies")?
+        .iter()
+        .map(|c| c.as_i64().ok_or("a company id"))
+        .collect::<std::result::Result<Vec<i64>, _>>()?;
+    let user = (id, company, companies);
+    if let Some(known) = seeded.iter().find(|u| u.0 == id) {
+        assert_eq!(known, &user, "user {id} named with other companies");
+        return Ok(user);
+    }
+    let t = s.acme.0;
+    let mut ids = user.2.clone();
+    ids.push(company);
+    let rows = |f: &dyn Fn(i64) -> String| ids.iter().map(|&c| f(c)).collect::<Vec<_>>().join(", ");
+    let mut script = format!(
+        "INSERT INTO base_company (tenant_id, id, name) VALUES {} ON CONFLICT DO NOTHING;
+         INSERT INTO base_user (tenant_id, id, name, login, active, company) VALUES
+           ({t}, {id}, 'User {id}', 'user{id}@example.org', true, {company})",
+        rows(&|c| format!("({t}, {c}, 'Company {c}')")),
+    );
+    if !user.2.is_empty() {
+        let links: Vec<String> = user.2.iter().map(|c| format!("({t}, {id}, {c})")).collect();
+        script.push_str(&format!(
+            ";\n INSERT INTO base_user__companies (tenant_id, source, target) VALUES {}",
+            links.join(", ")
+        ));
+    }
+    s.owner(&script).await?;
+    seeded.push(user.clone());
+    Ok(user)
+}
+
+// ── An updatable record the caller cannot read | #817 review ──
+
+/// A line Mia may update but not read (a read-only rule hides lines described `Secret`; the update
+/// scope does not) still runs its check when she raises it to 600 units, and the refusal says
+/// exactly what the same update of a readable line says: nothing of the record.
+#[test]
+fn an_updatable_record_the_caller_cannot_read_is_refused_like_a_readable_one() -> Result {
+    zn_sql::block_on(async {
+        let hide = json!({
+            "name": "hide_secret", "model": "sales:order_line",
+            "filter": ["description", "!=", "Secret"], "ops": { "read": true },
+        });
+        let (s, _, open) = lines_fixture(Some(hide)).await?;
+        let other = s
+            .create(
+                ACME,
+                ALICE,
+                "sales:order",
+                &order("U1", RICH, &[("Ink", "1", "0.01")]),
+            )
+            .await?;
+        let hidden = line_of(&s, other).await?;
+        let t = s.acme.0;
+        s.owner(&format!(
+            "UPDATE sales_order_line SET description = 'Secret' \
+             WHERE tenant_id = {t} AND id = {hidden}"
+        ))
+        .await?;
+        let (status, _) = s.get(ACME, MIA, "sales:order_line", hidden).await?;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "the Secret line is unreadable"
+        );
+        let body = json!({ "version": 1, "values": { "quantity": "600" } });
+        let readable = s.patch(ACME, MIA, "sales:order_line", open, &body).await?;
+        let unreadable = s
+            .patch(ACME, MIA, "sales:order_line", hidden, &body)
+            .await?;
+        assert_eq!(
+            readable.0,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{}",
+            readable.1
+        );
+        assert_eq!(
+            body_of(&readable.1),
+            json!({
+                "code": "ZN-H950",
+                "message": "At most 499 units",
+                "pointer": "/values/quantity",
+                "caller_check": { "model": "sales:order_line", "check": "few_units",
+                                  "field": "quantity" },
+            })
+        );
+        assert_eq!(
+            (unreadable.0, body_of(&unreadable.1)),
+            (readable.0, body_of(&readable.1)),
+            "{}",
+            unreadable.1
+        );
+        Ok(())
+    })?
+}
+
+// ── A row updated then deleted in one write set | #817 review ──
+
+/// The shop with a caller check on order lines (`few_units`: under 500 units, unless the caller
+/// added the line) and the rule `rule`, Mia
+/// (a manager, who runs `run_ops`) and an order of Alice's with one line of 1 unit at 0.01 (600
+/// of them stay within the customer's credit limit).
+async fn lines_fixture(rule: Option<Json>) -> Result<(Server, i64, i64)> {
+    let s = shop_patched(zn_sql::db::LOCK_CAP, &move |sales| {
+        let line = sales["models"]
+            .as_array_mut()
+            .and_then(|m| m.iter_mut().find(|m| m["id"] == "sales:order_line"))
+            .ok_or("no order lines")?;
+        let check = json!({ "kind": "caller", "name": "few_units",
+            "filter": { "or": [["quantity", "<", "500"], ["created_by", "=", { "$ctx": "user" }]] },
+            "message": "At most 499 units", "field": "quantity" });
+        match line["constraints"].as_array_mut() {
+            Some(list) => list.push(check),
+            None => line["constraints"] = json!([check]),
+        }
+        if let Some(rule) = &rule {
+            sales["rules"]
+                .as_array_mut()
+                .ok_or("no rules")?
+                .push(rule.clone());
+        }
+        Ok(())
+    })
+    .await?;
+    let anchor = s
+        .create(
+            ACME,
+            ALICE,
+            "sales:order",
+            &order("U0", RICH, &[("Pen", "1", "0.01")]),
+        )
+        .await?;
+    let line = line_of(&s, anchor).await?;
+    Ok((s, anchor, line))
+}
+
+/// The id of the first line of order `order`, as Mia reads it.
+async fn line_of(s: &Server, order: i64) -> Result<i64> {
+    let asked = json!({ "filter": ["order", "=", order] });
+    let (_, lines) = s
+        .post(ACME, MIA, "sales:order_line", "search", &asked)
+        .await?;
+    Ok(lines["records"][0]["id"].as_i64().ok_or("no line")?)
+}
+
+/// Mia raises the line to 600 units, then deletes it, in one write set: `422 ZN-H950` names the
+/// update, and nothing is written.
+async fn raised_then_deleted(rule: Option<Json>) -> Result {
+    let (s, anchor, line) = lines_fixture(rule).await?;
+    let ops = json!([
+        { "op": "update", "model": "sales:order_line", "id": line.to_string(),
+          "values": { "quantity": "600" } },
+        { "op": "delete", "model": "sales:order_line", "id": line.to_string() },
+    ]);
+    let body = json!({ "ids": [anchor], "args": { "ops": ops.to_string() } });
+    let answer = s
+        .post(ACME, MIA, "sales:order", "actions/run_ops", &body)
+        .await?;
+    assert_eq!(answer.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", answer.1);
+    assert_eq!(
+        body_of(&answer.1),
+        json!({
+            "code": "ZN-H950",
+            "message": "At most 499 units",
+            "pointer": "/ops/0/values/quantity",
+            "caller_check": { "model": "sales:order_line", "check": "few_units",
+                              "field": "quantity", "op": 0 },
+        })
+    );
+    let (status, read) = s.get(ACME, MIA, "sales:order_line", line).await?;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["record"]["quantity"], json!("1.0000"), "{read}");
+    Ok(())
+}
+
+/// A plain scope is checked before the delete, with the caller checks in the same round trip.
+#[test]
+fn a_row_updated_then_deleted_is_judged_before_the_delete() -> Result {
+    zn_sql::block_on(raised_then_deleted(None))?
+}
+
+/// An update scope reading a stored compute (`amount`) waits for after the write; the caller check
+/// of the row it deletes runs before the delete all the same.
+#[test]
+fn a_row_whose_scope_reads_a_stored_compute_is_judged_before_the_delete() -> Result {
+    zn_sql::block_on(raised_then_deleted(Some(json!({
+        "name": "priced_lines", "model": "sales:order_line",
+        "filter": ["amount", "<", "100000"], "ops": { "update": true },
+    }))))?
+}
+
+/// A delete whose own scope reads a stored compute keeps every check of the run for after the
+/// write; the caller checks still run before the delete.
+#[test]
+fn a_delete_scope_reading_a_stored_compute_judges_the_callers_before_the_delete() -> Result {
+    zn_sql::block_on(raised_then_deleted(Some(json!({
+        "name": "priced_deletes", "model": "sales:order_line",
+        "filter": { "and": [["amount", "<", "100000"], ["quantity", ">=", "1"]] },
+        "ops": { "delete": true },
+    }))))?
 }

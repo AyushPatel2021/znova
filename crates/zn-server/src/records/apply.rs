@@ -1097,6 +1097,25 @@ impl Writer<'_> {
         }
         Ok(())
     }
+
+    /// The caller-check half of [`Writer::check_scopes`] alone, for rows whose scope is judged
+    /// later: a row a write set deletes after creating or updating it, while its scope still waits
+    /// for after the write (`ops::check_before_delete`). Gone by then, the row would match no check,
+    /// so its caller checks are judged here, before the delete. One statement, only when a check
+    /// runs on one of `written`.
+    ///
+    /// # Errors
+    /// `ZN-H950`, a caller check that does not compile (`500`), database errors.
+    pub async fn check_callers(&self, written: &[Written<'_>]) -> Result<(), ApiError> {
+        let Some(statement) = callers::failing(self.state, self.caller, written)? else {
+            return Ok(());
+        };
+        let found = self.tx.failing(&statement.query).await?;
+        match statement.refusal(&found, written) {
+            Some(refused) => Err(refused),
+            None => Ok(()),
+        }
+    }
 }
 
 /// `checks` grouped by model and scope, in the order each group first appears, each group's ids
