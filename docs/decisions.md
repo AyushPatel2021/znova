@@ -22050,6 +22050,26 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   and the re-cut pages). The bench `zn-sql/currency_cut` (a recompute of `price x rate` cut to the currency in the
   six modes and a sum with its mix, rendered) measures 98,233.1 instructions and 173 heap blocks per iteration, two
   statements rendered with their texts and parameters (its baseline from `bench-measure.yml` on the branch).
+  The choices taken while building MO2a (lead, 2026-12-28, final), each with its reason:
+  - (a) `PARALLEL SAFE` is a `FunctionSpec` flag (`parallel_safe`), set for the six money functions only. A sum over
+    a large model may run as a parallel plan, which an unmarked function forbids; marking every immutable function
+    instead would change the existing ones, read as drift by the upgrade test's schema compare, for no gain. A
+    volatile function with the flag is refused, since Postgres would trust a false claim.
+  - (b) Two `OFFSET 0` fences per money root, `"zn$k<k>"` (the decimals read) and `"zn$m<k>"` (their `zn_money_d`),
+    charged one node and two fences. The fences stop the planner from pulling the read up into every cut, so a
+    record's decimals are read and range-checked once however many cuts the formula holds; the charge is the one
+    zn-engine's `ZN-E271` counts, so a formula `zn check` accepts never meets `ZN-S311` when it renders.
+  - (c) `CurrencyTable {table, decimals}` names the currency table and its decimals column; the renderer picks the
+    alias. The caller knows the model (the registry's currency), zn-sql knows only names, and an alias chosen by
+    the renderer cannot clash with a nested money's or another fence's.
+  - (d) `Fit` carries its own `CurrencyTable`. Each fitted column is then complete alone, as a `Money` is, the
+    renderer needs no lookup outside the statement, and a model whose money fields name different currency
+    fields needs no special case.
+  - (e) `AdjustMix.of` holds one currency per owner, parallel to the owners' array, and the caller refuses itself a
+    batch whose children of one owner carry two currencies (`ZN-H871`). One of two currencies always differs from
+    the owner's, whatever the owner's is, so that refusal is never wrong; the caller holds every delta before it
+    sends them, so it costs no statement and names the record. The statement then compares one currency per owner
+    with the owner row's in `<mixed>`, and the array stays one entry per owner.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
