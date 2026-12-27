@@ -125,6 +125,8 @@ Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's
 aggregates never hold the scanners every list needs; insights reuse it (decisions 4.1 part 5). Tested in
 `crates/zn-sql/tests/aggregate.rs` and `crates/zn-server/tests/aggregates.rs`.
+Grouped records read (#602, VK3 PR 1; decisions 4.2 part 3): the group route's `records` part, one statement
+(`zn_sql::query::GroupedRead`, `render/grouped.rs`, `Db::grouped`, decoded in `db/read/grouped.rs`).
 
 ## Tooling, private research, release checklist
 

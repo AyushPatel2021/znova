@@ -986,3 +986,91 @@ impl Whole for Read {
         false
     }
 }
+
+// ── The grouped records read (docs/decisions.md 4.2 part 3, #602) ──
+
+/// The records of each group of a [`GroupedRead`]: per group, its first `cap` rows of `from` in
+/// `order` (plus one, to learn whether it holds more), with the records their `ref` columns name
+/// and their files, read by one lateral per group. Like a [`Nested`] read without its join to a
+/// parent row: a row belongs to a group when each of its `keys` columns holds the group's key.
+///
+/// Each key column says whether it may hold nulls: a column that never does is matched by one
+/// `=` branch, a nullable one by two branches gated on the group's key (`= key` when it is set,
+/// `IS NULL` when it is not), each one index range; past [`crate::render::GATED_NULL_TERMS`]
+/// nullable keys, one null-safe branch (`IS NOT DISTINCT FROM`), which no index range serves.
+/// Every branch orders by its key columns first, then by `order`, so the null branch is one index
+/// range too (docs/decisions.md 4.2 part 3, "key columns first").
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupRecords {
+    pub from: TableRef,
+    /// Columns of `from` (or of its refs' aliases) per record.
+    pub columns: Vec<Col>,
+    /// Per group term, in the order of the groups' keys: the column of `from` it reads, and
+    /// whether it may hold nulls.
+    pub keys: Vec<(Col, bool)>,
+    /// The caller's read scope and the request's filter on `from.alias`: the rows the groups
+    /// count, without the group page's keyset.
+    pub filter: Cond,
+    /// The records the rows' `ref` columns name.
+    pub refs: Vec<RefJoin>,
+    /// The files the rows' `file` columns name, with their blobs.
+    pub files: Vec<FileJoin>,
+    /// Ends in a unique column, so the cut at `cap` is stable.
+    pub order: Vec<OrderBy>,
+    /// At most [`crate::render::MAX_LIMIT`].
+    pub cap: u32,
+    /// The byte lengths of the names each column's value is written under ([`Names`]).
+    pub names: Vec<u32>,
+}
+
+/// A page of groups, each with its count, its measures and its first records, in one statement
+/// and one snapshot (docs/decisions.md 4.2 part 3): the group page is `groups`, an [`Aggregate`]
+/// whose first measure is the count and whose `limit` is the page; each group's `ref` keys are
+/// joined under their targets' read scopes (`key_refs`, each [`RefJoin::column`] one of
+/// `groups.group_by`); each group's records are `records`. Rendered by
+/// [`crate::render::grouped_read`] / [`crate::render::scoped_grouped_read`]; run with
+/// [`crate::Db::grouped`], which decodes the answer into [`crate::db::GroupedRows`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupedRead {
+    pub groups: Aggregate,
+    pub key_refs: Vec<RefJoin>,
+    pub records: GroupRecords,
+}
+
+impl GroupedRead {
+    /// Most values the answer can hold, as the statement sends them and the decoder reads them
+    /// (`render/grouped.rs`, `db/read/grouped.rs`): per group its keys, two per `ref` key (id and
+    /// display), its measures (the count among them), its records' array, and `cap + 1` records of
+    /// their columns, two per ref and [`FILE_WIDTH`] per file. Times the page, `groups.limit`
+    /// (one group without a grouping; a page without a limit has no bound and counts as
+    /// `u64::MAX`). Saturates, so it only ever errs on the large side.
+    #[must_use]
+    pub fn cells(&self) -> u64 {
+        let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        let r = &self.records;
+        let records = u64::from(r.cap).saturating_add(1).saturating_mul(width(
+            r.columns.len(),
+            r.refs.len(),
+            r.files.len(),
+        ));
+        let group = wide(self.groups.group_by.len())
+            .saturating_add(wide(self.key_refs.len()).saturating_mul(2))
+            .saturating_add(wide(self.groups.measures.len()))
+            .saturating_add(1)
+            .saturating_add(records);
+        let page = match (self.groups.group_by.is_empty(), self.groups.limit) {
+            (true, _) => 1,
+            (false, Some(limit)) => u64::from(limit),
+            (false, None) => u64::MAX,
+        };
+        page.saturating_mul(group)
+    }
+}
+
+impl Whole for GroupedRead {
+    /// Always: each group's count and measures are computed over every row of the filter in that
+    /// group, like an [`Aggregate`]'s; only the records each group lists are a page.
+    fn whole(&self) -> bool {
+        true
+    }
+}

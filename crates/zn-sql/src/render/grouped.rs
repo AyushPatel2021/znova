@@ -1,0 +1,507 @@
+//! The grouped records read as one statement ([`GroupedRead`], docs/decisions.md 4.2 part 3): the
+//! page of groups (an aggregate in key order, its first measure the count), each `ref` key joined
+//! under its target's read scope, and per group a lateral read of its first records, all in one
+//! snapshot.
+//!
+//! Scoped (on a scanner), grouped by a nullable `state`:
+//!
+//! ```text
+//! SELECT "zn$g".*, "k1"."id", "k1"."name", "zn$r"."a"
+//! FROM (SELECT set_config('zn.tenant_id', ($1::int8)::text, true) AS "t") AS "zn$t"
+//! CROSS JOIN LATERAL (SELECT "t0"."state" AS "c0", count(*) AS "c1", sum("t0"."amount") AS "c2"
+//!   FROM <table> AS "t0" WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND <scope, filter, keyset>
+//!   GROUP BY "t0"."state" ORDER BY "t0"."state" ASC NULLS LAST LIMIT $g) AS "zn$g"
+//! [LEFT JOIN <target> AS "k1" ON <tenant> AND "k1"."id" = "zn$g"."c0" AND <target scope>]
+//! LEFT JOIN LATERAL (SELECT array_agg(ROW("zn$x"."c0", ...) ORDER BY "zn$x"."o0" ...) AS "a" FROM (
+//!   (SELECT <columns>, <refs>, <files>, <order keys> FROM (SELECT "g1".* FROM <table> AS "g1"
+//!      WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND <scope, filter>
+//!      AND "zn$g"."c0" IS NOT NULL AND "g1"."state" = "zn$g"."c0"
+//!      ORDER BY "g1"."state" ASC NULLS LAST, <order> LIMIT $r) AS "g1" LEFT JOIN ...)
+//!   UNION ALL (... AND "zn$g"."c0" IS NULL AND "g1"."state" IS NULL ...)) AS "zn$x") AS "zn$r" ON true
+//! ORDER BY "zn$g"."c0" ASC NULLS LAST
+//! ```
+//!
+//! The page's keyset sits in the aggregate's filter only: the records of a group are every row of
+//! the filter holding its key. A key column that never holds null is matched by one `=` branch; a
+//! nullable one by two branches, each gated by a one-time condition on the group's key, so a group
+//! reads exactly one branch and each branch is one index range; past [`GATED_NULL_TERMS`] nullable
+//! keys the branches would multiply, so one null-safe branch reads them (`IS NOT DISTINCT FROM`, no
+//! index range: the lane's limits bound it). Every branch orders by its key columns first, then by
+//! the records' order: Postgres does not take `k IS NULL` as fixing `k` for the sort, so only the
+//! key-first order makes the null branch one index range (measured, docs/decisions.md 4.2 part 3).
+//! An order all descending and sorted nulls first (the reverse of its ascending twin) writes the keys
+//! `DESC NULLS FIRST` too, so the whole branch order is the reverse of the index's and a backward
+//! scan reads it.
+//!
+//! The plain form (inside a transaction that set the tenant) is the same without `zn$t`.
+
+use super::cond::and_filter;
+use super::read::{direction, file_columns, file_join, out, ref_columns, ref_join};
+use super::writer::{TENANT, Writer};
+use super::{TENANT_SETTING, agg_name, check_limit, order};
+use crate::error::RenderError;
+use crate::query::{
+    Agg, Col, Dir, FILE_WIDTH, GroupRecords, GroupedRead, OrderBy, RefJoin, Statement, Value,
+};
+
+/// Nullable key columns a group's records are read for by gated branches, one index range each
+/// (two branches per such key, so at most four); with more, one null-safe branch reads them. A
+/// plan shape, not a setting: it bounds the statement's size, never the data.
+pub const GATED_NULL_TERMS: usize = 2;
+
+/// The plain form, for use inside a transaction that set the tenant.
+///
+/// # Errors
+/// `ZN-S301` a group limit or records cap above [`super::MAX_LIMIT`], `ZN-S302` no measures or no
+/// record columns, `ZN-S303` record keys that do not match the grouping one for one, `ZN-S304` an
+/// alias shadowing one in scope, `ZN-S307`, `ZN-S309` a column on an alias out of scope or a `ref`
+/// key that is no group term, `ZN-S306`, `ZN-S308`.
+pub fn grouped_read(q: &GroupedRead) -> Result<Statement, RenderError> {
+    grouped_in(q, false, None)
+}
+
+/// The form that sets the tenant itself: one statement, one implicit transaction, one snapshot.
+///
+/// # Errors
+/// As [`grouped_read`].
+pub fn scoped_grouped_read(q: &GroupedRead) -> Result<Statement, RenderError> {
+    grouped_in(q, true, None)
+}
+
+/// [`scoped_grouped_read`] that first calls the relaxed-column guard with `until`, like
+/// [`super::guarded_read`]: a read trusting the view never takes a snapshot past it.
+///
+/// # Errors
+/// As [`grouped_read`].
+pub fn guarded_grouped_read(q: &GroupedRead, until: &str) -> Result<Statement, RenderError> {
+    grouped_in(q, true, Some(until))
+}
+
+fn grouped_in(
+    q: &GroupedRead,
+    scoped: bool,
+    guard: Option<&str>,
+) -> Result<Statement, RenderError> {
+    let g = &q.groups;
+    check_limit(g.limit)?;
+    if g.measures.is_empty() {
+        return Err(RenderError::Empty("grouped read measures"));
+    }
+    if q.records.keys.len() != g.group_by.len() {
+        return Err(RenderError::RowWidth {
+            row: 0,
+            expected: g.group_by.len(),
+            got: q.records.keys.len(),
+        });
+    }
+    let mut w = Writer::new(g.tenant.0);
+    let mark = w.sql.len();
+    group_page(&mut w, q, scoped)?;
+    let page = w.sql.split_off(mark);
+    let mut refs = Vec::with_capacity(q.key_refs.len());
+    for r in &q.key_refs {
+        refs.push(key_join(&mut w, q, r)?);
+    }
+    let joins = w.sql.split_off(mark);
+    let outer: Vec<String> = (0..g.group_by.len()).map(group_col).collect();
+    records_lateral(&mut w, &q.records, &outer, "zn$r", scoped)?;
+    let records = w.sql.split_off(mark);
+    w.push("SELECT \"zn$g\".*");
+    let mut n = 0;
+    for (r, alias) in q.key_refs.iter().zip(&refs) {
+        w.push(", ");
+        w.ident(alias);
+        w.push(".\"id\"");
+        key_out(&mut w, &mut n);
+        if let Some(d) = &r.display {
+            w.push(", ");
+            w.ident(alias);
+            w.push(".");
+            w.ident(d);
+            key_out(&mut w, &mut n);
+        }
+    }
+    w.push(", \"zn$r\".\"a\" FROM ");
+    if scoped {
+        w.push("(SELECT set_config('");
+        w.push(TENANT_SETTING);
+        w.push("', (");
+        w.push(TENANT);
+        w.push(")::text, true) AS \"t\"");
+        if let Some(until) = guard {
+            w.push(" WHERE \"");
+            w.push(crate::control::GUARD_FUNCTION);
+            w.push("\"(");
+            w.bound(Value::Text(until.to_owned()), "text", "");
+            w.push(") = 0");
+        }
+        w.push(") AS \"zn$t\" CROSS JOIN LATERAL ");
+    }
+    w.push(&page);
+    w.push(&joins);
+    w.push(&records);
+    for (i, _) in g.group_by.iter().enumerate() {
+        w.push(if i == 0 { " ORDER BY " } else { ", " });
+        w.push(&group_col(i));
+        w.push(" ASC NULLS LAST");
+    }
+    for _ in &q.key_refs {
+        w.leave();
+    }
+    w.finish()
+}
+
+/// `"zn$g"."c<i>"`: group key `i` as the group page answers it.
+fn group_col(i: usize) -> String {
+    format!("\"zn$g\".\"c{i}\"")
+}
+
+/// A key join's output name, `"k<n>"`, so the select list names no column twice.
+fn key_out(w: &mut Writer, n: &mut usize) {
+    w.push(" AS \"k");
+    w.push(&n.to_string());
+    w.push("\"");
+    *n += 1;
+}
+
+/// `(SELECT <keys> AS "c<i>", <measures> AS "c<k+j>" FROM <table> AS <alias> WHERE <tenant> AND
+/// <filter> GROUP BY <keys> ORDER BY <keys> ASC NULLS LAST LIMIT $g) AS "zn$g"`.
+fn group_page(w: &mut Writer, q: &GroupedRead, scoped: bool) -> Result<(), RenderError> {
+    let page = &q.groups;
+    w.enter(&page.from.alias)?;
+    w.push("(SELECT ");
+    let mut at = 0;
+    for column in &page.group_by {
+        if at > 0 {
+            w.push(", ");
+        }
+        w.col(column)?;
+        out(w, &mut at);
+    }
+    for (agg, column) in &page.measures {
+        if at > 0 {
+            w.push(", ");
+        }
+        w.push(agg_name(*agg));
+        match (agg, column) {
+            (_, Some(c)) => w.col(c)?,
+            (Agg::Count, None) => w.push("*"),
+            (other, None) => return Err(RenderError::MeasureWithoutColumn(*other)),
+        }
+        w.push(")");
+        out(w, &mut at);
+    }
+    super::from_where(w, &page.from.table, &page.from.alias, scoped);
+    and_filter(w, &page.filter)?;
+    for (n, column) in page.group_by.iter().enumerate() {
+        w.push(if n == 0 { " GROUP BY " } else { ", " });
+        w.col(column)?;
+    }
+    for (n, column) in page.group_by.iter().enumerate() {
+        w.push(if n == 0 { " ORDER BY " } else { ", " });
+        w.col(column)?;
+        w.push(" ASC NULLS LAST");
+    }
+    if let Some(limit) = page.limit {
+        w.push(" LIMIT ");
+        w.value(&Value::Int(limit.into()));
+    }
+    w.push(") AS \"zn$g\"");
+    w.leave();
+    Ok(())
+}
+
+/// ` LEFT JOIN <target> AS <alias> ON <tenant> AND <alias>.id = "zn$g"."c<i>" AND <filter>`, `i`
+/// the group term `r.column` is; the alias stays in scope for the select list. Returns it.
+fn key_join(w: &mut Writer, q: &GroupedRead, r: &RefJoin) -> Result<crate::Ident, RenderError> {
+    let Some(i) = q.groups.group_by.iter().position(|c| *c == r.column) else {
+        return Err(RenderError::UnknownAlias(format!(
+            "{}.{} is no group term",
+            r.column.alias.as_str(),
+            r.column.column.as_str()
+        )));
+    };
+    w.enter(&r.from.alias)?;
+    w.push(if r.inner { " JOIN " } else { " LEFT JOIN " });
+    w.ident(&r.from.table);
+    w.push(" AS ");
+    w.ident(&r.from.alias);
+    w.push(" ON ");
+    w.tenant_filter(&r.from.alias);
+    w.push(" AND ");
+    w.ident(&r.from.alias);
+    w.push(".\"id\" = ");
+    w.push(&group_col(i));
+    and_filter(w, &r.filter)?;
+    Ok(r.from.alias.clone())
+}
+
+/// How one branch matches a key column against the group's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Match {
+    /// `<column> = <key>`: a column that never holds null.
+    Equal,
+    /// `<key> IS NOT NULL AND <column> = <key>`: a nullable column, the group's key set.
+    Set,
+    /// `<key> IS NULL AND <column> IS NULL`: a nullable column, the null group.
+    Unset,
+    /// `<column> IS NOT DISTINCT FROM <key>`: past [`GATED_NULL_TERMS`] nullable columns.
+    Same,
+}
+
+/// The branches that read the records of `keys` (each its nullability): every combination of
+/// [`Match::Set`] and [`Match::Unset`] over the nullable keys when there are at most
+/// [`GATED_NULL_TERMS`], else one branch of [`Match::Same`]; [`Match::Equal`] for the others.
+fn branches(keys: &[(Col, bool)]) -> Vec<Vec<Match>> {
+    let nullable = keys.iter().filter(|(_, n)| *n).count();
+    if nullable > GATED_NULL_TERMS {
+        return vec![
+            keys.iter()
+                .map(|(_, n)| if *n { Match::Same } else { Match::Equal })
+                .collect(),
+        ];
+    }
+    let mut out = vec![Vec::with_capacity(keys.len())];
+    for (_, n) in keys {
+        if *n {
+            out = out
+                .into_iter()
+                .flat_map(|b| {
+                    [Match::Set, Match::Unset].map(|m| {
+                        let mut b = b.clone();
+                        b.push(m);
+                        b
+                    })
+                })
+                .collect();
+        } else {
+            for b in &mut out {
+                b.push(Match::Equal);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `order` is the reverse of its ascending twin: every term descending and sorted nulls
+/// first (`zn_engine::compile::order`), which a backward scan of the ascending index reads.
+fn twin(order: &[OrderBy]) -> bool {
+    !order.is_empty() && order.iter().all(|o| o.dir == Dir::Desc && o.nulls_first)
+}
+
+/// `LEFT JOIN LATERAL (SELECT array_agg(ROW(...) ORDER BY ...) AS "a" FROM (<branch> UNION ALL
+/// ...) AS "zn$x") AS <name> ON true`: the first `r.cap` records (plus one) of the group whose keys
+/// are the texts `outer` (one per key of `r`, each a column of the enclosing statement), read by
+/// one branch per [`branches`] (docs/decisions.md 4.2 part 3). The scope, filter, key columns,
+/// joins and select list are rendered once and pasted into each branch (placeholders carry their
+/// numbers), so each value is bound once.
+///
+/// # Errors
+/// `ZN-S301` a cap above [`super::MAX_LIMIT`], `ZN-S302` no columns, `ZN-S303` `outer` of another
+/// length than the keys, `ZN-S304`, `ZN-S309`, `ZN-S306`, `ZN-S308`.
+pub(super) fn records_lateral(
+    w: &mut Writer,
+    r: &GroupRecords,
+    outer: &[String],
+    name: &str,
+    scoped: bool,
+) -> Result<(), RenderError> {
+    check_limit(Some(r.cap))?;
+    if r.columns.is_empty() {
+        return Err(RenderError::Empty("grouped records columns"));
+    }
+    if outer.len() != r.keys.len() {
+        return Err(RenderError::RowWidth {
+            row: 0,
+            expected: r.keys.len(),
+            got: outer.len(),
+        });
+    }
+    array_head(w, r);
+    w.enter(&r.from.alias)?;
+    let text = branch_text(w, r, scoped)?;
+    for (b, matches) in branches(&r.keys).iter().enumerate() {
+        if b > 0 {
+            w.push(" UNION ALL ");
+        }
+        branch(w, r, &text, matches, outer);
+    }
+    w.push(") AS \"zn$x\") AS \"");
+    w.push(name);
+    w.push("\" ON true");
+    for _ in 0..=r.refs.len() + 2 * r.files.len() {
+        w.leave();
+    }
+    Ok(())
+}
+
+/// ` LEFT JOIN LATERAL (SELECT array_agg(ROW("zn$x"."c0", ...) ORDER BY "zn$x"."o0" ...) AS "a"
+/// FROM (`: one record per element, in the records' order.
+fn array_head(w: &mut Writer, r: &GroupRecords) {
+    let width = r.columns.len()
+        + r.refs
+            .iter()
+            .map(|j| 1 + usize::from(j.display.is_some()))
+            .sum::<usize>()
+        + FILE_WIDTH * r.files.len();
+    w.push(" LEFT JOIN LATERAL (SELECT array_agg(ROW(");
+    for k in 0..width {
+        w.push(if k == 0 {
+            "\"zn$x\".\"c"
+        } else {
+            ", \"zn$x\".\"c"
+        });
+        w.push(&k.to_string());
+        w.push("\"");
+    }
+    w.push(")");
+    for (k, o) in r.order.iter().enumerate() {
+        w.push(if k == 0 { " ORDER BY " } else { ", " });
+        w.push("\"zn$x\".\"o");
+        w.push(&k.to_string());
+        w.push("\"");
+        direction(w, o);
+    }
+    w.push(") AS \"a\" FROM (");
+}
+
+/// The text every branch of [`records_lateral`] shares, rendered once.
+struct BranchText {
+    /// The tenant, scope and filter.
+    filter: String,
+    /// Each key column, as `"<alias>"."<column>"`.
+    inner: Vec<String>,
+    /// ` ORDER BY <keys>, <order>`.
+    ordered: String,
+    /// The bound `cap + 1`.
+    limit: String,
+    /// The `ref` and file joins.
+    joins: String,
+    /// The select list: columns, joins' columns, then the order keys as `"o<k>"`.
+    select: String,
+}
+
+/// [`BranchText`] of `r`, its alias entered (and its joins' aliases, left by the caller).
+fn branch_text(w: &mut Writer, r: &GroupRecords, scoped: bool) -> Result<BranchText, RenderError> {
+    let mark = w.sql.len();
+    if scoped {
+        w.push("\"zn$t\".\"t\" IS NOT NULL AND ");
+    }
+    w.tenant_filter(&r.from.alias);
+    and_filter(w, &r.filter)?;
+    let filter = w.sql.split_off(mark);
+    let mut inner = Vec::with_capacity(r.keys.len());
+    for (c, _) in &r.keys {
+        w.col(c)?;
+        inner.push(w.sql.split_off(mark));
+    }
+    // Key columns first, then the records' order (see the module notes).
+    let (dir, nulls_first) = if twin(&r.order) {
+        (Dir::Desc, true)
+    } else {
+        (Dir::Asc, false)
+    };
+    let mut by: Vec<OrderBy> = r
+        .keys
+        .iter()
+        .map(|(c, _)| OrderBy {
+            col: c.clone(),
+            dir,
+            nulls_first,
+        })
+        .collect();
+    by.extend(r.order.iter().cloned());
+    order(w, &by)?;
+    let ordered = w.sql.split_off(mark);
+    w.value(&Value::Int(i64::from(r.cap) + 1));
+    let limit = w.sql.split_off(mark);
+    for j in &r.refs {
+        ref_join(w, j)?;
+    }
+    for f in &r.files {
+        file_join(w, f)?;
+    }
+    let joins = w.sql.split_off(mark);
+    let mut k = 0;
+    for (j, c) in r.columns.iter().enumerate() {
+        if j > 0 {
+            w.push(", ");
+        }
+        w.col(c)?;
+        out(w, &mut k);
+    }
+    ref_columns(w, &r.refs, &mut k);
+    file_columns(w, &r.files, &mut k);
+    for (j, o) in r.order.iter().enumerate() {
+        w.push(", ");
+        w.col(&o.col)?;
+        w.push(" AS \"o");
+        w.push(&j.to_string());
+        w.push("\"");
+    }
+    let select = w.sql.split_off(mark);
+    Ok(BranchText {
+        filter,
+        inner,
+        ordered,
+        limit,
+        joins,
+        select,
+    })
+}
+
+/// One branch: `(SELECT <select> FROM (SELECT <alias>.* FROM <table> AS <alias> WHERE <filter> AND
+/// <key matches> ORDER BY <keys>, <order> LIMIT $r) AS <alias> <joins>)`.
+fn branch(
+    w: &mut Writer,
+    r: &GroupRecords,
+    text: &BranchText,
+    matches: &[Match],
+    outer: &[String],
+) {
+    w.push("(SELECT ");
+    w.push(&text.select);
+    w.push(" FROM (SELECT ");
+    w.ident(&r.from.alias);
+    w.push(".* FROM ");
+    w.ident(&r.from.table);
+    w.push(" AS ");
+    w.ident(&r.from.alias);
+    w.push(" WHERE ");
+    w.push(&text.filter);
+    for ((m, column), key) in matches.iter().zip(&text.inner).zip(outer) {
+        w.push(" AND ");
+        match m {
+            Match::Equal => {
+                w.push(column);
+                w.push(" = ");
+                w.push(key);
+            }
+            Match::Set => {
+                w.push(key);
+                w.push(" IS NOT NULL AND ");
+                w.push(column);
+                w.push(" = ");
+                w.push(key);
+            }
+            Match::Unset => {
+                w.push(key);
+                w.push(" IS NULL AND ");
+                w.push(column);
+                w.push(" IS NULL");
+            }
+            Match::Same => {
+                w.push(column);
+                w.push(" IS NOT DISTINCT FROM ");
+                w.push(key);
+            }
+        }
+    }
+    w.push(&text.ordered);
+    w.push(" LIMIT ");
+    w.push(&text.limit);
+    w.push(") AS ");
+    w.ident(&r.from.alias);
+    w.push(&text.joins);
+    w.push(")");
+}

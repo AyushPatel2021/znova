@@ -1033,3 +1033,7 @@ pub use reach::{Tally, lock_reach};
 
 // ── Local times and, with VK2, date buckets (docs/decisions.md 7.1, #810) ──
 mod bucket;
+
+// ── The grouped records read (docs/decisions.md 4.2 part 3, #602) ──
+mod grouped;
+pub use grouped::{GATED_NULL_TERMS, grouped_read, guarded_grouped_read, scoped_grouped_read};
