@@ -1309,12 +1309,14 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     record at 0 and its new children from 1 (`/values/<field>/<i>`), an update its record at 0, a write set
     each row at its op (`/ops/<i>/values`, with the create's `tmp` label kept only for a row a check judges);
     deletes run no caller check. Each `check_scopes` call sends its own statement, so a write set split into
-    waves judges each wave in it. A row a write set creates or updates and later deletes, while the row's update
-    scope or the delete scope reads a stored compute, has its scope judged only after the write (#702), when the
+    waves judges each wave in it. A row a write set creates or updates and later deletes, while the scope of the op
+    that wrote it (create or update) or the delete scope reads a stored compute, has its scope judged only after
+    the write (#702), when the
     row is gone, so its caller checks cannot ride that scope aggregate: `ops::check_before_delete` judges them
     before the delete. When rows of the same run are checked then, they join that check's caller-check statement
     (`Writer::check_scopes_and`), which reads the scopes first, so a scope refusal of those rows still answers
-    before `ZN-H950`: one statement more, in no more round trips. When every row of the run waits,
+    before `ZN-H950`: at most one statement more (none when a row of the run already runs a check), in no more
+    round trips. When every row of the run waits,
     `Writer::check_callers` sends them alone: one statement and one round trip more, only on that path and only
     when a check runs on such a row, and that row's `ZN-H950` then answers before its own scope check after the
     write. No route of `tests/roundtrips.rs` reaches this path, so every budget stays as it was (rule 17). A
