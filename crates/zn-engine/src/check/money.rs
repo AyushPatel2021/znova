@@ -54,13 +54,14 @@ fn capability(reg: &Registry, findings: &mut Vec<Finding>) {
     let mut first: Option<&Model> = None;
     for model in reg.currency_models() {
         let module = model.origin.module.as_str();
-        let at = format!("{}/capabilities/currency", model.origin.pointer);
+        // Built only for a finding: a clean pass allocates nothing.
+        let at = || format!("{}/capabilities/currency", model.origin.pointer);
         if let Some(first) = first {
             findings.push(
                 Finding::error(
                     code::CURRENCY_CAPABILITY,
                     module,
-                    at,
+                    at(),
                     format!(
                         "{:?} already declares the currency capability; one model holds currencies",
                         first.id
@@ -72,7 +73,7 @@ fn capability(reg: &Registry, findings: &mut Vec<Finding>) {
         }
         first = Some(model);
         for (key, message, fix) in currency::problems(model) {
-            let pointer = format!("{at}/{key}");
+            let pointer = format!("{}/{key}", at());
             findings
                 .push(Finding::error(code::CURRENCY_CAPABILITY, module, pointer, message).fix(fix));
         }

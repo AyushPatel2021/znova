@@ -21634,7 +21634,12 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
     worse than an early refusal with a code (lead). MO2 removes the `ZN-E471` trigger, and the plan's move of the
     examples to `.round("currency")` is MO2's.
   - D2: `modules/base` declares the capability and `principal.language` in MO0b, its own pull request; here only the
-    spec examples' base does (`base:currency` gains `decimals`, required, default 2; 0.2.0 to 0.3.0).
+    spec examples' base does (`base:currency` gains `decimals`, required, default 2; 0.2.0 to 0.3.0). That is an
+    exception to 4.2 part 11.3, under which `spec/examples` write a new key only after the pull request that reads
+    it: the reader (`ZN-E473`) refuses a money field whose currency model holds no capability, so without the
+    writer in the same pull request the money fields of the spec examples' sales and invoicing would stop passing
+    `zn check`. The exception is safe because the upgrade gate never installs `spec/examples` and no release before
+    this one serves them; `modules/` and the gate's fixture keep the order (MO0b writes base's key).
   - D3: the catalog format is written with its code in MO6, nothing before.
   - D4: `ZN-E479`, a module `language` that is not a tag of base's grammar, or `en`, which is the default and never
     written (the plan named only `ZN-E470` to `ZN-E474` and `ZN-E478`).
