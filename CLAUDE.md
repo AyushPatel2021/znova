@@ -233,7 +233,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   would swallow the test runner's own reports (#756); CI also fails a test file whose JUnit report holds another
   count of top-level tests than it declares (`tools/test_timings.py --counts`; a `// tests: N` line states it).
   An added line of a tracked document never dates a note ("(owner, D)", "(lead, D)", a date first in its
-  parentheses) after the day it is committed (`--staged`, `--base`).
+  parentheses) after the day it is committed (`--staged`, `--base`), and an added line of `docs/status.md` or
+  `docs/status-detail.md` never says "in review": it reads as it will after the merge ("in #N", "merged in #N").
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
   `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory

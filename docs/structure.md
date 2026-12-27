@@ -1979,6 +1979,13 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   changes nothing. A due date ("by 2027-01-09", "(until 2027-01-01)", "at
   most 2027-03-31") is not read. A full run (no flag) has no diff and checks nothing; a `--base` that cannot be
   diffed fails.
+- Status lines read as merged (`check_status_review`, RO6, #348: main went red after #788 merged with "In review as
+  PR #788" in `docs/status-detail.md`, and #794 then added "is in review" with no PR number, which
+  `check_status_rows` misses), reading the diff like `check_note_dates`: with `--staged` (the index) or `--base`
+  (`base...HEAD`), an added line of `docs/status.md` or `docs/status-detail.md` that says "in review" (word-bounded,
+  any case, any white space between the words; "reviewer" or "reviewed" pass) fails with its file and line: "status
+  lines read as they will after the merge: say 'in #N' or 'merged in #N'". A line already on main is never refused,
+  a full run (no flag) checks nothing, and a `--base` that cannot be diffed fails.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push

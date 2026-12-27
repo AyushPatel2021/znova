@@ -284,7 +284,7 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_decimal_context(files, cwd) + check_review_section(files, cwd)
                 + check_code_settings(files, cwd) + check_bench_measure(files, cwd) + check_vue_imports(files, cwd)
                 + check_dependency_exceptions(files, cwd) + check_test_stdout(files, cwd)
-                + check_note_dates(files, cwd, staged, base))
+                + check_note_dates(files, cwd, staged, base) + check_status_review(files, cwd, staged, base))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -602,6 +602,7 @@ def self_test() -> None:
     test_stdout_self_test()
     note_dates_self_test()
     test_only_forward_self_test()
+    status_review_self_test()
     print("check_repo self-test passed")
 
 
@@ -5689,6 +5690,101 @@ def test_only_forward_self_test() -> None:
             "Cargo.toml: [workspace.dependencies] zn-f feature 'meter' reaches normal builds; set it only in a crate's "
             "dev-dependencies, which turns on zn-sql/meter",
         ], found
+
+
+
+# ── status lines read as merged | #348 RO6 ──
+
+# A status line written "in review" goes stale the moment its pull request merges: main went red after #788 merged
+# with docs/status-detail.md saying "In review as PR #788", and #794 then added "is in review" to docs/status.md,
+# which STATUS_IN_REVIEW (`check_status_rows`) misses for want of a PR number. So an ADDED line of the status files
+# never says "in review" (word-bounded, any case, any white space between the words): it reads as it will once
+# merged. Like `check_note_dates`, only the diff is read (--staged: the index; --base: base...HEAD), so a line
+# already on main is never refused; a full run checks nothing.
+STATUS_REVIEW_FILES = ("docs/status.md", "docs/status-detail.md")
+STATUS_REVIEW = re.compile(r"\bin\s+review\b", re.IGNORECASE)
+STATUS_REVIEW_FIX = "status lines read as they will after the merge: say 'in #N' or 'merged in #N'"
+HUNK_NEW_START = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def added_status_lines(diff: str) -> list[tuple[str, int, str]]:
+    """The added lines of the status files in a `git diff -U0` output, as (file, line number, text)."""
+    added, at, number = [], None, 0
+    for line in diff.split("\n"):
+        if line.startswith("+++ "):
+            path = line[4:]
+            at = path[2:] if path.startswith("b/") and path[2:] in STATUS_REVIEW_FILES else None
+        elif line.startswith("diff "):
+            at = None
+        elif (hunk := HUNK_NEW_START.match(line)) is not None:
+            number = int(hunk.group(1))
+        elif at is not None and line.startswith("+"):
+            added.append((at, number, line[1:]))
+            number += 1
+    return added
+
+
+def check_status_review(files: list[str], cwd: Path, staged: bool, base: str | None = None) -> list[str]:
+    del files  # the added lines come from the diff, not from the tree
+    if not (staged or base):
+        return []
+    plain = ["-U0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
+             "--dst-prefix=b/"]
+    try:
+        diff = git("diff", "--cached" if staged else f"{base}...HEAD", *plain, "--", *STATUS_REVIEW_FILES, cwd=cwd)
+    except (subprocess.CalledProcessError, UnicodeDecodeError):
+        what = "the index" if staged else f"--base {base}"
+        return [f"{what}: cannot diff it, so the status lines cannot be checked"]
+    return [f"{f}:{n}: {STATUS_REVIEW_FIX}" for f, n, text in added_status_lines(diff) if STATUS_REVIEW.search(text)]
+
+
+def status_review_self_test() -> None:
+    import inspect
+    for text in ("PR 2 is in review", "In review as PR #788:", "IN REVIEW", "in  review", "(in review)", "in\treview."):
+        assert STATUS_REVIEW.search(text), text
+    for text in ("the reviewer found nothing", "a review in the morning", "in reviews", "within review",
+                 "in-review", "inreview", "reviewed in #788", "merged in #788"):
+        assert not STATUS_REVIEW.search(text), text
+    diff = ("diff --git a/docs/notes.md b/docs/notes.md\n+++ b/docs/notes.md\n@@ -0,0 +1 @@\n+in review\n"
+            "diff --git a/docs/status.md b/docs/status.md\n+++ b/docs/status.md\n@@ -3 +3,2 @@\n-old\n+one\n+two\n"
+            "@@ -9,0 +11 @@\n+three\n")
+    assert added_status_lines(diff) == [("docs/status.md", 3, "one"), ("docs/status.md", 4, "two"),
+                                        ("docs/status.md", 11, "three")], added_status_lines(diff)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs").mkdir()
+        ident = ["git", "-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+
+        def commit(files: dict[str, str]) -> None:
+            for name, text in files.items():
+                (root / name).write_text(text)
+            git("add", *files, cwd=root)
+            subprocess.run([*ident, "commit", "-q", "-m", "c"], cwd=root, check=True, capture_output=True)
+
+        # An old line on main says "in review": never refused, also when lines around it change.
+        commit({"docs/status.md": "a\nPR 1 is in review\nb\n", "docs/status-detail.md": "x\n", "docs/notes.md": "y\n"})
+        git("branch", "base", cwd=root)
+        commit({"docs/status.md": "a\nPR 1 is in review\nb\nthe reviewer is rv1\n"})
+        assert check_status_review([], root, False, "base") == [], "an unchanged old line and 'reviewer' pass"
+        # An added line is refused, with its file and line, in both status files; another document is not read.
+        commit({"docs/status.md": "a\nPR 1 is in review\nb\nthe reviewer is rv1\nPR 3 is In Review\n",
+                "docs/status-detail.md": "x\nAs built: in review as PR #9\n", "docs/notes.md": "y\nin review\n"})
+        found = check_status_review([], root, False, "base")
+        assert found == [f"docs/status-detail.md:2: {STATUS_REVIEW_FIX}", f"docs/status.md:5: {STATUS_REVIEW_FIX}"], \
+            found
+        assert check_status_review([], root, False, None) == [], "a full run has no diff to read"
+        assert "cannot diff it" in check_status_review([], root, False, "nowhere")[0]
+        # Rewritten as merged, the branch passes; the same line staged is refused, unstaged it is not read.
+        commit({"docs/status.md": "a\nPR 1 is in review\nb\nthe reviewer is rv1\nPR 3 merged in #3\n",
+                "docs/status-detail.md": "x\nAs built: in #9\n"})
+        assert check_status_review([], root, False, "base") == []
+        (root / "docs/status.md").write_text("a\nPR 1 is in review\nb\nthe reviewer is rv1\nPR 3 merged in #3\nin review\n")
+        assert check_status_review([], root, True) == []
+        git("add", "docs/status.md", cwd=root)
+        assert check_status_review([], root, True) == [f"docs/status.md:6: {STATUS_REVIEW_FIX}"]
+    assert "check_status_review(files, cwd, staged, base)" in inspect.getsource(run), \
+        "run() must call check_status_review"
 
 
 if __name__ == "__main__":
