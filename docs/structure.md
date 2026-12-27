@@ -1893,7 +1893,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`check_backend_signals`: `pg_terminate_backend` or `pg_cancel_backend` directly after `WHERE`, `AND` or `OR`,
   since SQL may run it before the filters beside it). Also bench baselines (`check_bench_baselines`: every
   entry of `tools/bench-baselines.json` has a number for `ir` and `blocks`, so a null left for CI to fill fails
-  at commit, not in the perf job).
+  at commit, not in the perf job; an `environment` object, when present, is non-empty and names a real version for
+  each package, never an empty one or "unknown").
 - Decimal context (`check_decimal_context`, RO6), reading the index with Python's `ast`: every tracked `.py` file
   that imports `decimal` installs a context trapping both `Inexact` and `Rounded` (`setcontext` or
   `with localcontext` of such a `Context`, or `getcontext().traps[...] = True` for both), since the default one
