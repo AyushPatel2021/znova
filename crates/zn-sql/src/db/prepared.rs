@@ -33,10 +33,10 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Row as PgRow, RowStream, Statement as Prepared};
 
-use super::{Owned, lock, text_params};
+use super::{Owned, lock};
 use crate::error::DbError;
 use crate::meter;
-use crate::param::texts;
+use crate::param::{texts, typed, untyped};
 use crate::query::{CmpOp, Cond, Select, Statement, TenantId};
 
 /// Most statements one reader connection keeps prepared.
@@ -282,15 +282,16 @@ impl Reader {
     /// Runs `st`, prepared when `point` and planned per call otherwise.
     pub(crate) async fn run(&self, st: &Statement, point: bool) -> Result<Vec<PgRow>, DbError> {
         let texts = texts(&st.params);
-        let refs = text_params(&texts);
         if !point {
+            let refs = typed(&texts, &st.sql);
             let _sent = meter::send(1);
             return Ok(self.client.query_typed(&st.sql, &refs).await?);
         }
         let key = self.hasher.hash_one(st.sql.as_str());
         let cached = lock(&self.cache).get(key, &st.sql);
         if let Some(prepared) = cached {
-            let params: Vec<_> = refs.iter().map(|(p, _)| *p).collect();
+            // The prepared statement carries its declared types: no scan of the SQL.
+            let params = untyped(&texts);
             let _sent = meter::send(1);
             match self.client.query(&prepared, &params).await {
                 Err(e) if e.code().is_some_and(stale) => {
@@ -299,7 +300,8 @@ impl Reader {
                 done => return Ok(done?),
             }
         }
-        let types = vec![Type::TEXT; st.params.len()];
+        let refs = typed(&texts, &st.sql);
+        let types: Vec<Type> = refs.iter().map(|(_, ty)| ty.clone()).collect();
         let (rows, prepared) = {
             let _sent = meter::send(1);
             let _prepare = meter::prepare();
@@ -329,8 +331,8 @@ impl Reader {
         point: bool,
     ) -> Result<(RowStream, meter::Sent), DbError> {
         let texts = texts(&st.params);
-        let refs = text_params(&texts);
         if !point {
+            let refs = typed(&texts, &st.sql);
             let sent = meter::send(1);
             let rows = self.client.query_typed_raw(&st.sql, refs).await?;
             return Ok((rows, sent));
@@ -338,7 +340,8 @@ impl Reader {
         let key = self.hasher.hash_one(st.sql.as_str());
         let cached = lock(&self.cache).get(key, &st.sql);
         if let Some(prepared) = cached {
-            let params = refs.iter().map(|(p, _)| *p);
+            // The prepared statement carries its declared types: no scan of the SQL.
+            let params = untyped(&texts);
             let sent = meter::send(1);
             match self.client.query_raw(&prepared, params).await {
                 Err(e) if e.code().is_some_and(stale) => {
@@ -347,7 +350,8 @@ impl Reader {
                 done => return Ok((done?, sent)),
             }
         }
-        let types = vec![Type::TEXT; st.params.len()];
+        let refs = typed(&texts, &st.sql);
+        let types: Vec<Type> = refs.iter().map(|(_, ty)| ty.clone()).collect();
         let sent = meter::send(1);
         let (prepared, rows) = {
             let _prepare = meter::prepare();
@@ -724,5 +728,36 @@ mod tests {
         };
         assert!(r.run(&other, false).await.is_ok());
         assert_eq!(r.prepared(), 1);
+    }
+
+    // ── declared parameter types (#824) ──
+
+    #[tokio::test]
+    async fn a_statement_is_prepared_with_the_types_of_its_casts_and_a_hit_binds_them() {
+        let r = Reader::new(connect().await);
+        let st = Statement {
+            sql: "SELECT $1::int8 + 1, $2::date, $3::text, $4".to_owned(),
+            params: vec![
+                Some(Value::Int(1)),
+                Some(Value::Date("2026-01-31".into())),
+                None,
+                Some(Value::Text("x".into())),
+            ],
+        };
+        for _ in 0..2 {
+            let rows = r.run(&st, true).await.unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(rows.len(), 1);
+        }
+        assert_eq!(r.prepared(), 1);
+        let types: String = r
+            .client
+            .query_one(
+                "SELECT parameter_types::text FROM pg_prepared_statements WHERE statement = $1",
+                &[&st.sql],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
+            .get(0);
+        assert_eq!(types, "{bigint,date,text,text}");
     }
 }
