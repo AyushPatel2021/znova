@@ -313,7 +313,8 @@ function leaf(path: string, op: Op, value: unknown): Condition {
     return condition([path, op, checkCondition(path, op, json)]);
   } catch (error) {
     const reason = error instanceof DefinitionError ? error.reason : String(error);
-    throw new DefinitionError(`condition on ${path}: ${reason}`, error instanceof DefinitionError ? error.fix : undefined, CODES.condition);
+    // A refusal with a code of its own (ZN-M174) keeps it; the others are the condition's.
+    throw new DefinitionError(`condition on ${path}: ${reason}`, error instanceof DefinitionError ? error.fix : undefined, (error instanceof DefinitionError ? error.code : undefined) ?? CODES.condition);
   }
 }
 
