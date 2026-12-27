@@ -24,8 +24,11 @@ for tool in tools/guard.sh tools/check_repo.py tools/hooks/pre_bash.py tools/pus
     esac || { echo "pre-commit: $tool --self-test failed" >&2; exit 1; }
   fi
 done
+# Every staged path, deletions too. `--no-renames` lists both sides of a rename, so a file moved out of a gate's
+# folders still triggers it (a user's `diff.renames` would list only the new side); `core.quotePath=false` keeps a
+# non-ASCII path as it is, never quoted and escaped where the gates' anchored patterns would miss it.
+names="$(git -c core.quotePath=false diff --cached --name-only --no-renames)"
 # Formatting is fast and the most common CI failure: check it before every commit.
-names="$(git diff --cached --name-only)"
 if grep -q '\.rs$' <<<"$names"; then
   (cd "$root" && cargo fmt --all --check) || { echo "pre-commit: run 'cargo fmt --all' and stage the result" >&2; exit 1; }
 fi
@@ -53,13 +56,16 @@ fixture_versions() {
   sort -n <<<"$listed"
 }
 # Type checks (routine RO6; the lesson repeated on 2026-11-22 and 2026-12-27): a staged `.ts` or `.vue` file, or a
-# `tsconfig*.json`, under packages/, modules/ or spec/ (or a tsconfig at the root, which those extend) runs CI's own
-# `pnpm typecheck`, about 10 s on the VM: lint does not run tsc, and a WIP push once turned CI red on a type the local
-# Node declarations lack. Deletions count too. It reads the working tree, like lint. check_repo.py's self-test runs
-# `typecheck_paths` from this file.
+# `tsconfig*.json`, under packages/, modules/ or spec/ (or a tsconfig at the root, which those would extend), or an
+# input of the type check itself (the root and package manifests, the lockfile, `.nvmrc`, and the built module
+# manifests the generated types are read from) runs CI's own `pnpm typecheck`, about 10 s on the VM: lint does not run
+# tsc, and a WIP push once turned CI red on a type the local Node declarations lack. Deletions count too. It reads the
+# working tree, like lint. check_repo.py's self-test runs `typecheck_paths` from this file.
 typecheck_paths() {
   local rc=0
-  grep -E '^((packages|modules|spec)/(.*/)?[^/]*\.(ts|vue)|((packages|modules|spec)/(.*/)?)?tsconfig[^/]*\.json)$' || rc=$?
+  grep -E -e '^(packages|modules|spec)/(.*/)?[^/]*\.(ts|vue)$' -e '^((packages|modules|spec)/(.*/)?)?tsconfig[^/]*\.json$' \
+    -e '^((packages/[^/]+/)?package\.json|pnpm-lock\.yaml|\.nvmrc)$' -e '^(modules/[^/]+|spec/(.*/)?[^/]+)/dist/manifest\.json$' \
+    || rc=$?
   [ "$rc" -le 1 ] || { echo "pre-commit: cannot match the staged paths for the type check" >&2; return 1; }
 }
 typed="$(typecheck_paths <<<"$names")" || exit 1

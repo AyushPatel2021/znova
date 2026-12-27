@@ -5913,27 +5913,41 @@ def status_review_self_test() -> None:
 # ── The pre-commit type check | RO6 ──
 
 # `.githooks/pre-commit` runs CI's `pnpm typecheck` when a staged `.ts`, `.vue` or `tsconfig*.json` lies under
-# packages/, modules/ or spec/ (or a tsconfig at the root), on the .nvmrc Node only. Run here as written: the hook's
+# packages/, modules/ or spec/ (or a tsconfig at the root), or an input of the type check is staged (manifests, the
+# lockfile, `.nvmrc`, built module manifests), on the .nvmrc Node only. Run here as written: the hook's
 # `typecheck_paths` over paths that must and must not trigger it, and with a `grep` that cannot run (it must fail,
-# never read as nothing staged); `use_pinned_node` with a stand-in `node` of another version (refused) and of the
-# pinned one; and the block that calls them, which must run the very command CI's TypeScript job runs.
+# never read as nothing staged); the hook's `names=` line in a repository with a rename out of the folders, a deletion
+# and a non-ASCII name (all three must trigger); `use_pinned_node` with a stand-in `node` of another version (refused)
+# and of the pinned one; and the block that calls them, which must run the very command CI's TypeScript job runs.
 def typecheck_gate_self_test() -> None:
     repo = Path(__file__).resolve().parent.parent
     hook = (repo / ".githooks/pre-commit").read_text()
     paths = re.search(r"^typecheck_paths\(\) \{\n.*?^\}\n", hook, re.S | re.M)
     pinned = re.search(r"^use_pinned_node\(\) \{\n.*?^\}\n", hook, re.S | re.M)
     assert paths and pinned, "self-test: .githooks/pre-commit has no typecheck_paths or use_pinned_node function"
-    assert re.search(r'^typed="\$\(typecheck_paths <<<"\$names"\)" \|\| exit 1\nif \[ -n "\$typed" \]; then\n  use_pinned_node\n'
-                     r'  \(cd "\$root" && pnpm --silent typecheck\) \|\| \{ echo "pre-commit: \'pnpm typecheck\' failed', hook, re.M), \
-        "self-test: the hook runs `pnpm typecheck` on the pinned Node when typecheck_paths matches"
+    names_line = 'names="$(git -c core.quotePath=false diff --cached --name-only --no-renames)"\n'
+    assert re.search(f"^{re.escape(names_line)}", hook, re.M), \
+        "self-test: the hook lists every staged path, deletions and both sides of a rename, unquoted"
+    block = ('typed="$(typecheck_paths <<<"$names")" || exit 1\nif [ -n "$typed" ]; then\n  use_pinned_node\n'
+             '  (cd "$root" && pnpm --silent typecheck) || { echo "pre-commit: \'pnpm typecheck\' failed: fix the types and'
+             ' stage the result" >&2; exit 1; }\nfi\n')
+    assert re.search(f"^{re.escape(block)}", hook, re.M), \
+        "self-test: the hook runs `pnpm typecheck` on the pinned Node when typecheck_paths matches, and fails when it fails"
     assert re.search(r"^\s*pnpm typecheck$", (repo / ".github/workflows/ci.yml").read_text(), re.M), \
         "self-test: CI's TypeScript job runs `pnpm typecheck`, the command the hook runs"
+    # No tsconfig sits at the root today; one that would (the folders' tsconfigs would extend it) triggers.
     must = ["packages/sdk/src/seal.ts", "packages/sdk/types/node.d.ts", "packages/sdk/test/fixtures/a.ts",
             "modules/base/models/contact.ts", "spec/examples/crm/views/lead.vue", "spec/upgrade/fixture/2/m/module.ts",
-            "packages/sdk/tsconfig.json", "spec/tsconfig.json", "tsconfig.fixture.json", "tsconfig.base.json"]
+            "packages/sdk/src/na\u00efve.ts", "packages/sdk/tsconfig.json", "spec/tsconfig.json",
+            "spec/tsconfig.fixture.json", "tsconfig.json", "package.json", "packages/sdk/package.json", "pnpm-lock.yaml",
+            ".nvmrc", "modules/base/dist/manifest.json", "spec/examples/crm/dist/manifest.json",
+            "spec/upgrade/fixture/2/m/dist/manifest.json"]
     never = ["docs/a.ts", "tools/a.ts", "crates/zn-server/a.ts", "packages/sdk/src/a.tsx", "packages/sdk/README.md",
-             "modules/base/dist/logic.js", "packages/sdk/src/a.ts.orig", "docs/tsconfig.json", "package.json",
-             "packages/sdk/tsconfig.json.bak"]
+             "modules/base/dist/logic.js", "packages/sdk/src/a.ts.orig", "docs/tsconfig.json", "docs/spec/a.ts",
+             "packages/sdk/tsconfig.json.bak", "spec/tsconfig/base.json", "tools/pnpm/package.json",
+             "packages/sdk/src/package.json", "docs/packages/sdk/package.json", "pnpm-lock.yaml.orig", "docs/.nvmrc",
+             "modules/dist/manifest.json", "modules/base/dist/schema.lock.json", "modules/base/test/dist/manifest.json",
+             "docs/modules/base/dist/manifest.json", "spec/dist/manifest.json"]
 
     def match(text: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["bash", "-c", f"set -euo pipefail\n{paths.group(0)}typecheck_paths"], input=text,
@@ -5943,6 +5957,32 @@ def typecheck_gate_self_test() -> None:
     assert found.returncode == 0 and found.stdout.splitlines() == must, found
     nothing = match("\n".join(never) + "\n")
     assert nothing.returncode == 0 and nothing.stdout == "", nothing
+    # The hook's own `names=` line, in a repository set to detect renames and quote paths: a `.ts` renamed out of the
+    # folders, one deleted and a non-ASCII one added must each reach `typecheck_paths`.
+    clean = {k: v for k, v in os.environ.items() if k not in GIT_REPO_VARS}
+    line = re.search(r"^names=.*\n", hook, re.M)
+    assert line, "self-test: .githooks/pre-commit has no names= line"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        src = root / "packages/sdk/src"
+        src.mkdir(parents=True)
+        (root / "docs").mkdir()
+        for name in ("moved.ts", "gone.ts"):
+            (src / name).write_text(f"export const {name[:-3]} = 1;\n")
+        ident = ["git", "-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+        for args in (["init", "-q"], ["config", "diff.renames", "true"], ["config", "core.quotePath", "true"],
+                     ["add", "."], ["commit", "-q", "-m", "c"], ["mv", "packages/sdk/src/moved.ts", "docs/moved.ts"],
+                     ["rm", "-q", "packages/sdk/src/gone.ts"]):
+            subprocess.run([*ident, *args], cwd=root, check=True, capture_output=True, env=clean)
+        # Git removed the folder it emptied.
+        src.mkdir(parents=True, exist_ok=True)
+        (src / "na\u00efve.ts").write_text("export const n = 1;\n")
+        subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True, env=clean)
+        listed = subprocess.run(["bash", "-c", f'set -euo pipefail\n{line.group(0)}{paths.group(0)}'
+                                 'typecheck_paths <<<"$names"'], cwd=root, capture_output=True, text=True, check=False,
+                                env=clean)
+        want_listed = ["packages/sdk/src/gone.ts", "packages/sdk/src/moved.ts", "packages/sdk/src/na\u00efve.ts"]
+        assert listed.returncode == 0 and sorted(listed.stdout.splitlines()) == want_listed, listed
     with tempfile.TemporaryDirectory() as tmp:
         bin_dir = Path(tmp) / "bin"
         bin_dir.mkdir()

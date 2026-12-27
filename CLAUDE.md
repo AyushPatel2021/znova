@@ -280,7 +280,9 @@ detail" (read the matching bullet before changing a gate or when one fails).
 - `.githooks/pre-commit`: guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, the
   self-test of every staged repository tool (`--staged` never runs a self-test), CI's `pnpm typecheck` on the
   `.nvmrc` Node (another Node is refused) when a `.ts`, `.vue` or `tsconfig*.json` under `packages/`, `modules/` or
-  `spec/` (or a root `tsconfig*.json`) is staged, `pnpm lint` when a TypeScript file is staged, and, when a file under
+  `spec/` (or a root `tsconfig*.json`), or a type check input (the root or a package's `package.json`,
+  `pnpm-lock.yaml`, `.nvmrc`, a built module's `dist/manifest.json`) is staged or deleted, `pnpm lint` when a
+  TypeScript file is staged, and, when a file under
   `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged, a rebuild of every set of dists with
   `zn-build --frozen` that fails when a dist file changed, went missing or is new but not staged, or when the upgrade
   fixture's versions cannot be listed or there are none (`pnpm build:upgrade` too). The self-tests run
