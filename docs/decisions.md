@@ -9924,7 +9924,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     released right after the last trigger step commits; a failed step, a refusal and the connection's end release
     it too, and a release that finds the key not held is `ZN-M079`. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
     to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`; per wait point: the drain, each
-    retake of the key before the first trigger step, the contract lock before each contract a run runs,
+    retake of the key before the first trigger step, the contract lock before each contract a run runs (for the
+    pending release's contract that a run of a new target runs first, its poll of the jobs found below too),
     and the data half's one wait for the run, so a run waits at
     most a few times that, never once per tenant) the key is released and the run
     refuses with `ZN-M096`: the tenant ids (the first ten, then how many more), the constraint names and whether
@@ -9967,18 +9968,26 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     connection's end on a panic or drop; a release that finds it not held is `ZN-M079`). Past the wait while a
     move holds it shared: `ZN-M091` naming the release and no tenant. A refused own release is left `Expanded`,
     as a contract not asked for, so it serves and a later run contracts it. **The pending release's contract a
-    new target runs first** waits for the tenants it finds, then refuses the whole run (#793). A run without
+    new target runs first** waits while a tenant of the run it finds has a job checking or deleting its records,
+    then refuses the whole run (#793). A run without
     `--contract` leaves its own release `Expanded`, so every later deploy runs this contract first; refusing at
     the first job found let one tenant's long delete job refuse every deploy, run after run, while the data
     half passes such a tenant over so it holds back no other (rule 18). So, found tenants free the lock and the
     install polls the take, the check and the release like the drain (50 ms doubling to 1 s, jittered) until
     none is found or `ZN_INSTALL_CASCADE_WAIT_MS` (from the first try) runs out: one wait point, its time on
-    the outcome. The lock is free between polls, so a job's move into `checking` and its end both get through;
-    the check under the lock still decides. The trade-off: a deploy waits up to that long (15 minutes by
-    default) for a job that may end, instead of failing at once; an operator who would rather not wait sets
-    `zn migrate --cascade-wait-ms` lower (0 refuses at once), waits for the job (`GET /api/v1/jobs/{id}`) and
-    runs again, or, once part 3b's cancel lands, cancels the job. A contract asked for (`--contract`) still
-    refuses at once, since running without `--contract` is its way out. Past the wait it refuses (`ZN-M091` naming the release and the tenants, its
+    the outcome. It waits only while a job found is `checking` or `deleting`: when every job found is `blocked`
+    (waiting for an outside referrer to go, `ZN-J732`, which no wait of the install brings) it refuses at once,
+    at any poll (review of #796). Each tenant's read takes its jobs in those three states in descending order
+    of state, one row, so a `checking` or `deleting` job is seen before a `blocked` one at no statement more
+    (`cascade::phase_state`). The lock is free between polls, so a job's move into `checking` and its end both
+    get through; the check under the lock still decides. The trade-off: a deploy waits up to that long (15
+    minutes by default) for a job that may end, instead of failing at once, and its run holds the framework
+    migration lock (`MIGRATION_LOCK`) all the while, so a server start, `zn tenant create`, another `zn
+    migrate` or `zn maintain` started meanwhile waits for it and stops with `ZN-S395` after
+    `ZN_MIGRATION_LOCK_WAIT_MS` (600 s by default) when the wait is longer; an operator who would rather not
+    wait sets `zn migrate --cascade-wait-ms` lower (0 refuses at once), or waits for the job (`GET
+    /api/v1/jobs/{id}`) and runs again. A contract asked for (`--contract`) still refuses at once, since
+    running without `--contract` is its way out. Past the wait it refuses (`ZN-M091` naming the release and the tenants, its
     error's `new_target` set, the text saying to run again once the jobs end, since running without
     `--contract` is no way out): nothing is changed, so the pending release stays `Expanded` and serves. It is
     not skipped while the new target goes on, because the new release's expand needs it: the releases are read
@@ -10014,8 +10023,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     3 more than before. The expand adds its waits to those of the contract before it in the same run, so both
     reach the outcome (`cascade/tests.rs`). The wait of a new target's contract (#793): each poll sends the try,
     the listing (one per 1,000 tables), one read per tenant of the run listed and the release, 4 statements in 4
-    round trips with one tenant (`cascade/tests.rs` counts 4 for a contract asked for, which never polls, and a
-    multiple of 4 for a wait that runs out). **A refused run reports its wait** (#793): `ZN-M091` and `ZN-M096`
+    round trips with one tenant (`cascade/tests.rs` counts 4 for a contract asked for, which never polls, 8 to 20
+    and a multiple of 4 for a 300 ms wait that runs out, and 5 for two tenants whose jobs are all `blocked`,
+    refused at the first check). **A refused run reports its wait** (#793): `ZN-M091` and `ZN-M096`
     carry `waited_ms`, what the run waited for delete jobs before it (`InstallError::with_waits`: in the schema half
     each function given its waits adds them to the refusal it makes, the contract lock, the pre-check and the
     expand; the data half adds its own in the walk, and the walk's caller the schema half's), and their text ends "(the run waited N ms for delete jobs)" when it is above 0,
@@ -10035,7 +10045,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     `ZN-M091` naming the release and the tenant, nothing changed, and once the job is back to `walking` the same
     run contracts the pending release and installs the new target; with #793 that refusal comes once the wait
     ran out, says the time waited, and leaves the pending release newest and expanded, and a job that ends
-    within the wait lets the same run through. zn-sql
+    within the wait lets the same run through; in `cascade/tests.rs`, jobs all `blocked` refuse at the first
+    check, and a `checking` job beside `blocked` ones is waited for, the run refused at the first check after
+    it ends. zn-sql
     `tests/across.rs`: a move into `checking` is refused while the install holds the lock or the tenant's phase
     key, and the install's try fails while a move is in flight. Unit tests (`cascade/tests.rs`,
     Postgres): the schema half's counts, the edge key free after a step that fails after the take, the phase key
