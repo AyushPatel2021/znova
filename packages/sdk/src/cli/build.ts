@@ -56,7 +56,7 @@ file is not written (and an old one is removed).
   --help            show this text
 
 A module is reused, not built, when everything its build reads is as at its last build: its folder
-(but dist/), the SDK and its spec/ schemas, Node, TypeScript, the limits below, and the
+(but dist/), the SDK and its schema/ copies, Node, TypeScript, the limits below, and the
 dist/manifest.json and schema.lock.json of every module it depends on or extends; its dist/ and
 schema.lock.json must also be byte for byte what that build wrote, and every module of the run it
 reads must be reused too. It prints "unchanged" instead of

@@ -1502,7 +1502,8 @@ only wake a worker sooner.
   `zn_jobs_barren_backed_off` (skips not yet ended, counted in the walk that drops ended ones, at most
   once a poll, and set with `zn_jobs_barren_tenants` from the same map, never above it: #772); no tenant
   label. The cause of most such tenants (a suspended tenant's leftover jobs
-  stay ready for good) is a separate item; the relist bounds the delay. Tested: `serve/tests.rs` (the
+  stayed ready for good) is now parked (*Parked jobs of a suspended tenant* below); the relist bounds the
+  delay for the rest (held tenants, a stale admission view, kinds no worker here runs). Tested: `serve/tests.rs` (the
   decision: all skips, full, the wrap from a `None` and a `Some` start, inside one listing and with a
   `None` answer, one half still walking, the refill once a poll, the cap at 0, 1 and 10, a page with
   a visit starting the series over), `tests/barren.rs` over a round-robin walk of 250 barren
@@ -1514,7 +1515,83 @@ only wake a worker sooner.
   `tests/across.rs` for the three facts of the real listing the relist reads (a short half from the
   start answers its last tenant, a walk round from a marker without a job answers the last tenant
   before it, a half at its limit lists exactly the limit), the setting's limits in `worker.rs` and
-  zn-server's config. *Prepared lease*
+  zn-server's config. *Parked jobs of a suspended tenant* (2026-12-27, #753; rules 17, 18, 19, 20): a
+  suspended tenant is admitted for framework upkeep only, and the worker knows its module jobs' kinds, so
+  the burial of unknown kinds (#598) skips them; they stayed `ready` (and a run-out lease `running`) for the
+  whole suspension, kept the tenant in both halves of the due listing, cost a descent and a slot of its page
+  on every listing and a barren visit each skip, so the listing cost grew with suspended tenants per poll
+  (#733 was its symptom). Now such jobs move to a new state, `parked`, outside every partial index the
+  listing walks, and come back to `ready` once the tenant is admitted again. *Parking*, in the lease (no
+  statement more): `zn_jobs::Admit` gains `Suspended` (framework upkeep only, as `FrameworkOnly`, and
+  `parks()`); zn-server's `admitted` answers it only when the suspended view is fresh and
+  `tenant_admission` refuses the tenant as suspended (checked before held, so a tenant both suspended and
+  held parks). A stale view, a held tenant and every other refusal stay `FrameworkOnly` and park nothing,
+  so an outage of the control connection never parks anything. Under `Suspended` the lease's last
+  parameter turns on two CTEs (`pk`, `pb`): per kind the worker knows and does not lease, ready rows in
+  `(run_at, id)` order and running rows whose lease ran out **with attempts left**, up to
+  `ZN_JOBS_BURY_PAGE` ready plus as many run-out running (two `UNION ALL` branches, `LIMIT $7` each),
+  `FOR UPDATE SKIP LOCKED`, become `parked` with the lease cleared; a row
+  parked from `running` gets `run_at = now()`, so the unpark keeps `run_at` for every row and no column
+  records where a row came from. Rows on their last attempt are the burial's (`x`/`b`), unknown kinds the
+  unknown-kind burial's (`o`/`ob`), leased kinds the lease's (`p`/`f`): no row is in two data-modifying
+  CTEs of the statement. A parked row keeps its attempts, payload and key (an enqueue of the same key
+  adds nothing), the sweep keeps it, upkeep (`zn.*`) is never parked. The lease answers the count parked
+  (`Leases::parked`, its 15th column); a visit that parked counts as work for the barren skip, so the
+  tenant is visited again until its last page is parked and the listing no longer returns it: after
+  `ceil(N / ZN_JOBS_BURY_PAGE)` visits it costs nothing per poll. *Unparking*, fast on the edge and level
+  on a slow pass: no statement can change a tenant's status (on the control connection) and its jobs in
+  one transaction, and the operator edits the status (7.10's commands are not built), so each worker's
+  `zn_jobs::Unparker` reconciles. zn-server runs a round after each read of the suspended tenants that
+  succeeded (`AppState::suspended_read`, every `ZN_SUSPENDED_REFRESH_MS`); a stale view runs none, since a
+  tenant suspended meanwhile would be unparked. The tenants that left the view since the last fresh read
+  (`Suspended::left`) join a pending set; on the first round and then every `ZN_JOBS_UNPARK_PASS_S` (60 s
+  by default, 1 to 86,400, `ZN-J748`) a full pass lists every tenant holding parked jobs
+  (`zn_parked_tenants`, 7.1 "Parked jobs listed across tenants", pages of 10,000, each page within
+  `ZN_JOBS_VISIT_MS`, so a pass never outgrows its bound with the tenants holding parked jobs) and adds
+  those not in the view, page by page, which catches a reactivation no worker saw as an edge (a restart
+  after it, a re-park by a worker whose view was still old). A failed pass keeps the pages it listed, the
+  round still drains the pending set and answers the pass's error after it, and the pass is tried again
+  after half the worker's retry window for its failures in a row (`zn_jobs::Config::retry_window`,
+  30 s doubling up to an hour) plus up to as much jitter, at most one `ZN_JOBS_UNPARK_PASS_S`, so a failing
+  listing is never sent every round. Then at most `ZN_JOBS_UNPARK_PAGES` (100 by default, 1 to 10,000,
+  `ZN-J747`) unpark statements, round robin over the pending tenants, each a page of `ZN_JOBS_BURY_PAGE`
+  rows back to `ready` (`queue::UNPARK`, `MATERIALIZED`, `FOR UPDATE SKIP LOCKED`, guarded by the state)
+  in its own one-statement transaction within `ZN_JOBS_VISIT_MS`; a tenant leaves the set on a page that
+  moves nothing, a pending tenant suspended again is dropped, an error keeps the rest pending for the next
+  round. Rejected: burying such jobs after a grace. Work is lost when a suspension outlasts
+  `ZN_JOBS_KEEP_DEAD_H` (a billing suspension can), the purge frees the idempotency keys so the same work
+  can be queued twice, every reactivation needs a `zn jobs requeue`, the listing cost stays until the
+  grace ends, and the burial cannot tell a suspended tenant from a stale view (every tenant framework
+  only), so one long control outage would bury every tenant's module jobs. *Statements* (rule 17): the
+  due listing and the lease unchanged (1 each; a visit 4, `tests/budget.rs`); an edge round 4 per unpark
+  page (`BEGIN` with the tenant, the page, `COMMIT`; one round trip each), no listing; a full pass one
+  listing statement per 10,000 tenants with parked jobs plus its unpark pages under the same bound; a
+  round with nothing pending and no pass due sends nothing; idle with nothing parked, one empty listing
+  per worker per pass. *Measured* (rule 20, Postgres 18 of `dev/compose.yaml`, `EXPLAIN (ANALYZE,
+  BUFFERS)`): a page of 10,000 tenants with one parked job each beside 100,000 parked jobs of one tenant
+  is one statement of 30,027 shared buffers (3 per tenant, one descent of `zn_job__parked__ix` each,
+  never the big tenant's rows) in about 72 ms, so a pass over 10,000 suspended tenants a minute costs one
+  such statement per worker. Migration `jobs-0010-parked` (an expand step, section 5 "Planner risk"): the state
+  check widened `NOT VALID` (R0, drop and add in one statement), then validated (R1, a scan under `SHARE
+  UPDATE EXCLUSIVE`, writers go on), then `zn_job__parked__ix (tenant_id) WHERE state = 'parked'` built
+  concurrently (R1); no data change, so `SYNC_VERSION` stays; it adds `held` too
+  (#749's state, no reader yet); `jobs-0001` keeps its four released states. No plan of the queue's
+  readers moves (zn-sql `tests/queue_plans.rs`). Reported: `zn_jobs_parked_total`,
+  `zn_jobs_unparked_total`, `zn_jobs_parked_tenants` (every tenant the last full pass listed, also when
+  its unpark pages were cut short by the bound); no tenant label. The RO2 seed holds no parked row: the
+  release before refuses the state by its check, and parking needs a suspended tenant, which the seed
+  cannot make; the upgrade adds the state, the index and the function and a second run changes nothing.
+  The cascade's live queue states gain `parked` with its part 3b, which is not built yet. Tested:
+  zn-jobs `tests/parked.rs` (parking in pages, the listing without the tenant and the others' counts
+  unchanged, upkeep runs, last attempts and unknown kinds left to their burials, no other admission
+  parks and the lease sends the same statements, the key and the sweep, `run_at` of a parked running
+  row, the visits until the tenant leaves the listing, edge rounds bounded per round with no listing,
+  the full pass at start and every pass and a missed change, a restart, a tenant suspended again, the
+  gauge, the budgets), zn-server `tests/parked.rs` (only a fresh suspended refusal parks, a held tenant
+  is not parked, a reactivation unparks and the jobs run in `run_at` order, the spawned rounds follow each
+  fresh read), zn-sql `tests/across.rs` (the function) and `tests/queue_plans.rs` (the plans, the
+  validation beside an open writer), the settings at their limits in `park.rs` and zn-server's config.
+  *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
   of execution. Each writer connection now prepares it once and runs it on one generic plan. Measured
@@ -5147,6 +5224,13 @@ measured unless marked as a guess.
   document is derived from it too, but never shipped as a file: the server generates it per caller from
   the loaded registry (every installed manifest merged, `extend()` included) and that caller's role set,
   and `zn openapi` prints the same document from a module path (section 7.1 "The OpenAPI document").
+  The schema's source is `spec/manifest.schema.json` (with `spec/filter-ast.schema.json`, which it refers to), what
+  zn-engine's contract test reads; the SDK ships byte copies in its own `schema/` folder and `zn-build` checks every
+  manifest against those, so an installed SDK reads nothing outside its package (lead under autopilot, 2026-12-27,
+  #340). A copy, not a build step: the SDK runs from its sources through Node's type stripping, with no build of its
+  own to hang a step on, and a copy needs no network and no dependency. `packages/sdk/test/schema-copies.test.ts`
+  and `tools/check_repo.py` (`check_schema_copies`) fail when a copy differs from its source or the folders hold
+  other schemas, so the two never drift; the package exports the manifest schema as `@znova/sdk/manifest.schema.json`.
 - Definitions are pure: evaluated without I/O at build time; a fetch or database call fails the build.
   `zn-build` enforces it in two layers. First it copies the module folder into a fresh private folder,
   refusing symbolic links, hard-linked and special files (`ZN-M037`), because Node's read grant follows
@@ -5163,7 +5247,7 @@ measured unless marked as a guess.
   `schema.lock.json`, and checks the child's output as untrusted data (definition code can still shape
   its content; `--frozen-intrinsics` makes prototype tampering throw, as an extra layer only): shape, no
   `__proto__` keys, no self-dependency, roles named after the module, every referenced model and role
-  within the module or its `depends`, then the numbered manifest against `spec/manifest.schema.json`. It writes only into
+  within the module or its `depends`, then the numbered manifest against the SDK's copy of `spec/manifest.schema.json`. It writes only into
   a real module folder and `dist/`, over regular files or none (`ZN-E525`; zn-types' `.gen/models.d.ts` alike), all
   checked for every folder of the run before anything is evaluated or written. Each output goes to a temporary file
   created exclusively beside it, is flushed, then renamed into place: the bundle and the lockfile first, the manifest
@@ -7211,7 +7295,7 @@ by part 10. Nothing here is built.
   model, label, default grouping and kind keys (11.2). It does not write the template tree (the root's children) yet:
   that comes with the views pipeline and its readers (the tree checks of 4 "Views": fields, widgets, actions and
   patch targets; patches; the client compile and the open item "Compiled client per module set"), as one more
-  optional key, `template`, under 11.3's rule for new keys. Also not in VK1: a view's default order and filter
+  optional key, `template`, under 11.3's rule for new keys (written since 4.4 PR 3). Also not in VK1: a view's default order and filter
   (#642), part 10's `mode`, `zoom`, `type` and measures (#627 build step 1, `ZN-E515`, `ZN-E516`), the
   declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
   5) and the part kinds (4.1 steps 2 and 3). Reason: one manifest change now for every root key already decided,
@@ -8024,12 +8108,24 @@ sides of its edge, by the build and by the check.
   (`<patch>` node 1 at depth 1, op elements at depth 2, their content from depth 3). A merged tree counts the view's
   root, every live node and one per stand-in and slot (part 6). Rust adds the root when it counts a manifest's
   nodes, so a file the build accepts at the edge passes the check at the same edge (a vector at 10,000 and 10,001).
+  Such a vector is kept small by a `fill` in its file (`{"times": N, "source": S, "node": NODE}`, N a whole number
+  from 0): both runners replace the one `@@fill@@` of the source with S repeated N times, literally (no replacement
+  patterns), and the one `{"fill": true}` node of the entry with N copies of NODE, in place, before the case runs.
+  That node stands only in a list of nodes (the value of a `template`, `children` or `content` key); anywhere else,
+  or a count of marks other than one, fails the case, and a file without `fill` holds neither mark; both runners
+  give each malformed form the same message (lead under autopilot, 2026-12-26: the expanded cases would add about
+  3 MB to `views.json`).
+- `unset` is bounded as a whole by the build (its text, separators included, at most `MAX_VIEW_ATTR_BYTES`, as
+  every op value), and key by key by `zn check` (each key of the manifest's list at most `MAX_VIEW_ATTR_BYTES`). The
+  build is the stricter side: a file it accepts gives a manifest the check accepts, while a hand-edited manifest may
+  hold keys whose joined text is past the build's bound, which the check accepts as long as each key and their count
+  (`MAX_VIEW_ATTRS`) are within bounds.
 
 | Constant | Value | Bounds | Code | Reason |
 |---|---|---|---|---|
 | `MAX_VIEW_NODES`, `MAX_VIEW_DEPTH` | 10,000, 32 (VK1) | one view file's tree; one patch file's tree with its ops and content | `ZN-E519` (view), `ZN-E535` (patch) | as VK1 |
 | `MAX_VIEW_ATTR_BYTES` | 4,096 | one attribute value or directive expression, in bytes | `ZN-E519` / `ZN-E535` | a longer expression belongs in the view's script |
-| `MAX_VIEW_ATTRS` | 64 | attributes and directives of one element, a `set` op included | `ZN-E519` / `ZN-E535` | above any component's props |
+| `MAX_VIEW_ATTRS` | 64 | attributes and directives of one element; a `set` op's keys (attributes, directives and `unset` keys, its target apart) | `ZN-E519` / `ZN-E535` | above any component's props |
 | `MAX_VIEW_ID_BYTES` | 63 | an explicit id, `[a-z][a-z0-9_]*` | `ZN-E533` | the name grammar of 4 "Names"; no `@`, `:` or `>`, which targets use |
 | `MAX_TARGET_STEPS` | 8 | steps of one target path | `ZN-E535` | deeper than any nesting a target needs to assert |
 | `MAX_VIEW_PATCHES` | 512 | patch files of one module, counted apart from `MAX_VIEWS` | `ZN-E535` | the reason of `MAX_VIEWS`: walked at every load |
@@ -8111,8 +8207,9 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
   caption code dd div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i img kbd li main mark nav ol p
   pre q s section small span strong sub sup table tbody td tfoot th thead time tr u ul`. Anything else is refused,
   with a test each for `iframe`, `frame`, `frameset`, `object`, `embed`, `applet`, `base`, `meta`, `link`, `script`,
-  `style`, `form`, `input`, `textarea`, `select`, `button`, `svg`, `math`, `noscript` and Vue's `component`, `slot`,
-  `teleport`, `keep-alive`, `suspense`, `transition`. A tag with a capital is refused (write the kebab-case name).
+  `style`, `form`, `input`, `textarea`, `select`, `button`, `svg`, `math`, `noscript`, `fencedframe`, `portal` and
+  Vue's `component`, `slot`, `teleport`, `keep-alive`, `suspense`, `transition`. A tag with a capital is refused
+  (write the kebab-case name).
 - **Attributes**: the global set (`class`, `title`, `lang`, `dir`, `role`, `aria-*` and `data-*` with a suffix
   `[a-z][a-z0-9-]*`, not `data` itself), the element's own list, `id`, and a component's props. No `style` and no
   `on*` (VK1), no `is` in any form, no `srcdoc`, no `srcset`, no `ping`, no `:style` in a module view (tokens and
@@ -8279,8 +8376,9 @@ blamed at the op that caused it; a reference prop (`name`, `widget`, `action`, `
 `ZN-E532`; a tag with no component or allowed element, a prop a component does not take, a required prop missing and
 a child it does not take are `ZN-E531`. Every value is bounded at `MAX_VIEW_ATTR_BYTES` before any grammar reads it:
 an attribute, a directive's expression and an interpolation (`ZN-E519` in a view, `ZN-E535` in a patch's content, at
-the attribute, the directive or the node), an op's `target`, `to` and each `unset` key (`ZN-E535` at the key, the op
-judged no further, so no `ZN-E536` follows) and a patch's view name (`ZN-E535` at `/view_patches/<i>/view`). A `set`
+the attribute, the directive or the node), an op's `target`, `to`, each `unset` key and a `set`'s attribute values
+and directive expressions (`ZN-E535` at the key, the op judged no further, so no `ZN-E536` follows) and a patch's view
+name (`ZN-E535` at `/view_patches/<i>/view`). A `set`
 counts its attributes, directives and `unset` keys against `MAX_VIEW_ATTRS`, the target apart, and `unset` is a set
 of keys (a repeated key is not refused). The shared vectors pin each pointer both sides give (part 3); a vector file
 may write a long case compactly with `fill`, which both runners expand first (its header).
@@ -8298,6 +8396,15 @@ may write a long case compactly with `fill`, which both runners expand first (it
   blank line near a view's top moves every node's `line`, so the manifest changes and the module raises its version
   for an edit that shows nothing), measured on the examples and handed to C1 (#260), which owns the manifest's size
   and churn.
+- Rule 20 as measured by PR 3 on the examples (`views.test.ts` pins their trees): 15 template nodes over the four
+  sales views take 851 bytes as compact JSON (the manifests the release state document holds, before any storage
+  overhead), 57 bytes per node, and 1,868 bytes in
+  the committed `dist/manifest.json` (two-space indent), 125 per node. The state document grows by those 851 bytes
+  for sales and 285 for sales_invoicing's patch of 2 ops; the committed manifests grow by 2,324 bytes (sales, 12.9%),
+  646 (sales_invoicing, 64.8%: a small bridge) and 296 (the upgrade fixture's `/2`, 5.5%). Line churn: a blank
+  line under `<template>` of `order_form.vue` moves all 6 nodes' `line`, and the same in the patch moves its 4 (the
+  root, 2 ops, 1 content node), so an edit that shows nothing changes the manifest and raises the version. Handed to
+  C1 (#260) as measured; nothing here needs a change before it.
 
 **10. Traces.** The base view, `sales:order_form` of `sales`: `<form-view model="sales:order" name="order_form">`
 holding `<group id="main">` with `<field name="customer" />` and `<field name="quoted_on" />`, then `<tabs>` with `<tab
@@ -8409,6 +8516,31 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    code and line; each bound at its edge; each refused element, attribute, modifier and URL form beside accepted
    ones; text and interpolations kept; the tree equal to the template compiled alone; sorted output, and a module
    without templates or patches byte-identical; `--frozen` over the examples.
+   As built (lead under autopilot, 2026-12-26, each choice where part 5 left a gap, so the build and `zn check` read
+   alike):
+   - `key` is a global attribute, static or bound; an explicit `id` is static only (`:id` is `ZN-E533`), since a
+     patch target must be known at build.
+   - A `<template>` element needs `v-if`, `v-else-if`, `v-else`, `v-for` or `v-slot`, so a bare one is no wrapper
+     a patch could not see through. `v-else` and `v-once` take no value; every other directive but `v-on` and
+     `v-slot` needs a non-blank expression.
+   - An interpolation's expression is bounded by `MAX_VIEW_ATTR_BYTES`, as an attribute's value. A static URL is
+     checked on components too, since a component may render it as a link.
+   - A `set` key is written in its normal (kebab-case) form, so one key has one spelling across modules.
+   - The rule 3 forms stay `ZN-E519` and run before the policy (part 8), so a binding of `innerHTML` written as
+     `:inner-h-t-m-l.camel` is `ZN-E519` at build; `views.json` keeps the camel modifier case on `:label.camel`.
+   - Vue's own judgement of a built-in (its core components) refuses beside `refused_tags`, so a built-in Vue adds
+     later is refused before the list names it.
+   - A text node's line is where its white space starts, as Vue's location gives it; `views.json` keeps mixed text
+     on one line, so both sides agree whatever a runner decides for text after a line break.
+   - A name grammar refuses a name over `MAX_VIEW_ATTR_BYTES` before its pattern runs, as zn-engine's
+     `MAX_MATCH_BYTES` (`grammars.json` holds a 4,097-byte name). The policy is read once from `view-policy.json`
+     (`view-policy.ts`); `refused_attributes` is compared without case.
+   - An attribute's refusal names its element's line, since the manifest keeps no line per attribute (a directive
+     keeps its own), so the build and `zn check` name the same line; a second element with an explicit id is blamed
+     at its line.
+   - An op's own values (`<patch view>`, `target`, `to`, `place`, `index`, `unset`) and a `set`'s attribute values
+     and directive expressions are bounded by `MAX_VIEW_ATTR_BYTES` before any grammar reads them (`ZN-E535`). A `set` counts its keys as the manifest holds
+     them, as `zn check` does: attributes, directives and `unset` keys, the target apart, at most `MAX_VIEW_ATTRS`.
 
 Frontend phase, with the design that settles "Compiled client per module set": JSON patch files
 (`views/<name>.patch.json`, which 4 "Views" also accepts); the script and style join (a reader, then a writer); the
@@ -9959,7 +10091,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     released right after the last trigger step commits; a failed step, a refusal and the connection's end release
     it too, and a release that finds the key not held is `ZN-M079`. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
     to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`; per wait point: the drain, each
-    retake of the key before the first trigger step, the contract lock before each contract a run runs,
+    retake of the key before the first trigger step, the contract lock before each contract a run runs (for the
+    pending release's contract that a run of a new target runs first, its poll of the jobs found below too),
     and the data half's one wait for the run, so a run waits at
     most a few times that, never once per tenant) the key is released and the run
     refuses with `ZN-M096`: the tenant ids (the first ten, then how many more), the constraint names and whether
@@ -10002,7 +10135,26 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     connection's end on a panic or drop; a release that finds it not held is `ZN-M079`). Past the wait while a
     move holds it shared: `ZN-M091` naming the release and no tenant. A refused own release is left `Expanded`,
     as a contract not asked for, so it serves and a later run contracts it. **The pending release's contract a
-    new target runs first** refuses the whole run instead (`ZN-M091` naming the release and the tenants, its
+    new target runs first** waits while a tenant of the run it finds has a job checking or deleting its records,
+    then refuses the whole run (#793). A run without
+    `--contract` leaves its own release `Expanded`, so every later deploy runs this contract first; refusing at
+    the first job found let one tenant's long delete job refuse every deploy, run after run, while the data
+    half passes such a tenant over so it holds back no other (rule 18). So, found tenants free the lock and the
+    install polls the take, the check and the release like the drain (50 ms doubling to 1 s, jittered) until
+    none is found or `ZN_INSTALL_CASCADE_WAIT_MS` (from the first try) runs out: one wait point, its time on
+    the outcome. It waits only while a job found is `checking` or `deleting`: when every job found is `blocked`
+    (waiting for an outside referrer to go, `ZN-J732`, which no wait of the install brings) it refuses at once,
+    at any poll (review of #796). Each tenant's read takes its jobs in those three states in descending order
+    of state, one row, so a `checking` or `deleting` job is seen before a `blocked` one at no statement more
+    (`cascade::phase_state`). The lock is free between polls, so a job's move into `checking` and its end both
+    get through; the check under the lock still decides. The trade-off: a deploy waits up to that long (15
+    minutes by default) for a job that may end, instead of failing at once, and its run holds the framework
+    migration lock (`MIGRATION_LOCK`) all the while, so a server start, `zn tenant create`, another `zn
+    migrate` or `zn maintain` started meanwhile waits for it and stops with `ZN-S395` after
+    `ZN_MIGRATION_LOCK_WAIT_MS` (600 s by default) when the wait is longer; an operator who would rather not
+    wait sets `zn migrate --cascade-wait-ms` lower (0 refuses at once), or waits for the job (`GET
+    /api/v1/jobs/{id}`) and runs again. A contract asked for (`--contract`) still refuses at once, since
+    running without `--contract` is its way out. Past the wait it refuses (`ZN-M091` naming the release and the tenants, its
     error's `new_target` set, the text saying to run again once the jobs end, since running without
     `--contract` is no way out): nothing is changed, so the pending release stays `Expanded` and serves. It is
     not skipped while the new target goes on, because the new release's expand needs it: the releases are read
@@ -10036,7 +10188,15 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     and the check again under it (the same listing and reads; 2 for the lock and its check plus 1 for the release
     with no job, `cascade/tests.rs`); a run of a new target that contracts the pending release first sends these
     3 more than before. The expand adds its waits to those of the contract before it in the same run, so both
-    reach the outcome (`cascade/tests.rs`).
+    reach the outcome (`cascade/tests.rs`). The wait of a new target's contract (#793): each poll sends the try,
+    the listing (one per 1,000 tables), one read per tenant of the run listed and the release, 4 statements in 4
+    round trips with one tenant (`cascade/tests.rs` counts 4 for a contract asked for, which never polls, 8 to 20
+    and a multiple of 4 for a 300 ms wait that runs out, and 5 for two tenants whose jobs are all `blocked`,
+    refused at the first check). **A refused run reports its wait** (#793): `ZN-M091` and `ZN-M096`
+    carry `waited_ms`, what the run waited for delete jobs before it (`InstallError::with_waits`: in the schema half
+    each function given its waits adds them to the refusal it makes, the contract lock, the pre-check and the
+    expand; the data half adds its own in the walk, and the walk's caller the schema half's), and their text ends "(the run waited N ms for delete jobs)" when it is above 0,
+    since a refused run has no outcome to put it on.
   - *Tests* (zn-install `tests/cascade_hold.rs`; the keys in zn-sql `tests/across.rs`): every live state holds and
     `ZN-M096` names the tenant and the key with nothing recorded; a job of a root that cannot reach the table, a
     finished or refused job and a plan without such a key hold nothing; the breaker refuses a held tenant's job
@@ -10050,7 +10210,11 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     the contract wait, then refuse with `ZN-M091` naming the release, which a later run contracts; a new target
     without `--contract` whose pending release's contract meets a tenant's `checking` job is refused with
     `ZN-M091` naming the release and the tenant, nothing changed, and once the job is back to `walking` the same
-    run contracts the pending release and installs the new target. zn-sql
+    run contracts the pending release and installs the new target; with #793 that refusal comes once the wait
+    ran out, says the time waited, and leaves the pending release newest and expanded, and a job that ends
+    within the wait lets the same run through; in `cascade/tests.rs`, jobs all `blocked` refuse at the first
+    check, and a `checking` job beside `blocked` ones is waited for, the run refused at the first check after
+    it ends. zn-sql
     `tests/across.rs`: a move into `checking` is refused while the install holds the lock or the tenant's phase
     key, and the install's try fails while a move is in flight. Unit tests (`cascade/tests.rs`,
     Postgres): the schema half's counts, the edge key free after a step that fails after the take, the phase key
@@ -10060,6 +10224,11 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     `tests/across.rs`: the pager over 1,001 tables in slices.
   - *Not built here:* the comparison of a job's edges with `pg_constraint` (its start and the worker's adoption)
     needs a new condition of the query model and comes with them in part 3b.
+- **Reserved zn-sql migration ids** (2026-12-27, lead under autopilot, #753): the cascade part 3b plan holds
+  `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
+  listing of section 7.1 took `sql-0016-parked-tenants`. A pull request that needs a zn-sql id before those land
+  takes the next free one after the highest reserved here, and a reservation is removed in the change that
+  builds it. Grep `sql-00` in `crates/` and this file before choosing one.
 
 ## 6. AI
 
@@ -10206,7 +10375,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   tested. The set: `zn_due_tenants` (tenants with a ready job or a schedule due), `zn_queue_depth`
   (capped counts only), `zn_held_tenants` (held tenants with the number of their hold's code, added
   2026-12-18 below), `zn_change_tenants` (tenants with new change rows) and `zn_cascade_tenants`
-  (tenants with a live delete job, added 2026-12-26 below); adding one is a decision
+  (tenants with a live delete job, added 2026-12-26 below) and `zn_parked_tenants` (tenants with a
+  parked job, added 2026-12-27 below); adding one is a decision
   recorded here. Each is created by a framework migration through a typed `DdlOp::Function` with its body
   a constant in zn-sql (rule 7), `SET search_path` fixed, `EXECUTE` revoked from `PUBLIC` and granted to
   the application role only, and is owned by a dedicated `NOLOGIN` role (`zn_across` by default; never
@@ -10480,8 +10650,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     the view, a stale view is not ready until a success; 10,000 suspended in two statements and
     10,001 in two; the background loop; the index migration once; a start that cannot read is
     refused, `ZN-H512`), `crates/zn-server/tests/role_runs.rs` and `jobs.rs` (a suspended tenant runs
-    its sweep but no module schedule, one statement per poll; a stale view runs framework work only
-    for every tenant),
+    its sweep but no module schedule, its module jobs parked (#753), one statement per poll; a stale
+    view runs framework work only for every tenant),
     `crates/zn-sql/tests/control.rs` (keyset pages, the active tenant left out, the limits, the
     application role refused).
 - **Three connections, three roles:** the owner (`ZN_ADMIN_DATABASE_URL`) only runs framework
@@ -11864,6 +12034,24 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   the catalog, the columns granted, tenant ids only (`model`, `state`, `cursor`, `starter` are not columns of
   the answer), the application role reads no other tenant's job, another role is refused, the limit clamped in
   the body, the bounds refused before anything is sent, keyset pages.
+- **Parked jobs listed across tenants (2026-12-27, #753; CLAUDE.md rules 8, 17, 18, 19).** Each worker's
+  full unpark pass (section 2.3 *Parked jobs of a suspended tenant*) must find every tenant holding a parked
+  job without probing every tenant. A fifth reviewed definer, `zn_parked_tenants(after int8, "limit" int4)
+  RETURNS TABLE (tenant_id int8)`, in the shape of `zn_held_tenants`: owned by the across role, which reads
+  the job table through the columns it is already granted (the job columns of `zn_due_tenants`) and its
+  policy; `EXECUTE` to the application role only; **tenant ids only**. Its body
+  (`zn_sql::across::PARKED_TENANTS_BODY`) is a loose index scan over the partial index `zn_job__parked__ix
+  (tenant_id) WHERE state = 'parked'`: one descent per listed tenant whatever its number of parked jobs,
+  every other state outside the index, after `after` in tenant order, at most `least(greatest($2, 1),
+  10000)` tenants. `ddl::DEFINERS` grows to five; the start check `ZN-H497` and the catalog test cover it
+  like the others. `Db::parked_tenants(after, limit)` refuses a limit outside 1 to 10,000 with `ZN-S390`
+  before anything is sent; zn-jobs' pass pages it itself, each page within `ZN_JOBS_VISIT_MS` (section 2.3).
+  Migration `sql-0016-parked-tenants` (risk R0), last in the server's lists (the definer binds `zn_job` and its parked state when created, so after `jobs-0010-parked`). *Round trips:*
+  one statement while fewer than 10,000 tenants hold parked jobs, one more per further 10,000; measured
+  at 10,000 tenants beside 100,000 parked jobs of one of them: 30,027 shared buffers, 3 per tenant.
+  *Tests* (zn-sql `tests/across.rs`): the catalog, the columns granted, tenant ids only, the application
+  role reads no other tenant's job, another role is refused, the limit clamped in the body, the bound
+  refused before anything is sent, keyset pages, one descent per tenant at a page of 10,000.
 
 ### 7.2 Egress (batch D)
 

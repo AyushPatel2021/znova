@@ -367,6 +367,11 @@ pub struct Config {
     /// `ZN_JOBS_RELIST_MAX` (10, 0 to 1,000; 0: none): extra due listings per poll after a full
     /// page of skipped tenants, up to one wrap of the walk (docs/decisions.md 2.3 "Leases", #733).
     pub jobs_relist_max: u32,
+    /// `ZN_JOBS_UNPARK_PAGES` (100, 1 to 10,000, else `ZN-J747`): the unpark statements one round
+    /// sends for tenants no longer suspended; `ZN_JOBS_UNPARK_PASS_S` (60, 1 to 86,400, else
+    /// `ZN-J748`): the time between two full passes over the tenants holding parked jobs
+    /// (docs/decisions.md 2.3 "Parked jobs of a suspended tenant", #753).
+    pub jobs_unpark: zn_jobs::UnparkConfig,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -512,6 +517,7 @@ impl fmt::Debug for Config {
             .field("jobs_barren_max", &self.jobs_barren_max)
             .field("recompute_page", &self.recompute_page)
             .field("jobs_relist_max", &self.jobs_relist_max)
+            .field("jobs_unpark", &self.jobs_unpark)
             .finish()
     }
 }
@@ -656,6 +662,7 @@ impl Config {
             jobs_barren_max: jobs_barren_max(&get)?,
             recompute_page: recompute_page(&get)?,
             jobs_relist_max: jobs_relist_max(&get)?,
+            jobs_unpark: jobs_unpark(&get)?,
         };
         config.relax_fits()?;
         config.blocking_fits().map(|()| config)
@@ -2567,6 +2574,38 @@ fn required(
     get(var)
         .filter(|v| !v.trim().is_empty())
         .ok_or_else(|| err(var, "is required"))
+}
+
+// ── a suspended tenant's parked jobs made due again | unpark (#753) ──
+
+/// `ZN_JOBS_UNPARK_PAGES` (1 to [`zn_jobs::MAX_UNPARK_PAGES`], [`zn_jobs::UNPARK_PAGES`] by
+/// default, else `ZN-J747`) and `ZN_JOBS_UNPARK_PASS_S` (1 to 86,400 seconds, 60 by default, else
+/// `ZN-J748`).
+fn jobs_unpark(
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<zn_jobs::UnparkConfig, ConfigError> {
+    let coded =
+        |code: &'static str| move |e: ConfigError| err(e.var, format!("{code}: {}", e.reason));
+    let pages = number(
+        get,
+        "ZN_JOBS_UNPARK_PAGES",
+        u64::from(zn_jobs::UNPARK_PAGES),
+        1,
+        u64::from(zn_jobs::MAX_UNPARK_PAGES),
+    )
+    .map_err(coded(zn_jobs::code::UNPARK_PAGES))?;
+    let pass = number(
+        get,
+        "ZN_JOBS_UNPARK_PASS_S",
+        zn_jobs::UNPARK_PASS.as_secs(),
+        1,
+        zn_jobs::MAX_UNPARK_PASS.as_secs(),
+    )
+    .map_err(coded(zn_jobs::code::UNPARK_PASS))?;
+    Ok(zn_jobs::UnparkConfig {
+        pages: u32::try_from(pages).map_err(|_| err("ZN_JOBS_UNPARK_PAGES", "too large"))?,
+        pass: Duration::from_secs(pass),
+    })
 }
 
 #[cfg(test)]
@@ -5529,6 +5568,36 @@ mod tests {
                 refused
                     .as_ref()
                     .is_err_and(|e| e.starts_with("ZN-H430: ZN_JOBS_RELIST_MAX")),
+                "{value}: {refused:?}"
+            );
+        }
+    }
+
+    // ── a suspended tenant's parked jobs made due again | unpark (#753) ──
+
+    #[test]
+    fn the_unpark_settings_are_checked_at_their_limits_with_their_codes() {
+        let unpark = |vars: &[(&str, &str)]| with(vars).map(|c| c.jobs_unpark);
+        assert_eq!(unpark(&[]), Ok(zn_jobs::UnparkConfig::default()));
+        let pages = |v: &str| unpark(&[("ZN_JOBS_UNPARK_PAGES", v)]).map(|u| u.pages);
+        assert_eq!(pages("1"), Ok(1));
+        assert_eq!(pages("10000"), Ok(zn_jobs::MAX_UNPARK_PAGES));
+        for value in ["0", "10001", "-1", "1.5"] {
+            let refused = pages(value).map_err(|e| e.to_string());
+            assert!(
+                refused.as_ref().is_err_and(|e| e
+                    .starts_with("ZN-H430: ZN_JOBS_UNPARK_PAGES: ZN-J747: expected a whole number from 1 to 10000")),
+                "{value}: {refused:?}"
+            );
+        }
+        let pass = |v: &str| unpark(&[("ZN_JOBS_UNPARK_PASS_S", v)]).map(|u| u.pass);
+        assert_eq!(pass("1"), Ok(Duration::from_secs(1)));
+        assert_eq!(pass("86400"), Ok(zn_jobs::MAX_UNPARK_PASS));
+        for value in ["0", "86401", "-1", "1.5"] {
+            let refused = pass(value).map_err(|e| e.to_string());
+            assert!(
+                refused.as_ref().is_err_and(|e| e
+                    .starts_with("ZN-H430: ZN_JOBS_UNPARK_PASS_S: ZN-J748: expected a whole number from 1 to 86400")),
                 "{value}: {refused:?}"
             );
         }

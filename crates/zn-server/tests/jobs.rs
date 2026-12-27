@@ -324,13 +324,14 @@ fn a_poll_sends_one_statement_idle_or_with_due_tenants() -> Result {
         assert_eq!(listed, vec![s.acme]);
         assert_eq!(page.tenants[0].admit, zn_jobs::Admit::All);
         one.check("a poll with a due tenant", sent)?;
-        // Suspended in the view a refresh swapped in: framework work only, still one statement.
+        // Suspended in the view a refresh swapped in: framework work only, its other jobs parked
+        // (#753), still one statement.
         s.state
             .replace_suspended(zn_server::suspended::Suspended::new([s.acme]));
         let (page, sent) = measure(due.due(Resume::default(), DUE_PAGE)).await;
         let page = page?;
         assert_eq!(page.tenants.len(), 1);
-        assert_eq!(page.tenants[0].admit, zn_jobs::Admit::FrameworkOnly);
+        assert_eq!(page.tenants[0].admit, zn_jobs::Admit::Suspended);
         one.check("a poll with a suspended due tenant", sent)?;
         Ok(())
     })?

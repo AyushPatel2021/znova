@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "sales_invoicing",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "framework": "^0.1",
     "label": "Sales invoicing",
     "summary": "Invoice confirmed sales orders",
@@ -41,6 +41,38 @@
             "kind": "ref_many",
             "target": "invoicing:invoice"
           }
+        }
+      ]
+    }
+  ],
+  "view_patches": [
+    {
+      "id": "sales_invoicing:order_form_invoicing",
+      "view": "sales:order_form",
+      "line": 2,
+      "ops": [
+        {
+          "op": "add",
+          "target": "lines",
+          "place": "below",
+          "content": [
+            {
+              "tag": "field",
+              "line": 4,
+              "attributes": {
+                "name": "invoices"
+              }
+            }
+          ],
+          "line": 3
+        },
+        {
+          "op": "set",
+          "target": "quoted_on",
+          "attributes": {
+            "readonly": ""
+          },
+          "line": 6
         }
       ]
     }

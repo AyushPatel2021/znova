@@ -1653,6 +1653,11 @@ a finished item moves to `docs/status-history.md`.
     - PR 3, TypeScript half, beside PR 2 on disjoint files: the full parse, `view-tree.ts`, `view-patch.ts`,
       `view-files.ts` (`ZN-M053` lifted), the examples (full templates, a patch in `sales_invoicing`), the upgrade
       fixture's template in `/2` and `/3`, the rule 20 measurements of 4.4 part 9.
+      Merged in #774, after PR 2 (#788) wrote the code rows naming `zn check`; built on PR 1's types, limits and
+      `view-policy.json` (read by `view-policy.ts`), it widens `ZN-E530`, `ZN-E533` and `ZN-E535` to the SDK, one row
+      per code. Its
+      tests: `view-tree.test.ts`, `view-policy.test.ts` (with the runners of `views.json`, `url.json` and
+      `grammars.json`, which gains a name past `MAX_VIEW_ATTR_BYTES`), `view-patch.test.ts`.
     - Frontend phase (Background 8), with the design that settles the open item "Compiled client per module set":
       PR 4 JSON patch files (`views/<name>.patch.json`); PR 5 and 6 the script and style join (reader, then writer);
       PR 7 the client compile (set key, export, canonical text re-parsed equal, transforms, cache, `ZN-E539`, the CSP
@@ -1686,7 +1691,7 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   merged (#713, #721). Part 2 merged (#730): the tables `zn_cascade` and `zn_cascade_work`
   (`sql-0011-cascade`), the transaction id in every writing transaction's opening statement, the checks for
   records being deleted composed into statements already sent, and `409 ZN-H444` (tests in
-  `crates/zn-server/tests/cascade.rs`). Part 3a, branch `feat/cascade-3a` (the install hold): a shipped
+  `crates/zn-server/tests/cascade.rs`). Part 3a merged in #768 (the install hold): a shipped
   reference to a record being deleted waits unrecorded; `sql-0012-cascade-tenants` (the cross-tenant listing
   `zn_cascade_tenants`, the check pass's scratch table `zn_cascade_value`, `zn_cascade.ahead` and `queue_job`);
   the edge key, the phase key and the foreign key action read on the migrator (tests in
@@ -1739,8 +1744,9 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    exists, treat `created_by`/`updated_by` as refs in `records/fields.rs` `Selection` so reads hide
    users the caller cannot read.
    Small follow-ups: the killable worker process as the logic engine's last-resort limit (decisions 2.1)
-   and isolated JS workers with no network, credentials or secrets (decisions 10); enforce the build-script allowlist (decisions 10; rquickjs-sys runs `cc`), `physical::Catalog` iterator (retired-name reuse),
-   bundle `spec/manifest.schema.json` with the SDK; zn-auth follow-ups: the session sweep itself is done
+   and isolated JS workers with no network, credentials or secrets (decisions 10); enforce the build-script allowlist (decisions 10; rquickjs-sys runs `cc`), `physical::Catalog` iterator (retired-name reuse;
+   #340's Rust half: its TypeScript half is done, the SDK ships `spec/manifest.schema.json` and the schema it refers to
+   as byte copies in its own `schema/`, decisions 4 "Modules"); zn-auth follow-ups: the session sweep itself is done
    (`zn_auth::sweep`, run by the `zn:sweep` job), its server wiring is done (#30, 5f0027d); breached-password checks
    on new passwords (needs zn-egress), the sign-in limiter to Valkey when the server scales out, NFC
    normalisation of logins and zeroizing password buffers (each needs a dependency: argon2's `zeroize`

@@ -68,6 +68,7 @@ fn ask(kinds: &[String]) -> Ask<'_> {
         lease: Duration::from_secs(30),
         bury: 10,
         unhandled: None,
+        park: false,
     }
 }
 
