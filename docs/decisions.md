@@ -5239,9 +5239,25 @@ measured unless marked as a guess.
   environment, `prlimit --as` at 2 GiB (V8's heap flag does not cover ArrayBuffers; the build refuses to
   run without prlimit, so it is Linux-only for now), a 60 s timeout, and 4 MB caps on stdout and stderr.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
-  locks the process exit functions, and replaces `fetch`, `WebSocket`, `EventSource`, timers and
-  `process.getBuiltinModule`/`binding`/`_linkedBinding`/`dlopen`/`loadEnvFile`/`chdir`/`report`/`kill`/`_kill`/`execve`/`abort`/`_debugProcess`/`_debugEnd` with non-configurable
-  throwers (`ZN-M034`); an import hook that is never removed allows only `@znova/sdk` and the copy's own
+  locks the process exit functions, and replaces `fetch`, `WebSocket`, `EventSource` and timers with
+  non-configurable throwers (`ZN-M034`). `process` is sealed by an allowlist (`seal.ts` `sealProcess`, lead under
+  autopilot, 2026-12-27): `PROCESS_ALLOWED` names each member left working with its reason (Node's own event, tick,
+  warning and uncaught-error paths, console's `stdout` and `stderr`, `cwd` for path resolution, `hrtime`, facts
+  about the running Node), its functions and accessors pinned as non-writable, non-configurable own properties so
+  module code cannot swap them, and so are the facts Node never writes (`PROCESS_PINNED`: `version`, `argv`, `pid`,
+  ..., and `domain` as null, since a truthy one would take rejections past the sandbox's handlers). The rest of the
+  allowed data (`env`, the listener table and its counts, `exitCode`) stays writable and `process` stays extensible:
+  a write changes only this sandbox process, whose result the parent re-checks. Every other member, own or inherited,
+  becomes a non-configurable `ZN-M034` thrower, one a later Node adds included. `PROCESS_LOCKED` lists the members
+  reviewed and locked (`getBuiltinModule`, `binding`, `kill`, `execve`, `openStdin`, the uncaught-error capture
+  callbacks, `_getActiveHandles`, the `setuid` family, `title`, ...). The sandbox installs its own
+  `uncaughtException` and `unhandledRejection` handlers before the seal and pins an `emit` that notes those events
+  (`sandboxHandlers`): before it reports success it checks that both handlers still listen and that no such event
+  went by without ending the run, else the run fails (`ZN-M036` in the definitions sandbox, a load finding in the
+  data sandbox). And
+  `test/seal.test.ts` enumerates the live `process` of a process started with the sandbox's flags on the pinned
+  Node and fails on a member in neither list, so a Node release that adds one is reviewed before it ships. An
+  import hook that is never removed allows only `@znova/sdk` and the copy's own
   files. The single result goes out on file descriptor 3, which definitions cannot reach; a child killed
   by a signal or over a cap has its result discarded. The parent alone writes `dist/manifest.json` and
   `schema.lock.json`, and checks the child's output as untrusted data (definition code can still shape
@@ -5479,7 +5495,10 @@ measured unless marked as a guess.
   four hops); on `ref_many` and `children`, `=`/`in` mean "contains", `!=`/`not_in` "does not contain",
   `= null` "has none"; `contains`/`starts_with` escape `%`, `_` and `\` and render with `ESCAPE '\'`;
   `$date` is `today[+|-]<n><d|w|m|y>` and months clamp to the month end; a date (or `$date`) compared
-  with a datetime means that whole day in the user's time zone (`=` is `[midnight, next midnight)`).
+  with a datetime means that whole day in the user's time zone (`=` is `[midnight, next midnight)`),
+  each midnight in the offset of its own date, resolved by Postgres (`Cond::Local`; section 7.1 "A
+  date's midnight in its own offset", #810), and a list may mix days and instants (an instant matches
+  itself).
   With no user (`Ctx.user` is `None`: a job or schedule run as a role, section 7.1) a condition
   comparing with `$ctx user`, or a list holding it, binds no value and fails closed whatever its
   operator. In a filter whose match lets rows in (record rules, check constraints, caller filters;
@@ -10896,10 +10915,10 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   `Option<i64>` because a run as a role (a schedule) has none, and then `$ctx user` matches nothing
   (filter semantics in section 4). `Ctx` is sealed: its fields are private to zn-engine, read through
   accessors, and it has exactly three constructors, each failing closed:
-  `Ctx::for_user(tenant, user, company, companies, today, utc_offset_minutes)` (the server's caller,
-  from the principal; `None` when `company` is not in `companies`, which also refuses an empty list),
-  `Ctx::role_run(tenant, today)` (zn-jobs; no user and no current company, every company of the tenant
-  never read or listed, `today` and the offset in UTC; section 2.3 "Role runs in every company"; it
+  `Ctx::for_user(tenant, user, company, companies, today, zone)` (the server's caller, from the
+  principal; `zone` its time zone, #810; `None` when `company` is not in `companies`, which also refuses
+  an empty list), `Ctx::role_run(tenant, today)` (zn-jobs; no user and no current company, every
+  company of the tenant never read or listed, `today` and the zone in UTC; section 2.3 "Role runs in every company"; it
   took the companies, the lowest as the current one, until 2026-12-19), and, planned with D3 (section 2.3 "External calls in a business flow", *Who it runs as*),
   `Ctx::role_run_for(tenant, for_user, today)` for `zn.call_as`: no user and no current company
   (`Ctx::company()` is `Option<i64>`, `None` here and for `role_run`; a condition on `$ctx user` or `$ctx
@@ -11027,8 +11046,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   the role keys are role records with an `Exists` on the user's links. The time zone is checked against the
   database's own time-zone data (`pg_timezone_names`, real zone names only, never abbreviations or
   POSIX rules), served from a table read once per quarter hour of UTC ("Time zone table" below); the
-  caller's `Ctx` takes its `today` and UTC offset from it. Reason: no time-zone dependency, and
-  Postgres already ships the data the server would need.
+  caller's `Ctx` takes its `today` from the offset and the zone itself (a name the table knows, else
+  `UTC`; "A date's midnight in its own offset" below). Reason: no time-zone dependency, and Postgres
+  already ships the data the server would need.
 - **Time zone table** (2026-12-20, P2 of the measured review of 2026-12-20; CLAUDE.md rules 17 and 18;
   `zn-server` `zones.rs`, `zn_sql::Db::zone_table`). The per-name cache it replaces held at most 1,024
   answers of Postgres's 1,198 names and cached unknown names too, so junk `tz` values filled it, and
@@ -11082,6 +11102,53 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     range lane needs a framework (tenant-less) lease on the leased scanners, which have a fair share per
     tenant; until a pool wait is measured there, it stays on the point lane, well inside the point
     statement timeout (2 s).
+- **A date's midnight in its own offset** (2026-12-27, #810, PR A of VK2's design; CLAUDE.md rules 15 and
+  17). A date compared with a datetime field (a date string or `$date`, section 4 "Filters") is the
+  range from its local midnight to the next one, and each midnight has the offset of its own date in
+  the caller's zone. Until #810 the compiler wrote every midnight with `Ctx.utc_offset_minutes`, the
+  offset on `today`, so a day across a daylight-saving change from today was an hour off (a CET user in
+  December filtering 1 July got 23:00Z to 23:00Z instead of 22:00Z to 22:00Z).
+  - *Postgres resolves it, with its own zone data*: the compiler emits `Cond::Local { col, op, at:
+    LocalTime { local, zone } }` and `zn-sql`'s `render/bucket.rs` writes `col <op>
+    timezone($zone::text, $local::timestamp)`, both bound as text. `timezone(text, timestamp)` is
+    immutable, so the comparison is an index condition on the column (`zn-sql/tests/local_time.rs`
+    checks the executed plan: `Index Cond` on `(tenant_id, seen)`, no `Seq Scan`). Reason: the database
+    already holds the zones the principal's `tz` is checked against ("Time zone table"); a transition
+    table in Rust would copy that data and a Rust zone crate would be a dependency (rule 15), and a
+    client that sends instants per date would need zone data on every channel (MCP, AI, export).
+    Postgres's two rules apply and are pinned against it: a local midnight that does not exist (a gap,
+    Santiago 2024-09-08) is taken at the offset before the change (04:00Z, a 23-hour day), and one that
+    repeats (Havana 2024-11-03) is the later occurrence (05:00Z, so 2 November has 25 hours and holds
+    04:30Z).
+    What users see at such a repeat: an instant in the first pass of a repeated 00:00 to 01:00 falls on
+    the day before, so a record at "3 Nov 00:30" (first pass) sits outside a "3 Nov" filter and inside
+    "2 Nov". Accepted on purpose: any other choice needs a per-row zone conversion of the column, which
+    is no index condition (the filter must stay sargable), and VK2's day buckets make the same choice,
+    so a filter and its bucket agree. Zones where it shows: Havana each November, and Atlantic/Azores,
+    which repeats 00:00 to 01:00 each October and skips midnight each March. Do not "fix" it without
+    this context.
+  - *The zone*: `Ctx` holds the caller's zone (`Ctx::zone`, `Ctx::for_user`'s last argument) instead of
+    an offset: zn-server passes the principal's `tz` only when the zone table knows it (else `UTC`, as
+    for `today`), and a run as a role is `UTC`. `UTC` is borrowed, so the contexts a registry load
+    builds allocate nothing more (the `views_merge` bench counts heap blocks), and `LocalTime.zone` is
+    an `Arc<str>` made once per condition, shared by all its bounds. The offset stays only for `today`,
+    which zn-server works out before it builds the `Ctx`. No zone is taken from a request.
+  - *SQL only, by type*: `LocalTime` is no `zn_sql::query::Value` but a condition's operand (lead,
+    2026-12-27, from building PR A: `Value` is also the row, parameter and JSON type, and the type of
+    `in` arrays). No row, parameter or Rust evaluator can hold one, every walker of `Cond` names it,
+    and nothing turns a date into an instant in Rust: the compiler's `days` builds every condition whose
+    values are days or instants, and a day reaching `scalar` (only beside a refused value, which is
+    reported) gives no value.
+  - *Round trips*: none more. A day bound two parameters instead of one timestamp, in the same
+    statement; `crates/zn-server/tests/roundtrips.rs` is unchanged. The zone table lookup the caller
+    already made gives the zone too.
+  - *Tests*: `zn-sql/tests/local_time.rs` (Berlin in July, Sydney in July and on 5 April 2026's 25
+    hours, Kolkata's +05:30, Havana's repeated hour, Santiago's gap, another tenant's rows, the
+    rendering, the plan); `zn-engine/tests/golden.rs` (a summer day for a winter `today`, mixed lists, a
+    day beside a refused value adds no finding, a role run in UTC); `zn-server/tests/records.rs` (the
+    search route as a user in Berlin, Sydney, Kolkata, Havana, Santiago and an unknown zone).
+    VK2 (#601) grows `render/bucket.rs` with the date buckets on the same local start, so a day filter
+    and the day bucket select the same rows.
 - **One refresh per token, a joined read, a touch alone; the principal shared** (2026-12-15, SV-2
   and SV-3 of the 2026-12-14 system review; CLAUDE.md rules 17 and 20). Measured with
   `zn_testkit::measure` (statements, round trips): a cold signed-in request sent the session lookup,
@@ -22669,7 +22736,8 @@ per account"), both edited there in this pull request. 7.19's AI routes stay int
   nothing builds one but the auth layer and the job claim. Reason: a function that needs an internal principal (an
   administrator gate, a key create, an AI turn) takes `&Principal` and cannot be handed a portal caller; the
   compiler cannot tell which one is wrong, the type system can.
-- **`Ctx::for_portal(tenant, account, contact, contacts, today, utc_offset_minutes)`**, a fourth sealed constructor
+- **`Ctx::for_portal(tenant, account, contact, contacts, today, zone)`** (the zone, not an offset, since
+  #810: "A date's midnight in its own offset" in 7.1), a fourth sealed constructor
   (7.1 "The caller"), failing closed: `user` and `company` are `None` and `companies` empty, so any `$ctx user`,
   `$ctx company` or `$ctx companies` condition follows the null-user rule (false when allowing, matching when
   denying), even if a rule naming them reached a portal caller by mistake. It adds `$ctx portal` (the account id),

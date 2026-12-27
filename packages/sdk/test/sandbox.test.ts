@@ -42,12 +42,60 @@ test("process APIs that read files or the machine are locked (ZN-M034)", async (
       ["kill", `${any}.process.kill(1, 0);\n`, /ZN-M034: process\.kill is not allowed/],
       ["raw-kill", `${any}.process._kill(1, 0);\n`, /ZN-M034: process\._kill is not allowed/],
       ["execve", `${any}.process.execve("/bin/true");\n`, /ZN-M034: process\.execve is not allowed/],
+      // Locked by the allowlist (`seal.ts` `sealProcess`), and what it allows is pinned.
+      ["open-stdin", `${any}.process.openStdin();\n`, /ZN-M034: process\.openStdin is not allowed/],
+      ["handles", `${any}.process._getActiveHandles();\n`, /ZN-M034: process\._getActiveHandles is not allowed/],
+      ["capture", `${any}.process.setUncaughtExceptionCaptureCallback(() => undefined);\n`, /ZN-M034: process\.setUncaughtExceptionCaptureCallback is not allowed/],
+      ["setuid", `${any}.process.setuid(0);\n`, /ZN-M034: process\.setuid is not allowed/],
+      ["swap-tick", `${any}.process.nextTick = () => undefined;\n`, /ZN-M036: .*TypeError: Cannot assign to read only property 'nextTick'/],
+      ["fact", `${any}.process.version = "0";\n`, /ZN-M036: .*TypeError: Cannot assign to read only property 'version'/],
+      ["rename", `${any}.process.title = "renamed";\n`, /ZN-M036: .*TypeError: Cannot set property title of .* which has only a getter/],
+      ["read-title", `${any}.process.title;\n`, /ZN-M034: process\.title is not allowed/],
       ["restore", `Object.defineProperty(${any}.process, "getBuiltinModule", { value: () => 1 });\n`, /ZN-M036: .*TypeError: Cannot redefine property: getBuiltinModule/],
     ];
     for (const [name, code, message] of cases) {
       const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/lead.ts": `${lead}${code}`, "own.env": "A=1\n" });
       await assert.rejects(() => build({ dir: root }), message, name);
     }
+  });
+});
+
+test("an error thrown later in the run, in a tick, a microtask or a listener, fails it (ZN-M036) through the sandbox's own handler", async () => {
+  await withScratch(async (dir) => {
+    const cases: readonly [string, string, RegExp][] = [
+      ["tick", `${any}.process.nextTick(() => { throw new Error("thrown in a tick"); });\n`, /ZN-M036: .*thrown in a tick/],
+      ["microtask", `queueMicrotask(() => { throw new Error("thrown in a microtask"); });\n`, /ZN-M036: .*thrown in a microtask/],
+      ["listener", `${any}.process.on("warning", () => { throw new Error("thrown in a listener"); });\n${any}.process.emitWarning("w");\n`, /ZN-M036: .*thrown in a listener/],
+      ["rejection", `void Promise.reject(new Error("rejected later"));\n`, /ZN-M036: .*rejected later/],
+    ];
+    for (const [name, code, message] of cases) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/lead.ts": `${lead}${code}` });
+      await assert.rejects(() => build({ dir: root }), message, name);
+    }
+  });
+});
+
+test("module code that takes the sandbox's error handlers away fails the run (ZN-M036), also when it puts them back", async () => {
+  await withScratch(async (dir) => {
+    const p = `${any}.process`;
+    const cases: readonly [string, string, RegExp][] = [
+      ["removed", `${p}.removeAllListeners("unhandledRejection");\n${p}.on("unhandledRejection", () => undefined);\nvoid Promise.reject(new Error("swallowed"));\n`, /ZN-M036: the sandbox's own unhandledRejection handler was removed/],
+      ["removed-uncaught", `${p}.removeAllListeners("uncaughtException");\n${p}.on("uncaughtException", () => undefined);\n`, /ZN-M036: the sandbox's own uncaughtException handler was removed/],
+      [
+        "put-back",
+        `const own = ${p}.listeners("unhandledRejection");\n${p}.removeAllListeners("unhandledRejection");\n${p}.once("unhandledRejection", () => { for (const f of own) ${p}.on("unhandledRejection", f); });\nvoid Promise.reject(new Error("swallowed"));\n`,
+        /ZN-M036: an unhandledRejection event was emitted that the sandbox's handler did not end the run on/,
+      ],
+      // A truthy domain would take the rejection past process.emit; `domain` is a pinned null.
+      ["domain-swallow", `${p}.domain = { emit() { return true; } };\nvoid Promise.reject(new Error("swallowed"));\n`, /ZN-M036: .*read only property 'domain'/],
+    ];
+    for (const [name, code, message] of cases) {
+      const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/lead.ts": `${lead}${code}` });
+      await assert.rejects(() => build({ dir: root }), message, name);
+    }
+    // Listening on process stays possible, and console's timer works (it reads `process.hrtime`).
+    const fine = writeModule(join(dir, "fine"), { "module.ts": MODULE_TS("crm"), "models/lead.ts": `${lead}${p}.on("warning", () => undefined);\nconsole.time("t");\nconsole.timeEnd("t");\n` });
+    assert.equal((await build({ dir: fine })).manifest.module.name, "crm");
   });
 });
 

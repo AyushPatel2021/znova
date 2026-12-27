@@ -42,18 +42,22 @@ pub fn registry() -> Registry {
     }
 }
 
+/// The fixture user's time zone.
+pub const ZONE: &str = "Europe/Brussels";
+
 /// The fixture day: 2024-01-31.
 pub fn today() -> Date {
     Date::new(2024, 1, 31).unwrap_or(Date::UNIX_EPOCH)
 }
 
-/// User 7 of tenant 1, working in company 3 of 3 and 4, an hour east of UTC.
+/// User 7 of tenant 1, working in company 3 of 3 and 4, in Brussels (an hour east of UTC in
+/// winter, two in summer).
 pub fn ctx() -> Ctx {
     user_ctx(7)
 }
 
 pub fn user_ctx(user: i64) -> Ctx {
-    Ctx::for_user(1, user, 3, vec![3, 4], today(), 60)
+    Ctx::for_user(1, user, 3, vec![3, 4], today(), ZONE.to_owned())
         .unwrap_or_else(|| panic!("company 3 is among 3 and 4"))
 }
 
@@ -183,6 +187,9 @@ pub fn show(cond: &Cond) -> String {
             let not = if *negated { "NOT " } else { "" };
             let op = if *case_insensitive { "ILIKE" } else { "LIKE" };
             format!("{} {not}{op} '{pattern}'", col(c))
+        }
+        Cond::Local { col: c, op, at } => {
+            format!("{} {} local {} {}", col(c), op_text(*op), at.local, at.zone)
         }
         Cond::And(parts) => join(parts, " AND "),
         Cond::Or(parts) => join(parts, " OR "),
@@ -344,4 +351,16 @@ fn splice_fill(value: &mut Json, node: &Json, times: usize) -> usize {
         _ => {}
     }
     done
+}
+
+/// A comparison's operator as [`show`] writes it.
+fn op_text(op: CmpOp) -> &'static str {
+    match op {
+        CmpOp::Eq => "=",
+        CmpOp::Ne => "!=",
+        CmpOp::Lt => "<",
+        CmpOp::Le => "<=",
+        CmpOp::Gt => ">",
+        CmpOp::Ge => ">=",
+    }
 }

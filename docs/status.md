@@ -116,6 +116,11 @@ Parked jobs (#753; decisions 2.3 "Parked jobs of a suspended tenant"): `zn_job.s
 (`jobs-0010-parked`; `held` is #749's, written by nothing yet); a suspended tenant's lease parks its other jobs and
 `zn_jobs::Unparker` (`park.rs`, tested in `crates/zn-jobs/tests/parked.rs`) makes them ready again once it is
 admitted, after each read of the suspended tenants (`zn_server::jobs::Unparking`, `crates/zn-server/tests/parked.rs`).
+A date compared with a datetime is its local midnights in the caller's zone, each date in its own offset (#810;
+decisions 7.1 "A date's midnight in its own offset"): `Ctx` carries the zone and the compiler emits `Cond::Local`,
+resolved by Postgres's zone data in `zn-sql`'s `render/bucket.rs` (its gap and repeated-hour rules pinned in
+`tests/local_time.rs`), which VK2's date buckets (#601) grow.
+
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's
 aggregates never hold the scanners every list needs; insights reuse it (decisions 4.1 part 5). Tested in
