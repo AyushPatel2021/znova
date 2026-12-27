@@ -5,8 +5,9 @@
 // without views writes the same bytes, and the tool hash moves with every package of the parser's closure.
 
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import process from "node:process";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 
@@ -356,6 +357,42 @@ test("views/ holds only <name>.vue files and the .ts and .css beside one, checke
   await withScratch(async (dir) => {
     writeModule(dir, { views: "" });
     assert.throws(() => viewFolder(dir), /ZN-E519: views is not a folder/);
+  });
+});
+
+test("a views folder whose module path is a file is refused (ZN-E519), only a missing one is no views (#828)", async () => {
+  await withScratch(async (dir) => {
+    // A module path that is a file: lstat of its views fails with ENOTDIR, not ENOENT.
+    writeFileSync(join(dir, "module"), "");
+    assert.throws(() => viewFolder(join(dir, "module")), /ZN-E519: views cannot be read \(ENOTDIR\)/);
+    // A missing module folder is still no views.
+    assert.deepEqual(viewFolder(join(dir, "gone")), []);
+  });
+});
+
+// Root reads a folder without read permission, so the case cannot be made there: the run reports it skipped.
+test("a views folder without read permission is refused (ZN-E519), never read as empty (#828)", { skip: process.getuid?.() === 0 }, async () => {
+  await withScratch(async (dir) => {
+    writeModule(dir, { "views/lead_list.vue": "" });
+    chmodSync(join(dir, "views"), 0o000);
+    try {
+      assert.throws(() => viewFolder(dir), /ZN-E519: views cannot be read \(EACCES\)/);
+    } finally {
+      chmodSync(join(dir, "views"), 0o755);
+    }
+  });
+});
+
+// A folder that can be listed but not searched: readdir lists the names, the lstat of each is refused.
+test("a views folder that can be listed but not searched is refused per file (ZN-E519) (#828)", { skip: process.getuid?.() === 0 }, async () => {
+  await withScratch(async (dir) => {
+    writeModule(dir, { "views/lead_list.vue": "" });
+    chmodSync(join(dir, "views"), 0o444);
+    try {
+      assert.throws(() => viewFolder(dir), /ZN-E519: views\/lead_list\.vue cannot be read \(EACCES\)/);
+    } finally {
+      chmodSync(join(dir, "views"), 0o755);
+    }
   });
 });
 

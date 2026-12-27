@@ -4,7 +4,8 @@
 //
 // Confinement: Node's permission model (no grant beyond reading the copy, the SDK and the `typescript`
 // package whose scanner the logic bundle uses), an empty
-// environment, `prlimit --as` on the address space (V8's heap flag does not cover ArrayBuffers), a
+// environment, `prlimit --as` on the address space (V8's heap flag does not cover ArrayBuffers) and a
+// core limit of 0, soft and hard (`prlimitArgs`), a
 // wall-clock timeout, and caps on everything the child prints. Its result is accepted only with a valid
 // HMAC under a key made for the run (`authenticated`), since definition code can open fd 3 itself.
 // Before the first run, the Node pin is enforced (`requireSandboxedNode`): a Node older than `MIN_NODE`
@@ -227,8 +228,7 @@ function runChild<T>(prlimit: string, child: ChildRun<T>): Promise<T> {
   const { caps, shownPaths, stopped } = child;
   // A fresh key per run: only this process and the sandbox's result path know it.
   const key = randomBytes(32).toString("hex");
-  const args = [`--as=${addressSpace(caps.heapMb)}`, "--", process.execPath, ...child.argv];
-  const proc = spawn(prlimit, args, { cwd: child.cwd, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+  const proc = spawn(prlimit, prlimitArgs(addressSpace(caps.heapMb), child.argv), { cwd: child.cwd, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
   const resultPipe = proc.stdio[3];
   let stdout = "";
   let stderr = "";
@@ -370,8 +370,7 @@ export interface ProbeOptions {
 export function probeSandbox(flags: readonly string[], options: ProbeOptions = {}): Promise<void> {
   const found = options.found ?? process.versions.node;
   const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
-  const args = [`--as=${ADDRESS_SPACE_BYTES}`, "--", process.execPath, ...flags, options.probe ?? PROBE];
-  const child = spawn(prlimitPath(), args, { cwd: SDK_SRC, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
+  const child = spawn(prlimitPath(), prlimitArgs(ADDRESS_SPACE_BYTES, [...flags, options.probe ?? PROBE]), { cwd: SDK_SRC, env: {}, stdio: ["pipe", "pipe", "pipe", "pipe"] });
   // The probe reads no input: a probe gone before its empty stdin closes (EPIPE) is judged by its exit and report,
   // never an unhandled error of the build (#766).
   child.stdin.on("error", () => undefined);
@@ -613,8 +612,8 @@ export function warmCompileCache(folder: string, heapMb: number, signal?: AbortS
   const started = new Promise<boolean>((resolve) => {
     if (signal?.aborted === true) return resolve(false);
     // The sandbox's own flags, so V8 keys the entries as the sandbox looks them up, and the folder to write.
-    const args = [`--as=${addressSpace(heapMb)}`, "--", process.execPath, ...sandboxFlags(SDK_SRC, heapMb), `--allow-fs-read=${folder}/`, `--allow-fs-write=${folder}/`, WARM, folder];
-    const child = spawn(prlimitPath(), args, { cwd: SDK_SRC, env: {}, stdio: ["ignore", "ignore", "ignore"] });
+    const argv = [...sandboxFlags(SDK_SRC, heapMb), `--allow-fs-read=${folder}/`, `--allow-fs-write=${folder}/`, WARM, folder];
+    const child = spawn(prlimitPath(), prlimitArgs(addressSpace(heapMb), argv), { cwd: SDK_SRC, env: {}, stdio: ["ignore", "ignore", "ignore"] });
     const stop = (): void => {
       child.kill("SIGKILL");
     };
@@ -730,4 +729,15 @@ export function logicResult(result: unknown, length: number): LogicResult | unde
     checked.push({ row, message });
   }
   return checked;
+}
+
+// ── The sandbox children's limits ──
+
+/**
+ * The whole `prlimit` argument list of a sandbox child: its limits (`addressBytes` of address space and a core
+ * limit of 0, soft and hard), then this Node running `argv`. Every spawn here is `prlimit` with this list, so
+ * no child starts with other limits or without them.
+ */
+export function prlimitArgs(addressBytes: number, argv: readonly string[]): string[] {
+  return [`--as=${String(addressBytes)}`, "--core=0", "--", process.execPath, ...argv];
 }
