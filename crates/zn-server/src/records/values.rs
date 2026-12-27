@@ -40,35 +40,11 @@ fn text<'a>(json: &'a Json, pointer: &str, what: &str) -> Result<&'a str, ApiErr
     Ok(s)
 }
 
-/// `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)`, an existing date and time.
+/// `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)`, an existing date and time, its offset at most
+/// 15:59 either way: the engine's one check ([`zn_engine::compile::is_timestamp`], #844).
 #[must_use]
 pub fn is_rfc3339(s: &str) -> bool {
-    let b = s.as_bytes();
-    let two = |i: usize, max: u8| -> bool {
-        matches!((b.get(i), b.get(i + 1)), (Some(x @ b'0'..=b'9'), Some(y @ b'0'..=b'9'))
-            if (x - b'0') * 10 + (y - b'0') <= max)
-    };
-    if b.len() < 20 || s.get(..10).and_then(parse_date).is_none() || b[10] != b'T' {
-        return false;
-    }
-    if !(two(11, 23) && b[13] == b':' && two(14, 59) && b[16] == b':' && two(17, 59)) {
-        return false;
-    }
-    let mut i = 19;
-    if b.get(i) == Some(&b'.') {
-        let digits = b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
-        if digits == 0 || digits > 9 {
-            return false;
-        }
-        i += 1 + digits;
-    }
-    match b.get(i) {
-        Some(b'Z') => i + 1 == b.len(),
-        Some(b'+' | b'-') => {
-            i + 6 == b.len() && two(i + 1, 23) && b[i + 3] == b':' && two(i + 4, 59)
-        }
-        _ => false,
-    }
+    zn_engine::compile::is_timestamp(s)
 }
 
 fn decimal(json: &Json, pointer: &str, digits: Option<(u8, u8)>) -> Result<Value, ApiError> {

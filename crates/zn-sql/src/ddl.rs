@@ -20,7 +20,9 @@ mod tests;
 // Appended at the end of the list; the blank line keeps rustfmt from sorting it in.
 mod function;
 
-pub use literal::{Decimal, Json, SqlText};
+pub use literal::{
+    DECIMAL_FRACTION_DIGITS_MAX, DECIMAL_INTEGER_DIGITS_MAX, Decimal, Json, SqlText,
+};
 pub use role::{AppRole, AppRoleError};
 
 pub(crate) use function::FunctionSpec;

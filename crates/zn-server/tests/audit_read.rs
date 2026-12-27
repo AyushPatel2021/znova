@@ -528,3 +528,32 @@ fn a_records_detail_and_subject_reach_no_request_line_or_error_answer() -> Resul
         Ok(())
     })?
 }
+
+/// A read the database refuses (#844): with every row of the log dividing by zero (`22012`), the
+/// search and both counts are `400 ZN-F204` without a pointer, never a 500. The policy lives in
+/// this test's own database.
+#[test]
+fn an_audit_read_the_database_refuses_is_400() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = shop(false).await?;
+        seed(&s).await?;
+        s.owner(
+            "CREATE POLICY zn_boom ON zn_audit AS RESTRICTIVE FOR SELECT \
+             USING (1 / (seq - seq) = 1)",
+        )
+        .await?;
+        for (path, body) in [
+            (SEARCH, json!({ "limit": 3 })),
+            (COUNT, json!({})),
+            (COUNT, json!({ "exact": true })),
+        ] {
+            let (status, found) = post(&s, path, MIA, &body).await?;
+            assert_eq!(
+                (status, found["code"].clone(), found.get("pointer")),
+                (StatusCode::BAD_REQUEST, json!("ZN-F204"), None),
+                "{path} {body}: {found}"
+            );
+        }
+        Ok(())
+    })?
+}

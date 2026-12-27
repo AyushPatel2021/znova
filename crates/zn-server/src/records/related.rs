@@ -102,7 +102,7 @@ pub async fn page(
     let rows = match state.db().read_list(&plan.read).await {
         Ok(rows) => rows,
         Err(DbError::AnswerCells { asked, max }) => return Err(page::too_wide(asked, max)),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(ApiError::read(&e)),
     };
     let Some(body) = plan.list(rows)? else {
         return Err(ApiError::no_record(id));

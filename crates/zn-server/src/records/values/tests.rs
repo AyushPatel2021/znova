@@ -66,6 +66,10 @@ fn every_kind_accepts_its_form() {
         &json!("2026-01-31T09:30:00.123+05:30"),
         Value::Timestamp("2026-01-31T09:30:00.123+05:30".into()),
     );
+    // The widest offsets Postgres takes, one minute inside the refused 16:00 (#844).
+    for edge in ["2026-01-31T09:30:00+15:59", "2026-01-31T09:30:00-15:59"] {
+        ok("seen_at", &json!(edge), Value::Timestamp(edge.into()));
+    }
     ok("state", &json!("ready"), Value::Text("ready".into()));
     ok(
         "data",
@@ -97,6 +101,8 @@ fn every_kind_refuses_other_forms() {
     refused("seen_at", &json!("2026-01-31 09:30:00Z"));
     refused("seen_at", &json!("2026-01-31T24:00:00Z"));
     refused("seen_at", &json!("2026-01-31T09:30:00"));
+    // An offset past 15:59, which only the database refused before (#844).
+    refused("seen_at", &json!("2026-01-31T09:30:00+16:00"));
     refused("state", &json!("gone"));
     refused("data", &json!({"k": "\u{0}"}));
     refused("data", &json!({"k\u{0}": 1}));
@@ -130,6 +136,8 @@ fn instants_are_checked_strictly() {
         "2026-01-31T09:30:00+05:30x",
         "2026-01-31T09:30:00z",
         "2026-13-01T00:00:00Z",
+        "2026-01-31T09:30:00+16:00",
+        "2026-01-31T09:30:00-16:00",
         "",
     ] {
         assert!(!is_rfc3339(bad), "{bad}");
