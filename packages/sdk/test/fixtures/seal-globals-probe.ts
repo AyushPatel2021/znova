@@ -47,6 +47,8 @@ for (const [name, old] of before) {
   const replaced = Object.hasOwn(found, "get") || (Object.hasOwn(old, "value") && !Object.is(old.value, found.value));
   if (!replaced) states[name] = fixed ? "pinned" : "open";
   else if (!fixed) states[name] = "replaced, not fixed";
+  // Replaced by one that refuses only a transfer list (`seal.ts` `cloneWithoutTransfer`).
+  else if (name === "structuredClone") states[name] = refusal("structuredClone with a transfer list", () => (found.value as (value: unknown, options: unknown) => unknown)(new ArrayBuffer(1), { transfer: [new ArrayBuffer(1)] })) === "locked" ? "wrapped" : "replaced, not refusing a transfer";
   else states[name] = refusal(name, Object.hasOwn(found, "get") ? () => Reflect.get(globalThis, key) : () => (found.value as () => unknown)());
 }
 const memberStates: Record<string, string> = {};

@@ -761,11 +761,15 @@ test("in the data sandbox, the globals that schedule work, keep the loop alive, 
     ["Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);", "Atomics.wait"],
     ["new FinalizationRegistry(() => undefined);", "FinalizationRegistry"],
     ["void WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));", "WebAssembly"],
+    ["process.stdout.setTimeout(1e9);", "Socket.prototype.setTimeout"],
+    ["new (process.stdout.constructor)();", "Socket.prototype.constructor"],
+    ["process.stderr._handle.ref();", "HandleWrap.prototype.ref"],
+    ["const rs = new ReadableStream(); structuredClone(rs, { transfer: [rs] });", "structuredClone with a transfer list"],
   ];
   for (const [top, what] of cases) {
     const found = await run(top);
     assert.equal(found.length, 1, `${top}: ${found.join("\n")}`);
-    assert.match(found[0] ?? "", new RegExp(`^modules/shop/dist/logic\\.js: cannot be loaded \\(.*ZN-M034: ${what.replace(".", "\\.")} is not allowed`), top);
+    assert.match(found[0] ?? "", new RegExp(`^modules/shop/dist/logic\\.js: cannot be loaded \\(.*ZN-M034: ${what.replaceAll(".", "\\.")} is not allowed`), top);
   }
 });
 

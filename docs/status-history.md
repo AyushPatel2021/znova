@@ -666,5 +666,9 @@ Both build sandboxes now seal the globals by an allowlist too (`packages/sdk/src
 (the timers, `MessageChannel`, `MessagePort`, `BroadcastChannel`, `FinalizationRegistry`, `PerformanceObserver`,
 `WebAssembly`, `fetch`, `WebSocket`, web storage), and every global neither names becomes a `ZN-M034` thrower.
 `MEMBERS_LOCKED` locks `AbortSignal.timeout`, `Atomics.waitAsync` and `Atomics.wait`, so module code can no longer
-wait on the clock or keep the event loop alive. `packages/sdk/test/seal-globals.test.ts` enumerates the globals of
-the sandbox on the pinned Node and fails on one in neither list. Decisions 4 "Modules" (the sandbox).
+wait on the clock or keep the event loop alive. `structuredClone` refuses a transfer list. The console streams'
+chain (a socket and its pipe handle) is sealed by `STDIO_ALLOWED` (`sealStdio`): the write path stays, the socket's
+timer, constructor, `connect`, `ref` and reading side and the handle's `bind`, `listen`, `open`, `readStart` and `ref`
+are locked. `packages/sdk/test/seal-globals.test.ts` enumerates the globals of the sandbox on the pinned Node and
+fails on one in neither list; `seal-stdio.test.ts` does the same for the console streams' chain and fails when a
+timer class is reachable from anything module code holds. Decisions 4 "Modules" (the sandbox).

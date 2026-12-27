@@ -52,7 +52,9 @@ export function sealGlobals(): void {
   };
   // Before the freeze below, which would leave them as they are.
   for (const [holder, name, what] of MEMBERS_LOCKED_AT) lock(holder, name, what);
+  cloneWithoutTransfer();
   sealProcess();
+  sealStdio();
   const isObject = (value: unknown): value is object => typeof value === "function" || (typeof value === "object" && value !== null);
   /** `value` and every object on its prototype chain. */
   const freezeChain = (value: unknown): void => {
@@ -415,7 +417,7 @@ export const GLOBALS_ALLOWED: Readonly<Record<string, string>> = {
     ].map((name) => [name, PLATFORM()]),
   ),
   AbortSignal: "a platform type: a signal is aborted by its controller or by `AbortSignal.any`; `timeout`, which waits on the clock, is locked",
-  structuredClone: "copies a value at once; transferring a port needs a `MessageChannel`, which is locked",
+  structuredClone: "copies a value at once, only without a transfer list (`cloneWithoutTransfer`): transferring a stream makes a message channel that keeps the process alive",
   queueMicrotask: "a microtask runs before the evaluation ends, as a promise job does",
   console: "writes through the process's `stdout` and `stderr`, which the parent caps; `console.time` reads `process.hrtime`",
   performance: "a clock and marks, as `process.hrtime` is; `PerformanceObserver`, which delivers later, is locked",
@@ -480,3 +482,194 @@ const MEMBERS_LOCKED_AT: readonly (readonly [object, string, string])[] = [
   [Atomics, "waitAsync", "Atomics.waitAsync"],
   [Atomics, "wait", "Atomics.wait"],
 ];
+
+// ── structuredClone without a transfer list ──
+
+/**
+ * Replace `structuredClone` with one that refuses a transfer list (ZN-M034): transferring a `ReadableStream`,
+ * `WritableStream` or `TransformStream` makes a message channel inside Node that keeps the process alive. The
+ * options are read once and never passed on, so a getter cannot answer one list to the check and another to the
+ * clone. Left configurable here: `sealGlobals` pins it with the other allowed globals.
+ */
+function cloneWithoutTransfer(): void {
+  const clone = Reflect.get(globalThis, "structuredClone") as (value: unknown) => unknown;
+  Object.defineProperty(globalThis, "structuredClone", {
+    value: function structuredClone(value: unknown, options?: { readonly transfer?: unknown }): unknown {
+      const transfer = options === undefined || options === null ? undefined : options.transfer;
+      if (transfer !== undefined && !(P.isArray(transfer) && transfer.length === 0)) throw impure("structuredClone with a transfer list");
+      return clone(value);
+    },
+    writable: true,
+    configurable: true,
+    enumerable: false,
+  });
+}
+
+// ── The console streams ──
+
+/**
+ * The members left working on the prototypes of `process.stdout` and `process.stderr` below the stream classes
+ * `freezeStreams` freezes, and on the prototypes of their native handle, each with its reason, keyed
+ * `Class.prototype.member`. `sealStdio` replaces every other member with a ZN-M034 thrower. The sandbox's parent
+ * gives both streams as pipes, so the chain is a socket's (`Socket`, then the handle's `Pipe`, `LibuvStreamWrap`,
+ * `HandleWrap`, `AsyncWrap`); a member of another class (a terminal's or a file's stream) is locked as unlisted.
+ * `test/seal-stdio.test.ts` enumerates the chain on the pinned Node and fails on a member in neither list.
+ */
+export const STDIO_ALLOWED: Readonly<Record<string, string>> = {
+  "Socket.prototype._unrefTimer": "Node calls it on every write; it refreshes only a timer `setTimeout` made, and that is locked",
+  "Socket.prototype._final": "ends the writable side when the stream ends",
+  "Socket.prototype.end": "ends console output; nothing scheduled, nothing kept alive",
+  "Socket.prototype.destroySoon": "the stream's own close path",
+  "Socket.prototype._destroy": "the stream's own close path, after a write error",
+  "Socket.prototype._writeGeneric": "console writes go through it",
+  "Socket.prototype._writev": "console writes go through it",
+  "Socket.prototype._write": "console writes go through it",
+  "Socket.prototype.Symbol(kAfterAsyncWrite)": "Node calls it when a write completes",
+  "Socket.prototype.Symbol(kUpdateTimer)": STDIO_FIXED(),
+  "Socket.prototype._handle": STDIO_FIXED(),
+  "Socket.prototype._connecting": STDIO_FIXED(),
+  "Socket.prototype.readyState": STDIO_FIXED(),
+  "Socket.prototype.bufferSize": STDIO_FIXED(),
+  "Socket.prototype.bytesRead": STDIO_FIXED(),
+  "Socket.prototype.remoteAddress": STDIO_FIXED(),
+  "Socket.prototype.remoteFamily": STDIO_FIXED(),
+  "Socket.prototype.remotePort": STDIO_FIXED(),
+  "Socket.prototype.localAddress": STDIO_FIXED(),
+  "Socket.prototype.localPort": STDIO_FIXED(),
+  "Socket.prototype.localFamily": STDIO_FIXED(),
+  "Socket.prototype._bytesDispatched": STDIO_FIXED(),
+  "Socket.prototype.bytesWritten": STDIO_FIXED(),
+  "Socket.prototype.pending": "a getter: whether the socket has a handle; reads only",
+  "LibuvStreamWrap.prototype.writev": "console writes go through it",
+  "LibuvStreamWrap.prototype.writeBuffer": "console writes go through it",
+  "LibuvStreamWrap.prototype.writeAsciiString": "console writes go through it",
+  "LibuvStreamWrap.prototype.writeUtf8String": "console writes go through it",
+  "LibuvStreamWrap.prototype.writeUcs2String": "console writes go through it",
+  "LibuvStreamWrap.prototype.writeLatin1String": "console writes go through it",
+  "LibuvStreamWrap.prototype.shutdown": "ends the writable side when the stream ends",
+  "LibuvStreamWrap.prototype.readStop": "stops reading; keeps nothing alive",
+  "LibuvStreamWrap.prototype.setBlocking": "makes writes to the pipe synchronous; schedules nothing, keeps nothing alive",
+  "LibuvStreamWrap.prototype.isStreamBase": "a flag Node reads on the handle",
+  "LibuvStreamWrap.prototype.writeQueueSize": STDIO_FIXED(),
+  "LibuvStreamWrap.prototype.fd": STDIO_FIXED(),
+  "LibuvStreamWrap.prototype._externalStream": STDIO_FIXED(),
+  "LibuvStreamWrap.prototype.bytesRead": STDIO_FIXED(),
+  "LibuvStreamWrap.prototype.bytesWritten": STDIO_FIXED(),
+  "LibuvStreamWrap.prototype.onread": STDIO_FIXED(),
+  "HandleWrap.prototype.close": "the stream's own close path",
+  "HandleWrap.prototype.hasRef": "reads whether the handle holds the loop; it holds nothing",
+  "HandleWrap.prototype.unref": "only lets the loop end sooner",
+  "AsyncWrap.prototype.getAsyncId": "Node reads the handle's async id when it writes",
+};
+
+/** The reason a member Node defines non-configurable stays: it cannot be replaced, and it is a getter that reads. */
+function STDIO_FIXED(): string {
+  return "a getter Node defines non-configurable, so it cannot be replaced; it reads the socket's state only";
+}
+
+/** The members of the console streams' chain reviewed and locked, each with its reason. */
+export const STDIO_LOCKED: Readonly<Record<string, string>> = {
+  "Socket.prototype.constructor": "makes a new socket, which has no use in a sandbox",
+  "Socket.prototype.setTimeout": "makes a timer on the socket, whose class makes more timers",
+  "Socket.prototype._onTimeout": "the socket timer's callback",
+  "Socket.prototype.setNoDelay": "a network setting",
+  "Socket.prototype.setKeepAlive": "a network setting",
+  "Socket.prototype.setTypeOfService": "a network setting",
+  "Socket.prototype.getTypeOfService": "a network setting",
+  "Socket.prototype.address": "network facts",
+  "Socket.prototype._getpeername": "network facts",
+  "Socket.prototype._getsockname": "network facts",
+  "Socket.prototype.connect": "an outbound connection",
+  "Socket.prototype.ref": "keeps the event loop alive",
+  "Socket.prototype.unref": "changes whether the stream holds the loop; no use in a sandbox",
+  "Socket.prototype._read": "reading starts the handle, which can keep the loop alive",
+  "Socket.prototype.read": "reading starts the handle, which can keep the loop alive",
+  "Socket.prototype.resume": "reading starts the handle, which can keep the loop alive",
+  "Socket.prototype.pause": "the reading side, no use for console output",
+  "Socket.prototype.resetAndDestroy": "resets the connection",
+  "Socket.prototype._reset": "resets the connection",
+  "Socket.prototype.Symbol(kReinitializeHandle)": "swaps the socket's handle",
+  "Socket.prototype.Symbol(messaging_transfer_list_symbol)": "transfers the socket to another thread",
+  "Socket.prototype.Symbol(messaging_transfer_symbol)": "transfers the socket to another thread",
+  "Socket.prototype.Symbol(messaging_deserialize_symbol)": "transfers the socket to another thread",
+  "Pipe.prototype.constructor": "makes a new pipe handle",
+  "Pipe.prototype.bind": "binds a socket file",
+  "Pipe.prototype.listen": "listens for connections, keeping the loop alive",
+  "Pipe.prototype.connect": "an outbound connection",
+  "Pipe.prototype.open": "opens a descriptor as a pipe",
+  "Pipe.prototype.fchmod": "changes a socket file's mode",
+  "LibuvStreamWrap.prototype.constructor": "the handle class, no use in a sandbox",
+  "LibuvStreamWrap.prototype.readStart": "reading keeps the loop alive",
+  "LibuvStreamWrap.prototype.hasPendingRead": "the reading side, no use for console output",
+  "LibuvStreamWrap.prototype.useUserBuffer": "the reading side, no use for console output",
+  "HandleWrap.prototype.constructor": "the handle class, no use in a sandbox",
+  "HandleWrap.prototype.ref": "keeps the event loop alive",
+  "AsyncWrap.prototype.constructor": "the handle class, no use in a sandbox",
+  "AsyncWrap.prototype.asyncReset": "changes the handle's async identity",
+  "AsyncWrap.prototype.getAsyncContextFrameForDebuggingOnly": "a debugging hook",
+  "AsyncWrap.prototype.getProviderType": "the handle's internal kind, no use in a sandbox",
+};
+
+/** The class name of each prototype of the console streams' chain, as it was when first seen. */
+const STDIO_CLASS_NAMES = new WeakMap<object, string>();
+
+/** Where the walk up a console stream's chain stops: the stream classes `freezeStreams` freezes, and above them. */
+function stdioStops(): Set<unknown> {
+  return new Set<unknown>([Stream, Readable, Writable, Duplex, Transform, PassThrough].map((stream) => stream.prototype).concat([EventEmitter.prototype, Object.prototype, null]));
+}
+
+/**
+ * Every member of the console streams' chain, keyed `Class.prototype.member`: the prototypes of `process.stdout`
+ * and `process.stderr` up to the stream classes, and of their native handles up to `Object.prototype`.
+ */
+export function stdioMembers(): Map<string, { readonly holder: object; readonly key: PropertyKey; readonly found: PropertyDescriptor }> {
+  const stops = stdioStops();
+  const prototypes = new Set<object>();
+  const climb = (start: unknown): void => {
+    for (let at: unknown = start; (typeof at === "object" || typeof at === "function") && at !== null && !stops.has(at); at = Object.getPrototypeOf(at)) prototypes.add(at);
+  };
+  for (const stream of [process.stdout, process.stderr]) {
+    climb(Object.getPrototypeOf(stream));
+    climb(Object.getPrototypeOf(Reflect.get(stream, "_handle") ?? null));
+  }
+  const members = new Map<string, { readonly holder: object; readonly key: PropertyKey; readonly found: PropertyDescriptor }>();
+  for (const holder of prototypes) {
+    // Named once, from the constructor it had before the seal replaced it.
+    let className = STDIO_CLASS_NAMES.get(holder);
+    if (className === undefined) {
+      const named: unknown = P.getOwnPropertyDescriptor(holder, "constructor")?.value;
+      className = typeof named === "function" ? named.name : "?";
+      STDIO_CLASS_NAMES.set(holder, className);
+    }
+    for (const key of Reflect.ownKeys(holder)) {
+      const found = P.getOwnPropertyDescriptor(holder, key);
+      if (found !== undefined) members.set(`${className}.prototype.${String(key)}`, { holder, key, found });
+    }
+  }
+  return members;
+}
+
+/**
+ * Seal the console streams' chain by {@link STDIO_ALLOWED}: an allowed member is pinned (non-writable,
+ * non-configurable), every other member becomes a non-configurable ZN-M034 thrower, a function value or a getter.
+ * A member already not configurable is left as it is (the test names each). Run before any module code: a socket's
+ * `setTimeout` would leave a timer whose class makes new timers on the stream.
+ */
+function sealStdio(): void {
+  for (const [name, { holder, key, found }] of stdioMembers()) {
+    if (found.configurable !== true) continue;
+    if (P.hasOwn(STDIO_ALLOWED, name)) {
+      if (P.hasOwn(found, "value")) Object.defineProperty(holder, key, { value: found.value, writable: false, configurable: false, enumerable: found.enumerable === true });
+      else {
+        // oxlint-disable-next-line typescript/unbound-method -- the accessors are moved, never called here
+        const { get, set } = found;
+        Object.defineProperty(holder, key, { ...(get === undefined ? {} : { get }), ...(set === undefined ? {} : { set }), configurable: false, enumerable: found.enumerable === true });
+      }
+      continue;
+    }
+    const refused = function refused(): never {
+      throw impure(name);
+    };
+    Object.defineProperty(holder, key, P.hasOwn(found, "value") && typeof found.value === "function" ? { value: refused, writable: false, configurable: false, enumerable: found.enumerable === true } : { get: refused, configurable: false, enumerable: found.enumerable === true });
+  }
+}

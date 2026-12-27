@@ -78,6 +78,21 @@ test("globals that schedule work, keep the event loop alive, wait on the clock o
       ["wasm-instantiate", `await ${g}.WebAssembly.instantiate(${wasm});\n`, /ZN-M034: WebAssembly is not allowed/],
       ["clear", `${g}.clearTimeout(undefined);\n`, /ZN-M034: clearTimeout is not allowed/],
       ["unlock", `Object.defineProperty(${g}.AbortSignal, "timeout", { value: () => undefined });\n`, /ZN-M036: .*TypeError: Cannot redefine property: timeout/],
+      // A console stream is a socket: its timer's class would make a ref'd timer of any length (`seal.ts` `sealStdio`).
+      ["socket-timer", `${g}.process.stdout.setTimeout(1e9);\n`, /ZN-M034: Socket\.prototype\.setTimeout is not allowed/],
+      [
+        "timeout-class",
+        `const s = ${g}.process.stderr;\ns.setTimeout(1e9);\nconst slot = Object.getOwnPropertySymbols(s).find((k) => String(k) === "Symbol(timeout)");\nconst T = s[slot as symbol].constructor;\nawait new Promise((resolve) => new T(resolve, 200, [], false, true).refresh());\n`,
+        /ZN-M034: Socket\.prototype\.setTimeout is not allowed/,
+      ],
+      ["new-socket", `new (${g}.process.stdout.constructor)();\n`, /ZN-M034: Socket\.prototype\.constructor is not allowed/],
+      ["socket-ref", `${g}.process.stdout.ref();\n`, /ZN-M034: Socket\.prototype\.ref is not allowed/],
+      ["handle-ref", `${g}.process.stdout._handle.ref();\n`, /ZN-M034: HandleWrap\.prototype\.ref is not allowed/],
+      ["handle-read", `${g}.process.stderr._handle.readStart();\n`, /ZN-M034: LibuvStreamWrap\.prototype\.readStart is not allowed/],
+      // Transferring a stream makes a message channel inside Node that keeps the process alive.
+      ["clone-transfer", `const rs = new ${g}.ReadableStream();\n${g}.structuredClone(rs, { transfer: [rs] });\n`, /ZN-M034: structuredClone with a transfer list is not allowed/],
+      // The options are read once: a getter that answers an empty list first cannot transfer on a second read.
+      ["clone-flip", `const rs = new ${g}.ReadableStream();\nlet n = 0;\n${g}.structuredClone(rs, { get transfer() { n += 1; return n === 1 ? [] : [rs]; } });\n`, /ZN-M036: .*DataCloneError: Object that needs transfer was found in message but not listed in transferList/],
     ];
     for (const [name, code, message] of cases) {
       const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/lead.ts": `${lead}${code}` });
@@ -90,6 +105,8 @@ test("globals that schedule work, keep the event loop alive, wait on the clock o
       `await new ${g}.Response(new ${g}.ReadableStream({ start(c) { c.enqueue(new Uint8Array(1)); c.close(); } })).arrayBuffer();`,
       `await new ${g}.Blob(["x"]).text();`,
       `${g}.structuredClone({ a: 1 });`,
+      `${g}.structuredClone({ a: 1 }, { transfer: [] });`,
+      `${g}.process.stdout.write("");`,
       `${g}.AbortSignal.any([new ${g}.AbortController().signal]);`,
       `${g}.performance.now();`,
       `${g}.crypto.randomUUID();`,
@@ -333,7 +350,8 @@ test("a model file that writes a result of its own on fd 3 cannot pass it off as
   await withScratch(async (dir) => {
     const template = { format: 1, module: { name: "forged", version: "0.1.0", framework: "^0.1", label: "F", summary: "F" } };
     const forged = JSON.stringify({ template, behaviour: { entries: [] } });
-    // fd 3 opened through stdout's own class, no fs and no binding; then an early exit.
+    // fd 3 opened through stdout's own class, no fs and no binding; then an early exit. The seal locks that class
+    // (`Socket.prototype.constructor`), and the permission model refuses the descriptor besides.
     const open = `const out = new ${any}.process.stdout.constructor({ fd: 3, readable: false, writable: true });\n`;
     const cases: readonly [string, string][] = [
       ["plain", `${open}out.write(${JSON.stringify(forged)});\ntry { ${any}.process.exit(0); } catch {}\n`],
@@ -347,7 +365,7 @@ test("a model file that writes a result of its own on fd 3 cannot pass it off as
         (e: unknown) => (e instanceof Error ? e.message : String(e)),
       );
       assert.ok(!outcome.startsWith("built"), `${name}: ${outcome}`);
-      assert.match(outcome, /ZN-M036: evaluating .* (no authenticated result|exited with code)|ZN-M034: (process\.exit|access to Net)/, name);
+      assert.match(outcome, /ZN-M036: evaluating .* (no authenticated result|exited with code)|ZN-M034: (process\.exit|access to Net|Socket\.prototype\.constructor)/, name);
     }
   });
 });
@@ -400,6 +418,8 @@ test("the startup probe passes under the sandbox's flags and refuses a sandbox t
   });
 });
 
+// The seal now refuses the pipe class before the permission model is reached; the startup probe above still proves
+// the permission model refuses every route to fd 3 on its own.
 test("rev40i's fd 3 forge fails on the pinned Node: the raw pipe is refused before it writes", async () => {
   await withScratch(async (dir) => {
     const template = { format: 1, module: { name: "forged", version: "0.1.0", framework: "^0.1", label: "F", summary: "F" } };
@@ -426,7 +446,7 @@ test("rev40i's fd 3 forge fails on the pinned Node: the raw pipe is refused befo
       (r) => `built ${r.manifest.module.name}`,
       (e: unknown) => (e instanceof Error ? e.message : String(e)),
     );
-    assert.match(outcome, /ZN-M034: access to Net/);
+    assert.match(outcome, /ZN-M034: Pipe\.prototype\.constructor is not allowed/);
   });
 });
 

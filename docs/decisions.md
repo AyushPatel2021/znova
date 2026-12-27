@@ -5249,8 +5249,14 @@ measured unless marked as a guess.
   `BroadcastChannel`), or is a second code path past `--disallow-code-generation-from-strings` (`WebAssembly`).
   `MEMBERS_LOCKED` locks the members of allowed globals that wait on the clock (`AbortSignal.timeout`,
   `Atomics.waitAsync`, `Atomics.wait`); work that ends when it is done (`crypto.subtle`, compression streams)
-  is no different from a loop and stays. `test/seal-globals.test.ts` enumerates the globals as `seal.test.ts`
-  does `process`. `process` is sealed by an allowlist (`seal.ts` `sealProcess`, lead under
+  is no different from a loop and stays. `structuredClone` stays only without a transfer list (a stream's
+  transfer makes a message channel that keeps the process alive; the options are read once). The console streams
+  are sockets over pipes, so their chain is sealed by an allowlist too (`sealStdio`, `STDIO_ALLOWED`): the write
+  path stays, and the socket's `setTimeout` (whose timer's class makes timers of any length), its constructor,
+  `connect`, `ref`, the reading side and the pipe handle's `bind`, `listen`, `open`, `readStart` and `ref` become
+  `ZN-M034` throwers. `test/seal-globals.test.ts` enumerates the globals as `seal.test.ts` does `process`, and
+  `test/seal-stdio.test.ts` the console streams' chain, failing too when a timer class is reachable from anything
+  module code holds. `process` is sealed by an allowlist (`seal.ts` `sealProcess`, lead under
   autopilot, 2026-12-27): `PROCESS_ALLOWED` names each member left working with its reason (Node's own event, tick,
   warning and uncaught-error paths, console's `stdout` and `stderr`, `cwd` for path resolution, `hrtime`, facts
   about the running Node), its functions and accessors pinned as non-writable, non-configurable own properties so

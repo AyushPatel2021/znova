@@ -54,7 +54,7 @@ test("every global of the sandbox is allowed or locked, and the seal does what e
   assert.deepEqual(unlisted, [], "a global in neither list: review it and add it to GLOBALS_ALLOWED with its reason, or to GLOBALS_LOCKED");
   assert.deepEqual([...allowed, ...locked].filter((name) => !before.includes(name)), [], "a listed global this Node no longer has: remove it");
   assert.deepEqual(allowed.filter((name) => locked.includes(name)), [], "a global in both lists");
-  for (const name of allowed) assert.equal(states[name], "pinned", name);
+  for (const name of allowed) assert.equal(states[name], name === "structuredClone" ? "wrapped" : "pinned", name);
   for (const name of locked) assert.equal(states[name], "locked", name);
   for (const [name, why] of [...Object.entries(GLOBALS_ALLOWED), ...Object.entries(GLOBALS_LOCKED), ...Object.entries(MEMBERS_LOCKED)]) assert.ok(why.length > 10, `${name} needs its reason`);
 });
