@@ -5438,8 +5438,8 @@ def check_note_dates(files: list[str], cwd: Path, staged: bool, base: str | None
     today = today or datetime.date.today()
     # Fixed prefixes and no external differ: `diff.noprefix` or `diff.mnemonicPrefix` would hide every file. A fixed
     # inter-hunk context too: a user's `diff.interHunkContext` would merge hunks and add their context lines.
-    plain = ["-U1", "--inter-hunk-context=0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
-             "--dst-prefix=b/"]
+    plain = ["-U1", "--inter-hunk-context=0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
+             "--src-prefix=a/", "--dst-prefix=b/"]
     # Only markdown files can hold a note (`note_doc`), so the diff and the log read nothing else: a branch commit's
     # other files (generated, binary or not UTF-8) are never decoded, and a long branch stays a small read.
     docs = ["--", "*.md"]
