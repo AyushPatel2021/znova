@@ -679,3 +679,13 @@ Every spawn of `packages/sdk/src/sandbox.ts` (the definitions sandbox, the data 
 compile cache warm-up) is `prlimit` with the whole argument list from `prlimitArgs`: the address space as before, and a
 core limit of 0, soft and hard. A test runs a child as the sandbox runs it and reads its core limit as 0, and fails on
 any other spawn in the file. Decisions 4 "Modules" (the sandbox).
+
+## Parameters declared with the type of their cast (2026-12-27)
+
+Every value still travels as text beside its cast, and the Bind now declares each parameter with the type of
+that cast (`zn_sql::param::declared`, `CASTS`), so a custom plan folds a day in a zone, a list of dates or ids
+and a partition key into constants: a day filter's custom plan went from 0.95 to 2.4 s to 90 to 184 ms on the
+measured-review database, generic plans about twice as fast, partition pruning at plan time. Anything the scan
+cannot read with certainty stays `text`, as before. Prepared reads and the prepared lease are prepared with the
+types, so a hit scans nothing; the scan unprepared statements pay has its bench (`zn-sql/declare`). Decisions 3
+"Values travel as text parameters with declared types" (#824).

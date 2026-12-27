@@ -1713,8 +1713,9 @@ only wake a worker sooner.
     wave that also ends its transaction (`Db::write`, whose `COMMIT` rides the same message, so a
     resend would roll back with no transaction open; no caller sends the lease that way; rv678) runs
     unnamed, planned per call as today.
-  - A miss runs the statement unnamed and prepares it (`prepare_typed`, text parameters as every
-    statement) in the same pipeline, as the readers do: no round trip more. A hit binds the named
+  - A miss runs the statement unnamed and prepares it (`prepare_typed`, with the types its casts
+    declare as every statement, section 3 "Values travel as text parameters with declared types") in
+    the same pipeline, as the readers do: no round trip more. A hit binds the named
     statement. Statement counts stay as they are (a lease visit 4, `tests/budget.rs`); the meter counts
     the prepare apart (`Counts::prepares`). A prepared statement outlives a rolled-back transaction
     (measured), so a failed lease never loses it.
@@ -3472,8 +3473,31 @@ only wake a worker sooner.
 - `ref_many` links are rows `(tenant_id, source, target)`: added with a plain `Insert`, removed with
   `query::DeleteLinks` (one source id, an array of target ids, tenant-bound like every statement).
   Changing a record's links needs only its update scope, which the caller checks first.
-- Values travel as text parameters with explicit casts (`$2::numeric`); results come back binary and
-  decode to the same strings for `numeric`, `date` (`YYYY-MM-DD`) and `timestamptz` (RFC 3339, UTC).
+- Values travel as text parameters with declared types (2026-12-27, #824; replaces "explicit casts on
+  untyped text"): every value is sent in text format beside its cast (`$2::numeric`), and the Bind
+  declares each parameter with the type of its cast (`zn_sql::param::declared`, `CASTS`: `bool`, `int4`,
+  `int8`, `float8`, `numeric`, `text`, `jsonb`, `bytea`, `date`, `timestamp`, `timestamptz` and their
+  arrays). Results come back binary and decode to the same strings for `numeric`, `date` (`YYYY-MM-DD`)
+  and `timestamptz` (RFC 3339, UTC).
+  - Reason (measured on the measured-review database, #824): a parameter declared `text` and cast in the
+    SQL is converted on every row, and the input functions of `date`, `timestamp`, `timestamptz` and the
+    arrays are only stable, so the planner can neither fold them into constants nor prune partitions with
+    them. Declared, the value is parsed once at Bind: a custom plan's Filter holds constants
+    (`'2026-06-09 22:00:00+00'::timestamp with time zone`, `'{1,3}'::bigint[]`). Custom plans of a day
+    filter in a zone went from 0.95 to 2.4 s to 90 to 184 ms, generic plans about twice as fast, and
+    partition pruning moved to plan time (9 to 30 ms of run-time pruning to 0.2 ms). The estimates did not
+    change: Postgres already estimated through the cast.
+  - Fallbacks, each to `text` (Postgres then converts as before, so the answer never changes, only the
+    speed): a placeholder used twice with different casts, or once with no cast or a cast not in `CASTS`;
+    and every placeholder of a statement whose SQL the scan cannot read with certainty (an `E'...'`
+    string, a comment, a dollar-quoted body). Each fallback has a unit test and a property test checks
+    the rule over generated statements (`param.rs`). A value that does not parse as its type is refused
+    at Bind with the same codes as before (`22007`, `22008`, `22P02`), and never echoed
+    (`tests/typed_params.rs`).
+  - Cost: statements sent unprepared (`query_typed`, `execute_typed`, waves) scan their SQL once per
+    send, allocation free; a prepared statement is prepared with the types (`prepare_typed`) and a hit
+    binds without scanning. Because every unprepared send pays it, the scan has its own bench
+    (`zn-sql/declare`, an eleven-parameter list read; rule 20).
 - No data caps: pages within the answer budget (2026-12-05, applies CLAUDE.md rule 18 "Data is never
   capped" to the record API; replaces the refusals of 2026-12-04). Reason (owner, 2026-12-05): a list,
   search, relation or company set must work at any size, so a read answers a page and says how it
@@ -11301,7 +11325,9 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   December filtering 1 July got 23:00Z to 23:00Z instead of 22:00Z to 22:00Z).
   - *Postgres resolves it, with its own zone data*: the compiler emits `Cond::Local { col, op, at:
     LocalTime { local, zone } }` and `zn-sql`'s `render/bucket.rs` writes `col <op>
-    timezone($zone::text, $local::timestamp)`, both bound as text. `timezone(text, timestamp)` is
+    timezone($zone::text, $local::timestamp)`, both sent as text and declared `text` and `timestamp`
+    (section 3 "Values travel as text parameters with declared types"), so a custom plan folds the
+    instant into a constant. `timezone(text, timestamp)` is
     immutable, so the comparison is an index condition on the column (`zn-sql/tests/local_time.rs`
     checks the executed plan: `Index Cond` on `(tenant_id, seen)`, no `Seq Scan`). Reason: the database
     already holds the zones the principal's `tz` is checked against ("Time zone table"); a transition
@@ -25628,7 +25654,9 @@ measurement asks for one).
   follows the model's field order whatever order `fields` names, so each set of fields is one text. A form read is a
   point shape, so its nested `children` and `ref_many` laterals ride along in the same generic plan
   (each an index probe on the related table's `(tenant_id, inverse)` key, capped). A miss runs unnamed
-  and prepares in the same wave, so a prepare never costs a round trip; a hit refused with `0A000` (a
+  and prepares in the same wave, so a prepare never costs a round trip; it is prepared with the types
+  its casts declare (#824, 3 "Values travel as text parameters with declared types"), the key staying
+  the text, so a hit binds with the prepared types and scans nothing; a hit refused with `0A000` (a
   migration changed a result type) or `26000` (the statement is gone: `DEALLOCATE`, or a pooler that
   does not keep it) is dropped and run again as a miss, once. Range shapes (searches, lists, counts)
   stay unnamed and planned per call, so a skewed tenant never runs on a generic plan costed for

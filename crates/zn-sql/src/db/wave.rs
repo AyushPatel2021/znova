@@ -37,11 +37,11 @@ use tokio_postgres::Client;
 
 use super::generic::{self, FORCE_GENERIC, Generic};
 use super::tx::{self, Pending, Verb};
-use super::{Db, Leased, Opening, ReadRows, Row, Tx, decode_row, read, text_params};
+use super::{Db, Leased, Opening, ReadRows, Row, Tx, decode_row, read};
 use crate::audit::{KINDS, Kind};
 use crate::error::{DbError, RenderError};
 use crate::meter;
-use crate::param::texts;
+use crate::param::{texts, typed};
 use crate::query::{
     Bump, Delete, DeleteLinks, Guard, Insert, Lock, Read, Recompute, Select, Statement, TenantId,
     Update,
@@ -468,11 +468,12 @@ pub(super) enum Raw {
 pub(super) type Reply = Result<Raw, tokio_postgres::Error>;
 pub(super) type Request<'c> = Pin<Box<dyn Future<Output = Reply> + Send + 'c>>;
 
-/// One rendered statement on the extended protocol, its parameters as text.
+/// One rendered statement on the extended protocol, its parameters as text with their declared
+/// types ([`crate::param::typed`]).
 pub(super) fn statement<'c>(client: &'c Client, st: &'c Statement, rows: bool) -> Request<'c> {
     Box::pin(async move {
         let texts = texts(&st.params);
-        let refs = text_params(&texts);
+        let refs = typed(&texts, &st.sql);
         let _sent = meter::send(1);
         if rows {
             client.query_typed(&st.sql, &refs).await.map(Raw::Rows)
