@@ -26131,8 +26131,14 @@ measurement asks for one).
   tokens. Every row a statement answers, reserved before it is sent and replaced by its answer, costs
   `1 / ZN_WRITE_ROWS_PER_TOKEN` (100) more, settled when the bill drops (a cut request is charged its reserves, a
   statement that failed its reserve, rows answered and rolled back stay charged); debt goes down to one burst,
-  and rows past it are counted as unbilled. Rows a delete cascades and rows the logic's recomputes write are not
-  answered by the write path's statements and not charged yet. Past the allowance, `429 ZN-H443` with
+  and rows past it are counted as unbilled. Rows a delete's walk reaches (deleted by cascade or emptied by
+  `set_null`) are charged with the delete (2026-12-27, #743): Postgres answers no statement for them, but the
+  walk read each one already, so the delete reserves its roots and those rows before it is sent, and its answer
+  charges both, or none when no root was deleted; a delete the database refuses stays charged at that reserve,
+  like every failed statement, and a write run that falls back op by op is charged again op by op, like its
+  rolled-back rows. Rows a walk read before the walk itself failed are counted in its metrics but not charged
+  (no reserve yet: one request, bounded by its timeouts and its token). Not charged: the rows the logic's
+  recomputes write and link rows a foreign key removes with their record (counted by #775). Past the allowance, `429 ZN-H443` with
   `Retry-After` (whole seconds, at least 1), before the handler reads anything, the same answer whatever the
   target; a request key is claimed after the token, so a refused request claims nothing (a retry after `ZN-H455`
   may meet it and repeats with its key).
@@ -26169,7 +26175,10 @@ measurement asks for one).
     requests, portal accounts in 7.23's.
   - *Measured*: `zn_write_allowance_total{channel,lane,outcome}`, `zn_write_allowance_rows_total`,
     `zn_write_allowance_unbilled_rows_total`, `zn_write_allowance_principals{class}` (`staff`, `portal`, `ledger`)
-    and `zn_write_allowance_evicted_total{class,debt}`; no tenant label and no audit record. Every path adds no
+    and `zn_write_allowance_evicted_total{class,debt}`; a delete's walks (#743) as
+    `zn_http_request_walk_rows_total{route}` (rows reached past the roots) and the histogram
+    `zn_http_request_walk_pages{route}` (pages one request's walks read, every try counted), and on the request line
+    as `walk_rows` and `walk_pages`, only for a request that walked; no tenant label and no audit record. Every path adds no
     statement (the round-trip budgets are unchanged). Every take and settle passes one lock of the process: a
     bench with a measured baseline follows (#707). Tests run on a hand-moved clock (`WriteClock::manual`, the
     feature `test-clock`, set only by zn-server's dev-dependency on itself), so no test bounds wall time.

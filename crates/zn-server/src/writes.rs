@@ -27,9 +27,11 @@
 //!   routes (uploads) take a token, `own` routes are bounded by allowances of their own (sign-in,
 //!   password sets) and `read` routes take nothing.
 //!
-//! Every path adds no statement (rule 17): the buckets are in memory. Rows a delete cascades are
-//! changed by Postgres and answered by no statement, so they are not charged yet, nor are the rows
-//! the logic's recomputes write for a change.
+//! Every path adds no statement (rule 17): the buckets are in memory. Rows a delete cascades or
+//! empties (`set_null`) are changed by Postgres and answered by no statement, so the delete
+//! reserves them from its walk, which read each one already, with its roots (#743); a refused
+//! delete stays charged for them at its reserve. Not charged: the rows the logic's recomputes
+//! write for a change, and link rows a foreign key removes with their record.
 //!
 //! ponytail: per process, like every allowance: N instances allow N times the rate, and
 //! tenant-affine routing keeps it near global (docs/decisions.md section 12 "Load balancer").

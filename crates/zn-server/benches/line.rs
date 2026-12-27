@@ -42,6 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sandbox: Sandbox::default(),
         slow: false,
         aggregates: zn_obs::Aggregates::default(),
+        walk: zn_obs::Walk::default(),
     };
     for _ in 0..n {
         logging::request(black_box(&line));

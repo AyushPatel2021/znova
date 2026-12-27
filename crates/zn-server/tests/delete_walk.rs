@@ -737,3 +737,32 @@ fn a_link_added_to_a_deleted_row_during_the_delete_is_noted() -> Result {
         Ok(())
     })?
 }
+
+/// A delete below a bin that holds bins is charged for each bin its walk reaches once (#743): the
+/// recursive walk lists the descendants under the root's own tag, and the root once.
+#[test]
+fn a_self_referencing_walk_charges_each_descendant_once() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(zn_sql::db::LOCK_CAP, &bins).await?;
+        let a = s.acme.0;
+        // P (1) holds A (2) and B (3), A holds C (4); Q (5) is apart.
+        s.owner(&format!(
+            "INSERT INTO sales_bin (tenant_id, name) VALUES ({a}, 'P');
+             INSERT INTO sales_bin (tenant_id, name, parent) VALUES ({a}, 'A', 1), ({a}, 'B', 1);
+             INSERT INTO sales_bin (tenant_id, name, parent) VALUES ({a}, 'C', 2);
+             INSERT INTO sales_bin (tenant_id, name) VALUES ({a}, 'Q')"
+        ))
+        .await?;
+        let before = s.state.writes().stats().rows;
+        let (status, body) = s.delete(ACME, MIA, "sales:bin", 1).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(
+            s.state.writes().stats().rows - before,
+            4,
+            "P and its three bins"
+        );
+        let (status, _) = s.get(ACME, MIA, "sales:bin", 5).await?;
+        assert_eq!(status, StatusCode::OK, "Q stays");
+        Ok(())
+    })?
+}

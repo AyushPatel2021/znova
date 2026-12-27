@@ -168,6 +168,19 @@ pub enum Admission {
     RefusedTotal,
 }
 
+/// What one unit of work's delete walks read ([`walk`]; #743): kept apart from [`Stats`] like
+/// [`Sandbox`]. All zero for work that walked no delete.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Walk {
+    /// Delete walks run, settled or not.
+    pub walks: u32,
+    /// Rows those walks reached past their roots (each walk's last try).
+    pub rows: u64,
+    /// Pages those walks read, every try and every empty last page counted.
+    pub pages: u32,
+}
+
 /// A unit of work as it ended (or as it stands, from [`snapshot`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -185,6 +198,8 @@ pub struct Finished {
     pub sandbox: Sandbox,
     /// Its aggregate reads at the aggregate share.
     pub aggregates: Aggregates,
+    /// Its delete walks.
+    pub walk: Walk,
     /// Time since the scope began.
     pub elapsed: Duration,
 }
@@ -203,6 +218,7 @@ pub(crate) struct Ctx {
     wave_start: Cell<Option<Instant>>,
     sandbox: Cell<Sandbox>,
     aggregates: Cell<Aggregates>,
+    walk: Cell<Walk>,
 }
 
 tokio::task_local! {
@@ -243,6 +259,7 @@ impl Ctx {
             wave_start: Cell::new(None),
             sandbox: Cell::new(Sandbox::default()),
             aggregates: Cell::new(Aggregates::default()),
+            walk: Cell::new(Walk::default()),
         }
     }
 
@@ -262,6 +279,7 @@ impl Ctx {
             wave_start: Cell::new(None),
             sandbox: Cell::new(Sandbox::default()),
             aggregates: Cell::new(Aggregates::default()),
+            walk: Cell::new(Walk::default()),
         }
     }
 
@@ -282,6 +300,7 @@ impl Ctx {
             stats: self.stats.get(),
             sandbox: self.sandbox.get(),
             aggregates: self.aggregates.get(),
+            walk: self.walk.get(),
             elapsed,
         }
     }
@@ -420,6 +439,21 @@ pub fn aggregate(waited: Duration, admission: Admission) {
         }
         a.waited = a.waited.saturating_add(waited);
         c.aggregates.set(a);
+    });
+}
+
+// ── the delete walks per unit of work (#743) ──
+
+/// Counts one delete walk for the current unit of work: `rows` reached past its roots, `pages`
+/// read over all its tries (no-op outside a scope). zn-logic calls it once per walk, settled,
+/// failed or unsettled alike, so it costs a few cell updates, no lock.
+pub fn walk(rows: u64, pages: u32) {
+    let _ = CTX.try_with(|c| {
+        let mut w = c.walk.get();
+        w.walks = w.walks.saturating_add(1);
+        w.rows = w.rows.saturating_add(rows);
+        w.pages = w.pages.saturating_add(pages);
+        c.walk.set(w);
     });
 }
 
@@ -586,5 +620,32 @@ mod tests {
             (outer.aggregates.admitted, outer.aggregates.refused_total),
             (1, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn delete_walks_add_up_in_their_scope_only() {
+        let ((), done) = scope(Begin::new(Channel::Http), async {
+            walk(249, 2);
+            walk(0, 1);
+            // A nested scope counts its own walks, not its parent's, and a carried one too.
+            let ((), inner) = scope(Begin::new(Channel::Job), async { walk(5, 3) }).await;
+            assert_eq!(
+                (inner.walk.walks, inner.walk.rows, inner.walk.pages),
+                (1, 5, 3)
+            );
+            let carried = carry(async {
+                walk(7, 1);
+                snapshot().map(|f| f.walk.rows)
+            })
+            .await;
+            assert_eq!(carried, Some(7));
+        })
+        .await;
+        let w = done.walk;
+        assert_eq!((w.walks, w.rows, w.pages), (2, 249, 3));
+        // Outside a scope it is a no-op, and a scope without walks counts none.
+        walk(1, 1);
+        let ((), idle) = scope(Begin::new(Channel::Http), async {}).await;
+        assert_eq!(idle.walk, Walk::default());
     }
 }
