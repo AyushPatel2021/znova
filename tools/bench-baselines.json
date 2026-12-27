@@ -24,6 +24,11 @@
     "iterations": 10000,
     "ir": 28105.8
   },
+  "zn-server/grouped": {
+    "blocks": 342.0,
+    "iterations": 1000,
+    "ir": 164908.2
+  },
   "zn-server/host": {
     "blocks": 0.0,
     "iterations": 100000,

@@ -5348,8 +5348,8 @@ measured unless marked as a guess.
   links. The copy is evaluated in a child Node process under the permission model: read access to the
   copy and the SDK sources only, no file writes, child processes, workers, addons or network, an empty
   environment, `prlimit --as` at 2 GiB (V8's heap flag does not cover ArrayBuffers; the build refuses to
-  run without prlimit, so it is Linux-only for now) and a core limit of 0, soft and hard (`sandbox.ts`
-  `prlimitArgs` builds every sandbox child's whole `prlimit` argument list), a 60 s timeout, and 4 MB caps on stdout and stderr.
+  run without prlimit, so it is Linux-only for now) and a core limit of 0, soft and hard (`prlimit.ts`
+  `prlimitArgs` builds the whole `prlimit` argument list of every child of the build), a 60 s timeout, and 4 MB caps on stdout and stderr.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
   locks the process exit functions, and seals the globals by an allowlist (`seal.ts` `sealGlobals`, lead under
   autopilot, 2026-12-27): `GLOBALS_ALLOWED` names each global left working with its reason (the language's
@@ -6213,6 +6213,20 @@ measured unless marked as a guess.
       given up at the deadline on both tries with the request and the stage named; one that exits before
       answering costs one more try and the result is the same as a clean run; the time bound's error names
       the last stage; each setting at its bounds and one past them.
+      The parser starts under `prlimit` like the sandbox children (`prlimit.ts` `prlimitArgs`): a core limit of
+      0, soft and hard, and an address space of `PARSER_ADDRESS_SPACE_BYTES` (2 GiB, the sandbox's) plus
+      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of its request (`parserAddressSpace`); a parser that runs out
+      of memory under it fails as `ZN-M036` naming its address space, and is not tried again. Measured with the
+      pinned Node and TypeScript: on `modules/base` (340 KB) the parser peaks at 111 MB resident and its
+      compiler at 21 MB, but the compiler reserves about 1.2 GiB of address space from the start, so the pair
+      stops at 1 GiB and passes at 1.25 GiB; 2 GiB leaves 60 % over that. A batch at the 32 MB bound (54 files)
+      peaks at 1.5 GB resident in the parser and 1.9 to 2.5 GB in the compiler (3.2 to 3.7 GiB of address
+      space); V8 sizes its heap from the address space (about a quarter, by these runs), so a fixed limit stops it (at 4 and at 6 GiB)
+      and 8 GiB passes; at 256 per byte it gets 10.5 GiB. So the limit grows with the batch, as the batch's time
+      and output bounds do, and never refuses a batch those bounds let through; it is a constant, not a setting,
+      like the sandbox's own address space. Tests: the parser reads its own limits (the core limit 0 and the
+      address space for two requests a megabyte apart, counted in bytes), and every spawn of `shadow.ts` is
+      `prlimit` with `prlimitArgs` (mutation-checked).
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through
@@ -6402,6 +6416,7 @@ measured unless marked as a guess.
     `"overflow"` (what zn-logic refuses as `ZN-H409`). The fixed seed and our own generator (splitmix64)
     make the output the same bytes on every Python version; `tools/check_repo.py` fails when the
     committed file is not what the generator writes, and the JavaScript evaluator passes every case.
+    Three money groups follow (`currency`, `fit` and `recut`, decisions 7.20 part 5 and its MO1v entry).
     Reason: three evaluators drift unless one file outside all three decides every digit.
   - Formula scale checks, compile and the Rust evaluator (2026-12-11, C1b part 2). `zn check` works out a formula's result scale without data
     (`Formula::scale`, `ResultScale::Known(k) | Unknown`: a `decimal(p,s)` field gives `s`, `int` 0,
@@ -7123,6 +7138,33 @@ lists what the backend has and what is missing, each piece to get its own issue.
 - Writes, all built: a dragged card or bar is one PATCH with the row's version (a refusal, `ZN-H415` or a missing
   right, puts it back); a quick add in a column is one create with the group's value. A manual order inside a column
   is docs/design.md's "Bulk actions and moves" item, not decided here.
+- **As built** (VK3 PR 1, #602; lead, 2026-12-27). One statement as decided: the group page's aggregate (the count
+  first, then the measures as asked; `values` holds them exactly, no default count), a `LEFT JOIN` per `ref` key under
+  its target's read scope (the key stays a raw id, its display name goes in `refs`), and a lateral per group whose
+  array is a `UNION ALL` of gated branches, one per key shape: `=` for a key that never holds null, `IS NOT NULL AND
+  =` and `IS NULL` (gated by the group's own key, one-time filters) for a nullable one, up to `GATED_NULL_TERMS` = 2
+  nullable keys (4 branches); past that one null-safe branch reads the group without an index range, under the lane
+  limits. Decided with it:
+  - *Keys first in every branch* (measured): each branch orders by its key columns, then the records' order, `LIMIT
+    records.limit + 1`. Postgres 18 does not treat `k IS NULL` as fixing `k` for the sort, so a null branch ordered
+    by the records' order alone read and sorted the whole null group (17.3 ms on a 12,222-row group, against 0.047 ms
+    with the keys first); an `=` branch pays nothing for them. The array itself is ordered by the records' order
+    only, so the null group's at most `records.limit + 1` rows are sorted once above its limit; ordering it by the
+    keys too moved that sort into every `=` branch (`crates/zn-sql/tests/grouped.rs` pins the plans).
+  - *`LIMIT g`, not `g + 1`*: a whole extra group can be ~900,000 rows. A full page carries `next`, as the group route
+    does, and the next page may be empty.
+  - *A twin order* (all `DESC NULLS FIRST`, 3 "Tie-break and nulls of a descending order") writes the keys `DESC
+    NULLS FIRST` too, so a branch reads its index backward like a list in that order.
+  - *A required key* takes the single `=` branch only under a fresh relaxed-column view (`Keys::trusting`, as search;
+    3 "A field made optional during a rolling deploy"); otherwise it is gated as nullable, and the page's keyset
+    with it. A trusted read that the database refuses goes out closed, counted.
+  - Refusals: a related list in `records.fields` answers `400 ZN-H407` at `/records/fields/<i>` until PR 2; the
+    renderer refuses a read whose record keys are not its group terms (`ZN-S303`) or a key join on no group term
+    (`ZN-S309`). The answer budget counts groups x (keys + 2 per `ref` key + measures with the count + the array +
+    (`records.limit` + 1) x a record's width) (`GroupedRead::cells`, fitted by `page::fit_grouped`); the bytes keep
+    whole groups, a first group alone over `ZN_ANSWER_BYTES` keeping the records that fit with its `next` set.
+  - Budgets (`crates/zn-server/tests/roundtrips.rs`): one statement for a page of groups with records, a full page
+    of them and a group's next on `search`.
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
@@ -7293,16 +7335,18 @@ lists what the backend has and what is missing, each piece to get its own issue.
 
 - Built: `search`, `read`, `count` (capped and exact), `group` (keyset pages of groups, several measures, `ref`
   grouping with `ZN-H421`), related lists, writes with the version check; the layout store contract's widths
-  and per-device presentation with `DEVICES_PER_SCREEN` and the preference write's refusal (part 8, #607).
+  and per-device presentation with `DEVICES_PER_SCREEN` and the preference write's refusal (part 8, #607); the
+  grouped records read (part 3, #602) with a view's default grouping and order as an indexed path (5 "Indexes for
+  declared paths", *A view's grouping*).
 - Missing, each its own issue: views in the manifest at all (the `views/` folder joins the build when views exist,
-  with the view types registry and its kinds; VK1, its build contract in part 11); date buckets on the group route's terms; the grouped records read
-  (part 3); the timeline and calendar window condition with its declared-path index; the month calendar's day groups
+  with the view types registry and its kinds; VK1, its build contract in part 11); date buckets on the group route's terms; related lists in
+  the grouped records read's records (part 3, its PR 2); the timeline and calendar window condition with its declared-path index; the month calendar's day groups
   (part 3's read, nothing more); the pie's order by a measure and `others` fold on the group route; the pivot's
   grouping sets with totals and its two-axis page; the axis on a group term; the aggregate limits of 4.1 part 5
   (statement timeout, in-flight share through `zn-fair`) for every aggregate read, not only insights; the map's
   location kind, spatial index, cell grouping and self-hosted tiles and geocoding (after the first customer); board
   lanes (part 3 "Board lanes": the lane key page and the cells with their heads on part 6's two-axis page, after the
-  grouped records read and the pivot read) and the board view's declared grouping and order as indexed paths; each
+  grouped records read and the pivot read); each
   kind's own state and the screen's pick in the layout (part 10: the view defaults first, the layout keys with the
   client).
 - Nothing open: board lanes (part 3 "Board lanes", #609) and the calendar's colours (part 4, #610) were decided on
@@ -9161,6 +9205,23 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     `=` condition of a rule every read of one of its roles carries: a first build gave every rule's and
     schedule's `=` condition one, and the measured write cost (above) narrowed it. `ZN-E376` stays reserved
     for what has no index yet: a list view's default filter or `order` once views are in the manifest (4.1).
+  - *A view's grouping* (2026-12-27, #602; 4.2 part 3 "As built"): the plain terms a view's kind shows of its
+    default grouping are declared paths (`Use::Grouping`, pointer `/views/<i>/group_by/<k>`), at most two: a
+    board's columns and lanes (2), a timeline's rows (1), a grouped list's first two levels (2); a chart, a pivot
+    and a calendar read their groups whole and declare none, and a bucket term ends the terms. The planner builds
+    `(tenant_id, k1[, k2], <the model's default order without them>, id)` (`zn_engine::paths` `grouped.rs`,
+    `Planned::Grouped`; `id` alone after the keys when the model has no order index), so the group route reads its
+    group page in key order off it (a `GroupAggregate`, the keyset an index condition) and each group's first
+    records as one range in the model's order (`k = key` or `k IS NULL`), stopping at the limit. A key on an
+    unbounded or secret column, or a key wider than an entry holds (the list index's 2,600 bytes), stops the
+    terms; with no indexable first term there is no index and the term warns `ZN-E330`. A term the grouping check
+    refuses (secret, sensitive, json, file, no column, or a field of a module the view's module does not see: itself
+    or a direct dependency, as `Registry::sees` reads it, so an extension a dependency adds is seen) declares
+    nothing, so it never adds a second finding beside its refusal, and it ends the terms, as a bucket does: an index
+    without it would not be in the page's order. The
+    spec examples' sales list (`state`, `salesperson`) gets `(state, salesperson, ordered_at desc, number, id)`:
+    8 path indexes there now (`crates/zn-schema/tests/paths.rs`), three install statements each. A user-picked
+    grouping without one is answered whole under the lane limits. Index data only, so `SYNC_VERSION` stays.
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
@@ -21806,6 +21867,32 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   `language.code` a stored string that is not secret). It lands after MO0's reader, the order 4.2 part 11.3 asks
   for. No field, constraint or table changes, so the schema lock and the data half stay as they were (`SYNC_VERSION`
   unchanged); the bundle changes only by the two declarations. Nothing reads the language before MO5.
+- MO1v, the vectors (#429): `spec/vectors/formula.json` gains three top-level groups after `formulas`, written by
+  the generator's section "currency, fit, recut" from its own `Rng(SEED_MONEY)`, so every earlier case keeps its
+  bytes (the file changes only in its description line and the appended groups). `currency` (480 cases): each case
+  holds a `money` object (`decimals: "currency.decimals"`, `currency: "currency"`, `terms: {"lines": "currency"}`,
+  the paths a consumer's context reads), the `inputs` with the currency ref, its decimals and each child's
+  currency, and `expect` as text, `null`, `"mixed"`, `"decimals"` (outside 0 to 18) or `"no_currency"` (decimals
+  null). A grid of 378 (the six modes at decimals 0, 1, 2, 3, 4, 6 and 18, nine cases each), fixed formulas (the
+  owner's decimals inside a sum term, the two rules below, sums into a `decimal(14,2)` target) and random formulas
+  that fill the rest, each with a static result scale of `Currency` or 0 into money (E471) and no static mix (E472).
+  Two rules the vectors settle:
+  - The decimals are read once per record, before any operand, when the formula holds a cut to the currency, and
+    every one of the six modes refuses a null `d` (`"no_currency"`) or a `d` outside 0 to 18 (`"decimals"`), also
+    when an operand is null and the formula's value would be null. The reason is SQL: `d` is computed once per
+    record in an `OFFSET 0` fence, so MO2 passes that one `d` through one checking function for every mode, which
+    raises whatever the operands hold. This departs from the SQL text above, where `half_up` is `round(x, d)` and
+    `down` `trunc(x, d)` with `d` unchecked: those two would answer a null `d` with null and a `d` past 18 without a
+    word, while the other four modes raise through `zn_pow10`. One check for all six keeps every evaluator and
+    every mode on the same answer.
+  - In a mix check every child counts, also one whose term is null, and a null currency, on the owner or on a
+    child, never mixes: a null currency is no currency yet, never a second one.
+  No case holds two refusal causes, since SQL's order between them is undefined. `fit` (84): value, decimals,
+  stored text or `"refused"`. `recut` (245): value, new decimals, `mode` (always written, `null` for none) and the
+  stored text, unchanged when its scale is at most the new decimals. The generator derives every case a second
+  time from exact fractions (the op oracle; for a currency case its refusal from the case alone, then its value
+  node by node) and asserts the two agree. The SDK's vector test checks the three groups' shape and floors; the
+  evaluators consume them in MO1a and MO1b.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -21817,6 +21904,9 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 - MO1, the vectors and the evaluators: the generator's currency, `fit` and `recut` groups; `ResultScale::Currency`;
   the Rust and JavaScript evaluators with the decimals input. Acceptance: both pass every case, `check_repo`'s vector
   check passes.
+  It lands in three pull requests: MO1v the vectors alone (the generator and the regenerated file), then MO1a the
+  Rust half (zn-logic's evaluator, zn-engine's checks) and MO1b the JavaScript half (the bundle's evaluator, the
+  glue), each consuming the merged vectors.
 - MO2, SQL and writes: `zn_money_fit`, `zn_money_mixed`, `zn_pow10` (a framework migration), the currency cut's
   rendering, the write check and the re-fit on a currency change, the `Recompute` and `Adjust` currency checks, the
   once-per-tenant check of stored values (in `SOURCES`, with `SYNC_VERSION` raised); `ZN-S360`-`ZN-S363`,
