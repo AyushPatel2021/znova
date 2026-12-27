@@ -12,7 +12,8 @@
       "id": 2,
       "fields": {
         "code": 1,
-        "rounding": 2
+        "rounding": 2,
+        "decimals": 3
       },
       "retired_fields": []
     },

@@ -255,6 +255,12 @@ export interface Capabilities<F> {
    * (decisions 7.24 part 8).
    */
   readonly brand?: { readonly logo: Names<F>; readonly color: Names<F>; readonly accent: Names<F> };
+  /**
+   * On the model that holds currencies: the required `string` field with the code (unique on its own),
+   * the required `int` field with the decimals its amounts keep, and the optional symbol field
+   * (decisions 7.20 part 2). One installed model declares it.
+   */
+  readonly currency?: { readonly code: Names<F>; readonly decimals: Names<F>; readonly symbol?: Names<F> };
 }
 
 type Computed<F> = { [K in Names<F>]: SpecOf<F[K]>["computed"] extends true ? K : never }[Names<F>];
@@ -568,6 +574,7 @@ interface LooseCaps {
   readonly analytics?: boolean;
   readonly immutableWhen?: unknown;
   readonly brand?: unknown;
+  readonly currency?: unknown;
 }
 
 interface LooseAccess {
@@ -579,7 +586,7 @@ interface LooseAccess {
 
 function capabilities(id: string, names: readonly string[], caps: LooseCaps): NonNullable<ModelOptions<Fields>["capabilities"]> {
   // Each option read once: what is checked is what is recorded.
-  const { history, timeline, search, embed, files, analytics, immutableWhen, brand } = caps;
+  const { history, timeline, search, embed, files, analytics, immutableWhen, brand, currency } = caps;
   const immutable = immutableWhen === undefined ? undefined : recordCondition(`immutableWhen of ${id}`, immutableWhen, names);
   return {
     ...(history === undefined ? {} : { history }),
@@ -590,6 +597,7 @@ function capabilities(id: string, names: readonly string[], caps: LooseCaps): No
     ...(analytics === undefined ? {} : { analytics }),
     ...(immutable === undefined ? {} : { immutableWhen: { ast: immutable } }),
     ...(brand === undefined ? {} : { brand: brandOption(id, names, brand) }),
+    ...(currency === undefined ? {} : { currency: currencyOption(id, names, currency) }),
   };
 }
 
@@ -718,3 +726,21 @@ function brandOption(id: string, names: readonly string[], brand: unknown): { lo
   return { logo: field("logo"), color: field("color"), accent: field("accent") };
 }
 
+
+// ── currency (decisions 7.20 part 2) ──
+
+/** `capabilities.currency`: field names of the model, `code` and `decimals`, and `symbol` when given. */
+function currencyOption(id: string, names: readonly string[], currency: unknown): { code: string; decimals: string; symbol?: string } {
+  const fix = 'write currency: { code: "<string field>", decimals: "<int field>", symbol: "<string field>" }, symbol optional';
+  if (typeof currency !== "object" || currency === null || Array.isArray(currency)) throw fail(`currency of ${id} is ${JSON.stringify(currency)}`, fix);
+  const keys = Object.keys(currency).sort();
+  const known = JSON.stringify(keys) === JSON.stringify(["code", "decimals"]) || JSON.stringify(keys) === JSON.stringify(["code", "decimals", "symbol"]);
+  if (!known) throw fail(`currency of ${id} has the options ${keys.join(", ") || "(none)"}`, fix);
+  const field = (key: "code" | "decimals" | "symbol"): string => {
+    const name: unknown = (currency as Record<string, unknown>)[key];
+    if (typeof name !== "string" || !names.includes(name)) throw fail(`currency.${key} of ${id} is ${JSON.stringify(name)}, no field of the model`, `name one of ${names.join(", ")}`);
+    return name;
+  };
+  const symbol = keys.includes("symbol") ? field("symbol") : undefined;
+  return { code: field("code"), decimals: field("decimals"), ...(symbol === undefined ? {} : { symbol }) };
+}

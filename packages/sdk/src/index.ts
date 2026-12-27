@@ -33,7 +33,7 @@ export type { FieldChain, Spec } from "./chain.ts";
 // Condition and Num are types only: their values are built by the recording, never with `new`.
 export { always, me, never, today } from "./condition.ts";
 export type { Condition, ConditionOf, Me, RelativeDate, Where } from "./condition.ts";
-export type { Calc, FormulaEntry, FormulaJson, Num } from "./formula.ts";
+export type { Calc, FormulaEntry, FormulaJson, FormulaScale, ManifestFormulaJson, Num } from "./formula.ts";
 export type { ChildList, Created, Draft, FieldsOf, LooseModel, Models, PathRef, Paths, RefInput, RefList, Row, Values as RecordValues } from "./rows.ts";
 export { defineRoles } from "./roles.ts";
 export type { RoleDef, Roles } from "./roles.ts";

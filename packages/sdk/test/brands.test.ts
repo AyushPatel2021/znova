@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { always, fieldCondition, never, recordCondition, today } from "../src/condition.ts";
 import { DefinitionError } from "../src/errors.ts";
 import type { FilterJson } from "../src/filter.ts";
-import { type FormulaJson, formulaValue, recordFormula } from "../src/formula.ts";
+import { type ManifestFormulaJson, formulaValue, recordFormula } from "../src/formula.ts";
 import * as sdk from "../src/index.ts";
 
 // The record is typed `any` on purpose: these lambdas do what the typed API forbids.
@@ -24,7 +24,7 @@ const mark = (name: string): void => void ran.push(name);
 const isTypeError = (error: unknown): boolean => error instanceof TypeError;
 
 const record = (lambda: Lambda): FilterJson => recordCondition("t", lambda, undefined);
-const formula = (lambda: (o: O) => unknown): FormulaJson => recordFormula("t", lambda, undefined);
+const formula = (lambda: (o: O) => unknown): ManifestFormulaJson => recordFormula("t", lambda, undefined);
 
 const ConditionClass = always().constructor as Class;
 const NumClass = formulaValue({ field: "quantity" }).constructor as Class;

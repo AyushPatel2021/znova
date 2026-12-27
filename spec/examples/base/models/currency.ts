@@ -5,10 +5,13 @@ export const Currency = model("base:currency", {
   help: "A currency amounts are kept in",
   display: "code",
   order: "code",
+  // The framework reads a currency's decimals from here (decisions 7.20 part 2).
+  capabilities: { currency: { code: "code", decimals: "decimals" } },
 
   fields: {
     code: f.string("ISO code").help("Three-letter ISO 4217 code").pii(false).required().max(3),
     rounding: f.decimal("Rounding", 12, 6).help("Smallest unit amounts are rounded to").default("0.01"),
+    decimals: f.int("Decimals").help("Decimals an amount in this currency keeps").required().default(2),
   },
 
   checks: {
