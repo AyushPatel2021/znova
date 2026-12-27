@@ -39,20 +39,20 @@ test("process APIs that read files or the machine are locked (ZN-M034)", async (
   await withScratch(async (dir) => {
     // Each case's code and what it throws inside the sandbox, all tried in one sandbox (`thrownInOne`).
     const cases: readonly [string, string, RegExp][] = [
-      ["load-env", `${any}.process.loadEnvFile("own.env");\n`, /ZN-M034: process\.loadEnvFile is not allowed/],
-      ["report", `${any}.process.report.getReport();\n`, /ZN-M034: process\.report is not allowed/],
-      ["kill", `${any}.process.kill(1, 0);\n`, /ZN-M034: process\.kill is not allowed/],
-      ["raw-kill", `${any}.process._kill(1, 0);\n`, /ZN-M034: process\._kill is not allowed/],
-      ["execve", `${any}.process.execve("/bin/true");\n`, /ZN-M034: process\.execve is not allowed/],
+      ["load-env", `${any}.process.loadEnvFile("own.env");\n`, /^DefinitionError: ZN-M034: process\.loadEnvFile is not allowed/],
+      ["report", `${any}.process.report.getReport();\n`, /^DefinitionError: ZN-M034: process\.report is not allowed/],
+      ["kill", `${any}.process.kill(1, 0);\n`, /^DefinitionError: ZN-M034: process\.kill is not allowed/],
+      ["raw-kill", `${any}.process._kill(1, 0);\n`, /^DefinitionError: ZN-M034: process\._kill is not allowed/],
+      ["execve", `${any}.process.execve("/bin/true");\n`, /^DefinitionError: ZN-M034: process\.execve is not allowed/],
       // Locked by the allowlist (`seal.ts` `sealProcess`), and what it allows is pinned.
-      ["open-stdin", `${any}.process.openStdin();\n`, /ZN-M034: process\.openStdin is not allowed/],
-      ["handles", `${any}.process._getActiveHandles();\n`, /ZN-M034: process\._getActiveHandles is not allowed/],
-      ["capture", `${any}.process.setUncaughtExceptionCaptureCallback(() => undefined);\n`, /ZN-M034: process\.setUncaughtExceptionCaptureCallback is not allowed/],
-      ["setuid", `${any}.process.setuid(0);\n`, /ZN-M034: process\.setuid is not allowed/],
+      ["open-stdin", `${any}.process.openStdin();\n`, /^DefinitionError: ZN-M034: process\.openStdin is not allowed/],
+      ["handles", `${any}.process._getActiveHandles();\n`, /^DefinitionError: ZN-M034: process\._getActiveHandles is not allowed/],
+      ["capture", `${any}.process.setUncaughtExceptionCaptureCallback(() => undefined);\n`, /^DefinitionError: ZN-M034: process\.setUncaughtExceptionCaptureCallback is not allowed/],
+      ["setuid", `${any}.process.setuid(0);\n`, /^DefinitionError: ZN-M034: process\.setuid is not allowed/],
       ["swap-tick", `${any}.process.nextTick = () => undefined;\n`, /^TypeError: Cannot assign to read only property 'nextTick'/],
       ["fact", `${any}.process.version = "0";\n`, /^TypeError: Cannot assign to read only property 'version'/],
       ["rename", `${any}.process.title = "renamed";\n`, /^TypeError: Cannot set property title of .* which has only a getter/],
-      ["read-title", `${any}.process.title;\n`, /ZN-M034: process\.title is not allowed/],
+      ["read-title", `${any}.process.title;\n`, /^DefinitionError: ZN-M034: process\.title is not allowed/],
       ["restore", `Object.defineProperty(${any}.process, "getBuiltinModule", { value: () => 1 });\n`, /^TypeError: Cannot redefine property: getBuiltinModule/],
     ];
     const thrown = await thrownInOne(join(dir, "shared"), cases, "", { "own.env": "A=1\n" });
@@ -73,39 +73,8 @@ test("globals that schedule work, keep the event loop alive, wait on the clock o
   await withScratch(async (dir) => {
     const g = any;
     const wasm = "new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])";
-    // Each case's code and what it throws inside the sandbox, all tried in one sandbox (`thrownInOne`).
-    const cases: readonly [string, string, RegExp][] = [
-      ["abort-timeout", `${g}.AbortSignal.timeout(5);\n`, /ZN-M034: AbortSignal\.timeout is not allowed/],
-      // A delay awaited at the top level: an open port keeps the loop alive while a timed signal fires.
-      ["delay", `const { port1 } = new ${g}.MessageChannel();\nport1.on("message", () => undefined);\nawait new Promise((resolve) => ${g}.AbortSignal.timeout(5).addEventListener("abort", resolve));\nport1.close();\n`, /ZN-M034: MessageChannel is not allowed/],
-      ["port", `new ${g}.MessagePort();\n`, /ZN-M034: MessagePort is not allowed/],
-      ["broadcast", `new ${g}.BroadcastChannel("x");\n`, /ZN-M034: BroadcastChannel is not allowed/],
-      ["wait-async", `${g}.Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);\n`, /ZN-M034: Atomics\.waitAsync is not allowed/],
-      ["wait", `${g}.Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);\n`, /ZN-M034: Atomics\.wait is not allowed/],
-      ["finalization", `new ${g}.FinalizationRegistry(() => undefined);\n`, /ZN-M034: FinalizationRegistry is not allowed/],
-      ["observer", `new ${g}.PerformanceObserver(() => undefined);\n`, /ZN-M034: PerformanceObserver is not allowed/],
-      ["wasm-compile", `await ${g}.WebAssembly.compile(${wasm});\n`, /ZN-M034: WebAssembly is not allowed/],
-      ["wasm-instantiate", `await ${g}.WebAssembly.instantiate(${wasm});\n`, /ZN-M034: WebAssembly is not allowed/],
-      ["clear", `${g}.clearTimeout(undefined);\n`, /ZN-M034: clearTimeout is not allowed/],
-      ["unlock", `Object.defineProperty(${g}.AbortSignal, "timeout", { value: () => undefined });\n`, /^TypeError: Cannot redefine property: timeout/],
-      // A console stream is a socket: its timer's class would make a ref'd timer of any length (`seal.ts` `sealStdio`).
-      ["socket-timer", `${g}.process.stdout.setTimeout(1e9);\n`, /ZN-M034: Socket\.prototype\.setTimeout is not allowed/],
-      [
-        "timeout-class",
-        `const s = ${g}.process.stderr;\ns.setTimeout(1e9);\nconst slot = Object.getOwnPropertySymbols(s).find((k) => String(k) === "Symbol(timeout)");\nconst T = s[slot as symbol].constructor;\nawait new Promise((resolve) => new T(resolve, 200, [], false, true).refresh());\n`,
-        /ZN-M034: Socket\.prototype\.setTimeout is not allowed/,
-      ],
-      ["new-socket", `new (${g}.process.stdout.constructor)();\n`, /ZN-M034: Socket\.prototype\.constructor is not allowed/],
-      ["socket-ref", `${g}.process.stdout.ref();\n`, /ZN-M034: Socket\.prototype\.ref is not allowed/],
-      ["handle-ref", `${g}.process.stdout._handle.ref();\n`, /ZN-M034: HandleWrap\.prototype\.ref is not allowed/],
-      ["handle-read", `${g}.process.stderr._handle.readStart();\n`, /ZN-M034: LibuvStreamWrap\.prototype\.readStart is not allowed/],
-      // Transferring a stream makes a message channel inside Node that keeps the process alive.
-      ["clone-transfer", `const rs = new ${g}.ReadableStream();\n${g}.structuredClone(rs, { transfer: [rs] });\n`, /ZN-M034: structuredClone with a transfer list is not allowed/],
-      // The options are read once: a getter that answers an empty list first cannot transfer on a second read.
-      ["clone-flip", `const rs = new ${g}.ReadableStream();\nlet n = 0;\n${g}.structuredClone(rs, { get transfer() { n += 1; return n === 1 ? [] : [rs]; } });\n`, /^DataCloneError: Object that needs transfer was found in message but not listed in transferList/],
-    ];
-    // The allowed platform types still work after every refusal, also where they load more of Node's own code on
-    // first use: an error here fails the shared build.
+    // The allowed platform types work on first use, where they load more of Node's own code (the first case, before
+    // any refusal), and still after every refusal (run after the cases: an error there fails the shared build).
     const fine = [
       `await new ${g}.Response("x").text();`,
       `new ${g}.Request("http://example.invalid/");`,
@@ -119,6 +88,38 @@ test("globals that schedule work, keep the event loop alive, wait on the clock o
       `${g}.crypto.randomUUID();`,
       `await new Promise((resolve) => ${g}.queueMicrotask(resolve));`,
     ].join("\n");
+    // Each case's code and what it throws inside the sandbox, all tried in one sandbox (`thrownInOne`).
+    const cases: readonly [string, string, RegExp][] = [
+      ["fine-first", `${fine}\n`, /^no error$/],
+      ["abort-timeout", `${g}.AbortSignal.timeout(5);\n`, /^DefinitionError: ZN-M034: AbortSignal\.timeout is not allowed/],
+      // A delay awaited at the top level: an open port keeps the loop alive while a timed signal fires.
+      ["delay", `const { port1 } = new ${g}.MessageChannel();\nport1.on("message", () => undefined);\nawait new Promise((resolve) => ${g}.AbortSignal.timeout(5).addEventListener("abort", resolve));\nport1.close();\n`, /^DefinitionError: ZN-M034: MessageChannel is not allowed/],
+      ["port", `new ${g}.MessagePort();\n`, /^DefinitionError: ZN-M034: MessagePort is not allowed/],
+      ["broadcast", `new ${g}.BroadcastChannel("x");\n`, /^DefinitionError: ZN-M034: BroadcastChannel is not allowed/],
+      ["wait-async", `${g}.Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);\n`, /^DefinitionError: ZN-M034: Atomics\.waitAsync is not allowed/],
+      ["wait", `${g}.Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);\n`, /^DefinitionError: ZN-M034: Atomics\.wait is not allowed/],
+      ["finalization", `new ${g}.FinalizationRegistry(() => undefined);\n`, /^DefinitionError: ZN-M034: FinalizationRegistry is not allowed/],
+      ["observer", `new ${g}.PerformanceObserver(() => undefined);\n`, /^DefinitionError: ZN-M034: PerformanceObserver is not allowed/],
+      ["wasm-compile", `await ${g}.WebAssembly.compile(${wasm});\n`, /^DefinitionError: ZN-M034: WebAssembly is not allowed/],
+      ["wasm-instantiate", `await ${g}.WebAssembly.instantiate(${wasm});\n`, /^DefinitionError: ZN-M034: WebAssembly is not allowed/],
+      ["clear", `${g}.clearTimeout(undefined);\n`, /^DefinitionError: ZN-M034: clearTimeout is not allowed/],
+      ["unlock", `Object.defineProperty(${g}.AbortSignal, "timeout", { value: () => undefined });\n`, /^TypeError: Cannot redefine property: timeout/],
+      // A console stream is a socket: its timer's class would make a ref'd timer of any length (`seal.ts` `sealStdio`).
+      ["socket-timer", `${g}.process.stdout.setTimeout(1e9);\n`, /^DefinitionError: ZN-M034: Socket\.prototype\.setTimeout is not allowed/],
+      [
+        "timeout-class",
+        `const s = ${g}.process.stderr;\ns.setTimeout(1e9);\nconst slot = Object.getOwnPropertySymbols(s).find((k) => String(k) === "Symbol(timeout)");\nconst T = s[slot as symbol].constructor;\nawait new Promise((resolve) => new T(resolve, 200, [], false, true).refresh());\n`,
+        /^DefinitionError: ZN-M034: Socket\.prototype\.setTimeout is not allowed/,
+      ],
+      ["new-socket", `new (${g}.process.stdout.constructor)();\n`, /^DefinitionError: ZN-M034: Socket\.prototype\.constructor is not allowed/],
+      ["socket-ref", `${g}.process.stdout.ref();\n`, /^DefinitionError: ZN-M034: Socket\.prototype\.ref is not allowed/],
+      ["handle-ref", `${g}.process.stdout._handle.ref();\n`, /^DefinitionError: ZN-M034: HandleWrap\.prototype\.ref is not allowed/],
+      ["handle-read", `${g}.process.stderr._handle.readStart();\n`, /^DefinitionError: ZN-M034: LibuvStreamWrap\.prototype\.readStart is not allowed/],
+      // Transferring a stream makes a message channel inside Node that keeps the process alive.
+      ["clone-transfer", `const rs = new ${g}.ReadableStream();\n${g}.structuredClone(rs, { transfer: [rs] });\n`, /^DefinitionError: ZN-M034: structuredClone with a transfer list is not allowed/],
+      // The options are read once: a getter that answers an empty list first cannot transfer on a second read.
+      ["clone-flip", `const rs = new ${g}.ReadableStream();\nlet n = 0;\n${g}.structuredClone(rs, { get transfer() { n += 1; return n === 1 ? [] : [rs]; } });\n`, /^DataCloneError: Object that needs transfer was found in message but not listed in transferList/],
+    ];
     const thrown = await thrownInOne(join(dir, "shared"), cases, `${fine}\n`);
     for (const [name, , message] of cases) assert.match(thrown.get(name) ?? "", message, name);
     // A refusal fails a build that does not catch it.
