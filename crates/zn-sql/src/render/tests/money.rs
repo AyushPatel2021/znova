@@ -487,3 +487,117 @@ fn a_misused_fit_is_refused_before_sending() {
     );
     assert_eq!(refused.code(), "ZN-S312");
 }
+
+fn recut_of(fits: Vec<Fit>, rows: u32) -> crate::query::RecutPage {
+    crate::query::RecutPage {
+        tenant: TenantId(7),
+        table: id("sales_line"),
+        fits,
+        after: 40,
+        rows,
+    }
+}
+
+#[test]
+fn a_recut_page_locks_its_rows_and_recuts_only_trailing_zeros() {
+    let s = recut_page(&recut_of(vec![fit("charge", 0)], 500)).unwrap();
+    assert_eq!(
+        s.sql,
+        concat!(
+            r#"WITH "zn$p" AS MATERIALIZED (SELECT "zn$r"."id", "zn$r"."charge" AS "v0", (SELECT "#,
+            r#""zn$c1"."decimals"::int8 FROM "base_currency" AS "zn$c1" WHERE "zn$c1"."tenant_id" = "#,
+            r#"$1::int8 AND "zn$c1"."tenant_id" = "zn$r"."tenant_id" AND "zn$c1"."id" = "#,
+            r#""zn$r"."currency") AS "d0" FROM "sales_line" AS "zn$r" WHERE "zn$r"."tenant_id" = "#,
+            r#"$1::int8 AND "zn$r"."id" > $2::int8 ORDER BY "zn$r"."id" LIMIT $3::int8 FOR NO KEY "#,
+            r#"UPDATE OF "zn$r"), "zn$u" AS (UPDATE "sales_line" AS "zn$a" SET "charge" = CASE WHEN "#,
+            r#"CASE WHEN "zn$p"."d0" BETWEEN 0 AND 18 AND scale("zn$p"."v0") > "zn$p"."d0" THEN "#,
+            r#"round("zn$p"."v0", "zn$p"."d0"::int4) = "zn$p"."v0" ELSE false END THEN "#,
+            r#"round("zn$p"."v0", "zn$p"."d0"::int4) ELSE "zn$a"."charge" END FROM "zn$p" WHERE "#,
+            r#""zn$a"."tenant_id" = $1::int8 AND "zn$a"."id" = "zn$p"."id" AND (CASE WHEN "zn$p"."d0" "#,
+            r#"BETWEEN 0 AND 18 AND scale("zn$p"."v0") > "zn$p"."d0" THEN round("zn$p"."v0", "#,
+            r#""zn$p"."d0"::int4) = "zn$p"."v0" ELSE false END) RETURNING 1) SELECT (SELECT max("id") "#,
+            r#"FROM "zn$p"), (SELECT count(*) FROM "zn$p"), (SELECT count(*) FROM "zn$u"), (SELECT "#,
+            r#"count(*) FROM "zn$p" WHERE "zn$p"."v0" IS NOT NULL AND NOT CASE WHEN "zn$p"."d0" "#,
+            r#"BETWEEN 0 AND 18 AND scale("zn$p"."v0") IS NOT NULL THEN round("zn$p"."v0", "#,
+            r#""zn$p"."d0"::int4) = "zn$p"."v0" ELSE false END)"#,
+        )
+    );
+    assert_eq!(
+        s.params,
+        [
+            Some(Value::Int(7)),
+            Some(Value::Int(40)),
+            Some(Value::Int(500))
+        ]
+    );
+    // Two fits: two values read, two set, either re-cut writes the row, one count each.
+    let mut amount = fit("amount", 1);
+    amount.currency = id("other_currency");
+    let two = recut_page(&recut_of(vec![fit("charge", 0), amount], 1))
+        .unwrap()
+        .sql;
+    for part in [
+        r#""zn$r"."amount" AS "v1", (SELECT "zn$c2"."decimals"::int8"#,
+        r#""zn$c2"."id" = "zn$r"."other_currency") AS "d1""#,
+        r#"ELSE "zn$a"."charge" END, "amount" = CASE WHEN"#,
+        r#"ELSE false END OR CASE WHEN "zn$p"."d1" BETWEEN"#,
+        r#"(SELECT count(*) FROM "zn$p" WHERE "zn$p"."v1" IS NOT NULL AND NOT"#,
+    ] {
+        assert!(two.contains(part), "{part}: {two}");
+    }
+}
+
+#[test]
+fn a_recut_page_is_refused_before_sending() {
+    let code = |q| recut_page(&q).err().map(|e| e.code());
+    assert_eq!(code(recut_of(vec![], 10)), Some("ZN-S302"));
+    assert_eq!(code(recut_of(vec![fit("charge", 0)], 0)), Some("ZN-S302"));
+    assert!(recut_page(&recut_of(vec![fit("charge", 0)], MAX_LIMIT)).is_ok());
+    assert_eq!(
+        recut_page(&recut_of(vec![fit("charge", 0)], MAX_LIMIT + 1)),
+        Err(RenderError::LimitTooHigh {
+            limit: MAX_LIMIT + 1,
+            max: MAX_LIMIT,
+        })
+    );
+    assert_eq!(code(recut_of(vec![fit("id", 0)], 10)), Some("ZN-S305"));
+    assert_eq!(
+        code(recut_of(vec![fit("charge", 0), fit("charge", 1)], 10)),
+        Some("ZN-S304")
+    );
+}
+
+#[test]
+fn a_recut_answer_is_one_row_of_integers() {
+    let int = |n: i64| Some(Value::Int(n));
+    assert_eq!(
+        crate::render::money::recut_answer(&[vec![int(9), int(3), int(1), int(2)]], 1).unwrap(),
+        crate::query::Recut {
+            last: Some(9),
+            rows: 3,
+            recut: 1,
+            unfit: vec![2],
+        }
+    );
+    assert_eq!(
+        crate::render::money::recut_answer(&[vec![None, int(0), int(0), int(0), int(0)]], 2)
+            .unwrap()
+            .last,
+        None
+    );
+    for (rows, fits) in [
+        (vec![], 1),
+        (vec![vec![int(9), int(3), int(1), int(2)]; 2], 1),
+        (vec![vec![int(9), int(3), int(1)]], 1),
+        (
+            vec![vec![Some(Value::Text("9".into())), int(3), int(1), int(2)]],
+            1,
+        ),
+        (vec![vec![int(9), None, int(1), int(2)]], 1),
+        (vec![vec![int(9), int(3), int(-1), int(2)]], 1),
+        (vec![vec![int(9), int(3), int(1), dec("2")]], 1),
+    ] {
+        let e = crate::render::money::recut_answer(&rows, fits).unwrap_err();
+        assert_eq!(e.code(), "ZN-S322", "{rows:?}");
+    }
+}

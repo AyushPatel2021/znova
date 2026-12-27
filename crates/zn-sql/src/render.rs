@@ -1080,6 +1080,7 @@ pub use grouped::{GATED_NULL_TERMS, grouped_read, guarded_grouped_read, scoped_g
 
 // ── Money: the write check in inserts and updates (docs/decisions.md 7.20 part 4) ──
 mod money;
+pub use money::recut_page;
 
 /// `"zn$rows"."<c>"`: the new value of a column.
 fn rows_col(w: &mut Writer, c: &Ident) {

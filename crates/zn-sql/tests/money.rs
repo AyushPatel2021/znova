@@ -2,8 +2,8 @@
 //! the functions of `sql-0018-money` at their edges, the inlining of the three `SqlInline` ones and
 //! the plan-time folding their raise helper avoids, the fit of written money in every insert and
 //! update form and in a write run, the re-fit of a currency switch, the currency check of sums and
-//! of `Adjust`, and two tenants with the same currency ids and other decimals, also on a
-//! connection that row-level security does not filter.
+//! of `Adjust`, two tenants with the same currency ids and other decimals, also on a connection
+//! that row-level security does not filter, and the pages that re-cut money stored before the fit.
 
 #![allow(clippy::unwrap_used, clippy::unnecessary_wraps)]
 
@@ -17,8 +17,8 @@ use fixture::{col, currencies, id, money_functions, table};
 use tokio_postgres::Client;
 use zn_sql::money::MoneyState;
 use zn_sql::query::{
-    Adjust, AdjustMix, Cond, Expr, Fit, Insert, Mix, Money, Recompute, Rounding, Rows, Scale,
-    Select, Stored, Sum, TenantId, Update, Value,
+    Adjust, AdjustMix, Cond, Expr, Fit, Insert, Mix, Money, Recompute, RecutPage, Rounding, Rows,
+    Scale, Select, Stored, Sum, TenantId, Update, Value,
 };
 use zn_sql::{Db, DbConfig, DbError, End, Item, Opening, Tx, Wave};
 use zn_testkit::TestDb;
@@ -51,6 +51,7 @@ CREATE TABLE money_order (
 CREATE TABLE money_line (
   tenant_id bigint NOT NULL,
   id bigint GENERATED ALWAYS AS IDENTITY,
+  version bigint NOT NULL DEFAULT 1,
   "order" bigint,
   currency bigint,
   charge numeric,
@@ -1166,5 +1167,104 @@ async fn isolated(db: &Db, order: i64) -> Result {
         [1]
     );
     tx.rollback().await?;
+    Ok(())
+}
+
+// ── stored values from before the fit check ──
+
+fn page(tenant: i64, after: i64, rows: u32) -> RecutPage {
+    RecutPage {
+        tenant: TenantId(tenant),
+        table: id("money_line"),
+        fits: vec![fit("charge", 0), fit("amount", 1)],
+        after,
+        rows,
+    }
+}
+
+#[tokio::test]
+async fn pages_recut_trailing_zeros_and_count_what_does_not_fit() -> Result {
+    let t = migrated().await?;
+    // Written before the fit, by the owner: in currency 7 (3 decimals) `1.500000` re-cuts to `1.500`
+    // and `2` stays; `1.5425` and `NaN` do not fit; currencies 12 (no decimals) and 99 (none) have no
+    // decimals; `3.000` in currency 9 (0) re-cuts to `3`. Tenant 2's currency 7 keeps 2 decimals.
+    let owner = client(t.owner_url()).await?;
+    owner
+        .batch_execute(
+            "INSERT INTO money_line (tenant_id, currency, charge, amount) VALUES \
+             (1, 7, 1.500000, NULL), (1, 7, 2, 1.5425), (1, 7, 'NaN', 2.0000), (1, 12, 1, NULL), \
+             (1, 99, 1, 1), (1, 9, NULL, 3.000), (1, 9, 4, 5.10), (2, 7, 1.500, 1.5000)",
+        )
+        .await?;
+    let tx = t.db().begin(TenantId(1)).await?;
+    let mut after = 0;
+    let mut pages = 0;
+    let mut totals = (0, 0, vec![0, 0]);
+    loop {
+        let (done, sent) = zn_sql::meter::measure(tx.recut(&page(1, after, 3))).await;
+        let done = done?;
+        assert_eq!(sent.statements, 1, "{sent}");
+        let Some(last) = done.last else {
+            assert_eq!((done.rows, done.recut), (0, 0));
+            break;
+        };
+        assert!(done.rows <= 3 && last > after, "{done:?}");
+        pages += 1;
+        after = last;
+        totals.0 += done.rows;
+        totals.1 += done.recut;
+        for (sum, n) in totals.2.iter_mut().zip(&done.unfit) {
+            *sum += n;
+        }
+    }
+    // 7 rows in 3 pages; 3 rows re-cut (charge 1.500000, amount 2.0000, amount 3.000). Kept: the
+    // charges NaN, 1 without decimals and 1 without a currency; the amounts 1.5425, 1 without a
+    // currency and 5.10 in currency 9.
+    assert_eq!(pages, 3);
+    assert_eq!(totals, (7, 3, vec![3, 3]));
+    // As text, which `NaN` has (the decoder refuses it): the owner reads the transaction's rows
+    // after its commit below.
+    let again = tx.recut(&page(1, 0, 100)).await?;
+    // A second run re-cuts nothing.
+    assert_eq!((again.rows, again.recut, again.unfit), (7, 0, vec![3, 3]));
+    tx.commit().await?;
+    let rows: Vec<(i64, Option<String>, Option<String>)> = owner
+        .query(
+            "SELECT version, charge::text, amount::text FROM money_line WHERE tenant_id = 1 \
+             ORDER BY id",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    let row = |c: Option<&str>, a: Option<&str>| (1, c.map(str::to_owned), a.map(str::to_owned));
+    assert_eq!(
+        rows,
+        [
+            row(Some("1.500"), None),
+            row(Some("2"), Some("1.5425")),
+            row(Some("NaN"), Some("2.000")),
+            row(Some("1"), None),
+            row(Some("1"), Some("1")),
+            row(None, Some("3")),
+            row(Some("4"), Some("5.10")),
+        ]
+    );
+    // Tenant 2's row was not read; its own page cuts to its own currency 7's 2 decimals.
+    let two = t.db().begin(TenantId(2)).await?;
+    let done = two.recut(&page(2, 0, 100)).await?;
+    assert_eq!((done.rows, done.recut, done.unfit), (1, 1, vec![0, 0]));
+    assert_eq!(
+        rows_of(
+            &two,
+            "money_line",
+            &["charge", "amount"],
+            &[done.last.unwrap()]
+        )
+        .await?,
+        [vec![d("1.50"), d("1.50")]]
+    );
+    two.rollback().await?;
     Ok(())
 }

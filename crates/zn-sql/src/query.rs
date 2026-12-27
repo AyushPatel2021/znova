@@ -1179,3 +1179,29 @@ pub struct Fit {
     pub table: CurrencyTable,
     pub at: u16,
 }
+
+/// One page of a model's stored money checked against its currencies' decimals (decisions 7.20,
+/// "Stored values from before the fit check"): the rows of `table` after the id `after`, at most
+/// `rows` of them in id order, locked as they are read. A value whose digits past its decimals are
+/// all zeros is re-cut to them (`1.500` at 2 decimals becomes `1.50`, no value changes, so neither
+/// `version` nor `updated_at` moves); any other value that does not fit is counted and kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecutPage {
+    pub tenant: TenantId,
+    pub table: Ident,
+    /// The model's money columns, each with its currency column (`Fit::at` is not read).
+    pub fits: Vec<Fit>,
+    pub after: i64,
+    pub rows: u32,
+}
+
+/// What a [`RecutPage`] did: the last id it read (`None`: no row after `after`, the model is
+/// done), the rows it read, the rows it re-cut, and per fit (in the page's order) the values that do
+/// not fit and were kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recut {
+    pub last: Option<i64>,
+    pub rows: u64,
+    pub recut: u64,
+    pub unfit: Vec<u64>,
+}
