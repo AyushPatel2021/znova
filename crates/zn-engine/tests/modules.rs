@@ -500,3 +500,39 @@ fn only_the_principal_model_writes_the_principals_link_tables() {
         }
     }
 }
+
+// ── What base declares for money and languages (docs/decisions.md 7.20 parts 2 and 8) ──
+
+/// Base holds the currency model and says where a user's language is read: dropping either
+/// declaration fails here, not first in a module that needs it.
+#[test]
+fn base_declares_the_currency_and_the_users_language() {
+    let reg = base_registry();
+    let currency = reg
+        .currency()
+        .unwrap_or_else(|| panic!("base declares no currency capability"));
+    assert_eq!(
+        reg.get(currency.model).map(|m| m.id.as_str()),
+        Some("base:currency")
+    );
+    assert_eq!(
+        (
+            currency.code.as_str(),
+            currency.decimals.as_str(),
+            currency.symbol.as_deref()
+        ),
+        ("code", "decimals", Some("symbol"))
+    );
+    let language = reg
+        .principal()
+        .and_then(|p| p.language.as_ref())
+        .unwrap_or_else(|| panic!("base declares no language for the principal"));
+    assert_eq!(
+        (
+            reg.get(language.model).map(|m| m.id.as_str()),
+            language.user.as_str(),
+            language.path.as_str()
+        ),
+        (Some("base:user_preference"), "user", "language.code")
+    );
+}

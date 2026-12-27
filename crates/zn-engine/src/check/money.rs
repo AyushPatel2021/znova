@@ -5,7 +5,8 @@
 //! - `ZN-E472`: a formula into a `money` or `decimal` target reads money of two currencies (a `money`
 //!   target's own currency counts as one), or money through a `ref` path, at the second money input.
 //!   A child's money in a `sum` counts as the target's currency into money and as its own currency
-//!   field into a decimal (the run-time check holds the rest);
+//!   field into a decimal (the run-time check holds the rest); money read inside a sum inside a sum
+//!   is refused there, since no check covers a grandchild's currency;
 //! - `ZN-E473`: a `money` field's or argument's currency `ref` does not point at the currency model,
 //!   is not required, or no model declares the currency capability;
 //! - `ZN-E474`: the currency capability declared by more than one model, or naming a field that is not
@@ -291,6 +292,15 @@ impl<'r> Walk<'r, '_> {
         let FieldKind::Money { currency } = &read.kind else {
             return;
         };
+        // No check covers the currency of a grandchild's money (docs/decisions.md 7.20 part 5, O5):
+        // neither the run-time mix check, which looks at one sum's children, nor the delta path.
+        if sums.is_some_and(|s| s.up.is_some()) {
+            self.mixed(
+                at,
+                "reads money inside a sum inside a sum, whose currency no check covers",
+            );
+            return;
+        }
         if path.contains('.') {
             self.mixed(
                 at,

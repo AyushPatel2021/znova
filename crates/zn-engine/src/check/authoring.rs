@@ -74,7 +74,17 @@ fn formula_field(
         );
     }
     if let Some(compute) = &field.compute {
-        let paths = formula.paths();
+        let mut paths = formula.paths();
+        // A cut to the currency reads the target currency's decimals too, last (docs/decisions.md
+        // 7.20 part 5); found only for such a formula, so no other allocates more.
+        if formula.has_currency_cut()
+            && let (FieldKind::Money { currency }, Some(capability)) = (&field.kind, reg.currency())
+        {
+            let decimals = format!("{currency}.{}", capability.decimals);
+            if !paths.contains(&decimals) {
+                paths.push(decimals);
+            }
+        }
         if compute.depends != paths {
             push(
                 format!("{}/compute/depends", field.origin.pointer),
