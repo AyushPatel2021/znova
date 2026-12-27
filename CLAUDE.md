@@ -258,7 +258,9 @@ detail" (read the matching bullet before changing a gate or when one fails).
   stash` without `-m`, `git checkout -- <file>`, `checkout -f`, `git restore` without `--staged`, `npx`/`pnpm dlx`,
   cooldown bypass and destructive git commands, also through git options, `bash -c`, `eval` and `core.hooksPath`
   set to anything but `.githooks`; a `gh` issue, PR or comment with an inline body, or a body file that
-  `tools/guard.sh --text` refuses. It guards the agents; CI is the backstop.
+  `tools/guard.sh --text` refuses; and (RO6, #348) `gh pr edit`, `gh issue view` without `--json` and `gh api -R`,
+  a test run piped into `head`, `grep -q` or `grep -m`, and a Cargo target directory shared across worktrees. It
+  guards the agents; CI is the backstop.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside the repo,
   where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` and `zn_testkit::Budget`; `crates/zn-server/tests/roundtrips.rs` holds a budget per

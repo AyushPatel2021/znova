@@ -26740,26 +26740,14 @@ measurement asks for one).
     10's rules (a release binary with its checksum pinned, as cargo-deny is, the 7-day cooldown, a row in
     `DEPENDENCIES.md`) when the shard measurements above ask for it.
 - **Lessons a script could catch** (RO6, #348; a draft list, 2026-12-28). A lesson that repeats becomes a gate
-  (CLAUDE.md "Routines"). These recorded lessons have no gate yet and a script could catch them. Each one that is
+  (CLAUDE.md "Routines"). These recorded lessons had no gate and a script could catch them. Each one that is
   built goes in `tools/guard.sh`, `tools/check_repo.py` or `tools/hooks/pre_bash.py` with a self-test, and moves
   to the RO6 row of `docs/status.md`. Lessons that need judgement (a design traced through the gates, a check of
-  every caller of a refused route) stay with the reviews. Built and moved out: a module's dist changed without a
-  version raise, two branches taking one migration number and debug output left in a test (`check_repo.py`,
-  `docs/structure.md` section 8 "Lessons as gates"), and a builder commit whose subject ends in `(#N)` (`guard.sh`
-  rule 8).
-  - *A `gh` command that cannot work here.* `gh pr edit` and `gh issue view` without `--json` fail on the Projects
-    classic GraphQL field (`gh issue view N --json title,body,comments` works), and `gh api` takes no `-R` (the
-    repository goes in the endpoint path). Each of these made a loop or a monitor spin on an error. Gate:
-    `pre_bash.py` refuses `gh pr edit`, `gh issue view` without `--json` and `gh api -R`, and names the call to use
-    instead; its self-test's allowed cases (`gh issue view 7`, `gh pr edit 3 --body-file=...`) change with it.
-  - *A piped test run cut short.* `cargo test ... | head -N` stops the run at line N and exits 0. The pipe check
-    (`check_unchecked_pipes`) covers scripts, not an agent's own shell. Gate: `pre_bash.py` refuses `cargo test`,
-    `pnpm test` or `node --test` piped into `head`, `grep -q` or `grep -m` (a plain `grep` or `tail` reads the
-    whole run).
-  - *A shared Cargo target directory.* One `CARGO_TARGET_DIR` across worktrees mixed the workspace crates of
-    different branches, and a build went falsely green. Gate: `pre_bash.py` refuses a `CARGO_TARGET_DIR` shared
-    across worktrees (the same path whichever worktree runs it, such as `/tmp/target`); a directory of the
-    worktree's own, inside it or outside, passes.
+  every caller of a refused route) stay with the reviews. All seven are built and moved out: a module's dist
+  changed without a version raise, two branches taking one migration number and debug output left in a test
+  (`check_repo.py`, `docs/structure.md` section 8 "Lessons as gates"), a builder commit whose subject ends in `(#N)`
+  (`guard.sh` rule 8), and a `gh` command that cannot work here, a piped test run cut short and a shared Cargo target
+  directory (`pre_bash.py`, its bullet in `docs/structure.md` section 8).
 
 ## 10. Dependencies and supply chain
 
