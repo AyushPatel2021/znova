@@ -1097,7 +1097,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "dc03d1a1ff2de462e943ef95317cceee30eb1dfc9fbf5d76581d843e062e769b",
+    "sha256": "c6091ea3de5f5ee9e1f2207cf056a2c9a7b78ee71fdf2a510d9a6118f720002e",
     "exports": [
       "base$company$check$accent_format",
       "base$company$check$color_format",
@@ -1179,11 +1179,11 @@
       },
       {
         "path": "models/user_preference.ts",
-        "line": 2575
+        "line": 2567
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 2622
+        "line": 2614
       }
     ]
   }
