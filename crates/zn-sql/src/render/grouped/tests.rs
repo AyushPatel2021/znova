@@ -215,11 +215,40 @@ fn a_ref_key_is_joined_under_its_scope_and_answered_beside_the_group() {
     );
     assert!(
         st.sql.contains(concat!(
-            r#") AS "zn$g" LEFT JOIN "contacts_contact" AS "k1" ON "k1"."tenant_id" = $1::int8 "#,
-            r#"AND "k1"."id" = "zn$g"."c0" AND "k1"."active" = $3::bool LEFT JOIN LATERAL"#
+            r#") AS "zn$g" LEFT JOIN LATERAL (SELECT "k1"."id", "k1"."name" FROM "contacts_contact" "#,
+            r#"AS "k1" WHERE "k1"."tenant_id" = $1::int8 AND "k1"."id" = "zn$g"."c0" "#,
+            r#"AND "k1"."active" = $3::bool LIMIT 1) AS "k1" ON true LEFT JOIN LATERAL"#
         )),
         "{}",
         st.sql
+    );
+    // Scoped, the key's lateral waits for the tenant setting like every other table (#848).
+    let scoped = scoped_grouped_read(&q).unwrap();
+    assert!(
+        scoped.sql.contains(concat!(
+            r#"LEFT JOIN LATERAL (SELECT "k1"."id", "k1"."name" FROM "contacts_contact" AS "k1" "#,
+            r#"WHERE "zn$t"."t" IS NOT NULL AND "k1"."tenant_id" = $1::int8 AND "k1"."id" = "zn$g"."c0" "#,
+            r#"AND "k1"."active" = $3::bool LIMIT 1) AS "k1" ON true"#
+        )),
+        "{}",
+        scoped.sql
+    );
+    // A key without a display reads its id alone; an inner one drops a group whose key is unreadable.
+    q.key_refs[0].display = None;
+    q.key_refs[0].inner = true;
+    let bare = grouped_read(&q).unwrap();
+    assert!(
+        bare.sql.contains(
+            r#") AS "zn$g" JOIN LATERAL (SELECT "k1"."id" FROM "contacts_contact" AS "k1" WHERE "#
+        ),
+        "{}",
+        bare.sql
+    );
+    assert!(
+        bare.sql
+            .starts_with(r#"SELECT "zn$g".*, "k1"."id" AS "j0", "zn$r"."a" FROM "#),
+        "{}",
+        bare.sql
     );
     // A key that names no group term is refused.
     q.key_refs[0].column = col("t0", "owner");

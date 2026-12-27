@@ -11,7 +11,8 @@
 //! CROSS JOIN LATERAL (SELECT "t0"."state" AS "c0", count(*) AS "c1", sum("t0"."amount") AS "c2"
 //!   FROM <table> AS "t0" WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND <scope, filter, keyset>
 //!   GROUP BY "t0"."state" ORDER BY "t0"."state" ASC NULLS LAST LIMIT $g) AS "zn$g"
-//! [LEFT JOIN <target> AS "k1" ON <tenant> AND "k1"."id" = "zn$g"."c0" AND <target scope>]
+//! [LEFT JOIN LATERAL (SELECT "k1"."id", "k1"."name" FROM <target> AS "k1" WHERE "zn$t"."t" IS NOT NULL
+//!    AND <tenant> AND "k1"."id" = "zn$g"."c0" AND <target scope> LIMIT 1) AS "k1" ON true]
 //! LEFT JOIN LATERAL (SELECT array_agg(ROW("zn$x"."c0", ...) ORDER BY "zn$x"."o0" ...) AS "a" FROM (
 //!   (SELECT <columns>, <refs>, <files>, <order keys> FROM (SELECT "g1".* FROM <table> AS "g1"
 //!      WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND <scope, filter>
@@ -100,7 +101,7 @@ fn grouped_in(
     let page = w.sql.split_off(mark);
     let mut refs = Vec::with_capacity(q.key_refs.len());
     for r in &q.key_refs {
-        refs.push(key_join(&mut w, q, r)?);
+        refs.push(key_join(&mut w, q, r, scoped)?);
     }
     let joins = w.sql.split_off(mark);
     let outer: Vec<String> = (0..g.group_by.len()).map(group_col).collect();
@@ -211,9 +212,20 @@ fn group_page(w: &mut Writer, q: &GroupedRead, scoped: bool) -> Result<(), Rende
     Ok(())
 }
 
-/// ` LEFT JOIN <target> AS <alias> ON <tenant> AND <alias>.id = "zn$g"."c<i>" AND <filter>`, `i`
-/// the group term `r.column` is; the alias stays in scope for the select list. Returns it.
-fn key_join(w: &mut Writer, q: &GroupedRead, r: &RefJoin) -> Result<crate::Ident, RenderError> {
+/// ` LEFT JOIN LATERAL (SELECT <alias>."id"[, <alias>.<display>] FROM <target> AS <alias> WHERE
+/// ["zn$t"."t" IS NOT NULL AND] <tenant> AND <alias>.id = "zn$g"."c<i>" AND <filter> LIMIT 1) AS
+/// <alias> ON true`, `i` the group term `r.column` is; the alias stays in scope for the select list.
+/// Returns it. A lateral the planner cannot flatten (the `LIMIT`; the id is the key, so it cuts
+/// nothing), and gated on the tenant setting when scoped, so the target's rows (and its row level
+/// policy, which reads the setting) are read per group, after `set_config`, whatever join methods
+/// the planner may use (#848): a plain join beside `zn$t`, or a lateral it pulls up into one, may be
+/// planned as a hash or merge join that reads the target first and loses every key's id and display.
+fn key_join(
+    w: &mut Writer,
+    q: &GroupedRead,
+    r: &RefJoin,
+    scoped: bool,
+) -> Result<crate::Ident, RenderError> {
     let Some(i) = q.groups.group_by.iter().position(|c| *c == r.column) else {
         return Err(RenderError::UnknownAlias(format!(
             "{}.{} is no group term",
@@ -222,17 +234,36 @@ fn key_join(w: &mut Writer, q: &GroupedRead, r: &RefJoin) -> Result<crate::Ident
         )));
     };
     w.enter(&r.from.alias)?;
-    w.push(if r.inner { " JOIN " } else { " LEFT JOIN " });
+    w.push(if r.inner {
+        " JOIN LATERAL (SELECT "
+    } else {
+        " LEFT JOIN LATERAL (SELECT "
+    });
+    w.ident(&r.from.alias);
+    w.push(".\"id\"");
+    if let Some(d) = &r.display {
+        w.push(", ");
+        w.ident(&r.from.alias);
+        w.push(".");
+        w.ident(d);
+    }
+    w.push(" FROM ");
     w.ident(&r.from.table);
     w.push(" AS ");
     w.ident(&r.from.alias);
-    w.push(" ON ");
+    w.push(" WHERE ");
+    if scoped {
+        w.push("\"zn$t\".\"t\" IS NOT NULL AND ");
+    }
     w.tenant_filter(&r.from.alias);
     w.push(" AND ");
     w.ident(&r.from.alias);
     w.push(".\"id\" = ");
     w.push(&group_col(i));
     and_filter(w, &r.filter)?;
+    w.push(" LIMIT 1) AS ");
+    w.ident(&r.from.alias);
+    w.push(" ON true");
     Ok(r.from.alias.clone())
 }
 
