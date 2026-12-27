@@ -927,3 +927,32 @@ pub struct ReachEdge {
     pub pick: Ident,
     pub tag: i64,
 }
+
+// ── Aggregate reads: statements that read every row their filter matches (#606) ──
+
+/// Whether a statement must read every row its filter matches before it answers, and so takes a
+/// slot of the pool's aggregate share before anything else (docs/decisions.md 8 "Aggregate share").
+/// Derived from the statement's own shape, never passed by a caller: an aggregate node (a group, a
+/// count, an `array_agg`, in a CTE, a lateral or a subquery) over an input with no `LIMIT` makes it
+/// whole.
+pub trait Whole {
+    fn whole(&self) -> bool;
+}
+
+impl Whole for Aggregate {
+    /// Always: its groups and measures are computed over the whole filter; `limit` cuts the groups
+    /// it returns, never the rows it reads.
+    fn whole(&self) -> bool {
+        true
+    }
+}
+
+impl Whole for Read {
+    /// Never: its page is limited, its count stops one row past its cap (`LIMIT cap + 1` under the
+    /// `count(*)`), each nested list reads `LIMIT cap + 1` rows under its `array_agg`, and its
+    /// references are joined per row. A page sorted on an order no index covers is still a page, so
+    /// the main list never waits on an aggregate slot.
+    fn whole(&self) -> bool {
+        false
+    }
+}

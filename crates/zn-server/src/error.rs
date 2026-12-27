@@ -125,6 +125,9 @@ pub mod code {
     /// `409`: a write to, a new reference to or a delete of a record a delete job is deleting
     /// (`records/apply.rs`, docs/decisions.md 2.2 "Deletes too big for one request").
     pub const BEING_DELETED: &str = "ZN-H444";
+    /// `503` with `Retry-After`: an aggregate read (a group, an exact count) found no slot of the
+    /// aggregate share within its wait (`ZN-S337`, docs/decisions.md 8 "Aggregate share").
+    pub const AGGREGATE_BUSY: &str = "ZN-H731";
 }
 
 impl ApiError {
@@ -315,6 +318,11 @@ impl ApiError {
             } => answer_memory_busy(*tenant_share, *waited_ms),
             // Appended (#741): rows below a delete kept changing while its walk locked them.
             DbError::Unsettled { tries } => walk_unsettled(*tries),
+            // Appended (#606): the aggregate share had no slot within its wait.
+            DbError::AggregateBusy {
+                tenant_share,
+                waited_ms,
+            } => aggregate_busy(*tenant_share, *waited_ms),
             _ => Self::internal(&e.to_string()),
         }
     }
@@ -393,6 +401,27 @@ fn walk_unsettled(tries: u32) -> ApiError {
         StatusCode::CONFLICT,
         code::LOCKED,
         "other changes kept adding or moving rows below this record; retry shortly",
+    )
+}
+
+// ── the aggregate share | docs/decisions.md 8 "Aggregate share" (#606) ──
+
+/// `503 ZN-H731` for [`DbError::AggregateBusy`]: no aggregate slot came within the wait; nothing was
+/// sent. The log line says which bound held it (`tenant_share`), never the tenant; the answer is one
+/// for both bounds, so a caller never learns another tenant's load (`Retry-After` from
+/// [`DbError::retry_after`]).
+fn aggregate_busy(tenant_share: bool, waited_ms: u64) -> ApiError {
+    tracing::warn!(
+        code = code::AGGREGATE_BUSY,
+        zn_sql = "ZN-S337",
+        tenant_share,
+        waited_ms,
+        "no aggregate slot came within the wait"
+    );
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::AGGREGATE_BUSY,
+        "the server is busy with other totals and groups; retry shortly",
     )
 }
 
@@ -618,6 +647,38 @@ mod tests {
             answer.message
         );
         let response = answer.into_response();
+        assert_eq!(
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .map(HeaderValue::as_bytes),
+            Some(&b"1"[..])
+        );
+    }
+
+    // ── the aggregate share (#606) ──
+
+    #[test]
+    fn a_busy_aggregate_share_is_one_answer_for_both_bounds() {
+        let answer = |tenant_share| {
+            ApiError::db(&DbError::AggregateBusy {
+                tenant_share,
+                waited_ms: 1000,
+            })
+        };
+        let (tenant, total) = (answer(true), answer(false));
+        assert_eq!(tenant.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(tenant.code, code::AGGREGATE_BUSY);
+        assert_eq!(tenant.retry_after, Some(std::time::Duration::from_secs(1)));
+        // The bound is never part of the answer.
+        assert_eq!(tenant.body(), total.body());
+        assert_eq!(tenant.retry_after, total.retry_after);
+        assert_eq!(
+            tenant.body(),
+            serde_json::json!({"code": "ZN-H731",
+                               "message": "the server is busy with other totals and groups; retry shortly"})
+        );
+        let response = tenant.into_response();
         assert_eq!(
             response
                 .headers()

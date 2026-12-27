@@ -372,6 +372,15 @@ pub struct Config {
     /// `ZN-J748`): the time between two full passes over the tenants holding parked jobs
     /// (docs/decisions.md 2.3 "Parked jobs of a suspended tenant", #753).
     pub jobs_unpark: zn_jobs::UnparkConfig,
+    /// The request pool's aggregate share (docs/decisions.md 8 "Aggregate share", #606; out of range
+    /// `ZN-H733` inside `ZN-H430`): `ZN_AGGREGATE_IN_FLIGHT` (half the range lane, `ZN_DB_SCANNERS`
+    /// or `ZN_DB_READERS` without scanners, at least 1; 1 to that lane's size), the groups and
+    /// exact counts the process runs at once; `ZN_AGGREGATE_PER_TENANT` (half of that, at least 1;
+    /// 1 to `ZN_AGGREGATE_IN_FLIGHT`), those one tenant runs at once; `ZN_AGGREGATE_WAIT_MS`
+    /// (1,000, 0 to 5,000; 0 refuses at once), how long one waits for a slot before `503
+    /// ZN-H731`, refused unless it and `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS` stay below
+    /// `ZN_REQUEST_TIMEOUT_MS` (`zn_sql::DbConfig::aggregates`).
+    pub aggregates: zn_sql::db::AggregateShare,
 }
 
 /// The recompute page settings (docs/decisions.md section 5 "Recompute pages").
@@ -518,6 +527,7 @@ impl fmt::Debug for Config {
             .field("recompute_page", &self.recompute_page)
             .field("jobs_relist_max", &self.jobs_relist_max)
             .field("jobs_unpark", &self.jobs_unpark)
+            .field("aggregates", &self.aggregates)
             .finish()
     }
 }
@@ -663,9 +673,11 @@ impl Config {
             recompute_page: recompute_page(&get)?,
             jobs_relist_max: jobs_relist_max(&get)?,
             jobs_unpark: jobs_unpark(&get)?,
+            aggregates: aggregate_share(&get, scanners)?,
         };
         config.relax_fits()?;
-        config.blocking_fits().map(|()| config)
+        config.blocking_fits()?;
+        aggregate_fits(&config).map(|()| config)
     }
 
     /// The request pool these settings describe (`DbConfig::requests` with the `ZN_DB_*` values).
@@ -690,6 +702,7 @@ impl Config {
         db.answer_bytes = self.answers.bytes;
         db.answer_memory = self.answers.memory;
         db.application_name = Some(SERVER_APPLICATION);
+        db.aggregates = zn_sql::db::AggregateSetting::Share(self.aggregates);
         db
     }
 
@@ -2608,6 +2621,79 @@ fn jobs_unpark(
     })
 }
 
+// ── the aggregate share | docs/decisions.md 8 "Aggregate share" (#606) ──
+
+/// `ZN_AGGREGATE_IN_FLIGHT`, `ZN_AGGREGATE_PER_TENANT` and `ZN_AGGREGATE_WAIT_MS`
+/// ([`Config::aggregates`]), each out of its range `ZN-H733` inside `ZN-H430`. The lane is the
+/// scanners, or the readers when there are none. The wait's sum with the range bound is
+/// [`aggregate_fits`]'s, once every setting is read.
+fn aggregate_share(
+    get: &impl Fn(&str) -> Option<String>,
+    scanners: usize,
+) -> Result<zn_sql::db::AggregateShare, ConfigError> {
+    let coded = |e: ConfigError| err(e.var, format!("ZN-H733: {}", e.reason));
+    let lane = if scanners == 0 {
+        usize_of(number(get, "ZN_DB_READERS", 2, 1, 64)?, "ZN_DB_READERS")?
+    } else {
+        scanners
+    };
+    let defaults = zn_sql::db::AggregateShare::for_lane(lane);
+    let in_flight = number(
+        get,
+        "ZN_AGGREGATE_IN_FLIGHT",
+        u64::from(defaults.in_flight),
+        1,
+        wide(lane),
+    )
+    .map_err(coded)?;
+    let per_tenant = number(
+        get,
+        "ZN_AGGREGATE_PER_TENANT",
+        (in_flight / 2).max(1),
+        1,
+        in_flight,
+    )
+    .map_err(coded)?;
+    let max_wait = u64::try_from(zn_sql::db::MAX_AGGREGATE_WAIT.as_millis()).unwrap_or(u64::MAX);
+    let wait = Duration::from_millis(
+        number(
+            get,
+            "ZN_AGGREGATE_WAIT_MS",
+            u64::try_from(defaults.wait.as_millis()).unwrap_or(u64::MAX),
+            0,
+            max_wait,
+        )
+        .map_err(coded)?,
+    );
+    let share = |n: u64, var| u32::try_from(n).map_err(|_| err(var, "too large"));
+    Ok(zn_sql::db::AggregateShare {
+        in_flight: share(in_flight, "ZN_AGGREGATE_IN_FLIGHT")?,
+        per_tenant: share(per_tenant, "ZN_AGGREGATE_PER_TENANT")?,
+        wait,
+    })
+}
+
+/// `ZN-H733` inside `ZN-H430` naming `ZN_AGGREGATE_WAIT_MS` unless the aggregate wait and
+/// `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS` stay below `ZN_REQUEST_TIMEOUT_MS`: a read admitted at the end
+/// of its wait still ends before its request does (1 + 8 < 10 s by default).
+fn aggregate_fits(config: &Config) -> Result<(), ConfigError> {
+    let wait = config.aggregates.wait;
+    if wait.saturating_add(config.range_statement) < config.request_timeout {
+        return Ok(());
+    }
+    Err(err(
+        "ZN_AGGREGATE_WAIT_MS",
+        format!(
+            "ZN-H733: {} ms and ZN_DB_RANGE_STATEMENT_TIMEOUT_MS ({} ms) must stay below \
+             ZN_REQUEST_TIMEOUT_MS ({} ms), so an aggregate read admitted at the end of its wait \
+             ends before its request",
+            wait.as_millis(),
+            config.range_statement.as_millis(),
+            config.request_timeout.as_millis()
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -2693,6 +2779,9 @@ mod tests {
             c.request_pool(),
             DbConfig {
                 application_name: Some(SERVER_APPLICATION),
+                aggregates: zn_sql::db::AggregateSetting::Share(
+                    zn_sql::db::AggregateShare::for_lane(4)
+                ),
                 ..DbConfig::requests(c.database_url.clone())
             }
         );
@@ -5601,5 +5690,104 @@ mod tests {
                 "{value}: {refused:?}"
             );
         }
+    }
+
+    // ── the aggregate share | docs/decisions.md 8 "Aggregate share" (#606) ──
+
+    #[test]
+    fn the_aggregate_share_settings_are_checked_at_their_limits() {
+        use zn_sql::db::AggregateShare;
+        let share = |vars: &[(&str, &str)]| {
+            with(vars)
+                .map(|c| {
+                    let s = c.aggregates;
+                    (s.in_flight, s.per_tenant, s.wait.as_millis())
+                })
+                .map_err(|e| e.to_string())
+        };
+        let refused = |vars: &[(&str, &str)], says: &str| {
+            let got = share(vars);
+            assert!(
+                got.as_ref().is_err_and(|e| e.starts_with(says)),
+                "{vars:?}: {got:?}"
+            );
+        };
+        // The defaults: half of the 4 scanners, half of that, a second; and in the request pool.
+        assert_eq!(share(&[]), Ok((2, 1, 1000)));
+        assert_eq!(
+            with(&[]).map(|c| c.request_pool().aggregate_share()),
+            Ok(Some(AggregateShare::for_lane(4)))
+        );
+        assert_eq!(with(&[]).map(|c| c.job_pool().aggregate_share()), Ok(None));
+        // The lane: the scanners, or the readers without them.
+        assert_eq!(share(&[("ZN_DB_SCANNERS", "9")]), Ok((4, 2, 1000)));
+        assert_eq!(share(&[("ZN_DB_SCANNERS", "1")]), Ok((1, 1, 1000)));
+        assert_eq!(
+            share(&[("ZN_DB_SCANNERS", "0"), ("ZN_DB_READERS", "6")]),
+            Ok((3, 1, 1000))
+        );
+        // In flight: 1 to the lane.
+        assert_eq!(share(&[("ZN_AGGREGATE_IN_FLIGHT", "1")]), Ok((1, 1, 1000)));
+        assert_eq!(share(&[("ZN_AGGREGATE_IN_FLIGHT", "4")]), Ok((4, 2, 1000)));
+        for value in ["0", "5", "-1", "1.5"] {
+            refused(
+                &[("ZN_AGGREGATE_IN_FLIGHT", value)],
+                "ZN-H430: ZN_AGGREGATE_IN_FLIGHT: ZN-H733: expected a whole number from 1 to 4",
+            );
+        }
+        refused(
+            &[
+                ("ZN_DB_SCANNERS", "0"),
+                ("ZN_DB_READERS", "2"),
+                ("ZN_AGGREGATE_IN_FLIGHT", "3"),
+            ],
+            "ZN-H430: ZN_AGGREGATE_IN_FLIGHT: ZN-H733: expected a whole number from 1 to 2",
+        );
+        // Per tenant: 1 to in flight.
+        let both = |n: &'static str| {
+            [
+                ("ZN_AGGREGATE_IN_FLIGHT", "3"),
+                ("ZN_AGGREGATE_PER_TENANT", n),
+            ]
+        };
+        assert_eq!(share(&both("1")), Ok((3, 1, 1000)));
+        assert_eq!(share(&both("3")), Ok((3, 3, 1000)));
+        for value in ["0", "4"] {
+            refused(
+                &both(value),
+                "ZN-H430: ZN_AGGREGATE_PER_TENANT: ZN-H733: expected a whole number from 1 to 3",
+            );
+        }
+        // The wait: 0 to 5,000, 0 refusing at once.
+        assert_eq!(share(&[("ZN_AGGREGATE_WAIT_MS", "0")]), Ok((2, 1, 0)));
+        let longer = [
+            ("ZN_AGGREGATE_WAIT_MS", "5000"),
+            ("ZN_DB_RANGE_STATEMENT_TIMEOUT_MS", "4999"),
+        ];
+        assert_eq!(share(&longer), Ok((2, 1, 5000)));
+        refused(
+            &[("ZN_AGGREGATE_WAIT_MS", "5001")],
+            "ZN-H430: ZN_AGGREGATE_WAIT_MS: ZN-H733: expected a whole number from 0 to 5000",
+        );
+        // The wait and the range bound below the request deadline: 1 + 8 < 10; at it, refused.
+        let sum = |wait: &'static str, range: &'static str, deadline: &'static str| {
+            share(&[
+                ("ZN_AGGREGATE_WAIT_MS", wait),
+                ("ZN_DB_RANGE_STATEMENT_TIMEOUT_MS", range),
+                ("ZN_REQUEST_TIMEOUT_MS", deadline),
+            ])
+        };
+        assert_eq!(sum("1999", "8000", "10000"), Ok((2, 1, 1999)));
+        let at = sum("2000", "8000", "10000");
+        assert!(
+            at.as_ref().is_err_and(|e| e.starts_with(
+                "ZN-H430: ZN_AGGREGATE_WAIT_MS: ZN-H733: 2000 ms and \
+                 ZN_DB_RANGE_STATEMENT_TIMEOUT_MS (8000 ms) must stay below ZN_REQUEST_TIMEOUT_MS \
+                 (10000 ms)"
+            )),
+            "{at:?}"
+        );
+        assert_eq!(sum("0", "9999", "10000"), Ok((2, 1, 0)));
+        assert!(sum("1", "9999", "10000").is_err());
     }
 }

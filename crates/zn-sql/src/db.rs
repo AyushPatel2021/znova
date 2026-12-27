@@ -86,11 +86,20 @@ pub use wave::AuditWriteStats;
 // Appended: the write statements a writer connection prepares (docs/decisions.md 2.3 *Prepared lease*).
 mod generic;
 
+// Appended: the aggregate share (docs/decisions.md 8 "Aggregate share", #606).
+mod aggregate;
+pub use aggregate::{
+    AGGREGATE_WAIT, AggregateSetting, AggregateShare, AggregateStats, MAX_AGGREGATE_WAIT,
+};
+use aggregate::{AggregateSlot, Aggregates};
+
 use crate::decode::Cell;
 use crate::error::DbError;
 use crate::meter;
 use crate::param::texts;
-use crate::query::{Aggregate, MAX_ANSWER_CELLS, Read, Select, Statement, TenantId, Value};
+use crate::query::{
+    Aggregate, MAX_ANSWER_CELLS, Read, Select, Statement, TenantId, Value, Whole as _,
+};
 use crate::render;
 use crate::tls::{self, Tls};
 use lane::{Backoff, Census, Counters, Gate, Pooled, Reopen, Reserved};
@@ -151,6 +160,13 @@ pub struct DbConfig {
     /// `znova`. A server sets [`crate::control::SERVER_APPLICATION`], so a start that migrates sees
     /// other instances (docs/decisions.md section 5 "Migrations run outside server startup").
     pub application_name: Option<&'static str>,
+    /// The aggregate share (`db/aggregate.rs`; docs/decisions.md 8 "Aggregate share"): how many
+    /// aggregate reads (a group, an exact count) run at once and how many one tenant holds, each
+    /// waiting at most its wait for a slot before anything is sent (`ZN-S337`). The request pool
+    /// has one ([`AggregateSetting::Lane`] by default, the server's `ZN_AGGREGATE_*` as
+    /// [`AggregateSetting::Share`]); the job and install pools are [`AggregateSetting::Off`] and
+    /// admit every read. [`DbConfig::aggregate_share`] resolves it.
+    pub aggregates: AggregateSetting,
 }
 
 impl DbConfig {
@@ -177,6 +193,7 @@ impl std::fmt::Debug for DbConfig {
             .field("answer_bytes", &self.answer_bytes)
             .field("answer_memory", &self.answer_memory)
             .field("application_name", &self.application_name)
+            .field("aggregates", &self.aggregates)
             .finish()
     }
 }
@@ -200,6 +217,8 @@ struct Inner {
     answer_cells: u64,
     /// [`DbConfig::answer_bytes`] and the answer memory.
     answers: Arc<AnswerBudget>,
+    /// [`DbConfig::aggregates`]: `None` admits every aggregate read.
+    aggregates: Option<Aggregates>,
 }
 
 /// One shared reader and the single reopen in flight for it.
@@ -796,6 +815,7 @@ impl Db {
                 write,
                 answer_cells: config.answer_cells,
                 answers,
+                aggregates: config.aggregate_share().map(Aggregates::new).transpose()?,
             }),
         })
     }
@@ -812,9 +832,11 @@ impl Db {
     /// Groups and measures for the aggregate's tenant in one statement.
     ///
     /// # Errors
-    /// As [`Db::select`].
+    /// As [`Db::select`]; `ZN-S337` when the aggregate share gives no slot within its wait, with
+    /// nothing sent.
     pub async fn aggregate(&self, q: &Aggregate) -> Result<Vec<Row>, DbError> {
         let st = render::scoped_aggregate(q)?;
+        let _slot = self.admit(q.tenant, q.whole()).await?;
         self.rows(&st, Shape::Range(q.tenant)).await
     }
 
@@ -1038,6 +1060,7 @@ impl Db {
         pick: &mut Pick<'_>,
     ) -> Result<ReadRows, DbError> {
         let shape = is_point(&q.root);
+        let _slot = self.admit(q.root.tenant, q.whole()).await?;
         let answers = &self.inner.answers;
         let held = answers.memory.first(q.root.tenant).await?;
         let decoder = read::Decoder::new(q, answers.bytes, fit);
@@ -1061,6 +1084,7 @@ impl Db {
     pub async fn groups(&self, q: &Aggregate) -> Result<Groups, DbError> {
         let st = render::scoped_aggregate(q)?;
         let shape = Shape::Range(q.tenant);
+        let _slot = self.admit(q.tenant, q.whole()).await?;
         let answers = &self.inner.answers;
         let held = answers.memory.first(q.tenant).await?;
         let mut sink = Sink::new(
@@ -1627,6 +1651,35 @@ impl Db {
             .await?;
         let (listed, memory) = sink.finish();
         Ok(listed.listing(cut, memory))
+    }
+}
+
+// ── The aggregate share (docs/decisions.md 8 "Aggregate share", #606) ──
+
+impl Db {
+    /// A slot of the aggregate share for a `whole` statement of `tenant` (one that reads every row
+    /// its filter matches, [`crate::query::Whole`]), taken before answer memory and
+    /// the scanner and held until the read ends or is dropped; `None` for a page, and on a pool
+    /// without a share.
+    ///
+    /// # Errors
+    /// `ZN-S337` when no slot came within the share's wait; nothing was sent.
+    pub(crate) async fn admit(
+        &self,
+        tenant: TenantId,
+        whole: bool,
+    ) -> Result<Option<AggregateSlot>, DbError> {
+        match (&self.inner.aggregates, whole) {
+            (Some(share), true) => share.admit(tenant).await.map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The aggregate share: slots in use, waiters, tenants and refusals (rule 20); `None` on a pool
+    /// without one.
+    #[must_use]
+    pub fn aggregates(&self) -> Option<AggregateStats> {
+        self.inner.aggregates.as_ref().map(Aggregates::stats)
     }
 }
 

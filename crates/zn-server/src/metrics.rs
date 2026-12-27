@@ -72,6 +72,10 @@
 //!   (`zn_audit_writes_total{kind}`, every kind of `zn_sql::audit::KINDS` always present;
 //!   docs/decisions.md 7.7 "Metrics"). Counted in zn-sql's wave once a record's `COMMIT` succeeded,
 //!   so no writer can forget it and a rolled-back record never counts.
+//! - [`AggregateSlots`]: `Db::aggregates` of the request pool, its aggregate share (`Fair::new`:
+//!   `crates/zn-sql/src/db/aggregate.rs` -> pool `aggregates_requests`, one slot per group or exact
+//!   count; docs/decisions.md 8 "Aggregate share"). The refusals per route are
+//!   `zn_aggregate_reads_total` of [`crate::observe`].
 //!
 //! `tools/check_repo.py` fails when a `pub fn <name>(&self) -> <...>Stats` outside tests is not
 //! read here (its type named, its `Stats` type and `.<name>(` in code, not in comments), or a file
@@ -101,7 +105,7 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, RE
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use zn_obs::{Collect, Family, Source};
-use zn_sql::db::AnswerStats;
+use zn_sql::db::{AggregateStats, AnswerStats};
 use zn_sql::{AuditWriteStats, Db, LaneStat, LaneStats, WaveStats};
 
 use crate::config::ConfigError;
@@ -1195,6 +1199,9 @@ pub fn sources(state: &AppState, worker: Option<&zn_jobs::Worker>) -> Vec<Box<dy
     let mut dbs = vec![state.db().clone()];
     dbs.extend(worker.map(|w| w.db().clone()));
     out.push(Box::new(AuditWrites { dbs }));
+    out.push(Box::new(AggregateSlots {
+        db: state.db().clone(),
+    }));
     out
 }
 
@@ -1669,6 +1676,23 @@ const WALK_REFUSALS: Family = Family {
     name: "zn_db_walk_refusals_total",
     help: "Deletes refused because their walk never settled (ZN-S333, answered ZN-H454).",
 };
+
+// ── the aggregate share (#606) ──
+
+/// The request pool's aggregate share (`Db::aggregates`): one slot per group or exact count, a
+/// tenant at most its share. Nothing on a pool without one.
+pub struct AggregateSlots {
+    pub db: Db,
+}
+
+impl Source for AggregateSlots {
+    fn collect(&self, out: &mut Collect<'_>) {
+        let share: Option<AggregateStats> = self.db.aggregates();
+        if let Some(s) = share {
+            fair_samples(out, "aggregates_requests", &s);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

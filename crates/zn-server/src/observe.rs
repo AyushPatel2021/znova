@@ -109,6 +109,9 @@ pub const CLASSES: &[&str] = &["1xx", "2xx", "3xx", "4xx", "5xx", "cut"];
 
 const CUT: usize = 5;
 
+/// How the aggregate share answered a request's aggregate reads (`zn_aggregate_reads_total`).
+pub const OUTCOMES: &[&str] = &["admitted", "refused_tenant", "refused_total"];
+
 /// The error register, compiled in: the code label's values are read from it once.
 const REGISTER: &str = include_str!("../../../docs/error-codes.md");
 
@@ -154,6 +157,10 @@ const ROUTE: Label = Label {
 const CLASS: Label = Label {
     name: "class",
     values: CLASSES,
+};
+const OUTCOME: Label = Label {
+    name: "outcome",
+    values: OUTCOMES,
 };
 
 /// Bounds of the request and database time histograms, in seconds.
@@ -206,6 +213,19 @@ const SANDBOX_WAIT: Family = Family {
     help: "Time one HTTP request's module logic calls waited in the engine threads' queues, by \
            route template (requests that called logic).",
 };
+const AGGREGATE_READS: Family = Family {
+    name: "zn_aggregate_reads_total",
+    help: "Aggregate reads (groups, exact counts) at the aggregate share, by route template and \
+           outcome (admitted, refused_tenant: the tenant held its share, refused_total: every slot \
+           was in use; both answered 503 ZN-H731).",
+};
+const AGGREGATE_WAIT: Family = Family {
+    name: "zn_aggregate_wait_seconds",
+    help: "Time one HTTP request's aggregate reads waited for a slot of the aggregate share \
+           (requests that read an aggregate; per route on the request line, aggregate_wait_ms).",
+};
+/// Bounds of the aggregate wait histogram, in seconds (the wait is at most 5 s).
+const AGGREGATE_WAIT_SECONDS: &[f64] = &[0.0001, 0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
 
 /// The HTTP families; one missing when its registration was refused (logged once, `ZN-V902`).
 struct Http {
@@ -219,6 +239,8 @@ struct Http {
     in_flight: Option<Gauge>,
     sandbox: Option<Histogram>,
     sandbox_wait: Option<Histogram>,
+    aggregate_reads: Option<Counter>,
+    aggregate_wait: Option<Histogram>,
 }
 
 /// Keeps a registered family, or logs why it was refused and goes on without it.
@@ -251,6 +273,15 @@ fn http() -> &'static Http {
                 SANDBOX_WAIT,
                 route(),
                 SANDBOX_SECONDS,
+                Unit::Seconds,
+            )),
+            aggregate_reads: kept(registry.counter(AGGREGATE_READS, &[ROUTE, OUTCOME])),
+            // One histogram for the process: per route it would take 19 x 13 series of the
+            // registry's budget for a handful of routes; the request line has it per route.
+            aggregate_wait: kept(registry.histogram(
+                AGGREGATE_WAIT,
+                &[],
+                AGGREGATE_WAIT_SECONDS,
                 Unit::Seconds,
             )),
             registry,
@@ -384,6 +415,11 @@ fn record(
             h.observe_duration(&[route], logic.waited);
         }
     }
+    // Only a request that read an aggregate: one branch for every other.
+    let aggregates = done.aggregates;
+    if aggregates.any() {
+        aggregate_samples(h, route, aggregates);
+    }
     if let (Some(e), Some(st)) = (&h.errors, status)
         && st.as_u16() >= 400
     {
@@ -406,6 +442,7 @@ fn record(
             stats: s,
             sandbox: logic,
             slow,
+            aggregates,
         });
     }
 }
@@ -562,6 +599,25 @@ pub async fn principal(req: Request, next: Next) -> Response {
     next.run(req).await
 }
 
+// ── the aggregate share | docs/decisions.md 8 "Aggregate share" (#606) ──
+
+/// The aggregate families of a request that read one: its reads by outcome and its wait.
+fn aggregate_samples(h: &Http, route: usize, a: zn_obs::Aggregates) {
+    if let Some(c) = &h.aggregate_reads {
+        for (outcome, n) in [a.admitted, a.refused_tenant, a.refused_total]
+            .into_iter()
+            .enumerate()
+        {
+            if n > 0 {
+                c.add(&[route, outcome], u64::from(n));
+            }
+        }
+    }
+    if let Some(w) = &h.aggregate_wait {
+        w.observe_duration(&[], a.waited);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,7 +719,9 @@ mod tests {
         assert!(h.requests.is_some() && h.duration.is_some() && h.statements.is_some());
         assert!(h.round_trips.is_some() && h.db.is_some() && h.errors.is_some());
         assert!(h.in_flight.is_some());
-        assert!(registry().series() < zn_obs::MAX_SERIES / 2);
+        assert!(h.aggregate_reads.is_some() && h.aggregate_wait.is_some());
+        let series = registry().series();
+        assert!(series < zn_obs::MAX_SERIES / 2, "{series} series");
     }
 
     #[tokio::test]
