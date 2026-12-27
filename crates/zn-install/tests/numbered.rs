@@ -1056,3 +1056,40 @@ async fn a_run_asked_to_contract_reuses_the_reads_of_the_tenants_held_outside_it
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_release_with_the_target_unchanged_lets_the_next_plain_run_contract_it() -> Result {
+    let (t, executor) = database().await?;
+    tenants(&t, 2).await?;
+    let path = common::ModulePath::new()?;
+    let v1 = shop_numbered(&path, Shop::V1)?;
+    assert_eq!(run(&executor, &v1).await?.release, Some(1));
+    installed_before(&t).await?;
+    // The same target again: release 2 builds only the index (`changes_alone`), keeps the sync key
+    // and so skips both tenants, which keep the rows they had from release 1.
+    let same = run(&executor, &v1).await?;
+    assert_eq!(same.release, Some(2));
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner
+        .script(
+            "DO $zn$ BEGIN IF (SELECT count(*) FROM zn_tenant_sync AS s, zn_schema_release AS r \
+             WHERE r.id = 2 AND s.tenant_id IN (1, 2) AND s.synced_at < r.created_at \
+             AND s.sync_sha256 = r.sync_sha256) <> 2 THEN \
+             RAISE EXCEPTION 'both tenants hold release 2''s key in a row older than it'; \
+             END IF; END $zn$",
+        )
+        .await?;
+    // A new target, one plain run: release 2's contract runs first (no tenant is behind it, as
+    // each holds its key), then release 3 is recorded (#849).
+    let v2 = shop_numbered(&path, Shop::V2)?;
+    let next = run(&executor, &v2).await?;
+    assert_eq!((next.contracted, next.release), (Some(2), Some(3)));
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    let newest = m.latest_releases(2).await?;
+    let phases: Vec<(i64, ReleasePhase)> = newest.iter().map(|r| (r.id, r.phase)).collect();
+    assert_eq!(
+        phases,
+        [(3, ReleasePhase::Expanded), (2, ReleasePhase::Contracted)]
+    );
+    Ok(())
+}

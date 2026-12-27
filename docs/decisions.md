@@ -10504,7 +10504,7 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   - *Not built here:* the comparison of a job's edges with `pg_constraint` (its start and the worker's adoption)
     needs a new condition of the query model and comes with them in part 3b.
   - *A contract waits for every tenant of its release* (2026-12-27, review 2026-12-27c, #849; every tenant of the
-    database by the lead's decision of 2026-12-28, the release's key added in the same PR). The job checks above see only live jobs: a tenant a run left
+    database and the release's key, both by the lead's decision of 2026-12-28). The job checks above see only live jobs: a tenant a run left
     unmoved (`ZN-M096`: a job checking or deleting its records, or a reference its logic sets meeting a record
     being deleted) whose job has ended since showed nothing, so the next deploy's new target contracted the
     pending release past a tenant that never ran its data steps, and so did `--contract` on the installed target.
@@ -10531,15 +10531,20 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
       starts after the release committed: `synced_at >= created_at` holds even within one clock tick.
     - *Why the key too:* a release recorded with the target unchanged (`changes_alone`: path indexes or file
       handles after a framework upgrade, the numbered fields' index build) keeps the same key, so its run skips
-      every tenant as already up to date (section 5 "Tenants already up to date") and writes no row; by time alone
+      every tenant as already up to date (section 5 "Tenants already up to date") and writes no row: every
+      tenant keeps the `synced_at` of the release before, older than the new release's row. By time alone
       every tenant would read as behind it for ever, and the next new target would be refused for all of them,
       with no run that could move them (the installed release skips them again). A row that holds the release's
       own key means the tenant ran every data step that release's target needs, whenever it did. The key is
       recorded on the release row in the statement that inserts it (`Migrator::insert_release_marked`, from
       `apply::Gate::sync_key`), so no statement is added. Migration `install-0009-release-sync` (risk R0): a
       nullable `text` column with no default on a control table, metadata only, nothing backfilled; a release
-      recorded before it reads null and is judged by time alone (four `tests/numbered.rs` cases are the
-      regression: each was refused for all tenants without the key).
+      recorded before it reads null and is judged by time alone. Three `tests/numbered.rs` cases showed the false
+      positive (each refused for all tenants by time alone) and are the regression, with
+      `a_release_with_the_target_unchanged_lets_the_next_plain_run_contract_it`: a release with the target
+      unchanged, then a new target that contracts it in one plain run. The data half's writes do not change (the
+      key rides on the release row the schema half writes), so `SYNC_VERSION` stays; the RO2 gate needs no
+      `VALUE_CHANGES` or `UNSEEDED` entry (a new column on a seeded table, null on rows recorded before it).
     - *Holds:* a tenant under any hold (released or not) is never listed: it never has a row, and whether it holds
       back a contract is the holds' rule (section 5 "A hold holds back the contract": an unreleased hold refuses
       with `ContractHeld` before this, also outside the run, #672; a released one or one for repeated numbers does
@@ -10575,7 +10580,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   `sql-0018-money` (MO2, #430) are held too, since both designs picked 0017, and `sql-0019-role-rights` for the
   framework right grants (#822). A pull request that needs a zn-sql id before those land takes the next free one
   after the highest reserved here, and a reservation is removed in the change that builds it. Grep `sql-00` in
-  `crates/` and this file before choosing one.
+  `crates/` and this file before choosing one. The same goes for zn-install ids (`install-00`):
+  `install-0009-release-sync` is taken by #849 (section 5 "A contract waits for every tenant of its release"), so
+  the next free one is `install-0010`.
 
 ## 6. AI
 
