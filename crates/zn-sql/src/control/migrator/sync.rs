@@ -40,6 +40,15 @@ const MARK: &str = "INSERT INTO \"zn_tenant_sync\" (\"tenant_id\", \"sync_sha256
      SELECT DISTINCT jsonb_array_elements_text($1::jsonb)::int8, $2::text \
      ON CONFLICT (\"tenant_id\") \
      DO UPDATE SET \"sync_sha256\" = EXCLUDED.\"sync_sha256\", \"synced_at\" = now()";
+/// The tenants among `$2` (a JSON array of ids) with no row recorded at or after release `$1` was
+/// (`zn_schema_release.created_at`): none of their data halves finished since, so they are behind
+/// it (docs/decisions.md 5 "A contract waits for every tenant of its release"). A release that is
+/// not there leaves every one behind.
+const BEHIND_AMONG: &str = "SELECT \"t\".\"id\" FROM \
+     (SELECT DISTINCT jsonb_array_elements_text($2::jsonb)::int8 AS \"id\") AS \"t\" \
+     WHERE NOT EXISTS (SELECT 1 FROM \"zn_tenant_sync\" AS \"s\" \
+     JOIN \"zn_schema_release\" AS \"r\" ON \"r\".\"id\" = $1::int8 \
+     WHERE \"s\".\"tenant_id\" = \"t\".\"id\" AND \"s\".\"synced_at\" >= \"r\".\"created_at\")";
 
 /// The op creating `zn_tenant_sync`, owner only. The install executor's framework migration list
 /// holds it.
@@ -132,6 +141,41 @@ impl Migrator {
             execute(&self.client, &stmt(MARK, params)).await?;
         }
         Ok(())
+    }
+
+    // ── a contract waits for every tenant of its release | #849 ──
+
+    /// The tenants of `tenants` whose data half last finished before release `release` was recorded,
+    /// or never (no row), in the order of `tenants`: they have not run that release's data steps,
+    /// since a run records each tenant it moved in full only after its data half, under the
+    /// release it serves. One statement per [`SYNC_PAGE`] tenants, none for no tenant.
+    ///
+    /// # Errors
+    /// `ZN-S321`; `ZN-S322` for a row of another shape.
+    pub async fn behind_among(
+        &self,
+        release: i64,
+        tenants: &[TenantId],
+    ) -> Result<Vec<TenantId>, DbError> {
+        let mut found = std::collections::HashSet::new();
+        for page in tenants.chunks(SYNC_PAGE) {
+            let params = vec![Value::Int(release), ids(page)];
+            for row in run(&self.client, &stmt(BEHIND_AMONG, params)).await? {
+                match row.as_slice() {
+                    [Some(Value::Int(id))] => found.insert(*id),
+                    _ => {
+                        return Err(DbError::Decode(
+                            "a tenant behind a release has another shape".to_owned(),
+                        ));
+                    }
+                };
+            }
+        }
+        Ok(tenants
+            .iter()
+            .copied()
+            .filter(|t| found.contains(&t.0))
+            .collect())
     }
 }
 

@@ -528,6 +528,12 @@ impl Executor {
         };
         let mut poll = zn_sql::control::migrator::Poll::default();
         let began = tokio::time::Instant::now();
+        // Each waiting tenant's place in the run (the first pass keeps the run's order).
+        let order: HashMap<TenantId, usize> = waiting
+            .iter()
+            .enumerate()
+            .map(|(i, (t, _))| (*t, i))
+            .collect();
         while !waiting.is_empty() {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -546,6 +552,8 @@ impl Executor {
                     Visit::Frozen(checked) => still.push((tenant, Some(checked))),
                 }
             }
+            // In the run's order again, so `ZN-M096` names the tenants as the walk met them.
+            still.sort_by_key(|(t, _)| order.get(t).copied());
             waiting = still;
         }
         moved.cascade.wait(began.elapsed());

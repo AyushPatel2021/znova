@@ -327,3 +327,44 @@ async fn a_run_that_moves_n_tenants_costs_one_forget_one_record_and_a_fixed_walk
     );
     Ok(())
 }
+
+// ── a contract waits for every tenant of its release | #849 ──
+
+#[tokio::test]
+async fn the_tenants_behind_a_release_are_read_10000_per_statement() -> Result {
+    // Behind: no finished target, or one recorded before the release was; paged, never refused.
+    let (t, executor) = database().await?;
+    let path = common::ModulePath::new()?;
+    let v1 = path.shop(Shop::V1)?;
+    let ran = executor.run(&v1, &[T1], &Options::default()).await?;
+    let release = ran.release.ok_or("no release")?;
+    let m = Migrator::connect(t.owner_url(), 2000).await?;
+    assert_eq!(m.behind_among(release, &[T2, T1]).await?, [T2]);
+    // A release recorded after every finished target leaves every tenant behind, as does one that
+    // is not there.
+    assert_eq!(m.behind_among(release + 1_000, &[T1]).await?, [T1]);
+    let page = zn_sql::control::SYNC_PAGE;
+    let ids = |n: usize| -> Vec<TenantId> {
+        (1..=n)
+            .map(|i| TenantId(i64::try_from(i).unwrap_or(i64::MAX)))
+            .collect()
+    };
+    for (n, statements) in [(page, 1), (page + 1, 2)] {
+        let tenants = ids(n);
+        let (behind, sent) = zn_testkit::measure(m.behind_among(release, &tenants)).await;
+        let expected: Vec<TenantId> = tenants.iter().copied().filter(|t| *t != T1).collect();
+        assert_eq!(behind?, expected, "all but T1, in order");
+        assert_eq!(sent.statements, statements, "read {n}");
+        m.mark_synced(&tenants, "k").await?;
+        assert_eq!(m.behind_among(release, &tenants).await?, []);
+        m.forget_synced(&tenants).await?;
+        m.mark_synced(&[T1], "k").await?;
+    }
+    let (none, sent) = zn_testkit::measure(m.behind_among(release, &[])).await;
+    assert_eq!(
+        (none?, sent.statements),
+        (vec![], 0),
+        "no tenant, no statement"
+    );
+    Ok(())
+}

@@ -10305,7 +10305,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     last is enough (2026-12-27, cascade part 3b step 1b, review of #842): the planner orders a plan's steps by
     stage (a stable sort, `zn_schema::planner`), every `AddForeignKey` is made in `Stage::ForeignKey` as a
     `NOT VALID` catalog change, and its validation and every index come in later stages, so the span the key
-    is held over holds only short catalog steps (a key between two triggers that changes nothing at most), never
+    is held over holds only short catalog steps (other `NOT VALID` key additions, such as a key into a table the plan
+    creates, and short catalog changes), never
     an index or table build; `zn-schema`'s planner tests fail a plan whose expand `AddForeignKey` steps are not one
     block. Taking the key per run of adjacent triggers was built and dropped: it cost three statements and a wait
     point per run for no shorter hold. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
@@ -10463,6 +10464,38 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     `tests/across.rs`: the pager over 1,001 tables in slices.
   - *Not built here:* the comparison of a job's edges with `pg_constraint` (its start and the worker's adoption)
     needs a new condition of the query model and comes with them in part 3b.
+  - *A contract waits for every tenant of its release* (2026-12-27, review 2026-12-27c, #849). The job checks above
+    see only live jobs: a tenant a run left unmoved (`ZN-M096`: a job checking or deleting its records, or a
+    reference its logic sets meeting a record being deleted) whose job has ended since showed nothing, so the next
+    deploy's new target contracted the pending release past a tenant that never ran its data steps, and so did
+    `--contract` on the installed target. A contract can add a `NOT NULL` or a `CHECK`, or drop a column whose
+    backfill that tenant never got, and soft drops do not make the other contracts safe. So on every path that runs
+    the pending release's contract (asked for, run first by a new target with or without `--contract`), before the
+    replan and the contract lock, the run reads which of its tenants under no hold have not finished that
+    release's data steps and refuses with `ZN-M091` (`InstallError::ContractBehind`) naming the release and them,
+    nothing changed, the release still `Expanded` and serving. A tenant is behind when its `zn_tenant_sync` row is
+    missing or was written before the release's `zn_schema_release` row (`synced_at < created_at`): a run writes a
+    tenant's row only after its data half finished in full, under the release it serves, and forgets it before
+    touching the tenant, so a tenant passed over, stopped part way or never reached has none, and one moved on a
+    later visit of the same run has a fresh one. One statement per 10,000 tenants of the run
+    (`Migrator::behind_among`; none for a run with no tenant left to move), on the owner connection; nothing more
+    on a run that does not run that contract (rule 17). Held tenants are left out
+    (`hold::ContractHolds::unheld`): they never have a row, and whether they hold back a contract is the holds'
+    rule (section 5 "A hold holds back the contract": an unreleased hold refuses with `ContractHeld` before this,
+    a released one or one for repeated numbers does not). The way out is the installed release run again once the
+    jobs end (on the installed target, without `--contract`), which moves those tenants, then the new target or
+    the contract. Not chosen: a release id per `zn_tenant_sync` row (a framework migration, and rows written
+    before it would carry none, so the first contract after it could not tell); the two timestamps come from the
+    same database's `now()` in transactions that follow each other (the release row is written before its run
+    moves any tenant), so the comparison needs no clock but the server's. The run's own release, contracted with
+    `--contract` in the schema half before its walk, is not checked this way (no tenant has run it yet); the
+    listing of live jobs before the schema half keeps guarding it. A run for some tenants (`zn tenant create`,
+    `zn migrate` for a few) checks its own tenants only. Tests (`tests/cascade_hold.rs`): a tenant left behind by a
+    job that has since ended refuses a new target with and without `--contract` and `--contract` on the installed
+    target, naming only it (a tenant under a released hold, its row forgotten, is not named), nothing changed and
+    the lock free, and once the installed release ran again the new target contracts and installs; a tenant moved
+    on a later visit of the run lets the next target contract; `tests/skip.rs` pages 10,001 tenants in 2
+    statements and none for no tenant.
 - **Reserved zn-sql migration ids** (2026-12-27, lead under autopilot, #753): the cascade part 3b plan holds
   `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) and

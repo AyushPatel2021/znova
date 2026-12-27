@@ -640,6 +640,9 @@ pub(crate) struct ContractHolds<'a> {
     /// Whether a tenant outside the run was found to hold back a contract by a read that stopped
     /// there ([`ContractHolds::any`]); `None` before such a read.
     any_outside: Option<bool>,
+    /// The run's tenants under a hold of any code, released or not, by id: the holds decide for
+    /// them whether they hold back a contract, never their finished targets ([`Self::unheld`]).
+    run_held: std::collections::HashSet<i64>,
 }
 
 impl<'a> ContractHolds<'a> {
@@ -654,6 +657,7 @@ impl<'a> ContractHolds<'a> {
         outside: Option<Vec<i64>>,
     ) -> Self {
         let read = outside.is_some();
+        let run_held = found.iter().map(|(h, _)| h.tenant.0).collect();
         let mut held: Vec<i64> = found
             .iter()
             .filter(|(h, released)| !released && h.code != NUMBERS)
@@ -666,6 +670,7 @@ impl<'a> ContractHolds<'a> {
             held,
             outside: read,
             any_outside: None,
+            run_held,
         }
     }
 
@@ -749,6 +754,20 @@ impl<'a> ContractHolds<'a> {
     /// The run's tenants (the contract lock's check reads their delete jobs again).
     pub(crate) fn run(&self) -> &'a [TenantId] {
         self.run
+    }
+
+    // ── a contract waits for every tenant of its release | #849 ──
+
+    /// The run's tenants under no hold, in run order: the ones whose finished targets say whether
+    /// they ran the data steps of the release a contract closes ([`crate::apply`]'s check). A held
+    /// tenant has no finished target, and whether it holds back a contract is the holds' rule
+    /// (released, or held for repeated numbers, it does not), so it is left out.
+    pub(crate) fn unheld(&self) -> Vec<TenantId> {
+        self.run
+            .iter()
+            .copied()
+            .filter(|t| !self.run_held.contains(&t.0))
+            .collect()
     }
 }
 

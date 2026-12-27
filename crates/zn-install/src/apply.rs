@@ -374,6 +374,8 @@ pub(crate) async fn schema(
         && (changed || gate.contract)
         && !blocked
     {
+        // Never past a tenant of the run that has not finished its data steps (#849).
+        refuse_behind(m, holds, release.id, changed).await?;
         let numbered = (r.numbered.before, r.numbered.settled);
         let previous = plan_recorded((&r.before, &state), numbered, app_role)?;
         if plan_sha256(&previous) != release.plan_sha256 {
@@ -1417,6 +1419,39 @@ async fn close_own(
             Err(e)
         }
     }
+}
+
+// ── a contract waits for every tenant of its release | #849 ──
+
+/// Refuses the contract of the pending `release` (asked for, or run first by a new target,
+/// `new_target`) while a tenant of the run under no hold ([`crate::hold::ContractHolds::unheld`])
+/// has not finished its data steps: its finished target recorded before the release, or none
+/// (`ZN-M091`; docs/decisions.md 5 "A contract waits for every tenant of its release"). One
+/// statement per 10,000 such tenants, none for a run without one; before the contract lock, so
+/// nothing changed.
+///
+/// # Errors
+/// `ZN-M091`; `ZN-M080`.
+async fn refuse_behind(
+    m: &Migrator,
+    holds: &crate::hold::ContractHolds<'_>,
+    release: i64,
+    new_target: bool,
+) -> Result<(), InstallError> {
+    let behind = m
+        .behind_among(release, &holds.unheld())
+        .await
+        .map_err(InstallError::db(
+            "reading the tenants behind the pending release",
+        ))?;
+    if behind.is_empty() {
+        return Ok(());
+    }
+    Err(InstallError::ContractBehind {
+        release,
+        tenants: behind.iter().map(|t| t.0).collect(),
+        new_target,
+    })
 }
 
 #[cfg(test)]

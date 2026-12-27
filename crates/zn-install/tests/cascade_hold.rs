@@ -23,7 +23,10 @@
 //!    under the contract lock too: a tenant with a job checking its records refuses the whole run
 //!    with `ZN-M091` naming the release and the tenant once `ZN_INSTALL_CASCADE_WAIT_MS` ran out,
 //!    with the time waited, nothing changed, the release still expanded and newest; a job that
-//!    ends within the wait lets the same run contract it and install the new target (#793).
+//!    ends within the wait lets the same run contract it and install the new target (#793);
+//! 7. a tenant the walk left unmoved refuses the pending release's contract on every path once its
+//!    job ended, until a run of the installed release moves it; a tenant moved on a later visit does
+//!    not (#849).
 mod common;
 
 use std::time::Duration;
@@ -638,4 +641,115 @@ async fn expanded_newest(probe: &Migrator, id: i64) -> Result<bool> {
     let latest = probe.latest_releases(3).await?;
     let newest = latest.first().ok_or("no release")?;
     Ok(newest.id == id && newest.phase == zn_sql::control::ReleasePhase::Expanded)
+}
+
+// ── a contract waits for every tenant of its release | #849 ──
+
+/// The newest release's id.
+async fn newest(probe: &Migrator) -> Result<i64> {
+    let latest = probe.latest_releases(1).await?;
+    Ok(latest.first().ok_or("no release")?.id)
+}
+
+/// `tenant`'s hold released, as an operator's release marks it.
+async fn released(f: &Fixture, tenant: TenantId) -> Result {
+    f.owner
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{t}', false); \
+             UPDATE zn_tenant_hold SET released_at = now() WHERE tenant_id = {t}",
+            t = tenant.0
+        ))
+        .await?;
+    Ok(())
+}
+
+/// A tenant the notes release's run left unmoved (`ZN-M096`) refuses the notes release's
+/// contract once its job ended, when nothing live is left to find: a new target, with or without
+/// `--contract`, and `--contract` on the installed target are refused with `ZN-M091` naming it
+/// and the release, nothing changed, the release still expanded and newest, the contract lock
+/// free; a tenant under a released hold is not named (the holds decide for it). The installed
+/// release run again moves it, and the new target then contracts the release and installs.
+#[tokio::test]
+async fn a_tenant_left_behind_refuses_the_pending_contract_on_every_path_until_it_moves() -> Result
+{
+    let f = fixture().await?;
+    let job = f.job(T1, &f.other, "deleting").await?;
+    let result = f.upgrade(&waiting(0)?).await;
+    assert!(refused(&result, &[1], &[], false), "{result:?}");
+    let pending = newest(&f.probe).await?;
+    assert!(expanded_newest(&f.probe, pending).await?);
+    f.set_state(T1, job, "done").await?;
+    // Tenant 2 moved, then its hold released and its finished target forgotten: the holds decide
+    // for it, so it is never named.
+    f.hold(T2).await?;
+    released(&f, T2).await?;
+    f.probe.forget_synced(&[T2]).await?;
+    let modules = later(&f.path, "1.2.0")?;
+    let contract = |ms| -> Result<Options> {
+        Ok(Options {
+            contract: true,
+            ..waiting(ms)?
+        })
+    };
+    let behind = |result: &std::result::Result<Outcome, InstallError>, first: bool| {
+        matches!(result, Err(InstallError::ContractBehind { release, tenants, new_target })
+            if *release == pending && tenants == &[1] && *new_target == first)
+    };
+    for options in [waiting(0)?, contract(0)?] {
+        let result = f.executor.run(&modules, &BOTH, &options).await;
+        assert!(behind(&result, true), "{result:?}");
+        let text = result.err().map_or_default(|e| e.to_string());
+        assert!(
+            text.starts_with(&format!(
+                "ZN-M091: a new target first runs the contract of release {pending}, which \
+                 cannot run while tenant(s) 1 have not finished its data steps"
+            )),
+            "{text}"
+        );
+    }
+    let result = f.upgrade(&contract(0)?).await;
+    assert!(behind(&result, false), "{result:?}");
+    // Nothing changed: the notes release installed, expanded and newest, the lock free.
+    let (state, _) = f.executor.installed().await?;
+    assert!(state.target.iter().any(|m| m.module.version == "1.1.0"));
+    assert!(expanded_newest(&f.probe, pending).await?);
+    assert!(f.probe.try_contract_lock().await?, "free after the refusal");
+    assert!(f.probe.unlock_contract().await?);
+    // The installed release run again moves tenant 1 (and tenant 2, released); the new target then
+    // contracts the notes release and installs.
+    let again = f.upgrade(&waiting(0)?).await?;
+    let moved: Vec<TenantId> = again.tenants.iter().map(|r| r.tenant).collect();
+    assert_eq!(moved, BOTH, "{again:?}");
+    assert_eq!(again.contracted, None, "{again:?}");
+    let outcome = f.executor.run(&modules, &BOTH, &waiting(0)?).await?;
+    assert_eq!(outcome.contracted, Some(pending), "{outcome:?}");
+    let (state, _) = f.executor.installed().await?;
+    assert!(state.target.iter().any(|m| m.module.version == "1.2.0"));
+    Ok(())
+}
+
+/// A tenant passed over on the walk's first pass and moved on a later visit of the same run is
+/// recorded like the others: the next target contracts the release.
+#[tokio::test]
+async fn a_tenant_moved_on_a_later_visit_lets_the_pending_contract_through() -> Result {
+    let f = fixture().await?;
+    let job = f.job(T1, &f.other, "deleting").await?;
+    let finish = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.set_state(T1, job, "done").await
+    };
+    let options = waiting(60_000)?;
+    let (notes, finished) = tokio::join!(f.upgrade(&options), finish);
+    finished?;
+    let notes = notes?;
+    let mut moved: Vec<TenantId> = notes.tenants.iter().map(|r| r.tenant).collect();
+    moved.sort_by_key(|t| t.0);
+    assert_eq!(moved, BOTH, "{notes:?}");
+    let pending = notes.release.ok_or("no release")?;
+    let outcome = f
+        .executor
+        .run(&later(&f.path, "1.2.0")?, &BOTH, &waiting(0)?)
+        .await?;
+    assert_eq!(outcome.contracted, Some(pending), "{outcome:?}");
+    Ok(())
 }
