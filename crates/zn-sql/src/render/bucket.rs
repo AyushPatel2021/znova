@@ -11,7 +11,7 @@ use crate::query::{LocalTime, Value};
 /// Writes `timezone($zone::text, $local::timestamp)`.
 pub(crate) fn local_time(w: &mut Writer, at: &LocalTime) {
     w.push("timezone(");
-    w.typed(Value::Text(at.zone.clone()), "text");
+    w.typed(Value::Text(at.zone.to_string()), "text");
     w.push(", ");
     w.typed(Value::Text(at.local.clone()), "timestamp");
     w.push(")");

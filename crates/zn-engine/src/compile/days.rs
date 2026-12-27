@@ -3,6 +3,8 @@
 //! offset", #810). The instants are resolved by Postgres's zone data ([`Cond::Local`]), never by an
 //! offset in Rust: a CET user in December filtering 1 July gets 30 June 22:00Z up to 1 July 22:00Z.
 
+use std::sync::Arc;
+
 use zn_sql::query::{CmpOp, Col, Cond, LocalTime, Value};
 
 use super::date::{self, parse_date};
@@ -30,6 +32,8 @@ impl Compiler<'_> {
             v => vec![v],
         };
         let mut values = Vec::with_capacity(items.len());
+        // The zone once per condition, shared by every bound of it.
+        let mut zone: Option<Arc<str>> = None;
         for (k, item) in items.iter().enumerate() {
             let day = match item {
                 FilterValue::String(s) if is_timestamp(s) => {
@@ -54,7 +58,8 @@ impl Compiler<'_> {
                 );
                 return Some(Cond::False);
             };
-            values.push(Item::Day(self.midnight(day), self.midnight(next)));
+            let zone = zone.get_or_insert_with(|| Arc::from(self.ctx.zone()));
+            values.push(Item::Day(midnight(day, zone), midnight(next, zone)));
         }
         if !values.iter().any(|v| matches!(v, Item::Day(..))) {
             return None;
@@ -90,12 +95,12 @@ impl Compiler<'_> {
             (op, Item::At(value)) => cmp(super::value::cmp(op), value),
         })
     }
+}
 
-    /// `day`'s local midnight in the caller's zone, for Postgres to resolve.
-    fn midnight(&self, day: date::Date) -> LocalTime {
-        LocalTime {
-            local: day.to_string(),
-            zone: self.ctx.zone().to_owned(),
-        }
+/// `day`'s local midnight in `zone`, for Postgres to resolve.
+fn midnight(day: date::Date, zone: &Arc<str>) -> LocalTime {
+    LocalTime {
+        local: day.to_string(),
+        zone: Arc::clone(zone),
     }
 }

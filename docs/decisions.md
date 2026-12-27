@@ -11102,10 +11102,18 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     Santiago 2024-09-08) is taken at the offset before the change (04:00Z, a 23-hour day), and one that
     repeats (Havana 2024-11-03) is the later occurrence (05:00Z, so 2 November has 25 hours and holds
     04:30Z).
+    What users see at such a repeat: an instant in the first pass of a repeated 00:00 to 01:00 falls on
+    the day before, so a record at "3 Nov 00:30" (first pass) sits outside a "3 Nov" filter and inside
+    "2 Nov". Accepted on purpose: any other choice needs a per-row zone conversion of the column, which
+    is no index condition (the filter must stay sargable), and VK2's day buckets make the same choice,
+    so a filter and its bucket agree. Zones where it shows: Havana each November, and Atlantic/Azores,
+    which repeats 00:00 to 01:00 each October and skips midnight each March. Do not "fix" it without
+    this context.
   - *The zone*: `Ctx` holds the caller's zone (`Ctx::zone`, `Ctx::for_user`'s last argument) instead of
     an offset: zn-server passes the principal's `tz` only when the zone table knows it (else `UTC`, as
     for `today`), and a run as a role is `UTC`. `UTC` is borrowed, so the contexts a registry load
-    builds allocate nothing more (the `views_merge` bench counts heap blocks). The offset stays only for `today`, which zn-server
+    builds allocate nothing more (the `views_merge` bench counts heap blocks), and `LocalTime.zone` is
+    an `Arc<str>` made once per condition, shared by all its bounds. The offset stays only for `today`, which zn-server
     works out before it builds the `Ctx`. No zone is taken from a request.
   - *SQL only, by type*: `LocalTime` is no `zn_sql::query::Value` but a condition's operand (lead,
     2026-12-27, from building PR A: `Value` is also the row, parameter and JSON type, and the type of

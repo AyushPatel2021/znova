@@ -19,7 +19,7 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 fn day_in(case: &str, zone: &str, day: &str, next: &str) -> Cond {
     let at = |local: &str| LocalTime {
         local: local.to_owned(),
-        zone: zone.to_owned(),
+        zone: std::sync::Arc::from(zone),
     };
     Cond::And(vec![
         Cond::Like {
@@ -211,7 +211,7 @@ async fn a_local_time_renders_as_timezone_of_two_text_parameters() -> Result {
             op: CmpOp::Ne,
             at: LocalTime {
                 local: "2026-07-01".to_owned(),
-                zone: "Europe/Berlin".to_owned(),
+                zone: std::sync::Arc::from("Europe/Berlin"),
             },
         },
     ))?;

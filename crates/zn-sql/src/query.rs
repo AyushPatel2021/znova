@@ -954,6 +954,7 @@ pub struct LocalTime {
     /// An ISO local date (`2026-07-01`, its midnight) or date-time without an offset
     /// (`2026-07-01T06:00:00`), bound as text and cast to `timestamp`.
     pub local: String,
-    /// An IANA zone name Postgres knows (`pg_timezone_names`), bound as text.
-    pub zone: String,
+    /// An IANA zone name Postgres knows (`pg_timezone_names`), bound as text; shared by every bound
+    /// of one condition, so a list of days allocates it once.
+    pub zone: std::sync::Arc<str>,
 }
