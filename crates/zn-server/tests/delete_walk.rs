@@ -766,3 +766,29 @@ fn a_self_referencing_walk_charges_each_descendant_once() -> Result {
         Ok(())
     })?
 }
+
+/// The rows a delete's walk empties by `set_null` are charged with the root (#743): deleting a group
+/// of five items charges the group and the five items whose `group` it empties.
+#[test]
+fn a_deletes_set_null_rows_are_charged_with_it() -> Result {
+    zn_sql::block_on(async {
+        let s = server(None).await?;
+        let group = s
+            .create(ACME, USER, "demo:group", &json!({"name": "Gone"}))
+            .await?;
+        for weight in 1..=ITEMS {
+            let values =
+                json!({"title": format!("Item {weight}"), "weight": weight, "group": group});
+            s.create(ACME, USER, "demo:item", &values).await?;
+        }
+        let before = s.state.writes().stats().rows;
+        let (status, body) = s.delete(ACME, USER, "demo:group", group).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert_eq!(
+            s.state.writes().stats().rows - before,
+            u64::from(ROWS),
+            "the group and the five items it empties"
+        );
+        Ok(())
+    })?
+}
