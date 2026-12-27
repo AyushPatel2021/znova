@@ -26700,6 +26700,35 @@ measurement asks for one).
     does not run doctests (`cargo test --doc` stays). Recorded in section 10's table; adopted only through section
     10's rules (a release binary with its checksum pinned, as cargo-deny is, the 7-day cooldown, a row in
     `DEPENDENCIES.md`) when the shard measurements above ask for it.
+- **Lessons a script could catch** (RO6, #348; a draft list, 2026-12-28). A lesson that repeats becomes a gate
+  (CLAUDE.md "Routines"). These recorded lessons have no gate yet and a script could catch them. Each one that is
+  built goes in `tools/guard.sh`, `tools/check_repo.py` or `tools/hooks/pre_bash.py` with a self-test, and moves
+  to the RO6 row of `docs/status.md`. Lessons that need judgement (a design traced through the gates, a check of
+  every caller of a refused route) stay with the reviews.
+  - *A module's dist changes without a version raise.* Editing `records.ts` (the glue) or any module source moves
+    the `logic.js` sha, and the upgrade test's check 3 then fails in CI (ZN-H495), a job that is not yet required.
+    Gate: `check_repo.py --staged` and `--base` refuse a change to a module's or fixture's
+    `dist/logic.js` or `dist/manifest.json` that keeps the `version` of its `module.ts`.
+  - *Two branches take the same migration number.* Two steps named `jobs-0005-...` met at a merge (#704). Gate:
+    `check_repo.py` refuses two framework migration ids with the same `<prefix>-<number>` across `crates/`, so the
+    clash fails on the branch that merges `main`, before CI.
+  - *Debug output left in a test.* A loop printing to stderr reached a pushed commit. The temporary debug mark
+    (guard rule 5) catches only a tagged comment, and clippy's `print_stdout` does not cover stderr. Gate:
+    `check_repo.py` refuses `eprintln!` in Rust test code and `console.log`, `console.error` or
+    `process.stderr.write` in a `*.test.ts`, with an allowlist and a reason for each kept one.
+  - *A builder commit whose subject ends in `(#N)`.* `check_status_rows` reads that as already merged, and only
+    the squash merge adds it. Gate: `guard.sh --msg` (the commit-msg hook, never `--history`, since every squash
+    commit on `main` ends this way) refuses a subject ending in `(#<number>)`.
+  - *A `gh` command that cannot work here.* `gh pr edit` and `gh issue view` fail on the Projects classic GraphQL
+    field, and `gh api` takes no `-R` (the repository goes in the endpoint path). Each of these made a loop or a
+    monitor spin on an error. Gate: `pre_bash.py` refuses those three forms and names the `gh api` call to use
+    instead.
+  - *A piped test run cut short.* `cargo test ... | head -N` stops the run at line N and exits 0. The pipe check
+    (`check_unchecked_pipes`) covers scripts, not an agent's own shell. Gate: `pre_bash.py` refuses `cargo test`,
+    `pnpm test` or `node --test` piped into `head` (`grep` and `tail` read the whole run).
+  - *A shared Cargo target directory.* One `CARGO_TARGET_DIR` across worktrees mixed the workspace crates of
+    different branches, and a build went falsely green. Gate: `pre_bash.py` refuses setting `CARGO_TARGET_DIR` to a
+    path outside the worktree it runs in.
 
 ## 10. Dependencies and supply chain
 
