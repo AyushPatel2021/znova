@@ -111,7 +111,9 @@ A hidden `ref` target reads as empty or null on every channel. Open follow-ups: 
 Caller checks (#783; decisions 2.2 "Caller checks"): the contract and the SDK half (`model()`'s `caller` form in
 `caller.ts`, typed to the written row's own stored fields, `ZN-M200` to `ZN-M202`) are in; the engine half
 (`Constraint::Caller`, the schema's `caller` branch, `zn check` `ZN-E540` to `ZN-E543` in `check/callers.rs`,
-`spec/vectors/checks.json`) is in; the server half (the statement, `ZN-H950`) follows.
+`spec/vectors/checks.json`) is in; the server half (one read of the first failing written row per check,
+`zn_sql::render::failing`, judged in the write's transaction by `zn-server`'s `records/callers.rs`,
+`422 ZN-H950`, tests in `tests/callers.rs`) is in.
 Parked jobs (#753; decisions 2.3 "Parked jobs of a suspended tenant"): `zn_job.state` gains `parked` and `held`
 (`jobs-0010-parked`; `held` is #749's, written by nothing yet); a suspended tenant's lease parks its other jobs and
 `zn_jobs::Unparker` (`park.rs`, tested in `crates/zn-jobs/tests/parked.rs`) makes them ready again once it is
@@ -123,6 +125,12 @@ resolved by Postgres's zone data in `zn-sql`'s `render/bucket.rs` (its gap and r
 Cascade part 3b step 1 (decisions 2.2 "The install's own references"): the install's recompute pages and shipped
 loads check the references their logic sets against records a delete job is deleting and pass the tenant over on a
 hit, a held tenant excepted (`crates/zn-install/tests/cascade_refs.rs`); steps 1b to 7 follow the part 3b plan.
+Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
+(`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
+the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
+`registry/currency.rs`, each code tested in `zn-engine/tests/money.rs`, the SDK's half in
+`packages/sdk/test/money.test.ts`); the spec examples' base declares the currency capability. Next: MO0b
+(`modules/base` declares the capability and `principal.language`), then MO1 (vectors and evaluators).
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's

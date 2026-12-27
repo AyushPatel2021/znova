@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { readFormula } from "../src/behaviour.ts";
-import { type FormulaJson, MAX_FORMULA_SCALE, recordFormula, ROUNDINGS } from "../src/formula.ts";
+import { type ManifestFormulaJson, MAX_FORMULA_SCALE, recordFormula, ROUNDINGS } from "../src/formula.ts";
 import { SchemaSet } from "../src/json-schema.ts";
 import { readJson, SPEC } from "./helpers.ts";
 
@@ -19,7 +19,7 @@ interface Manifest {
 // The record is typed `any` on purpose: these lambdas are about the recorded form, not the typed API.
 type O = any;
 
-const formula = (lambda: (o: O) => unknown): FormulaJson => recordFormula("t", lambda, undefined);
+const formula = (lambda: (o: O) => unknown): ManifestFormulaJson => recordFormula("t", lambda, undefined);
 /** A lambda compiled from `source`, for forms the test file itself cannot spell. */
 const compiled = (source: string): ((o: O) => unknown) => new Function(`return ${source};`)() as (o: O) => unknown;
 const qp = [{ field: "q" }, { field: "p" }] as const;
@@ -88,8 +88,8 @@ test("the sandbox's formula output is read back with its mode, and a malformed o
   const bad = (why: string): never => {
     throw new Error(why);
   };
-  const read = (value: unknown): FormulaJson => readFormula(value, "f", bad);
-  const ok: readonly FormulaJson[] = [
+  const read = (value: unknown): ManifestFormulaJson => readFormula(value, "f", bad);
+  const ok: readonly ManifestFormulaJson[] = [
     { op: "mul", args: qp, scale: 2, mode: "half_even" },
     { op: "div", args: qp, scale: 255, mode: "ceiling" },
     { op: "round", args: [{ field: "q" }], scale: 0, mode: "down" },

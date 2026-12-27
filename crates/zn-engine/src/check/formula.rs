@@ -1,6 +1,6 @@
 //! Checks of a formula compute beyond its form (docs/decisions.md 4 "Formula scale checks, compile
 //! and the Rust evaluator", "Delta recompute"): cycles between formula fields (`ZN-E275`), the result
-//! scale against the field (`ZN-E270`), the size of the one statement that computes it (`ZN-E271`),
+//! scale against the field (`ZN-E270`, and `ZN-E471` for a money field, docs/decisions.md 7.20 part 5), the size of the one statement that computes it (`ZN-E271`),
 //! and the warning for stored sums the delta recompute cannot follow (`ZN-E296`). The form of each
 //! node (`ZN-E230`, `ZN-E272`, `ZN-E273`) is checked first, in `authoring.rs`; these run only on
 //! formulas whose form is clean.
@@ -230,6 +230,10 @@ pub(super) fn model_checks(
 
 /// `ZN-E270`: the result scale must be known and, for a `decimal(p,s)` field, at most `s`, so the
 /// database never rounds a formula's value on store (a `numeric(p,s)` column rounds silently).
+/// `ZN-E471`: a money field's result scale must be known: a cut to the currency or a money input in
+/// the target's own currency is (`ResultScale::Currency`), and so is a fixed number of digits until
+/// the currency cut renders (docs/decisions.md 7.20 part 5; the refusal of `Known(k > 0)` comes with
+/// it). A currency cut into a decimal is `ZN-E470`, reported on its own.
 fn result_scale(
     reg: &Registry,
     model: &Model,
@@ -238,19 +242,29 @@ fn result_scale(
     findings: &mut Vec<Finding>,
 ) {
     let module = field.origin.module.as_str();
+    let target_currency = match &field.kind {
+        FieldKind::Money { currency } => Some(currency.as_str()),
+        _ => None,
+    };
     let scale = formula.scale(&mut |path| match walk(reg, model, path, module) {
-        Walk::Field(f) => match f.kind {
-            FieldKind::Decimal { scale, .. } => ResultScale::Known(scale),
+        Walk::Field(f) => match &f.kind {
+            FieldKind::Decimal { scale, .. } => ResultScale::Known(*scale),
             FieldKind::Int => ResultScale::Known(0),
+            // Money on the formula's own record in the target's currency; any other is unknown.
+            FieldKind::Money { currency }
+                if !path.contains('.') && target_currency == Some(currency.as_str()) =>
+            {
+                ResultScale::Currency
+            }
             _ => ResultScale::Unknown,
         },
         Walk::System => ResultScale::Known(0),
         Walk::Broken | Walk::Bad(_) => ResultScale::Unknown,
     });
-    let unknown =
-        "its scale is not known: it reads a money field, or an exact mul in it passes 255 decimals";
-    let (message, fix) = match (&field.kind, scale) {
+    let unknown = "its scale is not known: it reads a money field of another currency, or an exact mul in it passes 255 decimals";
+    let (raised, message, fix) = match (&field.kind, scale) {
         (FieldKind::Decimal { scale: s, .. }, ResultScale::Known(k)) if k > *s => (
+            code::FORMULA_SCALE,
             format!(
                 "the formula gives {k} decimals and {:?} keeps {s}: the database would round it",
                 field.name
@@ -258,18 +272,20 @@ fn result_scale(
             format!("wrap it in round({s})"),
         ),
         (FieldKind::Decimal { scale: s, .. }, ResultScale::Unknown) => (
+            code::FORMULA_SCALE,
             format!("{:?} keeps {s} decimals, but {unknown}", field.name),
             format!("wrap it in round({s}), and multiply fewer decimals exactly"),
         ),
         (FieldKind::Money { .. }, ResultScale::Unknown) => (
+            code::MONEY_TARGET,
             format!("{:?} is money, but {unknown}", field.name),
-            "round to the currency's decimals, e.g. round(2)".to_owned(),
+            "cut it to the currency's decimals: round(\"currency\")".to_owned(),
         ),
         _ => return,
     };
     findings.push(
         Finding::error(
-            code::FORMULA_SCALE,
+            raised,
             module,
             format!("{}/compute/formula", field.origin.pointer),
             message,

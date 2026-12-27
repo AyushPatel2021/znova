@@ -125,7 +125,10 @@ znova/
                                   decisions 7.8 "As built, step 3b"); gapless numbering on the
                                   write paths (`records/sequence.rs`, the draw and the
                                   `sequence.explicit` record in `records/key.rs`' commit, decisions
-                                  7.17), `tests/sequence.rs`;
+                                  7.17), `tests/sequence.rs`; caller checks on the write path
+                                  (`records/callers.rs`: which checks a written row runs, judged in
+                                  the write's transaction, `422 ZN-H950`; decisions 2.2), unit tests
+                                  in `records/callers/tests.rs`, live in `tests/callers.rs`;
                                   the audit log's read model (`records/audit.rs`, `POST
                                   /audit/search` and `/audit/count`, decisions 7.7 "Reading";
                                   `tests/audit_read.rs`); the audit records of writes to user
@@ -238,7 +241,11 @@ znova/
                                   `tests/view_vectors.rs` (`spec/vectors/views.json`),
                                   `benches/views_merge.rs`,
                                   `check/callers.rs` (caller checks, decisions 2.2: `ZN-E540`-`E543`)
-                                  and `tests/callers.rs` with `spec/vectors/checks.json`
+                                  and `tests/callers.rs` with `spec/vectors/checks.json`,
+                                  money and languages (decisions 7.20): `registry/currency.rs` (the
+                                  currency model, `Registry::currency`), the principal's language in
+                                  `registry/principal.rs` (`ZN-E478`), `check/money.rs` (`ZN-E470`,
+                                  `E472`-`E474`, `E479`; `E471` in `check/formula.rs`), `tests/money.rs`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -246,7 +253,10 @@ znova/
                                   parts, `keyset::split`; walked live in `tests/keyset.rs`),
                                   nested `record[]` decoded in `decode/records.rs`,
                                   the answer typed in `db/read.rs`; `render/adjust.rs`: `Adjust`, a
-                                  stored sum moved by its owners' deltas; `render/links.rs`:
+                                  stored sum moved by its owners' deltas; `render/failing.rs`:
+                                  `query::Failing`, the first failing row of each caller check in
+                                  one statement, read by `Tx::failing` (unit tests in
+                                  `render/tests/failing.rs`); `render/links.rs`:
                                   `InsertLinks`, the links of many records of one `ref_many` field in
                                   one statement (two arrays); point lookups prepared per reader
                                   in `db/prepared.rs`, and the job lease once per writer

@@ -31,6 +31,7 @@ AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, 
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, declared_by: "demo", stable_id: 23 }, column: Ident("origin") }
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 2 }, declared_by: "demo_extra", stable_id: 1 }, column: Ident("label") }
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 3 }, declared_by: "demo", stable_id: 1 }, column: Ident("code") }
+AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 3 }, declared_by: "demo", stable_id: 2 }, column: Ident("decimals") }
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 4 }, declared_by: "demo", stable_id: 1 }, column: Ident("name") }
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 4 }, declared_by: "demo", stable_id: 2 }, column: Ident("order") }
 AddColumn { field: FieldKey { model: ModelKey { module: "demo", stable_id: 5 }, declared_by: "demo", stable_id: 1 }, column: Ident("item") }

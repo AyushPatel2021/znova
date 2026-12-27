@@ -131,6 +131,8 @@ export function validateParts(parts: ModuleParts): void {
   }
   const principals = parts.models.filter((m) => m.options.principal !== undefined).map((m) => m.id);
   if (principals.length > 1) errors.push(`principal is declared on ${principals.join(" and ")}: users live in one model`);
+  const holders = parts.models.filter((m) => m.options.capabilities?.currency !== undefined).map((m) => m.id);
+  if (holders.length > 1) errors.push(`capabilities.currency is declared on ${holders.join(" and ")}: currencies live in one model`);
   if (errors.length > 0) {
     throw new DefinitionError(`module ${name} is inconsistent:\n  - ${errors.join("\n  - ")}`);
   }
@@ -156,6 +158,7 @@ export function emitTemplate(parts: ModuleParts): ManifestJson {
     ...(module.depends.length > 0 ? { depends: [...module.depends] } : {}),
     ...(module.bridge === true ? { bridge: true as const } : {}),
     ...(module.disabled.length > 0 ? { disabled: [...module.disabled] } : {}),
+    ...(module.language === undefined ? {} : { language: module.language }),
   };
   const models = parts.models.map(modelJson);
   const extensions = parts.extensions.map((e): ModelExtensionJson => {
@@ -221,6 +224,7 @@ function capabilitiesJson(caps: Capabilities<Fields>): CapabilitiesJson {
     ...(caps.analytics === true ? { analytics: true as const } : {}),
     ...(caps.immutableWhen !== undefined ? { immutable_when: caps.immutableWhen.ast } : {}),
     ...(caps.brand === undefined ? {} : { brand: { logo: caps.brand.logo, color: caps.brand.color, accent: caps.brand.accent } }),
+    ...(caps.currency === undefined ? {} : { currency: { code: caps.currency.code, decimals: caps.currency.decimals, ...(caps.currency.symbol === undefined ? {} : { symbol: caps.currency.symbol }) } }),
   };
 }
 

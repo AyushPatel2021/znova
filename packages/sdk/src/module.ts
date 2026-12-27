@@ -26,6 +26,11 @@ export interface ModuleDef {
    * module that lists any is a dev build, which is never installed on a non-dev database.
    */
   readonly disabled?: readonly string[];
+  /**
+   * The BCP 47 tag of the language the module's labels are written in, such as `"fr"` or `"pt-BR"`;
+   * left out for `en`, the default (decisions 7.20 part 8).
+   */
+  readonly language?: string;
 }
 
 export interface Module extends ModuleDef {
@@ -36,7 +41,7 @@ export interface Module extends ModuleDef {
 }
 
 /** The keys a module definition may have. */
-const MODULE_KEYS: readonly string[] = ["name", "version", "framework", "label", "summary", "depends", "bridge", "disabled"];
+const MODULE_KEYS: readonly string[] = ["name", "version", "framework", "label", "summary", "depends", "bridge", "disabled", "language"];
 
 export function defineModule(input: ModuleDef): Module {
   // Checked and recorded from one plain copy, read without running module code (`snapshot.ts`). Functions
@@ -78,6 +83,7 @@ export function defineModule(input: ModuleDef): Module {
   }
   // Sealed (`snapshot.ts`): model files may import module.ts, and must not change what the loader reads.
   const disabled = requireDisabled(def.name, def.disabled ?? []);
+  const language = def.language === undefined ? undefined : requireLanguage(def.name, def.language);
   // The known keys only, never the rest of what was passed.
   const module: Module = {
     kind: "module",
@@ -89,6 +95,25 @@ export function defineModule(input: ModuleDef): Module {
     depends: [...depends],
     ...(def.bridge === undefined ? {} : { bridge: def.bridge }),
     disabled,
+    ...(language === undefined ? {} : { language }),
   };
   return sealed(module, `module ${def.name}`);
+}
+
+// ── The source language (decisions 7.20 part 8) ──
+
+/** Base's `LANGUAGE_TAG`, the grammar `zn check` holds a module's `language` to (`ZN-E479`). */
+const LANGUAGE_TAG = /^(?:[a-z]{2,3}|[a-z]{5,8})(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|[0-9]{3}))?(?:-(?:[0-9a-z]{5,8}|[0-9][0-9a-z]{3}))*$/;
+
+/** The longest tag `base:language.code` holds. */
+export const MAX_LANGUAGE_TAG = 35;
+
+function requireLanguage(module: string, language: unknown): string {
+  if (language === "en") {
+    throw new DefinitionError(`language of ${module} is "en", the default`, "leave language out: en is the source language when none is given", CODES.authoring);
+  }
+  if (typeof language !== "string" || language.length > MAX_LANGUAGE_TAG || !LANGUAGE_TAG.test(language)) {
+    throw new DefinitionError(`language of ${module} is ${JSON.stringify(language)}, not a BCP 47 language tag`, 'write the tag the labels are written in, such as "fr", "pt-BR" or "sr-Latn"', CODES.authoring);
+  }
+  return language;
 }

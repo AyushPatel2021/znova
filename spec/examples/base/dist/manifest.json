@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, companies and currencies for the spec examples"
@@ -57,6 +57,17 @@
             "scale": 6
           },
           "default": "0.01"
+        },
+        {
+          "name": "decimals",
+          "stable_id": 3,
+          "label": "Decimals",
+          "help": "Decimals an amount in this currency keeps",
+          "type": {
+            "kind": "int"
+          },
+          "required": true,
+          "default": 2
         }
       ],
       "order": [
@@ -65,6 +76,12 @@
         }
       ],
       "display": "code",
+      "capabilities": {
+        "currency": {
+          "code": "code",
+          "decimals": "decimals"
+        }
+      },
       "constraints": [
         {
           "kind": "unique",

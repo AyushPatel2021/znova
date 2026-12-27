@@ -4,7 +4,9 @@
 //! `ZN-E235` suggesting it). Switched-off checks are checked where the registry
 //! applies them (`registry::disable`, `ZN-E232`).
 
-use crate::manifest::{Arith, FieldKind, Formula, MAX_SCALE, OpNode, Records, Rounding, Scale};
+use crate::manifest::{
+    Arith, FieldKind, Formula, FormulaScale, MAX_SCALE, OpNode, Records, Rounding, Scale,
+};
 use crate::registry::{Field, Model, Registry};
 
 use super::models::{Walk, walk};
@@ -238,7 +240,7 @@ impl Nodes<'_> {
             (Scale::None, Some(_)) => self
                 .errors
                 .push((format!("{at}/scale"), format!("{:?} takes no scale", o.op))),
-            (_, Some(s)) if s > MAX_SCALE => self.scales.push((
+            (_, Some(FormulaScale::Digits(s))) if s > MAX_SCALE => self.scales.push((
                 format!("{at}/scale"),
                 format!("scale {s} is above {MAX_SCALE}"),
             )),

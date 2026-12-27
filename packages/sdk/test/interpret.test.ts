@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { recordCondition, today } from "../src/condition.ts";
 import type { FilterJson } from "../src/filter.ts";
-import { type FormulaJson, recordFormula } from "../src/formula.ts";
+import { type ManifestFormulaJson, recordFormula } from "../src/formula.ts";
 import { recordPaths } from "../src/paths.ts";
 
 // The record is typed `any` on purpose: the forms here are about the source, not the typed API.
@@ -14,7 +14,7 @@ type O = any;
 type Lambda = (o: O, me: O) => unknown;
 
 const record = (lambda: Lambda): FilterJson => recordCondition("t", lambda, undefined);
-const formula = (lambda: (o: O) => unknown): FormulaJson => recordFormula("t", lambda, undefined);
+const formula = (lambda: (o: O) => unknown): ManifestFormulaJson => recordFormula("t", lambda, undefined);
 const uses = (lambda: (o: O) => unknown): string[] => recordPaths("t", lambda, undefined);
 /** A lambda compiled from `source`, for forms the test file itself cannot spell. */
 const compiled = (source: string): Lambda => new Function(`return ${source};`)() as Lambda;

@@ -3,7 +3,7 @@
 // the Rust serializer writes them, so a manifest round-trips through the engine unchanged.
 
 import type { FilterJson } from "./filter.ts";
-import type { FormulaJson } from "./formula.ts";
+import type { ManifestFormulaJson } from "./formula.ts";
 
 export const MANIFEST_FORMAT = 1;
 
@@ -48,6 +48,8 @@ export interface ModuleInfoJson {
   readonly bridge?: true;
   /** Module files switched off for debugging (`models/<file>.ts`, `logic/<file>.ts`), sorted. */
   readonly disabled?: readonly string[];
+  /** The BCP 47 tag of the language the labels are written in; absent is `en` (decisions 7.20 part 8). */
+  readonly language?: string;
 }
 
 export interface ModelJson {
@@ -164,7 +166,7 @@ export interface ComputeJson {
   readonly depends: readonly string[];
   readonly store?: true;
   /** A `formula` compute's recorded expression; `function` is the bundle's evaluation of it. */
-  readonly formula?: FormulaJson;
+  readonly formula?: ManifestFormulaJson;
 }
 
 export interface OrderTermJson {
@@ -182,6 +184,18 @@ export interface CapabilitiesJson {
   readonly immutable_when?: FilterJson;
   /** The company model's logo and colours for templates (decisions 7.24 part 8). */
   readonly brand?: BrandJson;
+  /** The model that holds currencies: its code, decimals and symbol fields (decisions 7.20 part 2). */
+  readonly currency?: CurrencyCapabilityJson;
+}
+
+/** `capabilities.currency`: field names of the model. */
+export interface CurrencyCapabilityJson {
+  /** A required `string` field with a unique constraint on it alone. */
+  readonly code: string;
+  /** A required `int` field that is not computed. */
+  readonly decimals: string;
+  /** A `string` field. */
+  readonly symbol?: string;
 }
 
 /** `capabilities.brand`: field names of the model. */
@@ -293,6 +307,17 @@ export interface PrincipalJson {
   readonly company: string;
   readonly companies: string;
   readonly tz?: string;
+  /** Where a user's language is read (decisions 7.20 part 8). */
+  readonly language?: PrincipalLanguageJson;
+}
+
+/** `principal.language`: a model of the module with one row per user, and the path to the tag. */
+export interface PrincipalLanguageJson {
+  readonly model: string;
+  /** Required `ref` field to the principal model, unique on its own. */
+  readonly user: string;
+  /** At most two `ref` hops, then a `string` field holding a BCP 47 tag (`language.code`). */
+  readonly path: string;
 }
 
 /** Logic run on a timetable (`schedules.ts`), each firing a job run as `run_as`. */

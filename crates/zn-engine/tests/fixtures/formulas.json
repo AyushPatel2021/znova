@@ -64,7 +64,8 @@
           "type": {
             "kind": "ref",
             "target": "calc:currency"
-          }
+          },
+          "required": true
         },
         {
           "name": "fee",
@@ -501,7 +502,8 @@
           "type": {
             "kind": "ref",
             "target": "calc:currency"
-          }
+          },
+          "required": true
         },
         {
           "name": "charge",
@@ -696,9 +698,36 @@
           },
           "pii": false,
           "required": true
+        },
+        {
+          "name": "decimals",
+          "stable_id": 2,
+          "label": "Decimals",
+          "help": "Decimals its amounts keep",
+          "type": {
+            "kind": "int"
+          },
+          "required": true,
+          "default": 2
         }
       ],
-      "display": "code"
+      "display": "code",
+      "capabilities": {
+        "currency": {
+          "code": "code",
+          "decimals": "decimals"
+        }
+      },
+      "constraints": [
+        {
+          "kind": "unique",
+          "name": "code_unique",
+          "fields": [
+            "code"
+          ],
+          "message": "This currency already exists"
+        }
+      ]
     }
   ],
   "roles": [

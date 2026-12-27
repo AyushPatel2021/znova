@@ -28,6 +28,7 @@ use zn_sql::request_key::Stored;
 use super::apply::{Draft, Writer, account_gate};
 use super::attach::{self, Attaching, Keep};
 use super::body::escape;
+use super::callers::{self, Spot, Written};
 use super::changes::{self, Changes, Place};
 use super::key::{self, Keyed, Opened, Route};
 use super::read::one;
@@ -38,10 +39,10 @@ use crate::harden::json_body;
 use crate::state::AppState;
 use crate::writes::MeterRef;
 
-/// Fails when a record left its scope (one statement per model and scope), so the handler rolls
-/// back.
-async fn finish(w: &Writer<'_>, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
-    w.check_scopes(checks).await
+/// Fails when a record left its scope (one statement per model and scope) or fails a caller check
+/// (one statement more when one runs), so the handler rolls back.
+async fn finish(w: &Writer<'_>, written: &[Written<'_>]) -> Result<(), ApiError> {
+    w.check_scopes(written).await
 }
 
 /// The record as the caller now reads it, or just its id when it may write but not read it, with
@@ -330,7 +331,7 @@ async fn create_in(
     let Some(&id) = ids.first() else {
         return Err(ApiError::internal("insert returned no id"));
     };
-    let mut checks = vec![(model, scope, id)];
+    let root_fires = callers::on_create(model);
     let mut created = Vec::new();
     for n in children {
         let drafts = n
@@ -348,11 +349,36 @@ async fn create_in(
         let ids = w.create(n.model, drafts).await?;
         created.push((n, ids));
     }
-    for (n, ids) in &created {
-        checks.extend(ids.iter().map(|&i| (n.model, &n.scope, i)));
+    let child_fires: Vec<Vec<usize>> = created
+        .iter()
+        .map(|(n, _)| callers::on_create(n.model))
+        .collect();
+    let mut written = vec![Written {
+        model,
+        scope,
+        id,
+        at: 0,
+        spot: Spot::Values,
+        fires: &root_fires,
+    }];
+    for ((n, ids), fires) in created.iter().zip(&child_fires) {
+        for (index, &i) in ids.iter().enumerate() {
+            let at = u32::try_from(written.len()).unwrap_or(u32::MAX);
+            written.push(Written {
+                model: n.model,
+                scope: &n.scope,
+                id: i,
+                at,
+                spot: Spot::Child {
+                    field: &n.field.name,
+                    index,
+                },
+                fires,
+            });
+        }
     }
     w.settle(Some((model.handle(), id))).await?;
-    finish(w, &checks).await?;
+    finish(w, &written).await?;
     let made = created
         .into_iter()
         .map(|(n, ids)| (n.field.name.clone(), ids))
@@ -452,11 +478,20 @@ pub async fn update(
     };
     let mut w = Writer::new(&state, &tx, &caller, &meter);
     w.attach(u.attaching);
+    let fires = callers::on_update(model, &u.changes);
     let done = async {
         w.update(model, &u.scope, id, Some(u.version), u.changes)
             .await?;
         w.settle(Some((model.handle(), id))).await?;
-        finish(&w, &[(model, &u.scope, id)]).await
+        let written = Written {
+            model,
+            scope: &u.scope,
+            id,
+            at: 0,
+            spot: Spot::Values,
+            fires: &fires,
+        };
+        finish(&w, &[written]).await
     }
     .await;
     let numbering = w.numbering();
