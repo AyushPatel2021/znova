@@ -1086,8 +1086,10 @@ fn bury_in(first: &Row) -> Result<Option<std::time::Duration>, DbError> {
 /// Makes up to `$2` of the tenant's parked jobs `ready` again in place, keeping their `run_at`,
 /// attempts, payload and key: one range of `zn_job__parked__ix` ([`parked_states`]), skipping rows
 /// another transaction holds, and a state guard, so a second unpark of the same rows changes
-/// nothing. The candidates are read once (a materialized CTE, as the lease). Public so the plan gate
-/// (`tests/queue_plans.rs`) explains exactly this text.
+/// nothing. The candidates are read once (a materialized CTE, as the lease). `ORDER BY "tenant_id"`
+/// is a constant order on purpose: it keeps the range scan of the parked index (any order is fine,
+/// since `run_at` is kept), and ordering by `id` would sort every parked row of the tenant. Public so
+/// the plan gate (`tests/queue_plans.rs`) explains exactly this text.
 pub const UNPARK: &str = "WITH m AS MATERIALIZED (SELECT \"id\" FROM \"zn_job\" \
      WHERE \"tenant_id\" = $1::int8 AND \"state\" = 'parked' ORDER BY \"tenant_id\" \
      LIMIT $2::int8 FOR UPDATE SKIP LOCKED) \

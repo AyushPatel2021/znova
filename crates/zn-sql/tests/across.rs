@@ -1742,15 +1742,6 @@ async fn parked_definer_keyset_after_and_limit_refused_before_send() -> Result {
         }
         .check("a refused bound", sent)?;
     }
-    // The pager sees every listed tenant and keeps what it is asked to.
-    let mut seen = Vec::new();
-    let kept = db
-        .parked_pages(1, |t| {
-            seen.push(t);
-            t.0 > 1
-        })
-        .await?;
-    assert_eq!((seen.len(), kept), (2, vec![TenantId(4)]));
     Ok(())
 }
 

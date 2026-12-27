@@ -26,7 +26,7 @@
 //!   suspended tenant's jobs set aside, #753), nothing else, a keyset page in tenant order over
 //!   `zn_job__parked__ix`, so a worker finds the tenants to make due again without a read per tenant
 //!   (decisions 7.1 "Parked jobs listed across tenants"). [`parked_migrations`] creates it
-//!   (`sql-0015-parked-tenants`, after zn-jobs' list, which creates the index).
+//!   (`sql-0016-parked-tenants`, after zn-jobs' list, which creates the index).
 //! - [`framework_migrations`]: `sql-0001-across`, the indexes and the functions, owned by the across
 //!   role (`zn_across` by default: `NOLOGIN`, never `BYPASSRLS`, never a role the application role can
 //!   switch to; [`Db::across_role`] reads what the server checks at start, `ZN-H497`, including the
@@ -908,7 +908,6 @@ impl Db {
             let rows = match listing {
                 Listing::Held => self.held_tenants(after, page).await?,
                 Listing::Cascade(models) => self.cascade_tenants(models, after, page).await?,
-                Listing::Parked => self.parked_tenants(after, page).await?,
             };
             let full = rows.len() >= page as usize;
             after = rows.last().copied();
@@ -999,7 +998,6 @@ const CASCADE: &str = "SELECT \"tenant_id\" FROM \"zn_cascade_tenants\"(\
 enum Listing<'m> {
     Held,
     Cascade(&'m [String]),
-    Parked,
 }
 
 impl Db {
@@ -1102,7 +1100,7 @@ pub fn cascade_function(app_role: &AppRole, across_role: &AppRole) -> Result<Ddl
 /// The listing of tenants holding parked jobs.
 pub const PARKED_TENANTS: &str = "zn_parked_tenants";
 /// The migration that creates it ([`parked_migrations`]).
-pub const PARKED_MIGRATION: &str = "sql-0015-parked-tenants";
+pub const PARKED_MIGRATION: &str = "sql-0016-parked-tenants";
 /// The most tenants one [`Db::parked_tenants`] call returns.
 pub const MAX_PARKED_LIMIT: u32 = 10_000;
 
@@ -1134,7 +1132,7 @@ impl Db {
     ///
     /// # Errors
     /// `ZN-S390` (nothing sent) when `limit` is outside `1..=`[`MAX_PARKED_LIMIT`]; `ZN-S320`,
-    /// `ZN-S321` (`42883` before `sql-0015-parked-tenants` is applied); `ZN-S322` for an answer of
+    /// `ZN-S321` (`42883` before `sql-0016-parked-tenants` is applied); `ZN-S322` for an answer of
     /// another shape.
     pub async fn parked_tenants(
         &self,
@@ -1150,21 +1148,6 @@ impl Db {
             ],
         };
         held_rows(&self.run_read(&st).await?)
-    }
-
-    /// The tenants holding parked jobs that `keep` accepts, in tenant order, by keyset pages of
-    /// `page` through [`Db::parked_tenants`] (the pager of [`Db::held_pages`]): one statement while a
-    /// page is not full. `keep` sees every listed tenant, so a caller may count them all and hold
-    /// only those it acts on.
-    ///
-    /// # Errors
-    /// As [`Db::parked_tenants`].
-    pub async fn parked_pages(
-        &self,
-        page: u32,
-        keep: impl FnMut(TenantId) -> bool,
-    ) -> Result<Vec<TenantId>, DbError> {
-        self.tenant_pages(&Listing::Parked, None, page, keep).await
     }
 }
 
@@ -1185,7 +1168,7 @@ pub fn parked_function(app_role: &AppRole, across_role: &AppRole) -> Result<DdlO
     )
 }
 
-/// `sql-0015-parked-tenants`: the listing of tenants holding parked jobs ([`parked_function`]). It
+/// `sql-0016-parked-tenants`: the listing of tenants holding parked jobs ([`parked_function`]). It
 /// binds `zn_job` when created and walks `zn_job__parked__ix` (`jobs-0010-parked`), so it applies
 /// after zn-jobs' list. Risk R0: a new function.
 ///

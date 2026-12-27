@@ -12,9 +12,13 @@
 //!   ready. No listing is needed: their ids are known.
 //! - **Full pass:** on the first round and then every [`UnparkConfig::pass`]
 //!   (`ZN_JOBS_UNPARK_PASS_S`), the tenants holding parked jobs are listed
-//!   (`zn_sql::Db::parked_pages`, one statement per 10,000 of them) and those the view does not refuse
-//!   as suspended join the pending set: a reactivation no round saw (a restart, or a worker whose view
-//!   was still older parking a tenant again after another unparked it) is caught within one pass.
+//!   (`zn_sql::Db::parked_tenants`, one statement per 10,000 of them, each within the visit bound
+//!   `ZN_JOBS_VISIT_MS`) and those the view does not refuse as suspended join the pending set, page by
+//!   page: a reactivation no round saw (a restart, or a worker whose view was still older parking a
+//!   tenant again after another unparked it) is caught within one pass. A failed pass keeps the pages
+//!   it listed, the round still drains the pending set, and the pass is tried again after the
+//!   worker's retry window for its consecutive failures, half of it plus up to as much jitter, at
+//!   most one [`UnparkConfig::pass`], so a failing listing is never sent every round.
 //! - Each round sends at most [`UnparkConfig::pages`] (`ZN_JOBS_UNPARK_PAGES`) unpark statements, so
 //!   a reactivation never does unbounded work in one round (rule 18); the rest wait for the next one,
 //!   starting after the tenant the last one served, so one large tenant never holds the others back.
@@ -102,6 +106,8 @@ pub struct Unparker {
     cursor: Option<i64>,
     /// When the next full pass is due; `None` before the first.
     next_pass: Option<Instant>,
+    /// Full passes failed in a row since the last that succeeded: the retry's backoff.
+    pass_failures: i64,
 }
 
 impl Unparker {
@@ -118,6 +124,7 @@ impl Unparker {
             pending: BTreeSet::new(),
             cursor: None,
             next_pass: None,
+            pass_failures: 0,
         })
     }
 
@@ -129,8 +136,10 @@ impl Unparker {
     ///
     /// # Errors
     /// `ZN-J701` when a statement failed, `ZN-J709` when one ran past the visit bound
-    /// (`ZN_JOBS_VISIT_MS`): the pending set keeps what was not done, and a failed pass is tried
-    /// again on the next round.
+    /// (`ZN_JOBS_VISIT_MS`): the pending set keeps what was not done. A failed pass keeps the pages
+    /// it listed, the pending set is still drained, and the pass's error is answered after it (the
+    /// drain's when the pass succeeded); the pass is tried again after its backoff (the module's
+    /// docs).
     pub async fn round(
         &mut self,
         resumed: &[TenantId],
@@ -140,13 +149,27 @@ impl Unparker {
         self.pending.extend(resumed.iter().map(|t| t.0));
         self.pending.retain(|t| !suspended(TenantId(*t)));
         let mut done = Unparked::default();
+        let mut failed = None;
         if self.next_pass.is_none_or(|at| now >= at) {
-            done.listed = Some(self.pass(&suspended).await?);
-            self.next_pass = now.checked_add(self.config.pass);
+            match self.pass(&suspended).await {
+                Ok(listed) => {
+                    done.listed = Some(listed);
+                    self.pass_failures = 0;
+                    self.next_pass = now.checked_add(self.config.pass);
+                }
+                Err(e) => {
+                    self.pass_failures = self.pass_failures.saturating_add(1);
+                    self.next_pass = now.checked_add(self.pass_retry());
+                    failed = Some(e);
+                }
+            }
         }
-        self.drain(&mut done).await?;
+        let drained = self.drain(&mut done).await;
         done.pending = self.pending.len();
-        Ok(done)
+        match (failed, drained) {
+            (Some(e), _) | (None, Err(e)) => Err(e),
+            (None, Ok(())) => Ok(done),
+        }
     }
 
     /// Tenants pending now.
@@ -156,24 +179,41 @@ impl Unparker {
     }
 
     /// The full pass: every tenant holding parked jobs is counted (`zn_jobs_parked_tenants`) and
-    /// those `suspended` does not refuse join the pending set.
+    /// those `suspended` does not refuse join the pending set, a keyset page of
+    /// [`zn_sql::across::MAX_PARKED_LIMIT`] at a time, each page within the visit bound, so a pass
+    /// never runs past its bound however many tenants hold parked jobs (rule 18). A failed page
+    /// keeps the pages before it in the pending set.
     async fn pass(&mut self, suspended: &impl Fn(TenantId) -> bool) -> Result<usize, JobsError> {
         let bound = self.worker.inner.config.visit;
+        let limit = zn_sql::across::MAX_PARKED_LIMIT;
+        let full = usize::try_from(limit).unwrap_or(usize::MAX);
         let mut listed = 0_usize;
-        let pages = self
-            .worker
-            .inner
-            .db
-            .parked_pages(zn_sql::across::MAX_PARKED_LIMIT, |t| {
-                listed += 1;
-                !suspended(t)
-            });
-        let found = tokio::time::timeout(bound, pages)
-            .await
-            .map_err(|_| JobsError::TimedOut(bound))??;
-        self.pending.extend(found.iter().map(|t| t.0));
+        let mut after = None;
+        loop {
+            let page = self.worker.inner.db.parked_tenants(after, limit);
+            let page = tokio::time::timeout(bound, page)
+                .await
+                .map_err(|_| JobsError::TimedOut(bound))??;
+            listed = listed.saturating_add(page.len());
+            self.pending
+                .extend(page.iter().filter(|t| !suspended(**t)).map(|t| t.0));
+            if page.len() < full {
+                break;
+            }
+            after = page.last().copied();
+        }
         self.worker.inner.metrics.parked_tenants(listed);
         Ok(listed)
+    }
+
+    /// The wait before a failed pass is tried again: half the worker's retry window for the
+    /// failures in a row ([`crate::Config::retry_window`]) plus up to as much jitter, at most
+    /// [`UnparkConfig::pass`].
+    fn pass_retry(&self) -> Duration {
+        let window = self.worker.inner.config.retry_window(self.pass_failures);
+        let half = window / 2;
+        half.saturating_add(zn_sql::db::jitter(half))
+            .min(self.config.pass)
     }
 
     /// Unpark pages for the pending tenants after the cursor, round to it, until the budget is

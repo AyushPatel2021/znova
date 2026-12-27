@@ -14,7 +14,9 @@
 //!    round, a tenant leaves the pending set on the page that made nothing ready, the full pass runs
 //!    on the first round and then every pass, a new unparker (a restart) finishes through its first
 //!    pass, a tenant parked again after its unpark is caught by the next pass, the gauge counts every
-//!    listed tenant, and a round with nothing to do sends nothing.
+//!    listed tenant, and a round with nothing to do sends nothing; a failed pass still drains the
+//!    pending set and is tried again only after its backoff, and a failed unpark page keeps its
+//!    tenant pending for the next round.
 
 mod common;
 
@@ -502,6 +504,77 @@ async fn a_tenant_suspended_again_leaves_the_pending_set() -> common::Result {
         &owner,
         &format!("{} = 20", count(T1, "parked")),
         "the rest parked",
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_pass_or_page_keeps_the_rest_pending_and_the_pass_backs_off() -> common::Result {
+    let t = database().await?;
+    listings(&t).await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    let handlers = Handlers::new().with(MODULE, Recorder::new(Act::Succeed));
+    let mut jobs = quick();
+    jobs.bury_page = 10;
+    // A retry window of 60 s: a failed pass waits 30 to 60 s, inside the pass of 600 s.
+    jobs.first_retry = Duration::from_secs(60);
+    jobs.max_retry = Duration::from_secs(3600);
+    let worker = Worker::new(t.db().clone(), handlers, vec![], jobs)?;
+    parked(&owner, T1, 3).await?;
+    parked(&owner, T2, 25).await?;
+    let none = |_| false;
+    let mut unparker = Unparker::new(worker.clone(), config(100, Duration::from_secs(600)))?;
+    let start = Instant::now();
+    // The listing refused: the pass fails, the edge tenant is still drained, the pass's error after.
+    let listing = "zn_parked_tenants(int8, int4)";
+    owner
+        .script(&format!("REVOKE EXECUTE ON FUNCTION {listing} FROM zn_app"))
+        .await?;
+    let failed = unparker.round(&[T2], none, start).await;
+    assert_eq!(failed.map_err(|e| e.code()), Err("ZN-J701"));
+    assert_eq!(unparker.pending(), 0, "T2 drained despite the failed pass");
+    holds(&owner, &format!("{} = 25", count(T2, "ready")), "T2 ready").await?;
+    holds(
+        &owner,
+        &format!("{} = 3", count(T1, "parked")),
+        "T1 unlisted",
+    )
+    .await?;
+    // The next round, at once: the pass waits for its backoff, nothing is sent.
+    let (round, sent) = measure(unparker.round(&[], none, start)).await;
+    assert_eq!(round?, zn_jobs::Unparked::default());
+    Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check("a round inside the pass's backoff", sent)?;
+    // Granted again, past the longest backoff: the pass runs and T1 is unparked.
+    owner
+        .script(&format!("GRANT EXECUTE ON FUNCTION {listing} TO zn_app"))
+        .await?;
+    let later = start + Duration::from_secs(61);
+    let round = unparker.round(&[], none, later).await?;
+    assert_eq!((round.listed, round.jobs, round.pending), (Some(1), 3, 0));
+    // An unpark page refused: the tenant stays pending, the next round finishes it.
+    parked(&owner, T1, 15).await?;
+    owner.script("REVOKE UPDATE ON zn_job FROM zn_app").await?;
+    let failed = unparker.round(&[T1], none, later).await;
+    assert_eq!(failed.map_err(|e| e.code()), Err("ZN-J701"));
+    assert_eq!(unparker.pending(), 1, "T1 kept pending");
+    holds(
+        &owner,
+        &format!("{} = 15", count(T1, "parked")),
+        "nothing moved",
+    )
+    .await?;
+    owner.script("GRANT UPDATE ON zn_job TO zn_app").await?;
+    let round = unparker.round(&[], none, later).await?;
+    assert_eq!((round.listed, round.jobs, round.pending), (None, 15, 0));
+    holds(
+        &owner,
+        &format!("{} = 18", count(T1, "ready")),
+        "T1 all ready",
     )
     .await?;
     Ok(())
