@@ -148,3 +148,56 @@ fn every_vector_formula_loads_and_compiles_on_its_models() {
         assert!(compiled.is_ok(), "formulas[{i}]: {compiled:?}");
     }
 }
+
+/// The static result scale of every `currency` vector case (docs/decisions.md 7.20 part 5): into money
+/// the currency's or 0, into a decimal a known scale within the target's. The inputs are the case's
+/// own: the record's money is in the target's currency, a child's money in its own (unknown).
+#[test]
+fn every_currency_vector_has_the_result_scale_its_target_takes() {
+    use zn_engine::manifest::ResultScale;
+
+    let vectors = read_json(&spec().join("vectors/formula.json"));
+    let cases = vectors["currency"]
+        .as_array()
+        .unwrap_or_else(|| panic!("currency"));
+    assert!(cases.len() >= 450);
+    let (mut money, mut decimal) = (0, 0);
+    for (i, case) in cases.iter().enumerate() {
+        let formula: Formula = serde_json::from_value(case["formula"].clone())
+            .unwrap_or_else(|e| panic!("currency[{i}]: {e}"));
+        let inputs = &case["inputs"];
+        let scale = formula.scale(&mut |path: &str| {
+            let kind = &inputs[path];
+            match kind["kind"].as_str() {
+                Some("money") if !path.contains('.') => ResultScale::Currency,
+                Some("int") => ResultScale::Known(0),
+                Some("decimal") => kind["scale"]
+                    .as_u64()
+                    .and_then(|s| u8::try_from(s).ok())
+                    .map_or(ResultScale::Unknown, ResultScale::Known),
+                _ => ResultScale::Unknown,
+            }
+        });
+        let field = &case["field"];
+        if field["kind"] == "money" {
+            money += 1;
+            assert!(
+                matches!(scale, ResultScale::Currency | ResultScale::Known(0)),
+                "currency[{i}] {}: {scale:?}",
+                case["formula"]
+            );
+        } else {
+            decimal += 1;
+            let target = field["scale"].as_u64().unwrap_or_else(|| panic!("scale"));
+            assert!(
+                matches!(scale, ResultScale::Known(k) if u64::from(k) <= target),
+                "currency[{i}] {}: {scale:?}",
+                case["formula"]
+            );
+        }
+    }
+    assert!(
+        money > 0 && decimal > 0,
+        "{money} into money, {decimal} into a decimal"
+    );
+}
