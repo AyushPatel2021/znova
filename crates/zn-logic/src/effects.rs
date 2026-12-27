@@ -1052,14 +1052,7 @@ pub fn ref_checks<S: std::hash::BuildHasher>(
     let mut checks = Vec::new();
     let mut checked = Vec::new();
     for (i, column) in columns.iter().enumerate() {
-        let Some(target) = model
-            .fields()
-            .iter()
-            .find(|f| f.column() == Some(column))
-            .filter(|f| matches!(f.kind, FieldKind::Ref { .. }))
-            .and_then(|f| f.target)
-            .and_then(|t| registry.get(t))
-        else {
+        let Some(target) = checked_target(registry, model, column) else {
             continue;
         };
         let ids = new_targets(rows, current, i);
@@ -1257,6 +1250,30 @@ impl Effects<'_> {
         }
         Err(fault.into_fault())
     }
+}
+
+// ── the reference columns a write checks against delete jobs | review of #832 ──
+
+/// The model `column` of `model` points at when it is a reference whose target the registry
+/// holds: a column [`ref_checks`] checks.
+fn checked_target<'r>(registry: &'r Registry, model: &Model, column: &Ident) -> Option<&'r Model> {
+    model
+        .fields()
+        .iter()
+        .find(|f| f.column() == Some(column))
+        .filter(|f| matches!(f.kind, FieldKind::Ref { .. }))
+        .and_then(|f| f.target)
+        .and_then(|t| registry.get(t))
+}
+
+/// How many of `columns` [`ref_checks`] may check, each at most one `free_targets` condition (two
+/// binds): what a page write reserves of its binds before it sizes its chunks.
+#[must_use]
+pub fn checked_columns(registry: &Registry, model: &Model, columns: &[Ident]) -> usize {
+    columns
+        .iter()
+        .filter(|c| checked_target(registry, model, c).is_some())
+        .count()
 }
 
 #[cfg(test)]

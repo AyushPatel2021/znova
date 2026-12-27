@@ -1147,15 +1147,7 @@ async fn write_changed(
         HashMap::new()
     };
     let checked = if p.refs {
-        p.columns
-            .iter()
-            .filter(|c| {
-                model.fields().iter().any(|f| {
-                    f.column() == Some(*c)
-                        && matches!(f.kind, zn_engine::manifest::FieldKind::Ref { .. })
-                })
-            })
-            .count()
+        zn_logic::effects::checked_columns(job.registry, model, p.columns)
     } else {
         0
     };

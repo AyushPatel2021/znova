@@ -10299,12 +10299,19 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     be long index builds), taken again right before the first trigger step, the listing read once more (its
     snapshot comes after every start that held the key ended; jobs started meanwhile are drained in phase), and
     released right after the last trigger step commits; a failed step, a refusal and the connection's end release
-    it too, and a release that finds the key not held is `ZN-M079`. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
-    to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`; per wait point: the drain, each
+    it too, and a release that finds the key not held is `ZN-M079`. One hold from the first trigger step to the
+    last is enough (2026-12-27, cascade part 3b step 1b, review of #842): the planner orders a plan's steps by
+    stage (a stable sort, `zn_schema::planner`), every `AddForeignKey` is made in `Stage::ForeignKey` as a
+    `NOT VALID` catalog change, and its validation and every index come in later stages, so the span the key
+    is held over holds only short catalog steps (a key between two triggers that changes nothing at most), never
+    an index or table build; `zn-schema`'s planner tests fail a plan whose expand `AddForeignKey` steps are not one
+    block. Taking the key per run of adjacent triggers was built and dropped: it cost three statements and a wait
+    point per run for no shorter hold. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
+    to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`; per wait point: the drain, the
     retake of the key before the first trigger step, the contract lock before each contract a run runs (for the
     pending release's contract that a run of a new target runs first, its poll of the jobs found below too),
-    and the data half's one wait for the run, so a run waits at
-    most a few times that, never once per tenant) the key is released and the run
+    and the data half's one wait for the run, so a run waits at most five times that (the drain, the retake, the
+    two contracts' locks and the data half), never once per tenant) the key is released and the run
     refuses with `ZN-M096`: the tenant ids (the first ten, then how many more), the constraint names and whether
     the phase ran in part.
   - *The breaker.* The worker never moves a held tenant's jobs, so they could never end. The held tenants among the
@@ -10401,7 +10408,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     one read and one try and unlock per poll, a held tenant with a `checking` job one refusal. A tenant passed
     over for its own references adds one probe per poll (one statement, no key) while its targets are still
     being deleted, and its visit (+3 and its data step from where it stopped) once they are not
-    (`cascade/tests.rs` counts 1 for each of two polls with the job unchanged). The per-tenant budget
+    (`cascade/tests.rs` counts 1 for each of two polls with the job unchanged, and for one poll of the walk,
+    `cascade::revisit`, one statement per frozen tenant, none for a tenant not frozen, and no visit of a tenant
+    still frozen). The per-tenant budget
     of a run (`tests/skip.rs`, `PER_TENANT`) rose from 18 statements in 14 round trips to 21 in 17, and the held
     tenant run of `tests/release.rs` from 55 in 47 to 58 in 50, for this reason (59 in 51 with the `--contract`
     listing below). The data half's +3 is measured
@@ -10444,7 +10453,10 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     key, and the install's try fails while a move is in flight. Unit tests (`cascade/tests.rs`,
     Postgres): the schema half's counts, the edge key free after a step that fails after the take, the phase key
     free after a moved, a held, a passed-over and a failed tenant, the `--contract` listing's counts, the check
-    again under the contract lock (a job entering `checking` after the first listing refuses), and the lock free
+    again under the contract lock (a job entering `checking` after the first listing refuses), a contract asked for
+    on a new target (every live state, a walking job moving) that waits for a walking job and takes the lock once it
+    ends, refuses with `ZN-M091` once the wait runs out, and refuses at once in 4 statements when the jobs are all
+    `blocked`, and the lock free
     after the contract, a refusal, the deadline and a failed step. zn-sql
     `tests/across.rs`: the pager over 1,001 tables in slices.
   - *Not built here:* the comparison of a job's edges with `pg_constraint` (its start and the worker's adoption)
