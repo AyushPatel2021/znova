@@ -56,6 +56,7 @@ znova/
   spec/vectors/views.json                                 ● shared cases of the views pipeline: sources, entries, expected findings (decisions 4.4 part 3)
   spec/vectors/url.json                                   ● static link cases of zn_template::url's mail and app modes (decisions 4.4 part 5)
   spec/vectors/grammars.json                              ● names the view policy's grammars take and refuse, Rust + TS; patterns outside the subset (decisions 4.4 part 3)
+  spec/vectors/checks.json                                ● caller checks: refusals with their findings and the meaning per caller kind, Rust + TS + server (decisions 2.2)
 
   crates/                       Rust. Split only where a boundary pays (compile time, unsafe, a heavy dep)
     zn-server/                  ● HTTP wiring only, no business logic: config from env, the framework-
@@ -234,8 +235,10 @@ znova/
                                   `check/view_tree.rs` (each file's tree, `ZN-E519`, `E530`-`E533`),
                                   `check/view_patches.rs` (patch files and the merged trees,
                                   `E532`-`E538`), `tests/view_tree.rs`, `tests/view_patches.rs`,
-                                  `tests/view_vectors.rs` (`spec/vectors/views.json`) and
-                                  `benches/views_merge.rs`
+                                  `tests/view_vectors.rs` (`spec/vectors/views.json`),
+                                  `benches/views_merge.rs`,
+                                  `check/callers.rs` (caller checks, decisions 2.2: `ZN-E540`-`E543`)
+                                  and `tests/callers.rs` with `spec/vectors/checks.json`
     zn-sql/                     ● the ONLY crate that builds SQL or holds a Postgres client: query model,
                                   renderer, DDL, `Db` (tenant-scoped reads, write transactions; `Db::read` /
                                   `Tx::read`: a screen's read as one statement, `query::Read` rendered in
@@ -1897,7 +1900,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`check_backend_signals`: `pg_terminate_backend` or `pg_cancel_backend` directly after `WHERE`, `AND` or `OR`,
   since SQL may run it before the filters beside it). Also bench baselines (`check_bench_baselines`: every
   entry of `tools/bench-baselines.json` has a number for `ir` and `blocks`, so a null left for CI to fill fails
-  at commit, not in the perf job).
+  at commit, not in the perf job; an `environment` object, when present, is non-empty and names a real version for
+  each package, never an empty one or "unknown").
 - Decimal context (`check_decimal_context`, RO6), reading the index with Python's `ast`: every tracked `.py` file
   that imports `decimal` installs a context trapping both `Inexact` and `Rounded` (`setcontext` or
   `with localcontext` of such a `Context`, or `getcontext().traps[...] = True` for both), since the default one
@@ -2073,7 +2077,11 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   is measured; built in the `bench` profile, no LTO and 16 code generation units, decisions 8 "The bench
   profile") under valgrind through `tools/bench.py check`: instructions per iteration above
   `tools/bench-baselines.json` by 2 % or below it by 5 % fail, heap blocks per iteration exact, a bench
-  without a baseline or a baseline without a bench fails. `tools/check_repo.py` fails on a reporting
+  without a baseline or a baseline without a bench fails. `check`, `update` and `measure` print the dpkg
+  versions of libc6, libc6-dbg and valgrind (installing valgrind upgrades libc6, #800); the baselines file
+  holds those of its numbers in one top-level `environment` object, written by `update`; a count out of range
+  under other versions, or under a file that records none, says so and still fails; other versions with every
+  count in range are a note. `tools/check_repo.py` fails on a reporting
   method outside tests (`pub fn x(&self) -> XStats`, a `pub fn x(&self)` whose return type holds an `XStat` or
   `XStats` type, such as `-> [(&str, KeyStat); 4]`, or any `pub fn stats(&self ...)`) that
   `crates/zn-server/src/metrics.rs` does not read (the call `.x(` and the `XStats` type in its code,
@@ -2086,7 +2094,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
 - Manual bench measurement (`.github/workflows/bench-measure.yml`, `workflow_dispatch`, no inputs): builds and
   measures the branch it is dispatched on (`--ref <branch>`; no SHA, and no fork's commit can be named) as
   the `perf` job does (`tools/bench.py measure`), compares
-  nothing, and uploads `bench-measured.json` in the shape of `tools/bench-baselines.json`. Red only on a real
+  nothing, and uploads `bench-measured.json` in the shape of `tools/bench-baselines.json` (`environment`
+  included: copy it only together with all the numbers, never beside a few benches' numbers). Red only on a real
   error (build failure, no valgrind, a bench that dies, nothing measured). It runs in the branch's own
   cache scope, restores the perf job's cargo cache and never saves it. The branch must hold the workflow file
   (merge `main` first if it predates it). `tools/check_repo.py` (`check_bench_measure`,

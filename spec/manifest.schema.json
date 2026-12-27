@@ -107,7 +107,7 @@
       "properties": {
         "target": { "$ref": "#/$defs/qualified" },
         "fields": { "type": "array", "items": { "$ref": "#/$defs/field" } },
-        "disable": { "description": "Logic constraints of the target this module switches off, by name, sorted.", "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/snake" } }
+        "disable": { "description": "Logic or caller checks of the target this module switches off, by name, sorted.", "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/snake" } }
       }
     },
     "field": {
@@ -358,6 +358,19 @@
             "function": { "$ref": "#/$defs/function" },
             "depends": { "description": "Field paths the function receives; a change to one checks the row again.", "$ref": "#/$defs/names" },
             "message": { "type": "string" }
+          }
+        },
+        {
+          "description": "A caller check (decisions 2.2): a condition on the written row that names the caller ($ctx user, company or companies), judged under the caller's context on every created row and on an update when the op or the write path sets a path it reads; its depends are the paths the filter reads, derived, never stored.",
+          "type": "object",
+          "required": ["kind", "name", "filter", "message"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "const": "caller" },
+            "name": { "type": "string" },
+            "filter": { "$ref": "filter-ast.schema.json" },
+            "message": { "type": "string" },
+            "field": { "description": "The field a failure points the user at: one the filter names and a write sets.", "type": "string" }
           }
         }
       ]

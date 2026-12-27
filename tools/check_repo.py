@@ -4060,11 +4060,17 @@ def check_bench_baselines(files: list[str], cwd: Path) -> list[str]:
         return [f"{path}: missing from the index, so the baseline gate cannot run"]
     try:
         baselines = json.loads(text)
-        entries = list(baselines.items())
+        entries = dict(baselines.items())
     except (ValueError, AttributeError):
         return [f"{path}: does not parse as a JSON object"]
     errors = []
-    for name, entry in entries:
+    # The package versions the numbers were measured under (#800): not a bench, and absent in an older file.
+    environment = entries.pop("environment", None)
+    if "environment" in baselines and not (isinstance(environment, dict) and environment and all(
+            isinstance(v, str) and v and v != "unknown" for v in environment.values())):
+        errors.append(f"{path}: `environment` must be an object of package versions, written by the measurement "
+                      "(an \"unknown\" version was measured where dpkg was missing: re-measure with bench-measure)")
+    for name, entry in entries.items():
         for key in ("ir", "blocks"):
             value = entry.get(key) if isinstance(entry, dict) else None
             # json.loads also reads NaN and Infinity; a bench runs some instructions, and may allocate nothing.
@@ -4092,6 +4098,10 @@ def bench_baselines_self_test() -> None:
                             ("null", ["ir", "blocks"])):
             errors = found(f'{{"a": {entry}}}')
             assert [e.split("`")[1] for e in errors] == keys, (entry, errors)
+        assert found('{"environment": {"libc6": "1"}, "a": {"ir": 1, "blocks": 0}}') == []
+        for bad in ("null", "{}", '"1"', '{"libc6": null}', '{"libc6": ""}', '{"libc6": "unknown"}'):
+            errors = found(f'{{"environment": {bad}}}')
+            assert len(errors) == 1 and "package versions" in errors[0], (bad, errors)
         for broken in ("[", "[]"):
             assert "does not parse" in found(broken)[0], broken
         git("rm", "-q", "-f", path, cwd=root)
