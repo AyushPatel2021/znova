@@ -5237,8 +5237,8 @@ measured unless marked as a guess.
   links. The copy is evaluated in a child Node process under the permission model: read access to the
   copy and the SDK sources only, no file writes, child processes, workers, addons or network, an empty
   environment, `prlimit --as` at 2 GiB (V8's heap flag does not cover ArrayBuffers; the build refuses to
-  run without prlimit, so it is Linux-only for now) and `--core=0` (a crash writes no core file; `sandbox.ts`
-  `prlimitArgs` gives every sandbox child both), a 60 s timeout, and 4 MB caps on stdout and stderr.
+  run without prlimit, so it is Linux-only for now) and a core limit of 0, soft and hard (`sandbox.ts`
+  `prlimitArgs` builds every sandbox child's whole `prlimit` argument list), a 60 s timeout, and 4 MB caps on stdout and stderr.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
   locks the process exit functions, and seals the globals by an allowlist (`seal.ts` `sealGlobals`, lead under
   autopilot, 2026-12-27): `GLOBALS_ALLOWED` names each global left working with its reason (the language's
