@@ -109,23 +109,27 @@ impl Grammar {
         if name.len() > MAX_MATCH_BYTES {
             return false;
         }
-        let mut current = Vec::new();
-        let mut seen = vec![false; self.program.len()];
-        self.close(0, &mut current, &mut seen);
+        // Four buffers per call, reused for every character.
+        let states = self.program.len();
+        let mut current = Vec::with_capacity(states);
+        let mut next = Vec::with_capacity(states);
+        let mut stack = Vec::with_capacity(states);
+        let mut seen = vec![false; states];
+        self.close(0, &mut current, &mut seen, &mut stack);
         for c in name.chars() {
-            let mut next = Vec::new();
+            next.clear();
             seen.fill(false);
             for &pc in &current {
                 if let Some(Inst::Chars(ranges)) = self.program.get(pc)
                     && ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi)
                 {
-                    self.close(pc + 1, &mut next, &mut seen);
+                    self.close(pc + 1, &mut next, &mut seen, &mut stack);
                 }
             }
             if next.is_empty() {
                 return false;
             }
-            current = next;
+            std::mem::swap(&mut current, &mut next);
         }
         current
             .iter()
@@ -133,8 +137,15 @@ impl Grammar {
     }
 
     /// Adds `start` and every state reached from it without a character to `states`, once each.
-    fn close(&self, start: usize, states: &mut Vec<usize>, seen: &mut [bool]) {
-        let mut stack = vec![start];
+    fn close(
+        &self,
+        start: usize,
+        states: &mut Vec<usize>,
+        seen: &mut [bool],
+        stack: &mut Vec<usize>,
+    ) {
+        stack.clear();
+        stack.push(start);
         while let Some(pc) = stack.pop() {
             let Some(mark) = seen.get_mut(pc) else {
                 continue;

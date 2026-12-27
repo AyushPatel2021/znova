@@ -5,14 +5,15 @@
 //! `check::views` (`ZN-E517`, `ZN-E518`) and the generated view names there too.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::build::{Builder, origin};
 use super::{ModelRef, Origin, Registry};
-use crate::check::names::{is_blank, is_view_name};
+use crate::check::names::{is_blank, is_snake, is_view_name};
 use crate::check::{Finding, code};
-use crate::manifest::{self, MAX_VIEWS, Manifest};
+use crate::manifest::{self, MAX_VIEW_ATTR_BYTES, MAX_VIEW_PATCHES, MAX_VIEWS, Manifest};
 use crate::view_types::{Place, ViewTypes};
+use crate::views::merge::Merged;
 
 /// A view of the module set, its model resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +195,8 @@ impl Builder<'_> {
                 });
             }
         }
+        // A patch names a view of its own module or of one it depends on: stored by now.
+        self.view_patches(m);
     }
 
     /// `<module>:<name>` of the declaring module, the name a view's file name, after `previous` in
@@ -247,6 +250,206 @@ impl Builder<'_> {
         self.findings
             .push(Finding::error(code::VIEW, module, at, message).fix(fix));
         None
+    }
+}
+
+// ── View patches (docs/decisions.md 4.4 part 6) ──
+
+/// A view patch of the module set, its view a written view the patching module sees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewPatch {
+    pub declared: manifest::ViewPatch,
+    pub origin: Origin,
+}
+
+impl Registry {
+    /// Every view patch, in install order of the declaring modules, then by id: the order the merge
+    /// applies them in (`views::merge`).
+    #[must_use]
+    pub fn view_patches(&self) -> &[ViewPatch] {
+        &self.view_patches
+    }
+
+    /// Whether module `m` builds on `other` (4.4 part 6): `m` itself, or a module it depends on,
+    /// directly or through others. Read from the relation built once at load, which is built only
+    /// when a module patches a view: the merge of a view with its patches is the one asker.
+    #[must_use]
+    pub(crate) fn builds_on(&self, m: &str, other: &str) -> bool {
+        m == other || self.bases.get(m).is_some_and(|s| s.contains(other))
+    }
+
+    /// The view `id` with every patch of the module set applied in module order, exactly as `zn
+    /// check` merges it (4.4 part 6): under the element policy, each patch file `zn check` refuses
+    /// on its own left out. `None` for no written view `id`, a view whose file `zn check` refuses,
+    /// or a view policy that does not read, so a tree `zn check` did not judge is never returned.
+    #[must_use]
+    pub fn merged(&self, id: &str) -> Option<Merged> {
+        crate::check::merged_view(self, id)
+    }
+}
+
+impl Builder<'_> {
+    /// The view patches of `m`: at most [`MAX_VIEW_PATCHES`], ids `<module>:<file name>` sorted and
+    /// unique and no view's, one per view, the view's name at most `MAX_VIEW_ATTR_BYTES` (`ZN-E535`);
+    /// the view a written view of the module or of
+    /// one it depends on (`ZN-E536`).
+    fn view_patches(&mut self, m: &Manifest) {
+        let module = m.module.name.as_str();
+        if m.view_patches.len() > MAX_VIEW_PATCHES {
+            self.findings.push(
+                Finding::error(
+                    code::VIEW_PATCH,
+                    module,
+                    "/view_patches",
+                    format!(
+                        "{module} has {} view patches, more than {MAX_VIEW_PATCHES}",
+                        m.view_patches.len()
+                    ),
+                )
+                .fix(format!(
+                    "keep at most {MAX_VIEW_PATCHES} view patches in one module: one patch holds every op on its view"
+                )),
+            );
+        }
+        let mut previous: Option<&str> = None;
+        let mut patched: Vec<&str> = Vec::new();
+        for (i, p) in m.view_patches.iter().take(MAX_VIEW_PATCHES).enumerate() {
+            let at = format!("/view_patches/{i}");
+            let mut ok = self.patch_id(m, &p.id, &at, previous);
+            previous = Some(&p.id);
+            if p.view.len() > MAX_VIEW_ATTR_BYTES {
+                self.findings.push(
+                    Finding::error(
+                        code::VIEW_PATCH,
+                        module,
+                        format!("{at}/view"),
+                        format!(
+                            "the patched view's name holds {} bytes, more than {MAX_VIEW_ATTR_BYTES}",
+                            p.view.len()
+                        ),
+                    )
+                    .fix("patch a written view by <module>:<name>"),
+                );
+                continue;
+            }
+            if patched.contains(&p.view.as_str()) {
+                ok = false;
+                self.findings.push(
+                    Finding::error(
+                        code::VIEW_PATCH,
+                        module,
+                        format!("{at}/view"),
+                        format!("{module} patches {:?} in two files", p.view),
+                    )
+                    .fix("write every op on one view in one patch file"),
+                );
+            }
+            patched.push(&p.view);
+            if ok && self.patched_view(module, &p.view, &format!("{at}/view")) {
+                self.reg.view_patches.push(ViewPatch {
+                    declared: p.clone(),
+                    origin: origin(module, &at),
+                });
+            }
+        }
+    }
+
+    /// `<module>:<name>` of the declaring module, the name a patch file's, after `previous` in the
+    /// id order the build writes, and no view's: both are files of `views/`.
+    fn patch_id(&mut self, m: &Manifest, id: &str, at: &str, previous: Option<&str>) -> bool {
+        let module = m.module.name.as_str();
+        let name = id
+            .strip_prefix(module)
+            .and_then(|rest| rest.strip_prefix(':'));
+        let refused = match name {
+            None => Some(format!("view patch id {id:?} is not named {module}:<name>")),
+            Some(name) if !is_snake(name) || name.len() > 63 => Some(format!(
+                "view patch name {name:?} is not snake_case of at most 63 bytes"
+            )),
+            Some(_) if previous.is_some_and(|p| p >= id) => {
+                Some(format!("view patch {id:?} is out of order or repeated"))
+            }
+            Some(_) if m.views.iter().any(|v| v.id == id) => {
+                Some(format!("{id:?} is both a view and a view patch"))
+            }
+            Some(_) => None,
+        };
+        let Some(message) = refused else {
+            return true;
+        };
+        self.findings.push(
+            Finding::error(code::VIEW_PATCH, module, format!("{at}/id"), message)
+                .fix("rebuild the module: the build names a patch after its module and its file, sorted by id"),
+        );
+        false
+    }
+
+    /// Whether `view` is a written view `module` sees (`ZN-E536` otherwise): of the module itself or
+    /// of one it lists in `depends`, not switched off, not generated.
+    fn patched_view(&mut self, module: &str, view: &str, at: &str) -> bool {
+        let owner = view.split_once(':').map(|(owner, _)| owner);
+        let name = view.split_once(':').map_or("", |(_, name)| name);
+        let (message, fix) = match owner {
+            Some(owner) if !self.visible(module, owner) => (
+                format!("{view:?} is a view of {owner:?}, which is not in depends"),
+                format!("add {owner:?} to /module/depends"),
+            ),
+            Some(_) if self.reg.view_index.contains_key(view) => return true,
+            Some(owner)
+                if self.reg.module(owner).is_some_and(|o| {
+                    o.disabled.iter().any(|f| *f == format!("views/{name}.vue"))
+                }) =>
+            {
+                (
+                    format!("{view:?} is switched off: {owner} disables views/{name}.vue"),
+                    format!(
+                        "take views/{name}.vue off disabled in {owner}'s module.ts, or keep this patch off too"
+                    ),
+                )
+            }
+            Some(owner)
+                if ["_list", "_form", "_search"].iter().any(|s| {
+                    name.strip_suffix(s)
+                        .is_some_and(|e| self.reg.model_index.contains_key(&format!("{owner}:{e}")))
+                }) =>
+            {
+                (
+                    format!("{view:?} is a generated view, which has no tree to patch"),
+                    format!("write views/{name}.vue in {owner}, then patch it"),
+                )
+            }
+            _ => (
+                format!("no written view {view:?}"),
+                "patch a written view of this module or of one in depends, by <module>:<name>"
+                    .to_owned(),
+            ),
+        };
+        self.findings
+            .push(Finding::error(code::PATCH_TARGET, module, at, message).fix(fix));
+        false
+    }
+}
+
+impl Registry {
+    /// Builds [`Registry::builds_on`]'s relation in one pass over the modules in install order, each
+    /// after its dependencies so theirs are complete: nothing when no module patches a view.
+    pub(super) fn bases(&mut self) {
+        if self.view_patches.is_empty() {
+            return;
+        }
+        let mut bases: HashMap<String, HashSet<String>> =
+            HashMap::with_capacity(self.modules.len());
+        for m in &self.modules {
+            let mut set = HashSet::new();
+            for d in &m.depends {
+                if let Some(deeper) = bases.get(d) {
+                    set.extend(deeper.iter().cloned());
+                }
+                set.insert(d.clone());
+            }
+            bases.insert(m.name.clone(), set);
+        }
+        self.bases = bases;
     }
 }
 
