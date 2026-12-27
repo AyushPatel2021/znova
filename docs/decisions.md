@@ -21915,6 +21915,10 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   yet: the children's currencies, their recompute trigger and the SQL check come with MO2. No shipped module cuts
   to the currency before MO2 (`ZN-E470`/`ZN-E471` still refuse one), so no shipped depends change; `modules/base`
   0.6.1 and the sales example 0.2.3 only carry the new library in their bundles.
+  The generator gains one fixed currency formula (four fills): a cut to the currency inside a sum whose term reads
+  no money, over rows in another currency whose decimals (4) differ from the owner's. Such a row lists its
+  currency's decimals under its own `related`, and the case's `inputs` list `lines.currency.decimals`, so an
+  evaluator that read a row's decimals inside a sum fails the shared vectors in both languages.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

@@ -279,7 +279,12 @@ function moneyRecord(c: MoneyCase): Record<string, unknown> {
   const ref = (id: Text, more: Record<string, unknown> = {}): unknown => (id === null ? null : { id, ...more });
   const out = logicRecord({ row: { ...c.row, currency: null }, related: Object.fromEntries(Object.entries(c.related).filter(([path]) => !path.startsWith("currency."))), children: {} });
   out["currency"] = ref(c.row["currency"] ?? null, { decimals: c.related["currency.decimals"] ?? null });
-  for (const [relation, items] of Object.entries(c.children)) out[relation] = items.map((item) => ({ ...item.row, currency: ref(item.row["currency"] ?? null) }));
+  // A row's currency carries its own decimals when the case lists them (they differ from the record's).
+  const rowCurrency = (item: Related): unknown => {
+    const decimals = item.related?.["currency.decimals"];
+    return ref(item.row["currency"] ?? null, decimals === undefined ? {} : { decimals });
+  };
+  for (const [relation, items] of Object.entries(c.children)) out[relation] = items.map((item) => ({ ...item.row, currency: rowCurrency(item) }));
   return out;
 }
 
