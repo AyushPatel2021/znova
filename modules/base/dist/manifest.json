@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "name": "base",
-    "version": "0.6.0",
+    "version": "0.6.1",
     "framework": "^0.1",
     "label": "Base",
     "summary": "Users, roles, companies, currencies, countries, languages and units of measure"
@@ -1097,7 +1097,7 @@
   ],
   "logic": {
     "file": "dist/logic.js",
-    "sha256": "c6091ea3de5f5ee9e1f2207cf056a2c9a7b78ee71fdf2a510d9a6118f720002e",
+    "sha256": "477640bbe7f74f1cefe6f4e41e2e57addf816450c88113dcb1a0bdc778054882",
     "exports": [
       "base$company$check$accent_format",
       "base$company$check$color_format",
@@ -1139,51 +1139,51 @@
       },
       {
         "path": "lib/checks.ts",
-        "line": 1910
+        "line": 2098
       },
       {
         "path": "lib/layout.ts",
-        "line": 1958
+        "line": 2146
       },
       {
         "path": "models/company.ts",
-        "line": 2237
+        "line": 2425
       },
       {
         "path": "models/country.ts",
-        "line": 2288
+        "line": 2476
       },
       {
         "path": "models/currency.ts",
-        "line": 2321
+        "line": 2509
       },
       {
         "path": "models/language.ts",
-        "line": 2362
+        "line": 2550
       },
       {
         "path": "models/role.ts",
-        "line": 2401
+        "line": 2589
       },
       {
         "path": "models/unit.ts",
-        "line": 2424
+        "line": 2612
       },
       {
         "path": "models/unit_category.ts",
-        "line": 2485
+        "line": 2673
       },
       {
         "path": "models/user.ts",
-        "line": 2505
+        "line": 2693
       },
       {
         "path": "models/user_preference.ts",
-        "line": 2567
+        "line": 2755
       },
       {
         "path": "@znova/sdk/glue",
-        "line": 2614
+        "line": 2802
       }
     ]
   }

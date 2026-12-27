@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { resultScale } from "../src/arithmetic.ts";
-import { CURRENCY_SCALE, digitsOnly, hasCurrencyCut, type ManifestFormulaJson, recordFormula } from "../src/formula.ts";
+import { CURRENCY_SCALE, hasCurrencyCut, type ManifestFormulaJson, recordFormula } from "../src/formula.ts";
 import { glue, visibleFields } from "../src/glue.ts";
 import { defineModel, f, unique } from "../src/index.ts";
 import type { ManifestJson } from "../src/manifest.ts";
@@ -34,12 +34,10 @@ test("a cut to the currency is recorded as the scale currency", () => {
 test("a formula with a currency cut is told apart from one of digits only", () => {
   const cut = formula((o) => o.q.plus(o.p.round("currency")).round(2));
   assert.equal(hasCurrencyCut(cut), true);
-  assert.equal(digitsOnly(cut), undefined);
   const summed = formula((o) => o.lines.sum((l: O) => l.amount.round("currency")));
   assert.equal(hasCurrencyCut(summed), true);
   const digits = formula((o) => o.q.times(o.p, 4).round(2));
   assert.equal(hasCurrencyCut(digits), false);
-  assert.deepEqual(digitsOnly(digits), digits);
   assert.equal(hasCurrencyCut({ field: "q" }), false);
   assert.equal(hasCurrencyCut({ value: "1" }), false);
 });

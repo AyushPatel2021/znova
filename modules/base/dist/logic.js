@@ -626,6 +626,16 @@ const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
 const CODE_COMPANIES_PAGE = "ZN-L620";
 
+const CODE_NO_DECIMALS = "ZN-S360";
+
+const CODE_DECIMALS = "ZN-S363";
+
+const CODE_NO_CURRENCY = "ZN-H411";
+
+const CODE_MIXED = "ZN-H871";
+
+const MAX_CURRENCY_DECIMALS = 18;
+
 
 const DIGITS = /^-?[0-9]+$/;
 
@@ -764,7 +774,7 @@ const NONE                    = freeze([]);
        const SYSTEM_VALUES                    = freeze(["version", "created_at", "updated_at", "created_by", "updated_by"]);
 
 
-const formulas = new WeakMapOf                                                                                ();
+const formulas = new WeakMapOf                                         ();
 
 
 function getter(name        , col     )                          {
@@ -1036,19 +1046,19 @@ function idOf(v         , name        )         {
 
 
 
-       function formula(ast             , name        , out     , shape       , batch       , dec         )                {
+       function formula(ast             , name        , out     , shape       , batch       , dec         , money               )                {
   const values                    = new ArrayOf               (batch.length);
   if (batch.length > 0) {
     const Row = rowClass(shape);
-    const run = compiled(ast, dec);
+    const run = compiled(ast, dec, money);
     for (let i = 0; i < batch.length; i += 1) values[i] = run(new Row(batch, i)                                      );
   }
   return columnOf(name, out, values);
 }
 
 
-       function evaluate(ast             , row                         , dec         )                {
-  return compileFormula(ast, dec)(row);
+       function evaluate(ast             , row                         , dec         , money               )                {
+  return compileFormula(ast, dec, money)(row);
 }
 
 function decimalOf(v         )          {
@@ -1660,16 +1670,22 @@ function createdHandle(v         , rec          )                            {
 
 
 
-function compiled(ast             , dec         )                                                  {
+function compiled(ast             , dec         , money                          )      {
   let byDec = weakGet(formulas, ast);
   if (byDec === undefined) {
     byDec = new WeakMapOf();
     weakSet(formulas, ast, byDec);
   }
-  let run = weakGet(byDec, dec);
+  let entry = weakGet(byDec, dec);
+  if (entry === undefined) {
+    entry = { plain: undefined, money: new WeakMapOf() };
+    weakSet(byDec, dec, entry);
+  }
+  if (money === undefined) return (entry.plain ??= compileFormula(ast, dec));
+  let run = weakGet(entry.money, money);
   if (run === undefined) {
-    run = compileFormula(ast, dec);
-    weakSet(byDec, dec, run);
+    run = compileFormula(ast, dec, money);
+    weakSet(entry.money, money, run);
   }
   return run;
 }
@@ -1679,13 +1695,26 @@ function compiled(ast             , dec         )                               
 
 
 
-       function compileFormula(ast             , dec         )                                                  {
+       function compileFormula(ast             , dec         , money               )      {
   if (holds(ast, "value")) {
     const text = ast.value;
     return () => text;
   }
-  const run = compileNode(ast, dec);
+  const cuts = cutsToCurrency(ast);
+  if (cuts && money === undefined) throw fail(CODE_NO_DECIMALS, "a formula cuts to the currency's decimals, but its evaluator was given none (internal)");
+  const ctx                       = money === undefined ? undefined : { d: 0, money };
+  const run = compileNode(ast, dec, ctx);
+  if (!cuts || ctx === undefined) {
+    return (row) => {
+      const v = run(row);
+      return v === null || typeof v === "string" ? v : dec.formatDecimal(v);
+    };
+  }
+
+
+  const steps = pathSteps(ctx.money.decimals);
   return (row) => {
+    ctx.d = decimalsOf(walk(row, steps));
     const v = run(row);
     return v === null || typeof v === "string" ? v : dec.formatDecimal(v);
   };
@@ -1708,7 +1737,7 @@ function walk(row                         , steps                   )          {
   return at;
 }
 
-function compileNode(ast             , dec         )       {
+function compileNode(ast             , dec         , ctx                      )       {
   if (holds(ast, "field")) {
     const steps = pathSteps(ast.field);
     return (row) => decimalOf(walk(row, steps));
@@ -1721,9 +1750,11 @@ function compileNode(ast             , dec         )       {
   if (ast.op === "sum") {
     const steps = pathSteps(ast.path);
     const path = ast.path;
-    const term = compileNode(ast.of, dec);
+    const term = compileNode(ast.of, dec, ctx);
+    const mixed = mixCheck(ast, ctx);
     return (row) => {
       const items = walk(row, steps);
+      if (mixed !== undefined && isArray(items)) mixed(row, items                             );
       if (!isArray(items)) throw new TypeErrorOf(`${path} is not a list of records`);
       const present           = [];
       const list = items                             ;
@@ -1735,16 +1766,23 @@ function compileNode(ast             , dec         )       {
     };
   }
   if (ast.op === "round") {
-    const x = compileNode(ast.args[0], dec);
+    const x = compileNode(ast.args[0], dec, ctx);
     const { scale } = ast;
     const mode = modeOf(ast);
+    if (scale === CURRENCY_SCALE) {
+      const at = currencyCtx(ctx);
+      return (row) => {
+        const a = x(row);
+        return a === null ? null : dec.roundParsed(parsed(a, dec), at.d, mode);
+      };
+    }
     return (row) => {
       const a = x(row);
       return a === null ? null : dec.roundParsed(parsed(a, dec), scale, mode);
     };
   }
-  const x = compileNode(ast.args[0], dec);
-  const y = compileNode(ast.args[1], dec);
+  const x = compileNode(ast.args[0], dec, ctx);
+  const y = compileNode(ast.args[1], dec, ctx);
   switch (ast.op) {
     case "add":
       return (row) => {
@@ -1771,6 +1809,14 @@ function compileNode(ast             , dec         )       {
       }
       const { scale } = ast;
       const mode = modeOf(ast);
+      if (scale === CURRENCY_SCALE) {
+        const at = currencyCtx(ctx);
+        return (row) => {
+          const a = x(row);
+          const b = y(row);
+          return a === null || b === null ? null : dec.mulParsed(parsed(a, dec), parsed(b, dec), at.d, mode);
+        };
+      }
       return (row) => {
         const a = x(row);
         const b = y(row);
@@ -1780,6 +1826,16 @@ function compileNode(ast             , dec         )       {
     default: {
       const { scale } = ast;
       const mode = modeOf(ast);
+      if (scale === CURRENCY_SCALE) {
+        const at = currencyCtx(ctx);
+        return (row) => {
+          const a = x(row);
+          const b = y(row);
+          if (a === null || b === null) return null;
+          if (typeof b === "object" ? b.units === 0n : exec(ZERO, b) !== null) return null;
+          return dec.divParsed(parsed(a, dec), parsed(b, dec), at.d, mode);
+        };
+      }
       return (row) => {
         const a = x(row);
         const b = y(row);
@@ -1904,6 +1960,138 @@ function refuseSystem(proto        , loaded       )       {
       },
     });
   }
+}
+
+
+
+
+const CURRENCY_SCALE = "currency";
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function currencyCtx(ctx                      )           {
+  if (ctx === undefined) throw fail(CODE_NO_DECIMALS, "a formula cuts to the currency's decimals, but its evaluator was given none (internal)");
+  return ctx;
+}
+
+
+function cutsToCurrency(ast             )          {
+  if (holds(ast, "field") || holds(ast, "value")) return false;
+  if (ast.op === "sum") return cutsToCurrency(ast.of);
+  if (holds(ast, "scale") && ast.scale === CURRENCY_SCALE) return true;
+  for (let i = 0; i < ast.args.length; i += 1) {
+    const arg = ast.args[i];
+    if (arg !== undefined && cutsToCurrency(arg)) return true;
+  }
+  return false;
+}
+
+
+function fieldsOf(ast             , prefix        , out          )       {
+  if (holds(ast, "field")) {
+    push(out, prefix + ast.field);
+    return;
+  }
+  if (holds(ast, "value")) return;
+  if (ast.op === "sum") {
+    fieldsOf(ast.of, `${prefix}${ast.path}.`, out);
+    return;
+  }
+  for (let i = 0; i < ast.args.length; i += 1) {
+    const arg = ast.args[i];
+    if (arg !== undefined) fieldsOf(arg, prefix, out);
+  }
+}
+
+
+function currencyKey(v         )                {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "string") return v;
+  if (typeof v === "bigint" || typeof v === "number") return StringOf(v);
+  if (typeof v === "object") return currencyKey((v                           )["id"]);
+  throw new TypeErrorOf(`a currency reference is ${typeof v}`);
+}
+
+
+
+
+
+
+function mixCheck(sum                                              , ctx                      )                                                                                                  {
+  if (ctx === undefined) return undefined;
+  const { money } = ctx;
+  const terms = hasOwn(money, "terms") ? money.terms : undefined;
+  const owner = hasOwn(money, "currency") ? money.currency : undefined;
+  const fields = hasOwn(money, "money") ? money.money : undefined;
+  if (terms === undefined || owner === undefined || fields === undefined || !hasOwn(terms, sum.path)) return undefined;
+  const step = terms[sum.path] ?? "";
+  const moneyFields = setOf(fields);
+  const read           = [];
+  fieldsOf(sum.of, `${sum.path}.`, read);
+  let reads = false;
+  for (let i = 0; i < read.length; i += 1) if (setHas(moneyFields, read[i] ?? "")) reads = true;
+  if (!reads) return undefined;
+  const ownerSteps = pathSteps(owner);
+  const path = sum.path;
+  if ((hasOwn(money, "into") ? money.into : "money") === "decimal") {
+    return (_row, items) => {
+      let first                = null;
+      for (let i = 0; i < items.length; i += 1) {
+        const c = currencyKey((items[i] ?? {})[step]);
+        if (c === null) continue;
+        if (first === null) first = c;
+        else if (c !== first) throw fail(CODE_MIXED, `the sum of ${path} adds amounts in two currencies`);
+      }
+    };
+  }
+  return (row, items) => {
+    const mine = currencyKey(walk(row, ownerSteps));
+    if (mine === null) return;
+    for (let i = 0; i < items.length; i += 1) {
+      const c = currencyKey((items[i] ?? {})[step]);
+      if (c !== null && c !== mine) throw fail(CODE_MIXED, `the sum of ${path} adds an amount in another currency than this record's`);
+    }
+  };
+}
+
+
+function decimalsOf(v         )         {
+  if (v === null || v === undefined) throw fail(CODE_NO_CURRENCY, "this record's currency has no decimals (no currency, or one the caller cannot read)");
+  const n = typeof v === "bigint" || typeof v === "number" ? NumberOf(v) : typeof v === "string" && exec(DIGITS, v) !== null ? NumberOf(v) : -1;
+  if (!isInteger(n) || n < 0 || n > MAX_CURRENCY_DECIMALS) {
+    const shown = typeof v === "string" || typeof v === "number" || typeof v === "bigint" ? StringOf(v) : typeof v;
+    throw fail(CODE_DECIMALS, `a currency's decimals are ${shown}, not a whole number from 0 to ${StringOf(MAX_CURRENCY_DECIMALS)}`);
+  }
+  return n;
 }
 return __znHardener()({ MAX_ADDRESS, MAX_MAIL_EXTRA, MAX_MAIL_KEY, SYSTEM_VALUES, action, check, checkBatch, compileFormula, compute, defaults, evaluate, formula, frozen, frozenJson, isAddress, isMailKey, rowClass, suggest });
 })();
