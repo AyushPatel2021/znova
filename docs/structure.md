@@ -2239,9 +2239,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   deleted, both sides of a rename counted and non-ASCII paths unquoted (`git -c core.quotePath=false diff --cached
   --name-only --no-renames`; `typecheck_paths`; a `grep` that cannot run fails the commit), on the `.nvmrc` Node
   only (`use_pinned_node` loads nvm when PATH has another and refuses the commit when it still is not; RO6, after a
-  type the local Node declarations lack turned CI red twice), `pnpm lint`
-  on the same triggers and when any `.ts` or `.vue` file, `.oxlintrc.json`, the root `package.json` or
-  `pnpm-lock.yaml` is staged (`lint_paths`; a package manifest or a tsconfig changes what the type-aware rules see), and the
+  type the local Node declarations lack turned CI red twice), `pnpm lint` on the same triggers and when any
+  `.ts` or `.vue` file, `.oxlintrc.json`, the root `package.json` or `pnpm-lock.yaml` is staged (`lint_paths`; a
+  package manifest or a tsconfig changes what the type-aware rules see), and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
   `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`), as CI runs them: `--staged` never runs a self-test, and an
   allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's

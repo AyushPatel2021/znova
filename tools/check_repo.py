@@ -5934,10 +5934,19 @@ def typecheck_gate_self_test() -> None:
     # Each matcher runs with the helper it calls.
     paths = helper.group(0) + found_paths.group(0)
     lint = helper.group(0) + found_lint.group(0)
-    # The hook's code, comments left out and the helper cut: no grep is left, so no trigger reads a broken grep as
-    # "no match" (an `if grep -q` or a `grep ... || true`).
-    code = "\n".join(line for line in hook.replace(helper.group(0), "").splitlines() if not line.lstrip().startswith("#"))
-    assert not re.search(r"\bgrep\b", code), "self-test: a trigger of .githooks/pre-commit runs grep outside `matched`"
+    # The hook's code, comments left out and the helper cut: no grep of any name is left (`egrep`, `fgrep`, `zgrep`,
+    # a `$GREP`), so no trigger reads a broken grep as "no match" (an `if grep -q` or a `grep ... || true`).
+    def stray_grep(text: str) -> bool:
+        code = "\n".join(line for line in text.replace(helper.group(0), "").splitlines() if not line.lstrip().startswith("#"))
+        return re.search(r"(?<![\w$-])\w*grep\b|\$\{?GREP", code) is not None
+
+    assert not stray_grep(hook), "self-test: a trigger of .githooks/pre-commit runs grep outside `matched`"
+    # Mutation check: each planted form is found, and a comment or the helper itself is not.
+    for planted in ("if egrep -q x <<<\"$names\"; then :; fi", "if fgrep -q x <<<\"$names\"; then :; fi",
+                    "zgrep -q x f || true", "if grep -q x <<<\"$names\"; then :; fi", "$GREP -q x f || true",
+                    "${GREP} -q x f || true", "if /usr/bin/grep -q x f; then :; fi"):
+        assert stray_grep(f"{hook}{planted}\n"), f"self-test: the grep scan misses a planted {planted!r}"
+    assert not stray_grep(f"{hook}# if egrep -q x\n"), "self-test: the grep scan reads a comment as code"
     lint_block = ('linted="$(lint_paths <<<"$names")" || exit 1\nif [ -n "$typed" ] || [ -n "$linted" ]; then\n'
                   '  use_pinned_node\n  (cd "$root" && pnpm --silent lint) ||')
     assert re.search(f"^{re.escape(lint_block)}", hook, re.M), \

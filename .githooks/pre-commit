@@ -85,7 +85,8 @@ if [ -n "$typed" ]; then
 fi
 # TypeScript lint (decisions 9): the whole tree, about two seconds. Type-aware rules read the generated types as the
 # last `pnpm typecheck` wrote them; CI regenerates them first. It runs on every type check trigger (a package's
-# manifest or a tsconfig changes what the type-aware rules see), and on any `.ts` or `.vue` file or the lint config.
+# manifest or a tsconfig changes what the type-aware rules see), and on any `.ts` or `.vue` file, the lint config,
+# and the root manifest and lockfile.
 # Lint reads the working tree, not the index. check_repo.py's self-test runs `lint_paths` from this file.
 lint_paths() {
   matched "the staged paths for lint" -E '\.(ts|vue)$|^(\.oxlintrc\.json|package\.json|pnpm-lock\.yaml)$'
