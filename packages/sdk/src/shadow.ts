@@ -13,7 +13,8 @@
 //
 // The parser runs in a child process of its own (which starts the TypeScript compiler), under `prlimit`
 // with a core limit of 0 and an address space for the source it reads (`parserAddressSpace`, at most
-// `ZN_BUILD_CHECK_ADDRESS_MB`: a batch that needs more is refused before it starts), in a process group the
+// `ZN_BUILD_CHECK_ADDRESS_MB`: batches are cut to fit under it, and a folder that needs more on its own is refused
+// before its parser starts), in a process group the
 // build stops: within SHADOW_TIMEOUT_MS (`ZN_BUILD_CHECK_MS`), as soon as the child exits, and
 // when the answer is in. Its stderr is kept up to SHADOW_STDERR_BYTES for the error message, apart from
 // its stage marks (`STAGE_MARK`), of which the last names where a failed parser was; its answer is capped
@@ -198,7 +199,7 @@ async function ask(request: object, bounds: AskBounds, folders: number, bytes: n
   if (space > ceiling) {
     throw new DefinitionError(
       `the check of today, always and never${where} needs an address space of ${String(Math.ceil(space / 1024 / 1024))} MiB for its ${String(bytes)} bytes of source, more than ZN_BUILD_CHECK_ADDRESS_MB (${String(ceiling / 1024 / 1024)} MiB)`,
-      "split the largest files of the module folder, or raise ZN_BUILD_CHECK_ADDRESS_MB",
+      "make the module folder's source smaller (move generated or large data out of it), or raise ZN_BUILD_CHECK_ADDRESS_MB",
       CODES.evaluation,
     );
   }
@@ -427,7 +428,8 @@ export async function readFolders(folders: readonly ReadonlyMap<string, string>[
 /**
  * The batches of {@link batchesOf} over `sizes`, each read by one parser process: a batch's sources are
  * loaded (`load`) only when it is sent and dropped once its answers are read (`done`), so the parent holds
- * one batch of sources at a time, never every folder's.
+ * one batch of sources at a time, never every folder's. A batch holds no more source than the address space
+ * ceiling admits ({@link ceilingBytes}), so only a folder that needs more on its own is refused (ZN-M036).
  */
 async function readBatches(
   sizes: readonly FolderSize[],
@@ -437,7 +439,8 @@ async function readBatches(
   done: (index: number, read: Read) => void,
 ): Promise<void> {
   const many = sizes.length > 1;
-  for (const batch of batchesOf(sizes, bounds.batchBytes ?? SHADOW_BATCH_BYTES, bounds.batchFolders ?? SHADOW_BATCH_FOLDERS)) {
+  const maxBytes = Math.min(bounds.batchBytes ?? SHADOW_BATCH_BYTES, ceilingBytes(bounds.addressMb));
+  for (const batch of batchesOf(sizes, maxBytes, bounds.batchFolders ?? SHADOW_BATCH_FOLDERS)) {
     const sources = batch.map((i) => load(i));
     const where = many ? ` of ${batch.map((i) => shown[i] ?? "").join(", ")}` : "";
     if (sources.every((files) => files.size === 0)) {
@@ -628,6 +631,14 @@ function decodeChunks(chunks: readonly Uint8Array[]): string {
 /** The parser's address space for `bytes` of source ({@link sourceBytes}): {@link PARSER_ADDRESS_SPACE_BYTES} and {@link PARSER_ADDRESS_SPACE_PER_BYTE} per byte. */
 export function parserAddressSpace(bytes: number): number {
   return PARSER_ADDRESS_SPACE_BYTES + PARSER_ADDRESS_SPACE_PER_BYTE * bytes;
+}
+
+/**
+ * The most source bytes a parser may read under an address space ceiling of `addressMb` MiB (default
+ * `ZN_BUILD_CHECK_ADDRESS_MB`'s): the inverse of {@link parserAddressSpace}, 0 at the least ceiling.
+ */
+export function ceilingBytes(addressMb: number = CHECK_ADDRESS_MB.fallback): number {
+  return Math.max(0, Math.floor((addressMb * 1024 * 1024 - PARSER_ADDRESS_SPACE_BYTES) / PARSER_ADDRESS_SPACE_PER_BYTE));
 }
 
 /** The UTF-8 bytes of the text of every file of `folders` (file name to text): what sets the parser's address space. */

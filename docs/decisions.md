@@ -6226,14 +6226,19 @@ measured unless marked as a guess.
       and output bounds do. It counts the UTF-8 bytes of the files' text, not the bytes of the JSON request,
       whose escapes count some characters up to six times. Its growth has a top, the operator setting
       `ZN_BUILD_CHECK_ADDRESS_MB` (rule 18: a limit is a setting): a folder over the batch bound goes alone, so
-      with a raised `ZN_BUILD_COPY_BYTES` the space would otherwise grow without end. A batch that needs more is
-      refused as `ZN-M036` before its parser starts, the fix naming the setting. Its default, 10240 MiB, is what
-      a batch of 32 MB of source needs (the default copy limit of one folder and the default batch bound), so the
+      with a raised `ZN_BUILD_COPY_BYTES` the space would otherwise grow without end. Batches are cut to fit under
+      the ceiling as well as under `ZN_BUILD_CHECK_BATCH_BYTES` (each holds at most the source the ceiling admits,
+      `ceilingBytes`), so it never refuses a batch those bounds let through and could split: only a module folder
+      that needs more on its own is refused, as `ZN-M036` before its parser starts, the fix naming the setting
+      (splitting its files changes nothing, the count is the folder's total). Its default, 10240 MiB, is what a
+      batch of 32 MB of source needs (the default copy limit of one folder and the default batch bound), so the
       defaults never refuse what they let through; 2048 (no source at all) to 264192 (a folder at the copy
       limit's most, 1 GiB). Tests: the parser reads its own limits (the core limit 0 and the address space for
       requests a megabyte of two-byte characters apart, and for source the JSON escapes six times, counted in
-      source bytes); a batch at the ceiling runs and one byte over is refused without a parser; the defaults
-      agree; and every spawn of `shadow.ts` is `prlimit` with `prlimitArgs` (mutation-checked).
+      source bytes); a folder at the ceiling runs under exactly it and one byte over is refused without a parser,
+      also when it is over the batch bound too; two folders that fit only apart go to two parsers, each at or
+      under the ceiling; the defaults agree; and every spawn of `shadow.ts` is `prlimit` with `prlimitArgs`
+      (mutation-checked).
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through

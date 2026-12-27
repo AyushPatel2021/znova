@@ -48,7 +48,8 @@ export const CHECK_MS: WholeSetting = { name: "ZN_BUILD_CHECK_MS", fallback: 30_
 export const CHECK_REQUEST_MS: WholeSetting = { name: "ZN_BUILD_CHECK_REQUEST_MS", fallback: 10_000, min: 100, max: 3_600_000 };
 /**
  * Most address space the parser may be given, in MiB (`shadow.ts` `parserAddressSpace`: 2 GiB and 256 bytes
- * per byte of the batch's source); a batch that needs more is refused (ZN-M036) before the parser starts.
+ * per byte of the batch's source): batches are cut to fit under it, and a folder that needs more on its own is
+ * refused (ZN-M036) before its parser starts.
  * Default 10240, what a batch of 32 MB of source needs (the default copy limit of one folder and batch
  * size), so the defaults never refuse what they let through; 2048 (the parser with no source) to 264192
  * (a folder at the copy limit's most, 1 GiB).

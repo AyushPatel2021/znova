@@ -14,7 +14,7 @@ import * as url from "node:url";
 
 import { DefinitionError } from "../src/errors.ts";
 import { CHECK_ADDRESS_MB, CHECK_BATCH_BYTES, COPY_BYTES, wholeSetting } from "../src/settings.ts";
-import { batchesOf, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, PARSER_ADDRESS_SPACE_BYTES, PARSER_ADDRESS_SPACE_PER_BYTE, parserAddressSpace, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_STDERR_BYTES, sourceBytes } from "../src/shadow.ts";
+import { batchesOf, ceilingBytes, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, PARSER_ADDRESS_SPACE_BYTES, PARSER_ADDRESS_SPACE_PER_BYTE, parserAddressSpace, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_STDERR_BYTES, sourceBytes } from "../src/shadow.ts";
 import { build, MODULE_TS, REPO, withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
@@ -703,11 +703,15 @@ test("the address space ceiling's defaults admit what the default bounds let thr
   for (const out of ["2047", "264193"]) {
     assert.throws(() => wholeSetting(CHECK_ADDRESS_MB, undefined, { ZN_BUILD_CHECK_ADDRESS_MB: out }), new RegExp(`ZN-M122: ZN_BUILD_CHECK_ADDRESS_MB is "${out}"`));
   }
+  // The most source a parser may read under a ceiling: the inverse of parserAddressSpace.
+  assert.equal(ceilingBytes(), CHECK_BATCH_BYTES.fallback);
+  assert.equal(ceilingBytes(2048), 0);
+  assert.equal(ceilingBytes(2049), 4096);
   // Source bytes are the UTF-8 bytes of the texts of every folder, never of the names.
   assert.equal(sourceBytes([new Map([["a-long-file-name.ts", "ab\u00e9"]]), new Map([["b.ts", "\u{1f600}"]])]), 4 + 4);
 });
 
-test("a batch at the address space ceiling runs under exactly it, and one byte of source over is refused before any parser starts (ZN-M036)", async () => {
+test("a folder at the address space ceiling runs under exactly it, and one byte of source over is refused before its parser starts (ZN-M036)", async () => {
   const limits = new URL("./fixtures/shadow/limits.ts", import.meta.url).pathname;
   // 2048 MiB and 256 bytes per byte of source: 4096 bytes need exactly 2049 MiB.
   const ceiling = 2049;
@@ -726,18 +730,37 @@ test("a batch at the address space ceiling runs under exactly it, and one byte o
   assert.ok(over instanceof DefinitionError, String(over));
   assert.equal(over.code, "ZN-M036");
   assert.equal(over.reason, "the check of today, always and never needs an address space of 2050 MiB for its 4097 bytes of source, more than ZN_BUILD_CHECK_ADDRESS_MB (2049 MiB)");
-  assert.equal(over.fix, "split the largest files of the module folder, or raise ZN_BUILD_CHECK_ADDRESS_MB");
-  // A batch of many folders counts the source of all of them, and names them.
-  const two = (bytes: number): Map<string, string>[] => [at(2048), at(bytes)];
-  const batched = await readFolders(two(2048), { timeoutMs: FAR_MS, parser: limits, addressMb: ceiling }).then(
-    () => "the parser did not fail",
-    (e: unknown) => String(e),
-  );
-  assert.equal(Number(/^Max address space\s+(\d+)/m.exec(batched)?.[1]), ceiling * 1024 * 1024, batched);
-  await assert.rejects(
-    () => readFolders(two(2049), { timeoutMs: FAR_MS, parser: limits, addressMb: ceiling }),
-    (e: unknown) => e instanceof DefinitionError && e.code === "ZN-M036" && e.reason === "the check of today, always and never of folder 1, folder 2 needs an address space of 2050 MiB for its 4097 bytes of source, more than ZN_BUILD_CHECK_ADDRESS_MB (2049 MiB)",
-  );
+  assert.equal(over.fix, "make the module folder's source smaller (move generated or large data out of it), or raise ZN_BUILD_CHECK_ADDRESS_MB");
+});
+
+test("folders are batched to fit under the address space ceiling: two that fit only apart go to two parsers, each at or under it", async () => {
+  await withScratch(async (dir) => {
+    const limits = new URL("./fixtures/shadow/limits.ts", import.meta.url).pathname;
+    const ceiling = 2049;
+    const log = join(dir, "parser.log");
+    writeFileSync(log, "");
+    // A folder of `bytes` bytes of source, its parser-log.ts (which makes the parser log its address space) included.
+    const named = `// ${log}\n`;
+    const folder = (bytes: number): Map<string, string> => new Map([["parser-log.ts", named], ["a.ts", `//${"x".repeat(bytes - named.length - 2)}`]]);
+    const spaces = (): number[] => readFileSync(log, "utf8").split("\n").filter((line) => line !== "").map((line) => Number(line.replace("space ", "")));
+    const bounds = { timeoutMs: FAR_MS, parser: limits, addressMb: ceiling };
+    // Together at the ceiling: one parser, under exactly it.
+    await readFolders([folder(2048), folder(2048)], bounds);
+    assert.deepEqual(spaces(), [ceiling * 1024 * 1024]);
+    // One byte more together: two parsers, each at or under the ceiling, never a refusal.
+    writeFileSync(log, "");
+    const reads = await readFolders([folder(2048), folder(2049)], bounds);
+    assert.equal(reads.length, 2);
+    assert.deepEqual(spaces(), [PARSER_ADDRESS_SPACE_BYTES + 2048 * PARSER_ADDRESS_SPACE_PER_BYTE, PARSER_ADDRESS_SPACE_BYTES + 2049 * PARSER_ADDRESS_SPACE_PER_BYTE]);
+    assert.ok(spaces().every((space) => space <= ceiling * 1024 * 1024), spaces().join(", "));
+    // A folder over both the batch bound and the ceiling goes alone and is refused, with no parser started.
+    writeFileSync(log, "");
+    await assert.rejects(
+      () => readFolders([folder(4097)], { ...bounds, batchBytes: 1000 }),
+      (e: unknown) => e instanceof DefinitionError && e.code === "ZN-M036" && e.reason === "the check of today, always and never needs an address space of 2050 MiB for its 4097 bytes of source, more than ZN_BUILD_CHECK_ADDRESS_MB (2049 MiB)",
+    );
+    assert.deepEqual(spaces(), [], "no parser started");
+  });
 });
 
 test("a build passes its address space ceiling to the parser: a module folder over it fails as ZN-M036 naming the setting", async () => {

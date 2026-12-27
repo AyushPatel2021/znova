@@ -78,7 +78,8 @@ ZN_BUILD_CHECK_REQUEST_MS milliseconds for each answer of the TypeScript compile
 10000, 100 to 3600000; the request for the batch's syntax trees gets it once per folder); a compiler
 that does not answer in time is stopped and the batch tried once more. A parser gets 2 GiB of address
 space and 256 bytes more per byte of its batch's source, at most ZN_BUILD_CHECK_ADDRESS_MB MiB
-(default 10240, 2048 to 264192); a batch that needs more is ZN-M036. A value out of range is ZN-M122.
+(default 10240, 2048 to 264192): batches are cut to fit under it, and a folder that needs more on its
+own is ZN-M036. A value out of range is ZN-M122.
 
 A module folder's definitions (everything but node_modules, dist, .git and the top-level data/ and
 demo/ folders, which hold shipped records that install reads from the folder and are never copied,
