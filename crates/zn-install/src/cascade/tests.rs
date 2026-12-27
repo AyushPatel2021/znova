@@ -1124,3 +1124,70 @@ async fn an_asked_contract_on_a_new_target_waits_for_a_walking_job_that_ends() -
     assert!(!contract_held(&probe).await?, "free after the contract");
     Ok(())
 }
+
+// ── one poll of the walk: frozen tenants are probed only | review of #832 ──
+
+#[tokio::test]
+async fn a_poll_probes_each_frozen_tenant_once_and_visits_only_the_others() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, _m, _probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    // Tenant 1: a fencing job holding record 7 of zt_head.
+    owner
+        .script(
+            "SELECT set_config('zn.tenant_id', '1', false); \
+             WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges) \
+               VALUES (1, 'zt_head', 'fencing', decode(repeat('ab', 32), 'hex')) RETURNING id) \
+             INSERT INTO zn_cascade_work (tenant_id, model, id, job) \
+             SELECT 1, 'zt_head', 7, id FROM job",
+        )
+        .await?;
+    let met = vec![zn_logic::effects::Checked {
+        target: "demo:head".to_owned(),
+        table: zn_sql::Ident::new("zt_head")?,
+        ids: vec![7],
+    }];
+    // Tenant 1 frozen on record 7, tenant 2 waiting for its own job (not frozen), tenant 3
+    // frozen on the same record of its own tenant, which no job of tenant 3 deletes.
+    let waiting = || {
+        vec![
+            (TenantId(1), Some(met.clone())),
+            (TenantId(2), None),
+            (TenantId(3), Some(met.clone())),
+        ]
+    };
+    let count = |statements: u32| zn_testkit::Budget {
+        statements,
+        round_trips: statements,
+    };
+    // Each poll while the job lasts: one probe per frozen tenant, none for the other; tenant 1
+    // stays waiting without a visit, the others are visited.
+    for poll in 1..=2 {
+        let (split, sent) = zn_testkit::measure(super::revisit(t.db(), waiting())).await;
+        let (still, visit) = split?;
+        count(2).check(&format!("poll {poll}"), sent)?;
+        assert_eq!(
+            still.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            [TenantId(1)]
+        );
+        assert_eq!(visit, [TenantId(2), TenantId(3)]);
+    }
+    // No frozen tenant: nothing sent.
+    let (split, sent) =
+        zn_testkit::measure(super::revisit(t.db(), vec![(TenantId(2), None)])).await;
+    assert_eq!(split?.1, [TenantId(2)]);
+    count(0).check("none frozen", sent)?;
+    // The job goes: the same probes, and tenant 1 is visited again.
+    owner
+        .script(
+            "SELECT set_config('zn.tenant_id', '1', false); \
+             DELETE FROM zn_cascade WHERE tenant_id = 1",
+        )
+        .await?;
+    let (split, sent) = zn_testkit::measure(super::revisit(t.db(), waiting())).await;
+    let (still, visit) = split?;
+    count(2).check("after the job", sent)?;
+    assert_eq!(still.len(), 0, "nothing still frozen");
+    assert_eq!(visit, [TenantId(1), TenantId(2), TenantId(3)]);
+    Ok(())
+}

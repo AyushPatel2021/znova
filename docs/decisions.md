@@ -10382,7 +10382,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     one read and one try and unlock per poll, a held tenant with a `checking` job one refusal. A tenant passed
     over for its own references adds one probe per poll (one statement, no key) while its targets are still
     being deleted, and its visit (+3 and its data step from where it stopped) once they are not
-    (`cascade/tests.rs` counts 1 for each of two polls with the job unchanged). The per-tenant budget
+    (`cascade/tests.rs` counts 1 for each of two polls with the job unchanged, and for one poll of the walk,
+    `cascade::revisit`, one statement per frozen tenant, none for a tenant not frozen, and no visit of a tenant
+    still frozen). The per-tenant budget
     of a run (`tests/skip.rs`, `PER_TENANT`) rose from 18 statements in 14 round trips to 21 in 17, and the held
     tenant run of `tests/release.rs` from 55 in 47 to 58 in 50, for this reason (59 in 51 with the `--contract`
     listing below). The data half's +3 is measured
