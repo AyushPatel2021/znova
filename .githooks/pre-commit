@@ -52,6 +52,21 @@ fixture_versions() {
   [ -n "$listed" ] || { echo "pre-commit: $1 holds no version folder" >&2; return 1; }
   sort -n <<<"$listed"
 }
+# Type checks (routine RO6; the lesson repeated on 2026-11-22 and 2026-12-27): a staged `.ts` or `.vue` file, or a
+# `tsconfig*.json`, under packages/, modules/ or spec/ (or a tsconfig at the root, which those extend) runs CI's own
+# `pnpm typecheck`, about 10 s on the VM: lint does not run tsc, and a WIP push once turned CI red on a type the local
+# Node declarations lack. Deletions count too. It reads the working tree, like lint. check_repo.py's self-test runs
+# `typecheck_paths` from this file.
+typecheck_paths() {
+  local rc=0
+  grep -E '^((packages|modules|spec)/(.*/)?[^/]*\.(ts|vue)|((packages|modules|spec)/(.*/)?)?tsconfig[^/]*\.json)$' || rc=$?
+  [ "$rc" -le 1 ] || { echo "pre-commit: cannot match the staged paths for the type check" >&2; return 1; }
+}
+typed="$(typecheck_paths <<<"$names")" || exit 1
+if [ -n "$typed" ]; then
+  use_pinned_node
+  (cd "$root" && pnpm --silent typecheck) || { echo "pre-commit: 'pnpm typecheck' failed: fix the types and stage the result" >&2; exit 1; }
+fi
 # TypeScript lint (decisions 9): the whole tree, about two seconds. Type-aware rules read the generated types as the
 # last `pnpm typecheck` wrote them; CI regenerates them first.
 # Lint reads the working tree, not the index.

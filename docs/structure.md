@@ -2190,7 +2190,12 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `check_repo.py` `check_ts_whitespace` refuses CRLF, a trailing blank, a tab indent and a missing final newline
   in `.ts`, `.vue` and `.css` files outside `dist/`.
 - `.githooks/pre-commit` (under `set -euo pipefail`, with git's output captured before it is tested, so a failing
-  git fails the commit instead of skipping a gate, #676): guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged, `pnpm lint`
+  git fails the commit instead of skipping a gate, #676): guard, `check_repo --staged`, `cargo fmt --check` when a `.rs` file is staged,
+  `pnpm typecheck` (the command CI's TypeScript job runs, on the working tree, about 10 s on the VM cold or warm)
+  when a `.ts`, `.vue` or `tsconfig*.json` under `packages/`, `modules/` or `spec/`, or a `tsconfig*.json` at the
+  root, is staged or deleted (`typecheck_paths`; a `grep` that cannot run fails the commit), on the `.nvmrc` Node
+  only (`use_pinned_node` loads nvm when PATH has another and refuses the commit when it still is not; RO6, after a
+  type the local Node declarations lack turned CI red twice), `pnpm lint`
   when a TypeScript file is staged, and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
   `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`), as CI runs them: `--staged` never runs a self-test, and an
@@ -2204,4 +2209,6 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   freezes `schema.lock.json` (RO6). It assumes sources are staged as they are on disk. The fixture's version
   folders are listed first (`fixture_versions`): a folder that is gone, cannot be listed or holds no version fails
   the commit, never builds nothing and passes; `pnpm build:upgrade` (CI's frozen build) fails the same way, and
-  `check_repo.py`'s self-test runs both as written (#745).
+  `check_repo.py`'s self-test runs both as written (#745), and runs `typecheck_paths` and `use_pinned_node` as
+  written too (paths that must and must not trigger the type check, a broken `grep`, a stand-in `node` of another
+  version and of the pinned one) and holds the hook's command equal to CI's.

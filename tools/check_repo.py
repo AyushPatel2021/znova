@@ -608,6 +608,7 @@ def self_test() -> None:
     test_only_forward_self_test()
     schema_copies_self_test()
     status_review_self_test()
+    typecheck_gate_self_test()
     print("check_repo self-test passed")
 
 
@@ -5906,6 +5907,60 @@ def status_review_self_test() -> None:
         assert check_status_review([], root, False, "base") == [f"docs/status.md:7: {STATUS_REVIEW_FIX}"]
     assert "check_status_review(files, cwd, staged, base)" in inspect.getsource(run), \
         "run() must call check_status_review"
+
+
+
+# ── The pre-commit type check | RO6 ──
+
+# `.githooks/pre-commit` runs CI's `pnpm typecheck` when a staged `.ts`, `.vue` or `tsconfig*.json` lies under
+# packages/, modules/ or spec/ (or a tsconfig at the root), on the .nvmrc Node only. Run here as written: the hook's
+# `typecheck_paths` over paths that must and must not trigger it, and with a `grep` that cannot run (it must fail,
+# never read as nothing staged); `use_pinned_node` with a stand-in `node` of another version (refused) and of the
+# pinned one; and the block that calls them, which must run the very command CI's TypeScript job runs.
+def typecheck_gate_self_test() -> None:
+    repo = Path(__file__).resolve().parent.parent
+    hook = (repo / ".githooks/pre-commit").read_text()
+    paths = re.search(r"^typecheck_paths\(\) \{\n.*?^\}\n", hook, re.S | re.M)
+    pinned = re.search(r"^use_pinned_node\(\) \{\n.*?^\}\n", hook, re.S | re.M)
+    assert paths and pinned, "self-test: .githooks/pre-commit has no typecheck_paths or use_pinned_node function"
+    assert re.search(r'^typed="\$\(typecheck_paths <<<"\$names"\)" \|\| exit 1\nif \[ -n "\$typed" \]; then\n  use_pinned_node\n'
+                     r'  \(cd "\$root" && pnpm --silent typecheck\) \|\| \{ echo "pre-commit: \'pnpm typecheck\' failed', hook, re.M), \
+        "self-test: the hook runs `pnpm typecheck` on the pinned Node when typecheck_paths matches"
+    assert re.search(r"^\s*pnpm typecheck$", (repo / ".github/workflows/ci.yml").read_text(), re.M), \
+        "self-test: CI's TypeScript job runs `pnpm typecheck`, the command the hook runs"
+    must = ["packages/sdk/src/seal.ts", "packages/sdk/types/node.d.ts", "packages/sdk/test/fixtures/a.ts",
+            "modules/base/models/contact.ts", "spec/examples/crm/views/lead.vue", "spec/upgrade/fixture/2/m/module.ts",
+            "packages/sdk/tsconfig.json", "spec/tsconfig.json", "tsconfig.fixture.json", "tsconfig.base.json"]
+    never = ["docs/a.ts", "tools/a.ts", "crates/zn-server/a.ts", "packages/sdk/src/a.tsx", "packages/sdk/README.md",
+             "modules/base/dist/logic.js", "packages/sdk/src/a.ts.orig", "docs/tsconfig.json", "package.json",
+             "packages/sdk/tsconfig.json.bak"]
+
+    def match(text: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["bash", "-c", f"set -euo pipefail\n{paths.group(0)}typecheck_paths"], input=text,
+                              capture_output=True, text=True, check=False, env=env)
+
+    found = match("\n".join(must + never) + "\n")
+    assert found.returncode == 0 and found.stdout.splitlines() == must, found
+    nothing = match("\n".join(never) + "\n")
+    assert nothing.returncode == 0 and nothing.stdout == "", nothing
+    with tempfile.TemporaryDirectory() as tmp:
+        bin_dir = Path(tmp) / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "grep").write_text("#!/bin/sh\nexit 2\n")
+        (bin_dir / "grep").chmod(0o755)
+        broken = match("packages/sdk/src/seal.ts\n", {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"})
+        assert broken.returncode != 0 and "cannot match the staged paths" in broken.stderr, broken
+        want = "v" + (repo / ".nvmrc").read_text().strip()
+        for version, ok in (("v1.0.0", False), (want, True)):
+            (bin_dir / "node").write_text(f"#!/bin/sh\necho {version}\n")
+            (bin_dir / "node").chmod(0o755)
+            env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": tmp, "NVM_DIR": str(Path(tmp) / "no-nvm")}
+            run = subprocess.run(["bash", "-c", f'set -euo pipefail\nroot="$1"\n{pinned.group(0)}use_pinned_node', "t",
+                                  str(repo)], capture_output=True, text=True, check=False, env=env)
+            if ok:
+                assert run.returncode == 0, run
+            else:
+                assert run.returncode != 0 and f"need Node {want}" in run.stderr, run
 
 
 if __name__ == "__main__":
