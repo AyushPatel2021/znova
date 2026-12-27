@@ -25770,6 +25770,13 @@ measurement asks for one).
   the release binary's inlining across crates. When the gate moves with no change to a benched path,
   re-measure through `bench-measure.yml`, and revisit `codegen-units` if that recurs. The cache key holds
   no profile, so a later `[profile.bench]` change renames it again.
+- **The bench environment is recorded, not pinned** (lead, 2026-12-27, autopilot; #800, rule 20). Installing the
+  pinned valgrind brings libc6-dbg from the distribution's updates, which upgrades libc6, so the C library under
+  the counts moves (guess until measured: how far it moves a count). `tools/bench.py` prints the versions of
+  libc6, libc6-dbg and valgrind and the baselines file holds those of its numbers (`environment`). A count out
+  of range under other versions still fails, and names the change: passing it would let a real regression in
+  with any package update. Other versions with counts in range are a note, so an update alone breaks nothing.
+  Pinning libc was not chosen: the archive drops superseded updates, so a pinned version stops installing.
 - **Heap blocks are exact** (b-flake, 2026-12-26, autopilot; #728, rule 20). The gate's heap-block check
   stays exact (to 0.01 per iteration), so every allocation a bench makes, start-up included, must not depend
   on timing: `tools/bench.py` subtracts a 0-iteration run from an N-iteration run, and a block made in only
