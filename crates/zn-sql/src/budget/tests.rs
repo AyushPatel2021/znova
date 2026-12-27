@@ -239,3 +239,67 @@ fn a_row_membership_over_the_root_id_pages_by_its_rows() {
         assert_eq!(q.cells(), u64::MAX, "{:?}", q.root.filter);
     }
 }
+
+// ── The grouped records read (#602) ──
+
+/// `groups` groups by `keys` terms with `measures` measures and `ref_keys` `ref` keys, `cap`
+/// records of `columns` columns and one ref each.
+fn grouped(
+    groups: Option<u32>,
+    keys: usize,
+    measures: usize,
+    ref_keys: usize,
+    cap: u32,
+    columns: usize,
+) -> crate::query::GroupedRead {
+    crate::query::GroupedRead {
+        groups: crate::query::Aggregate {
+            tenant: TenantId(1),
+            from: table("t0"),
+            group_by: cols("t0", keys),
+            measures: vec![(crate::query::Agg::Count, None); measures],
+            filter: Cond::True,
+            limit: groups,
+        },
+        key_refs: (0..ref_keys)
+            .map(|i| join("t0", &format!("k{i}")))
+            .collect(),
+        records: crate::query::GroupRecords {
+            from: table("g1"),
+            columns: cols("g1", columns),
+            keys: cols("g1", keys).into_iter().map(|c| (c, true)).collect(),
+            filter: Cond::True,
+            refs: vec![join("g1", "r1")],
+            files: vec![],
+            order: vec![],
+            cap,
+            names: vec![],
+        },
+    }
+}
+
+#[test]
+fn a_grouped_read_counts_each_groups_head_and_its_records_plus_one() {
+    // 20 groups x (2 keys + 2 x 1 ref key + 3 measures + 1 array + 21 x (8 + 2)).
+    let q = grouped(Some(20), 2, 3, 1, 20, 8);
+    assert_eq!(q.cells(), 20 * (2 + 2 + 3 + 1 + 21 * 10));
+    // No grouping is one group, whatever the limit; no limit with a grouping has no bound.
+    assert_eq!(grouped(Some(80), 0, 1, 0, 0, 1).cells(), 1 + 1 + 3);
+    assert_eq!(grouped(None, 1, 1, 0, 0, 1).cells(), u64::MAX);
+    // The bound: at it the read passes, one under it is refused.
+    let at = q.cells();
+    assert!(super::check_grouped(&q, at).is_ok());
+    assert_eq!(
+        super::check_grouped(&q, at - 1),
+        Err(DbError::AnswerCells {
+            asked: at,
+            max: at - 1
+        })
+    );
+    // Saturates: a huge cap never wraps.
+    assert_eq!(
+        grouped(Some(u32::MAX), 1, 1, 0, u32::MAX, 1000).cells(),
+        u64::MAX
+    );
+    assert!(MAX_ANSWER_CELLS > q.cells());
+}

@@ -876,3 +876,125 @@ mod tests {
         assert_eq!(Widths::joins_raw(&[], &[photo], &none), 0);
     }
 }
+
+// ── The grouped records read (docs/decisions.md 4.2 part 3, #602) ──
+
+/// A grouped records page around its groups: `{"groups":[],"next":null,"refs":{}}` (a cursor in
+/// place of `null` is counted with the last group).
+const GROUPED: u64 = 35;
+/// A group of a grouped records page around its values: `{"count":,"key":[],"next":,
+/// "records":[],"values":[]}` and a comma (its `next`, `null` or a cursor, counted beside it).
+const GROUP_RECORDS: u64 = 53;
+
+/// What one grouped read's answer adds around its values, worked out once per read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct GroupWidths {
+    /// Per record column: its key and punctuation.
+    columns: Vec<u64>,
+    /// The records' sort keys' places among their columns (a group's `next` cursor).
+    order: Vec<usize>,
+    /// The page around its groups, with a `refs` key per join.
+    envelope: u64,
+}
+
+impl GroupWidths {
+    pub(super) fn new(q: &crate::query::GroupedRead) -> Self {
+        let r = &q.records;
+        let joins = q.key_refs.len() + r.refs.len();
+        Self {
+            columns: r
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(c, col)| key(col, r.names.get(c)))
+                .collect(),
+            order: places(&r.columns, &r.order),
+            envelope: GROUPED.saturating_add(super::bytes(joins).saturating_mul(MODEL + 6)),
+        }
+    }
+
+    /// The page around its groups, before any group.
+    pub(super) fn envelope(&self) -> u64 {
+        self.envelope
+    }
+
+    fn column(&self, c: usize) -> u64 {
+        self.columns.get(c).copied().unwrap_or(NAME + 4)
+    }
+
+    /// A group without its records' rows and its `next`: its count, keys, measures and its `ref`
+    /// keys' `refs` entries.
+    pub(super) fn fixed(
+        keys: &[Option<Value>],
+        values: &[Option<Value>],
+        key_refs: &[Joined],
+    ) -> u64 {
+        let listed = |vs: &[Option<Value>]| {
+            vs.iter()
+                .map(|v| value(v.as_ref()).saturating_add(1))
+                .fold(0, u64::saturating_add)
+        };
+        GROUP_RECORDS
+            .saturating_add(listed(keys))
+            .saturating_add(listed(values))
+            .saturating_add(refs(key_refs))
+    }
+
+    /// One record of a group, with its references' `refs` entries and its files.
+    pub(super) fn element(&self, row: &NestedRow) -> u64 {
+        RECORD
+            .saturating_add(values(&row.columns, &row.deferred, |c| self.column(c)))
+            .saturating_add(refs(&row.refs))
+            .saturating_add(files(&row.files))
+    }
+
+    /// One record of a group from its values in wire form (`fields`: its columns, then its
+    /// references' and files').
+    pub(super) fn element_raw(&self, r: &crate::query::GroupRecords, fields: &[Field<'_>]) -> u64 {
+        let width = self.columns.len();
+        let values = fields
+            .iter()
+            .take(width)
+            .enumerate()
+            .map(|(c, (ty, b))| self.column(c).saturating_add(raw(ty, *b)))
+            .fold(0, u64::saturating_add);
+        let joins = fields.get(width..).unwrap_or(&[]);
+        RECORD
+            .saturating_add(values)
+            .saturating_add(Widths::joins_raw(&r.refs, &r.files, joins))
+    }
+
+    /// A group's `next`: `null` when its records were not cut, else the cursor after `last` (from
+    /// the start when none was kept).
+    pub(super) fn next(&self, more: bool, last: Option<&NestedRow>) -> u64 {
+        if !more {
+            return 4;
+        }
+        let keys = last.map_or(0, |r| keys(&self.order, &r.columns));
+        cursor(self.order.len(), keys)
+    }
+
+    /// [`GroupWidths::next`], the last record kept in wire form.
+    pub(super) fn next_raw(&self, more: bool, last: Option<&[Field<'_>]>) -> u64 {
+        if !more {
+            return 4;
+        }
+        let keys = last.map_or(0, |fields| {
+            self.order
+                .iter()
+                .filter_map(|&c| fields.get(c))
+                .map(|(ty, b)| raw(ty, *b).saturating_add(1))
+                .fold(0, u64::saturating_add)
+        });
+        cursor(self.order.len(), keys)
+    }
+
+    /// The page's `next` cursor after the group whose keys are `keys`, with its key.
+    pub(super) fn page_next(keys: &[Option<Value>]) -> u64 {
+        let sizes = keys
+            .iter()
+            .map(|v| value(v.as_ref()).saturating_add(1))
+            .fold(0, u64::saturating_add);
+        cursor(keys.len(), sizes).saturating_add(2)
+    }
+}

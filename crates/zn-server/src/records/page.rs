@@ -9,7 +9,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Map, Value as Json, json};
-use zn_sql::query::Read;
+use zn_sql::query::{GroupedRead, Read};
 use zn_sql::render::MAX_LIMIT;
 
 use crate::error::ApiError;
@@ -189,6 +189,44 @@ pub(crate) fn too_wide(asked: u64, max: u64) -> ApiError {
     .fix("ask for fewer fields; the operator may raise ZN_ANSWER_CELLS");
     e.extra = Some(Box::new(("limits", Json::Object(limits))));
     e
+}
+
+// ── The grouped records read (docs/decisions.md 4.2 part 3, #602) ──
+
+/// Cuts the grouped read `read` to fit `max` values ([`GroupedRead::cells`]), with no statement:
+/// unchanged when it fits; else every group's records to the largest equal number of at least one
+/// that fits the whole page (each group so cut reads one more and says so, its `next` set); else
+/// one record a group and the most groups that fit (the page then carries `next`); one group with
+/// one record still over is refused.
+///
+/// # Errors
+/// `422 ZN-H450` when one group with one record still holds more than `max`.
+pub fn fit_grouped(read: &mut GroupedRead, max: u64) -> Result<(), ApiError> {
+    if read.cells() <= max {
+        return Ok(());
+    }
+    let asked = read.records.cap.max(1);
+    let mut probe = read.clone();
+    let mut fits = |cap: u32, groups: Option<u32>| {
+        probe.records.cap = cap;
+        probe.groups.limit = groups;
+        probe.cells() <= max
+    };
+    let limit = read.groups.limit;
+    if let Some(cap) = largest(1, asked, |cap| fits(cap, limit)) {
+        read.records.cap = cap;
+        return Ok(());
+    }
+    let groups = limit.unwrap_or(1);
+    let Some(n) = largest(groups.min(1), groups, |n| fits(1, Some(n))).filter(|&n| n > 0) else {
+        let mut one = read.clone();
+        one.records.cap = 1;
+        one.groups.limit = Some(1);
+        return Err(too_wide(one.cells(), max));
+    };
+    read.records.cap = 1;
+    read.groups.limit = Some(n);
+    Ok(())
 }
 
 #[cfg(test)]

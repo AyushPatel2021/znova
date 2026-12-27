@@ -6,7 +6,7 @@
     {"id": "contacts:contact_list", "kind": "list", "model": "contacts:contact"}
   ],
   "sales": [
-    {"id": "sales:contact_list", "kind": "list", "model": "contacts:contact", "label": "Customers", "group_by": ["sale_warning"]},
+    {"id": "sales:contact_list", "kind": "list", "model": "contacts:contact", "label": "Customers", "group_by": ["kind"]},
     {"id": "sales:order_list", "kind": "list", "model": "sales:order", "group_by": ["state", "customer"]},
     {"id": "sales:order_timeline", "kind": "timeline", "model": "sales:order", "start": "ordered_on", "rows": 7}
   ]

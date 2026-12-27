@@ -30,6 +30,8 @@ use crate::physical::{FieldKey, ModelKey};
 use crate::registry::{SortColumn, never_null};
 
 mod listed;
+// Appended: a view's default grouping as a declared path (docs/decisions.md 4.2 part 3, #602).
+mod grouped;
 
 /// Longest `string` (in characters) the planner indexes: a B-tree entry holds at most about 2,700
 /// bytes, and 600 characters of four bytes each, with the tenant and id beside them, stay below it.
@@ -57,6 +59,8 @@ pub enum Use {
     Login,
     /// A `ref` or `ref_many` field.
     Reference,
+    /// A term of the named view's default grouping (`grouped`).
+    Grouping(String),
 }
 
 /// How the planned schema serves a need.
@@ -184,6 +188,18 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
                 Use::Login,
                 Read::by(Op::Eq),
             );
+        }
+        for (i, view) in manifest.views.iter().enumerate() {
+            let depends = &manifest.module.depends;
+            // A term the grouping check refuses ends the terms, as a bucket does: an index without
+            // it would not be in the page's order.
+            let terms = grouped::shown(view)
+                .take_while(|(_, f)| grouped::groupable(&index, module, depends, &view.model, f));
+            for (k, field) in terms {
+                let pointer = format!("/views/{i}/group_by/{k}");
+                let used = Use::Grouping(view.id.clone());
+                at(&view.model, pointer, field, used, Read::by(Op::Eq));
+            }
         }
     }
     out
@@ -325,6 +341,7 @@ impl fmt::Display for Use {
             Use::Schedule(name) => write!(f, "schedule {name}"),
             Use::Login => f.write_str("the principal login"),
             Use::Reference => f.write_str("the reference"),
+            Use::Grouping(view) => write!(f, "the grouping of view {view}"),
         }
     }
 }
@@ -639,6 +656,9 @@ pub enum Planned {
     Filter(Need),
     /// An equality condition's column, then its model's default order (`listed`).
     Listed(Need, Vec<(Leaf, bool)>),
+    /// A view's default grouping, then its model's default order (`grouped`): the need of its
+    /// first term and the key.
+    Grouped(Need, Vec<(Leaf, bool)>),
 }
 
 impl Planned {
@@ -647,7 +667,7 @@ impl Planned {
     pub fn model(&self) -> &ModelKey {
         match self {
             Self::Order(o) => &o.model,
-            Self::Filter(n) | Self::Listed(n, _) => &n.model,
+            Self::Filter(n) | Self::Listed(n, _) | Self::Grouped(n, _) => &n.model,
         }
     }
 
@@ -656,7 +676,7 @@ impl Planned {
     pub fn terms(&self) -> Vec<(Leaf, bool)> {
         match self {
             Self::Order(o) => o.terms.clone(),
-            Self::Listed(_, key) => key.clone(),
+            Self::Listed(_, key) | Self::Grouped(_, key) => key.clone(),
             Self::Filter(n) => {
                 let id = Leaf::System("id");
                 let mut key = vec![(n.leaf.clone(), false)];
@@ -683,8 +703,13 @@ pub fn planned(manifests: &[Manifest]) -> Vec<Planned> {
     let by_model: BTreeMap<&ModelKey, &Order> = orders.iter().map(|o| (&o.model, o)).collect();
     let sole = listed::sole_rules(manifests);
     let mut filters = Vec::new();
+    let mut groupings: Vec<Vec<Need>> = Vec::new();
     for need in needs(manifests) {
         if need.used == Use::Sort {
+            continue;
+        }
+        if let Use::Grouping(_) = &need.used {
+            grouped::collect(&mut groupings, need);
             continue;
         }
         let key = listed::terms(&index, &by_model, &sole, &need);
@@ -693,6 +718,11 @@ pub fn planned(manifests: &[Manifest]) -> Vec<Planned> {
         }
         if let Some(key) = key {
             filters.push(Planned::Listed(need, key));
+        }
+    }
+    for terms in groupings {
+        if let Some((first, key)) = grouped::terms(&index, &by_model, terms) {
+            filters.push(Planned::Grouped(first, key));
         }
     }
     let mut out: Vec<Planned> = orders.into_iter().map(Planned::Order).collect();

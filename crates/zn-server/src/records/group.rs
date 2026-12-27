@@ -34,6 +34,7 @@ use zn_sql::keyset;
 use zn_sql::query::{Agg, Aggregate, Col, Cond, Dir, OrderBy};
 
 use super::cursor::Keys;
+use super::grouped::Grouping;
 use super::json::{Body, First, Out, response};
 use super::read::opt_after;
 use super::{DEFAULT_LIMIT, body, col, model, root, scope};
@@ -156,7 +157,7 @@ pub async fn group(
 ) -> Result<Response, ApiError> {
     let model = model(&state, &model_id)?;
     let json = json_body(&headers, bytes)?;
-    let b = body::object(&json, &["filter", "group_by", "measures", "limit", "after"])?;
+    let b = body::object(&json, BODY_KEYS)?;
     let scope = scope(&state, &caller, model, Operation::Read, b.get("filter"))?;
     let mut compiler = Compiler::new(state.registry(), &caller.ctx);
     let mut sees_all = |f: &Field, at: &str, verb: &str| {
@@ -193,6 +194,11 @@ pub async fn group(
             sees_all(f, &format!("{at}/field"), "count")?;
         }
         measures.push((agg, column));
+    }
+    // Each group with its first records (#602): measures exactly as asked, the count apart.
+    if let Some(records) = b.get("records").filter(|r| !r.is_null()) {
+        let grouping = Grouping::new(scope, group_by, measures);
+        return super::grouped::records(&state, &caller, model, b, grouping, records).await;
     }
     if measures.is_empty() {
         measures.push((Agg::Count, None));
@@ -334,6 +340,11 @@ fn group_field<'a>(model: &'a Model, json: &Json, pointer: &str) -> Result<&'a F
         )),
     }
 }
+
+/// The keys a group request's body may hold.
+const BODY_KEYS: &[&str] = &[
+    "filter", "group_by", "measures", "limit", "after", "records",
+];
 
 #[cfg(test)]
 mod tests {
