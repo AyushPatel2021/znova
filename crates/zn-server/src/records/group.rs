@@ -204,15 +204,7 @@ pub async fn group(
         measures.push((Agg::Count, None));
     }
     let width = group_by.len();
-    // Groups come back by their keys, ascending with nulls last: the keyset order of the pages.
-    let order: Vec<OrderBy> = group_by
-        .iter()
-        .map(|c| OrderBy {
-            col: c.clone(),
-            dir: Dir::Asc,
-            nulls_first: false,
-        })
-        .collect();
+    let order = key_order(&group_by);
     let keys = Keys::of(model, None, &mut group_by.clone(), &order)?;
     let mut filter = scope.rows;
     if let Some(after) = opt_after(b)?
@@ -346,6 +338,19 @@ fn group_field<'a>(model: &'a Model, json: &Json, pointer: &str) -> Result<&'a F
 const BODY_KEYS: &[&str] = &[
     "filter", "group_by", "measures", "limit", "after", "records",
 ];
+
+/// The order groups come back in, by their keys ascending with nulls last: the keyset order of
+/// the pages.
+fn key_order(group_by: &[Col]) -> Vec<OrderBy> {
+    group_by
+        .iter()
+        .map(|c| OrderBy {
+            col: c.clone(),
+            dir: Dir::Asc,
+            nulls_first: false,
+        })
+        .collect()
+}
 
 #[cfg(test)]
 mod tests {
