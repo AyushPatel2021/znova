@@ -919,8 +919,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     index); paging (a cursor evaluated once, not keyset pages); limits (the page is an operator
     setting, the data never capped); timeouts (each statement runs under the writer lane's
     `statement_timeout`, the fetch loop under the request deadline, the lock under the writers'
-    `lock_timeout`); rate limit (the delete routes' write allowance); monitoring (the meter counts
-    the walk's statements; redo walks and refusals counted by lane); concurrency (the walk's lock
+    `lock_timeout`); rate limit (the delete routes' write allowance, charged for the rows the walk
+    reaches too, #743); monitoring (the meter counts the walk's statements; redo walks and refusals
+    counted by lane; the rows reached past the roots per route, the pages read per process, both
+    on the request line, #743); concurrency (the walk's lock
     within `ZN_LOCK_CAP`, in id order, and its tally, at most three walks at once one after another,
     #741). Does not apply: caching, queues, replication, sharding (a few statements inside the
     request's transaction).
@@ -21917,6 +21919,36 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   time from exact fractions (the op oracle; for a currency case its refusal from the case alone, then its value
   node by node) and asserts the two agree. The SDK's vector test checks the three groups' shape and floors; the
   evaluators consume them in MO1a and MO1b.
+- MO1b, the JavaScript half (#429). The bundle's formula evaluator (`records.ts`) takes an optional money context,
+  `FormulaMoney`: `decimals`, the path of the target currency's decimals, and for the run-time mix check `currency`
+  (the target's currency reference), `terms` (each relation's currency reference on its rows), `money` (the money
+  fields of those rows, such as `lines.charge`: a sum whose term reads none of them is never checked) and `into`
+  (`money` or `decimal`). `compileFormula(ast, dec, money?)`, `formula(..., dec, money?)` and `evaluate(..., money?)`
+  take it, and the compiled cache keys it beside the formula and the decimal library. A formula with a cut to the
+  currency reads the decimals once per record at its root, before any operand, into one cell every cut node reads,
+  also inside a sum's terms (the owner's decimals, never a row's): null is `ZN-H411`, anything but a whole number
+  from 0 to 18 (an `int` read as a `bigint`, or its text) `ZN-S363`, and a cut compiled without a context
+  `ZN-S360`. A formula without such a cut builds the same closures as before, with no read per record (the Node
+  bench, A/B from archives of main and this branch, gives the same times and bytes per batch). The mix check
+  (`ZN-H871`) runs only when the context names the relation's currency, with the two rules of MO1v; a reference's
+  value is compared by its id. `FormulaJson` is the manifest's type again (`digitsOnly` is gone), and the glue no
+  longer refuses a cut to the currency (`ZN-M047` keeps only a cut whose field is not money). The build finds the
+  currency capability among the module and its direct dependencies (`glue.ts` `currencyOf`, one model or none): a
+  formula that cuts to the currency gets `{ decimals: "<ref>.<decimals field>" }` as its context and that path in
+  its shape, and `finish` adds the path to its `depends`, last, unless the formula reads it already (it stays where
+  it is), reading the dependencies' manifests only when a formula cuts to the currency. No capability, or a money
+  field whose reference does not reach the capability's model, is `ZN-E473` at the build. The glue passes no `terms`
+  yet: the children's currencies, their recompute trigger and the SQL check come with MO2. No shipped module cuts
+  to the currency before MO2 (`ZN-E470`/`ZN-E471` still refuse one), so no shipped depends change; `modules/base`
+  0.6.1 and the sales example 0.2.3 only carry the new library in their bundles. zn-engine's `ZN-E230` comparison
+  (`check/authoring.rs`, a formula's `depends` equal to `Formula::paths()`) must accept this derived list, the paths
+  with `<ref>.<decimals>` appended last or left in place when the formula reads it already; MO1a changes `ZN-E230` to
+  match. Every sum closure now also tests `mixed !== undefined` once per record, which costs nothing measurable (the
+  A/B above).
+  The generator gains one fixed currency formula (four fills): a cut to the currency inside a sum whose term reads
+  no money, over rows in another currency whose decimals (4) differ from the owner's. Such a row lists its
+  currency's decimals under its own `related`, and the case's `inputs` list `lines.currency.decimals`, so an
+  evaluator that read a row's decimals inside a sum fails the shared vectors in both languages.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -26259,8 +26291,18 @@ measurement asks for one).
   tokens. Every row a statement answers, reserved before it is sent and replaced by its answer, costs
   `1 / ZN_WRITE_ROWS_PER_TOKEN` (100) more, settled when the bill drops (a cut request is charged its reserves, a
   statement that failed its reserve, rows answered and rolled back stay charged); debt goes down to one burst,
-  and rows past it are counted as unbilled. Rows a delete cascades and rows the logic's recomputes write are not
-  answered by the write path's statements and not charged yet. Past the allowance, `429 ZN-H443` with
+  and rows past it are counted as unbilled. Rows a delete's walk reaches (deleted by cascade or emptied by
+  `set_null`) are charged with the delete (2026-12-27, #743): Postgres answers no statement for them, but the
+  walk read each one already, so the delete reserves its roots and those rows before it is sent, and its answer
+  charges both, or none when no root was deleted; a delete the database refuses stays charged at that reserve,
+  like every failed statement, and a write run that falls back op by op is charged again op by op, like its
+  rolled-back rows. Rows a walk read before the walk itself failed are counted in its metrics but not charged
+  (no reserve yet: one request, bounded by its timeouts and its token). The charge is an upper bound: a row a
+  walk reaches by two edges (a cascade and a `set_null`, or two `set_null` fields) is charged once per edge,
+  since telling them apart would hold every reached id in memory that grows with the walk. Rows the caller
+  cannot read below a root it may delete move the allowance too: accepted, since they go with the delete
+  anyway and the signal is coarse (100 rows a token, seen only through `Retry-After`). Not charged: the rows the logic's
+  recomputes write and link rows a foreign key removes with their record (counted by #775). Past the allowance, `429 ZN-H443` with
   `Retry-After` (whole seconds, at least 1), before the handler reads anything, the same answer whatever the
   target; a request key is claimed after the token, so a refused request claims nothing (a retry after `ZN-H455`
   may meet it and repeats with its key).
@@ -26297,7 +26339,16 @@ measurement asks for one).
     requests, portal accounts in 7.23's.
   - *Measured*: `zn_write_allowance_total{channel,lane,outcome}`, `zn_write_allowance_rows_total`,
     `zn_write_allowance_unbilled_rows_total`, `zn_write_allowance_principals{class}` (`staff`, `portal`, `ledger`)
-    and `zn_write_allowance_evicted_total{class,debt}`; no tenant label and no audit record. Every path adds no
+    and `zn_write_allowance_evicted_total{class,debt}`; a delete's walks (#743) as
+    `zn_http_request_walk_rows_total{route}` (rows reached past the roots) and the histogram
+    `zn_http_request_walk_pages` (pages one request's walks read, every try counted; one for the process, as the
+    aggregate wait: per route its 20 x 14 series took the HTTP registry past half its budget, 2,609 of 5,000),
+    and on the request line as `walk_rows` and `walk_pages` per route, only for a request that walked (HTTP
+    request lines only, job lines do not carry them yet; the scope's
+    `Walk` cell, set up and handed out on every request, moved `zn-obs/request` from 2,889.8 to 2,989.8 instructions
+    per iteration, +3.5 %, `zn-server/layer` +0.5 % and `zn-server/line` +0.4 %, no new allocation (layer's
+    blocks 34.02 to 34.03 per iteration, one block in 10,000 iterations); measured
+    by `bench-measure.yml` on the pull request's branch); no tenant label and no audit record. Every path adds no
     statement (the round-trip budgets are unchanged). Every take and settle passes one lock of the process: a
     bench with a measured baseline follows (#707). Tests run on a hand-moved clock (`WriteClock::manual`, the
     feature `test-clock`, set only by zn-server's dev-dependency on itself), so no test bounds wall time.

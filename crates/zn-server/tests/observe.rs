@@ -1237,3 +1237,73 @@ fn a_refused_value_reaches_neither_answer_nor_log() -> Result {
         Ok(())
     })?
 }
+
+// ── a delete's walk | docs/decisions.md 8 "Writes per principal" (#743) ──
+
+#[test]
+fn a_deletes_walk_moves_its_route_series_and_its_line_never_by_tenant() -> Result {
+    logs();
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let route = "DELETE /api/v1/models/{model}/records/{id}";
+        let notes: Vec<Json> = (0..3).map(|n| json!({ "text": format!("w{n}") })).collect();
+        let body = json!({ "values": { "title": "Walked", "notes": notes } });
+        let req = request(
+            Method::POST,
+            "/api/v1/models/demo:item/records",
+            Some(USER),
+            Some(&body),
+        )?;
+        let (status, _, text) = send(&s.app, req).await?;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        let created: Json = serde_json::from_str(&text)?;
+        let id = created["record"]["id"].as_i64().ok_or("no id")?;
+        let mine = json!({ "fields": ["text"], "filter": ["item", "=", id], "limit": 1 });
+        let (status, found) = s.post(ACME, USER, "demo:note", "search", &mine).await?;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let note = found["records"][0]["id"]
+            .as_i64()
+            .ok_or_else(|| format!("no note: {found}"))?;
+        // A note has nothing below it: its delete walks nothing and its line says nothing of walks.
+        let path = format!("/api/v1/models/demo:note/records/{note}");
+        let (status, headers, text) =
+            send(&s.app, request(Method::DELETE, &path, Some(USER), None)?).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+        let line = line_of(&request_id(&headers)).ok_or("no request line")?;
+        assert!(
+            line.get("walk_rows").is_none() && line.get("walk_pages").is_none(),
+            "{line}"
+        );
+        // The item's delete walks its two notes left, in one page.
+        let before = scrape(&s);
+        let path = format!("/api/v1/models/demo:item/records/{id}");
+        let (status, headers, text) =
+            send(&s.app, request(Method::DELETE, &path, Some(USER), None)?).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+        let after = scrape(&s);
+        let moved = |series: &str| sample(&after, series) - sample(&before, series);
+        // At least: the registry is the process's, and other tests delete in parallel. The exact
+        // counts of this request are on its line.
+        let rows = format!("zn_http_request_walk_rows_total{{route=\"{route}\"}}");
+        assert!(moved(&rows) >= 2.0, "{after}");
+        assert!(moved("zn_http_request_walk_pages_count") >= 1.0, "{after}");
+        let line = line_of(&request_id(&headers)).ok_or("no request line")?;
+        assert_eq!(
+            (line["walk_rows"].as_u64(), line["walk_pages"].as_u64()),
+            (Some(2), Some(1)),
+            "{line}"
+        );
+        // Both families are there, the rows by route, the pages for the process; never by tenant.
+        let walk_series: Vec<&str> = after
+            .lines()
+            .filter(|l| l.starts_with("zn_http_request_walk_"))
+            .collect();
+        assert!(!walk_series.is_empty(), "{after}");
+        assert!(
+            walk_series.iter().all(|l| !l.contains("tenant")),
+            "{walk_series:?}"
+        );
+        assert!(observe::registry().series() < zn_obs::MAX_SERIES);
+        Ok(())
+    })?
+}

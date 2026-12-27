@@ -18,7 +18,7 @@
 import { type BehaviourJson, type EntryJson, functionName } from "./behaviour.ts";
 import { CODES, DefinitionError } from "./errors.ts";
 import { isSystemColumnName, SYSTEM_COLUMN_CLASSES } from "./fields.ts";
-import { formulaPaths, hasCurrencyCut, type ManifestFormulaJson } from "./formula.ts";
+import { formulaPaths, hasCurrencyCut } from "./formula.ts";
 import type { FieldJson, ManifestJson } from "./manifest.ts";
 import type { Col, Shape } from "./records.ts";
 
@@ -124,7 +124,7 @@ const SECTION: Readonly<Record<EntryJson["kind"], string>> = { compute: "compute
  * The glue of `behaviour` for module `manifest` (its template), its fields resolved through `visible`;
  * empty when the module has no entries.
  */
-export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: Visible): string {
+export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: Visible, currency: readonly CurrencyFields[] = []): string {
   if (behaviour.entries.length === 0) return "";
   const data: unknown[] = [];
   const at = (value: unknown): number => {
@@ -147,12 +147,14 @@ export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: 
         break;
       }
       case "formula": {
-        refuseCurrencyCut(entry.formula, what);
-        const out = at(colOf(field(visible, entry.model, entry.name, what)));
-        const paths = formulaPaths(entry.formula);
+        const target = field(visible, entry.model, entry.name, what);
+        const out = at(colOf(target));
+        const decimals = hasCurrencyCut(entry.formula) ? decimalsPath(visible, entry.model, target, currency, what) : undefined;
+        const paths = decimals === undefined ? formulaPaths(entry.formula) : [...formulaPaths(entry.formula), decimals];
         const shape = at(shapeOf(visible, entry.model, paths, what));
         const ast = at(entry.formula);
-        fns.push(`export function ${fn}(batch) {\n  return __znRecords.formula(__znS[${ast}], ${name}, __znS[${out}], __znS[${shape}], batch, __znDecimal);\n}`);
+        const money = decimals === undefined ? "" : `, __znS[${at({ decimals })}]`;
+        fns.push(`export function ${fn}(batch) {\n  return __znRecords.formula(__znS[${ast}], ${name}, __znS[${out}], __znS[${shape}], batch, __znDecimal${money});\n}`);
         break;
       }
       case "default": {
@@ -207,12 +209,71 @@ function absentFrom(visible: Visible, model: string, shape: Shape): string[] {
 
 // ── A cut to the currency (decisions 7.20 part 5) ──
 
+/** The model that declares the currency capability, and its decimals field. */
+export interface CurrencyFields {
+  readonly model: string;
+  readonly decimals: string;
+}
+
 /**
- * A cut to the currency's decimals needs the decimals as an input of the bundle's evaluator, which comes
- * with the currency vectors (7.20's build plan, MO1); until then the build refuses one, so no bundle
- * carries a formula its evaluator cannot run.
+ * Every model among `manifests` (a module's and its direct dependencies') that declares the currency capability:
+ * exactly one resolves a cut to the currency; none, or two (which zn check refuses, ZN-E474), refuse it.
  */
-function refuseCurrencyCut(ast: ManifestFormulaJson, what: string): void {
-  if (!hasCurrencyCut(ast)) return;
-  throw new DefinitionError(`${what} cuts to the currency's decimals, which a logic bundle cannot evaluate yet`, "cut to a number of digits, such as .round(2), for now", CODES.authoring);
+export function currencyOf(manifests: readonly ManifestJson[]): readonly CurrencyFields[] {
+  const found: CurrencyFields[] = [];
+  for (const m of manifests) {
+    for (const model of m.models ?? []) {
+      const capability = model.capabilities?.currency;
+      if (capability !== undefined && !found.some((f) => f.model === model.id)) found.push({ model: model.id, decimals: capability.decimals });
+    }
+  }
+  return found;
+}
+
+/**
+ * The path a formula's cut to the currency reads its decimals through (`<currency ref>.<decimals field>`): the
+ * money field's currency reference, which must point at the model that declares the currency capability.
+ */
+export function decimalsPath(visible: Visible, model: string, target: FieldJson, holders: readonly CurrencyFields[], what: string): string {
+  if (target.type.kind !== "money") throw new DefinitionError(`${what} cuts to the currency's decimals, but ${target.name} is a ${target.type.kind}, not money`, "cut to a number of digits, or compute a money field", CODES.authoring);
+  const [currency, second] = holders;
+  if (currency === undefined) throw new DefinitionError(`${what} cuts to the currency's decimals, but no model this module sees declares the currency capability`, "depend on the module that holds the currency model", CODES.currencyRef);
+  if (second !== undefined) {
+    throw new DefinitionError(`${what} cuts to the currency's decimals, but more than one model declares the currency capability: ${holders.map((h) => h.model).join(", ")}`, "keep the currency capability on one model (zn check refuses two, ZN-E474)", CODES.currencyRef);
+  }
+  const ref = target.type.currency;
+  const refField = visible.get(model)?.get(ref);
+  if (refField?.type.kind !== "ref" || refField.type.target !== currency.model) {
+    throw new DefinitionError(`${what} cuts to the currency's decimals, but ${model}.${ref} is not a reference to ${currency.model}`, `make ${ref} a required reference to ${currency.model}`, CODES.currencyRef);
+  }
+  return `${ref}.${currency.decimals}`;
+}
+
+/**
+ * `manifest` with the decimals path last in the `depends` of every formula that cuts to the currency (decisions
+ * 7.20 part 5): a currency change on the record recomputes the field, and the batch read loads the decimals. A
+ * path the formula reads already stays where it is. The manifest itself when no formula cuts to the currency.
+ */
+export function withCurrencyDepends(manifest: ManifestJson, depends: readonly ManifestJson[]): ManifestJson {
+  if (!hasCurrencyCuts(manifest)) return manifest;
+  const visible = visibleFields(manifest, depends);
+  const currency = currencyOf([...depends, manifest]);
+  const derived = (model: string, fields: readonly FieldJson[]): FieldJson[] =>
+    fields.map((f) => {
+      const compute = f.compute;
+      if (compute?.formula === undefined || !hasCurrencyCut(compute.formula)) return f;
+      const path = decimalsPath(visible, model, f, currency, `computes.${f.name} of ${model}`);
+      return compute.depends.includes(path) ? f : { ...f, compute: { ...compute, depends: [...compute.depends, path] } };
+    });
+  return {
+    ...manifest,
+    ...(manifest.models === undefined ? {} : { models: manifest.models.map((m) => ({ ...m, fields: derived(m.id, m.fields) })) }),
+    ...(manifest.extensions === undefined ? {} : { extensions: manifest.extensions.map((e) => ({ ...e, fields: derived(e.target, e.fields) })) }),
+  };
+}
+
+/** Whether a formula of `manifest`'s models or extensions cuts to the currency. */
+export function hasCurrencyCuts(manifest: ManifestJson): boolean {
+  const cuts = (fields: readonly FieldJson[]): boolean => fields.some((f) => f.compute?.formula !== undefined && hasCurrencyCut(f.compute.formula));
+  return (manifest.models ?? []).some((m) => cuts(m.fields)) || (manifest.extensions ?? []).some((e) => cuts(e.fields));
 }

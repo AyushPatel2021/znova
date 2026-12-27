@@ -34,7 +34,7 @@ import { requireReportFiles, withTemplateFiles } from "./template-files.ts";
 import { withViews } from "./view-files.ts";
 import { closeViewParser, type ViewParseCaps } from "./view-parse.ts";
 import { LOGIC_FILE, type ManifestJson } from "./manifest.ts";
-import { glue, visibleFields } from "./glue.ts";
+import { currencyOf, glue, hasCurrencyCuts, visibleFields, withCurrencyDepends } from "./glue.ts";
 import { removeCopy } from "./copy.ts";
 import { checkOutputs, type Output, writeOutputs } from "./outputs.ts";
 import { buildLimits, bundleOf, type ReportBounds, type Reported, reportsOf, type SandboxResult } from "./sandbox.ts";
@@ -193,9 +193,12 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
     );
   }
   // The template files' texts and the views come from the real folder, never from the sandbox.
-  const numbered = withViews(dir, withTemplateFiles(dir, numberTemplate(template, lock, owners)), views);
-  // Paths through a dependency's relations reach a disabled extension's field too: read their manifests.
-  const dependencies = template.disabled.length === 0 ? [] : manifestsOf(dir, template.depends, modulePath, given);
+  const viewed = withViews(dir, withTemplateFiles(dir, numberTemplate(template, lock, owners)), views);
+  // The dependencies' manifests, read once and only when needed: a formula that cuts to the currency depends on the
+  // decimals too, found through them, and paths through a dependency's relations reach a disabled extension's field.
+  const cuts = hasCurrencyCuts(viewed);
+  const dependencies = cuts || template.disabled.length > 0 ? manifestsOf(dir, template.depends, modulePath, given) : [];
+  const numbered = cuts ? withCurrencyDepends(viewed, dependencies) : viewed;
   requireNoDisabledReferences(numbered, template.disabled, kept, dependencies);
   requireExports(numbered, logic);
   const manifest: ManifestJson =
@@ -296,7 +299,8 @@ function glueOf(dir: string, reported: SandboxResult, modulePath: readonly strin
   const behaviour = readBehaviour(reported.behaviour);
   if (behaviour.entries.length === 0) return "";
   const template = readTemplate(reported.template);
-  return glue(template.json, behaviour, visibleFields(template.json, manifests(dir, template.depends, modulePath, given)));
+  const depends = manifests(dir, template.depends, modulePath, given);
+  return glue(template.json, behaviour, visibleFields(template.json, depends), currencyOf([...depends, template.json]));
 }
 
 /**

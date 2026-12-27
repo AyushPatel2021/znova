@@ -143,7 +143,7 @@ fn security_principal_module_and_logic_pointers() {
         (
             "/principal/login".to_owned(),
             "models/user.ts",
-            line_with("models/user.ts", "principal: {"),
+            line_with("models/user.ts", "login: \"login\""),
         ),
         (
             "/module/summary".to_owned(),
