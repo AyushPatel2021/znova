@@ -436,7 +436,7 @@ znova/
                                   refused with `ZN-H819` (`apply.rs`, `install-0008-numbered`,
                                   `tests/numbered.rs`); both halves' waits for delete jobs
                                   (`cascade.rs`, `ZN-M096`; decisions 5 "The install waits for delete
-                                  jobs") and the check of the references the install's logic sets
+                                  jobs"; `tests/cascade_hold.rs`) and the check of the references the install's logic sets
                                   (`recompute.rs`, `shipped/load.rs`; decisions 2.2 "The install's
                                   own references"; `tests/cascade_refs.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
