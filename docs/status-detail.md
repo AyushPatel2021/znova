@@ -544,8 +544,8 @@ a finished item moves to `docs/status-history.md`.
     30 cache, record and primary keys and nothing secret); job-level workflow permissions in `check_workflows` (done:
     a job grants only `contents: read` and `actions: read`); the scan schedule's age logged in Routines; partitioned tables must lead every key and index with
     `tenant_id` (with AUDIT-1); AUDIT-1 adds the audit records of `zn secret set` and `delete`, `zn tenant
-    token --reset-password` and `zn maintain` drops; a `check_repo` gate for status rows that say "in review"
-    or "in a pull request" about merged work and a test that every path `docs/structure.md` marks as existing
+    token --reset-password` and `zn maintain` drops; a `check_repo` gate for status rows that call merged work
+    still under review or "in a pull request" and a test that every path `docs/structure.md` marks as existing
     does; the request-key meter (done, #103); trusted proxies proven for the sign-in limiter and the unknown-token
     allowance; rule 20 job outcome and sandbox time metrics; `every_company` gone (#98),
     a typed limit the renderer demands; one index for indexed plus unique; the TypeScript data checker
