@@ -61,7 +61,10 @@ test("every member of the sandbox's process is allowed or locked, and the seal d
   assert.deepEqual(allowed.filter((name) => locked.includes(name)), [], "a member in both lists");
   for (const name of allowed) assert.ok(states[name] === "pinned" || states[name] === "data", `${name} is allowed but ${String(states[name])}`);
   for (const name of locked) assert.equal(states[name], "locked", name);
-  // The facts Node never writes are pinned values; each is allowed.
+  // The facts Node never writes are pinned values; each is allowed. The test names them itself, so dropping one from
+  // PROCESS_PINNED fails here.
+  const facts = ["version", "versions", "arch", "platform", "release", "config", "features", "execPath", "execArgv", "argv", "argv0", "pid", "ppid", "moduleLoadList"];
+  for (const name of facts) assert.ok(PROCESS_PINNED.includes(name), `${name} is a fact Node never writes: pin it`);
   for (const name of PROCESS_PINNED) {
     assert.ok(allowed.includes(name), `${name} is pinned, so it is allowed`);
     assert.equal(states[name], "pinned", name);

@@ -5241,12 +5241,19 @@ measured unless marked as a guess.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
   locks the process exit functions, and replaces `fetch`, `WebSocket`, `EventSource` and timers with
   non-configurable throwers (`ZN-M034`). `process` is sealed by an allowlist (`seal.ts` `sealProcess`, lead under
-  autopilot, 2026-12-27): `PROCESS_ALLOWED` names each member left working with its reason (Node's own event, tick
-  and warning paths, console's `stdout` and `stderr`, `cwd` for path resolution, read-only facts), its functions
-  and accessors pinned as non-writable, non-configurable own properties so module code cannot swap them; every
-  other member, own or inherited, becomes a non-configurable `ZN-M034` thrower, one a later Node adds included.
-  `PROCESS_LOCKED` lists the members reviewed and locked (`getBuiltinModule`, `binding`, `kill`, `execve`,
-  `openStdin`, the uncaught-error capture callbacks, `_getActiveHandles`, the `setuid` family, ...), and
+  autopilot, 2026-12-27): `PROCESS_ALLOWED` names each member left working with its reason (Node's own event, tick,
+  warning and uncaught-error paths, console's `stdout` and `stderr`, `cwd` for path resolution, `hrtime`, facts
+  about the running Node), its functions and accessors pinned as non-writable, non-configurable own properties so
+  module code cannot swap them, and so are the facts Node never writes (`PROCESS_PINNED`: `version`, `argv`, `pid`,
+  ...). The rest of the allowed data (`env`, the event state) stays writable and `process` stays extensible: a write
+  changes only this sandbox process, whose result the parent re-checks. Every other member, own or inherited,
+  becomes a non-configurable `ZN-M034` thrower, one a later Node adds included. `PROCESS_LOCKED` lists the members
+  reviewed and locked (`getBuiltinModule`, `binding`, `kill`, `execve`, `openStdin`, the uncaught-error capture
+  callbacks, `_getActiveHandles`, the `setuid` family, `title`, ...). The sandbox installs its own
+  `uncaughtException` and `unhandledRejection` handlers before the seal and pins an `emit` that notes those events
+  (`sandboxHandlers`): before it reports success it checks that both handlers still listen and that no such event
+  went by without ending the run, else the run fails (`ZN-M036` in the definitions sandbox, a load finding in the
+  data sandbox). And
   `test/seal.test.ts` enumerates the live `process` of a process started with the sandbox's flags on the pinned
   Node and fails on a member in neither list, so a Node release that adds one is reviewed before it ships. An
   import hook that is never removed allows only `@znova/sdk` and the copy's own

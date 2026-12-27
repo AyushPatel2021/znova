@@ -650,8 +650,11 @@ tests in `serve/tests.rs`, `tests/barren.rs`). Decisions 2.3 "Leases" (*Back-off
 
 Both build sandboxes (the definitions sandbox and the data check's) now seal `process` by an allowlist
 (`packages/sdk/src/seal.ts` `sealProcess`): `PROCESS_ALLOWED` names each member left working with its reason (Node's
-own event, tick and warning paths, console's streams, read-only facts), pinned so module code cannot swap it, and
-every other member becomes a `ZN-M034` thrower. `PROCESS_LOCKED` names the members reviewed and locked.
+own event, tick, warning and uncaught-error paths, console's streams, `hrtime`, facts about the running Node), its
+functions and the facts Node never writes (`PROCESS_PINNED`) pinned so module code cannot swap them, and every other
+member becomes a `ZN-M034` thrower. `PROCESS_LOCKED` names the members reviewed and locked (`title` among them: a
+write renames the process). The sandbox's own `uncaughtException` and `unhandledRejection` handlers are checked
+before success (`sandboxHandlers`): a removed handler, or such an event that went by without ending the run, fails it.
 `packages/sdk/test/seal.test.ts` enumerates the live `process` of a process started with the sandbox's flags on the
 pinned Node and fails on a member in neither list, so a Node release that adds one is reviewed first. Decisions 4
 "Modules" (the sandbox).
