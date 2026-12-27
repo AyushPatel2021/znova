@@ -156,9 +156,9 @@ fn group_col(i: usize) -> String {
     format!("\"zn$g\".\"c{i}\"")
 }
 
-/// A key join's output name, `"k<n>"`, so the select list names no column twice.
+/// A key join's output name, `"j<n>"`, so the select list names no column twice.
 fn key_out(w: &mut Writer, n: &mut usize) {
-    w.push(" AS \"k");
+    w.push(" AS \"j");
     w.push(&n.to_string());
     w.push("\"");
     *n += 1;
@@ -317,9 +317,10 @@ pub(super) fn records_lateral(
             got: outer.len(),
         });
     }
+    let by = key_order(r);
     array_head(w, r);
     w.enter(&r.from.alias)?;
-    let text = branch_text(w, r, scoped)?;
+    let text = branch_text(w, r, &by, scoped)?;
     for (b, matches) in branches(&r.keys).iter().enumerate() {
         if b > 0 {
             w.push(" UNION ALL ");
@@ -336,7 +337,10 @@ pub(super) fn records_lateral(
 }
 
 /// ` LEFT JOIN LATERAL (SELECT array_agg(ROW("zn$x"."c0", ...) ORDER BY "zn$x"."o0" ...) AS "a"
-/// FROM (`: one record per element, in the records' order.
+/// FROM (`: one record per element, in the records' order. An `=` branch gives its rows in that
+/// order (its keys fixed), so the aggregate reads it as it comes; the null branch's rows, read in
+/// key order, are sorted again by the aggregate, at most `cap + 1` of them and only for the null
+/// group (ordering the aggregate by the keys too would move that sort to every `=` branch).
 fn array_head(w: &mut Writer, r: &GroupRecords) {
     let width = r.columns.len()
         + r.refs
@@ -377,25 +381,13 @@ struct BranchText {
     limit: String,
     /// The `ref` and file joins.
     joins: String,
-    /// The select list: columns, joins' columns, then the order keys as `"o<k>"`.
+    /// The select list: columns, joins' columns, then the records' order keys as `"o<k>"`.
     select: String,
 }
 
-/// [`BranchText`] of `r`, its alias entered (and its joins' aliases, left by the caller).
-fn branch_text(w: &mut Writer, r: &GroupRecords, scoped: bool) -> Result<BranchText, RenderError> {
-    let mark = w.sql.len();
-    if scoped {
-        w.push("\"zn$t\".\"t\" IS NOT NULL AND ");
-    }
-    w.tenant_filter(&r.from.alias);
-    and_filter(w, &r.filter)?;
-    let filter = w.sql.split_off(mark);
-    let mut inner = Vec::with_capacity(r.keys.len());
-    for (c, _) in &r.keys {
-        w.col(c)?;
-        inner.push(w.sql.split_off(mark));
-    }
-    // Key columns first, then the records' order (see the module notes).
+/// The order every branch reads its rows in: the key columns first, then the records' order (see
+/// the module notes); the keys descending nulls first when the records' order is a twin.
+fn key_order(r: &GroupRecords) -> Vec<OrderBy> {
     let (dir, nulls_first) = if twin(&r.order) {
         (Dir::Desc, true)
     } else {
@@ -411,7 +403,30 @@ fn branch_text(w: &mut Writer, r: &GroupRecords, scoped: bool) -> Result<BranchT
         })
         .collect();
     by.extend(r.order.iter().cloned());
-    order(w, &by)?;
+    by
+}
+
+/// [`BranchText`] of `r` read in `by`, its alias entered (and its joins' aliases, left by the
+/// caller).
+fn branch_text(
+    w: &mut Writer,
+    r: &GroupRecords,
+    by: &[OrderBy],
+    scoped: bool,
+) -> Result<BranchText, RenderError> {
+    let mark = w.sql.len();
+    if scoped {
+        w.push("\"zn$t\".\"t\" IS NOT NULL AND ");
+    }
+    w.tenant_filter(&r.from.alias);
+    and_filter(w, &r.filter)?;
+    let filter = w.sql.split_off(mark);
+    let mut inner = Vec::with_capacity(r.keys.len());
+    for (c, _) in &r.keys {
+        w.col(c)?;
+        inner.push(w.sql.split_off(mark));
+    }
+    order(w, by)?;
     let ordered = w.sql.split_off(mark);
     w.value(&Value::Int(i64::from(r.cap) + 1));
     let limit = w.sql.split_off(mark);
@@ -505,3 +520,6 @@ fn branch(
     w.push(&text.joins);
     w.push(")");
 }
+
+#[cfg(test)]
+mod tests;
