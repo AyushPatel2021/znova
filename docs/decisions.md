@@ -21867,6 +21867,28 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   time from exact fractions (the op oracle; for a currency case its refusal from the case alone, then its value
   node by node) and asserts the two agree. The SDK's vector test checks the three groups' shape and floors; the
   evaluators consume them in MO1a and MO1b.
+- MO1b, the JavaScript half (#429). The bundle's formula evaluator (`records.ts`) takes an optional money context,
+  `FormulaMoney`: `decimals`, the path of the target currency's decimals, and for the run-time mix check `currency`
+  (the target's currency reference), `terms` (each relation's currency reference on its rows), `money` (the money
+  fields of those rows, such as `lines.charge`: a sum whose term reads none of them is never checked) and `into`
+  (`money` or `decimal`). `compileFormula(ast, dec, money?)`, `formula(..., dec, money?)` and `evaluate(..., money?)`
+  take it, and the compiled cache keys it beside the formula and the decimal library. A formula with a cut to the
+  currency reads the decimals once per record at its root, before any operand, into one cell every cut node reads,
+  also inside a sum's terms (the owner's decimals, never a row's): null is `ZN-H411`, anything but a whole number
+  from 0 to 18 (an `int` read as a `bigint`, or its text) `ZN-S363`, and a cut compiled without a context
+  `ZN-S360`. A formula without such a cut builds the same closures as before, with no read per record (the Node
+  bench, A/B from archives of main and this branch, gives the same times and bytes per batch). The mix check
+  (`ZN-H871`) runs only when the context names the relation's currency, with the two rules of MO1v; a reference's
+  value is compared by its id. `FormulaJson` is the manifest's type again (`digitsOnly` is gone), and the glue no
+  longer refuses a cut to the currency (`ZN-M047` keeps only a cut whose field is not money). The build finds the
+  currency capability among the module and its direct dependencies (`glue.ts` `currencyOf`, one model or none): a
+  formula that cuts to the currency gets `{ decimals: "<ref>.<decimals field>" }` as its context and that path in
+  its shape, and `finish` adds the path to its `depends`, last, unless the formula reads it already (it stays where
+  it is), reading the dependencies' manifests only when a formula cuts to the currency. No capability, or a money
+  field whose reference does not reach the capability's model, is `ZN-E473` at the build. The glue passes no `terms`
+  yet: the children's currencies, their recompute trigger and the SQL check come with MO2. No shipped module cuts
+  to the currency before MO2 (`ZN-E470`/`ZN-E471` still refuse one), so no shipped depends change; `modules/base`
+  0.6.1 and the sales example 0.2.3 only carry the new library in their bundles.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
