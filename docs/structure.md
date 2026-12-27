@@ -455,9 +455,12 @@ znova/
                                   an insert (`prepare`), recomputes and logic constraints after a write
                                   (`effects`); stored formulas compiled once per plan
                                   (`Plan::formulas`); `decimal` (own exact decimal, `Dec`, `Big`) and
-                                  `formula` (the Rust formula evaluator, `eval`, `RowSource`, and
-                                  `delta`, a child write's change to a stored sum), tested on
-                                  `spec/vectors/formula.json`; `tests/delta.rs` proves the delta
+                                  `formula` (the Rust formula evaluator, `eval`, `RowSource`,
+                                  `eval_money` with its `Money` context for a cut to the currency
+                                  and the mix check of a sum of children's money, and `delta`, a
+                                  child write's change to a stored sum), tested on every group of
+                                  `spec/vectors/formula.json`; the bench `benches/currency_cut.rs`
+                                  (one record's cut to the currency); `tests/delta.rs` proves the delta
                                   equals a full recompute over 1,000 random child writes
     zn-jobs/                    ● background jobs and schedules: `enqueue` (idempotency keys), the
                                   `Worker` (lease with SKIP LOCKED, one transaction per job with its

@@ -13,7 +13,7 @@ import { test } from "node:test";
 import { functionName, readBehaviour } from "../src/behaviour.ts";
 import * as decimal from "../src/decimal.ts";
 import { DefinitionError } from "../src/errors.ts";
-import { digitsOnly, formulaPaths } from "../src/formula.ts";
+import { formulaPaths } from "../src/formula.ts";
 import { glue, visibleFields } from "../src/glue.ts";
 import { always, extend, f, me, model, never, today } from "../src/index.ts";
 import type { ManifestJson } from "../src/manifest.ts";
@@ -166,9 +166,7 @@ test("a formula is recorded, lists what it reads, and evaluates exactly", () => 
   assert.deepEqual(entry.formula, { op: "round", args: [{ op: "mul", args: [{ field: "quantity" }, { field: "price" }] }], scale: 2 });
   assert.deepEqual(formulaPaths({ op: "sum", path: "lines", of: { op: "add", args: [{ field: "amount" }, { field: "amount" }] } }), ["lines.amount"]);
   const shape = { quantity: { k: "decimal" }, price: { k: "decimal" } } as const;
-  const digits = digitsOnly(entry.formula);
-  assert.ok(digits !== undefined);
-  const out = records.formula(digits, "amount", { k: "decimal" }, shape, lineBatch([["2", "3.335"], ["1.5", null], ["0.333", "3"]]), decimal);
+  const out = records.formula(entry.formula, "amount", { k: "decimal" }, shape, lineBatch([["2", "3.335"], ["1.5", null], ["0.333", "3"]]), decimal);
   // The results the logic/ functions of the sales example gave before the contract (half away from zero).
   assert.deepEqual(out, { cols: { amount: ["6.67", null, "1.00"] } });
 });
@@ -310,13 +308,14 @@ const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "
  * Versions raised since (the fixture file to `[before, now]`; modules/base and the spec base share a name): the
  * sales example gained its views (decisions 4.2 part 11.3) and their templates, sales_invoicing its view patch
  * (decisions 4.4 part 11), modules/base its glue (#784) and then the currency capability and the principal's
- * language (decisions 7.20 parts 2 and 8, #428), the contacts example its caller check (decisions 2.2), and the spec
+ * language (decisions 7.20 parts 2 and 8, #428), modules/base and the sales example the money evaluator in their
+ * bundle's formula library (decisions 7.20 part 5, #429), the contacts example its caller check (decisions 2.2), and the spec
  * base the currency capability (decisions 7.20 part 2).
  */
 const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = {
-  "examples-sales.json": ["0.2.0", "0.2.2"],
+  "examples-sales.json": ["0.2.0", "0.2.3"],
   "examples-sales_invoicing.json": ["0.1.0", "0.1.1"],
-  "modules-base.json": ["0.5.0", "0.6.0"],
+  "modules-base.json": ["0.5.0", "0.6.1"],
   "examples-contacts.json": ["0.1.0", "0.1.1"],
   "examples-base.json": ["0.2.0", "0.3.0"],
 };
@@ -339,8 +338,9 @@ function comparable(m: ManifestJson, fixture: string): unknown {
   // them raises its version.
   delete json["views"];
   delete json["view_patches"];
-  // A user's language is new in the money and languages contract (decisions 7.20 part 8): only that key of the
-  // principal.
+  // A user's language is new in the money and languages contract (decisions 7.20 part 8). Only that key of the
+  // principal is dropped, and on both sides: the fixture, written before the contract, has none, while the build
+  // now writes one for modules/base, so every other principal key is still compared.
   const principal = json["principal"];
   if (typeof principal === "object" && principal !== null) Reflect.deleteProperty(principal, "language");
   const raised = RAISED_VERSIONS[fixture];

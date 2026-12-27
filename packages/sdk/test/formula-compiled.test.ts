@@ -202,6 +202,11 @@ function byText(ast: FormulaJson, row: Record<string, unknown>): Text {
     const dot = t.indexOf(".");
     return dot < 0 ? 0 : t.length - dot - 1;
   };
+  // The text evaluator predates the cut to the currency: these formulas cut to digits only.
+  const digits = (scale: number | "currency"): number => {
+    if (typeof scale !== "number") throw new TypeError("a cut to the currency is not in the text evaluator");
+    return scale;
+  };
   if ("field" in ast) return decimalOf(read(row, ast.field));
   if ("value" in ast) return ast.value;
   if (ast.op === "sum") {
@@ -216,7 +221,7 @@ function byText(ast: FormulaJson, row: Record<string, unknown>): Text {
   }
   if (ast.op === "round") {
     const v = byText(ast.args[0], row);
-    return v === null ? null : oracle.round(v, ast.scale, ast.mode ?? "half_up");
+    return v === null ? null : oracle.round(v, digits(ast.scale), ast.mode ?? "half_up");
   }
   const a = byText(ast.args[0], row);
   const b = byText(ast.args[1], row);
@@ -227,9 +232,9 @@ function byText(ast: FormulaJson, row: Record<string, unknown>): Text {
     case "sub":
       return oracle.sub(a, b);
     case "mul":
-      return "scale" in ast ? oracle.mul(a, b, ast.scale, ast.mode ?? "half_up") : oracle.mul(a, b, scaleOf(a) + scaleOf(b));
+      return "scale" in ast ? oracle.mul(a, b, digits(ast.scale), ast.mode ?? "half_up") : oracle.mul(a, b, scaleOf(a) + scaleOf(b));
     default:
-      return /^-?0(?:\.0*)?$/.test(b) ? null : oracle.div(a, b, ast.scale, ast.mode ?? "half_up");
+      return /^-?0(?:\.0*)?$/.test(b) ? null : oracle.div(a, b, digits(ast.scale), ast.mode ?? "half_up");
   }
 }
 

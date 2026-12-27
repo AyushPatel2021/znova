@@ -265,12 +265,17 @@ impl<'a> Effects<'a> {
     /// meanwhile, is locked and checked by no one: read once, as before (the gap handed to deletes
     /// too big for one request).
     ///
+    /// Answers the rows the settled walk reached past the roots (`ids`): rows the delete takes by
+    /// cascade or empties by `set_null`, which the caller charges to its write allowance (#743);
+    /// none when nothing hangs below the model. Every walk, settled or not, is counted in
+    /// [`zn_obs::walk`] once.
+    ///
     /// # Errors
     /// Database errors; `ZN-S333` ([`zn_sql::DbError::Unsettled`]) when no walk of [`WALK_TRIES`]
     /// read what its lock read.
-    pub async fn deleting(&mut self, model: ModelRef, ids: &[i64]) -> Result<(), LogicFault> {
+    pub async fn deleting(&mut self, model: ModelRef, ids: &[i64]) -> Result<u64, LogicFault> {
         if ids.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let (edges, meanings) = reach_edges(self.plan, model)?;
         let tenant = self.tx.tenant();
@@ -296,44 +301,18 @@ impl<'a> Effects<'a> {
                     .await
                     .map_err(LogicFault::db("locking a delete"))?;
             }
-            return self.note(model, ids, &Change::Deleted).await;
+            self.note(model, ids, &Change::Deleted).await?;
+            return Ok(0);
         }
-        let page = self.reach_page.max(1);
-        for attempt in 1..=WALK_TRIES {
-            let (cursor, mut rows) = self
-                .tx
-                .declare_reach(&reach, page)
-                .await
-                .map_err(LogicFault::db("walking a delete"))?;
-            let mut read = zn_sql::render::Tally::default();
-            loop {
-                read += cursor.counted(&rows);
-                self.noted(model, &meanings, &rows).await?;
-                if rows.len() < page as usize {
-                    break;
-                }
-                rows = self
-                    .tx
-                    .fetch_reach(&cursor, page)
-                    .await
-                    .map_err(LogicFault::db("walking a delete"))?;
-            }
-            let settled = cursor.settled(read);
-            self.tx
-                .park_reach(cursor)
-                .await
-                .map_err(LogicFault::db("walking a delete"))?;
-            if settled {
-                return Ok(());
-            }
-            if attempt < WALK_TRIES {
-                self.tx.walk_redone();
-            }
-        }
-        Err(LogicFault::Db {
-            step: "walking a delete".to_owned(),
-            error: self.tx.walk_refused(WALK_TRIES),
-        })
+        let mut walked = Walked::default();
+        let out = self.walk_reach(model, &reach, &meanings, &mut walked).await;
+        // The roots are in the walk once each (and a self-referencing model's descendants under
+        // the roots' tag too), so the rows past them are the walk's rows less the roots.
+        let past = walked
+            .rows
+            .saturating_sub(u64::try_from(ids.len()).unwrap_or(u64::MAX));
+        zn_obs::walk(past, walked.pages);
+        out.map(|()| past)
     }
 
     /// Sets the rows a delete's walk reads and notes per page (`ZN_CASCADE_INLINE`, at least 1).
@@ -1252,6 +1231,83 @@ impl Effects<'_> {
     }
 }
 
+// ── A delete's walk, counted for its charge and metrics | #743 ──
+
+/// What one delete's walk read: the rows of its last try (the settled one when it settled) and the
+/// pages of all its tries, every declare and fetch, the empty last page included.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Walked {
+    rows: u64,
+    pages: u32,
+}
+
+impl Walked {
+    /// A try begins: its rows start from none, the pages before it stay.
+    fn retry(&mut self) {
+        self.rows = 0;
+    }
+
+    /// A page of `n` rows read.
+    fn page(&mut self, n: usize) {
+        self.rows = self
+            .rows
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        self.pages = self.pages.saturating_add(1);
+    }
+}
+
+impl Effects<'_> {
+    /// Walks `reach` at most [`WALK_TRIES`] times until a walk settles ([`Effects::deleting`]),
+    /// noting every page and counting it in `walked` as it goes, so a walk that fails is counted
+    /// up to where it failed.
+    async fn walk_reach(
+        &mut self,
+        model: ModelRef,
+        reach: &Reach,
+        meanings: &[Meaning],
+        walked: &mut Walked,
+    ) -> Result<(), LogicFault> {
+        let page = self.reach_page.max(1);
+        for attempt in 1..=WALK_TRIES {
+            walked.retry();
+            let (cursor, mut rows) = self
+                .tx
+                .declare_reach(reach, page)
+                .await
+                .map_err(LogicFault::db("walking a delete"))?;
+            let mut read = zn_sql::render::Tally::default();
+            loop {
+                walked.page(rows.len());
+                read += cursor.counted(&rows);
+                self.noted(model, meanings, &rows).await?;
+                if rows.len() < page as usize {
+                    break;
+                }
+                rows = self
+                    .tx
+                    .fetch_reach(&cursor, page)
+                    .await
+                    .map_err(LogicFault::db("walking a delete"))?;
+            }
+            let settled = cursor.settled(read);
+            self.tx
+                .park_reach(cursor)
+                .await
+                .map_err(LogicFault::db("walking a delete"))?;
+            if settled {
+                return Ok(());
+            }
+            if attempt < WALK_TRIES {
+                self.tx.walk_redone();
+            }
+        }
+        Err(LogicFault::Db {
+            step: "walking a delete".to_owned(),
+            error: self.tx.walk_refused(WALK_TRIES),
+        })
+    }
+}
+
 // ── the reference columns a write checks against delete jobs | review of #832 ──
 
 /// The model `column` of `model` points at when it is a reference whose target the registry
@@ -1716,5 +1772,32 @@ mod tests {
             }
         }
         assert_eq!(Halving::default(), Halving::Request);
+    }
+
+    #[test]
+    fn a_walk_counts_its_last_trys_rows_and_every_trys_pages() {
+        let mut w = Walked::default();
+        // First try: a full page, then a short one; unsettled.
+        w.retry();
+        w.page(100);
+        w.page(40);
+        assert_eq!(
+            w,
+            Walked {
+                rows: 140,
+                pages: 2
+            }
+        );
+        // Second try: one full page and the empty last one; its rows alone stay.
+        w.retry();
+        w.page(100);
+        w.page(0);
+        assert_eq!(
+            w,
+            Walked {
+                rows: 100,
+                pages: 4
+            }
+        );
     }
 }

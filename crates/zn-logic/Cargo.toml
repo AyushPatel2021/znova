@@ -20,3 +20,8 @@ zn-obs = { path = "../zn-obs" }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 zn-sql = { path = "../zn-sql", features = ["admin"] }
 zn-testkit = { path = "../zn-testkit" }
+
+# Instruction and allocation benches (tools/bench.py runs them under valgrind): `<bench> <iterations>`.
+[[bench]]
+name = "currency_cut"
+harness = false
