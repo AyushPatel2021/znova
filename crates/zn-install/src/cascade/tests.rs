@@ -87,7 +87,8 @@ fn role(var: &str, default: &str) -> Result<zn_sql::ddl::AppRole, Box<dyn std::e
     Ok(zn_sql::ddl::AppRole::new(Ident::new(&name)?)?)
 }
 
-/// A database with the install's tables and the delete jobs' listing, its owner connection holding
+/// A database with the install's tables, the delete jobs' and the held tenants' listings (the
+/// breaker reads the latter), its owner connection holding
 /// nothing, and a second one that probes the keys.
 async fn database() -> Result<
     (
@@ -106,6 +107,7 @@ async fn database() -> Result<
     for migration in crate::framework_migrations(&app)?
         .into_iter()
         .chain(zn_sql::cascade::tenant_migrations(&app, &across)?)
+        .chain(zn_sql::across::held_migrations(&app, &across)?)
     {
         m.apply(&migration).await?;
     }
@@ -127,8 +129,7 @@ fn steps() -> EdgeSteps {
     EdgeSteps {
         models: vec!["zt_head".to_owned()],
         names: vec!["zt_line__head__fk".to_owned()],
-        first: 0,
-        last: 0,
+        runs: vec![(0, 0)],
     }
 }
 
@@ -822,4 +823,250 @@ async fn a_frozen_tenants_probe_is_one_statement_each_poll_until_its_targets_go(
     assert!(!frozen?, "the job went");
     one.check("after the job", sent)?;
     Ok(())
+}
+
+// ── the edge key per run of trigger steps | cascade part 3b step 1b ──
+
+#[test]
+fn adjacent_trigger_steps_make_one_run_and_any_step_between_splits_them() {
+    assert_eq!(super::runs([]), []);
+    assert_eq!(super::runs([4]), [(4, 4)]);
+    assert_eq!(super::runs([0, 1, 2]), [(0, 2)]);
+    assert_eq!(super::runs([0, 1, 3]), [(0, 1), (3, 3)]);
+    assert_eq!(super::runs([1, 3, 5, 6]), [(1, 1), (3, 3), (5, 6)]);
+    assert_eq!(
+        super::runs([usize::MAX - 1, usize::MAX]),
+        [(usize::MAX - 1, usize::MAX)]
+    );
+}
+
+/// A database whose tables `zt_head`, `zt_mid` and, for each of `sets`, `zt_line{set}` and
+/// `zt_note{set}` pointing at heads (no key yet) exist, owned by the test's owner.
+async fn tables(owner: &zn_sql::admin::Admin, sets: &[&str]) -> TestResult {
+    use std::fmt::Write as _;
+    let mut sql = String::from(
+        "CREATE TABLE zt_head (tenant_id bigint, id bigint, PRIMARY KEY (tenant_id, id)); \
+         CREATE TABLE zt_mid (tenant_id bigint, id bigint, v bigint, PRIMARY KEY (tenant_id, id));",
+    );
+    for set in sets {
+        for t in ["line", "note"] {
+            write!(
+                sql,
+                " CREATE TABLE zt_{t}{set} (tenant_id bigint, id bigint, head bigint, \
+                 PRIMARY KEY (tenant_id, id));"
+            )?;
+        }
+    }
+    owner.script(&sql).await?;
+    Ok(())
+}
+
+fn key_into_heads(table: &str) -> ForeignKey {
+    ForeignKey {
+        table: id(table),
+        name: id(&format!("{table}__head__fk")),
+        columns: vec![id("tenant_id"), id("head")],
+        ref_table: id("zt_head"),
+        ref_columns: vec![id("tenant_id"), id("id")],
+        on_delete: OnDelete::Cascade,
+        replace: false,
+    }
+}
+
+fn step(op: zn_sql::ddl::DdlOp, stage: zn_schema::Stage) -> zn_schema::Step {
+    zn_schema::Step {
+        op,
+        stage,
+        phase: zn_schema::Phase::Expand,
+        risk: zn_schema::Risk::R0,
+        subject: "zt".to_owned(),
+        reason: "a test step".to_owned(),
+    }
+}
+
+/// An expand phase of a key into heads from `zt_line{set}`, a concurrent index on `zt_mid`
+/// (named for `set`), and a key into heads from `zt_note{set}`: two runs of trigger steps.
+fn split_plan(set: &str) -> zn_schema::Plan {
+    let index = zn_sql::ddl::Index {
+        name: id(&format!("zt_mid__v{set}__idx")),
+        table: id("zt_mid"),
+        columns: vec![id("tenant_id"), id("v")],
+        unique: false,
+        desc_nulls_last: vec![],
+    };
+    zn_schema::Plan {
+        lock_timeout_ms: zn_schema::LOCK_TIMEOUT_MS,
+        steps: vec![
+            step(
+                zn_sql::ddl::DdlOp::AddForeignKey(key_into_heads(&format!("zt_line{set}"))),
+                zn_schema::Stage::ForeignKey,
+            ),
+            step(
+                zn_sql::ddl::DdlOp::CreateIndex(index),
+                zn_schema::Stage::Index,
+            ),
+            step(
+                zn_sql::ddl::DdlOp::AddForeignKey(key_into_heads(&format!("zt_note{set}"))),
+                zn_schema::Stage::ForeignKey,
+            ),
+        ],
+        catalog: vec![],
+        warnings: vec![],
+        disabled: vec![],
+    }
+}
+
+fn split_steps(set: &str) -> EdgeSteps {
+    EdgeSteps {
+        models: vec!["zt_head".to_owned()],
+        names: vec![
+            format!("zt_line{set}__head__fk"),
+            format!("zt_note{set}__head__fk"),
+        ],
+        // As `edge_steps` makes them from the positions of the trigger steps.
+        runs: super::runs([0, 2]),
+    }
+}
+
+fn split_gate() -> crate::apply::Gate {
+    crate::apply::Gate {
+        allowed: zn_schema::Risk::R3,
+        approved: None,
+        contract: false,
+        downgrade: false,
+        retry: crate::apply::Retry::DEFAULT,
+        numbers_held: vec![],
+        relax_wait: std::time::Duration::ZERO,
+        #[cfg(feature = "test-clock")]
+        relax_sleep: crate::apply::RelaxSleep::Wall,
+        statement: zn_sql::partition::StatementLimit::default(),
+        cascade_wait: std::time::Duration::from_secs(600),
+    }
+}
+
+#[tokio::test]
+async fn each_run_of_trigger_steps_after_the_first_costs_three_statements() -> TestResult {
+    let (t, m, _probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    tables(&owner, &["_a", "_b"]).await?;
+    let gate = split_gate();
+    // The same steps over tables of the same shape, without and with the hold.
+    let (ran, without) = zn_testkit::measure(crate::apply::run(
+        &m,
+        &split_plan("_a"),
+        zn_schema::Phase::Expand,
+        &gate,
+        None,
+    ))
+    .await;
+    assert_eq!(ran?, 3);
+    let mut hold = EdgeHold::new(t.db(), split_steps("_b"), gate.cascade_wait);
+    assert!(hold.starts(0) && hold.ends(0) && hold.starts(2) && hold.ends(2));
+    assert!(!hold.starts(1) && !hold.ends(1));
+    let (ran, with) = zn_testkit::measure(crate::apply::run(
+        &m,
+        &split_plan("_b"),
+        zn_schema::Phase::Expand,
+        &gate,
+        Some(&mut hold),
+    ))
+    .await;
+    assert_eq!(ran?, 3);
+    // Per run: the key's try, the listing, the unlock, so each run after the first costs three more.
+    assert_eq!(
+        (
+            with.statements - without.statements,
+            with.round_trips - without.round_trips
+        ),
+        (2 * 3, 2 * 3),
+        "{without:?} then {with:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_edge_key_is_free_between_runs_and_a_job_started_then_is_drained_first() -> TestResult {
+    let (t, m, probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    tables(&owner, &[""]).await?;
+    // The index step between the runs waits for this lock, so the run stays between its runs
+    // until the test lets it go.
+    let blocker = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    blocker
+        .script("BEGIN; LOCK TABLE zt_mid IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let gate = split_gate();
+    let plan = split_plan("");
+    let mut hold = EdgeHold::new(t.db(), split_steps(""), gate.cascade_wait);
+    let line = (id("zt_line"), id("zt_line__head__fk"));
+    let note = (id("zt_note"), id("zt_note__head__fk"));
+    let ran = crate::apply::run(&m, &plan, zn_schema::Phase::Expand, &gate, Some(&mut hold));
+    let watched = async {
+        // The first run's key is in place and the index step waits for its lock.
+        while probe.fk_action(&line.0, &line.1).await?.is_none() || !index_waits(&owner).await? {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The edge key is free meanwhile: the probe takes it exclusive, so a start between the runs
+        // would take it shared and go on.
+        let between = edge_held(&probe).await?;
+        if between {
+            return Err("the edge key is held between the runs".into());
+        }
+        // A job started now; then the index step goes on.
+        job(&owner, 1, "walking").await?;
+        blocker.script("COMMIT").await?;
+        // The second run holds the key and drains the job before its step.
+        while !edge_held(&probe).await? {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let before = probe.fk_action(&note.0, &note.1).await?;
+        owner
+            .script(
+                "SELECT set_config('zn.tenant_id', '1', false); \
+                 UPDATE zn_cascade SET state = 'done' WHERE tenant_id = 1",
+            )
+            .await?;
+        Ok::<_, Box<dyn std::error::Error>>(before)
+    };
+    let watch = async {
+        let watched = watched.await;
+        if watched.is_err() {
+            // The run must not wait on the lock for ever behind a failed watch.
+            blocker.script("ROLLBACK").await?;
+        }
+        watched
+    };
+    let (ran, before) = {
+        tokio::pin!(ran);
+        // A run that ends before the watch did (refused) is reported, never waited on.
+        let before = tokio::select! {
+            before = watch => before?,
+            early = &mut ran => return Err(format!("the run ended first: {early:?}").into()),
+        };
+        (ran.await, before)
+    };
+    assert_eq!(ran?, 3);
+    assert_eq!(before, None, "the second run's key waited for the job");
+    assert_eq!(probe.fk_action(&note.0, &note.1).await?, Some('c'));
+    assert!(!edge_held(&probe).await?, "released after the last run");
+    assert!(
+        hold.waits().waited_ms > 0,
+        "the drain before run 2 is a wait"
+    );
+    Ok(())
+}
+
+/// Whether a session waits for a lock on `zt_mid` now (the index step behind the test's lock).
+async fn index_waits(owner: &zn_sql::admin::Admin) -> Result<bool, Box<dyn std::error::Error>> {
+    let tried = owner
+        .script(
+            "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_locks WHERE relation = 'zt_mid'::regclass \
+             AND NOT granted) THEN RAISE EXCEPTION 'zn no wait'; END IF; END $$",
+        )
+        .await;
+    match tried {
+        Ok(()) => Ok(true),
+        Err(e) if e.to_string().contains("zn no wait") => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
