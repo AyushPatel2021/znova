@@ -7,7 +7,7 @@ import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, probeSandbox, reportsOf, requireNode, sandboxFlags } from "../src/sandbox.ts";
+import { addressSpace, authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, prlimitArgs, prlimitPath, probeSandbox, reportsOf, requireNode, sandboxFlags } from "../src/sandbox.ts";
 import { type CheckedFiles, checkModuleFiles } from "../src/shadow.ts";
 import { build, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
@@ -546,4 +546,38 @@ test("every failure of an evaluation of many folders removes every private copy"
       else env["TMPDIR"] = before;
     }
   });
+});
+
+// ── The sandbox children's limits ──
+
+test("a sandbox child runs with a core limit of 0, and every spawn of sandbox.ts is prlimit with prlimitArgs", async () => {
+  assert.deepEqual(prlimitArgs(7, ["a", "b"]), ["--as=7", "--core=0", "--", process.execPath, "a", "b"]);
+  await withScratch(async (dir) => {
+    const probe = fileURLToPath(new URL("./fixtures/core-limit.ts", import.meta.url));
+    const args = prlimitArgs(addressSpace(), [...sandboxFlags(dir), "--allow-fs-read=/proc/self/limits", `--allow-fs-read=${probe}`, probe]);
+    const child = spawn(prlimitPath(), args, { cwd: dir, env: {}, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => (out += chunk));
+    child.stderr.on("data", (chunk: string) => (err += chunk));
+    const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+    assert.equal(code, 0, err);
+    assert.match(out, /^Max core file size\s+0\s+0\s+bytes\s*$/m);
+  });
+  // The definitions sandbox, the data sandbox, the startup probe and the compile cache warm-up each spawn prlimit
+  // with prlimitArgs as its whole argument list. Every other use of `spawn` (a call, a copy of it under another
+  // name) or of another child process function fails here.
+  const source = readFileSync(fileURLToPath(new URL("../src/sandbox.ts", import.meta.url)), "utf8");
+  const imports = source.match(/^import .*"node:child_process";$/gm) ?? [];
+  assert.deepEqual(imports, ['import { spawn } from "node:child_process";'], "sandbox.ts imports spawn alone");
+  assert.equal((source.match(/child_process/g) ?? []).length, 1, "sandbox.ts names child_process once, in its import");
+  // Comment lines name spawn in prose; the code is every other line.
+  const code = source.split("\n").filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line)).join("\n");
+  const uses = [...code.matchAll(/\bspawn\b/g)].map((at) => code.slice(at.index, at.index + 40));
+  const prlimitSpawns = uses.filter((use) => /^spawn\((prlimit|prlimitPath\(\)), prlimitArgs\(/.test(use));
+  assert.equal(prlimitSpawns.length, 3, uses.join("\n"));
+  assert.equal(uses.length, prlimitSpawns.length + 1, `a spawn that is not prlimit with prlimitArgs:\n${uses.join("\n")}`);
+  assert.equal((source.match(/--as=/g) ?? []).length, 1, "an address space limit outside prlimitArgs");
 });
