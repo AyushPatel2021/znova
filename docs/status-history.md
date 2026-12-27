@@ -672,3 +672,10 @@ timer, constructor, `connect`, `ref` and reading side and the handle's `bind`, `
 are locked. `packages/sdk/test/seal-globals.test.ts` enumerates the globals of the sandbox on the pinned Node and
 fails on one in neither list; `seal-stdio.test.ts` does the same for the console streams' chain and fails when a
 timer class is reachable from anything module code holds. Decisions 4 "Modules" (the sandbox).
+
+## The sandbox children run with a core limit of 0 (2026-12-27)
+
+Every spawn of `packages/sdk/src/sandbox.ts` (the definitions sandbox, the data sandbox, the startup probe and the
+compile cache warm-up) is `prlimit` with the whole argument list from `prlimitArgs`: the address space as before, and a
+core limit of 0, soft and hard. A test runs a child as the sandbox runs it and reads its core limit as 0, and fails on
+any other spawn in the file. Decisions 4 "Modules" (the sandbox).
