@@ -5423,11 +5423,14 @@ def check_note_dates(files: list[str], cwd: Path, staged: bool, base: str | None
     # Fixed prefixes and no external differ: `diff.noprefix` or `diff.mnemonicPrefix` would hide every file.
     plain = ["-U1", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
              "--dst-prefix=b/"]
+    # Only markdown files can hold a note (`note_doc`), so the diff and the log read nothing else: a branch commit's
+    # other files (generated, binary or not UTF-8) are never decoded, and a long branch stays a small read.
+    docs = ["--", "*.md"]
     try:
-        diff = git("diff", "--cached" if staged else f"{base}...HEAD", *plain, cwd=cwd)
+        diff = git("diff", "--cached" if staged else f"{base}...HEAD", *plain, *docs, cwd=cwd)
         log = "" if staged else git("log", "--no-merges", "-p", *plain, "--format=%x00%cd",
-                                    "--date=format:%Y-%m-%d", f"{base}..HEAD", cwd=cwd)
-    except subprocess.CalledProcessError:
+                                    "--date=format:%Y-%m-%d", f"{base}..HEAD", *docs, cwd=cwd)
+    except (subprocess.CalledProcessError, UnicodeDecodeError):
         what = "the index" if staged else f"--base {base}"
         return [f"{what}: cannot diff it, so the note dates cannot be checked"]
     if staged:
@@ -5553,6 +5556,21 @@ def note_dates_self_test() -> None:
         commit("start\n", "2026-12-29T12:00:00+05:30")
         commit("start\n(lead, 2026-12-30) twice\n", "2026-12-30T09:00:00+05:30")
         assert check_note_dates([], root, False, "base", today=datetime.date(2026, 12, 30)) == []
+        # A wrapped note: the date line added under an opening already there is dated by its own commit.
+        commit("start\nAs built (lead under autopilot,\n", "2026-12-30T10:00:00+05:30")
+        commit("start\nAs built (lead under autopilot,\n  2026-12-31, a choice\n", "2026-12-30T11:00:00+05:30")
+        assert len(check_note_dates([], root, False, "base", today=datetime.date(2026, 12, 31))) == 1
+        commit("start\nAs built (lead under autopilot,\n  2026-12-30, a choice\n", "2026-12-30T12:00:00+05:30")
+        assert check_note_dates([], root, False, "base", today=datetime.date(2026, 12, 31)) == []
+        # A branch commit's file that is not markdown and not UTF-8, added and then removed, is never read.
+        (root / "latin.txt").write_bytes(b"caf\xe9 (lead, 2027-01-09)\n")
+        git("add", "latin.txt", cwd=root)
+        subprocess.run([*ident, "commit", "-q", "-m", "latin"], cwd=root, check=True, capture_output=True,
+                       env={**os.environ, **merged})
+        git("rm", "-q", "latin.txt", cwd=root)
+        subprocess.run([*ident, "commit", "-q", "-m", "drop latin"], cwd=root, check=True, capture_output=True,
+                       env={**os.environ, **merged})
+        assert check_note_dates([], root, False, "base", today=datetime.date(2026, 12, 31)) == []
     import inspect
 
     assert "check_note_dates(files, cwd, staged, base)" in inspect.getsource(run), "run() must call check_note_dates"

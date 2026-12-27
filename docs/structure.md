@@ -1960,8 +1960,11 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   CI's HEAD is GitHub's merge commit, dated the run day, and a branch's own merge of main is dated the day it is made,
   so the latest day of `base..HEAD` let every note through. A line only a merge wrote (its conflict resolution)
   takes the latest day of the branch's own commits; rewriting a flagged line in a new commit clears it, so a fix
-  needs no rebase. The diff uses fixed prefixes and no external differ, so a user's
-  `diff.noprefix` or `diff.mnemonicPrefix` changes nothing. A due date ("by 2027-01-09", "(until 2027-01-01)", "at
+  needs no rebase; so does editing a wrapped note's opening line, after which its date line matches no commit and
+  takes that latest day. Both reads are limited to `*.md` files, so a branch commit's other files (binary or not
+  UTF-8) are never decoded; a document that cannot be read as UTF-8 fails like a `--base` that cannot be diffed.
+  The diff uses fixed prefixes and no external differ, so a user's `diff.noprefix` or `diff.mnemonicPrefix`
+  changes nothing. A due date ("by 2027-01-09", "(until 2027-01-01)", "at
   most 2027-03-31") is not read. A full run (no flag) has no diff and checks nothing; a `--base` that cannot be
   diffed fails.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
