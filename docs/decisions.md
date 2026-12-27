@@ -1098,7 +1098,11 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     - *Recompute pages* (`zn_install::recompute`) ride `zn_logic::effects::ref_checks` in their `UPDATE`'s filter,
       as the server's settle does, when a reference is among the group's fields. A page locks its rows as it reads
       them, so a write that leaves rows out met a record being deleted: no read tells it, and the page rolls back
-      (`InstallError::Frozen`, the walk's pass-over).
+      (`InstallError::Frozen`, the walk's pass-over). The filter binds two parameters per checked reference
+      column (the work rows' model and the array of ids, whatever the rows), so a write's rows per statement
+      reserve them (`write_rows`; review of #832: 6 columns with a reference at 10,000 rows per page passed the
+      protocol's bind limit). The write cannot tell which check left a row out, so the refusal keeps every
+      checked column's new targets and names the first column's target model.
     - *A shipped load* (`shipped/load.rs`) sets `Effects::frozen_refs`, so its settle refuses as the server's
       does (`LogicFault::Deleting`, now `InstallError::Frozen`; the refusal path's one read as on the server).
       The references `prepare` sets on the records it creates (a function default, a stored compute: a column the
@@ -1114,6 +1118,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       (section 5 "A held tenant never waits"). Its data step may then point a reference at a record a job holds:
       a job in `walking` or `fencing` checks the moved data, one in `deleting` or `blocked` meets the reference as
       its foreign key action decides, the stated case of section 5.
+    - *A tenant passed over* keeps the targets its write met and is visited again only once no work row of them
+      is left: one probe per poll until then (section 5 "The data half"). A contract asked for refuses a tenant
+      with a live job in any state, since any job may hold records such a reference meets (section 5 "A
+      contract asked for is refused instead").
     - *Superseded:* the part 3 design had kept the install out of the check (its loads read a record being
       deleted as gone, and `InstallError`'s mapping treated `LogicFault::Deleting` there as a bug). That held for
       shipped references only; references its logic computes or defaults have no key to read, which left the gap
@@ -1127,7 +1135,9 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       computed reference and a shipped change's recompute each meeting a record being deleted pass the tenant
       over (`ZN-M096` with no wait, nothing of what met it written, the other tenant moved), and the tenant moves
       once the job goes; a held tenant moves with the reference written. Each check switched off alone fails its
-      test.
+      test. A contract asked for with a fencing job is refused (`ZN-M091`, nothing changed), and a tenant passed
+      over moves inside the run's wait once its job goes; `cascade/tests.rs` counts the probe, and
+      `recompute/tests.rs` renders a checked write at its most rows and one more.
   - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it
@@ -10225,18 +10235,26 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     back every tenant after it, run after run). So is a tenant whose data step would point a reference its logic
     sets at a record a delete job is deleting, in any live state (section 2.2 "The install's own references"):
     the page or the module's load that met it rolls back, the steps committed before it stay, and its next visit
-    resumes after them. The tenants passed over are tried again after the walk's first
+    resumes after them. Such a tenant keeps the targets its write met (each checked reference column's target
+    table and new ids, `zn_logic::effects::Checked`); before visiting it again, each poll sends one probe
+    (`cascade::still_frozen`: is a work row of any of them left) and visits it only once none is, so it never
+    reruns its data step nor takes its phase key while the job still holds those records (review of #832: a
+    revisit per poll held the key shared up to every second and starved the job it waited for). The tenants
+    passed over are tried again after the walk's first
     pass, polled like the drain, in one wait for the whole run (`ZN_INSTALL_CASCADE_WAIT_MS` from the end of the
     first pass), so N waiting tenants cost one wait, not N; those still waiting at its end are left unmoved, their
     targets not recorded, so every later run visits them (like a tenant a crash stopped, not held, so they are
     served), and the run ends with `ZN-M096` naming them, after recording the tenants it moved. **A contract
     asked for is refused instead** (review of #768, lead FINAL 2026-12-26): with `Options::contract` (`zn
     migrate --contract`), before the schema half, the run lists its tenants with a live job of an installed table
-    (`zn_cascade_tenants`, one call per slice of 1,000 tables, keep = the run's tenants) and reads each listed
-    one's jobs in `checking`, `deleting` or `blocked` (`cascade::passed_over`); any found refuses the whole run
-    with `ZN-M091` naming them, nothing changed. Reason: the contract runs in the schema half before the walk,
-    and a tenant the walk passes over would not have finished the data steps of the release it closes; a refusal
-    with a code beats quietly changing what `--contract` does. Without `--contract` this first listing is not
+    (`zn_cascade_tenants`, one call per slice of 1,000 tables, keep = the run's tenants; `cascade::passed_over`),
+    in any live state; any found refuses the whole run with `ZN-M091` naming them, nothing changed. Reason: the
+    contract runs in the schema half before the walk, and a tenant the walk passes over would not have finished
+    the data steps of the release it closes; a refusal with a code beats quietly changing what `--contract`
+    does. Any live state, not only `checking`, `deleting` or `blocked` (review of #832, lead FINAL, option (a)):
+    a job `walking` or `fencing` holds records a reference the tenant's logic sets may meet, which passes the
+    tenant over too (section 2.2 "The install's own references"), and which jobs hold such records cannot be
+    told before the data step runs; refusing more contracts beats contracting past an unfinished tenant. Without `--contract` this first listing is not
     read. **The contract lock** closes the window between that listing and the contract steps (for the run's own release it
     spans the expand and every index build; review of #768, lead FINAL): `zn_sql::cascade::CONTRACT_LOCK`, one key
     for the database. Every move of a job into `checking` sends `Tx::phase_entry` first, in its own transaction:
@@ -10247,8 +10265,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     first by a new target with or without `--contract`, and the run's own, asked for), the install takes the
     lock exclusive on its
     connection (try, polled like the drain up to `ZN_INSTALL_CASCADE_WAIT_MS`, one more wait point), repeats the
-    check under it (the listing and the reads) and refuses with `ZN-M091` naming the release and the tenants when
-    one shows up; else it runs the contract steps and releases the lock on every path (moved, failed, and the
+    check under it (for a contract asked for the listing alone, any live state; else the listing and the reads)
+    and refuses with `ZN-M091` naming the release and the tenants when one shows up; else it runs the contract steps and releases the lock on every path (moved, failed, and the
     connection's end on a panic or drop; a release that finds it not held is `ZN-M079`). Past the wait while a
     move holds it shared: `ZN-M091` naming the release and no tenant. A refused own release is left `Expanded`,
     as a contract not asked for, so it serves and a later run contracts it. **The pending release's contract a
@@ -10294,21 +10312,24 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     listing per poll, one unlock. The breaker: one held listing per 10,000 held tenants and one statement (and its
     transaction) per held tenant listed. **The data half: +3 statements per tenant** (the try on the owner
     connection, one select that sets the tenant itself, the unlock), 0 per page or record; a tenant that waits adds
-    one read and one try and unlock per poll, a held tenant with a `checking` job one refusal. The per-tenant budget
+    one read and one try and unlock per poll, a held tenant with a `checking` job one refusal. A tenant passed
+    over for its own references adds one probe per poll (one statement, no key) while its targets are still
+    being deleted, and its visit (+3 and its data step from where it stopped) once they are not
+    (`cascade/tests.rs` counts 1 for each of two polls with the job unchanged). The per-tenant budget
     of a run (`tests/skip.rs`, `PER_TENANT`) rose from 18 statements in 14 round trips to 21 in 17, and the held
     tenant run of `tests/release.rs` from 55 in 47 to 58 in 50, for this reason (59 in 51 with the `--contract`
     listing below). The data half's +3 is measured
     by those two tests; the schema half's (0 without a trigger; 4 in 4 with one and no live job) by
     `cascade/tests.rs`. **A `--contract` run:** one listing per 1,000 installed tables (none for a first
-    install), plus one read per tenant of the run listed with a live job (a `walking` or `fencing` job relies on
-    nothing, so the listing alone would refuse too much); 0 without `--contract` (`cascade/tests.rs` counts 0, 1,
-    2 and 1 + 2). Every contract a run runs, with or without `--contract`, adds the lock's try and release (+2)
+    install), and no read per tenant since every live state refuses (review of #832: one read per listed tenant
+    fewer); 0 without `--contract` (`cascade/tests.rs` counts 0, 1, 2 and 1). Every contract a run runs, with or without `--contract`, adds the lock's try and release (+2)
     and the check again under it (the same listing and reads; 2 for the lock and its check plus 1 for the release
     with no job, `cascade/tests.rs`); a run of a new target that contracts the pending release first sends these
     3 more than before. The expand adds its waits to those of the contract before it in the same run, so both
     reach the outcome (`cascade/tests.rs`). The wait of a new target's contract (#793): each poll sends the try,
     the listing (one per 1,000 tables), one read per tenant of the run listed and the release, 4 statements in 4
-    round trips with one tenant (`cascade/tests.rs` counts 4 for a contract asked for, which never polls, 8 to 20
+    round trips with one tenant (`cascade/tests.rs` counts 3 for a contract asked for, which never polls and
+    reads no tenant (4 before #832), 8 to 20
     and a multiple of 4 for a 300 ms wait that runs out, and 5 for two tenants whose jobs are all `blocked`,
     refused at the first check). **A refused run reports its wait** (#793): `ZN-M091` and `ZN-M096`
     carry `waited_ms`, what the run waited for delete jobs before it (`InstallError::with_waits`: in the schema half

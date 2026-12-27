@@ -487,7 +487,7 @@ async fn a_contract_asked_for_is_refused_while_a_tenant_would_be_passed_over() -
     );
     let text = result.err().map_or_default(|e| e.to_string());
     assert!(
-        text.starts_with("ZN-M091: the contract cannot run while tenant(s) 1 have"),
+        text.starts_with("ZN-M091: the contract cannot run while tenant(s) 1, 2 have"),
         "{text}"
     );
     // Nothing changed: the release before is still installed, nothing recorded or contracted.

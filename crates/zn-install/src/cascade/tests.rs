@@ -757,3 +757,69 @@ async fn a_new_targets_contract_waits_while_one_job_found_is_checking() -> TestR
     assert!(!contract_held(&probe).await?, "free after the refusal");
     Ok(())
 }
+
+// ── a tenant passed over for its own references | review of #832 ──
+
+#[tokio::test]
+async fn a_frozen_tenants_probe_is_one_statement_each_poll_until_its_targets_go() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, _m, _probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    // Tenant 1: a fencing job holding record 7 of zt_head.
+    owner
+        .script(
+            "SELECT set_config('zn.tenant_id', '1', false); \
+             WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges) \
+               VALUES (1, 'zt_head', 'fencing', decode(repeat('ab', 32), 'hex')) RETURNING id) \
+             INSERT INTO zn_cascade_work (tenant_id, model, id, job) \
+             SELECT 1, 'zt_head', 7, id FROM job",
+        )
+        .await?;
+    let checked = |table: &str, ids: &[i64]| -> Result<_, Box<dyn std::error::Error>> {
+        Ok(vec![zn_logic::effects::Checked {
+            target: "demo:head".to_owned(),
+            table: zn_sql::Ident::new(table)?,
+            ids: ids.to_vec(),
+        }])
+    };
+    let met = checked("zt_head", &[5, 7, 9])?;
+    let one = zn_testkit::Budget {
+        statements: 1,
+        round_trips: 1,
+    };
+    // The job unchanged: every poll is the probe alone, and it still finds the record.
+    for poll in 1..=2 {
+        let (frozen, sent) =
+            zn_testkit::measure(super::still_frozen(t.db(), TenantId(1), &met)).await;
+        assert!(frozen?, "poll {poll}");
+        one.check(&format!("poll {poll}"), sent)?;
+    }
+    // Other ids, another table, another tenant: nothing being deleted.
+    assert!(!super::still_frozen(t.db(), TenantId(1), &checked("zt_head", &[5, 9])?).await?);
+    assert!(!super::still_frozen(t.db(), TenantId(1), &checked("zt_more_1", &[7])?).await?);
+    assert!(!super::still_frozen(t.db(), TenantId(2), &met).await?);
+    // No ids: nothing to probe, nothing sent.
+    let (frozen, sent) = zn_testkit::measure(super::still_frozen(
+        t.db(),
+        TenantId(1),
+        &checked("zt_head", &[])?,
+    ))
+    .await;
+    assert!(!frozen?);
+    zn_testkit::Budget {
+        statements: 0,
+        round_trips: 0,
+    }
+    .check("no ids", sent)?;
+    // The job goes, its work rows with it: the probe lets the tenant be visited again.
+    owner
+        .script(
+            "SELECT set_config('zn.tenant_id', '1', false); \
+             DELETE FROM zn_cascade WHERE tenant_id = 1",
+        )
+        .await?;
+    let (frozen, sent) = zn_testkit::measure(super::still_frozen(t.db(), TenantId(1), &met)).await;
+    assert!(!frozen?, "the job went");
+    one.check("after the job", sent)?;
+    Ok(())
+}

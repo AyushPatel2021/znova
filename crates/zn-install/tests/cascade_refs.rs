@@ -13,7 +13,11 @@
 //!    same;
 //! 5. rule 17: the check of the references a created record's own logic sets costs one statement per
 //!    target model and tenant, however many records, only when such a reference is set, and none for
-//!    a held tenant.
+//!    a held tenant;
+//! 6. a contract asked for is refused (`ZN-M091`, nothing changed) while a tenant of the run has a
+//!    live job in any state, a fencing one included, since such a tenant may be passed over;
+//! 7. a tenant passed over is visited again inside the run's wait once the records it met are no
+//!    longer being deleted, and moves.
 mod common;
 
 use common::{Result, T1, T2, database, empty_lock, people, rows};
@@ -416,5 +420,64 @@ async fn a_created_records_own_reference_costs_one_read_per_target_model_and_ten
         (held_unset.statements + 1, held_unset.round_trips + 1),
         "{held_set} against {held_unset}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_contract_asked_for_is_refused_while_a_tenant_has_a_fencing_job() -> Result {
+    let f = fixture(Owner::Of).await?;
+    for tenant in BOTH {
+        f.next(tenant, "One", "Three").await?;
+    }
+    f.freeze(T1, "Three").await?;
+    let contract = Options {
+        contract: true,
+        ..no_wait()?
+    };
+    let one = [("c1", "First", "o1")];
+    let result = f.upgrade(Owner::Via, &one, &contract).await;
+    assert!(
+        matches!(&result, Err(InstallError::ContractJobs { release: None, tenants, new_target: false, .. }) if tenants == &[T1.0]),
+        "{result:?}"
+    );
+    // Refused before the schema half: no tenant moved, the release before still installed.
+    for tenant in BOTH {
+        assert_eq!(f.cards(tenant).await?, cards(&[("First", Some("One"))]));
+    }
+    let (state, _) = f.executor.installed().await?;
+    assert!(
+        state
+            .target
+            .iter()
+            .any(|m| m.module.name == "desk" && m.module.version == "1.0.0"),
+        "{state:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tenant_passed_over_moves_inside_the_wait_once_the_records_it_met_go() -> Result {
+    let f = fixture(Owner::Of).await?;
+    for tenant in BOTH {
+        f.next(tenant, "One", "Three").await?;
+    }
+    f.freeze(T1, "Three").await?;
+    let waiting = Options {
+        cascade_wait: CascadeWait::new(60_000)?,
+        ..Options::default()
+    };
+    // The job goes while the walk probes T1: its next poll finds Three free and visits it.
+    let finish = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        f.release(T1).await
+    };
+    let one = [("c1", "First", "o1")];
+    let (outcome, finished) = tokio::join!(f.upgrade(Owner::Via, &one, &waiting), finish);
+    finished?;
+    let outcome = outcome?;
+    assert_eq!(outcome.held, vec![], "{outcome:?}");
+    for tenant in BOTH {
+        assert_eq!(f.cards(tenant).await?, cards(&[("First", Some("Three"))]));
+    }
     Ok(())
 }

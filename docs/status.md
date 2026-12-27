@@ -122,7 +122,7 @@ A date compared with a datetime is its local midnights in the caller's zone, eac
 decisions 7.1 "A date's midnight in its own offset"): `Ctx` carries the zone and the compiler emits `Cond::Local`,
 resolved by Postgres's zone data in `zn-sql`'s `render/bucket.rs` (its gap and repeated-hour rules pinned in
 `tests/local_time.rs`), which VK2's date buckets (#601) grow.
-Cascade part 3b step 1 (decisions 2.2 "The install's own references"): the install's recompute pages and shipped
+Cascade part 3b step 1 (#833; decisions 2.2 "The install's own references"): the install's recompute pages and shipped
 loads check the references their logic sets against records a delete job is deleting and pass the tenant over on a
 hit, a held tenant excepted (`crates/zn-install/tests/cascade_refs.rs`); steps 1b to 7 follow the part 3b plan.
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
