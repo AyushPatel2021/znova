@@ -383,6 +383,19 @@ test("a views folder without read permission is refused (ZN-E519), never read as
   });
 });
 
+// A folder that can be listed but not searched: readdir lists the names, the lstat of each is refused.
+test("a views folder that can be listed but not searched is refused per file (ZN-E519) (#828)", { skip: process.getuid?.() === 0 }, async () => {
+  await withScratch(async (dir) => {
+    writeModule(dir, { "views/lead_list.vue": "" });
+    chmodSync(join(dir, "views"), 0o444);
+    try {
+      assert.throws(() => viewFolder(dir), /ZN-E519: views\/lead_list\.vue cannot be read \(EACCES\)/);
+    } finally {
+      chmodSync(join(dir, "views"), 0o755);
+    }
+  });
+});
+
 // ── The manifest ──
 
 const HEAD: ManifestJson = {

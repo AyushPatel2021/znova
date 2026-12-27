@@ -91,7 +91,15 @@ export function viewFolder(dir: string): string[] {
   }
   const names = new Set(views);
   for (const file of files) {
-    if (!lstatSync(join(root, file)).isFile()) refuse(`views/${file} is not a regular file`, FOLDER_FIX, CODES.view);
+    // A folder that can be listed but not searched (read without execute permission) lists its names, then
+    // refuses each lstat.
+    let entry: Stats;
+    try {
+      entry = lstatSync(join(root, file));
+    } catch (error) {
+      unreadable(`views/${file}`, error);
+    }
+    if (!entry.isFile()) refuse(`views/${file} is not a regular file`, FOLDER_FIX, CODES.view);
     const dot = file.lastIndexOf(".");
     const name = dot < 0 ? "" : file.slice(0, dot);
     const extension = dot < 0 ? "" : file.slice(dot);
@@ -217,7 +225,7 @@ export function viewFileOf(dir: string, module: string, name: string, caps: View
   refuseForms(file, root);
   if (root.tag === "patch") {
     for (const beside of [".ts", ".css"]) {
-      if (exists(join(dir, "views", `${name}${beside}`))) refuse(`views/${name}${beside} is beside a view patch`, "a patch brings no script or style: remove the file", CODES.viewPatch);
+      if (exists(join(dir, "views", `${name}${beside}`), `views/${name}${beside}`)) refuse(`views/${name}${beside} is beside a view patch`, "a patch brings no script or style: remove the file", CODES.viewPatch);
     }
     return patchOf({ file, bounds: CODES.viewPatch, ids: new Map() }, module, name, root);
   }
@@ -364,13 +372,19 @@ export function viewCaps(env: Env = process.env): ViewParseCaps {
   return { ms: wholeSetting(VIEW_MS, undefined, env), heapMb: wholeSetting(VIEW_HEAP_MB, undefined, env) };
 }
 
-/** Whether anything is at `path` (not followed if it is a link). */
-function exists(path: string): boolean {
+/**
+ * Whether anything is at `path` (not followed if it is a link): only ENOENT is nothing there; any other error
+ * is refused as `what` cannot be read (ZN-E519), like the folder itself. No test reaches that refusal: the one
+ * caller looks beside a view file it has just read from the same folder, whose names are checked, so the folder
+ * is searchable and the name is short; only a change of permissions between the two calls would.
+ */
+function exists(path: string, what: string): boolean {
   try {
     lstatSync(path);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    return unreadable(what, error);
   }
 }
 
