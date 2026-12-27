@@ -645,3 +645,13 @@ the due listing shows more due jobs than the fewest seen since the barren visit 
 off at the listing's count cap (`zn-jobs/src/serve.rs`, unit
 tests in `serve/tests.rs`, `tests/barren.rs`). Decisions 2.3 "Leases" (*Back-off*) and the busy check's
 *Running jobs by kind*.
+
+## The sandbox's process seal as an allowlist (2026-12-27)
+
+Both build sandboxes (the definitions sandbox and the data check's) now seal `process` by an allowlist
+(`packages/sdk/src/seal.ts` `sealProcess`): `PROCESS_ALLOWED` names each member left working with its reason (Node's
+own event, tick and warning paths, console's streams, read-only facts), pinned so module code cannot swap it, and
+every other member becomes a `ZN-M034` thrower. `PROCESS_LOCKED` names the members reviewed and locked.
+`packages/sdk/test/seal.test.ts` enumerates the live `process` of a process started with the sandbox's flags on the
+pinned Node and fails on a member in neither list, so a Node release that adds one is reviewed first. Decisions 4
+"Modules" (the sandbox).

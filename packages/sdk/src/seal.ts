@@ -20,8 +20,8 @@ export function impure(what: string): DefinitionError {
 /**
  * Replace every global that reaches outside the process, or schedules work for later, with one that
  * throws ZN-M034. The replacements are non-writable and non-configurable, so definition code cannot put
- * the originals back, and they are never undone: the sandbox process exits after one evaluation. Then
- * freeze and lock every other global, `process` (whose own risky members are locked above) and the
+ * the originals back, and they are never undone: the sandbox process exits after one evaluation. Seal
+ * `process` by its allowlist (`sealProcess`). Then freeze and lock every other global, `process` and the
  * global object's own names (`globalThis`, `global`) excepted: `--frozen-intrinsics` freezes the
  * language's built-ins but leaves their bindings on `globalThis` writable and leaves the platform's
  * own globals open (`URL`, `URLSearchParams`, `TextDecoder`, `EventTarget`, `AbortController`, `Blob`,
@@ -49,10 +49,7 @@ export function sealGlobals(): void {
   for (const name of ["fetch", "WebSocket", "EventSource", "setTimeout", "setInterval", "setImmediate"]) {
     lock(globalThis, name, name);
   }
-  for (const name of ["getBuiltinModule", "binding", "_linkedBinding", "dlopen", "loadEnvFile", "chdir", "kill", "_kill", "execve", "abort", "_debugProcess", "_debugEnd"]) {
-    lock(process, name, `process.${name}`);
-  }
-  lock(process, "report", "process.report", true);
+  sealProcess();
   // Web storage would write files; the sandbox has no use for it.
   for (const name of ["localStorage", "sessionStorage"]) lock(globalThis, name, name, true);
   const isObject = (value: unknown): value is object => typeof value === "function" || (typeof value === "object" && value !== null);
@@ -147,4 +144,183 @@ function freezeStreams(): void {
   // the Hmac's keyed with bytes of their own so nothing lands in the shared Buffer pool.
   freezeUpTo(Object.getPrototypeOf(createHash("sha256")));
   freezeUpTo(Object.getPrototypeOf(createHmac("sha256", createSecretKey(new Uint8Array(1)))));
+}
+
+// ── The process allowlist ──
+
+/**
+ * The members of `process` (its own and those it inherits, up to `Object.prototype`) the seal leaves working,
+ * each with the reason. Every other member is locked (`sealProcess`). Keys are names, or `Symbol(description)`.
+ * `test/seal.test.ts` enumerates the live `process` of the sandbox on the pinned Node and fails on a member in
+ * neither this set nor {@link PROCESS_LOCKED}, so a Node release that adds one is reviewed before it ships.
+ */
+export const PROCESS_ALLOWED: Readonly<Record<string, string>> = {
+  // Facts about the running Node, read-only data that Node's own code reads.
+  version: "a fact about the running Node",
+  versions: "a fact about the running Node",
+  arch: "a fact about the running Node",
+  platform: "a fact about the running Node",
+  release: "a fact about the running Node",
+  config: "a fact about the running Node (its build options)",
+  features: "a fact about the running Node; not configurable",
+  moduleLoadList: "the built-in modules loaded so far, read-only",
+  execArgv: "the sandbox's own flags, which the parent chose",
+  execPath: "the Node binary's path, which the permission model still guards",
+  argv: "the sandbox's own arguments, which the parent chose",
+  argv0: "the sandbox's own name; not configurable",
+  _preload_modules: "the modules preloaded with `-r`: none in the sandbox",
+  pid: "the process id, read-only",
+  ppid: "the parent's process id: a number, and kill is locked",
+  title: "the process title as a plain value: writing it renames nothing",
+  debugPort: "a number; the inspector needs a grant the sandbox does not give",
+  env: "the empty environment the parent started the sandbox with",
+  permission: "the permission model's read-only `has` query (`--permission`)",
+  constructor: "the process class",
+  "Symbol(Symbol.toStringTag)": "the class tag",
+  // Event state and the event methods: Node itself emits and listens on `process` (warnings, uncaught errors).
+  _events: "the listeners, which Node writes on every change",
+  _eventsCount: "written by Node on every listener change",
+  _maxListeners: "written by Node",
+  "Symbol(shapeMode)": "the emitter's state, written by Node",
+  "Symbol(kCapture)": "the emitter's state, written by Node",
+  domain: "the domain state Node reads on every emit; `node:domain` is not reachable",
+  emit: "Node emits warnings and uncaught errors through it",
+  on: LISTEN(),
+  addListener: LISTEN(),
+  once: LISTEN(),
+  prependListener: LISTEN(),
+  prependOnceListener: LISTEN(),
+  removeListener: LISTEN(),
+  off: LISTEN(),
+  removeAllListeners: LISTEN(),
+  listeners: LISTEN(),
+  rawListeners: LISTEN(),
+  listenerCount: LISTEN(),
+  eventNames: LISTEN(),
+  setMaxListeners: LISTEN(),
+  getMaxListeners: LISTEN(),
+  exitCode: "not configurable; `finish` passes its own code to the low-level exit",
+  _exiting: "set by Node when it exits; `finish` leaves before",
+  // What Node's own code calls on the process object while a module loads and runs.
+  nextTick: "Node's streams and promise code call it on the process object; a tick runs before the evaluation ends, as a microtask does",
+  emitWarning: "Node's own warnings go through it; it writes to stderr, which the parent caps",
+  _rawDebug: "Node's last-resort error output, on stderr, which the parent caps",
+  cwd: "`path.resolve` reads it; the working folder is one the sandbox may read anyway",
+  stdout: "console writes there; the parent caps it and reads the result on fd 3 only",
+  stderr: "console and Node's warnings write there; the parent caps it",
+};
+
+/** The reason every event method of `process` stays: pinned to the original, never swapped. */
+function LISTEN(): string {
+  return "Node adds, removes and emits process events through it; a module's listener gives no way out: `finish` leaves through the captured low-level exit, so exit and beforeExit never fire first, and an error a listener swallows leaves no result, which the parent refuses";
+}
+
+/**
+ * The members of `process` the seal locks, reviewed one by one (any other member not in {@link PROCESS_ALLOWED}
+ * is locked too; this list is what the test compares the live object with). `exit` and `reallyExit` are
+ * `freezeExit`'s.
+ */
+export const PROCESS_LOCKED: Readonly<Record<string, string>> = {
+  exit: "the sandbox leaves through `finish` only (`freezeExit`)",
+  reallyExit: "the sandbox leaves through `finish` only (`freezeExit`)",
+  abort: "ends the process",
+  kill: "signals another process",
+  _kill: "signals another process",
+  execve: "replaces the process",
+  getBuiltinModule: "reaches every built-in module, `node:fs` included",
+  binding: "reaches Node's internal bindings",
+  _linkedBinding: "reaches linked bindings",
+  dlopen: "loads native code",
+  loadEnvFile: "reads a file into the environment",
+  chdir: "changes the working folder",
+  umask: "reads or changes the file mode mask",
+  report: "writes a diagnostic report of the machine",
+  _debugProcess: "starts another process's inspector",
+  _debugEnd: "stops the inspector",
+  _startProfilerIdleNotifier: "starts a profiler hook",
+  _stopProfilerIdleNotifier: "stops a profiler hook",
+  setuid: "changes the process's user",
+  seteuid: "changes the process's user",
+  setgid: "changes the process's group",
+  setegid: "changes the process's group",
+  setgroups: "changes the process's groups",
+  initgroups: "changes the process's groups",
+  getuid: "reads the machine's user",
+  geteuid: "reads the machine's user",
+  getgid: "reads the machine's group",
+  getegid: "reads the machine's group",
+  getgroups: "reads the machine's groups",
+  openStdin: "reopens input the sandbox has already read",
+  stdin: "input the sandbox has already read",
+  ref: "keeps the process alive for a handle",
+  unref: "lets the process exit under a handle",
+  _getActiveHandles: "lists the sandbox's own handles (its result channel included)",
+  _getActiveRequests: "lists the sandbox's own requests",
+  getActiveResourcesInfo: "lists the sandbox's own resources",
+  setUncaughtExceptionCaptureCallback: "would take uncaught errors from the sandbox's own handler",
+  addUncaughtExceptionCaptureCallback: "would take uncaught errors from the sandbox's own handler",
+  hasUncaughtExceptionCaptureCallback: "belongs with the two above",
+  _fatalException: "the uncaught-error path, which only Node calls",
+  _tickCallback: "runs the tick queue by hand",
+  finalization: "callbacks at exit",
+  hrtime: "a high-resolution clock: definitions are pure data",
+  uptime: "reads how long the process has run",
+  cpuUsage: "reads the machine's load",
+  threadCpuUsage: "reads the machine's load",
+  resourceUsage: "reads the machine's load",
+  memoryUsage: "reads the machine's memory",
+  constrainedMemory: "reads the machine's memory",
+  availableMemory: "reads the machine's memory",
+  allowedNodeEnvironmentFlags: "a fact the sandbox has no use for",
+  sourceMapsEnabled: "a fact the sandbox has no use for",
+  mainModule: "the CommonJS entry point, deprecated; the sandbox runs ES modules",
+  setSourceMapsEnabled: "changes how errors are reported",
+};
+
+/** A key of `process` as {@link PROCESS_ALLOWED} and {@link PROCESS_LOCKED} name it. */
+export function processKey(key: string | symbol): string {
+  return typeof key === "symbol" ? String(key) : key;
+}
+
+/** Every key of `process` and of its prototype chain up to `Object.prototype`, with the descriptor it resolves to. */
+export function processMembers(): Map<string, { readonly key: string | symbol; readonly found: PropertyDescriptor }> {
+  const members = new Map<string, { readonly key: string | symbol; readonly found: PropertyDescriptor }>();
+  for (let at: object | null = process; at !== null && at !== Object.prototype; at = Object.getPrototypeOf(at) as object | null) {
+    for (const key of Reflect.ownKeys(at)) {
+      const found = P.getOwnPropertyDescriptor(at, key);
+      if (found !== undefined && !members.has(processKey(key))) members.set(processKey(key), { key, found });
+    }
+  }
+  return members;
+}
+
+/**
+ * Seal `process` by its allowlist. A member of {@link PROCESS_ALLOWED} that is a function or an accessor is pinned
+ * as an own, non-writable, non-configurable property holding the same value (an inherited event method too, so
+ * changing the emitter prototype does not reach it); allowed data stays as it is, since Node writes some of it.
+ * Every other member, listed in {@link PROCESS_LOCKED} or not (one a later Node adds), becomes a non-configurable
+ * ZN-M034 thrower: a function value, or a getter for an accessor or data. `exit` and `reallyExit` are left to
+ * `freezeExit`, and a member already not configurable is left as it is (the test names each).
+ */
+function sealProcess(): void {
+  for (const [name, { key, found }] of processMembers()) {
+    if (name === "exit" || name === "reallyExit") continue;
+    const own = P.getOwnPropertyDescriptor(process, key);
+    if (own !== undefined && own.configurable !== true) continue;
+    if (P.hasOwn(PROCESS_ALLOWED, name)) {
+      if (P.hasOwn(found, "value")) {
+        if (typeof found.value === "function") Object.defineProperty(process, key, { value: found.value, writable: false, configurable: false, enumerable: found.enumerable === true });
+      } else {
+        // oxlint-disable-next-line typescript/unbound-method -- the accessors are moved, never called here
+        const { get, set } = found;
+        Object.defineProperty(process, key, { ...(get === undefined ? {} : { get }), ...(set === undefined ? {} : { set }), configurable: false, enumerable: found.enumerable === true });
+      }
+      continue;
+    }
+    const refused = function refused(): never {
+      throw impure(`process.${name}`);
+    };
+    if (P.hasOwn(found, "value") && typeof found.value === "function") Object.defineProperty(process, key, { value: refused, writable: false, configurable: false });
+    else Object.defineProperty(process, key, { get: refused, configurable: false });
+  }
 }
