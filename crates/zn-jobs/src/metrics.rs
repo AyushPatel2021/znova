@@ -169,6 +169,21 @@ const RELIST_CAPPED: Family = Family {
            the poll: when it grows, the cap is low for the tenants skipped.",
 };
 
+const PARKED: Family = Family {
+    name: "zn_jobs_parked_total",
+    help: "Jobs a visit set aside because their tenant is suspended (#753): out of the due listing \
+           until the tenant is admitted again.",
+};
+const UNPARKED: Family = Family {
+    name: "zn_jobs_unparked_total",
+    help: "Parked jobs made ready again because their tenant is no longer suspended (#753).",
+};
+const PARKED_TENANTS: Family = Family {
+    name: "zn_jobs_parked_tenants",
+    help: "Tenants holding parked jobs, as of the last full pass (ZN_JOBS_UNPARK_PASS_S), suspended \
+           ones and those still to unpark alike.",
+};
+
 /// The label sets of one list of kinds, made once per process and kept (label values are
 /// `&'static str`): as many as there are different kind lists, once in a serving process.
 struct Labels {
@@ -279,6 +294,9 @@ pub(crate) struct Metrics {
     relist_capped: Option<Counter>,
     failures: Option<Counter>,
     owed: Option<Gauge>,
+    parked: Option<Counter>,
+    unparked: Option<Counter>,
+    parked_tenants: Option<Gauge>,
 }
 
 /// A failure the worker logs and goes on past (#665), the label of `zn_jobs_failures_total`.
@@ -333,6 +351,9 @@ impl Metrics {
             relist_capped: kept(registry.counter(RELIST_CAPPED, &[])),
             failures: kept(registry.counter(FAILED, &[FAILURE])),
             owed: kept(registry.gauge(OWED, &[])),
+            parked: kept(registry.counter(PARKED, &[])),
+            unparked: kept(registry.counter(UNPARKED, &[])),
+            parked_tenants: kept(registry.gauge(PARKED_TENANTS, &[])),
             registry,
             index,
             other,
@@ -473,6 +494,33 @@ impl Metrics {
             g.set(&[], i64::try_from(n).unwrap_or(i64::MAX));
         }
     }
+
+    // ── a suspended tenant's jobs set aside | parked jobs (#753) ──
+
+    /// A visit parked `n` jobs of a suspended tenant.
+    pub(crate) fn parked(&self, n: u64) {
+        if n > 0
+            && let Some(c) = &self.parked
+        {
+            c.add(&[], n);
+        }
+    }
+
+    /// An unpark page made `n` jobs ready again.
+    pub(crate) fn unparked(&self, n: u64) {
+        if n > 0
+            && let Some(c) = &self.unparked
+        {
+            c.add(&[], n);
+        }
+    }
+
+    /// A full pass listed `n` tenants holding parked jobs.
+    pub(crate) fn parked_tenants(&self, n: usize) {
+        if let Some(g) = &self.parked_tenants {
+            g.set(&[], i64::try_from(n).unwrap_or(i64::MAX));
+        }
+    }
 }
 
 /// `ZN-J721` unless `n` kinds labelled by name is 1 to [`MAX_METRIC_KINDS`].
@@ -605,6 +653,11 @@ mod tests {
             m.failed(f);
         }
         m.owed(3);
+        m.parked(0);
+        m.parked(5);
+        m.unparked(0);
+        m.unparked(4);
+        m.parked_tenants(2);
         m.leased(m.kind("unknown:kind"), Duration::from_secs(4), true);
         let text = rendered(&m);
         for line in [
@@ -630,6 +683,9 @@ mod tests {
             "zn_jobs_failures_total{failure=\"record\"} 1\n",
             "zn_jobs_failures_total{failure=\"visit_failed\"} 1\n",
             "zn_jobs_owed_ticks 3\n",
+            "zn_jobs_parked_total 5\n",
+            "zn_jobs_unparked_total 4\n",
+            "zn_jobs_parked_tenants 2\n",
             "zn_job_retries_total{kind=\"other\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"5\"} 1\n",
             "zn_job_queue_wait_seconds_bucket{kind=\"other\",le=\"2.5\"} 0\n",

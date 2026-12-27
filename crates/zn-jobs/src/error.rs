@@ -74,6 +74,10 @@ pub mod code {
     pub const REQUEUE_PAGE: &str = "ZN-J844";
     /// A requeue page's guarded update changed another number of rows than it locked.
     pub const REQUEUE_COUNT: &str = "ZN-J845";
+    /// The unpark statements per round (`ZN_JOBS_UNPARK_PAGES`) are outside their range.
+    pub const UNPARK_PAGES: &str = "ZN-J747";
+    /// The time between two full unpark passes (`ZN_JOBS_UNPARK_PASS_S`) is outside its range.
+    pub const UNPARK_PASS: &str = "ZN-J748";
 }
 
 /// What can go wrong outside a job's own work.
@@ -125,6 +129,10 @@ pub enum JobsError {
     Key { chars: usize, max: usize },
     /// `ZN-J731`: the limit in force and the other one asked for.
     PayloadLimit { set: usize, asked: usize },
+    /// `ZN-J747`: the unpark statements per round asked for (`crate::park::check_unpark`).
+    UnparkPages(u32),
+    /// `ZN-J748`: the time between two full unpark passes asked for.
+    UnparkPass(std::time::Duration),
 }
 
 impl fmt::Display for JobsError {
@@ -208,6 +216,23 @@ impl fmt::Display for JobsError {
                 code::DEPTH_TIMED_OUT,
                 d.as_millis()
             ),
+            Self::UnparkPages(n) => write!(
+                f,
+                "{}: ZN_JOBS_UNPARK_PAGES must be between 1 and {}, not {n}",
+                code::UNPARK_PAGES,
+                crate::park::MAX_UNPARK_PAGES
+            ),
+            Self::UnparkPass(d) => write!(
+                f,
+                "{}: ZN_JOBS_UNPARK_PASS_S must be whole seconds between 1 and {}, not {}",
+                code::UNPARK_PASS,
+                crate::park::MAX_UNPARK_PASS.as_secs(),
+                if d.subsec_nanos() == 0 {
+                    format!("{} s", d.as_secs())
+                } else {
+                    format!("{} ms", d.as_millis())
+                }
+            ),
         }
     }
 }
@@ -229,7 +254,9 @@ impl std::error::Error for JobsError {
             | Self::DepthTimedOut(_)
             | Self::Payload { .. }
             | Self::Key { .. }
-            | Self::PayloadLimit { .. } => None,
+            | Self::PayloadLimit { .. }
+            | Self::UnparkPages(_)
+            | Self::UnparkPass(_) => None,
         }
     }
 }
@@ -253,6 +280,8 @@ impl JobsError {
             Self::Payload { .. } => code::PAYLOAD,
             Self::Key { .. } => code::KEY,
             Self::PayloadLimit { .. } => code::PAYLOAD_SET,
+            Self::UnparkPages(_) => code::UNPARK_PAGES,
+            Self::UnparkPass(_) => code::UNPARK_PASS,
         }
     }
 }
@@ -352,5 +381,25 @@ mod tests {
         );
         assert_eq!(e.code(), "ZN-J711");
         assert!(std::error::Error::source(&e).is_none());
+    }
+
+    #[test]
+    fn the_unpark_settings_carry_their_codes() {
+        let pages = JobsError::UnparkPages(0);
+        assert_eq!(
+            pages.to_string(),
+            "ZN-J747: ZN_JOBS_UNPARK_PAGES must be between 1 and 10000, not 0"
+        );
+        assert_eq!(pages.code(), "ZN-J747");
+        let pass = JobsError::UnparkPass(std::time::Duration::from_secs(86_401));
+        assert_eq!(
+            pass.to_string(),
+            "ZN-J748: ZN_JOBS_UNPARK_PASS_S must be whole seconds between 1 and 86400, not 86401 s"
+        );
+        let part = JobsError::UnparkPass(std::time::Duration::from_millis(1500));
+        assert!(part.to_string().ends_with("not 1500 ms"), "{part}");
+        assert_eq!(pass.code(), "ZN-J748");
+        assert!(std::error::Error::source(&pass).is_none());
+        assert!(std::error::Error::source(&pages).is_none());
     }
 }

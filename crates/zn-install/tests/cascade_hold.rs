@@ -21,8 +21,9 @@
 //!    expanded and is contracted by a later run; no key is left behind;
 //! 6. the pending release's contract a new target runs first, without `--contract`, is checked
 //!    under the contract lock too: a tenant with a job checking its records refuses the whole run
-//!    with `ZN-M091` naming the release and the tenant, nothing changed and the release still
-//!    expanded; once the job ends the same run contracts it and installs the new target.
+//!    with `ZN-M091` naming the release and the tenant once `ZN_INSTALL_CASCADE_WAIT_MS` ran out,
+//!    with the time waited, nothing changed, the release still expanded and newest; a job that
+//!    ends within the wait lets the same run contract it and install the new target (#793).
 mod common;
 
 use std::time::Duration;
@@ -479,7 +480,7 @@ async fn a_contract_asked_for_is_refused_while_a_tenant_would_be_passed_over() -
     };
     let result = f.upgrade(&contract).await;
     assert!(
-        matches!(&result, Err(InstallError::ContractJobs { release: None, tenants, new_target: false }) if tenants == &[1]),
+        matches!(&result, Err(InstallError::ContractJobs { release: None, tenants, new_target: false, .. }) if tenants == &[1]),
         "{result:?}"
     );
     let text = result.err().map_or_default(|e| e.to_string());
@@ -520,6 +521,7 @@ async fn a_move_into_checking_in_flight_makes_the_contract_wait_then_refuse() ->
             release: Some(release),
             tenants,
             new_target: false,
+            ..
         }) if tenants.is_empty() => *release,
         other => return Err(format!("{other:?}").into()),
     };
@@ -566,7 +568,7 @@ async fn a_new_target_runs_the_pending_contract_under_the_lock_and_a_live_job_re
     let modules = later(&f.path, "1.2.0")?;
     let result = f.executor.run(&modules, &BOTH, &waiting(0)?).await;
     assert!(
-        matches!(&result, Err(InstallError::ContractJobs { release: Some(r), tenants, new_target: true }) if *r == pending && tenants == &[1]),
+        matches!(&result, Err(InstallError::ContractJobs { release: Some(r), tenants, new_target: true, .. }) if *r == pending && tenants == &[1]),
         "{result:?}"
     );
     let text = result.err().map_or_default(|e| e.to_string());
@@ -579,14 +581,42 @@ async fn a_new_target_runs_the_pending_contract_under_the_lock_and_a_live_job_re
     );
     assert!(f.probe.try_contract_lock().await?, "free after the refusal");
     assert!(f.probe.unlock_contract().await?);
-    // Nothing changed: the notes release is still the installed target.
+    // Nothing changed: the notes release is still the installed target, still expanded, and no
+    // release of the new target was recorded (#793).
     let (state, _) = f.executor.installed().await?;
     assert!(state.target.iter().any(|m| m.module.version == "1.1.0"));
-    // A walking job relies on nothing: once tenant 1's job is back there, the same run contracts
+    assert!(
+        expanded_newest(&f.probe, pending).await?,
+        "the notes release expanded and newest"
+    );
+    // A job that outlives the wait refuses after it, with the time waited in the refusal (#793).
+    let result = f.executor.run(&modules, &BOTH, &waiting(300)?).await;
+    match &result {
+        Err(InstallError::ContractJobs {
+            release: Some(r),
+            tenants,
+            new_target: true,
+            waited_ms,
+        }) if *r == pending && tenants == &[1] && *waited_ms >= 300 => {}
+        other => return Err(format!("{other:?}").into()),
+    }
+    let text = result.err().map_or_default(|e| e.to_string());
+    assert!(text.contains("(the run waited "), "{text}");
+    assert!(
+        expanded_newest(&f.probe, pending).await?,
+        "still expanded after the wait"
+    );
+    // A job that ends within the wait lets the deploy through: the same run waits, then contracts
     // the notes release (still expanded: only an expanded release is contracted) and installs the
-    // new target, as before.
-    f.set_state(T1, job, "walking").await?;
-    let outcome = f.executor.run(&modules, &BOTH, &waiting(0)?).await?;
+    // new target.
+    let finish = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        f.set_state(T1, job, "done").await
+    };
+    let options = waiting(60_000)?;
+    let (outcome, finished) = tokio::join!(f.executor.run(&modules, &BOTH, &options), finish);
+    finished?;
+    let outcome = outcome?;
     assert_eq!(outcome.contracted, Some(pending), "{outcome:?}");
     assert!(outcome.release.is_some_and(|r| r != pending), "{outcome:?}");
     assert_eq!(outcome.tenants.len(), 2, "{outcome:?}");
@@ -598,4 +628,11 @@ async fn a_new_target_runs_the_pending_contract_under_the_lock_and_a_live_job_re
     );
     assert!(f.probe.unlock_contract().await?);
     Ok(())
+}
+
+/// Whether release `id` is the newest recorded (no expanding release after it) and expanded.
+async fn expanded_newest(probe: &Migrator, id: i64) -> Result<bool> {
+    let latest = probe.latest_releases(3).await?;
+    let newest = latest.first().ok_or("no release")?;
+    Ok(newest.id == id && newest.phase == zn_sql::control::ReleasePhase::Expanded)
 }

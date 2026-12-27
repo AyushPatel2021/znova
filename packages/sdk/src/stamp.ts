@@ -6,7 +6,7 @@
 //
 // The inputs of a module's build: its folder exactly as `copy.ts` copies it (every file and folder, its
 // lockfile included), the tools (`toolsHash`: this stamp format, Node's version, every file of the SDK
-// package, the JSON schemas of `spec/` the finished manifest is checked against, the `typescript`
+// package, the JSON schemas the finished manifest is checked against (the SDK's `schema/`), the `typescript`
 // package's manifest and installed path, the view parser's packages (`viewParserClosure`), the limits on
 // each definition, the parser), and the built
 // manifests and lockfiles of the modules it reads (`build.ts` `depsHash`).
@@ -39,7 +39,7 @@ import type { DataCheckCache } from "./data-check.ts";
 import { COPY_BYTES, wholeSetting } from "./settings.ts";
 import { type BuildWarning, type Code, CODES } from "./errors.ts";
 import type { DefinitionLimits } from "./snapshot.ts";
-import { SPEC } from "./template.ts";
+import { SCHEMAS } from "./template.ts";
 
 /** Bumped whenever what a stamp covers changes, so every older stamp misses. */
 export const STAMP_FORMAT = 2;
@@ -149,7 +149,7 @@ function sdkHash(): string {
  * decodes a view's attribute values, builds every module again), the limits on each definition and the
  * parser.
  */
-export function toolsHash(limits: DefinitionLimits, parser: string | undefined, spec: string = SPEC, typescript: string | undefined = typescriptFolder(), views: string | undefined = packageFolder(SDK_ROOT, "@vue/compiler-dom")): string {
+export function toolsHash(limits: DefinitionLimits, parser: string | undefined, spec: string = SCHEMAS, typescript: string | undefined = typescriptFolder(), views: string | undefined = packageFolder(SDK_ROOT, "@vue/compiler-dom")): string {
   // The real path too: pnpm's store path names the version and the hash of any patch applied.
   const ts = typescript === undefined ? "" : `${sha256Hex(readFileSync(join(typescript, "package.json")))} ${realpathSync(typescript)}`;
   const vue = views === undefined ? [] : viewParserClosure(views);
@@ -158,7 +158,7 @@ export function toolsHash(limits: DefinitionLimits, parser: string | undefined, 
 }
 
 /**
- * SHA-256 of every JSON schema of `spec` (`*.schema.json`, the files `template.ts` `checkManifest` and
+ * SHA-256 of every JSON schema of `spec` (`*.schema.json` of the SDK's `schema/` folder by default, the files `template.ts` `checkManifest` and
  * their `$ref`s load), each by its name and the SHA-256 of its bytes in name order: a stricter schema
  * builds every module again, so a manifest it refuses is never passed as unchanged.
  */
@@ -168,7 +168,7 @@ function specHash(spec: string): string {
     names = readdirSync(spec);
   } catch (error) {
     throw new Error(
-      `the JSON schemas the build checks every manifest against are missing: ${spec} could not be read (${(error as Error).message}); run zn-build from a checkout or install that has the repository's spec/ folder beside packages/`,
+      `the JSON schemas the build checks every manifest against are missing: ${spec} could not be read (${(error as Error).message}); the SDK package ships them in its schema/ folder: install it again`,
     );
   }
   const hash = createHash("sha256");

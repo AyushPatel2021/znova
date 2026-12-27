@@ -9,7 +9,9 @@
 //! ([`PER_BURIED`] per job), never the backlog, and its candidates read none of them; a give-back
 //! of leased jobs beside them probes the primary key per job. With 100,000
 //! due jobs of kinds no worker runs (#598), a lease of another kind reads in proportion to its limit,
-//! and one past the grace buries a page of each state and reads in proportion to it.
+//! and one past the grace buries a page of each state and reads in proportion to it. The parked
+//! state (`jobs-0010-parked`, #753) moves none of these plans, its index serves the unpark and the
+//! parked tenants' listing, and its check is validated while a writer's transaction stays open.
 mod common;
 
 use std::error::Error;
@@ -82,7 +84,8 @@ async fn backlog() -> Result<(TestDb, Client)> {
 /// jobs without a handler (no grace; [`unhandled`] binds one) (the statements cast every parameter,
 /// so the literals take the same types).
 fn bound(sql: &str, limit: u32, kinds: &str, effects: &str) -> String {
-    sql.replace("$10", "1000")
+    sql.replace("$11", "false")
+        .replace("$10", "1000")
         .replace("$9", "NULL")
         .replace("$8", &format!("'{kinds}'"))
         .replace("$7", "100")
@@ -478,6 +481,7 @@ async fn foreign() -> Result<(TestDb, Client)> {
 fn unhandled(limit: u32, known: &str, grace: u64, page: u32) -> String {
     bound(
         &LEASE
+            .replace("$11", "false")
             .replace("$10", "1000")
             .replace("$9", &grace.to_string())
             .replace("$8", &format!("'{known}'"))
@@ -1061,7 +1065,7 @@ fn readers() -> Vec<Reader> {
             name: "lease",
             types: "",
             sql: LEASE,
-            args: r#"1, 10, 30, '["backlog", "run:3"]', 2, '["none"]', 100, '["backlog", "run:3"]', 3600, 1000"#
+            args: r#"1, 10, 30, '["backlog", "run:3"]', 2, '["none"]', 100, '["backlog", "run:3"]', 3600, 1000, false"#
                 .to_owned(),
             reads: &["zn_job__kind_ready__ix", "zn_job__last_attempt__ix"],
         },
@@ -1303,5 +1307,153 @@ async fn a_lease_that_took_nothing_says_when_its_first_unrun_job_is_buried() -> 
         None,
         "no grace"
     );
+    Ok(())
+}
+
+// ── a suspended tenant's jobs parked | parked jobs (#753) ──
+
+/// The statements that read the parked index: the unpark page, the lease that parks (no kind
+/// leased but upkeep, `backlog` and the expired `gone:0` known, so parked) and the listing of the
+/// tenants holding parked jobs.
+fn parked_readers() -> Vec<Reader> {
+    vec![
+        Reader {
+            name: "unpark",
+            types: "",
+            sql: zn_sql::queue::UNPARK,
+            args: "1, 1000".to_owned(),
+            reads: &["zn_job__parked__ix"],
+        },
+        Reader {
+            name: "lease that parks",
+            types: "",
+            sql: LEASE,
+            args: r#"1, 10, 30, '["zn.sweep"]', 0, '[]', 100, '["backlog", "gone:0", "zn.sweep"]', 3600, 1000, true"#
+                .to_owned(),
+            reads: &["zn_job__kind_ready__ix", "zn_job__kind_lease__ix"],
+        },
+        Reader {
+            name: "parked tenants",
+            types: "(int8, int4)",
+            sql: across::PARKED_TENANTS_BODY,
+            args: "NULL, 10000".to_owned(),
+            reads: &["zn_job__parked__ix"],
+        },
+    ]
+}
+
+/// `jobs-0010-parked` moves no plan of the queue's readers (its index holds parked jobs only), and
+/// once parked jobs exist the unpark and the listing read its index, the parking lease the per-kind
+/// indexes, in both plan modes; the widened check refuses an unknown state still.
+#[tokio::test]
+async fn the_parked_index_serves_the_unpark_and_moves_no_other_plan() -> Result {
+    let (_t, c, m) = every_state().await?;
+    m.apply(&FrameworkMigration {
+        id: "jobs-0009-drop-state-ix",
+        ops: zn_sql::queue::state_index_drop()?,
+    })
+    .await?;
+    let modes = ["force_custom_plan", "force_generic_plan"];
+    let mut before = Vec::new();
+    for reader in readers() {
+        for mode in modes {
+            before.push(plan_of(&c, &reader, mode).await?);
+        }
+    }
+    m.apply(&FrameworkMigration {
+        id: "jobs-0010-parked",
+        ops: zn_sql::queue::parked_states()?,
+    })
+    .await?;
+    m.unlock().await?;
+    let mut after = Vec::new();
+    for reader in readers() {
+        for mode in modes {
+            after.push(plan_of(&c, &reader, mode).await?);
+        }
+    }
+    assert_eq!(before, after, "a plan moved when the parked index came");
+    c.batch_execute(
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, run_at) \
+         SELECT 1, 'backlog', '{}', 3, 'parked', now() FROM generate_series(1, 20000); \
+         INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state, run_at) \
+         SELECT t, 'probe', '{}', 3, 'parked', now() FROM generate_series(2, 51) AS t",
+    )
+    .await?;
+    c.batch_execute("VACUUM (ANALYZE) zn_job").await?;
+    for reader in parked_readers() {
+        for mode in modes {
+            let plan = plan_of(&c, &reader, mode).await?;
+            for index in reader.reads {
+                assert!(
+                    plan.contains(index),
+                    "{} ({mode}) does not read {index}:\n{plan}",
+                    reader.name
+                );
+            }
+            assert!(
+                !plan.contains("Seq Scan"),
+                "{} ({mode}):\n{plan}",
+                reader.name
+            );
+        }
+    }
+    let refused = c
+        .batch_execute(
+            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state) \
+             VALUES (1, 'x', '{}', 3, 'asleep')",
+        )
+        .await;
+    assert!(
+        refused
+            .err()
+            .and_then(|e| e.code().map(|s| s.code().to_owned()))
+            .is_some_and(|code| code == "23514"),
+        "an unknown state is refused"
+    );
+    Ok(())
+}
+
+/// `jobs-0010-parked` validates its widened check while writers write: the validation's lock
+/// (`SHARE UPDATE EXCLUSIVE`) neither waits on a transaction inserting into the queue nor makes it
+/// wait, and the same transaction may add a parked row after it. The lock timeout is a hang guard.
+#[tokio::test]
+async fn jobs_0010_validates_with_writers() -> Result {
+    let (t, c, m) = every_state().await?;
+    m.unlock().await?;
+    let statements: Vec<String> = zn_sql::queue::parked_states()?
+        .iter()
+        .flat_map(zn_sql::ddl::DdlOp::statements)
+        .collect();
+    let [widen, validate, _index] = statements.as_slice() else {
+        return Err(format!("three statements expected: {statements:?}").into());
+    };
+    c.batch_execute(widen).await?;
+    let (writer, conn) = tokio_postgres::connect(t.owner_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    writer
+        .batch_execute(
+            "BEGIN; INSERT INTO zn_job (tenant_id, kind, payload, max_attempts) \
+             VALUES (1, 'during', '{}', 3)",
+        )
+        .await?;
+    c.batch_execute("SET lock_timeout = '30s'").await?;
+    c.batch_execute(validate).await?;
+    writer
+        .batch_execute(
+            "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state) \
+             VALUES (1, 'during', '{}', 3, 'parked'); COMMIT",
+        )
+        .await?;
+    let validated: bool = c
+        .query_one(
+            "SELECT convalidated FROM pg_constraint WHERE conname = 'zn_job__state__ck'",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(validated, "the check is validated");
     Ok(())
 }

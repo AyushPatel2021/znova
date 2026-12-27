@@ -218,7 +218,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   wall-clock bound asserted in a Rust or TypeScript test (`CLOCK_BOUND_ALLOWED` holds hang guards, `CLOCK_BOUND_OPEN`
   the older ones (#612) and only shrinks), and a tracked Python file that imports `decimal` installs a context trapping
   Inexact and Rounded, and a dated exception row of `DEPENDENCIES.md` ("at most YYYY-MM-DD"; the verdict read in any
-  case after any punctuation) warns 14 days before its day and fails once it has passed.
+  case after any punctuation) warns 14 days before its day and fails once it has passed, and every `spec/*.schema.json`
+  has a byte-identical copy in `packages/sdk/schema/`, which holds nothing else (the schemas the SDK ships, #340).
   Every allowlist (`SEMAPHORE_ALLOWED`, `DEBUG_SECRET_ALLOWED`, `KEY_CHECK_ALLOWED`, `UNRAISED_ALLOWED`,
   `TOOL_TEST_REASONS`, `BUILD_SCRIPT_ALLOWED`, `CLOCK_BOUND_ALLOWED`, `PASSWORD_ALLOWED`, `DECIMAL_CONTEXT_ALLOWED`,
   `VUE_IMPORT_ALLOWED`)
@@ -233,7 +234,8 @@ detail" (read the matching bullet before changing a gate or when one fails).
   would swallow the test runner's own reports (#756); CI also fails a test file whose JUnit report holds another
   count of top-level tests than it declares (`tools/test_timings.py --counts`; a `// tests: N` line states it).
   An added line of a tracked document never dates a note ("(owner, D)", "(lead, D)", a date first in its
-  parentheses) after the day it is committed (`--staged`, `--base`).
+  parentheses) after the day it is committed (`--staged`, `--base`), and an added line of `docs/status.md` or
+  `docs/status-detail.md` never says "in review": it reads as it will after the merge ("in #N", "merged in #N").
 - CI shape (`ci.yml`, `scan.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny` for markdown and
   `docs/` only changes (never `docs/error-codes.md`); job-level `if` only, never workflow-level `paths:`, so the five
   required checks always report; `scan.yml` (RO1) runs `cargo deny check` and `pnpm audit` daily and fails loudly (an advisory

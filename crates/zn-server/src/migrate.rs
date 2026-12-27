@@ -256,7 +256,8 @@ pub fn control_reads(control_role: &AppRole) -> Result<Vec<FrameworkMigration>, 
 /// zn-install's hold releases into each tenant's chain, so it comes after that list; its partitions
 /// are made for the month the lists are built in), then the sequences' counter table (with the wave
 /// guard that knows its verdict, `ZNV07`), then the delete jobs' listing across tenants (it binds
-/// zn-install's `zn_cascade`). The one place they are built: the server's start, its schema check and the `zn` database
+/// zn-install's `zn_cascade`), then the parked jobs' listing across tenants (it binds zn-jobs'
+/// `zn_job` and walks its parked index). The one place they are built: the server's start, its schema check and the `zn` database
 /// commands all use it.
 ///
 /// # Errors
@@ -287,6 +288,8 @@ pub fn lists(config: &Config) -> Result<Vec<Vec<FrameworkMigration>>, MigrateErr
         .map_err(|e| build(&e))?,
         zn_sql::sequence::framework_migrations(&config.app_role).map_err(|e| build(&e))?,
         zn_sql::cascade::tenant_migrations(&config.app_role, &config.across_role)
+            .map_err(|e| build(&e))?,
+        zn_sql::across::parked_migrations(&config.app_role, &config.across_role)
             .map_err(|e| build(&e))?,
     ])
 }

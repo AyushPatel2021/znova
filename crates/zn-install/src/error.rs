@@ -181,12 +181,14 @@ pub enum InstallError {
     /// point of no return (`deleting` or `blocked`), which cannot move until the tenant does.
     /// `steps` are the foreign keys the schema half would add (constraint names; empty: the data
     /// half, before a tenant's data step), `in_part` whether the phase ran in part. Tenant ids and
-    /// constraint names only, never a value.
+    /// constraint names only, never a value. `waited_ms`: how long the run waited for delete jobs
+    /// before it ([`InstallError::with_waits`], #793).
     DeleteJobs {
         tenants: Vec<i64>,
         stuck: Vec<i64>,
         steps: Vec<String>,
         in_part: bool,
+        waited_ms: u64,
     },
     /// `ZN-M102`: the install's wait for delete jobs (`ZN_INSTALL_CASCADE_WAIT_MS`, `zn migrate
     /// --cascade-wait-ms`) is not a whole number of milliseconds from [`crate::CascadeWait::MIN_MS`]
@@ -201,11 +203,14 @@ pub enum InstallError {
     /// into `checking` holds the lock (no tenant named); its contract steps did not run.
     /// `new_target`: the contract was the pending release's, which a new target runs first, with
     /// or without `--contract`; the new release's expand needs it, so the whole run is refused,
-    /// nothing changed, and the pending release stays expanded and serves.
+    /// nothing changed, and the pending release stays expanded and serves; it refuses only once
+    /// the run waited `ZN_INSTALL_CASCADE_WAIT_MS` for those tenants (#793). `waited_ms`: how long
+    /// the run waited for delete jobs before it ([`InstallError::with_waits`]).
     ContractJobs {
         release: Option<i64>,
         tenants: Vec<i64>,
         new_target: bool,
+        waited_ms: u64,
     },
 }
 
@@ -433,8 +438,10 @@ impl fmt::Display for InstallError {
                 release,
                 tenants,
                 new_target,
+                ..
             } => Self::fmt_contract_jobs(f, *release, tenants, *new_target),
-        }
+        }?;
+        self.fmt_waited(f)
     }
 }
 
@@ -653,6 +660,7 @@ impl InstallError {
             stuck,
             steps,
             in_part,
+            ..
         } = self
         else {
             return Ok(());
@@ -898,6 +906,36 @@ impl InstallError {
              run dropped the index it left and stopped. Give those records numbers of their own, \
              or retire the field and number a new one, then run again"
         )
+    }
+}
+
+// ── a refused run says how long it waited for delete jobs | #793 ──
+
+impl InstallError {
+    /// A refusal for delete jobs (`ZN-M091`, `ZN-M096`) with `waits` added to the time it reports:
+    /// each half adds the waits it owns once, where its refusal is made with them at hand (the
+    /// schema half where a function given its waits refuses: the contract lock, the pre-check and
+    /// the expand; the data half in the walk, and the schema half's at the walk's caller). Any
+    /// other error is unchanged.
+    #[must_use]
+    pub(crate) fn with_waits(mut self, waits: crate::cascade::CascadeWaits) -> Self {
+        if let Self::DeleteJobs { waited_ms, .. } | Self::ContractJobs { waited_ms, .. } = &mut self
+        {
+            *waited_ms = waited_ms.saturating_add(waits.waited_ms);
+        }
+        self
+    }
+
+    /// The end of a refusal for delete jobs: how long the run waited for them, when it did.
+    fn fmt_waited(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeleteJobs { waited_ms, .. } | Self::ContractJobs { waited_ms, .. }
+                if *waited_ms > 0 =>
+            {
+                write!(f, " (the run waited {waited_ms} ms for delete jobs)")
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1233,6 +1271,7 @@ mod tests {
                 stuck: vec![],
                 steps: vec![],
                 in_part: false,
+                waited_ms: 0,
             },
             InstallError::CascadeWaitMs { given: "x".into() },
         ]
@@ -1245,6 +1284,7 @@ mod tests {
                 release: None,
                 tenants: (1..=n).collect(),
                 new_target: false,
+                waited_ms: 0,
             }
             .to_string()
         };
@@ -1268,6 +1308,7 @@ mod tests {
                 release: Some(7),
                 tenants,
                 new_target,
+                waited_ms: 0,
             }
             .to_string()
         };
@@ -1306,6 +1347,53 @@ mod tests {
         assert!(
             in_flight.contains("which cannot run while a delete job moves into its checking phase"),
             "{in_flight}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_for_delete_jobs_says_how_long_the_run_waited() {
+        let waits = |ms| crate::cascade::CascadeWaits {
+            waited_ms: ms,
+            refused: 1,
+        };
+        let refusal = InstallError::ContractJobs {
+            release: Some(7),
+            tenants: vec![3],
+            new_target: true,
+            waited_ms: 0,
+        };
+        // Nothing waited: nothing said.
+        assert!(!refusal.to_string().contains("waited"));
+        // Each half adds what it owns.
+        let text = refusal
+            .with_waits(waits(1_200))
+            .with_waits(waits(34))
+            .to_string();
+        assert!(
+            text.ends_with("(the run waited 1234 ms for delete jobs)"),
+            "{text}"
+        );
+        let data = InstallError::DeleteJobs {
+            tenants: vec![1],
+            stuck: vec![],
+            steps: vec![],
+            in_part: false,
+            waited_ms: 0,
+        }
+        .with_waits(waits(900_000))
+        .to_string();
+        assert!(
+            data.starts_with("ZN-M096: ")
+                && data.ends_with("(the run waited 900000 ms for delete jobs)"),
+            "{data}"
+        );
+        // Any other error is unchanged.
+        let other = InstallError::CascadeWaitMs { given: "x".into() };
+        assert_eq!(
+            other.to_string(),
+            InstallError::CascadeWaitMs { given: "x".into() }
+                .with_waits(waits(5))
+                .to_string()
         );
     }
 }

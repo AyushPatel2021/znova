@@ -587,6 +587,7 @@ async fn plain(
         lease,
         bury: zn_jobs::BURY_PAGE,
         unhandled: None,
+        park: false,
     };
     Ok(queue::lease(tx, &ask).await?.jobs)
 }
@@ -613,6 +614,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             lease,
             bury: zn_jobs::BURY_PAGE,
             unhandled: None,
+            park: false,
         },
     )
     .await?;
@@ -636,6 +638,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             lease,
             bury: zn_jobs::BURY_PAGE,
             unhandled: None,
+            park: false,
         },
     )
     .await?;
@@ -653,6 +656,7 @@ async fn one_lease_takes_plain_and_effect_jobs_each_within_its_own_limit() -> co
             lease,
             bury: zn_jobs::BURY_PAGE,
             unhandled: None,
+            park: false,
         },
     )
     .await?;
@@ -688,6 +692,7 @@ async fn the_lease_buries_expired_last_attempts_in_the_same_statement() -> commo
             lease: Duration::from_secs(1),
             bury: zn_jobs::BURY_PAGE,
             unhandled: None,
+            park: false,
         },
     )
     .await?;
@@ -848,6 +853,7 @@ async fn a_lease_buries_at_most_its_bound_and_the_next_lease_continues() -> comm
                 lease: Duration::from_secs(1),
                 bury: 2,
                 unhandled: None,
+                park: false,
             },
         )
         .await?;

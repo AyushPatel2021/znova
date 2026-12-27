@@ -500,6 +500,7 @@ impl Worker {
             || !visit.effects.is_empty()
             || visit.expired > 0
             || visit.unhandled > 0
+            || visit.parked > 0
             || !visit.ticked.enqueued.is_empty();
         let barren = d.ready > 0 && !found && !visit.starved;
         let config = &self.inner.config;
@@ -664,6 +665,9 @@ pub(crate) fn mark(
         skip_cap(max, bury_in)
     };
     let length = next_skip(last, poll, cap);
+    // The longest skip as `next_skip` holds it: never below a poll (rv790), so a poll above `max`
+    // is no skip past the longest one.
+    let longest = max.max(poll);
     // A skip past the clock's range is no skip: the tenant is visited, never lost.
     let Some(until) = now.checked_add(length) else {
         skips.remove(&d.tenant.0);
@@ -676,7 +680,7 @@ pub(crate) fn mark(
             length,
             ready: d.ready,
             admit: d.admit,
-            past_max: (length > max).then_some(max),
+            past_max: (length > longest).then_some(longest),
             capped: false,
         },
     );

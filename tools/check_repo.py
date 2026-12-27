@@ -284,7 +284,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_decimal_context(files, cwd) + check_review_section(files, cwd)
                 + check_code_settings(files, cwd) + check_bench_measure(files, cwd) + check_vue_imports(files, cwd)
                 + check_dependency_exceptions(files, cwd) + check_test_stdout(files, cwd)
-                + check_note_dates(files, cwd, staged, base))
+                + check_note_dates(files, cwd, staged, base) + check_schema_copies(files, cwd)
+                + check_status_review(files, cwd, staged, base))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -356,6 +357,9 @@ def self_test() -> None:
         "modules/base/module.ts": "export default {};\n",
         "packages/sdk/package.json": "{\"name\": \"@znova/sdk\"}\n",
         "packages/sdk/src/index.ts": "export {};\n",
+        # The schema copies gate fails a repository whose SDK ships no schema.
+        "spec/a.schema.json": "{}\n",
+        "packages/sdk/schema/a.schema.json": "{}\n",
         # The Vue import gate: its one wrapper (VUE_IMPORT_ALLOWED), or the entry fails as stale.
         "packages/sdk/src/view-parse.ts": "import type * as Vue from \"@vue/compiler-dom\";\n",
     }
@@ -602,6 +606,8 @@ def self_test() -> None:
     test_stdout_self_test()
     note_dates_self_test()
     test_only_forward_self_test()
+    schema_copies_self_test()
+    status_review_self_test()
     print("check_repo self-test passed")
 
 
@@ -5689,6 +5695,204 @@ def test_only_forward_self_test() -> None:
             "Cargo.toml: [workspace.dependencies] zn-f feature 'meter' reaches normal builds; set it only in a crate's "
             "dev-dependencies, which turns on zn-sql/meter",
         ], found
+
+
+
+# ── the SDK's schema copies | #340 ──
+
+# The SDK ships the JSON schemas it checks every manifest against in its own folder (docs/decisions.md 4 "Modules"):
+# each spec/*.schema.json has a byte-identical copy there and the folder holds nothing else, both read from the
+# index, so a schema changed in a commit without its copy (a Rust contract change, say) fails before it is pushed.
+# packages/sdk/test/schema-copies.test.ts holds the same rule.
+SCHEMA_SOURCE = "spec/"
+SCHEMA_COPIES = "packages/sdk/schema/"
+
+
+def check_schema_copies(files: list[str], cwd: Path) -> list[str]:
+    sources = {f[len(SCHEMA_SOURCE):] for f in files
+               if f.startswith(SCHEMA_SOURCE) and f.endswith(".schema.json") and "/" not in f[len(SCHEMA_SOURCE):]}
+    copies = {f[len(SCHEMA_COPIES):] for f in files if f.startswith(SCHEMA_COPIES)}
+    # Both sides empty (a moved folder, a renamed constant) would read as equal: the SDK always ships some schema.
+    errors = [] if copies else [f"{SCHEMA_COPIES} holds no schema: the SDK ships copies of {SCHEMA_SOURCE}*.schema.json"]
+    for name in sorted(sources | copies):
+        if name not in copies:
+            errors.append(f"{SCHEMA_SOURCE}{name} has no copy in {SCHEMA_COPIES}: cp {SCHEMA_SOURCE}{name} {SCHEMA_COPIES}")
+        elif name not in sources:
+            errors.append(f"{SCHEMA_COPIES}{name} is not a copy of a {SCHEMA_SOURCE}*.schema.json: remove it, or add its "
+                          "source")
+        elif read(f"{SCHEMA_SOURCE}{name}", cwd) != read(f"{SCHEMA_COPIES}{name}", cwd):
+            errors.append(f"{SCHEMA_COPIES}{name} differs from {SCHEMA_SOURCE}{name}: cp {SCHEMA_SOURCE}{name} "
+                          f"{SCHEMA_COPIES}")
+    return errors
+
+
+def schema_copies_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "spec" / "vectors").mkdir(parents=True)
+        (root / "packages" / "sdk" / "schema").mkdir(parents=True)
+        for name, body in (("a.schema.json", "{}\n"), ("b.schema.json", "{\"x\": 1}\n")):
+            (root / "spec" / name).write_text(body)
+            (root / "packages" / "sdk" / "schema" / name).write_text(body)
+        (root / "spec" / "vectors" / "c.schema.json").write_text("{}\n")
+        (root / "spec" / "tsconfig.json").write_text("{}\n")
+        git("add", ".", cwd=root)
+        assert check_schema_copies(git("ls-files", cwd=root).splitlines(), root) == [], "equal copies pass"
+        (root / "packages" / "sdk" / "schema" / "b.schema.json").write_text("{\"x\": 2}\n")
+        git("add", ".", cwd=root)
+        found = check_schema_copies(git("ls-files", cwd=root).splitlines(), root)
+        assert found == ["packages/sdk/schema/b.schema.json differs from spec/b.schema.json: cp spec/b.schema.json "
+                         "packages/sdk/schema/"], found
+        (root / "packages" / "sdk" / "schema" / "b.schema.json").write_text("{\"x\": 1}\n")
+        (root / "spec" / "d.schema.json").write_text("{}\n")
+        (root / "packages" / "sdk" / "schema" / "e.json").write_text("{}\n")
+        git("add", ".", cwd=root)
+        found = check_schema_copies(git("ls-files", cwd=root).splitlines(), root)
+        assert found == ["spec/d.schema.json has no copy in packages/sdk/schema/: cp spec/d.schema.json "
+                         "packages/sdk/schema/",
+                         "packages/sdk/schema/e.json is not a copy of a spec/*.schema.json: remove it, or add its "
+                         "source"], found
+        assert check_schema_copies([], root) == ["packages/sdk/schema/ holds no schema: the SDK ships copies of "
+                                                 "spec/*.schema.json"], "both sides empty fails"
+
+
+# ── status lines read as merged | #348 RO6 ──
+
+# A status line written "in review" goes stale the moment its pull request merges: main went red after #788 merged
+# with docs/status-detail.md saying "In review as PR #788", and #794 then added "is in review" to docs/status.md,
+# which STATUS_IN_REVIEW (`check_status_rows`) misses for want of a PR number. So an ADDED line of the status files
+# never says "in review" (word-bounded, any case, any white space between the words, also wrapped from one added
+# line to the next, and through markdown emphasis: `*` and `_` are dropped first): it reads as it will once merged.
+# "found in review", "fixed in review", "caught in review" and "raised in review" stay true after the merge and
+# pass. Like `check_note_dates`, only the diff is read (--staged: the index; --base: base...HEAD), so a line already
+# on main is never refused; a full run checks nothing. Also like it, --staged on a merge with conflicts reads the
+# index as git shows it (the resolution's added lines), and nothing more.
+STATUS_REVIEW_FILES = ("docs/status.md", "docs/status-detail.md")
+STATUS_REVIEW = re.compile(r"\b(?:(?P<true>found|fixed|caught|raised)\s+)?(?P<hit>in\s+review)\b", re.IGNORECASE)
+STATUS_REVIEW_FIX = "status lines read as they will after the merge: say 'in #N' or 'merged in #N'"
+HUNK_NEW_START = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def added_status_lines(diff: str) -> list[tuple[str, int, str]]:
+    """The added lines of the status files in a `git diff -U0` output, as (file, line number, text). A `+++ ` line is
+    a file's header only before its first hunk: inside one it is an added line that starts with `++ `."""
+    added, at, number, header = [], None, 0, True
+    for line in diff.split("\n"):
+        if line.startswith("diff "):
+            at, header = None, True
+        elif header and line.startswith("+++ "):
+            path = line[4:]
+            at = path[2:] if path.startswith("b/") and path[2:] in STATUS_REVIEW_FILES else None
+        elif (hunk := HUNK_NEW_START.match(line)) is not None:
+            number, header = int(hunk.group(1)), False
+        elif at is not None and not header and line.startswith("+"):
+            added.append((at, number, line[1:]))
+            number += 1
+    return added
+
+
+def status_review_hits(added: list[tuple[str, int, str]]) -> list[tuple[str, int]]:
+    """(file, line) of every "in review" in `added`: each run of consecutive added lines is joined with a space, so a
+    phrase wrapped from one line to the next is found, at the line where it starts."""
+    hits: list[tuple[str, int]] = []
+    runs: list[list[tuple[str, int, str]]] = []
+    for f, n, text in added:
+        last = runs[-1][-1] if runs else None
+        if last is not None and last[0] == f and last[1] + 1 == n:
+            runs[-1].append((f, n, text))
+        else:
+            runs.append([(f, n, text)])
+    for run in runs:
+        joined, starts = "", []
+        for _, n, text in run:
+            starts.append((len(joined), n))
+            joined += re.sub(r"[*_]", "", text) + " "
+        for m in STATUS_REVIEW.finditer(joined):
+            if m.group("true") is None:
+                hits.append((run[0][0], max(n for at, n in starts if at <= m.start("hit"))))
+    return hits
+
+
+def check_status_review(files: list[str], cwd: Path, staged: bool, base: str | None = None) -> list[str]:
+    del files  # the added lines come from the diff, not from the tree
+    if not (staged or base):
+        return []
+    plain = ["-U0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
+             "--dst-prefix=b/"]
+    try:
+        diff = git("diff", "--cached" if staged else f"{base}...HEAD", *plain, "--", *STATUS_REVIEW_FILES, cwd=cwd)
+    except (subprocess.CalledProcessError, UnicodeDecodeError):
+        what = "the index" if staged else f"--base {base}"
+        return [f"{what}: cannot diff it, so the status lines cannot be checked"]
+    return [f"{f}:{n}: {STATUS_REVIEW_FIX}" for f, n in status_review_hits(added_status_lines(diff))]
+
+
+def status_review_self_test() -> None:
+    import inspect
+    def hits(*lines: str) -> list[tuple[str, int]]:
+        return status_review_hits([("docs/status.md", 10 + i, line) for i, line in enumerate(lines)])
+
+    for text in ("PR 2 is in review", "In review as PR #788:", "IN REVIEW", "in  review", "(in review)", "in\treview.",
+                 "in **review**", "**in** review", "_in review_", "is in review, found in review earlier"):
+        assert hits(text) == [("docs/status.md", 10)], text
+    for text in ("the reviewer found nothing", "a review in the morning", "in reviews", "within review",
+                 "in-review", "inreview", "reviewed in #788", "merged in #788", "found in review", "fixed in review",
+                 "Caught in review", "raised  in **review**", "the bug was found in\treview"):
+        assert hits(text) == [], text
+    # Wrapped: "in" ends one added line and "review" starts the next; the match is reported at the line it starts.
+    assert hits("pull request #119, in", "review)") == [("docs/status.md", 10)]
+    assert hits("a", "it is in", "review", "b") == [("docs/status.md", 11)]
+    assert hits("a bug found", "in review") == [], "an exempt word on the line before still counts"
+    assert hits("is in review", "and in review") == [("docs/status.md", 10), ("docs/status.md", 11)]
+    gap = status_review_hits([("docs/status.md", 3, "it is in"), ("docs/status.md", 5, "review")])
+    assert gap == [], "lines that are not consecutive are not joined"
+    other = status_review_hits([("docs/status.md", 3, "it is in"), ("docs/status-detail.md", 4, "review")])
+    assert other == [], "lines of two files are not joined"
+    # A content line starting "++ " inside a hunk is an added line, not a header that drops the rest of the hunk.
+    plus = ("diff --git a/docs/status.md b/docs/status.md\n--- a/docs/status.md\n+++ b/docs/status.md\n"
+            "@@ -0,0 +1,2 @@\n+++ b/docs/x.md\n+in review\n")
+    assert added_status_lines(plus) == [("docs/status.md", 1, "++ b/docs/x.md"), ("docs/status.md", 2, "in review")]
+    diff = ("diff --git a/docs/notes.md b/docs/notes.md\n+++ b/docs/notes.md\n@@ -0,0 +1 @@\n+in review\n"
+            "diff --git a/docs/status.md b/docs/status.md\n+++ b/docs/status.md\n@@ -3 +3,2 @@\n-old\n+one\n+two\n"
+            "@@ -9,0 +11 @@\n+three\n")
+    assert added_status_lines(diff) == [("docs/status.md", 3, "one"), ("docs/status.md", 4, "two"),
+                                        ("docs/status.md", 11, "three")], added_status_lines(diff)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        (root / "docs").mkdir()
+        ident = ["git", "-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+
+        def commit(files: dict[str, str]) -> None:
+            for name, text in files.items():
+                (root / name).write_text(text)
+            git("add", *files, cwd=root)
+            subprocess.run([*ident, "commit", "-q", "-m", "c"], cwd=root, check=True, capture_output=True)
+
+        # An old line on main says "in review": never refused, also when lines around it change.
+        commit({"docs/status.md": "a\nPR 1 is in review\nb\n", "docs/status-detail.md": "x\n", "docs/notes.md": "y\n"})
+        git("branch", "base", cwd=root)
+        commit({"docs/status.md": "a\nPR 1 is in review\nb\nthe reviewer is rv1\n"})
+        assert check_status_review([], root, False, "base") == [], "an unchanged old line and 'reviewer' pass"
+        # An added line is refused, with its file and line, in both status files; another document is not read.
+        commit({"docs/status.md": "a\nPR 1 is in review\nb\nthe reviewer is rv1\nPR 3 is In Review\n",
+                "docs/status-detail.md": "x\nAs built: in review as PR #9\n", "docs/notes.md": "y\nin review\n"})
+        found = check_status_review([], root, False, "base")
+        assert found == [f"docs/status-detail.md:2: {STATUS_REVIEW_FIX}", f"docs/status.md:5: {STATUS_REVIEW_FIX}"], \
+            found
+        assert check_status_review([], root, False, None) == [], "a full run has no diff to read"
+        assert "cannot diff it" in check_status_review([], root, False, "nowhere")[0]
+        # Rewritten as merged, the branch passes; the same line staged is refused, unstaged it is not read.
+        commit({"docs/status.md": "a\nPR 1 is in review\nb\nthe reviewer is rv1\nPR 3 merged in #3\n",
+                "docs/status-detail.md": "x\nAs built: in #9\n"})
+        assert check_status_review([], root, False, "base") == []
+        (root / "docs/status.md").write_text("a\nPR 1 is in review\nb\nthe reviewer is rv1\nPR 3 merged in #3\nin review\n")
+        assert check_status_review([], root, True) == []
+        git("add", "docs/status.md", cwd=root)
+        assert check_status_review([], root, True) == [f"docs/status.md:6: {STATUS_REVIEW_FIX}"]
+    assert "check_status_review(files, cwd, staged, base)" in inspect.getsource(run), \
+        "run() must call check_status_review"
 
 
 if __name__ == "__main__":

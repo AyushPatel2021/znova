@@ -34,6 +34,7 @@ use zn_sql::across::{
     MAX_CASCADE_MODELS, MAX_DEPTH_CAP, MAX_DUE_LIMIT, MAX_DUE_SCAN, MAX_HELD_LIMIT, READY_CAP,
     Resume,
 };
+use zn_sql::across::{MAX_PARKED_LIMIT, PARKED_TENANTS_BODY};
 use zn_sql::admin::Admin;
 use zn_sql::cascade::VALUE_TABLE;
 use zn_sql::control::Migrator;
@@ -83,6 +84,15 @@ async fn migrated() -> Result<(TestDb, Admin)> {
         .chain(zn_sql::cascade::framework_migrations(&app)?)
         .chain(zn_sql::cascade::tenant_migrations(&app, &across)?)
     {
+        m.apply(&entry).await?;
+    }
+    // The parked jobs' state and index, then their listing (#753).
+    m.apply(&FrameworkMigration {
+        id: "jobs-0010-parked",
+        ops: zn_sql::queue::parked_states()?,
+    })
+    .await?;
+    for entry in across::parked_migrations(&app, &across)? {
         m.apply(&entry).await?;
     }
     m.unlock().await?;
@@ -1683,5 +1693,188 @@ async fn a_move_into_checking_and_a_contract_keep_each_other_out() -> Result {
     let tx = db.begin(TenantId(1)).await?;
     tx.phase_entry(9).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+// ── parked jobs listed across tenants (decisions 7.1 "Parked jobs listed across tenants", #753) ──
+
+/// `n` jobs of each tenant from `first` to `last` in `state`, as a lease parks them.
+fn jobs_in(first: i64, last: i64, state: &str, n: u32) -> String {
+    format!(
+        "INSERT INTO zn_job (tenant_id, kind, payload, max_attempts, state) \
+         SELECT g, 'test:secret-kind', '{{\"note\": \"payload text\"}}', 5, '{state}' \
+         FROM generate_series({first}::int8, {last}::int8) AS g, generate_series(1, {n});"
+    )
+}
+
+#[tokio::test]
+async fn parked_definer_keyset_after_and_limit_refused_before_send() -> Result {
+    let (t, owner) = migrated().await?;
+    owner
+        .script(&format!(
+            "{}{}{}{}",
+            jobs_in(1, 1, "parked", 3),
+            jobs_in(2, 2, "ready", 2),
+            jobs_in(4, 4, "parked", 1),
+            jobs_in(5, 5, "dead", 1),
+        ))
+        .await?;
+    let db = t.db();
+    let one = Budget {
+        statements: 1,
+        round_trips: 1,
+    };
+    let (all, sent) = measure(db.parked_tenants(None, 100)).await;
+    assert_eq!(all?, vec![TenantId(1), TenantId(4)], "parked jobs only");
+    one.check("parked_tenants at 2 tenants", sent)?;
+    assert_eq!(db.parked_tenants(None, 1).await?, vec![TenantId(1)]);
+    assert_eq!(
+        db.parked_tenants(Some(TenantId(1)), 1).await?,
+        vec![TenantId(4)]
+    );
+    assert_eq!(db.parked_tenants(Some(TenantId(4)), 1).await?, vec![]);
+    for limit in [0, MAX_PARKED_LIMIT + 1] {
+        let (refused, sent) = measure(db.parked_tenants(None, limit)).await;
+        assert_eq!(refused.map_err(|e| e.code()), Err("ZN-S390"));
+        Budget {
+            statements: 0,
+            round_trips: 0,
+        }
+        .check("a refused bound", sent)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn parked_definer_tenant_ids_only_column_privileges_and_app_role_only() -> Result {
+    let (t, owner) = migrated().await?;
+    owner
+        .script(&format!(
+            "{}{}",
+            jobs_in(1, 1, "parked", 1),
+            jobs_in(2, 2, "parked", 1)
+        ))
+        .await?;
+    let c = raw(t.app_url()).await?;
+    let code = |r: std::result::Result<Vec<tokio_postgres::Row>, tokio_postgres::Error>| {
+        r.err().and_then(|e| e.code().map(|s| s.code().to_owned()))
+    };
+    let call = "FROM zn_parked_tenants(NULL, 10)";
+    for column in ["kind", "payload", "state", "id"] {
+        let read = c.query(&format!("SELECT {column} {call}"), &[]).await;
+        assert_eq!(code(read).as_deref(), Some("42703"), "no {column}");
+    }
+    let seen: i64 = c
+        .query_one("SELECT count(*) FROM zn_job", &[])
+        .await?
+        .get(0);
+    assert_eq!(
+        seen, 0,
+        "without a tenant the application role reads no job"
+    );
+    c.batch_execute(&format!("BEGIN; SET LOCAL {TENANT_SETTING} = '1'"))
+        .await?;
+    let mine: i64 = c
+        .query_one("SELECT count(*) FROM zn_job", &[])
+        .await?
+        .get(0);
+    let listed: i64 = c
+        .query_one(&format!("SELECT count(*) {call}"), &[])
+        .await?
+        .get(0);
+    c.batch_execute("ROLLBACK").await?;
+    assert_eq!((mine, listed), (1, 2));
+    let clamped: i64 = c
+        .query_one("SELECT count(*) FROM zn_parked_tenants(NULL, 0)", &[])
+        .await?
+        .get(0);
+    assert_eq!(clamped, 1, "a limit below 1 reads as 1");
+    // The across role reads the queue's listed columns only, never a payload or a kind.
+    let o = raw(t.owner_url()).await?;
+    o.batch_execute(&format!("SET ROLE \"{DEFAULT_ACROSS_ROLE}\""))
+        .await?;
+    let payload = o.query("SELECT payload FROM zn_job LIMIT 1", &[]).await;
+    let kind = o.query("SELECT kind FROM zn_job LIMIT 1", &[]).await;
+    o.batch_execute("RESET ROLE").await?;
+    assert_eq!(code(payload).as_deref(), Some("42501"), "no payload");
+    assert_eq!(code(kind).as_deref(), Some("42501"), "no kind");
+    let peer = format!("{}_peer", t.name());
+    owner
+        .script(&format!("CREATE ROLE \"{peer}\" NOLOGIN"))
+        .await?;
+    o.batch_execute(&format!("SET ROLE \"{peer}\"")).await?;
+    let refused = o.query(&format!("SELECT tenant_id {call}"), &[]).await;
+    o.batch_execute("RESET ROLE").await?;
+    owner.script(&format!("DROP ROLE \"{peer}\"")).await?;
+    assert_eq!(code(refused).as_deref(), Some("42501"), "another role");
+    Ok(())
+}
+
+/// One descent per listed tenant, whatever its number of parked jobs: beside 100,000 parked jobs
+/// of one tenant and every other state of the queue, a page of 10,003 tenants is one statement,
+/// and the body reads the parked index, never a sequential scan.
+#[tokio::test]
+async fn parked_definer_one_descent_per_tenant_and_a_page_of_10000() -> Result {
+    let (t, owner) = migrated().await?;
+    owner
+        .script(&format!(
+            "{}{}{}{}ANALYZE zn_job",
+            jobs_in(1, 1, "parked", 100_000),
+            jobs_in(2, 10_003, "parked", 1),
+            jobs_in(1, 2_000, "ready", 5),
+            jobs_in(1, 2_000, "done", 5),
+        ))
+        .await?;
+    let db = t.db();
+    let (page, sent) = measure(db.parked_tenants(None, MAX_PARKED_LIMIT)).await;
+    let page = page?;
+    Budget {
+        statements: 1,
+        round_trips: 1,
+    }
+    .check("parked_tenants at 10,003 tenants", sent)?;
+    assert_eq!(page.len(), 10_000);
+    assert_eq!(page.last(), Some(&TenantId(10_000)));
+    let rest = db
+        .parked_tenants(page.last().copied(), MAX_PARKED_LIMIT)
+        .await?;
+    assert_eq!(
+        rest,
+        vec![TenantId(10_001), TenantId(10_002), TenantId(10_003)]
+    );
+    let body = PARKED_TENANTS_BODY
+        .replace("$1", "NULL::int8")
+        .replace("$2", "10000")
+        .replace(';', "");
+    let c = raw(t.owner_url()).await?;
+    let plan: Vec<String> = c
+        .query(&format!("EXPLAIN (ANALYZE, BUFFERS) {body}"), &[])
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert!(
+        plan.iter().all(|line| !line.contains("Seq Scan")),
+        "{plan:?}"
+    );
+    assert!(
+        plan.iter().any(|line| line.contains("zn_job__parked__ix")),
+        "{plan:?}"
+    );
+    // The first tenant's 100,000 jobs cost one descent: the whole walk stays in the low tens of
+    // thousands of buffers (three or four per tenant), far below one per parked job.
+    let first = plan
+        .iter()
+        .find_map(|l| l.trim_start().strip_prefix("Buffers:"))
+        .ok_or_else(|| format!("no buffers: {plan:?}"))?;
+    let top: u64 = first
+        .split_whitespace()
+        .filter_map(|part| {
+            part.strip_prefix("hit=")
+                .or_else(|| part.strip_prefix("read="))
+                .and_then(|n| n.trim_end_matches(',').parse::<u64>().ok())
+        })
+        .sum();
+    assert!(top < 60_000, "{top} buffers: {plan:?}");
     Ok(())
 }
