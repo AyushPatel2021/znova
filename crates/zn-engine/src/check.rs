@@ -40,6 +40,8 @@ mod views;
 // Appended: view trees, view patches and the merged trees (docs/decisions.md 4.4).
 mod view_patches;
 mod view_tree;
+// Appended: caller checks (docs/decisions.md 2.2 "Caller checks").
+mod callers;
 
 /// A view merged as `zn check` merges it, for `Registry::merged`.
 pub(crate) use view_patches::merged as merged_view;
@@ -300,6 +302,17 @@ pub mod code {
     pub const PATCH_CONFLICT: &str = "ZN-E537";
     /// The merged tree: past its bounds, or breaking a single file's rule.
     pub const MERGED_VIEW: &str = "ZN-E538";
+    // Caller checks (docs/decisions.md 2.2 "Caller checks"); `ZN-E544` stays reserved.
+    /// A caller check reads past the written row: another model, a `ref_many` or `children` field, or
+    /// a computed field.
+    pub const CALLER_READ: &str = "ZN-E540";
+    /// A caller check names no `$ctx user`, `company` or `companies`, or names `$ctx tenant`.
+    pub const CALLER_CONTEXT: &str = "ZN-E541";
+    /// A caller check's `field` is not one its condition names, or not one a write sets.
+    pub const CALLER_FIELD: &str = "ZN-E542";
+    /// A caller check names `$ctx user` or `$ctx company` on a model a schedule's role writes (a
+    /// warning).
+    pub const CALLER_ROLE_RUN: &str = "ZN-E543";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -402,6 +415,7 @@ pub(crate) fn run(manifests: &[Manifest], catalog: &Catalog) -> (Registry, Vec<F
     views::check(&registry, &mut findings);
     let clean_views = view_tree::check(&registry, &mut findings);
     view_patches::check(&registry, &clean_views, &mut findings);
+    callers::check(&registry, &mut findings);
     findings.sort_by(|a, b| (&a.module, &a.pointer, a.code).cmp(&(&b.module, &b.pointer, b.code)));
     findings.dedup();
     (registry, findings)

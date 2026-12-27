@@ -30,6 +30,8 @@ export const Contact = model("contacts:contact", {
   checks: {
     /** Only people have a birthday. */
     person_birthday: { where: (c) => c.kind.is("person").or(c.birthday.isEmpty()), message: "Only people have a birthday" },
+    /** A contact of no company, or of one the user works in: judged as the user writes it. */
+    own_company: { caller: (c, me) => c.company.isEmpty().or(c.company.in(me.companies)), message: "Pick one of your companies", field: "company" },
   },
 
   access: {

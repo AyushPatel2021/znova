@@ -53,8 +53,10 @@ jobs:
         # times with a longer wait each time (it has hung once, exit 124). The same step is in ci.yml's perf job.
         timeout-minutes: 12
         # CI-7: the exact version, since the instruction counts of the bench gate depend on it. This is the
-        # version in noble's release pocket, which never changes for the life of ubuntu-24.04; moving to
-        # another runner image or valgrind is a deliberate change that re-measures tools/bench-baselines.json.
+        # version in noble's release pocket; moving to another runner image or valgrind is a deliberate change
+        # that re-measures tools/bench-baselines.json. The environment still moves: valgrind brings libc6-dbg
+        # from noble-updates, which upgrades libc6 with it. So tools/bench.py prints the three versions, keeps
+        # them beside the baselines and names a change when a count fails (#800).
         # Valgrind comes from Ubuntu's own archive, so the update reads only Ubuntu's sources: the hosted
         # image also lists a third-party apt source whose index stopped verifying, and one failing source
         # fails the whole update. A list file naming that host is removed whole (any other host in it
@@ -86,7 +88,7 @@ jobs:
           python3 tools/bench.py measure | tee "$RUNNER_TEMP/bench.log"
           # The last thing printed is the whole result, in the shape of tools/bench-baselines.json.
           sed -n '/^{$/,$p' "$RUNNER_TEMP/bench.log" > "$RUNNER_TEMP/bench-measured.json"
-          jq -e 'length > 0' "$RUNNER_TEMP/bench-measured.json" > /dev/null || { echo "no bench was measured"; exit 1; }
+          jq -e 'del(.environment) | length > 0' "$RUNNER_TEMP/bench-measured.json" > /dev/null || { echo "no bench was measured"; exit 1; }
       # actions/upload-artifact v7.0.2, pinned by commit SHA
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

@@ -586,7 +586,7 @@ pub fn unique_rule<'m>(e: &DbError, model: &'m Model) -> Option<(&'m [String], &
             let physical = object_name(&model.table, name, ObjectKind::Unique).ok()?;
             (constraint == physical.as_str()).then_some((fields.as_slice(), message.as_str()))
         }
-        Constraint::Check { .. } | Constraint::Logic { .. } => None,
+        Constraint::Check { .. } | Constraint::Logic { .. } | Constraint::Caller { .. } => None,
     })
 }
 
