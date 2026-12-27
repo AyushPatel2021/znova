@@ -18,7 +18,9 @@ export const Currency = model("base:currency", {
     active: f.bool("Active").help("Offered when amounts are entered; inactive currencies stay on existing records").default(true),
   },
 
-  capabilities: { search: ["code", "name"] },
+  // The currency of every money amount (decisions 7.20 part 2): the framework reads the code, the decimals amounts
+  // are cut to and the symbol from these fields.
+  capabilities: { search: ["code", "name"], currency: { code: "code", decimals: "decimals", symbol: "symbol" } },
 
   checks: {
     code_unique: { unique: ["code"], message: "This currency already exists" },

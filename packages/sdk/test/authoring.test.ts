@@ -309,13 +309,14 @@ const NEW_KEYS: ReadonlySet<string> = new Set(["sensitive", "lookup", "erase", "
 /**
  * Versions raised since (the fixture file to `[before, now]`; modules/base and the spec base share a name): the
  * sales example gained its views (decisions 4.2 part 11.3) and their templates, sales_invoicing its view patch
- * (decisions 4.4 part 11), modules/base its glue (#784), the contacts example its caller check (decisions 2.2), and
- * the spec base the currency capability (decisions 7.20 part 2).
+ * (decisions 4.4 part 11), modules/base its glue (#784) and then the currency capability and the principal's
+ * language (decisions 7.20 parts 2 and 8, #428), the contacts example its caller check (decisions 2.2), and the spec
+ * base the currency capability (decisions 7.20 part 2).
  */
 const RAISED_VERSIONS: Readonly<Record<string, readonly [string, string]>> = {
   "examples-sales.json": ["0.2.0", "0.2.2"],
   "examples-sales_invoicing.json": ["0.1.0", "0.1.1"],
-  "modules-base.json": ["0.5.0", "0.5.1"],
+  "modules-base.json": ["0.5.0", "0.6.0"],
   "examples-contacts.json": ["0.1.0", "0.1.1"],
   "examples-base.json": ["0.2.0", "0.3.0"],
 };
@@ -338,6 +339,10 @@ function comparable(m: ManifestJson, fixture: string): unknown {
   // them raises its version.
   delete json["views"];
   delete json["view_patches"];
+  // A user's language is new in the money and languages contract (decisions 7.20 part 8): only that key of the
+  // principal.
+  const principal = json["principal"];
+  if (typeof principal === "object" && principal !== null) Reflect.deleteProperty(principal, "language");
   const raised = RAISED_VERSIONS[fixture];
   if (raised !== undefined && m.module.version === raised[1]) json["module"] = { ...m.module, version: raised[0] };
   json.access?.sort((a, b) => `${a.model} ${a.role}`.localeCompare(`${b.model} ${b.role}`));
