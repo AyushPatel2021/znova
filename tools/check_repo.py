@@ -5919,12 +5919,29 @@ def status_review_self_test() -> None:
 # never read as nothing staged); the hook's `names=` line in a repository with a rename out of the folders, a deletion
 # and a non-ASCII name (all three must trigger); `use_pinned_node` with a stand-in `node` of another version (refused)
 # and of the pinned one; and the block that calls them, which must run the very command CI's TypeScript job runs.
+# Every trigger of the hook matches through its `matched` helper, which fails when grep cannot run (#846): no other
+# grep is in the hook's code, `matched` and `lint_paths` fail on a broken grep, and lint runs on every type check
+# trigger as well as on its own paths.
 def typecheck_gate_self_test() -> None:
     repo = Path(__file__).resolve().parent.parent
     hook = (repo / ".githooks/pre-commit").read_text()
-    paths = re.search(r"^typecheck_paths\(\) \{\n.*?^\}\n", hook, re.S | re.M)
+    helper = re.search(r"^matched\(\) \{\n.*?^\}\n", hook, re.S | re.M)
+    found_paths = re.search(r"^typecheck_paths\(\) \{\n.*?^\}\n", hook, re.S | re.M)
+    found_lint = re.search(r"^lint_paths\(\) \{\n.*?^\}\n", hook, re.S | re.M)
     pinned = re.search(r"^use_pinned_node\(\) \{\n.*?^\}\n", hook, re.S | re.M)
-    assert paths and pinned, "self-test: .githooks/pre-commit has no typecheck_paths or use_pinned_node function"
+    assert helper and found_paths and found_lint and pinned, \
+        "self-test: .githooks/pre-commit has no matched, typecheck_paths, lint_paths or use_pinned_node function"
+    # Each matcher runs with the helper it calls.
+    paths = helper.group(0) + found_paths.group(0)
+    lint = helper.group(0) + found_lint.group(0)
+    # The hook's code, comments left out and the helper cut: no grep is left, so no trigger reads a broken grep as
+    # "no match" (an `if grep -q` or a `grep ... || true`).
+    code = "\n".join(line for line in hook.replace(helper.group(0), "").splitlines() if not line.lstrip().startswith("#"))
+    assert not re.search(r"\bgrep\b", code), "self-test: a trigger of .githooks/pre-commit runs grep outside `matched`"
+    lint_block = ('linted="$(lint_paths <<<"$names")" || exit 1\nif [ -n "$typed" ] || [ -n "$linted" ]; then\n'
+                  '  use_pinned_node\n  (cd "$root" && pnpm --silent lint) ||')
+    assert re.search(f"^{re.escape(lint_block)}", hook, re.M), \
+        "self-test: the hook runs `pnpm lint` on the pinned Node when typecheck_paths or lint_paths matches"
     names_line = 'names="$(git -c core.quotePath=false diff --cached --name-only --no-renames)"\n'
     assert re.search(f"^{re.escape(names_line)}", hook, re.M), \
         "self-test: the hook lists every staged path, deletions and both sides of a rename, unquoted"
@@ -5949,14 +5966,21 @@ def typecheck_gate_self_test() -> None:
              "modules/dist/manifest.json", "modules/base/dist/schema.lock.json", "modules/base/test/dist/manifest.json",
              "docs/modules/base/dist/manifest.json", "spec/dist/manifest.json"]
 
-    def match(text: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["bash", "-c", f"set -euo pipefail\n{paths.group(0)}typecheck_paths"], input=text,
+    def match(text: str, env: dict[str, str] | None = None, function: str = "typecheck_paths") -> subprocess.CompletedProcess[str]:
+        source = paths if function == "typecheck_paths" else lint if function == "lint_paths" else helper.group(0)
+        return subprocess.run(["bash", "-c", f"set -euo pipefail\n{source}{function}"], input=text,
                               capture_output=True, text=True, check=False, env=env)
 
     found = match("\n".join(must + never) + "\n")
     assert found.returncode == 0 and found.stdout.splitlines() == must, found
     nothing = match("\n".join(never) + "\n")
     assert nothing.returncode == 0 and nothing.stdout == "", nothing
+    # Lint's own paths: any `.ts` or `.vue`, the lint config, the root manifest and the lockfile.
+    lint_must = ["tools/a.ts", "docs/a.vue", "packages/sdk/src/seal.ts", ".oxlintrc.json", "package.json", "pnpm-lock.yaml"]
+    lint_never = ["packages/sdk/package.json", "tsconfig.json", ".nvmrc", "docs/a.md", "packages/sdk/src/a.tsx",
+                  "docs/.oxlintrc.json", "modules/base/dist/manifest.json"]
+    linted = match("\n".join(lint_must + lint_never) + "\n", function="lint_paths")
+    assert linted.returncode == 0 and linted.stdout.splitlines() == lint_must, linted
     # The hook's own `names=` line, in a repository set to detect renames and quote paths: a `.ts` renamed out of the
     # folders, one deleted and a non-ASCII one added must each reach `typecheck_paths`.
     clean = {k: v for k, v in os.environ.items() if k not in GIT_REPO_VARS}
@@ -5978,7 +6002,7 @@ def typecheck_gate_self_test() -> None:
         src.mkdir(parents=True, exist_ok=True)
         (src / "na\u00efve.ts").write_text("export const n = 1;\n")
         subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True, env=clean)
-        listed = subprocess.run(["bash", "-c", f'set -euo pipefail\n{line.group(0)}{paths.group(0)}'
+        listed = subprocess.run(["bash", "-c", f'set -euo pipefail\n{line.group(0)}{paths}'
                                  'typecheck_paths <<<"$names"'], cwd=root, capture_output=True, text=True, check=False,
                                 env=clean)
         want_listed = ["packages/sdk/src/gone.ts", "packages/sdk/src/moved.ts", "packages/sdk/src/na\u00efve.ts"]
@@ -5988,8 +6012,16 @@ def typecheck_gate_self_test() -> None:
         bin_dir.mkdir()
         (bin_dir / "grep").write_text("#!/bin/sh\nexit 2\n")
         (bin_dir / "grep").chmod(0o755)
-        broken = match("packages/sdk/src/seal.ts\n", {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"})
-        assert broken.returncode != 0 and "cannot match the staged paths" in broken.stderr, broken
+        broken_env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+        broken = match("packages/sdk/src/seal.ts\n", broken_env)
+        assert broken.returncode != 0 and "cannot match the staged paths for the type check" in broken.stderr, broken
+        broken = match("packages/sdk/src/seal.ts\n", broken_env, "lint_paths")
+        assert broken.returncode != 0 and "cannot match the staged paths for lint" in broken.stderr, broken
+        broken = match("a.rs\n", broken_env, "matched the-rust-files '\\.rs$'")
+        assert broken.returncode != 0 and "cannot match the-rust-files (grep exit status 2)" in broken.stderr, broken
+        # Status 1 (no match) is no failure, and prints nothing.
+        none = match("a.md\n", None, "matched the-rust-files '\\.rs$'")
+        assert none.returncode == 0 and none.stdout == "", none
         want = "v" + (repo / ".nvmrc").read_text().strip()
         for version, ok in (("v1.0.0", False), (want, True)):
             (bin_dir / "node").write_text(f"#!/bin/sh\necho {version}\n")

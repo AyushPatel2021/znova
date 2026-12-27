@@ -9,12 +9,15 @@ import { CODES, DefinitionError } from "./errors.ts";
 
 const PRLIMIT_PATHS = ["/usr/bin/prlimit", "/bin/prlimit"];
 
-/** `prlimit` from util-linux, which caps a child's address space; the build refuses to run without it. */
-export function prlimitPath(): string {
-  const found = PRLIMIT_PATHS.find((path) => existsSync(path));
+/**
+ * `prlimit` from util-linux, which caps a child's address space: the first of `paths` that exists (a test seam;
+ * the build looks in `/usr/bin` and `/bin`). The build refuses to run without it (ZN-M036).
+ */
+export function prlimitPath(paths: readonly string[] = PRLIMIT_PATHS): string {
+  const found = paths.find((path) => existsSync(path));
   if (found === undefined) {
     throw new DefinitionError(
-      `prlimit was not found (looked in ${PRLIMIT_PATHS.join(", ")}); the build needs it to cap the memory of its child processes`,
+      `prlimit was not found (looked in ${paths.join(", ")}); the build needs it to cap the memory of its child processes`,
       "install util-linux (Linux); other systems are not supported by zn-build yet",
       CODES.evaluation,
     );

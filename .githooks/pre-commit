@@ -2,6 +2,16 @@
 set -euo pipefail
 # Git's output is captured before it is tested: in a pipe, a git that fails reads as "no match" and skips the gate.
 root="$(git rev-parse --show-toplevel)"
+# Every trigger matches its lines through `matched`, never a bare `grep -q` or `grep ... || true`: grep's status 1 is
+# "no match", but 2 is "could not run", and a gate whose grep cannot run fails, never reads as clean (#846).
+# `matched WHAT GREP-ARGUMENTS...` prints the lines of stdin that match, and fails naming WHAT when grep fails.
+# check_repo.py's self-test runs it from this file, and fails on any other grep in this file's code.
+matched() {
+  local what="$1" rc=0
+  shift
+  grep "$@" || rc=$?
+  [ "$rc" -le 1 ] || { echo "pre-commit: cannot match $what (grep exit status $rc)" >&2; return 1; }
+}
 "$root/tools/guard.sh"
 python3 "$root/tools/check_repo.py" --staged
 # A repository tool that is staged runs its own self-test, as CI does: `--staged` alone never runs it, and an
@@ -17,7 +27,8 @@ clean=(env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_PREFIX -u GIT_CO
        -u GIT_CONFIG_PARAMETERS -u GIT_CONFIG_COUNT)
 for tool in tools/guard.sh tools/check_repo.py tools/hooks/pre_bash.py tools/push_crates.py tools/code_map.py \
             tools/bench.py tools/test_timings.py tools/upgrade_gate.py; do
-  if grep -qxF "$tool" <<<"$staged"; then
+  hit="$(matched "the staged tools" -xF "$tool" <<<"$staged")" || exit 1
+  if [ -n "$hit" ]; then
     case "$tool" in
       *.sh) "${clean[@]}" "$root/$tool" --self-test >/dev/null ;;
       *) "${clean[@]}" python3 "$root/$tool" --self-test >/dev/null ;;
@@ -29,7 +40,8 @@ done
 # non-ASCII path as it is, never quoted and escaped where the gates' anchored patterns would miss it.
 names="$(git -c core.quotePath=false diff --cached --name-only --no-renames)"
 # Formatting is fast and the most common CI failure: check it before every commit.
-if grep -q '\.rs$' <<<"$names"; then
+rust="$(matched "the staged Rust files" '\.rs$' <<<"$names")" || exit 1
+if [ -n "$rust" ]; then
   (cd "$root" && cargo fmt --all --check) || { echo "pre-commit: run 'cargo fmt --all' and stage the result" >&2; exit 1; }
 fi
 # The .nvmrc Node: nvm is loaded when PATH's node is another one.
@@ -62,11 +74,9 @@ fixture_versions() {
 # tsc, and a WIP push once turned CI red on a type the local Node declarations lack. Deletions count too. It reads the
 # working tree, like lint. check_repo.py's self-test runs `typecheck_paths` from this file.
 typecheck_paths() {
-  local rc=0
-  grep -E -e '^(packages|modules|spec)/(.*/)?[^/]*\.(ts|vue)$' -e '^((packages|modules|spec)/(.*/)?)?tsconfig[^/]*\.json$' \
-    -e '^((packages/[^/]+/)?package\.json|pnpm-lock\.yaml|\.nvmrc)$' -e '^(modules/[^/]+|spec/(.*/)?[^/]+)/dist/manifest\.json$' \
-    || rc=$?
-  [ "$rc" -le 1 ] || { echo "pre-commit: cannot match the staged paths for the type check" >&2; return 1; }
+  matched "the staged paths for the type check" -E -e '^(packages|modules|spec)/(.*/)?[^/]*\.(ts|vue)$' \
+    -e '^((packages|modules|spec)/(.*/)?)?tsconfig[^/]*\.json$' -e '^((packages/[^/]+/)?package\.json|pnpm-lock\.yaml|\.nvmrc)$' \
+    -e '^(modules/[^/]+|spec/(.*/)?[^/]+)/dist/manifest\.json$'
 }
 typed="$(typecheck_paths <<<"$names")" || exit 1
 if [ -n "$typed" ]; then
@@ -74,9 +84,14 @@ if [ -n "$typed" ]; then
   (cd "$root" && pnpm --silent typecheck) || { echo "pre-commit: 'pnpm typecheck' failed: fix the types and stage the result" >&2; exit 1; }
 fi
 # TypeScript lint (decisions 9): the whole tree, about two seconds. Type-aware rules read the generated types as the
-# last `pnpm typecheck` wrote them; CI regenerates them first.
-# Lint reads the working tree, not the index.
-if grep -qE '\.(ts|vue)$|^(\.oxlintrc\.json|package\.json|pnpm-lock\.yaml)$' <<<"$names"; then
+# last `pnpm typecheck` wrote them; CI regenerates them first. It runs on every type check trigger (a package's
+# manifest or a tsconfig changes what the type-aware rules see), and on any `.ts` or `.vue` file or the lint config.
+# Lint reads the working tree, not the index. check_repo.py's self-test runs `lint_paths` from this file.
+lint_paths() {
+  matched "the staged paths for lint" -E '\.(ts|vue)$|^(\.oxlintrc\.json|package\.json|pnpm-lock\.yaml)$'
+}
+linted="$(lint_paths <<<"$names")" || exit 1
+if [ -n "$typed" ] || [ -n "$linted" ]; then
   use_pinned_node
   (cd "$root" && pnpm --silent lint) || { echo "pre-commit: 'pnpm lint' failed (node_modules installed?)" >&2; exit 1; }
 fi
@@ -88,7 +103,8 @@ fi
 # `git status` check is the backstop. The build needs the .nvmrc Node.
 # The build reads the working tree and the check compares it with the index, so the gate assumes the sources are
 # staged as they are on disk (a partial `git add -p` of a source can pass or fail wrongly). Deletions count too.
-if grep -qE '^(packages/sdk/src/|modules/|spec/examples/|spec/upgrade/)' <<<"$names"; then
+built="$(matched "the staged paths for the frozen build" -E '^(packages/sdk/src/|modules/|spec/examples/|spec/upgrade/)' <<<"$names")" || exit 1
+if [ -n "$built" ]; then
   use_pinned_node
   versions="$(fixture_versions "$root/spec/upgrade/fixture")" || exit 1
   (cd "$root" && node packages/sdk/src/cli/zn-build.ts --frozen modules/*/ >/dev/null \
@@ -98,6 +114,6 @@ if grep -qE '^(packages/sdk/src/|modules/|spec/examples/|spec/upgrade/)' <<<"$na
   # Changed, deleted or new (untracked) dist files the index does not have: the second status column, or "??".
   status="$(cd "$root" && git status --porcelain --untracked-files=all -- 'modules/*/dist/*' 'spec/examples/*/dist/*' \
     'spec/upgrade/fixture/*/*/dist/*')"
-  stale="$(grep -E '^(.[^ ]|\?\?)' <<<"$status" || true)"
+  stale="$(matched "the rebuilt dists' status" -E '^(.[^ ]|\?\?)' <<<"$status")" || exit 1
   [ -z "$stale" ] || { echo "pre-commit: rebuilt dists differ from the staged ones; stage them:" >&2; echo "$stale" >&2; exit 1; }
 fi

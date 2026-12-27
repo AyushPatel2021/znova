@@ -2240,7 +2240,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   --name-only --no-renames`; `typecheck_paths`; a `grep` that cannot run fails the commit), on the `.nvmrc` Node
   only (`use_pinned_node` loads nvm when PATH has another and refuses the commit when it still is not; RO6, after a
   type the local Node declarations lack turned CI red twice), `pnpm lint`
-  when a TypeScript file is staged, and the
+  on the same triggers and when any `.ts` or `.vue` file, `.oxlintrc.json`, the root `package.json` or
+  `pnpm-lock.yaml` is staged (`lint_paths`; a package manifest or a tsconfig changes what the type-aware rules see), and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
   `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`), as CI runs them: `--staged` never runs a self-test, and an
   allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's
@@ -2256,4 +2257,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `check_repo.py`'s self-test runs both as written (#745), and runs `typecheck_paths` and `use_pinned_node` as
   written too (paths that must and must not trigger the type check, a broken `grep`, the hook's `names=` line in a
   repository with a rename out of the folders, a deletion and a non-ASCII name, a stand-in `node` of another version
-  and of the pinned one) and holds the hook's command and its failure exit equal to CI's.
+  and of the pinned one) and holds the hook's command and its failure exit equal to CI's. Every trigger of the hook
+  (the self-tests, fmt, the type check, lint, the dist rebuild and its status) matches through one helper, `matched`,
+  which accepts grep's status 0 or 1 only, so a grep that cannot run fails the commit (#846); the self-test runs
+  `matched` and `lint_paths` with a broken `grep`, checks lint's paths and that lint runs on every type check trigger
+  too, and fails on any other grep in the hook's code.
