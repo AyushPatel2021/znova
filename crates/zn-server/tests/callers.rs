@@ -474,8 +474,15 @@ fn every_meaning_vector_judges_the_same_on_the_write_paths_statement() -> Result
                 "role_run" => vec![Ctx::role_run(t, today)],
                 "user" => {
                     let user = user_of(&s, caller, &mut seeded).await?;
-                    let ctx = Ctx::for_user(t, user.0, user.1, user.2, today, 0)
-                        .ok_or("a user context")?;
+                    let ctx = Ctx::for_user(
+                        t,
+                        user.0,
+                        user.1,
+                        user.2,
+                        today,
+                        zn_engine::compile::UTC.to_owned(),
+                    )
+                    .ok_or("a user context")?;
                     vec![ctx.clone(), ctx.with_inline_companies(0)]
                 }
                 other => return Err(format!("{}: caller kind {other}", case["name"]).into()),
@@ -534,20 +541,20 @@ async fn user_of(
     let mut ids = user.2.clone();
     ids.push(company);
     let rows = |f: &dyn Fn(i64) -> String| ids.iter().map(|&c| f(c)).collect::<Vec<_>>().join(", ");
-    let mut script = format!(
+    // A user works in at least one company (`Ctx::for_user` refuses one in none).
+    if user.2.is_empty() {
+        return Err(format!("user {id} works in no company").into());
+    }
+    let links: Vec<String> = user.2.iter().map(|c| format!("({t}, {id}, {c})")).collect();
+    s.owner(&format!(
         "INSERT INTO base_company (tenant_id, id, name) VALUES {} ON CONFLICT DO NOTHING;
          INSERT INTO base_user (tenant_id, id, name, login, active, company) VALUES
-           ({t}, {id}, 'User {id}', 'user{id}@example.org', true, {company})",
+           ({t}, {id}, 'User {id}', 'user{id}@example.org', true, {company});
+         INSERT INTO base_user__companies (tenant_id, source, target) VALUES {}",
         rows(&|c| format!("({t}, {c}, 'Company {c}')")),
-    );
-    if !user.2.is_empty() {
-        let links: Vec<String> = user.2.iter().map(|c| format!("({t}, {id}, {c})")).collect();
-        script.push_str(&format!(
-            ";\n INSERT INTO base_user__companies (tenant_id, source, target) VALUES {}",
-            links.join(", ")
-        ));
-    }
-    s.owner(&script).await?;
+        links.join(", ")
+    ))
+    .await?;
     seeded.push(user.clone());
     Ok(user)
 }
