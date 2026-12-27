@@ -121,6 +121,11 @@ pub async fn executed_plan(
         let _ = conn.await;
     });
     let tx = c.transaction().await.map_err(text)?;
+    // Production's connections run in UTC (`TimeZone=UTC` in their options, `db.rs`), and the
+    // folded constants of a plan are printed in the session's zone.
+    tx.batch_execute("SET LOCAL TimeZone = 'UTC'")
+        .await
+        .map_err(text)?;
     if let Some(tenant) = tenant {
         tx.execute(
             "SELECT pg_catalog.set_config($1, $2, true)",

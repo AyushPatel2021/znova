@@ -13,6 +13,8 @@
 use std::error::Error;
 use std::fmt::Write as _;
 
+// `to_sql_checked!` and `ToSql::to_sql` name the driver's own buffer type, which tokio-postgres
+// exports only from its `private` module (it is `bytes::BytesMut`; no direct dependency on `bytes`).
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 
@@ -119,6 +121,7 @@ pub(crate) fn id_array_text(ids: &[i64]) -> String {
 /// The text forms of a statement's parameters, `None` for NULL, each sent in the text format with
 /// the type [`typed`] declares.
 #[must_use]
+#[doc(hidden)]
 pub fn texts(params: &[Option<Value>]) -> Vec<Option<Bound>> {
     params
         .iter()
@@ -131,6 +134,7 @@ pub fn texts(params: &[Option<Value>]) -> Vec<Option<Bound>> {
 /// A parameter's text form, sent in the text format whatever type the statement declares for it:
 /// text is valid input for every type, parsed by the server with the declared type's input function,
 /// exactly as the cast in the SQL did. Never shown: its `Debug` names no value (rule 19).
+#[doc(hidden)]
 pub struct Bound(String);
 
 impl std::fmt::Debug for Bound {
@@ -163,6 +167,7 @@ impl ToSql for Bound {
 /// The parameters of `sql` as the client binds them: each text form (`None` for NULL) with the type
 /// [`declared`] reads from `sql`. One pass over `sql`, no allocation beside the vector returned.
 #[must_use]
+#[doc(hidden)]
 pub fn typed<'a>(texts: &'a [Option<Bound>], sql: &str) -> Vec<(&'a (dyn ToSql + Sync), Type)> {
     let mut refs: Vec<(&'a (dyn ToSql + Sync), Type)> = texts
         .iter()
@@ -175,6 +180,7 @@ pub fn typed<'a>(texts: &'a [Option<Bound>], sql: &str) -> Vec<(&'a (dyn ToSql +
 /// The parameters of `texts` for a prepared statement, which carries its declared types itself: no
 /// scan of the SQL.
 #[must_use]
+#[doc(hidden)]
 pub fn untyped(texts: &[Option<Bound>]) -> Vec<&(dyn ToSql + Sync)> {
     texts.iter().map(|t| t as &(dyn ToSql + Sync)).collect()
 }
@@ -188,13 +194,14 @@ pub fn untyped(texts: &[Option<Bound>]) -> Vec<&(dyn ToSql + Sync)> {
 /// `E'` string or a comment makes every parameter `text` (none of our statements binds one there, and
 /// text is always correct). A `$0` or a placeholder past `types` is ignored. Linear in `sql`; no
 /// allocation.
+#[doc(hidden)]
 pub fn declared(sql: &str, types: &mut [Type]) {
     declare(sql, types, |t| t);
 }
 
 /// The cast words a parameter may be declared with, every cast zn-sql writes today, and their types
 /// and array types.
-pub const CASTS: [(&str, Type, Type); 11] = [
+pub(crate) const CASTS: [(&str, Type, Type); 11] = [
     ("bool", Type::BOOL, Type::BOOL_ARRAY),
     ("int4", Type::INT4, Type::INT4_ARRAY),
     ("int8", Type::INT8, Type::INT8_ARRAY),

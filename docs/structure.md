@@ -261,7 +261,9 @@ znova/
                                   one statement (two arrays); point lookups prepared per reader
                                   in `db/prepared.rs`, and the job lease once per writer
                                   connection on a generic plan in `db/generic.rs` (proved by
-                                  `tests/lease_prepared.rs`); three lanes, point readers, leased range
+                                  `tests/lease_prepared.rs`); every parameter sent as text and declared
+                                  with the type of its cast in `param.rs` (`tests/typed_params.rs`,
+                                  the scan's bench `benches/declare.rs`); three lanes, point readers, leased range
                                   scanners and writers, each with its server-side bounds as startup
                                   options in `db/limits.rs` (`Limits`, `Waits`, `Opening`,
                                   `DbConfig::requests|jobs|install|check`), the per-tenant share,

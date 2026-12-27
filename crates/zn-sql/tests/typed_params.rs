@@ -235,12 +235,20 @@ async fn a_one_day_range_is_pruned_to_one_partition_while_planning() -> Result {
     let plan = common::executed_plan(t.app_url(), Some(TenantId(1)), &st).await?;
     let text = plan.join("\n");
     assert!(!text.contains("Subplans Removed"), "{text}");
-    let scanned: Vec<&String> = plan
-        .iter()
-        .filter(|l| l.contains(" on demo_log_"))
+    // The partitions the plan names, whatever its scan nodes (an index scan, or a bitmap heap scan
+    // over a bitmap index scan, names the partition once and its index `demo_log_NN_..` apart).
+    let scanned: std::collections::BTreeSet<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| {
+            w.strip_prefix("demo_log_")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
         .collect();
-    assert_eq!(scanned.len(), 1, "{text}");
-    assert!(scanned[0].contains("demo_log_03"), "{text}");
+    assert_eq!(
+        scanned,
+        std::collections::BTreeSet::from(["demo_log_03"]),
+        "{text}"
+    );
     let rows = t.db().select(&select).await?;
     assert_eq!(rows.len(), 1);
     Ok(())
@@ -267,6 +275,25 @@ async fn a_value_its_type_refuses_fails_at_bind_with_the_same_code_and_never_sho
             },
             "2026-13-01",
             "22008",
+        ),
+        (
+            Cond::Cmp {
+                col: col("l", "due"),
+                op: CmpOp::Eq,
+                value: Value::Date("zq-not-a-date".to_owned()),
+            },
+            "zq-not-a-date",
+            "22007",
+        ),
+        // An `int8` value is an `i64` and always well formed; a malformed number is a decimal.
+        (
+            Cond::Cmp {
+                col: col("l", "amount"),
+                op: CmpOp::Gt,
+                value: Value::Decimal("12zq9".to_owned()),
+            },
+            "12zq9",
+            "22P02",
         ),
     ] {
         let err = t
