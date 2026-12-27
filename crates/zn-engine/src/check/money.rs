@@ -70,11 +70,7 @@ fn capability(reg: &Registry, findings: &mut Vec<Finding>) {
         }
         first = Some(model);
         for (key, message, fix) in currency::problems(model) {
-            let pointer = if key.is_empty() {
-                at.clone()
-            } else {
-                format!("{at}/{key}")
-            };
+            let pointer = format!("{at}/{key}");
             findings
                 .push(Finding::error(code::CURRENCY_CAPABILITY, module, pointer, message).fix(fix));
         }

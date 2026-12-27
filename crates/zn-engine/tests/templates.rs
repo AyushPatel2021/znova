@@ -475,9 +475,13 @@ fn the_brand_is_the_company_models() {
         "../../../spec/examples/base/dist/manifest.json"
     ));
     // The example keeps its `where` checks, which `zn check` refuses until the planner renders them.
+    // The fixture's sales module holds the currencies, so base's model does not declare them too.
     for model in base["models"].as_array_mut().into_iter().flatten() {
         if let Some(list) = model.get_mut("constraints").and_then(Json::as_array_mut) {
             list.retain(|c| c["kind"] != "check");
+        }
+        if let Some(capabilities) = model.get_mut("capabilities").and_then(Json::as_object_mut) {
+            capabilities.remove("currency");
         }
     }
     let company = base["models"]
