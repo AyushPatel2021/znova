@@ -750,6 +750,22 @@ test("the built-in module, binding, raw kill, execve, handle and stdin probes ar
   }
 });
 
+test("in the data sandbox, an error thrown later (a microtask, a listener) and taking its error handlers away are findings", async () => {
+  const constraints = [{ kind: "logic", name: "probe", function: "probe", depends: ["code"], message: "m" }];
+  const run = async (top: string): Promise<string[]> => findings({ variant: { constraints }, extra: withBundle(`${top}\n${LOGIC}export function probe() {\n  return [];\n}\n`), runLogic: sandboxed });
+  const cases: readonly [string, string][] = [
+    ['queueMicrotask(() => { throw new Error("thrown in a microtask"); });', "thrown in a microtask"],
+    ['process.on("custom", () => { throw new Error("thrown in a listener"); }); queueMicrotask(() => process.emit("custom"));', "thrown in a listener"],
+    ['process.removeAllListeners("uncaughtException"); process.on("uncaughtException", () => undefined);', "the sandbox's own uncaughtException handler was removed"],
+    ['process.removeAllListeners("unhandledRejection"); process.on("unhandledRejection", () => undefined); void Promise.reject(new Error("swallowed"));', "the sandbox's own unhandledRejection handler was removed"],
+  ];
+  for (const [top, why] of cases) {
+    assert.deepEqual(await run(top), [`modules/shop/dist/logic.js: cannot be loaded (${why})`], top);
+  }
+  // The data sandbox finishes with no turn of the event loop, so a tick the bundle schedules never runs.
+  assert.deepEqual(await run('process.nextTick(() => { throw new Error("thrown in a tick"); });'), []);
+});
+
 test("requests hold at most the row and byte bounds, one row at least, and every call goes, even over no rows", () => {
   const call = (length: number, text = "ab"): LogicCall => ({ function: "f", batch: { length, cols: { c: Array.from({ length }, () => text) }, valid: {} } });
   // Rows: at the bound one request, one over it two, the call cut between rows.

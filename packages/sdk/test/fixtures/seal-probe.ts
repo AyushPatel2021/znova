@@ -25,7 +25,7 @@ for (const [name, { key, found }] of after) {
   const fixed = own !== undefined && own.configurable === false && (!Object.hasOwn(own, "value") || own.writable === false);
   const wasData = old !== undefined && Object.hasOwn(old, "value") && typeof old.value !== "function";
   if (wasData && Object.hasOwn(found, "value")) {
-    states[name] = "data";
+    states[name] = fixed ? "pinned" : "data";
     continue;
   }
   const same = old !== undefined && (Object.hasOwn(found, "value") ? old.value === found.value : old.get === found.get);

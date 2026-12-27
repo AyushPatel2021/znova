@@ -155,7 +155,7 @@ function freezeStreams(): void {
  * neither this set nor {@link PROCESS_LOCKED}, so a Node release that adds one is reviewed before it ships.
  */
 export const PROCESS_ALLOWED: Readonly<Record<string, string>> = {
-  // Facts about the running Node, read-only data that Node's own code reads.
+  // Facts about the running Node that Node's own code reads; those in PROCESS_PINNED are made non-writable.
   version: "a fact about the running Node",
   versions: "a fact about the running Node",
   arch: "a fact about the running Node",
@@ -169,11 +169,10 @@ export const PROCESS_ALLOWED: Readonly<Record<string, string>> = {
   argv: "the sandbox's own arguments, which the parent chose",
   argv0: "the sandbox's own name; not configurable",
   _preload_modules: "the modules preloaded with `-r`: none in the sandbox",
-  pid: "the process id, read-only",
+  pid: "the process id",
   ppid: "the parent's process id: a number, and kill is locked",
-  title: "the process title as a plain value: writing it renames nothing",
   debugPort: "a number; the inspector needs a grant the sandbox does not give",
-  env: "the empty environment the parent started the sandbox with",
+  env: "the empty environment the parent started the sandbox with: module code may write to it, in its own process only",
   permission: "the permission model's read-only `has` query (`--permission`)",
   constructor: "the process class",
   "Symbol(Symbol.toStringTag)": "the class tag",
@@ -205,6 +204,8 @@ export const PROCESS_ALLOWED: Readonly<Record<string, string>> = {
   nextTick: "Node's streams and promise code call it on the process object; a tick runs before the evaluation ends, as a microtask does",
   emitWarning: "Node's own warnings go through it; it writes to stderr, which the parent caps",
   _rawDebug: "Node's last-resort error output, on stderr, which the parent caps",
+  _fatalException: "Node calls it for every uncaught exception (a throw in a tick, a microtask or a listener), which reaches the sandbox's own handler",
+  hrtime: "a clock, as `performance.now` is; `console.time` reads it",
   cwd: "`path.resolve` reads it; the working folder is one the sandbox may read anyway",
   stdout: "console writes there; the parent caps it and reads the result on fd 3 only",
   stderr: "console and Node's warnings write there; the parent caps it",
@@ -212,7 +213,7 @@ export const PROCESS_ALLOWED: Readonly<Record<string, string>> = {
 
 /** The reason every event method of `process` stays: pinned to the original, never swapped. */
 function LISTEN(): string {
-  return "Node adds, removes and emits process events through it; a module's listener gives no way out: `finish` leaves through the captured low-level exit, so exit and beforeExit never fire first, and an error a listener swallows leaves no result, which the parent refuses";
+  return "Node adds, removes and emits process events through it; exit and beforeExit never fire, since `finish` leaves through the captured low-level exit, and a removed sandbox handler or an error event no handler saw fails the run (`sandboxHandlers`)";
 }
 
 /**
@@ -260,10 +261,8 @@ export const PROCESS_LOCKED: Readonly<Record<string, string>> = {
   setUncaughtExceptionCaptureCallback: "would take uncaught errors from the sandbox's own handler",
   addUncaughtExceptionCaptureCallback: "would take uncaught errors from the sandbox's own handler",
   hasUncaughtExceptionCaptureCallback: "belongs with the two above",
-  _fatalException: "the uncaught-error path, which only Node calls",
   _tickCallback: "runs the tick queue by hand",
   finalization: "callbacks at exit",
-  hrtime: "a high-resolution clock: definitions are pure data",
   uptime: "reads how long the process has run",
   cpuUsage: "reads the machine's load",
   threadCpuUsage: "reads the machine's load",
@@ -274,8 +273,12 @@ export const PROCESS_LOCKED: Readonly<Record<string, string>> = {
   allowedNodeEnvironmentFlags: "a fact the sandbox has no use for",
   sourceMapsEnabled: "a fact the sandbox has no use for",
   mainModule: "the CommonJS entry point, deprecated; the sandbox runs ES modules",
+  title: "writing it renames the process (ps, /proc/<pid>/comm)",
   setSourceMapsEnabled: "changes how errors are reported",
 };
+
+/** The allowed data members Node never writes once it has started: pinned as non-writable, non-configurable values. */
+export const PROCESS_PINNED: readonly string[] = ["version", "versions", "arch", "platform", "release", "config", "features", "execPath", "execArgv", "argv", "argv0", "pid", "ppid", "moduleLoadList"];
 
 /** A key of `process` as {@link PROCESS_ALLOWED} and {@link PROCESS_LOCKED} name it. */
 export function processKey(key: string | symbol): string {
@@ -297,7 +300,9 @@ export function processMembers(): Map<string, { readonly key: string | symbol; r
 /**
  * Seal `process` by its allowlist. A member of {@link PROCESS_ALLOWED} that is a function or an accessor is pinned
  * as an own, non-writable, non-configurable property holding the same value (an inherited event method too, so
- * changing the emitter prototype does not reach it); allowed data stays as it is, since Node writes some of it.
+ * changing the emitter prototype does not reach it), and so is allowed data of {@link PROCESS_PINNED}; other allowed
+ * data stays writable, since Node writes it (the event state, `exitCode`) or it is the module's own (`env`): it
+ * changes only this sandbox process, whose result the parent re-checks.
  * Every other member, listed in {@link PROCESS_LOCKED} or not (one a later Node adds), becomes a non-configurable
  * ZN-M034 thrower: a function value, or a getter for an accessor or data. `exit` and `reallyExit` are left to
  * `freezeExit`, and a member already not configurable is left as it is (the test names each).
@@ -309,7 +314,7 @@ function sealProcess(): void {
     if (own !== undefined && own.configurable !== true) continue;
     if (P.hasOwn(PROCESS_ALLOWED, name)) {
       if (P.hasOwn(found, "value")) {
-        if (typeof found.value === "function") Object.defineProperty(process, key, { value: found.value, writable: false, configurable: false, enumerable: found.enumerable === true });
+        if (typeof found.value === "function" || PROCESS_PINNED.includes(name)) Object.defineProperty(process, key, { value: found.value, writable: false, configurable: false, enumerable: found.enumerable === true });
       } else {
         // oxlint-disable-next-line typescript/unbound-method -- the accessors are moved, never called here
         const { get, set } = found;
@@ -323,4 +328,37 @@ function sealProcess(): void {
     if (P.hasOwn(found, "value") && typeof found.value === "function") Object.defineProperty(process, key, { value: refused, writable: false, configurable: false });
     else Object.defineProperty(process, key, { get: refused, configurable: false });
   }
+}
+
+// ── The sandbox's own error handlers ──
+
+/**
+ * Install the sandbox's `uncaughtException` and `unhandledRejection` handlers (each ends the run with the error), and
+ * return the check `finish` makes before it reports success: undefined when both handlers are still listening and
+ * no such event was emitted, else why not. Called before the seal, which pins the `emit` set here: every one of
+ * these events Node emits is seen, so module code that removes a handler and swallows an error with a listener of
+ * its own (and puts the handler back) still fails the run.
+ */
+export function sandboxHandlers(onError: (error: unknown) => void): () => string | undefined {
+  const events = ["uncaughtException", "unhandledRejection"] as const;
+  const emit = Reflect.get(process, "emit") as (...args: unknown[]) => boolean;
+  const listeners = Reflect.get(process, "listeners") as (event: string) => unknown[];
+  const includes = Array.prototype.includes;
+  let seen: string | undefined;
+  Object.defineProperty(process, "emit", {
+    value: function emitSeen(this: unknown, type: string | symbol, ...args: unknown[]): boolean {
+      if (seen === undefined && (type === events[0] || type === events[1])) seen = type;
+      return P.apply(emit, this, [type, ...args]);
+    },
+    writable: true,
+    configurable: true,
+  });
+  const handler = (error: unknown): void => onError(error);
+  for (const event of events) process.on(event, handler);
+  return () => {
+    for (const event of events) {
+      if (P.apply(includes, P.apply(listeners, process, [event]), [handler]) !== true) return `the sandbox's own ${event} handler was removed`;
+    }
+    return seen === undefined ? undefined : `an ${seen} event was emitted that the sandbox's handler did not end the run on`;
+  };
 }

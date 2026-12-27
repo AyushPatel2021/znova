@@ -48,7 +48,7 @@ import { CODES, DefinitionError } from "./errors.ts";
 import { glueStandIn } from "./glue.ts";
 import { loadModule } from "./load.ts";
 import { keyed, writeSigned } from "./sandbox-sign.ts";
-import { freezeExit, impure, sealGlobals } from "./seal.ts";
+import { freezeExit, impure, sandboxHandlers, sealGlobals } from "./seal.ts";
 import type { CheckedFiles } from "./shadow.ts";
 import { DEFINITION_LIMITS, setDefinitionLimits } from "./snapshot.ts";
 
@@ -94,8 +94,8 @@ function describe(error: unknown): SandboxError {
   return { reason: `evaluating the definitions failed: ${reason}`, code: CODES.evaluation };
 }
 
-process.on("uncaughtException", (error) => finish({ error: describe(error) }));
-process.on("unhandledRejection", (error) => finish({ error: describe(error) }));
+// The sandbox's own error handlers, and the check `finish` makes that they still listen (`seal.ts`).
+const handlersIntact = sandboxHandlers((error) => finish({ error: describe(error) }));
 
 process.stdin.setEncoding("utf8");
 let input = "";
@@ -131,6 +131,8 @@ try {
   await new Promise<void>((resolve) => {
     setImmediate(resolve);
   });
+  const broken = handlersIntact();
+  if (broken !== undefined) throw new DefinitionError(broken, "leave the process's uncaughtException and unhandledRejection handlers to the sandbox", CODES.evaluation);
   const generators = parts.generators ?? [];
   finish({ template: emitTemplate(parts), behaviour, ...(logic === undefined ? {} : { logic }), ...(generators.length === 0 ? {} : { generators }) });
 } catch (error) {

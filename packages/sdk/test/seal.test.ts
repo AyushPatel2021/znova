@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { sandboxFlags } from "../src/sandbox.ts";
-import { PROCESS_ALLOWED, PROCESS_LOCKED } from "../src/seal.ts";
+import { PROCESS_ALLOWED, PROCESS_LOCKED, PROCESS_PINNED } from "../src/seal.ts";
 import { REPO } from "./helpers.ts";
 
 const SDK_SRC = fileURLToPath(new URL("../src/", import.meta.url));
@@ -22,8 +22,8 @@ const NEVER_ALLOWED = [
   "exit", "reallyExit", "abort", "kill", "_kill", "execve", "getBuiltinModule", "binding", "_linkedBinding", "dlopen",
   "loadEnvFile", "chdir", "umask", "report", "_debugProcess", "_debugEnd", "setuid", "seteuid", "setgid", "setegid",
   "setgroups", "initgroups", "openStdin", "stdin", "_getActiveHandles", "_getActiveRequests", "getActiveResourcesInfo",
-  "setUncaughtExceptionCaptureCallback", "addUncaughtExceptionCaptureCallback", "_fatalException", "_tickCallback",
-  "finalization", "ref", "unref",
+  "setUncaughtExceptionCaptureCallback", "addUncaughtExceptionCaptureCallback", "_tickCallback", "finalization", "ref",
+  "unref", "title",
 ];
 
 interface Probed {
@@ -61,6 +61,11 @@ test("every member of the sandbox's process is allowed or locked, and the seal d
   assert.deepEqual(allowed.filter((name) => locked.includes(name)), [], "a member in both lists");
   for (const name of allowed) assert.ok(states[name] === "pinned" || states[name] === "data", `${name} is allowed but ${String(states[name])}`);
   for (const name of locked) assert.equal(states[name], "locked", name);
+  // The facts Node never writes are pinned values; each is allowed.
+  for (const name of PROCESS_PINNED) {
+    assert.ok(allowed.includes(name), `${name} is pinned, so it is allowed`);
+    assert.equal(states[name], "pinned", name);
+  }
   for (const [name, why] of [...Object.entries(PROCESS_ALLOWED), ...Object.entries(PROCESS_LOCKED)]) assert.ok(why.length > 10, `${name} needs its reason`);
 });
 
