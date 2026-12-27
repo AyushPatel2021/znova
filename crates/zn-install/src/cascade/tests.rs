@@ -823,3 +823,176 @@ async fn a_frozen_tenants_probe_is_one_statement_each_poll_until_its_targets_go(
     one.check("after the job", sent)?;
     Ok(())
 }
+
+// ── a contract asked for on a new target waits for any live job that moves | review of #832 ──
+
+#[tokio::test]
+async fn an_asked_contract_on_a_new_target_waits_for_a_walking_job_that_ends() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, m, probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let run = [TenantId(1)];
+    let check = |asked: bool| super::ContractCheck {
+        db: t.db(),
+        tables: vec!["zt_head".to_owned()],
+        run: &run,
+        wait: std::time::Duration::from_secs(60),
+        new_target: true,
+        asked,
+    };
+    job(&owner, 1, "walking").await?;
+    // Not asked for: a walking job relies on no data, so the first check finds nothing and the
+    // lock is held at once: the try, the listing (which lists the tenant) and its read of the
+    // states that rely on data, no poll.
+    let mut waits = super::CascadeWaits::default();
+    let (held, sent) =
+        zn_testkit::measure(super::lock_contract(&m, &check(false), 5, &mut waits)).await;
+    held?;
+    zn_testkit::Budget {
+        statements: 3,
+        round_trips: 3,
+    }
+    .check("a new target's contract, no job relying on data", sent)?;
+    assert!(contract_held(&probe).await?);
+    super::unlock_contract(&m).await?;
+    let mut waits = super::CascadeWaits::default();
+    // Asked for on a new target (every live state, a walking job moving): the run polls with the
+    // lock free between polls, so the job's end commits; then the lock is taken and held.
+    let finish = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        owner
+            .script(
+                "SELECT set_config('zn.tenant_id', '1', false); \
+                 UPDATE zn_cascade SET state = 'done' WHERE tenant_id = 1",
+            )
+            .await
+    };
+    let asked = check(true);
+    let (held, finished) = tokio::join!(super::lock_contract(&m, &asked, 5, &mut waits), finish);
+    finished?;
+    held?;
+    assert!(contract_held(&probe).await?, "held for the contract");
+    assert!(waits.waited_ms >= 300, "{waits:?}");
+    super::unlock_contract(&m).await?;
+    assert!(!contract_held(&probe).await?, "free after the contract");
+    Ok(())
+}
+
+// ── one poll of the walk: frozen tenants are probed only | review of #832 ──
+
+#[tokio::test]
+async fn a_poll_probes_each_frozen_tenant_once_and_visits_only_the_others() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, _m, _probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    // Tenant 1: a fencing job holding record 7 of zt_head.
+    owner
+        .script(
+            "SELECT set_config('zn.tenant_id', '1', false); \
+             WITH job AS (INSERT INTO zn_cascade (tenant_id, model, state, edges) \
+               VALUES (1, 'zt_head', 'fencing', decode(repeat('ab', 32), 'hex')) RETURNING id) \
+             INSERT INTO zn_cascade_work (tenant_id, model, id, job) \
+             SELECT 1, 'zt_head', 7, id FROM job",
+        )
+        .await?;
+    let met = vec![zn_logic::effects::Checked {
+        target: "demo:head".to_owned(),
+        table: zn_sql::Ident::new("zt_head")?,
+        ids: vec![7],
+    }];
+    // Tenant 1 frozen on record 7, tenant 2 waiting for its own job (not frozen), tenant 3
+    // frozen on the same record of its own tenant, which no job of tenant 3 deletes.
+    let waiting = || {
+        vec![
+            (TenantId(1), Some(met.clone())),
+            (TenantId(2), None),
+            (TenantId(3), Some(met.clone())),
+        ]
+    };
+    let count = |statements: u32| zn_testkit::Budget {
+        statements,
+        round_trips: statements,
+    };
+    // Each poll while the job lasts: one probe per frozen tenant, none for the other; tenant 1
+    // stays waiting without a visit, the others are visited.
+    for poll in 1..=2 {
+        let (split, sent) = zn_testkit::measure(super::revisit(t.db(), waiting())).await;
+        let (still, visit) = split?;
+        count(2).check(&format!("poll {poll}"), sent)?;
+        assert_eq!(
+            still.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            [TenantId(1)]
+        );
+        assert_eq!(visit, [TenantId(2), TenantId(3)]);
+    }
+    // No frozen tenant: nothing sent.
+    let (split, sent) =
+        zn_testkit::measure(super::revisit(t.db(), vec![(TenantId(2), None)])).await;
+    assert_eq!(split?.1, [TenantId(2)]);
+    count(0).check("none frozen", sent)?;
+    // The job goes: the same probes, and tenant 1 is visited again.
+    owner
+        .script(
+            "SELECT set_config('zn.tenant_id', '1', false); \
+             DELETE FROM zn_cascade WHERE tenant_id = 1",
+        )
+        .await?;
+    let (split, sent) = zn_testkit::measure(super::revisit(t.db(), waiting())).await;
+    let (still, visit) = split?;
+    count(2).check("after the job", sent)?;
+    assert_eq!(still.len(), 0, "nothing still frozen");
+    assert_eq!(visit, [TenantId(1), TenantId(2), TenantId(3)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_asked_contract_on_a_new_target_refuses_after_the_wait_or_at_once_for_blocked_jobs()
+-> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, m, probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let run = [TenantId(1), TenantId(2)];
+    let check = |wait_ms: u64| super::ContractCheck {
+        db: t.db(),
+        tables: vec!["zt_head".to_owned()],
+        run: &run,
+        wait: std::time::Duration::from_millis(wait_ms),
+        new_target: true,
+        asked: true,
+    };
+    // Tenant 2's jobs are all blocked: no wait brings their end, so the first check refuses,
+    // however long the wait.
+    job(&owner, 2, "blocked").await?;
+    let mut waits = super::CascadeWaits::default();
+    let (refused, sent) =
+        zn_testkit::measure(super::lock_contract(&m, &check(60_000), 5, &mut waits)).await;
+    assert!(
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: true, .. }) if tenants == &[2]),
+        "{refused:?}"
+    );
+    // The try, the listing, the tenant's read of its states, the release.
+    zn_testkit::Budget {
+        statements: 4,
+        round_trips: 4,
+    }
+    .check("blocked jobs alone, one check", sent)?;
+    let at_once = sent.statements;
+    assert!(!contract_held(&probe).await?, "free after the refusal");
+    // Tenant 1's walking job never ends: the run polls until the wait runs out, then refuses
+    // naming both tenants, the lock free.
+    job(&owner, 1, "walking").await?;
+    let mut waits = super::CascadeWaits::default();
+    let (refused, sent) =
+        zn_testkit::measure(super::lock_contract(&m, &check(300), 5, &mut waits)).await;
+    assert!(
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: true, .. }) if tenants == &[1, 2]),
+        "{refused:?}"
+    );
+    assert!(
+        sent.statements > at_once,
+        "polled: {sent:?} against {at_once} at once"
+    );
+    assert!(waits.waited_ms >= 300, "{waits:?}");
+    assert!(!contract_held(&probe).await?, "free after the wait ran out");
+    Ok(())
+}
