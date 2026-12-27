@@ -21,6 +21,7 @@ use zn_sql::Ident;
 use zn_sql::query::{Col, Cond, Value};
 
 use super::apply::{Ran, RunRow, Writer, fault, reads_any};
+use super::callers::{self, Judged, Written};
 use super::changes::{Changes, Links};
 use super::fields::SYSTEM;
 use super::{related_scope, scope};
@@ -94,7 +95,7 @@ pub async fn apply<'s>(
     w: &mut Writer<'s>,
     o: &Origin<'_>,
     set: &WriteSet,
-    scopes: &mut Vec<(&'s Model, Scope, i64)>,
+    scopes: &mut Vec<Judged<'s>>,
 ) -> Result<Applied, ApiError> {
     let labels = set.labels();
     let mut made: HashMap<String, i64> = HashMap::new();
@@ -144,10 +145,19 @@ pub async fn apply<'s>(
                 let Some(&id) = ids.first() else {
                     return Err(ApiError::internal("insert returned no id"));
                 };
+                let fires = callers::on_create(model);
+                let label = if fires.is_empty() { None } else { tmp.clone() };
                 if let Some(label) = tmp {
                     made.insert(label, id);
                 }
-                checks.check(model, scope, id);
+                checks.check(Judged {
+                    model,
+                    scope,
+                    id,
+                    op: i,
+                    label,
+                    fires,
+                });
                 applied.created.push((model.id.clone(), id));
             }
             Step::Write(item) => {
@@ -394,6 +404,7 @@ impl Op<'_> {
                         id,
                         scope,
                         write: Write::Update { changes, refs },
+                        op: self.i,
                     })),
                     Err(error) => Err(Box::new(Halt { refs, error })),
                 }
@@ -407,6 +418,7 @@ impl Op<'_> {
                     id,
                     scope,
                     write: Write::Delete,
+                    op: self.i,
                 }))
             }
             WriteOp::SendMail { .. } => Err(Halt::of(ApiError::internal("refused above"))),
@@ -452,6 +464,8 @@ struct Item<'s> {
     id: i64,
     scope: Scope,
     write: Write<'s>,
+    /// Its op in the set.
+    op: usize,
 }
 
 enum Write<'s> {
@@ -597,16 +611,30 @@ impl<'s> Run<'s> {
         }
         let together = ran == Some(Ran::Together);
         for Item {
-            id, scope, write, ..
+            id,
+            scope,
+            write,
+            op,
+            ..
         } in self.items
         {
-            let updated = matches!(write, Write::Update { .. });
+            let fires = match &write {
+                Write::Update { changes, .. } => Some(callers::on_update(model, changes)),
+                Write::Delete => None,
+            };
             if !together {
                 write_one(w, model, &scope, id, write).await?;
             }
-            if updated {
+            if let Some(fires) = fires {
                 applied.updated.push((model.id.clone(), id));
-                checks.check(model, scope, id);
+                checks.check(Judged {
+                    model,
+                    scope,
+                    id,
+                    op,
+                    label: None,
+                    fires,
+                });
             } else {
                 applied.deleted.push((model.id.clone(), id));
             }
@@ -773,7 +801,7 @@ struct Checks<E, K = ModelRef> {
 /// The scope checks of a write set: a model, the caller's scope of the op, the record's id. The
 /// model keys its records' table: each model has a table of its own (the planner creates one per
 /// model, named from its id or kept from its catalog entry), so no two models share an id space.
-type ScopeChecks<'s> = Checks<(&'s Model, Scope, i64)>;
+type ScopeChecks<'s> = Checks<Judged<'s>>;
 
 impl<E, K> Default for Checks<E, K> {
     fn default() -> Self {
@@ -810,8 +838,8 @@ impl<E, K: std::hash::Hash + Eq + Copy> Checks<E, K> {
 }
 
 impl<'s> ScopeChecks<'s> {
-    fn check(&mut self, model: &'s Model, scope: Scope, id: i64) {
-        self.push(model.handle(), id, (model, scope, id));
+    fn check(&mut self, judged: Judged<'s>) {
+        self.push(judged.model.handle(), judged.id, judged);
     }
 }
 
@@ -825,7 +853,12 @@ impl<'s> ScopeChecks<'s> {
 /// path ([`reads_stored`]) stays for after the write, where a deleted record still answers
 /// `ZN-H403`, and so does every check of the run when the delete's own scope (`delete_scope`)
 /// reads one, since the delete would then match on old values: a record never leaves its scope
-/// unchecked. One statement per model and scope, only when such a record is deleted (rule 17).
+/// unchecked. The caller checks of every such record run before the delete in both cases: those
+/// whose scope stays for after the write ride the caller-check statement of the records checked
+/// now ([`Writer::check_scopes_and`]), so a scope refusal of those answers first, or, when every
+/// record waits, take one statement of their own ([`Writer::check_callers`]), sent only when a check
+/// runs on one; a waiting record's `ZN-H950` then answers before its own scope check after the
+/// write. One statement per model and scope, only when such a record is deleted (rule 17).
 async fn check_before_delete<'s>(
     w: &Writer<'s>,
     model: &Model,
@@ -843,20 +876,42 @@ async fn check_before_delete<'s>(
         &mut vec![(ROOT_ALIAS, &model.table)],
         stored,
     );
-    let mut due = Vec::new();
-    for (m, scope, id) in taken {
-        if deletes_on_stored || reads_stored(&scope.rows, &mut vec![(ROOT_ALIAS, &m.table)], stored)
+    let (mut due, mut later) = (Vec::new(), Vec::new());
+    for judged in taken {
+        if deletes_on_stored
+            || reads_stored(
+                &judged.scope.rows,
+                &mut vec![(ROOT_ALIAS, &judged.model.table)],
+                stored,
+            )
         {
-            checks.check(m, scope, id);
+            later.push(judged);
         } else {
-            due.push((m, scope, id));
+            due.push(judged);
         }
     }
-    if due.is_empty() {
-        return Ok(());
+    // The caller checks of a row whose scope waits run now all the same: gone after the delete, it
+    // would match no check (decisions 2.2 "Caller checks": they run before any delete of the call).
+    // With rows due they ride the scope check's caller-check statement, which reads the scopes
+    // first, so a scope refusal of a due row answers before `ZN-H950`; alone they take one statement.
+    {
+        let now: Vec<Written<'_>> = later
+            .iter()
+            .filter(|j| !j.fires.is_empty())
+            .map(Judged::written)
+            .collect();
+        let due: Vec<Written<'_>> = due.iter().map(Judged::written).collect();
+        if due.is_empty() {
+            w.check_callers(&now).await?;
+        } else {
+            w.check_scopes_and(&due, &now).await?;
+        }
     }
-    let due: Vec<(&Model, &Scope, i64)> = due.iter().map(|(m, s, id)| (*m, s, *id)).collect();
-    w.check_scopes(&due).await
+    for mut judged in later {
+        judged.fires.clear();
+        checks.check(judged);
+    }
+    Ok(())
 }
 
 /// Whether `cond` reads a stored computed column (`stored`, by table) on any path: its own columns

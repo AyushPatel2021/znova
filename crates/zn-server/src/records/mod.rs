@@ -61,6 +61,12 @@ pub(crate) mod audit;
 // Appended: the audit records of writes to user records (docs/decisions.md 7.7).
 mod user_audit;
 
+// Appended: caller checks on the write path (docs/decisions.md 2.2 "Caller checks"); `judge` is
+// the meaning vectors' seam, never a route.
+mod callers;
+#[doc(hidden)]
+pub use callers::judge;
+
 use axum::Router;
 use axum::routing::{any, get, post};
 use zn_engine::compile::{Access, Compiler, ROOT_ALIAS, Scope};

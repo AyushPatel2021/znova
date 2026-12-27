@@ -125,6 +125,9 @@ pub mod code {
     /// `409`: a write to, a new reference to or a delete of a record a delete job is deleting
     /// (`records/apply.rs`, docs/decisions.md 2.2 "Deletes too big for one request").
     pub const BEING_DELETED: &str = "ZN-H444";
+    /// `422`: a write whose row fails a caller check of its model, judged under the caller's
+    /// context (`records/callers.rs`, docs/decisions.md 2.2 "Caller checks").
+    pub const CALLER_CHECK: &str = "ZN-H950";
     /// `503` with `Retry-After`: an aggregate read (a group, an exact count) found no slot of the
     /// aggregate share within its wait (`ZN-S337`, docs/decisions.md 8 "Aggregate share").
     pub const AGGREGATE_BUSY: &str = "ZN-H731";
