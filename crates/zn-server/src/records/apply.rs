@@ -350,6 +350,7 @@ impl<'a> Writer<'a> {
             computed: Vec::new(),
             rows: values,
             returning: vec![ident("id")?],
+            money: Vec::new(),
         };
         let tx = self.tx;
         let held = self.meter.reserve(drafts.len());
@@ -447,6 +448,7 @@ impl<'a> Writer<'a> {
                     rows: vec![(id, values)],
                     filter: Cond::And(filter),
                     old: Vec::new(),
+                    money: Vec::new(),
                 },
                 &fills,
             )
@@ -1330,6 +1332,7 @@ impl Writer<'_> {
             rows: values,
             filter,
             old: Vec::new(),
+            money: Vec::new(),
         })
     }
 

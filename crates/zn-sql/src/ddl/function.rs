@@ -11,6 +11,10 @@
 //!
 //! Every function runs with `search_path = pg_catalog, pg_temp`, so an object a caller creates can never
 //! stand in for a built-in, and `EXECUTE` is revoked from `PUBLIC` and granted to the listed roles only.
+//! The one exception is [`Language::SqlInline`] (the money helpers, docs/decisions.md 7.20 part 5): a
+//! `SET` clause stops the planner from inlining a function, so an inline function has none; its
+//! standard body (`RETURN <expression>`) binds every name it uses when it is created, which no
+//! object created later, and no search path, can change.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -109,6 +113,10 @@ pub enum SqlType {
     /// `text[]`: the model tables `zn_cascade_tenants` lists live delete jobs of (docs/decisions.md
     /// 7.1 "Delete jobs listed across tenants"); an argument only, never a result column.
     TextArray,
+    /// `numeric`: a money value and the powers of ten of a currency cut (docs/decisions.md 7.20).
+    Numeric,
+    /// `bool`: whether a sum mixes currencies (`zn_money_mixed`).
+    Bool,
 }
 
 impl SqlType {
@@ -124,6 +132,8 @@ impl SqlType {
             Self::ByteaArray => "bytea[]",
             Self::Timestamptz => "timestamptz",
             Self::TextArray => "text[]",
+            Self::Numeric => "numeric",
+            Self::Bool => "bool",
         }
     }
 
@@ -158,6 +168,11 @@ pub enum Language {
     /// `LANGUAGE plpgsql`, the body dollar-quoted with [`QUOTE_TAG`]; parsed when called, with the fixed
     /// search path.
     Plpgsql,
+    /// `LANGUAGE sql` with a one-expression standard body (`RETURN <expression>`, the body holding the
+    /// expression only) and no `SET` clause, so the planner inlines it into the calling statement
+    /// (docs/decisions.md 7.20 part 5): only an `IMMUTABLE` `SECURITY INVOKER` function that returns
+    /// one value and that `PUBLIC` may not execute. Every name in it is bound when it is created.
+    SqlInline,
 }
 
 /// `STABLE` reads only; `VOLATILE` may write or raise; `IMMUTABLE` computes from its arguments
@@ -216,6 +231,11 @@ pub(crate) struct FunctionSpec {
     /// "Hash"): the audit role's writers call it, and the audit role may hold `EXECUTE` on no
     /// function it does not own but through `PUBLIC` on an invoker, which no start check judges.
     pub(crate) public: bool,
+    /// `PARALLEL SAFE`: a query calling it may run in parallel workers. Only for a function that
+    /// is not `VOLATILE` (`ZN-S391` otherwise); the money helpers are (docs/decisions.md 7.20 part
+    /// 5: a read inlining a non-stored money formula would otherwise never get a parallel plan).
+    /// Off for the others, so their catalog entries stay as they were created.
+    pub(crate) parallel_safe: bool,
 }
 
 /// A checked function, rendered by [`super::DdlOp::Function`] as `CREATE OR REPLACE FUNCTION` with the
@@ -321,7 +341,11 @@ impl Function {
                     "a standard body must end its last statement with ;",
                 ));
             }
+            Language::SqlInline => check_inline(&spec, body).map_err(&unrenderable)?,
             Language::Plpgsql | Language::SqlAtomic => {}
+        }
+        if spec.parallel_safe && spec.volatility == Volatility::Volatile {
+            return Err(unrenderable("a VOLATILE function is never PARALLEL SAFE"));
         }
         let mut names = HashSet::new();
         let columns: &[(Ident, SqlType)] = match &spec.returns {
@@ -463,6 +487,26 @@ fn check_public(spec: &FunctionSpec) -> Result<(), &'static str> {
     }
     if !matches!(spec.returns, Returns::Scalar(_)) {
         return Err("a function PUBLIC may execute returns one value");
+    }
+    Ok(())
+}
+
+/// What an inline function ([`Language::SqlInline`]) must be: why it cannot, when it is not.
+fn check_inline(spec: &FunctionSpec, body: &str) -> Result<(), &'static str> {
+    if body.contains(';') {
+        return Err("an inline body is one expression, without ;");
+    }
+    if spec.security != Security::Invoker {
+        return Err("an inline function runs as its caller (SECURITY INVOKER)");
+    }
+    if spec.volatility != Volatility::Immutable {
+        return Err("an inline function is IMMUTABLE");
+    }
+    if !matches!(spec.returns, Returns::Scalar(_)) {
+        return Err("an inline function returns one value");
+    }
+    if spec.public {
+        return Err("PUBLIC may not execute an inline function");
     }
     Ok(())
 }
@@ -619,6 +663,8 @@ impl SqlType {
             Self::ByteaArray => "bytea[]",
             Self::Timestamptz => "timestamp with time zone",
             Self::TextArray => "text[]",
+            Self::Numeric => "numeric",
+            Self::Bool => "boolean",
         }
     }
 }

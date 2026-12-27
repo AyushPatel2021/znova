@@ -14,8 +14,8 @@ use std::error::Error;
 use fixture::{adjust_setup, col, id, setup, table, vector_setup};
 use serde_json::Value as Json;
 use zn_sql::query::{
-    Adjust, Cond, Expr, Insert, Recompute, Related, Rounding, Rows, Select, Stored, Sum, TenantId,
-    Update, Value,
+    Adjust, Cond, Expr, Insert, Recompute, Related, Rounding, Rows, Scale, Select, Stored, Sum,
+    TenantId, Update, Value,
 };
 use zn_sql::render::MAX_ADJUST_OWNERS;
 use zn_sql::{Db, DbConfig, Tx};
@@ -70,6 +70,7 @@ async fn computed(
                 .map(|(x, y)| vec![value(x), value(y)])
                 .collect(),
             returning: vec![id("r"), id("r_text")],
+            money: Vec::new(),
         })
         .await?;
     Ok(rows
@@ -112,11 +113,20 @@ fn scale_of(v: &Json) -> u8 {
     u8::try_from(v.as_u64().unwrap()).unwrap()
 }
 
+/// A cut's scale: a number of digits, or `"currency"`.
+fn cut_scale(v: &Json) -> Scale {
+    if v == "currency" {
+        Scale::Currency
+    } else {
+        Scale::Digits(scale_of(v))
+    }
+}
+
 /// One op case on the operand row: `a`, `b` read as written (`numeric` without a type modifier).
 fn op_expr(case: &Json) -> Expr {
     let op = case["op"].as_str().unwrap();
     let mode = rounding(case.get("mode"));
-    match (op, case.get("scale").map(scale_of)) {
+    match (op, case.get("scale").map(cut_scale)) {
         ("add", None) => Expr::Add(boxed(a()), boxed(b())),
         ("sub", None) => Expr::Sub(boxed(a()), boxed(b())),
         ("mul", None) => Expr::Mul(boxed(a()), boxed(b())),
@@ -203,6 +213,7 @@ async fn every_op_vector_gives_the_same_digits() -> Result {
                     inverse: id("sum"),
                 },
                 of: Expr::col(col("f1", "v")),
+                mix: None,
             })),
         )],
         rows: Cond::In {
@@ -344,7 +355,7 @@ impl Translate {
         let mut it = args.into_iter();
         let first = boxed(it.next().unwrap());
         let mode = rounding(f.get("mode"));
-        match (op, f.get("scale").map(scale_of)) {
+        match (op, f.get("scale").map(cut_scale)) {
             ("add", None) => Expr::Add(first, boxed(it.next().unwrap())),
             ("sub", None) => Expr::Sub(first, boxed(it.next().unwrap())),
             ("mul", None) => Expr::Mul(first, boxed(it.next().unwrap())),
@@ -391,6 +402,7 @@ impl Translate {
                         inverse: id(inverse),
                     },
                     of: self.expr(of, target, &a),
+                    mix: None,
                 }))
             }
             (Kind::Links(link, target), [], Some(of)) => {
@@ -404,6 +416,7 @@ impl Translate {
                         from: table(table_of(target), &a),
                     },
                     of: self.expr(of, target, &a),
+                    mix: None,
                 }))
             }
             other => panic!("path {segments:?} on {model}: {other:?}"),
@@ -497,6 +510,7 @@ async fn insert_record(
                             computed: Vec::new(),
                             rows: vec![vec![Some(Value::Int(own_id)), Some(Value::Int(target_id))]],
                             returning: vec![],
+                            money: Vec::new(),
                         })
                         .await?;
                     }
@@ -610,7 +624,7 @@ fn line_formulas() -> Vec<(zn_sql::Ident, Expr)> {
             id("amount"),
             Expr::Round {
                 arg: boxed(Expr::Mul(boxed(line("qty")), boxed(line("price")))),
-                scale: 2,
+                scale: Scale::Digits(2),
                 mode: Rounding::HalfEven,
             },
         ),
@@ -618,7 +632,7 @@ fn line_formulas() -> Vec<(zn_sql::Ident, Expr)> {
             id("weight"),
             Expr::Round {
                 arg: boxed(Expr::Mul(boxed(weight), boxed(line("qty")))),
-                scale: 3,
+                scale: Scale::Digits(3),
                 mode: Rounding::HalfUp,
             },
         ),
@@ -651,6 +665,7 @@ async fn insert_ids(
             computed: Vec::new(),
             rows,
             returning: vec![id("id")],
+            money: Vec::new(),
         })
         .await?;
     Ok(rows.iter().map(|r| int(r.first())).collect())
@@ -691,6 +706,7 @@ fn order_recompute(tenant: TenantId, orders: &[i64]) -> Recompute {
             inverse: id("order"),
         },
         of: Expr::col(col("f1", "amount")),
+        mix: None,
     }));
     let tags = Expr::Sum(Box::new(Sum {
         rows: Rows::Links {
@@ -700,6 +716,7 @@ fn order_recompute(tenant: TenantId, orders: &[i64]) -> Recompute {
             from: table("formula_tag", "f3"),
         },
         of: Expr::col(col("f3", "weight")),
+        mix: None,
     }));
     Recompute {
         tenant,
@@ -749,6 +766,7 @@ async fn same_row_formulas_are_computed_in_the_writing_statement() -> Result {
                 vec![o.clone(), None, d("1.5"), d("0.05")],
             ],
             returning: vec![id("id"), id("amount"), id("weight")],
+            money: Vec::new(),
         })
         .await?;
     let lines: Vec<i64> = rows.iter().map(|r| int(r.first())).collect();
@@ -771,6 +789,7 @@ async fn same_row_formulas_are_computed_in_the_writing_statement() -> Result {
             computed: line_formulas(),
             rows: vec![vec![None, p(0), None, d("9.99")]],
             returning: vec![id("amount"), id("weight")],
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(single, [vec![None, None]]);
@@ -784,6 +803,7 @@ async fn same_row_formulas_are_computed_in_the_writing_statement() -> Result {
             rows: vec![(lines[0], vec![d("4")])],
             filter: Cond::True,
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(changed, 1);
@@ -823,6 +843,7 @@ async fn recompute_sums(tx: &Tx, order: i64) -> Result {
             .map(|t| vec![o.clone(), Some(Value::Int(*t))])
             .collect(),
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     let empty = insert_ids(tx, "formula_order", &["discount"], vec![vec![None]]).await?[0];
@@ -881,6 +902,7 @@ async fn formulas_never_read_another_tenants_rows() -> Result {
         computed: Vec::new(),
         rows: vec![vec![Some(Value::Int(order)), Some(Value::Int(tag))]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     two.commit().await?;
@@ -918,6 +940,7 @@ async fn isolated(db: &Db, order: i64, foreign: i64) -> Result {
             computed: line_formulas(),
             rows: vec![vec![None, Some(Value::Int(foreign)), d("1"), d("1")]],
             returning: vec![id("weight")],
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(rows, [vec![None]]);
@@ -946,12 +969,13 @@ async fn a_formula_too_large_for_its_column_is_refused_not_rounded() -> Result {
             id("small"),
             Expr::Round {
                 arg: boxed(Expr::Mul(boxed(line("qty")), boxed(line("price")))),
-                scale: 2,
+                scale: Scale::Digits(2),
                 mode: Rounding::HalfUp,
             },
         )],
         rows: vec![vec![d(qty), d("123.45")]],
         returning: vec![],
+        money: Vec::new(),
     };
     // `numeric(4,2)` holds at most 99.99: the database refuses, numeric field overflow.
     let e = tx.insert(&small("1")).await.unwrap_err();
@@ -983,6 +1007,7 @@ async fn a_same_row_formula_gives_the_digits_a_recompute_gives() -> Result {
         computed,
         rows: vec![vec![d("3")]],
         returning: vec![id("id"), id("twice")],
+        money: Vec::new(),
     };
     let inserted = tx.insert(&insert(twice(line("qty")))).await?;
     assert_eq!(inserted[0][1], d("6.000"));
@@ -1038,7 +1063,7 @@ async fn division_and_rounding_ties_by_hand() -> Result {
         let e = Expr::Div {
             num: boxed(a()),
             den: boxed(b()),
-            scale: 0,
+            scale: Scale::Digits(0),
             mode,
         };
         let want: Vec<_> = divisions
@@ -1048,7 +1073,7 @@ async fn division_and_rounding_ties_by_hand() -> Result {
         assert_eq!(computed(&tx, e, &pairs).await?, want, "div {mode:?}");
         let e = Expr::Round {
             arg: boxed(a()),
-            scale: 0,
+            scale: Scale::Digits(0),
             mode,
         };
         let want: Vec<_> = rounds
@@ -1075,6 +1100,7 @@ fn adjust_of(tenant: TenantId, owners: std::ops::RangeInclusive<i64>, delta: &st
         },
         deltas: vec![delta.to_owned(); owners.len()],
         owners,
+        currencies: None,
     }
 }
 

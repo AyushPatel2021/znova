@@ -114,6 +114,7 @@ pub fn functions(holder: Holder) -> Vec<String> {
                     super::GUARD_FUNCTION
                 )))
                 .chain(writers(Holder::App))
+                .chain(crate::money::signatures())
                 .collect();
             out.sort_unstable();
             out

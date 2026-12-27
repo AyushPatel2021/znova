@@ -453,14 +453,28 @@ impl<'a> Sizer<'a> {
                 fences: usize::from(!matches!(mode, SqlRounding::HalfUp | SqlRounding::Down)),
                 literals: 0,
             },
-            Expr::Add(..) | Expr::Mul(..) | Expr::Sub(..) | Expr::Sum(_) => ONE,
+            Expr::Add(..) | Expr::Mul(..) | Expr::Sub(..) => ONE,
+            // A sum with its currency check is one node more, as zn-sql charges it.
+            Expr::Sum(s) => Size {
+                nodes: 1 + usize::from(s.mix.is_some()),
+                fences: 0,
+                literals: 0,
+            },
             Expr::Related(r) => ONE.plus(self.column(&r.column, root)?),
+            // The hop to the currency's decimals: one node and its two fences, as zn-sql charges it.
+            Expr::Money(m) => Size {
+                nodes: 1,
+                fences: 2,
+                literals: 0,
+            }
+            .plus(self.column(&m.currency, root)?),
         };
         let parts: Vec<&Expr> = match e {
             Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => vec![a, b],
             Expr::Div { num, den, .. } => vec![num, den],
             Expr::Round { arg, .. } => vec![arg],
             Expr::Related(r) => vec![&r.value],
+            Expr::Money(m) => vec![&m.value],
             Expr::Sum(s) => vec![&s.of],
             Expr::Col { .. } | Expr::Lit(_) => vec![],
         };

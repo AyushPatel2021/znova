@@ -206,6 +206,7 @@ pub(crate) async fn record_network(
                         lock.map(ts),
                     ]],
                     returning: vec![],
+                    money: Vec::new(),
                 })
                 .await;
             match finish(tx, inserted).await {
@@ -236,6 +237,7 @@ pub(crate) async fn record_network(
                 )],
                 filter: Cond::And(filter),
                 old: Vec::new(),
+                money: Vec::new(),
             })
             .await;
         if finish(tx, changed).await? == 1 {

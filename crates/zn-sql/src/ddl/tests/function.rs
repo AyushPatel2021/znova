@@ -23,6 +23,7 @@ fn guard_spec() -> FunctionSpec {
         security: Security::Invoker,
         execute: vec![role("zn_app")],
         public: false,
+        parallel_safe: false,
     }
 }
 
@@ -49,6 +50,7 @@ fn depth_spec() -> FunctionSpec {
         },
         execute: vec![role("zn_app")],
         public: false,
+        parallel_safe: false,
     }
 }
 
@@ -358,6 +360,7 @@ fn trigger_spec() -> FunctionSpec {
         security: Security::Invoker,
         execute: vec![],
         public: false,
+        parallel_safe: false,
     }
 }
 
@@ -503,6 +506,7 @@ fn append_spec() -> FunctionSpec {
         },
         execute: vec![role("zn_app")],
         public: false,
+        parallel_safe: false,
     }
 }
 
@@ -583,6 +587,7 @@ fn a_table_writer_and_a_declare_body_are_its_entry_too() {
         },
         execute: vec![role("zn_operator")],
         public: false,
+        parallel_safe: false,
     };
     let f = Function::writer(spec).expect("the entry's shape");
     assert_eq!(
@@ -718,6 +723,7 @@ fn public_spec() -> FunctionSpec {
         security: Security::Invoker,
         execute: vec![],
         public: true,
+        parallel_safe: false,
     }
 }
 
@@ -769,6 +775,7 @@ fn a_public_function_is_an_immutable_standard_sql_invoker() {
     // Without PUBLIC, a function still needs a role to execute it.
     let unheld = refused(FunctionSpec {
         public: false,
+        parallel_safe: false,
         ..public_spec()
     });
     assert!(unheld.contains("no role may execute it"), "{unheld}");

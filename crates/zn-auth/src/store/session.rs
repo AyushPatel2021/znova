@@ -102,6 +102,7 @@ pub(crate) async fn start_session(
                     ),
                 ]),
                 old: Vec::new(),
+                money: Vec::new(),
             })
             .await;
         match changed {
@@ -157,6 +158,7 @@ pub(crate) async fn start_session(
                 Some(Value::Bool(new.breached)),
             ]],
             returning: vec![],
+            money: Vec::new(),
         })
         .await;
     finish(tx, inserted).await.map(drop)
@@ -198,6 +200,7 @@ pub(crate) async fn touch_session(
         rows: vec![(session.id, vec![Some(ts(now)), Some(ts(expires_at))])],
         filter: live(n, token_sha256, now),
         old: Vec::new(),
+        money: Vec::new(),
     }));
     let answers = db
         .write(tenant, Opening::default(), wave, End::Commit)

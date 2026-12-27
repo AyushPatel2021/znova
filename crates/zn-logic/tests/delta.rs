@@ -91,7 +91,7 @@ fn full(tenant: TenantId) -> Recompute {
                 },
             }),
         )),
-        scale: 2,
+        scale: zn_sql::query::Scale::Digits(2),
         mode: Rounding::HalfEven,
     };
     Recompute {
@@ -111,6 +111,7 @@ fn full(tenant: TenantId) -> Recompute {
                     inverse: id("owner"),
                 },
                 of: term,
+                mix: None,
             })),
         )],
         rows: Cond::True,
@@ -220,6 +221,7 @@ async fn a_delta_per_child_write_keeps_every_sum_equal_to_a_full_recompute() -> 
                 },
                 owners: deltas.iter().map(|(o, _)| *o).collect(),
                 deltas: deltas.iter().map(|(_, d)| d.to_string()).collect(),
+                currencies: None,
             })
             .await?;
         }
@@ -256,6 +258,7 @@ async fn write_one(
                     computed: Vec::new(),
                     rows: vec![values(&line)],
                     returning: vec![id("id")],
+                    money: Vec::new(),
                 })
                 .await?;
             let Some(Some(Value::Int(new_id))) = rows[0].first() else {
@@ -286,6 +289,7 @@ async fn write_one(
                     rows: vec![(line.id, values(&line))],
                     filter: Cond::True,
                     old: Vec::new(),
+                    money: Vec::new(),
                 })
                 .await?;
             assert_eq!(changed, 1);

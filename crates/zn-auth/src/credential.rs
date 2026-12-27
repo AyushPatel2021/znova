@@ -79,6 +79,7 @@ pub async fn rename(tx: &Tx, user: i64, raw: &str) -> Result<bool, AuthError> {
             rows: vec![(id, vec![Some(Value::Text(login)), Some(ts(now))])],
             filter: eq(&n.c, &n.user, Value::Int(user)),
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await
         .map_err(AuthError::from)

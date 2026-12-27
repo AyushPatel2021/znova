@@ -230,6 +230,7 @@ fn guarded_insert(rows: usize) -> crate::query::Insert {
             })
             .collect(),
         returning: vec![Ident::new("id").unwrap()],
+        money: Vec::new(),
     }
 }
 

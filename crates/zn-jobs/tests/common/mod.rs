@@ -193,6 +193,7 @@ pub async fn write_run(tx: &Tx, job: &Job) -> std::result::Result<(), Failure> {
         computed: Vec::new(),
         rows: vec![vec![Some(Value::Int(job.id))]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     Ok(())
@@ -255,6 +256,7 @@ pub async fn touch_first_run(
         rows: vec![(1, vec![Some(Value::Int(job))])],
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
     .await?;
     Ok(())

@@ -757,6 +757,7 @@ fn checked_write(
             Cond::And(checks)
         },
         old: Vec::new(),
+        money: Vec::new(),
     };
     Ok(zn_sql::render::update(&update)?)
 }

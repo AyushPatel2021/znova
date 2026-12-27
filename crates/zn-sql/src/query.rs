@@ -208,6 +208,10 @@ pub struct Insert {
     /// Every row has exactly `columns.len()` values; `None` is SQL NULL.
     pub rows: Vec<Vec<Option<Value>>>,
     pub returning: Vec<Ident>,
+    /// The money columns this insert writes, each checked against its currency's decimals in the
+    /// statement (`zn_money_fit`, docs/decisions.md 7.20 part 4). Every write path fills it, empty
+    /// for a model without money; a field, never an argument, so no path can leave it out.
+    pub money: Vec<Fit>,
 }
 
 /// Batched update: one statement sets per-row values, `UPDATE ... FROM (VALUES ...)` keyed by `id`.
@@ -229,6 +233,11 @@ pub struct Update {
     /// (`RETURNING old`, Postgres 18), in the same statement: what an import's ledger keeps for
     /// undo (docs/decisions.md 3.1). Empty: nothing is returned and the answer is a count.
     pub old: Vec<Ident>,
+    /// The money columns of the table that this update must keep fitting their currency's decimals
+    /// (docs/decisions.md 7.20 part 4): one written here is checked (`zn_money_fit`), and one not
+    /// written whose currency column is written is re-fitted to the new currency. Empty for a model
+    /// without money.
+    pub money: Vec<Fit>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -482,13 +491,13 @@ pub enum Expr {
     Div {
         num: Box<Expr>,
         den: Box<Expr>,
-        scale: u8,
+        scale: Scale,
         mode: Rounding,
     },
     /// `arg` with exactly `scale` decimals, cut by `mode` (zero-padded when it has fewer).
     Round {
         arg: Box<Expr>,
-        scale: u8,
+        scale: Scale,
         mode: Rounding,
     },
     /// A value of the record a `ref` column names, read as the framework (no read scope: computes
@@ -496,6 +505,10 @@ pub enum Expr {
     Related(Box<Related>),
     /// The sum of `of` over related rows, NULL terms skipped, 0 over none.
     Sum(Box<Sum>),
+    /// `value` with its currency's decimals at hand: every [`Scale::Currency`] cut inside it cuts to
+    /// the decimals of the currency `currency` names, read once per row (docs/decisions.md 7.20
+    /// part 5). The innermost one wins.
+    Money(Box<Money>),
 }
 
 /// `(SELECT <value> FROM <from> WHERE <from>.tenant_id = $1 AND <from>.tenant_id =
@@ -529,6 +542,9 @@ pub struct Sum {
     pub rows: Rows,
     /// On the related table's alias.
     pub of: Expr,
+    /// The run-time currency check of a sum of the rows' money (docs/decisions.md 7.20 part 5,
+    /// "Mixing, at run time"); `None` for a sum whose term reads no money.
+    pub mix: Option<Mix>,
 }
 
 /// Recomputes formula columns of the rows `rows` picks, writing only rows whose value changes:
@@ -809,6 +825,9 @@ pub struct Adjust {
     /// One canonical decimal per owner, in the same order (`ZN-S303` otherwise, `ZN-S313` for a
     /// malformed one).
     pub deltas: Vec<String>,
+    /// The currency check of a sum of children's money into a money column (docs/decisions.md
+    /// 7.20 part 5); `None` for a sum of a `decimal` term.
+    pub currencies: Option<AdjustMix>,
 }
 
 /// Adds rows to a `ref_many` link table, `(tenant_id, source, target)`: every `(source, target)` of
@@ -1097,4 +1116,66 @@ impl Whole for GroupedRead {
     fn whole(&self) -> bool {
         true
     }
+}
+
+// ── Money (docs/decisions.md 7.20) ──
+
+/// The scale of a cut ([`Expr::Round`], [`Expr::Div`]): a fixed number of decimals, or the
+/// decimals of the currency of the nearest enclosing [`Expr::Money`] (`ZN-S360` outside one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Scale {
+    Digits(u8),
+    Currency,
+}
+
+/// The model that holds currencies, as the framework reads it: its table and the column of its
+/// declared decimals (the currency capability, docs/decisions.md 7.20 part 2). Read as the
+/// framework, by `tenant_id = $1` and the currency's key; the renderer names it `"zn$c<k>"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrencyTable {
+    pub table: Ident,
+    pub decimals: Ident,
+}
+
+/// [`Expr::Money`]: `value`, whose currency cuts read the decimals of the currency `currency`
+/// names. `currency` is a `ref` column of a row in scope (the target row of a same-row formula
+/// reads its new value).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Money {
+    pub currency: Col,
+    pub table: CurrencyTable,
+    pub value: Expr,
+}
+
+/// The currency check of a [`Sum`]: `term` is the rows' currency column; `owner` the target's
+/// currency column on the outer row when the sum goes into money (every row in that currency), or
+/// `None` into a `decimal` (the rows in one currency). A null currency never mixes; every row
+/// counts, also one whose term is null.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mix {
+    pub term: Ident,
+    pub owner: Option<Col>,
+}
+
+/// The currency check of an [`Adjust`] into money: `owner` is the owner table's currency column,
+/// and `of` one entry per owner, in the order of [`Adjust::owners`]: the currency of the children
+/// whose change made its delta (a zero delta included), `None` when none of them has one. A caller
+/// that finds two currencies among one owner's children refuses itself (`ZN-H871`): one of them is
+/// another currency than the owner's, whatever it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdjustMix {
+    pub owner: Ident,
+    pub of: Vec<Option<i64>>,
+}
+
+/// A money column an [`Insert`] or [`Update`] keeps fitting its currency's decimals: `column` (in
+/// the statement's `columns` or `computed`, or for an update any column of the table), `currency`
+/// the `ref` column naming its currency, and `at` the index the error names (`ZN-S361`'s `at`,
+/// the write path's field pointer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fit {
+    pub column: Ident,
+    pub currency: Ident,
+    pub table: CurrencyTable,
+    pub at: u16,
 }

@@ -816,6 +816,7 @@ async fn a_commit_the_server_refuses_keeps_its_connection() -> Result {
         computed: Vec::new(),
         rows: vec![vec![text("refused@commit"), None]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     let e = tx.commit().await.err();
@@ -849,6 +850,7 @@ fn one_item(email: &str) -> Insert {
         computed: Vec::new(),
         rows: vec![vec![text(email), None]],
         returning: vec![],
+        money: Vec::new(),
     }
 }
 

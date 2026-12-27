@@ -161,6 +161,7 @@ async fn insert_docs(
             .map(|(c, d, n)| vec![Some(Value::Int(*c)), d.map(date), n.map(text)])
             .collect(),
         returning: vec![id("id")],
+        money: Vec::new(),
     };
     let fills = if fill {
         vec![InsertFill {
@@ -630,6 +631,7 @@ async fn a_when_draw_numbers_only_records_at_its_values_and_fills_their_date() -
         ],
         filter: Cond::True,
         old: vec![],
+        money: Vec::new(),
     };
     assert_eq!(tx.update_filling(&update, &[fill]).await?, 2);
     tx.draw(&one("seq_doc", &f, ids.clone(), vec![])).await?;
@@ -671,6 +673,7 @@ async fn parallel_writers_of_one_series_commit_a_contiguous_run() -> Result {
                 computed: vec![],
                 rows: vec![vec![None]],
                 returning: vec![id("id")],
+                money: Vec::new(),
             };
             // A third of them fail after their draw (rolled back) and then try once more.
             let attempts = if i % 3 == 0 { 2 } else { 1 };
@@ -763,6 +766,7 @@ async fn crossing_writers_of_two_series_or_two_tables_never_deadlock() -> Result
                     computed: vec![],
                     rows: vec![vec![None]],
                     returning: vec![id("id")],
+                    money: Vec::new(),
                 };
                 let notes: Vec<i64> = tx
                     .insert(&q)
@@ -837,6 +841,7 @@ async fn the_application_role_never_deletes_a_counter_and_cannot_pass_its_maximu
         computed: vec![],
         rows: vec![vec![None]],
         returning: vec![id("id")],
+        money: Vec::new(),
     };
     let ids: Vec<i64> = tx
         .insert(&q)

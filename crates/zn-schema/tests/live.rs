@@ -167,6 +167,7 @@ async fn old_release_still_works(t: &TestDb, owner: &Admin) -> Result {
             computed: Vec::new(),
             rows: vec![vec![Some(Value::Text("old".into()))]],
             returning: vec![ident("id")?],
+            money: Vec::new(),
         })
         .await?;
     let unit = match unit.as_slice() {
@@ -188,6 +189,7 @@ async fn old_release_still_works(t: &TestDb, owner: &Admin) -> Result {
                 Some(Value::Int(unit)),
             ]],
             returning: vec![ident("id")?],
+            money: Vec::new(),
         })
         .await?;
     tx.commit().await?;
@@ -384,6 +386,7 @@ async fn check_isolation(t: &TestDb, owner: &Admin) -> Result {
             computed: Vec::new(),
             rows: vec![row.into_iter().map(Some).collect()],
             returning: vec![ident("id")?],
+            money: Vec::new(),
         })
     };
     let returned_id = |rows: Vec<zn_sql::Row>| -> Result<i64> {
