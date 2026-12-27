@@ -652,13 +652,14 @@ impl<'a> Effects<'a> {
             .map_err(LogicFault::db(format!("writing {}", model.id)))?;
         // A row left out points at a record being deleted, or was deleted meanwhile by another
         // transaction (a silent skip, as without the check): one statement, on this path only, tells.
-        if let Some(target) = targets
+        if let Some(first) = targets.first()
             && usize::try_from(written).ok() != Some(changed.len())
             && frozen_now(self.tx, model, &changed, filter).await?
         {
             return Err(LogicFault::Deleting {
                 model: model.id.clone(),
-                target,
+                target: first.target.clone(),
+                checked: targets,
             });
         }
         Ok(changed)
@@ -967,8 +968,8 @@ impl Effects<'_> {
     }
 
     /// The filter of a recompute's write of `rows` (values in `columns` order) over `current`: that
-    /// no reference column it changes points at a record being deleted, with the target model of
-    /// the first such column, or `TRUE` and `None` when there is nothing to check (also while
+    /// no reference column it changes points at a record being deleted, with each such column's
+    /// new targets, or `TRUE` and none when there is nothing to check (also while
     /// [`Effects::frozen_refs`] is off).
     fn free_refs(
         &self,
@@ -976,9 +977,9 @@ impl Effects<'_> {
         columns: &[Ident],
         rows: &[(i64, Vec<Option<Value>>)],
         current: &HashMap<i64, Vec<Option<Value>>>,
-    ) -> Result<(Cond, Option<String>), LogicFault> {
+    ) -> Result<(Cond, Vec<Checked>), LogicFault> {
         if !self.frozen_refs {
-            return Ok((Cond::True, None));
+            return Ok((Cond::True, Vec::new()));
         }
         ref_checks(self.registry, model, columns, rows, current)
     }
@@ -1022,10 +1023,22 @@ pub async fn frozen_now(
     Ok(!found.is_empty())
 }
 
+/// A reference column's new targets that a write checks: the target model's id and table and the
+/// ids it newly points at (distinct, ascending). The install keeps them for a tenant it passed over,
+/// so its next visit waits until none of them is being deleted (docs/decisions.md 5 "The data
+/// half"). Ids, never a value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    pub target: String,
+    pub table: Ident,
+    pub ids: Vec<i64>,
+}
+
 /// [`Effects::free_refs`] once it is on: one probe per reference column of `model` among `columns`
-/// whose new targets are not empty, over the table of the column's target model. Public for the
-/// install's recompute pages, which write stored computes without an [`Effects`] and ride the same
-/// filter in their `UPDATE` (docs/decisions.md 2.2 "Deletes too big for one request").
+/// whose new targets are not empty, over the table of the column's target model, with each such
+/// column's targets in column order. Public for the install's recompute pages, which write stored
+/// computes without an [`Effects`] and ride the same filter in their `UPDATE` (docs/decisions.md
+/// 2.2 "Deletes too big for one request").
 ///
 /// # Errors
 /// [`LogicFault::Value`] for a table name the check cannot render.
@@ -1035,9 +1048,9 @@ pub fn ref_checks<S: std::hash::BuildHasher>(
     columns: &[Ident],
     rows: &[(i64, Vec<Option<Value>>)],
     current: &HashMap<i64, Vec<Option<Value>>, S>,
-) -> Result<(Cond, Option<String>), LogicFault> {
+) -> Result<(Cond, Vec<Checked>), LogicFault> {
     let mut checks = Vec::new();
-    let mut first = None;
+    let mut checked = Vec::new();
     for (i, column) in columns.iter().enumerate() {
         let Some(target) = model
             .fields()
@@ -1060,12 +1073,18 @@ pub fn ref_checks<S: std::hash::BuildHasher>(
                 message: e.to_string(),
             })?,
         );
-        first.get_or_insert_with(|| target.id.clone());
+        checked.push(Checked {
+            target: target.id.clone(),
+            table: target.table.clone(),
+            ids,
+        });
     }
-    Ok(match checks.len() {
-        0 => (Cond::True, None),
-        _ => (Cond::And(checks), first),
-    })
+    let filter = if checks.is_empty() {
+        Cond::True
+    } else {
+        Cond::And(checks)
+    };
+    Ok((filter, checked))
 }
 
 /// The distinct ids column `i` of `rows` newly points at: a value that differs from the row's
@@ -1522,12 +1541,17 @@ mod tests {
         let probe = |table: &Ident, id: i64| {
             zn_sql::cascade::free_targets(table, &[id]).unwrap_or_else(|e| panic!("{e}"))
         };
-        // Both references new: both probed, the first target named.
+        let named = |model: &Model, id: i64| Checked {
+            target: model.id.clone(),
+            table: model.table.clone(),
+            ids: vec![id],
+        };
+        // Both references new: both probed, each named with its targets.
         assert_eq!(
             checks(&HashMap::new()),
             (
                 Cond::And(vec![probe(&head.table, 10), probe(&line.table, 20)]),
-                Some("walk:head".to_owned())
+                vec![named(head, 10), named(line, 20)]
             )
         );
         // The head unchanged: only the line is probed, and named.
@@ -1536,12 +1560,12 @@ mod tests {
             checks(&kept),
             (
                 Cond::And(vec![probe(&line.table, 20)]),
-                Some("walk:line".to_owned())
+                vec![named(line, 20)]
             )
         );
         // Nothing changed: nothing to check. A text column is never a reference.
         let same = HashMap::from([(1, vec![None, int(10), int(20)])]);
-        assert_eq!(checks(&same), (Cond::True, None));
+        assert_eq!(checks(&same), (Cond::True, vec![]));
     }
 
     #[test]

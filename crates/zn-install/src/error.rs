@@ -195,9 +195,11 @@ pub enum InstallError {
     /// to [`crate::CascadeWait::MAX_MS`]; `given` is the value as written.
     CascadeWaitMs { given: String },
     /// `ZN-M091`: a run asked to contract (`zn migrate --contract`) while `tenants` of the run, by
-    /// id, have a delete job checking or deleting their records: the walk would pass them over, so
-    /// they would not finish the data steps of the release the contract closes (docs/decisions.md 5
-    /// "The install waits for delete jobs"). `release: None`: refused before the schema half, nothing
+    /// id, have a live delete job (any state: one checking or deleting relies on their data, and in
+    /// any state its records may meet a reference their logic sets): the walk may pass them over,
+    /// so they would not finish the data steps of the release the contract closes
+    /// (docs/decisions.md 5 "The install waits for delete jobs"). Without `--contract`, a new
+    /// target's run of the pending release's contract looks for jobs checking, deleting or blocked. `release: None`: refused before the schema half, nothing
     /// changed. `Some`: refused right before that release's contract, under the contract lock (the
     /// tenants with such a job read again), or past `ZN_INSTALL_CASCADE_WAIT_MS` while a job's move
     /// into `checking` holds the lock (no tenant named); its contract steps did not run.
@@ -216,9 +218,16 @@ pub enum InstallError {
     /// `model` its logic sets (a recompute's write, a shipped record's function default or stored
     /// compute) at a record of `target` a delete job is deleting (docs/decisions.md 2.2 "Deletes too
     /// big for one request"). The page or the module's load is rolled back and the walk passes the
-    /// tenant over, trying it again in the run's one wait; a tenant still waiting at its end is
-    /// named by [`InstallError::DeleteJobs`]. Model ids only, never a value.
-    Frozen { model: String, target: String },
+    /// tenant over, trying it again in the run's one wait once none of the `checked` targets is
+    /// being deleted any more (one probe per poll until then); a tenant still waiting at its end is
+    /// named by [`InstallError::DeleteJobs`]. `target` is the first checked reference column's (in
+    /// column order) of the write that met it: a write cannot tell which check left a row out.
+    /// Model ids in the text, never a value; the ids of `checked` are never shown.
+    Frozen {
+        model: String,
+        target: String,
+        checked: Vec<zn_logic::effects::Checked>,
+    },
 }
 
 /// Why a relax was refused (`ZN-M162`).
@@ -347,7 +356,15 @@ impl From<zn_logic::LogicFault> for InstallError {
             },
             // A shipped load of a tenant not held asks for the check (`Effects::frozen_refs`): the
             // walk passes the tenant over.
-            zn_logic::LogicFault::Deleting { model, target } => Self::Frozen { model, target },
+            zn_logic::LogicFault::Deleting {
+                model,
+                target,
+                checked,
+            } => Self::Frozen {
+                model,
+                target,
+                checked,
+            },
         }
     }
 }
@@ -442,7 +459,7 @@ impl fmt::Display for InstallError {
             | Self::ReleaseText { .. }
             | Self::ReleaseNotNow { .. } => self.fmt_hold(f),
             Self::DeleteJobs { .. } => self.fmt_delete_jobs(f),
-            Self::Frozen { model, target } => Self::fmt_frozen(f, model, target),
+            Self::Frozen { model, target, .. } => Self::fmt_frozen(f, model, target),
             Self::ContractJobs {
                 release,
                 tenants,
@@ -689,8 +706,10 @@ impl InstallError {
         if steps.is_empty() {
             write!(
                 f,
-                "tenant(s) {} have delete jobs checking or deleting their records, so their data \
-                 step cannot run now; nothing of theirs was changed (the other tenants moved)",
+                "tenant(s) {} wait for delete jobs: a job checks or deletes their records, or a \
+                 reference their logic sets would point at a record a job is deleting, so their \
+                 data step cannot finish now; nothing of theirs was changed but the steps \
+                 committed before (the other tenants moved)",
                 first(tenants)
             )?;
         } else {
@@ -750,8 +769,8 @@ impl InstallError {
                         .to_owned()
                 } else {
                     format!(
-                        "tenant(s) {named}{more} have delete jobs checking or deleting their \
-                         records (their data steps of that release would be passed over)"
+                        "tenant(s) {named}{more} have delete jobs on their records (their data \
+                         steps of that release would be passed over)"
                     )
                 };
                 return write!(
@@ -764,9 +783,8 @@ impl InstallError {
             }
             None => write!(
                 f,
-                "the contract cannot run while tenant(s) {named}{more} have delete jobs checking \
-                 or deleting their records (their data steps would be passed over); nothing was \
-                 changed"
+                "the contract cannot run while tenant(s) {named}{more} have live delete jobs on \
+                 their records (their data steps could be passed over); nothing was changed"
             )?,
             Some(release) if tenants.is_empty() => write!(
                 f,
@@ -777,8 +795,8 @@ impl InstallError {
             Some(release) => write!(
                 f,
                 "the contract of release {release} cannot run while tenant(s) {named}{more} have \
-                 delete jobs checking or deleting their records (their data steps would be \
-                 passed over); its contract steps did not run"
+                 delete jobs on their records (their data steps could be passed over); its \
+                 contract steps did not run"
             )?,
         }
         f.write_str(
@@ -1295,6 +1313,11 @@ mod tests {
                 waited_ms: 0,
             },
             InstallError::CascadeWaitMs { given: "x".into() },
+            InstallError::Frozen {
+                model: "m".into(),
+                target: "t".into(),
+                checked: vec![],
+            },
         ]
     }
 

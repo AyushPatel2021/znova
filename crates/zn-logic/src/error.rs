@@ -34,8 +34,14 @@ pub enum LogicFault {
     },
     /// A recompute of `model` would newly point a computed reference at a record of `target` that a
     /// delete job is deleting (docs/decisions.md 2.2 "Deletes too big for one request"; the server
-    /// answers `409 ZN-H444`). Nothing was written.
-    Deleting { model: String, target: String },
+    /// answers `409 ZN-H444`). Nothing was written. `target` is the first reference column's (in
+    /// column order) that the write newly set: the write cannot tell which check left a row out;
+    /// `checked` holds every checked column's new targets (ids only, never shown).
+    Deleting {
+        model: String,
+        target: String,
+        checked: Vec<crate::effects::Checked>,
+    },
 }
 
 impl LogicFault {
@@ -63,7 +69,7 @@ impl fmt::Display for LogicFault {
             Self::Budget { model, limit, read } => {
                 write!(f, "{model}: {}", over_input(*limit, *read))
             }
-            Self::Deleting { model, target } => write!(
+            Self::Deleting { model, target, .. } => write!(
                 f,
                 "{model}: a computed reference would point at a record of {target} that is being deleted"
             ),

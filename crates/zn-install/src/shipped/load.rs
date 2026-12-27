@@ -1262,6 +1262,11 @@ impl Load<'_> {
                 return Err(InstallError::Frozen {
                     model: model.id.clone(),
                     target: target.id.clone(),
+                    checked: vec![zn_logic::effects::Checked {
+                        target: target.id.clone(),
+                        table: target.table.clone(),
+                        ids,
+                    }],
                 });
             }
         }

@@ -50,6 +50,7 @@ use std::sync::Arc;
 
 use zn_engine::manifest::Manifest;
 use zn_engine::registry::Registry;
+use zn_logic::effects::Checked;
 use zn_logic::{Plan, Runtime};
 use zn_runtime::PoolConfig;
 use zn_schema::Risk;
@@ -497,7 +498,10 @@ impl Executor {
     /// deleting (a held one never), is passed over and the walk goes on; the tenants
     /// passed over are tried again after it, in one wait for the whole run
     /// (`ZN_INSTALL_CASCADE_WAIT_MS`, from the end of the first pass), and those still waiting at
-    /// its end are left unmoved, their targets not recorded, and named by `ZN-M096`.
+    /// its end are left unmoved, their targets not recorded, and named by `ZN-M096`. A tenant
+    /// passed over for its own references is visited again only once none of the records they met
+    /// is being deleted any more: until then each poll sends one probe for it
+    /// ([`cascade::still_frozen`]) and never takes its phase key.
     async fn walk(
         &self,
         m: &Migrator,
@@ -506,13 +510,15 @@ impl Executor {
         before: &mut HashMap<TenantId, Hold>,
         moved: &mut Moved,
     ) -> Result<(), InstallError> {
-        let mut waiting = Vec::new();
+        let mut waiting: Vec<(TenantId, Option<Vec<Checked>>)> = Vec::new();
         for &tenant in todo {
-            if !self
+            match self
                 .visit_tenant(m, context, tenant, &numbered, before, moved)
                 .await?
             {
-                waiting.push(tenant);
+                Visit::Moved => {}
+                Visit::NotReady => waiting.push((tenant, None)),
+                Visit::Frozen(checked) => waiting.push((tenant, Some(checked))),
             }
         }
         let Some(deadline) = tokio::time::Instant::now().checked_add(context.cascade_wait) else {
@@ -529,12 +535,20 @@ impl Executor {
             }
             tokio::time::sleep(poll.pause(deadline - now)).await;
             let mut still = Vec::new();
-            for tenant in waiting {
-                if !self
+            for (tenant, frozen) in waiting {
+                if let Some(checked) = &frozen
+                    && cascade::still_frozen(&self.db, tenant, checked).await?
+                {
+                    still.push((tenant, frozen));
+                    continue;
+                }
+                match self
                     .visit_tenant(m, context, tenant, &numbered, before, moved)
                     .await?
                 {
-                    still.push(tenant);
+                    Visit::Moved => {}
+                    Visit::NotReady => still.push((tenant, None)),
+                    Visit::Frozen(checked) => still.push((tenant, Some(checked))),
                 }
             }
             waiting = still;
@@ -544,7 +558,7 @@ impl Executor {
             return Ok(());
         }
         Err(InstallError::DeleteJobs {
-            tenants: waiting.iter().map(|t| t.0).collect(),
+            tenants: waiting.iter().map(|(t, _)| t.0).collect(),
             stuck: vec![],
             steps: vec![],
             in_part: false,
@@ -1188,10 +1202,11 @@ impl Numbers {
 
 impl Executor {
     /// One tenant of [`Executor::walk`] when it is ready ([`cascade::try_enter`]): its data half,
-    /// then its release or its hold, its phase key released after on every path. `false` when it is
-    /// not ready (nothing of it changed), or when a reference its logic sets would point at a record
-    /// a delete job is deleting ([`InstallError::Frozen`]: the page or load that met it rolled
-    /// back; steps committed before it stay and the next visit resumes after them).
+    /// then its release or its hold, its phase key released after on every path.
+    /// [`Visit::NotReady`] when it is not ready (nothing of it changed), [`Visit::Frozen`] when a
+    /// reference its logic sets would point at a record a delete job is deleting
+    /// ([`InstallError::Frozen`]: the page or load that met it rolled back; steps committed before
+    /// it stay and the next visit resumes after them).
     async fn visit_tenant(
         &self,
         m: &Migrator,
@@ -1200,19 +1215,23 @@ impl Executor {
         numbered: &NumberedWalk<'_>,
         before: &mut HashMap<TenantId, Hold>,
         moved: &mut Moved,
-    ) -> Result<bool, InstallError> {
+    ) -> Result<Visit, InstallError> {
         let held = before.contains_key(&tenant);
         if !cascade::try_enter(m, &self.db, tenant, held, &mut moved.cascade).await? {
-            return Ok(false);
+            return Ok(Visit::NotReady);
         }
         let stepped = self
             .tenant_step(context, tenant, numbered, before, moved)
             .await;
         match stepped {
-            Ok(()) => cascade::leave(m, tenant).await.map(|()| true),
+            Ok(()) => cascade::leave(m, tenant).await.map(|()| Visit::Moved),
             // Its logic would point a reference at a record a delete job is deleting: what met it
             // rolled back, the tenant waits for the job like one whose job relies on its data.
-            Err(InstallError::Frozen { model, target }) => {
+            Err(InstallError::Frozen {
+                model,
+                target,
+                checked,
+            }) => {
                 tracing::info!(
                     tenant = tenant.0,
                     model,
@@ -1220,7 +1239,9 @@ impl Executor {
                     "tenant passed over: a reference its logic sets points at a record a delete \
                      job is deleting"
                 );
-                cascade::leave(m, tenant).await.map(|()| false)
+                cascade::leave(m, tenant)
+                    .await
+                    .map(|()| Visit::Frozen(checked))
             }
             Err(e) => {
                 cascade::leave_quietly(m, tenant).await;
@@ -1229,10 +1250,12 @@ impl Executor {
         }
     }
 
-    /// With [`Options::contract`], `ZN-M091` when a tenant of the run (`stale`) has a delete job
-    /// checking or deleting its records ([`cascade::passed_over`], over the `installed` tables):
-    /// the walk would pass it over, so it would not finish the data steps of the release the
-    /// contract closes. Before the schema half, so nothing is changed; nothing read without it.
+    /// With [`Options::contract`], `ZN-M091` when a tenant of the run (`stale`) has a live delete
+    /// job, in any state ([`cascade::passed_over`], over the `installed` tables): the walk may pass
+    /// it over (a job checking or deleting relies on its data; in any live state its records may
+    /// meet a reference the tenant's logic sets, [`InstallError::Frozen`]), so it would not finish
+    /// the data steps of the release the contract closes. Before the schema half, so nothing is
+    /// changed; nothing read without it.
     ///
     /// # Errors
     /// `ZN-M091`; `ZN-M080`.
@@ -1257,6 +1280,17 @@ impl Executor {
             waited_ms: 0,
         })
     }
+}
+
+/// What one visit of a tenant in [`Executor::walk`] did.
+enum Visit {
+    /// Its data half ran, then its release or its hold.
+    Moved,
+    /// Not ready: a delete job checks or deletes its records; nothing of it changed.
+    NotReady,
+    /// Passed over for a reference its logic sets ([`InstallError::Frozen`]): the targets met,
+    /// probed before the next visit ([`cascade::still_frozen`]).
+    Frozen(Vec<Checked>),
 }
 
 #[cfg(test)]
