@@ -190,6 +190,9 @@ pub struct Gate {
     pub statement: zn_sql::partition::StatementLimit,
     /// How long the run waits for delete jobs (`ZN_INSTALL_CASCADE_WAIT_MS`, [`crate::CascadeWait`]).
     pub cascade_wait: Duration,
+    /// The key of the run's target (`crate::sync::key`), recorded on a release the run makes: a
+    /// tenant whose finished target holds it is not behind that release (#849).
+    pub sync_key: String,
 }
 
 /// The SHA-256 a human approves: of the expand script, a newline and the contract script.
@@ -415,7 +418,11 @@ pub(crate) async fn schema(
         // Marked in the same statement, so a run that stops right after resumes it as this
         // framework's own release.
         None => m
-            .insert_release_marked(ReleasePhase::Expanding, &sha, next.to_json()?, view.own_ms)
+            .insert_release_marked(
+                (ReleasePhase::Expanding, &sha, &gate.sync_key),
+                next.to_json()?,
+                view.own_ms,
+            )
             .await
             .map_err(InstallError::db("recording the schema release"))?,
     };

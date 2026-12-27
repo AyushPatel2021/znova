@@ -371,6 +371,7 @@ impl Executor {
             relax_sleep: options.relax_sleep.clone(),
             statement: options.partition_statement,
             cascade_wait: options.cascade_wait.get(),
+            sync_key: input.key.to_owned(),
         };
         let mut holds: Vec<Hold> = found.into_iter().map(|(h, _)| h).collect();
         let (schema, numbers) = self

@@ -152,8 +152,8 @@ fn mark_set() -> String {
 fn insert_marked() -> String {
     format!(
         "WITH \"r\" AS (INSERT INTO \"zn_schema_release\" \
-         (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\") \
-         VALUES ($1::text, $2::text, $3::jsonb, true) RETURNING \"id\"), \
+         (\"phase\", \"plan_sha256\", \"state\", \"numbered_indexes\", \"sync_sha256\") \
+         VALUES ($1::text, $2::text, $3::jsonb, true, $5::text) RETURNING \"id\"), \
          \"m\" AS (INSERT INTO \"zn_relaxed_mark\" (\"name\", \"release_id\", \"wait_ms\") \
          SELECT 'framework', \"id\", $4::int8 FROM \"r\"{}) SELECT \"id\" FROM \"r\"",
         mark_upsert()
@@ -371,14 +371,14 @@ impl Migrator {
     }
 
     /// [`Migrator::insert_release`] and [`Migrator::set_relaxed_mark`] of the new id with G
-    /// `wait_ms`, in one statement; returns the id.
+    /// `wait_ms`, in one statement, the release recording `sync_sha256`, the key of the target its
+    /// run moves tenants to (`RELEASE_SYNC_COLUMN`, #849); returns the id.
     ///
     /// # Errors
     /// `ZN-S321`; `ZN-S322` when no id comes back.
     pub async fn insert_release_marked(
         &self,
-        phase: ReleasePhase,
-        plan_sha256: &str,
+        (phase, plan_sha256, sync_sha256): (ReleasePhase, &str, &str),
         state: serde_json::Value,
         wait_ms: i64,
     ) -> Result<i64, DbError> {
@@ -387,6 +387,7 @@ impl Migrator {
             Value::Text(plan_sha256.to_owned()),
             Value::Json(state),
             Value::Int(wait_ms),
+            Value::Text(sync_sha256.to_owned()),
         ];
         let rows = run(&self.client, &stmt(&insert_marked(), params)).await?;
         match rows.first().and_then(|r| r.first()) {

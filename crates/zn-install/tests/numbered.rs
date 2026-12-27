@@ -35,20 +35,32 @@ fn shop_numbered(path: &common::ModulePath, version: Shop) -> Result<Vec<Module>
     path.load()
 }
 
-/// The tenant table with tenants 1 to `n` (the count of repeated numbers pages through it).
+/// The tenant table with tenants 1 to `n` (the count of repeated numbers pages through it). The
+/// runs move tenants 1 and 2 only; the others stand for tenants every run moved, so their finished
+/// targets never read as behind a release (#849).
 async fn tenants(t: &zn_testkit::TestDb, n: u32) -> Result {
+    // The table itself comes with the listings a fresh database applies (#849).
     let m = Migrator::connect(t.owner_url(), 2000).await?;
     m.lock().await?;
-    m.apply(&zn_sql::ddl::FrameworkMigration {
-        id: "test-0001-tenants",
-        ops: zn_sql::control::tenant_tables(None)?,
-    })
-    .await?;
+    if !m
+        .applied()
+        .await?
+        .iter()
+        .any(|id| id == common::TENANT_MIGRATION)
+    {
+        m.apply(&zn_sql::ddl::FrameworkMigration {
+            id: common::TENANT_MIGRATION,
+            ops: zn_sql::control::tenant_tables(None)?,
+        })
+        .await?;
+    }
     m.unlock().await?;
     Admin::connect(t.owner_url())
         .await?
         .script(&format!(
-            "INSERT INTO zn_tenant (name) SELECT 't' || i FROM generate_series(1, {n}) AS i"
+            "INSERT INTO zn_tenant (name) SELECT 't' || i FROM generate_series(1, {n}) AS i; \
+             INSERT INTO zn_tenant_sync (tenant_id, sync_sha256, synced_at) \
+             SELECT i, 'moved', 'infinity' FROM generate_series(3, {n}) AS i"
         ))
         .await?;
     Ok(())

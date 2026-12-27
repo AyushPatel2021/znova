@@ -105,6 +105,7 @@ async fn migrated() -> Result<(TestDb, Admin)> {
     // release (#849).
     let mut control = zn_sql::control::tenant_tables(None)?;
     control.extend(zn_sql::control::release_tables()?);
+    control.extend(zn_sql::control::migrator::release_sync_column()?);
     control.push(zn_sql::control::sync_table()?);
     m.apply(&FrameworkMigration {
         id: "server-0001-tenants",
@@ -1906,11 +1907,14 @@ fn tenants(n: u32) -> String {
     format!("INSERT INTO zn_tenant (name) SELECT 'tenant ' || g FROM generate_series(1, {n}) AS g;")
 }
 
-/// A release recorded `secs` from now (0: now); its id.
-async fn release(c: &Client, secs: i32) -> Result<i64> {
+/// A release recorded `secs` from now (0: now) for the target of `key` (`None`: recorded before the
+/// key was); its id.
+async fn release(c: &Client, secs: i32, key: Option<&str>) -> Result<i64> {
+    let key = key.map_or_else(|| "NULL".to_owned(), |k| format!("'{k}'"));
     let sql = format!(
-        "INSERT INTO zn_schema_release (phase, plan_sha256, state, created_at) \
-         VALUES ('expanded', 'p', '{{}}', now() + make_interval(secs => {secs})) RETURNING id"
+        "INSERT INTO zn_schema_release (phase, plan_sha256, state, created_at, sync_sha256) \
+         VALUES ('expanded', 'p', '{{}}', now() + make_interval(secs => {secs}), {key}) \
+         RETURNING id"
     );
     Ok(c.query_one(&sql, &[]).await?.get(0))
 }
@@ -1938,7 +1942,7 @@ async fn behind_definer_lists_the_unheld_tenants_without_a_finished_data_half_si
     let (t, owner) = migrated().await?;
     let c = raw(t.owner_url()).await?;
     owner.script(&tenants(4)).await?;
-    let r = release(&c, 0).await?;
+    let r = release(&c, 0, None).await?;
     // 1 finished after the release, 2 before it, 3 never; 4 is held (and never finished, as a held
     // tenant); 5 is created after the release and never moved; 6 finished after it.
     owner
@@ -1986,12 +1990,19 @@ async fn behind_definer_lists_the_unheld_tenants_without_a_finished_data_half_si
     assert_eq!((none.tenants, none.last, none.walked), (vec![], None, 0));
     assert_eq!(db.behind_pages(r, 2).await?, ids(&[2, 3, 5]));
     // A release recorded after every finished target, or one that is not there: every unheld one.
-    let later = release(&c, 3_600).await?;
+    let later = release(&c, 3_600, None).await?;
     assert_eq!(db.behind_pages(later, 100).await?, ids(&[1, 2, 3, 5, 6]));
     assert_eq!(
         db.behind_pages(later + 1_000, 100).await?,
         ids(&[1, 2, 3, 5, 6])
     );
+    // A release recorded later for the target tenants 1, 2 and 6 finished (key `k`): they ran every
+    // data step of its target before it was recorded, so none of them is behind it; tenant 3 (no
+    // row) and 5 (none either) are. Another key is judged by time alone.
+    let same = release(&c, 3_600, Some("k")).await?;
+    assert_eq!(db.behind_pages(same, 100).await?, ids(&[3, 5]));
+    let other = release(&c, 3_600, Some("other")).await?;
+    assert_eq!(db.behind_pages(other, 100).await?, ids(&[1, 2, 3, 5, 6]));
     for limit in [0, MAX_BEHIND_LIMIT + 1] {
         let (refused, sent) = measure(db.behind_tenants(r, None, limit)).await;
         assert_eq!(refused.map_err(|e| e.code()), Err("ZN-S390"));
@@ -2005,7 +2016,8 @@ async fn behind_definer_lists_the_unheld_tenants_without_a_finished_data_half_si
 }
 
 /// Tenant ids and counts only: no other column of the listing, the across role reads only the
-/// columns granted (never a tenant's name, a key, a plan or a hold's message), and another role
+/// columns granted (never a tenant's name or status, a plan, a release's state or a hold's
+/// message; the keys it reads are SHA-256 hashes), and another role
 /// may not call it. (That the application role reaches no control table is the server's start
 /// check, `ZN-H434`; this harness grants it the tables it makes.)
 #[tokio::test]
@@ -2013,7 +2025,7 @@ async fn behind_definer_gives_tenant_ids_only_to_the_app_role_only() -> Result {
     let (t, owner) = migrated().await?;
     let o = raw(t.owner_url()).await?;
     owner.script(&tenants(2)).await?;
-    let r = release(&o, 0).await?;
+    let r = release(&o, 0, None).await?;
     let c = raw(t.app_url()).await?;
     let code = |r: std::result::Result<Vec<tokio_postgres::Row>, tokio_postgres::Error>| {
         r.err().and_then(|e| e.code().map(|s| s.code().to_owned()))
@@ -2041,8 +2053,8 @@ async fn behind_definer_gives_tenant_ids_only_to_the_app_role_only() -> Result {
     for (column, table) in [
         ("name", "zn_tenant"),
         ("status", "zn_tenant"),
-        ("sync_sha256", "zn_tenant_sync"),
         ("plan_sha256", "zn_schema_release"),
+        ("phase", "zn_schema_release"),
         ("state", "zn_schema_release"),
         ("message", "zn_tenant_hold"),
     ] {
@@ -2079,7 +2091,7 @@ async fn behind_definer_gives_tenant_ids_only_to_the_app_role_only() -> Result {
 async fn behind_definer_walks_10000_tenants_a_statement() -> Result {
     let (t, owner) = migrated().await?;
     let c = raw(t.owner_url()).await?;
-    let r = release(&c, 0).await?;
+    let r = release(&c, 0, None).await?;
     let db = t.db();
     let mut made = 0;
     for (n, statements) in [(0, 1), (9_999, 1), (10_000, 2), (10_001, 2)] {
