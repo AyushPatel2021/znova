@@ -126,6 +126,8 @@ export const CODES = {
   callerField: "ZN-M202",
   /** A condition compares `$ctx companies` with an operator other than `in` or `not_in`, or holds it inside a list. */
   ctxCompanies: "ZN-M174",
+  /** A formula cuts to the currency, but its money field's currency reference does not reach the model that declares the currency capability among the module and its dependencies (decisions 7.20 part 5). */
+  currencyRef: "ZN-E473",
 } as const;
 
 export type Code = (typeof CODES)[keyof typeof CODES];

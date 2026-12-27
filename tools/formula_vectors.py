@@ -931,6 +931,8 @@ def money_case(f: dict, field: dict, rec: dict) -> dict:
     money_reads(f, MTOP, "", inputs)
     if "lines" in inputs:
         inputs["lines.currency"] = MLINE["currency"]
+    if any("related" in item for item in rec["children"].get("lines", [])):
+        inputs["lines.currency.decimals"] = MREF["currency.decimals"]
     if causes:
         expect: str | None = causes[0]
     else:
@@ -1048,6 +1050,14 @@ def currency_fixed(rng: Rng) -> list[dict]:
                 # Money written before a raise: fewer decimals than the currency's, kept as stored.
                 rec["row"]["amount"] = number(rng, 3, rng.below(d) if d > 0 else 0, negative=fill == 3)
             out.append(money_case(f, field, rec))
+    # A cut inside a sum whose term reads no money, over rows in another currency whose decimals differ from the
+    # owner's: nothing mixes, and every cut takes the owner's decimals, never a row's (each row lists its own).
+    weight_cut = {"op": "sum", "path": "lines", "of": {"op": "round", "args": [{"field": "weight"}], "scale": CURRENCY}}
+    for d in [2, 0, 3, 18]:
+        rec = money_record(rng, weight_cut, d, str(d), [OTHER, OTHER, OTHER], 0)
+        for item in rec["children"]["lines"]:
+            item["related"] = {"currency.decimals": "4"}
+        out.append(money_case(weight_cut, money, rec))
     return out
 
 
