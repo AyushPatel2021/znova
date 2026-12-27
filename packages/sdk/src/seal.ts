@@ -201,7 +201,7 @@ export const PROCESS_ALLOWED: Readonly<Record<string, string>> = {
   exitCode: "not configurable; `finish` passes its own code to the low-level exit",
   _exiting: "set by Node when it exits; `finish` leaves before",
   // What Node's own code calls on the process object while a module loads and runs.
-  nextTick: "Node's streams and promise code call it on the process object; a tick runs before the evaluation ends, as a microtask does",
+  nextTick: "Node's streams and warnings call it on the process object; a tick runs before the evaluation ends, as a microtask does",
   emitWarning: "Node's own warnings go through it; it writes to stderr, which the parent caps",
   _rawDebug: "Node's last-resort error output, on stderr, which the parent caps",
   _fatalException: "Node calls it for every uncaught exception (a throw in a tick, a microtask or a listener), which reaches the sandbox's own handler",
