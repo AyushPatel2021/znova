@@ -8055,7 +8055,8 @@ installation. The manifest is untrusted, so `zn check` runs again everything the
   "Views"); else `<tag>@<n>`, its rank among the file's elements of that tag with no id of the first two kinds.
   Computed in zn-engine only (`views/ids.rs`).
 - An element a patch adds gets its explicit `id` or its naming attribute, never a positional id; one with neither is
-  not addressable (`ZN-E534` names it). Reason: a positional id from a patch would collide with the base's numbering
+  not addressable (`ZN-E534` names it at the top of an op's content or a wrap's `with`; the descendants of any added
+  element come and go with it and are not named again, so a large block warns once). Reason: a positional id from a patch would collide with the base's numbering
   and depend on the order.
 - Ids are unique among the live elements of the merged tree: a duplicate in one file, or an element a patch adds whose
   id is live, is `ZN-E533`. An id in the gone map (part 6) may be reused by a swap's content.
@@ -8139,7 +8140,12 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
     records who did it; every element below it leaves the live map for the gone map. A swap's content may reuse those
     gone ids, not the swapped element's own.
   - **Slots**: a moved element leaves a slot at its old place, which renders nothing and records the mover. A `move`
-    whose `to` is a stand-in or a gone id is refused (`ZN-E536`).
+    whose `to` is a gone id, or that goes `start`, `end` or `index` into a stand-in, is refused (`ZN-E536`; in the
+    other order the remove meeting the moved element is `ZN-E537`). A `move` `above` or `below` a stand-in lands
+    beside it, as an add does (trace 2), in either order (amended at build, lead under autopilot, 2026-12-26, #710).
+    Reason: one rule for adds and moves, order independence proven by the property test, and refusing it would need
+    a conflict class that also refuses the add pair trace 2 accepts, for no safety gain: the moved element stays
+    visible beside an element that renders nothing.
   - **The perspective of M**: paths, `index` places and the anchor of an `above` or `below` are judged against the
     tree as built by the modules M builds on, stand-ins and slots counted. An element moved by a module M does not
     build on is, for M, at its slot (the moves of one element form a chain each building on the last, or the second
@@ -8154,7 +8160,7 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
     module order lands nearest it: the one thing the order between unseen modules decides.
 - **Refusals at an op** (`ZN-E536`, naming the patch, file and line that made it so): an id no element has; a gone id
   ("`quoted_on` went when `slim` removed `main`"); a stand-in targeted by `set`, `move`, `wrap`, `swap` or an add
-  inside it; a `move` to a stand-in or a gone id; a target added by a module M does not build on; a path that fails in
+  inside it; a `move` into a stand-in or to a gone id; a target added by a module M does not build on; a path that fails in
   M's perspective; an add inside, or a move into, a component that takes no children; an `index` past the count; a
   move into its own subtree. A `remove` whose target is a removed element's stand-in or a gone id is accepted and
   changes nothing (both modules want it gone); a `remove` of a swapped element's stand-in by a module that does not
@@ -8232,7 +8238,17 @@ kind version mismatch, 11.4). The SDK raises `ZN-E530`, `ZN-E533` and `ZN-E535`,
 lists `v-html` and `v-pre` among the refused directives so the policy reads whole, but a form `ZN-E519` refuses is
 refused with `ZN-E519` by the build and by `zn check`, never `ZN-E530`, and its row in `docs/error-codes.md` stays as
 it is. Pointers: `/views/<i>/template/<j>/children/<k>`
-and `/view_patches/<i>/ops/<j>`.
+and `/view_patches/<i>/ops/<j>`. *As built* (PR 2, 2026-12-26, #710, lead under autopilot): the sibling rules (a
+`v-else` chain, a `v-slot` template's place) are `ZN-E530` within one file and `ZN-E538` once merged, a merged break
+blamed at the op that caused it; a reference prop (`name`, `widget`, `action`, `roles`, `view`) is static, a bound one
+`ZN-E532`; a tag with no component or allowed element, a prop a component does not take, a required prop missing and
+a child it does not take are `ZN-E531`. Every value is bounded at `MAX_VIEW_ATTR_BYTES` before any grammar reads it:
+an attribute, a directive's expression and an interpolation (`ZN-E519` in a view, `ZN-E535` in a patch's content, at
+the attribute, the directive or the node), an op's `target`, `to` and each `unset` key (`ZN-E535` at the key, the op
+judged no further, so no `ZN-E536` follows) and a patch's view name (`ZN-E535` at `/view_patches/<i>/view`). A `set`
+counts its attributes, directives and `unset` keys against `MAX_VIEW_ATTRS`, the target apart, and `unset` is a set
+of keys (a repeated key is not refused). The shared vectors pin each pointer both sides give (part 3); a vector file
+may write a long case compactly with `fill`, which both runners expand first (its header).
 
 **9. Round trips, limits, security, measurement.**
 
@@ -8306,6 +8322,48 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    merged bounds; a `v-else` chain broken by an add and not by a stand-in; visibility by origin and by setter; one
    form per key; each policy line of part 5; the components golden test; `locate.rs`; traces 1 to 5 as tests;
    `contract.rs` and `zn-install --test examples` once PR 3 lands the examples.
+   *As built* (PR 2, 2026-12-26, #710; lead under autopilot). A naming value two elements of a file share gives every
+   holder `value@n`, the first included (`customer@1`, `customer@2`). The per-file bounds of a view point at
+   `/views/<i>/template` (nodes) and at the first node past the depth; a patch file's at `.../ops` with `ZN-E535`. Of
+   two elements with one id the later is named, at its `attributes/id` when the id is explicit, else the element. The
+   sibling rules of one file are `ZN-E530` at the directive (`v-else`, `v-slot`), the same rules broken only once
+   merged are `ZN-E538` at the op that caused them; the view's root counts as a component for a `v-slot` template
+   (its kind's slots) in both. A `<template>` takes only `key`, no global attribute: it renders no element, so the
+   attribute would be lost. A reference prop (`name`, `widget`, `action`, `roles`, `view`) is static, a bound one is
+   `ZN-E532`; `role-only`'s `roles` are space-separated ids, each visible to the module that wrote them. A wrong child
+   tag or a missing required prop is `ZN-E531`, content an op puts into a component that takes none is `ZN-E536`.
+   The registry stores the patches at load (`Registry::view_patches`, in install order then by id) and builds the one
+   builds-on relation the merge reads, each module's direct and indirect dependencies, once in install order and only
+   when a module patches a view. `Registry::merged(id)` merges exactly as `zn check` does (one function): under the
+   element policy, a patch file refused on its own left out, `None` for a view whose file is refused, so it never
+   returns a tree `zn check` did not judge. The merged sibling rules take one pass over each parent's children,
+   carrying whether a chain is open and the latest op before, never a search per `v-else`. Every view whose file is clean is merged,
+   patched or not, and one walk of the merged tree judges each reference against the module that wrote it (a key a
+   `set` wrote by the setter's module, any other by the node's origin), with a `children` or `ref_many` field's
+   target as the scope inside it. `zn check` points a template or patch pointer at `views/<name>.vue`, at the deepest
+   `line` the manifest records along the pointer, then at the attribute's own line when it follows within a few
+   lines (`zn-cli` `check/locate.rs`). The property test of part 6 (random pairs of modules over one tree, both
+   orders, 5,000 cases a run and 80,000 over four seeds while building) settled what part 6 left open, each pair also
+   a named test: every writer of a key is kept, so a module's own later write never hides an unseen writer's
+   value; the perspective sees through an unseen wrapper to its slot when that wrapper was moved; a move lands
+   inside itself when it would as the module sees the tree, or where it means the place in the tree as built (the
+   other order would make a cycle of the two moves); an `above` or `below` whose anchor, as the module sees it,
+   lies inside what another module removed or swapped since is `ZN-E536` (its mirror is `ZN-E537`); a remove of a
+   removed stand-in or of a gone id is refused (`ZN-E537`) when what it removes still holds an unseen module's
+   work, a swap or a key it set included, since the other order refuses that module's op on the stand-in; an
+   `above` or `below` next to an element that went inside an unseen wrapper lands beside that wrapper's stand-in;
+   and a `move` `above` or `below` a stand-in lands beside it as an add does, the same in either order, while
+   `start`, `end` or `index` into a stand-in and a move to a gone id stay `ZN-E536`. Rule 20, measured: the bench
+   `views_merge` (a registry load of 64 views of 500 nodes and 16 patching modules of 32 ops, every view patched by
+   two) costs 903,709,850 instructions and 1,346,355 heap blocks per load in CI (`bench-measure.yml`, 2 iterations,
+   declared by the crate since one load is heavy; the framework's components and the view policy, read once a
+   process, are read before the timed loads), about 28,000 instructions and 42 blocks per node; the zn check value
+   bounds raised it from 903,079,025 and 1,346,632, the one-pass sibling rules and the read-once parts outside the
+   loop took 277 blocks and about 0.2 million instructions back off (two CI runs of one commit differ by about 0.1
+   million instructions, never by a block), and writing a value's pointer only when it is refused (a clean op
+   allocates nothing in the value bounds, a `set`'s attributes and expressions included) took 640 blocks and about
+   0.4 million instructions more; the policy
+   writing pointers only for a problem and the depth check likewise took it down from 1,113,892,290 and 1,932,552.
 3. **TypeScript half**: `view-parse.ts` (full content, directive parts and expressions, the shorthand's expression,
    the compiler's white space), `view-tree.ts` (nodes, per-file bounds, policy, grammars, one form per key, static
    URLs, explicit ids), `view-patch.ts`, `view-files.ts` (`ZN-M053` lifted; patches counted apart from `MAX_VIEWS`),

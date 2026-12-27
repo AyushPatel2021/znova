@@ -29,7 +29,7 @@ use zn_sql::Ident;
 pub(crate) use build::build;
 pub use graph::install_set;
 pub use privacy::{Edge, Erasure, Fate};
-pub use views::{Offer, Offered, View};
+pub use views::{Offer, Offered, View, ViewPatch};
 
 use crate::check::Finding;
 use crate::filter::Filter;
@@ -411,6 +411,11 @@ pub struct Registry {
     view_types: crate::view_types::ViewTypes,
     /// What each model offers, by [`ModelRef`].
     offered: Vec<Offered>,
+    /// Every view patch, in install order of the declaring modules, then by id (4.4).
+    view_patches: Vec<ViewPatch>,
+    /// Each module's bases, every module it depends on directly or not (4.4 part 6): built once at
+    /// load, and only when a module patches a view, the merge being its one reader.
+    bases: HashMap<String, HashSet<String>>,
 }
 
 impl Registry {
