@@ -2009,6 +2009,17 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (not in a subfolder) has a byte-identical copy in `packages/sdk/schema/`, and that folder holds nothing else, so a
   schema changed without its copy fails before the push (a Rust contract change runs no `pnpm test` locally).
   `packages/sdk/test/schema-copies.test.ts` checks the same on the working tree. The fix it prints is the `cp`.
+- Status lines read as merged (`check_status_review`, RO6, #348: main went red after #788 merged with "In review as
+  PR #788" in `docs/status-detail.md`, and #794 then added "is in review" with no PR number, which
+  `check_status_rows` misses), reading the diff like `check_note_dates`: with `--staged` (the index) or `--base`
+  (`base...HEAD`), an added line of `docs/status.md` or `docs/status-detail.md` that says "in review" (word-bounded,
+  any case, any white space between the words; each run of consecutive added lines is joined with a space, so a
+  phrase wrapped from one line to the next counts, at the line it starts; `*` and `_` are dropped first, so
+  emphasis does not hide it; "reviewer" or "reviewed" pass, and so do "found", "fixed", "caught" and "raised in
+  review", which stay true after the merge) fails with its file and line: "status lines read as they will after the
+  merge: say 'in #N' or 'merged in #N'". A `+++ ` line is a file header only before the file's first hunk. A line
+  already on main is never refused, a full run (no flag) checks nothing, and a `--base` that cannot be diffed fails;
+  `--staged` on a merge with conflicts reads the index as git shows it, as `check_note_dates` does.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
