@@ -281,12 +281,13 @@ detail" (read the matching bullet before changing a gate or when one fails).
   self-test of every staged repository tool (`--staged` never runs a self-test), CI's `pnpm typecheck` on the
   `.nvmrc` Node (another Node is refused) when a `.ts`, `.vue` or `tsconfig*.json` under `packages/`, `modules/` or
   `spec/` (or a root `tsconfig*.json`), or a type check input (the root or a package's `package.json`,
-  `pnpm-lock.yaml`, `.nvmrc`, a built module's `dist/manifest.json`) is staged or deleted, `pnpm lint` when a
-  TypeScript file is staged, and, when a file under
+  `pnpm-lock.yaml`, `.nvmrc`, a built module's `dist/manifest.json`) is staged or deleted, `pnpm lint` on those
+  same triggers and when any `.ts` or `.vue` file or `.oxlintrc.json` is staged, and, when a file under
   `packages/sdk/src/`, `modules/`, `spec/examples/` or `spec/upgrade/` is staged, a rebuild of every set of dists with
   `zn-build --frozen` that fails when a dist file changed, went missing or is new but not staged, or when the upgrade
   fixture's versions cannot be listed or there are none (`pnpm build:upgrade` too). The self-tests run
-  without git's repository variables (`GIT_REPO_VARS`).
+  without git's repository variables (`GIT_REPO_VARS`). Every trigger matches through one helper (`matched`): a
+  grep that cannot run fails the commit, never reads as nothing staged.
 
 Pending gates (bugs to fix first): the remaining gates for rules 18-20 are listed per finding by the
 audit (kept in the private research notes; status.md background item 6) and land in the PRs that fix them; rule 20's open-loop

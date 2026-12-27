@@ -46,6 +46,7 @@ pub const NODE_VARS: &[&str] = &[
     "ZN_BUILD_VIEW_HEAP_MB",
     "ZN_BUILD_DATA_ROWS",
     "ZN_BUILD_DATA_BYTES",
+    "ZN_BUILD_CHECK_ADDRESS_MB",
 ];
 
 /// Where the SDK is looked for: the folder of the running `zn`, then, in a debug build only, the

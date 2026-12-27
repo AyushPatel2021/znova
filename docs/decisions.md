@@ -6217,18 +6217,30 @@ measured unless marked as a guess.
       the last stage; each setting at its bounds and one past them.
       The parser starts under `prlimit` like the sandbox children (`prlimit.ts` `prlimitArgs`): a core limit of
       0, soft and hard, and an address space of `PARSER_ADDRESS_SPACE_BYTES` (2 GiB, the sandbox's) plus
-      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of its request (`parserAddressSpace`); a parser that runs out
+      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of the source it reads (`parserAddressSpace`); a parser that runs out
       of memory under it fails as `ZN-M036` naming its address space, and is not tried again. Measured with the
       pinned Node and TypeScript: on `modules/base` (340 KB) the parser peaks at 111 MB resident and its
       compiler at 21 MB, but the compiler reserves about 1.2 GiB of address space from the start, so the pair
       stops at 1 GiB and passes at 1.25 GiB; 2 GiB leaves 60 % over that. A batch at the 32 MB bound (54 files)
       peaks at 1.5 GB resident in the parser and 1.9 to 2.5 GB in the compiler (3.2 to 3.7 GiB of address
       space); V8 sizes its heap from the address space (about a quarter, by these runs), so a fixed limit stops it (at 4 and at 6 GiB)
-      and 8 GiB passes; at 256 per byte it gets 10.5 GiB. So the limit grows with the batch, as the batch's time
-      and output bounds do, and never refuses a batch those bounds let through; it is a constant, not a setting,
-      like the sandbox's own address space. Tests: the parser reads its own limits (the core limit 0 and the
-      address space for two requests a megabyte apart, counted in bytes), and every spawn of `shadow.ts` is
-      `prlimit` with `prlimitArgs` (mutation-checked).
+      and 8 GiB passes; at 256 per byte it gets 10 GiB. So the limit grows with the batch, as the batch's time
+      and output bounds do. It counts the UTF-8 bytes of the files' text, not the bytes of the JSON request,
+      whose escapes count some characters up to six times. Its growth has a top, the operator setting
+      `ZN_BUILD_CHECK_ADDRESS_MB` (rule 18: a limit is a setting): a folder over the batch bound goes alone, so
+      with a raised `ZN_BUILD_COPY_BYTES` the space would otherwise grow without end. Batches are cut to fit under
+      the ceiling as well as under `ZN_BUILD_CHECK_BATCH_BYTES` (each holds at most the source the ceiling admits,
+      `ceilingBytes`), so it never refuses a batch those bounds let through and could split: only a module folder
+      that needs more on its own is refused, as `ZN-M036` before its parser starts, the fix naming the setting
+      (splitting its files changes nothing, the count is the folder's total). Its default, 10240 MiB, is what a
+      batch of 32 MB of source needs (the default copy limit of one folder and the default batch bound), so the
+      defaults never refuse what they let through; 2048 (no source at all) to 264192 (a folder at the copy
+      limit's most, 1 GiB). Tests: the parser reads its own limits (the core limit 0 and the address space for
+      requests a megabyte of two-byte characters apart, and for source the JSON escapes six times, counted in
+      source bytes); a folder at the ceiling runs under exactly it and one byte over is refused without a parser,
+      also when it is over the batch bound too; two folders that fit only apart go to two parsers, each at or
+      under the ceiling; the defaults agree; and every spawn of `shadow.ts` is `prlimit` with `prlimitArgs`
+      (mutation-checked).
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through
@@ -7141,8 +7153,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
   right, puts it back); a quick add in a column is one create with the group's value. A manual order inside a column
   is docs/design.md's "Bulk actions and moves" item, not decided here.
 - **As built** (VK3 PR 1, #602; lead, 2026-12-27). One statement as decided: the group page's aggregate (the count
-  first, then the measures as asked; `values` holds them exactly, no default count), a `LEFT JOIN` per `ref` key under
-  its target's read scope (the key stays a raw id, its display name goes in `refs`), and a lateral per group whose
+  first, then the measures as asked; `values` holds them exactly, no default count), a `LEFT JOIN LATERAL` per `ref`
+  key under its target's read scope (the key stays a raw id, its display name goes in `refs`), and a lateral per group whose
   array is a `UNION ALL` of gated branches, one per key shape: `=` for a key that never holds null, `IS NOT NULL AND
   =` and `IS NULL` (gated by the group's own key, one-time filters) for a nullable one, up to `GATED_NULL_TERMS` = 2
   nullable keys (4 branches); past that one null-safe branch reads the group without an index range, under the lane
@@ -7167,6 +7179,18 @@ lists what the backend has and what is missing, each piece to get its own issue.
     whole groups, a first group alone over `ZN_ANSWER_BYTES` keeping the records that fit with its `next` set.
   - Budgets (`crates/zn-server/tests/roundtrips.rs`): one statement for a page of groups with records, a full page
     of them and a group's next on `search`.
+  - *A `ref` key is read per group, behind the tenant gate* (2026-12-27, #848): `LEFT JOIN LATERAL (SELECT id AS
+    "id", display AS "d" FROM <target> WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND id = <key> AND <scope> LIMIT 1
+    OFFSET 0) ON true` (its outputs named so a display column itself named `id` is never ambiguous).
+    The plain `LEFT JOIN` beside the tenant lateral could be planned as a merge or hash join that reads the target
+    first, so its row level policy (an init plan reading the tenant setting) ran before `set_config` and every key
+    lost its id and display (closed, nothing seen). A lateral alone is not enough: Postgres pulls a simple one up
+    into a plain join (measured: the same merge join, the gate only a join filter), so the fence keeps it a
+    subquery (either `LIMIT 1` or `OFFSET 0` alone blocks the pull-up; `OFFSET 0` is the repository's idiom, and
+    the id is the key, so neither cuts anything), read by a nested loop per group of the page (at most the
+    group limit, one primary key probe each), its gate set before the policy. `crates/zn-sql/tests/grouped.rs`
+    proves it by the plan shape (a nested loop, the gate holding `set_config` above the target) with each join
+    method turned off in turn, the values alone proving nothing; the round-trip budgets are unchanged (one statement).
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.

@@ -7,6 +7,7 @@ import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { DefinitionError } from "../src/errors.ts";
 import { prlimitArgs, prlimitPath } from "../src/prlimit.ts";
 import { addressSpace, authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, probeSandbox, reportsOf, requireNode, sandboxFlags } from "../src/sandbox.ts";
 import { type CheckedFiles, checkModuleFiles } from "../src/shadow.ts";
@@ -593,6 +594,26 @@ test("a sandbox child runs with a core limit of 0, and every spawn of sandbox.ts
   assert.equal((source.match(/--as=|--core=/g) ?? []).length, 0, "a limit outside prlimitArgs");
   const limits = readFileSync(fileURLToPath(new URL("../src/prlimit.ts", import.meta.url)), "utf8");
   assert.equal((limits.match(/--as=/g) ?? []).length, 1, "prlimitArgs sets the address space once");
+});
+
+test("without prlimit the build refuses to start a child (ZN-M036, with its hint); the first path that exists is taken", async () => {
+  await withScratch(async (dir) => {
+    const missing = [join(dir, "usr-bin-prlimit"), join(dir, "bin-prlimit")];
+    assert.throws(
+      () => prlimitPath(missing),
+      (error: unknown) =>
+        error instanceof DefinitionError &&
+        error.code === "ZN-M036" &&
+        error.reason === `prlimit was not found (looked in ${missing.join(", ")}); the build needs it to cap the memory of its child processes` &&
+        error.fix === "install util-linux (Linux); other systems are not supported by zn-build yet",
+    );
+    writeFileSync(missing[1] ?? "", "");
+    assert.equal(prlimitPath(missing), missing[1]);
+    writeFileSync(missing[0] ?? "", "");
+    assert.equal(prlimitPath(missing), missing[0]);
+    // The build's own paths: this machine has prlimit in one of them.
+    assert.match(prlimitPath(), /^\/(usr\/)?bin\/prlimit$/);
+  });
 });
 
 /**
