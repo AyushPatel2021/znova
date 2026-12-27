@@ -29,11 +29,11 @@ use zn_engine::registry::{Model, ModelRef, Registry};
 use zn_schema::{Phase, Plan};
 use zn_sql::Db;
 use zn_sql::across::{MAX_CASCADE_LIMIT, MAX_HELD_LIMIT};
-use zn_sql::cascade::{BEFORE_NO_RETURN, JOB_TABLE, PHASE};
+use zn_sql::cascade::{BEFORE_NO_RETURN, JOB_TABLE, LIVE, PHASE, WORK_TABLE};
 use zn_sql::control::Migrator;
 use zn_sql::control::migrator::Poll;
 use zn_sql::ddl::{DdlOp, ForeignKey, OnDelete};
-use zn_sql::query::{Col, Cond, Dir, OrderBy, Select, TableRef, TenantId, Value};
+use zn_sql::query::{CmpOp, Col, Cond, Dir, OrderBy, Select, TableRef, TenantId, Value};
 
 use crate::error::InstallError;
 use crate::pages::{number, quoted};
@@ -670,11 +670,13 @@ impl CascadeWaits {
 
 // ── a contract refused for the tenants a walk would pass over | review of #768 ──
 
-/// The tenants of `run` with a job checking or deleting their records, of any of `tables` (the
-/// installed ones): the tenants the walk would pass over, which refuse a contract asked for
-/// (`ZN-M091`). One listing per [`MAX_CASCADE_LIMIT`] tenants with a live job of each slice of
-/// 1,000 tables (none without installed tables), then one read per tenant of `run` listed (a job
-/// `walking` or `fencing` relies on nothing yet, so the listing alone would refuse too much).
+/// The tenants of `run` with a live delete job (any state but done or refused) of any of `tables`
+/// (the installed ones): the tenants the walk may pass over, which refuse a contract asked for
+/// (`ZN-M091`). A job checking or deleting relies on the tenant's data, and a job in any live state
+/// holds records a reference the tenant's logic sets may meet (docs/decisions.md 2.2 "The install's
+/// own references"), so the listing alone answers: one listing per [`MAX_CASCADE_LIMIT`] tenants
+/// with a live job of each slice of 1,000 tables (none without installed tables), no read per
+/// tenant.
 ///
 /// # Errors
 /// `ZN-M080`.
@@ -683,22 +685,26 @@ pub(crate) async fn passed_over(
     tables: &[String],
     run: &[TenantId],
 ) -> Result<Vec<TenantId>, InstallError> {
-    jobs_found(db, tables, run).await.map(|found| found.tenants)
+    jobs_found(db, tables, run, Found::LIVE)
+        .await
+        .map(|found| found.tenants)
 }
 
 // ── the contract lock: no job enters checking while a contract runs | review of #768 ──
 
 /// What every contract checks again under the contract lock (asked for, or the pending release's
 /// that a new target runs first): the run's tenants (`run`) with a job checking or deleting their
-/// records, over `tables` ([`passed_over`]), how long it waits for the lock
-/// (`ZN_INSTALL_CASCADE_WAIT_MS`), and whether it is the pending release's contract a new target
-/// runs first (`new_target`, which the refusal says).
+/// records, over `tables`, or with a live job in any state when the contract was asked for
+/// (`asked`, [`passed_over`]), how long it waits for the lock (`ZN_INSTALL_CASCADE_WAIT_MS`), and
+/// whether it is the pending release's contract a new target runs first (`new_target`, which the
+/// refusal says).
 pub(crate) struct ContractCheck<'a> {
     pub(crate) db: &'a Db,
     pub(crate) tables: Vec<String>,
     pub(crate) run: &'a [TenantId],
     pub(crate) wait: Duration,
     pub(crate) new_target: bool,
+    pub(crate) asked: bool,
 }
 
 /// Right before the contract of `release`: [`zn_sql::cascade::CONTRACT_LOCK`] taken exclusive on
@@ -707,8 +713,9 @@ pub(crate) struct ContractCheck<'a> {
 /// For the pending release's contract a new target runs first ([`ContractCheck::new_target`]),
 /// tenants found are waited for (#793): the lock freed, then taken, listed and freed again, polled
 /// like the drain, until none is found or the same wait runs out, so one tenant's delete job that
-/// ends within it no longer refuses the deploy. It waits only while a job found is checking or
-/// deleting: when every one is `blocked` (waiting for an outside referrer to go) it refuses at once.
+/// ends within it no longer refuses the deploy. It waits only while a job found is not `blocked`:
+/// when every one is (waiting for an outside referrer to go) it refuses at once. A contract asked
+/// for looks for jobs in every live state ([`ContractCheck::asked`], [`passed_over`]).
 /// A contract asked for refuses at once (running without `--contract` is its way out). One wait point: the time spent, from the first try, goes
 /// on `waits` (the run's schema half's) on every path, and a refusal reports them all (#793).
 /// `Ok`: held, the contract may run. A refusal leaves the lock free.
@@ -750,7 +757,13 @@ async fn hold_contract(
             return Err(refused(&found));
         }
         let moving;
-        (found, moving) = match jobs_found(check.db, &check.tables, check.run).await {
+        let states = match (check.asked, check.new_target) {
+            (false, _) => Found::PHASE,
+            // Refused at once whatever the states: the listing alone answers.
+            (true, false) => Found::LIVE,
+            (true, true) => Found::LIVE_MOVING,
+        };
+        (found, moving) = match jobs_found(check.db, &check.tables, check.run, states).await {
             Ok(Found { tenants, moving }) => (tenants, moving),
             Err(e) => {
                 unlock_contract_quietly(m).await;
@@ -825,19 +838,52 @@ pub(crate) async fn unlock_contract_quietly(m: &Migrator) {
 
 // ── a contract waits only while a job it finds can end | review of #796 ──
 
-/// What [`jobs_found`] found: the tenants [`passed_over`] names, and whether any of them has a job
-/// checking or deleting (one that ends without anyone's help), not only `blocked` ones.
+/// What [`jobs_found`] found: the tenants with a job in the states asked, and whether any of them
+/// has one that is not `blocked` (one that ends without anyone's help).
 struct Found {
     tenants: Vec<TenantId>,
     moving: bool,
 }
 
-/// [`passed_over`]'s listing and reads, each tenant's read telling a job checking or deleting from
-/// one blocked ([`phase_state`]); the same statements, one read per tenant listed.
+/// Which jobs [`jobs_found`] looks for: in which states, and whether it tells a moving one from a
+/// blocked one (a read per tenant listed) when the states alone are the listing's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct States {
+    states: &'static [&'static str],
+    moving: bool,
+}
+
+impl Found {
+    /// Jobs checking, deleting or blocked: they rely on the tenant's data.
+    const PHASE: States = States {
+        states: &PHASE,
+        moving: true,
+    };
+    /// Live jobs in any state, the listing alone (a contract asked for refuses them all at once).
+    const LIVE: States = States {
+        states: &LIVE,
+        moving: false,
+    };
+    /// Live jobs in any state, each tenant read for whether one moves (a new target's contract
+    /// that was also asked for waits for those).
+    const LIVE_MOVING: States = States {
+        states: &LIVE,
+        moving: true,
+    };
+}
+
+/// The listing of tenants with a live job, then, unless the listing alone answers (`states` the
+/// listing's own without telling moving jobs), one read per tenant of `run` listed, telling a job
+/// in `states` that moves from one blocked ([`phase_state`]).
 ///
 /// # Errors
 /// `ZN-M080`.
-async fn jobs_found(db: &Db, tables: &[String], run: &[TenantId]) -> Result<Found, InstallError> {
+async fn jobs_found(
+    db: &Db,
+    tables: &[String],
+    run: &[TenantId],
+    states: States,
+) -> Result<Found, InstallError> {
     let among: HashSet<TenantId> = run.iter().copied().collect();
     let listed = db
         .cascade_pages(tables, MAX_CASCADE_LIMIT, |t| among.contains(&t))
@@ -849,8 +895,12 @@ async fn jobs_found(db: &Db, tables: &[String], run: &[TenantId]) -> Result<Foun
         tenants: Vec::new(),
         moving: false,
     };
+    if !states.moving && states.states == LIVE.as_slice() {
+        found.tenants = listed;
+        return Ok(found);
+    }
     for tenant in listed {
-        if let Some(moving) = phase_state(db, tenant).await? {
+        if let Some(moving) = phase_state(db, tenant, states.states).await? {
             found.tenants.push(tenant);
             found.moving |= moving;
         }
@@ -858,11 +908,15 @@ async fn jobs_found(db: &Db, tables: &[String], run: &[TenantId]) -> Result<Foun
     Ok(found)
 }
 
-/// Whether `tenant` has a job in [`PHASE`], and if so whether one of them is checking or deleting
-/// (`Some(true)`) or every one is blocked (`Some(false)`): one statement that sets the tenant
-/// itself, its jobs' states in descending order, so `deleting` and `checking` come before
+/// Whether `tenant` has a job in `states` (of [`LIVE`]), and if so whether one of them is not
+/// blocked (`Some(true)`) or every one is blocked (`Some(false)`): one statement that sets the
+/// tenant itself, its jobs' states in descending order, so every other live state comes before
 /// [`BLOCKED`] (lowercase ASCII words, so in every collation), one row at most.
-async fn phase_state(db: &Db, tenant: TenantId) -> Result<Option<bool>, InstallError> {
+async fn phase_state(
+    db: &Db,
+    tenant: TenantId,
+    states: &[&str],
+) -> Result<Option<bool>, InstallError> {
     let ident = |name: &str| {
         zn_sql::Ident::new(name).map_err(|e| InstallError::Record(format!("{name}: {e}")))
     };
@@ -880,7 +934,10 @@ async fn phase_state(db: &Db, tenant: TenantId) -> Result<Option<bool>, InstallE
         columns: vec![state.clone()],
         filter: Cond::In {
             col: state.clone(),
-            values: PHASE.iter().map(|s| Value::Text((*s).to_owned())).collect(),
+            values: states
+                .iter()
+                .map(|s| Value::Text((*s).to_owned()))
+                .collect(),
             negated: false,
         },
         order: vec![OrderBy {
@@ -902,6 +959,67 @@ async fn phase_state(db: &Db, tenant: TenantId) -> Result<Option<bool>, InstallE
             "a delete job's state is not text".to_owned(),
         )),
     }
+}
+
+// ── a tenant passed over for its own references waits for their targets | review of #832 ──
+
+/// Whether any of `checked` (the targets a write of `tenant` met, [`InstallError::Frozen`]) is still
+/// being deleted: a work row of its table and one of its ids exists, whatever the job's state. One
+/// statement that sets the tenant itself, one row at most, and nothing else: the walk sends only
+/// this for such a tenant on each poll until it answers `false`, never its data step, and never
+/// takes its phase key meanwhile (docs/decisions.md 5 "The data half").
+///
+/// # Errors
+/// `ZN-M080`.
+pub(crate) async fn still_frozen(
+    db: &Db,
+    tenant: TenantId,
+    checked: &[zn_logic::effects::Checked],
+) -> Result<bool, InstallError> {
+    let ident = |name: &str| {
+        zn_sql::Ident::new(name).map_err(|e| InstallError::Record(format!("{name}: {e}")))
+    };
+    let alias = ident("w")?;
+    let column = |name: &str| -> Result<Col, InstallError> {
+        Ok(Col {
+            alias: alias.clone(),
+            column: ident(name)?,
+        })
+    };
+    let mut any = Vec::with_capacity(checked.len());
+    for c in checked.iter().filter(|c| !c.ids.is_empty()) {
+        any.push(Cond::And(vec![
+            Cond::Cmp {
+                col: column("model")?,
+                op: CmpOp::Eq,
+                value: Value::Text(c.table.as_str().to_owned()),
+            },
+            Cond::In {
+                col: column("id")?,
+                values: c.ids.iter().copied().map(Value::Int).collect(),
+                negated: false,
+            },
+        ]));
+    }
+    if any.is_empty() {
+        return Ok(false);
+    }
+    let select = Select {
+        tenant,
+        from: TableRef {
+            table: ident(WORK_TABLE)?,
+            alias: alias.clone(),
+        },
+        columns: vec![column("id")?],
+        filter: Cond::Or(any),
+        order: vec![],
+        limit: Some(1),
+        offset: None,
+    };
+    let rows = db.select(&select).await.map_err(InstallError::db(
+        "reading whether the records a tenant's references met are still being deleted",
+    ))?;
+    Ok(!rows.is_empty())
 }
 
 #[cfg(test)]
