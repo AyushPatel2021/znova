@@ -5239,8 +5239,24 @@ measured unless marked as a guess.
   environment, `prlimit --as` at 2 GiB (V8's heap flag does not cover ArrayBuffers; the build refuses to
   run without prlimit, so it is Linux-only for now), a 60 s timeout, and 4 MB caps on stdout and stderr.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
-  locks the process exit functions, and replaces `fetch`, `WebSocket`, `EventSource` and timers with
-  non-configurable throwers (`ZN-M034`). `process` is sealed by an allowlist (`seal.ts` `sealProcess`, lead under
+  locks the process exit functions, and seals the globals by an allowlist (`seal.ts` `sealGlobals`, lead under
+  autopilot, 2026-12-27): `GLOBALS_ALLOWED` names each global left working with its reason (the language's
+  built-ins, the platform's data types, web streams, `console`, `crypto`, `performance`, `queueMicrotask`), each
+  made, frozen and pinned before anything is locked; every other global becomes a non-configurable `ZN-M034`
+  thrower, never read first, one a later Node adds included. `GLOBALS_LOCKED` lists the globals reviewed and
+  locked: what reaches outside (`fetch`, `WebSocket`), schedules work for later (the timers,
+  `FinalizationRegistry`, `PerformanceObserver`), keeps the event loop alive (`MessageChannel`, `MessagePort`,
+  `BroadcastChannel`), or is a second code path past `--disallow-code-generation-from-strings` (`WebAssembly`).
+  `MEMBERS_LOCKED` locks the members of allowed globals that wait on the clock (`AbortSignal.timeout`,
+  `Atomics.waitAsync`, `Atomics.wait`); work that ends when it is done (`crypto.subtle`, compression streams)
+  is no different from a loop and stays. `structuredClone` stays only without a transfer list (a stream's
+  transfer makes a message channel that keeps the process alive; the options are read once). The console streams
+  are sockets over pipes, so their chain is sealed by an allowlist too (`sealStdio`, `STDIO_ALLOWED`): the write
+  path stays, and the socket's `setTimeout` (whose timer's class makes timers of any length), its constructor,
+  `connect`, `ref`, the reading side and the pipe handle's `bind`, `listen`, `open`, `readStart` and `ref` become
+  `ZN-M034` throwers. `test/seal-globals.test.ts` enumerates the globals as `seal.test.ts` does `process`, and
+  `test/seal-stdio.test.ts` the console streams' chain, failing too when a timer class is reachable from anything
+  module code holds. `process` is sealed by an allowlist (`seal.ts` `sealProcess`, lead under
   autopilot, 2026-12-27): `PROCESS_ALLOWED` names each member left working with its reason (Node's own event, tick,
   warning and uncaught-error paths, console's `stdout` and `stderr`, `cwd` for path resolution, `hrtime`, facts
   about the running Node), its functions and accessors pinned as non-writable, non-configurable own properties so
