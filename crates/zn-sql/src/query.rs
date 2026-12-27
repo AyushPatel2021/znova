@@ -123,6 +123,16 @@ pub enum Cond {
         cols: Vec<Col>,
         rows: Vec<Vec<Value>>,
     },
+    /// `col <op> timezone($zone::text, $local::timestamp)`: the column against a local time in a
+    /// time zone, the instant resolved by Postgres's own zone data (`crate::render` `bucket.rs`;
+    /// docs/decisions.md 7.1 "A date's midnight in its own offset"). SQL only: a [`LocalTime`] is
+    /// no [`Value`], so no row, parameter or Rust evaluator holds one; only the renderer reads it.
+    /// `Ne` renders `IS DISTINCT FROM`, as for [`Cond::Cmp`].
+    Local {
+        col: Col,
+        op: CmpOp,
+        at: LocalTime,
+    },
 }
 
 /// A correlated subquery used for related-record paths such as `group.name`.
@@ -381,6 +391,11 @@ impl Cond {
                 col: col(c),
                 op: *op,
                 value: value.clone(),
+            },
+            Self::Local { col: c, op, at } => Self::Local {
+                col: col(c),
+                op: *op,
+                at: at.clone(),
             },
             Self::In {
                 col: c,
@@ -950,4 +965,20 @@ pub struct FailingCheck {
 pub struct Failing {
     pub tenant: TenantId,
     pub checks: Vec<FailingCheck>,
+}
+
+// ── Local times in a zone (docs/decisions.md 7.1 "A date's midnight in its own offset", #810) ──
+
+/// A wall-clock time in a time zone, never an instant in Rust: Postgres resolves it with its own
+/// zone data (`timezone(zone, local)`), each date in the offset it has that day. A local time that
+/// does not exist (a gap) is taken at the offset before the change, an ambiguous one (a repeated
+/// hour) as the later occurrence: Postgres's rules, pinned by `crates/zn-sql/tests/local_time.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalTime {
+    /// An ISO local date (`2026-07-01`, its midnight) or date-time without an offset
+    /// (`2026-07-01T06:00:00`), bound as text and cast to `timestamp`.
+    pub local: String,
+    /// An IANA zone name Postgres knows (`pg_timezone_names`), bound as text; shared by every bound
+    /// of one condition, so a list of days allocates it once.
+    pub zone: std::sync::Arc<str>,
 }

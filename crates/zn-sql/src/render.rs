@@ -1035,3 +1035,6 @@ pub use reach::{Tally, lock_reach};
 mod failing;
 pub use failing::failing;
 pub(crate) use failing::failing_rows;
+
+// ── Local times and, with VK2, date buckets (docs/decisions.md 7.1, #810) ──
+mod bucket;

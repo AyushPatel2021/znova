@@ -105,7 +105,8 @@ impl PrincipalSource for DemoUsers {
     }
 }
 
-/// Inserts the test principal named by `x-test-user`.
+/// Inserts the test principal named by `x-test-user`: `<id>;<roles, comma separated>`, then
+/// optionally `;<time zone>` (`UTC` without one).
 pub async fn test_principal(mut req: Request, next: Next) -> Response {
     let tenant = req.extensions().get::<TenantId>().copied();
     let user = req
@@ -115,13 +116,14 @@ pub async fn test_principal(mut req: Request, next: Next) -> Response {
         .and_then(|v| v.split_once(';'))
         .and_then(|(id, roles)| Some((id.parse::<i64>().ok()?, roles.to_owned())));
     if let (Some(tenant), Some((user, roles))) = (tenant, user) {
+        let (roles, tz) = roles.split_once(';').unwrap_or((&roles, zn_auth::UTC));
         req.extensions_mut().insert(std::sync::Arc::new(Principal {
             tenant,
             user,
             roles: roles.split(',').map(str::to_owned).collect(),
             company: 1,
             companies: vec![1],
-            tz: zn_auth::UTC.to_owned(),
+            tz: tz.to_owned(),
         }));
     }
     next.run(req).await

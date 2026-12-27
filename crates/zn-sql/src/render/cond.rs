@@ -98,6 +98,11 @@ pub(crate) fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
             w.push(op(*o));
             w.value(value);
         }
+        Cond::Local { col, op: o, at } => {
+            w.col(col)?;
+            w.push(op(*o));
+            super::bucket::local_time(w, at);
+        }
         Cond::In {
             col,
             values,

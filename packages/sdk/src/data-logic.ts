@@ -28,7 +28,7 @@ import process from "node:process";
 
 import type { Batch, Column, Violation } from "./logic-types.ts";
 import { keyed, writeSigned } from "./sandbox-sign.ts";
-import { freezeExit, sealGlobals } from "./seal.ts";
+import { freezeExit, sandboxHandlers, sealGlobals } from "./seal.ts";
 
 /** A batch column on the wire: text as strings, ints and refs as decimal strings (JSON has no BigInt), bools as 0 and 1. */
 export type WireColumn = { readonly text: readonly (string | null)[] } | { readonly int: readonly string[] } | { readonly bool: readonly number[] };
@@ -109,8 +109,8 @@ function runCall(fn: (batch: Batch, params: object) => unknown, call: WireCall, 
 
 /** The run: called once by `sandbox-main.ts`; it never returns (`finish` ends the process). */
 export async function main(): Promise<void> {
-  process.on("uncaughtException", (error) => finish({ error: message(error) }));
-  process.on("unhandledRejection", (error) => finish({ error: message(error) }));
+  // The sandbox's own error handlers, and the check before `finish` that they still listen (`seal.ts`).
+  const handlersIntact = sandboxHandlers((error) => finish({ error: message(error) }));
   process.stdin.setEncoding("utf8");
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
@@ -142,5 +142,7 @@ export async function main(): Promise<void> {
     finish({ error: message(error) });
   }
   // Straight on to `finish`, with no turn of the event loop (see the header).
+  const broken = handlersIntact();
+  if (broken !== undefined) finish({ error: broken });
   finish({ results });
 }
