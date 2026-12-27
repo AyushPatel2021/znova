@@ -758,6 +758,7 @@ test("in the data sandbox, an error thrown later (a microtask, a listener) and t
     ['process.on("custom", () => { throw new Error("thrown in a listener"); }); queueMicrotask(() => process.emit("custom"));', "thrown in a listener"],
     ['process.removeAllListeners("uncaughtException"); process.on("uncaughtException", () => undefined);', "the sandbox's own uncaughtException handler was removed"],
     ['process.removeAllListeners("unhandledRejection"); process.on("unhandledRejection", () => undefined); void Promise.reject(new Error("swallowed"));', "the sandbox's own unhandledRejection handler was removed"],
+    ['process.domain = { emit() { return true; } }; void Promise.reject(new Error("swallowed"));', "Cannot assign to read only property 'domain' of object '[object process]'"],
   ];
   for (const [top, why] of cases) {
     assert.deepEqual(await run(top), [`modules/shop/dist/logic.js: cannot be loaded (${why})`], top);

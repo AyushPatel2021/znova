@@ -182,7 +182,7 @@ export const PROCESS_ALLOWED: Readonly<Record<string, string>> = {
   _maxListeners: "written by Node",
   "Symbol(shapeMode)": "the emitter's state, written by Node",
   "Symbol(kCapture)": "the emitter's state, written by Node",
-  domain: "the domain state Node reads on every emit; `node:domain` is not reachable",
+  domain: "the domain state Node reads on every emit and rejection, pinned null: only `node:domain` writes it, and that is not reachable",
   emit: "Node emits warnings and uncaught errors through it",
   on: LISTEN(),
   addListener: LISTEN(),
@@ -277,8 +277,12 @@ export const PROCESS_LOCKED: Readonly<Record<string, string>> = {
   setSourceMapsEnabled: "changes how errors are reported",
 };
 
-/** The allowed data members Node never writes once it has started: pinned as non-writable, non-configurable values. */
-export const PROCESS_PINNED: readonly string[] = ["version", "versions", "arch", "platform", "release", "config", "features", "execPath", "execArgv", "argv", "argv0", "pid", "ppid", "moduleLoadList"];
+/**
+ * The allowed data members Node never writes once it has started: pinned as non-writable, non-configurable values.
+ * `domain` among them, pinned null: a truthy one would take rejections and errors to its own `emit`, past the
+ * sandbox's handlers.
+ */
+export const PROCESS_PINNED: readonly string[] = ["version", "versions", "arch", "platform", "release", "config", "features", "execPath", "execArgv", "argv", "argv0", "pid", "ppid", "moduleLoadList", "domain"];
 
 /** A key of `process` as {@link PROCESS_ALLOWED} and {@link PROCESS_LOCKED} name it. */
 export function processKey(key: string | symbol): string {
@@ -301,7 +305,8 @@ export function processMembers(): Map<string, { readonly key: string | symbol; r
  * Seal `process` by its allowlist. A member of {@link PROCESS_ALLOWED} that is a function or an accessor is pinned
  * as an own, non-writable, non-configurable property holding the same value (an inherited event method too, so
  * changing the emitter prototype does not reach it), and so is allowed data of {@link PROCESS_PINNED}; other allowed
- * data stays writable, since Node writes it (the event state, `exitCode`) or it is the module's own (`env`): it
+ * data stays writable, since Node writes it (the listener table and its counts, `exitCode`) or it is the module's
+ * own (`env`): it
  * changes only this sandbox process, whose result the parent re-checks.
  * Every other member, listed in {@link PROCESS_LOCKED} or not (one a later Node adds), becomes a non-configurable
  * ZN-M034 thrower: a function value, or a getter for an accessor or data. `exit` and `reallyExit` are left to
@@ -314,7 +319,8 @@ function sealProcess(): void {
     if (own !== undefined && own.configurable !== true) continue;
     if (P.hasOwn(PROCESS_ALLOWED, name)) {
       if (P.hasOwn(found, "value")) {
-        if (typeof found.value === "function" || PROCESS_PINNED.includes(name)) Object.defineProperty(process, key, { value: found.value, writable: false, configurable: false, enumerable: found.enumerable === true });
+        const value: unknown = name === "domain" ? null : found.value;
+        if (typeof found.value === "function" || PROCESS_PINNED.includes(name)) Object.defineProperty(process, key, { value, writable: false, configurable: false, enumerable: found.enumerable === true });
       } else {
         // oxlint-disable-next-line typescript/unbound-method -- the accessors are moved, never called here
         const { get, set } = found;

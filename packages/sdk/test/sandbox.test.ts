@@ -86,6 +86,8 @@ test("module code that takes the sandbox's error handlers away fails the run (ZN
         `const own = ${p}.listeners("unhandledRejection");\n${p}.removeAllListeners("unhandledRejection");\n${p}.once("unhandledRejection", () => { for (const f of own) ${p}.on("unhandledRejection", f); });\nvoid Promise.reject(new Error("swallowed"));\n`,
         /ZN-M036: an unhandledRejection event was emitted that the sandbox's handler did not end the run on/,
       ],
+      // A truthy domain would take the rejection past process.emit; `domain` is a pinned null.
+      ["domain-swallow", `${p}.domain = { emit() { return true; } };\nvoid Promise.reject(new Error("swallowed"));\n`, /ZN-M036: .*read only property 'domain'/],
     ];
     for (const [name, code, message] of cases) {
       const root = writeModule(join(dir, name), { "module.ts": MODULE_TS("crm"), "models/lead.ts": `${lead}${code}` });
