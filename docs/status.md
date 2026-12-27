@@ -128,7 +128,8 @@ aggregates never hold the scanners every list needs; insights reuse it (decision
 Grouped records read (#602, VK3 PR 1; decisions 4.2 part 3): the group route's `records` part, one statement
 (`zn_sql::query::GroupedRead`, `render/grouped.rs`, `Db::grouped`, decoded in `db/read/grouped.rs`), served by
 `zn-server` `records/grouped.rs` (search's fields, order and joins; cut by `page::fit_grouped`), tested in
-`crates/zn-sql/tests/grouped.rs` (answers, the byte cut, the plans: one index range per group, the null group too).
+`crates/zn-sql/tests/grouped.rs` (answers, the byte cut, the plans: one index range per group, the null group too)
+and `crates/zn-server/tests/grouped.rs` (search continues a group, cuts with `next`, refusals, trust, admission).
 
 ## Tooling, private research, release checklist
 

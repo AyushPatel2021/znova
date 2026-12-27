@@ -225,10 +225,8 @@ pub async fn records(
     };
     // Before the keysets: the fit reads the limits and widths only, so the trusted copy keeps it.
     page::fit_grouped(&mut read, state.db().answer_cells())?;
-    let found = groups
-        .send(state, read.clone(), &grouping.group_by, &rows)
-        .await?;
     let paged = (!grouping.group_by.is_empty()).then(|| read.groups.limit.unwrap_or(0));
+    let found = groups.send(state, read, &rows).await?;
     let body = plan.write_group(found, &targets, &groups.keys, paged)?;
     Ok(response(StatusCode::OK, body))
 }
@@ -275,7 +273,6 @@ impl Page {
         &self,
         state: &AppState,
         mut read: GroupedRead,
-        group_by: &[Col],
         rows: &Cond,
     ) -> Result<zn_sql::db::GroupedRows, ApiError> {
         let view = state.relaxed();
@@ -283,7 +280,9 @@ impl Page {
         let open = match (&relaxable, view.trust()) {
             (Some(nullable), Some(trust)) => {
                 let mut open = read.clone();
-                open.records.keys = key_cols(group_by, nullable);
+                for ((_, null), &trusted) in open.records.keys.iter_mut().zip(nullable) {
+                    *null = trusted;
+                }
                 open.groups.filter = past(rows, &self.order, self.after.as_deref(), nullable);
                 Some((open, trust))
             }
