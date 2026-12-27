@@ -137,6 +137,13 @@ Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's
 aggregates never hold the scanners every list needs; insights reuse it (decisions 4.1 part 5). Tested in
 `crates/zn-sql/tests/aggregate.rs` and `crates/zn-server/tests/aggregates.rs`.
+Grouped records read (#602, VK3 PR 1; decisions 4.2 part 3): the group route's `records` part, one statement
+(`zn_sql::query::GroupedRead`, `render/grouped.rs`, `Db::grouped`, decoded in `db/read/grouped.rs`), served by
+`zn-server` `records/grouped.rs` (search's fields, order and joins; cut by `page::fit_grouped`), indexed by a
+view's default grouping (`zn_engine::paths` `grouped.rs`: its shown terms, then the default order), tested in
+`crates/zn-sql/tests/grouped.rs` (answers, the byte cut, the plans: one index range per group, the null group too)
+and `crates/zn-server/tests/grouped.rs` (search continues a group, cuts with `next`, refusals, trust, admission);
+bench `zn-server/grouped` (fit and render, 20 groups of 20).
 The build's child processes, the sandbox children and the module check's parser, start under `prlimit` with a core
 limit of 0 and their own address space (`packages/sdk/src/prlimit.ts`); the parser's grows with its request,
 and a parser out of memory fails once as `ZN-M036` with a hint (decisions 4 "The check's own bounds").

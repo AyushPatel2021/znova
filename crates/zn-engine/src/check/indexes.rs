@@ -184,6 +184,10 @@ mod tests {
             (Use::Schedule("sweep".into()), "schedule sweep"),
             (Use::Login, "the principal login"),
             (Use::Reference, "the reference"),
+            (
+                Use::Grouping("demo:item_board".into()),
+                "the grouping of view demo:item_board",
+            ),
         ];
         for (used, name) in names {
             assert_eq!(used.to_string(), name);
@@ -279,5 +283,35 @@ mod tests {
         let order = crate::paths::orders(&[m]);
         assert_eq!(order.len(), 1);
         assert_eq!(order[0].terms.len(), 4);
+    }
+
+    #[test]
+    fn a_views_grouping_on_an_unbounded_field_warns() {
+        let mut m = manifest();
+        m.rules.clear();
+        m.schedules.clear();
+        m.principal = None;
+        if let Some(model) = m.models.first_mut() {
+            model.order.clear();
+        }
+        let mut value = serde_json::to_value(&m).unwrap_or_else(|e| panic!("{e}"));
+        value["views"] = json!([{"id": "demo:item_board", "kind": "board", "model": "demo:item",
+                                 "group_by": ["body", "rank"]}]);
+        let m: Manifest = serde_json::from_value(value).unwrap_or_else(|e| panic!("{e}"));
+        let mut findings = Vec::new();
+        check(&[m], &mut findings);
+        let seen: Vec<(&str, &str, &str)> = findings
+            .iter()
+            .map(|f| (f.code, f.pointer.as_str(), f.message.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            [(
+                code::UNINDEXED_PATH,
+                "/views/0/group_by/0",
+                "the grouping of view demo:item_board \"body\" ends at body, a text field of \
+                 \"demo:item\", which no planned index covers"
+            )]
+        );
     }
 }

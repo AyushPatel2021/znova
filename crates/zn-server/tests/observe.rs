@@ -442,6 +442,19 @@ fn canary_requests(canary: &str) -> Result<Vec<Request>> {
         None,
         None,
     )?);
+    // A grouped read of the canary record (#602), then the canary as a group page's cursor.
+    let records = json!({"fields": ["title"], "limit": 5});
+    let grouped =
+        json!({"filter": ["title", "=", canary], "group_by": ["title"], "records": records});
+    let cursor = json!({"group_by": ["title"], "after": canary, "records": records});
+    for body in [grouped, cursor] {
+        sends.push(request(
+            Method::POST,
+            "/api/v1/models/demo:item/group",
+            Some(USER),
+            Some(&body),
+        )?);
+    }
     Ok(sends)
 }
 
@@ -529,12 +542,12 @@ fn no_secret_header_path_query_or_value_is_written() -> Result {
             .iter()
             .filter(|(st, _, b)| *st == StatusCode::OK && b.contains(&canary))
             .count();
-        assert_eq!(found, 1, "the search found the record");
+        assert_eq!(found, 2, "the search and the grouped read found the record");
         assert!(
             log.contains("\"route\":\"POST /api/v1/auth/login\""),
             "the login was logged"
         );
-        assert!(total(&text) - total(&before) >= 6.0, "{text}");
+        assert!(total(&text) - total(&before) >= 8.0, "{text}");
         Ok(())
     })?
 }

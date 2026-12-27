@@ -817,3 +817,20 @@ fn within_a_kind_the_name_comes_before_the_module() {
         ]
     );
 }
+
+/// A module grouping by a field it adds to another module's model: seen, so a declared path, and a
+/// text field no index holds, so exactly one `ZN-E330` (a warning), never a visibility error (#602).
+#[test]
+fn a_grouping_by_a_modules_own_extension_field_is_one_unindexed_path() {
+    let (f, k) = only(edited(|m| {
+        set(m, SALES, "/views/0/group_by", json!(["sale_warning"]));
+    }));
+    assert_eq!(k, key(code::UNINDEXED_PATH, "sales", "/views/0/group_by/0"));
+    assert_eq!(f.severity, zn_engine::check::Severity::Warning);
+    assert!(
+        f.message
+            .starts_with("the grouping of view sales:contact_list \"sale_warning\""),
+        "{}",
+        f.message
+    );
+}

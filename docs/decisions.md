@@ -7113,6 +7113,33 @@ lists what the backend has and what is missing, each piece to get its own issue.
 - Writes, all built: a dragged card or bar is one PATCH with the row's version (a refusal, `ZN-H415` or a missing
   right, puts it back); a quick add in a column is one create with the group's value. A manual order inside a column
   is docs/design.md's "Bulk actions and moves" item, not decided here.
+- **As built** (VK3 PR 1, #602; lead, 2026-12-27). One statement as decided: the group page's aggregate (the count
+  first, then the measures as asked; `values` holds them exactly, no default count), a `LEFT JOIN` per `ref` key under
+  its target's read scope (the key stays a raw id, its display name goes in `refs`), and a lateral per group whose
+  array is a `UNION ALL` of gated branches, one per key shape: `=` for a key that never holds null, `IS NOT NULL AND
+  =` and `IS NULL` (gated by the group's own key, one-time filters) for a nullable one, up to `GATED_NULL_TERMS` = 2
+  nullable keys (4 branches); past that one null-safe branch reads the group without an index range, under the lane
+  limits. Decided with it:
+  - *Keys first in every branch* (measured): each branch orders by its key columns, then the records' order, `LIMIT
+    records.limit + 1`. Postgres 18 does not treat `k IS NULL` as fixing `k` for the sort, so a null branch ordered
+    by the records' order alone read and sorted the whole null group (17.3 ms on a 12,222-row group, against 0.047 ms
+    with the keys first); an `=` branch pays nothing for them. The array itself is ordered by the records' order
+    only, so the null group's at most `records.limit + 1` rows are sorted once above its limit; ordering it by the
+    keys too moved that sort into every `=` branch (`crates/zn-sql/tests/grouped.rs` pins the plans).
+  - *`LIMIT g`, not `g + 1`*: a whole extra group can be ~900,000 rows. A full page carries `next`, as the group route
+    does, and the next page may be empty.
+  - *A twin order* (all `DESC NULLS FIRST`, 3 "Tie-break and nulls of a descending order") writes the keys `DESC
+    NULLS FIRST` too, so a branch reads its index backward like a list in that order.
+  - *A required key* takes the single `=` branch only under a fresh relaxed-column view (`Keys::trusting`, as search;
+    3 "A field made optional during a rolling deploy"); otherwise it is gated as nullable, and the page's keyset
+    with it. A trusted read that the database refuses goes out closed, counted.
+  - Refusals: a related list in `records.fields` answers `400 ZN-H407` at `/records/fields/<i>` until PR 2; the
+    renderer refuses a read whose record keys are not its group terms (`ZN-S303`) or a key join on no group term
+    (`ZN-S309`). The answer budget counts groups x (keys + 2 per `ref` key + measures with the count + the array +
+    (`records.limit` + 1) x a record's width) (`GroupedRead::cells`, fitted by `page::fit_grouped`); the bytes keep
+    whole groups, a first group alone over `ZN_ANSWER_BYTES` keeping the records that fit with its `next` set.
+  - Budgets (`crates/zn-server/tests/roundtrips.rs`): one statement for a page of groups with records, a full page
+    of them and a group's next on `search`.
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
@@ -7283,16 +7310,18 @@ lists what the backend has and what is missing, each piece to get its own issue.
 
 - Built: `search`, `read`, `count` (capped and exact), `group` (keyset pages of groups, several measures, `ref`
   grouping with `ZN-H421`), related lists, writes with the version check; the layout store contract's widths
-  and per-device presentation with `DEVICES_PER_SCREEN` and the preference write's refusal (part 8, #607).
+  and per-device presentation with `DEVICES_PER_SCREEN` and the preference write's refusal (part 8, #607); the
+  grouped records read (part 3, #602) with a view's default grouping and order as an indexed path (5 "Indexes for
+  declared paths", *A view's grouping*).
 - Missing, each its own issue: views in the manifest at all (the `views/` folder joins the build when views exist,
-  with the view types registry and its kinds; VK1, its build contract in part 11); date buckets on the group route's terms; the grouped records read
-  (part 3); the timeline and calendar window condition with its declared-path index; the month calendar's day groups
+  with the view types registry and its kinds; VK1, its build contract in part 11); date buckets on the group route's terms; related lists in
+  the grouped records read's records (part 3, its PR 2); the timeline and calendar window condition with its declared-path index; the month calendar's day groups
   (part 3's read, nothing more); the pie's order by a measure and `others` fold on the group route; the pivot's
   grouping sets with totals and its two-axis page; the axis on a group term; the aggregate limits of 4.1 part 5
   (statement timeout, in-flight share through `zn-fair`) for every aggregate read, not only insights; the map's
   location kind, spatial index, cell grouping and self-hosted tiles and geocoding (after the first customer); board
   lanes (part 3 "Board lanes": the lane key page and the cells with their heads on part 6's two-axis page, after the
-  grouped records read and the pivot read) and the board view's declared grouping and order as indexed paths; each
+  grouped records read and the pivot read); each
   kind's own state and the screen's pick in the layout (part 10: the view defaults first, the layout keys with the
   client).
 - Nothing open: board lanes (part 3 "Board lanes", #609) and the calendar's colours (part 4, #610) were decided on
@@ -9151,6 +9180,23 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     `=` condition of a rule every read of one of its roles carries: a first build gave every rule's and
     schedule's `=` condition one, and the measured write cost (above) narrowed it. `ZN-E376` stays reserved
     for what has no index yet: a list view's default filter or `order` once views are in the manifest (4.1).
+  - *A view's grouping* (2026-12-27, #602; 4.2 part 3 "As built"): the plain terms a view's kind shows of its
+    default grouping are declared paths (`Use::Grouping`, pointer `/views/<i>/group_by/<k>`), at most two: a
+    board's columns and lanes (2), a timeline's rows (1), a grouped list's first two levels (2); a chart, a pivot
+    and a calendar read their groups whole and declare none, and a bucket term ends the terms. The planner builds
+    `(tenant_id, k1[, k2], <the model's default order without them>, id)` (`zn_engine::paths` `grouped.rs`,
+    `Planned::Grouped`; `id` alone after the keys when the model has no order index), so the group route reads its
+    group page in key order off it (a `GroupAggregate`, the keyset an index condition) and each group's first
+    records as one range in the model's order (`k = key` or `k IS NULL`), stopping at the limit. A key on an
+    unbounded or secret column, or a key wider than an entry holds (the list index's 2,600 bytes), stops the
+    terms; with no indexable first term there is no index and the term warns `ZN-E330`. A term the grouping check
+    refuses (secret, sensitive, json, file, no column, or a field of a module the view's module does not see: itself
+    or a direct dependency, as `Registry::sees` reads it, so an extension a dependency adds is seen) declares
+    nothing, so it never adds a second finding beside its refusal, and it ends the terms, as a bucket does: an index
+    without it would not be in the page's order. The
+    spec examples' sales list (`state`, `salesperson`) gets `(state, salesperson, ordered_at desc, number, id)`:
+    8 path indexes there now (`crates/zn-schema/tests/paths.rs`), three install statements each. A user-picked
+    grouping without one is answered whole under the lane limits. Index data only, so `SYNC_VERSION` stays.
 - Planner risk: R0 is metadata only, and any step on a table the same plan creates; R1 scans or builds over
   existing rows (validate, index build or drop). The planner never emits R2 or R3: data changes are
   migrations and drops are retirements.
