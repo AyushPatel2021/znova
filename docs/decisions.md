@@ -1052,7 +1052,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     covers that record's new references although the record leaves the last check. Deletes in their look-up
     (`matches`) and a delete run in its locking read, so a run holding such a record goes op by op and that op
     answers. A recompute's write of a computed reference that changes, in the write's own filter
-    (`zn_logic::Effects::frozen_refs`, set by the server's writers). The install executor's shipped loads read a
+    (`zn_logic::Effects::frozen_refs`, set by the server's writers, and by the install for a tenant not held:
+    "The install's own references" below). The install executor's shipped loads read a
     record being deleted as gone in the read that already tells them which shipped records exist: a load neither
     writes it nor points a new reference at it, exactly as for a record the tenant deleted (decision: a load is
     never refused or held for it; a reshipped change to such a record is skipped but left unrecorded as shipped,
@@ -1088,16 +1089,50 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     it again and decides them once the job ends: the real target when it was refused, the reference's own rule
     (an optional one emptied, a required one kept) once it is gone. Each such reference costs one read, once
     per record and load, only when its target reads as gone.
-  - *Left for part 3:* the install wait (`ZN-M096`) landed in part 3a (section 5 "The install waits for delete
-    jobs"). Part 3
-    starts no job until two more paths check computed references: the install executor's recompute pages and a
-    shipped load's own recomputes write computed references without `Effects::frozen_refs` today (harmless while
-    no job can exist), and nor do the static defaults a shipped load's `prepare` fills in. The job's `cursor` gets
-    an octet bound when part 3 defines its shape. Part 3c (the request switch, which sends such a walk to a
-    job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached during a walk", #741): such a walk is read without
-    its lock, so a row another transaction attaches below it after the walk can go with the cascade unnoted
-    until the delete runs as a job; so does a redo walk grown past the cap by the rows attached during the
-    walk before it, which settles unchecked.
+  - *The install's own references* (part 3b step 1, 2026-12-27, lead under autopilot). The install wait
+    (`ZN-M096`) landed in part 3a (section 5 "The install waits for delete jobs"); a tenant's data step can
+    still write a reference its logic sets, which no shipped key reads as gone. So, for every tenant but a held
+    one, each such write is checked, and a hit passes the tenant over like a tenant whose job relies on its data
+    (section 5, "The data half"): what met it rolls back, the steps committed before it stay, and the run's one
+    wait tries the tenant again; still waiting at its end, `ZN-M096` names it.
+    - *Recompute pages* (`zn_install::recompute`) ride `zn_logic::effects::ref_checks` in their `UPDATE`'s filter,
+      as the server's settle does, when a reference is among the group's fields. A page locks its rows as it reads
+      them, so a write that leaves rows out met a record being deleted: no read tells it, and the page rolls back
+      (`InstallError::Frozen`, the walk's pass-over).
+    - *A shipped load* (`shipped/load.rs`) sets `Effects::frozen_refs`, so its settle refuses as the server's
+      does (`LogicFault::Deleting`, now `InstallError::Frozen`; the refusal path's one read as on the server).
+      The references `prepare` sets on the records it creates (a function default, a stored compute: a column the
+      shipped values did not supply) are read before the insert, one statement per target model they name, only
+      for a batch that has them (`zn_logic::effects::frozen_now`). Not the request path's insert guard: on the
+      install a refused insert aborts the module's transaction, so telling a missing target (`ZN-M090`, which
+      holds the tenant) from one being deleted would need a second transaction after it, racing the job's end;
+      the install runs outside every request, and the read is sent only for that shape. Only these: a static
+      default can never be a reference (`zn check` refuses one), and part 3a's rule for a shipped reference (left
+      empty while its target is being deleted) does not fit them, since an emptied computed reference or default
+      would be stored as a wrong value no later run fills in; so a hit passes the tenant over instead.
+    - *A held tenant* keeps every check off: its jobs cannot move until its data does, so waiting would never end
+      (section 5 "A held tenant never waits"). Its data step may then point a reference at a record a job holds:
+      a job in `walking` or `fencing` checks the moved data, one in `deleting` or `blocked` meets the reference as
+      its foreign key action decides, the stated case of section 5.
+    - *Superseded:* the part 3 design had kept the install out of the check (its loads read a record being
+      deleted as gone, and `InstallError`'s mapping treated `LogicFault::Deleting` there as a bug). That held for
+      shipped references only; references its logic computes or defaults have no key to read, which left the gap
+      this closes. The job's `ZN-H446` probe (part 3b) stays off for the install.
+    - *Round trips* (rule 17): a recompute page and a settle send nothing more on success; a refused page sends
+      nothing more, a refused settle one read (as on the server). A shipped create whose own logic sets a
+      reference: one read per target model, not per record, only then; a held tenant sends none.
+      `tests/cascade_refs.rs` counts it against the same load whose logic sets no reference. `tests/budget.rs`
+      and `tests/skip.rs` unchanged.
+    - *Tests* (zn-install `tests/cascade_refs.rs`, Postgres 18 as `zn_app`): a recompute page, a shipped record's
+      computed reference and a shipped change's recompute each meeting a record being deleted pass the tenant
+      over (`ZN-M096` with no wait, nothing of what met it written, the other tenant moved), and the tenant moves
+      once the job goes; a held tenant moves with the reference written. Each check switched off alone fails its
+      test.
+  - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
+    switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
+    during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it
+    after the walk can go with the cascade unnoted until the delete runs as a job; so does a redo walk grown past
+    the cap by the rows attached during the walk before it, which settles unchecked.
 - **Settle pages** (2026-12-26, #742; lead under autopilot). Before, `Effects::settle` took every due owner of a
   group as one batch (one read of what exists, one load, one call, one read of the current values, one
   `UPDATE`), so a write that made many owners due, a delete's cascade above all, failed on its size alone with
@@ -10127,7 +10162,10 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     entering the phase that relies on computed values takes it exclusive for a moment), then reads its jobs. A
     tenant with a job in `checking`, `deleting` or `blocked` is passed over (the key released, nothing of it
     changed) and the walk goes on with the tenants after it (review of #768: waiting in place let one tenant hold
-    back every tenant after it, run after run). The tenants passed over are tried again after the walk's first
+    back every tenant after it, run after run). So is a tenant whose data step would point a reference its logic
+    sets at a record a delete job is deleting, in any live state (section 2.2 "The install's own references"):
+    the page or the module's load that met it rolls back, the steps committed before it stay, and its next visit
+    resumes after them. The tenants passed over are tried again after the walk's first
     pass, polled like the drain, in one wait for the whole run (`ZN_INSTALL_CASCADE_WAIT_MS` from the end of the
     first pass), so N waiting tenants cost one wait, not N; those still waiting at its end are left unmoved, their
     targets not recorded, so every later run visits them (like a tenant a crash stopped, not held, so they are
@@ -10187,7 +10225,8 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     waits:** its jobs in `deleting` or `blocked` stay and resume after the move (it is a stated case: the run
     succeeds, then the job finishes), its `checking` jobs are refused (their check pass read data the step
     changes), and `walking` and `fencing` jobs wait and check the moved data (refusing them would fail deletes for
-    nothing). The key is released once the tenant's release or hold row is written, on every path. What a tenant
+    nothing); its data step checks no reference its logic sets (section 2.2 "The install's own references"). The key
+    is released once the tenant's release or hold row is written, on every path. What a tenant
     keeps does not change, so `SYNC_VERSION` stays (`cascade.rs` is in `sync::SOURCES`).
   - *Round trips* (rule 17). A plan with no `AddForeignKey` into an installed table: 0 statements more; each such
     key costs its presence read (one statement). With triggers and no live job: the listing at the pre-check, then
