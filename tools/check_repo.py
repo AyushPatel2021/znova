@@ -5698,30 +5698,56 @@ def test_only_forward_self_test() -> None:
 # A status line written "in review" goes stale the moment its pull request merges: main went red after #788 merged
 # with docs/status-detail.md saying "In review as PR #788", and #794 then added "is in review" to docs/status.md,
 # which STATUS_IN_REVIEW (`check_status_rows`) misses for want of a PR number. So an ADDED line of the status files
-# never says "in review" (word-bounded, any case, any white space between the words): it reads as it will once
-# merged. Like `check_note_dates`, only the diff is read (--staged: the index; --base: base...HEAD), so a line
-# already on main is never refused; a full run checks nothing.
+# never says "in review" (word-bounded, any case, any white space between the words, also wrapped from one added
+# line to the next, and through markdown emphasis: `*` and `_` are dropped first): it reads as it will once merged.
+# "found in review", "fixed in review", "caught in review" and "raised in review" stay true after the merge and
+# pass. Like `check_note_dates`, only the diff is read (--staged: the index; --base: base...HEAD), so a line already
+# on main is never refused; a full run checks nothing. Also like it, --staged on a merge with conflicts reads the
+# index as git shows it (the resolution's added lines), and nothing more.
 STATUS_REVIEW_FILES = ("docs/status.md", "docs/status-detail.md")
-STATUS_REVIEW = re.compile(r"\bin\s+review\b", re.IGNORECASE)
+STATUS_REVIEW = re.compile(r"\b(?:(?P<true>found|fixed|caught|raised)\s+)?(?P<hit>in\s+review)\b", re.IGNORECASE)
 STATUS_REVIEW_FIX = "status lines read as they will after the merge: say 'in #N' or 'merged in #N'"
 HUNK_NEW_START = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 def added_status_lines(diff: str) -> list[tuple[str, int, str]]:
-    """The added lines of the status files in a `git diff -U0` output, as (file, line number, text)."""
-    added, at, number = [], None, 0
+    """The added lines of the status files in a `git diff -U0` output, as (file, line number, text). A `+++ ` line is
+    a file's header only before its first hunk: inside one it is an added line that starts with `++ `."""
+    added, at, number, header = [], None, 0, True
     for line in diff.split("\n"):
-        if line.startswith("+++ "):
+        if line.startswith("diff "):
+            at, header = None, True
+        elif header and line.startswith("+++ "):
             path = line[4:]
             at = path[2:] if path.startswith("b/") and path[2:] in STATUS_REVIEW_FILES else None
-        elif line.startswith("diff "):
-            at = None
         elif (hunk := HUNK_NEW_START.match(line)) is not None:
-            number = int(hunk.group(1))
-        elif at is not None and line.startswith("+"):
+            number, header = int(hunk.group(1)), False
+        elif at is not None and not header and line.startswith("+"):
             added.append((at, number, line[1:]))
             number += 1
     return added
+
+
+def status_review_hits(added: list[tuple[str, int, str]]) -> list[tuple[str, int]]:
+    """(file, line) of every "in review" in `added`: each run of consecutive added lines is joined with a space, so a
+    phrase wrapped from one line to the next is found, at the line where it starts."""
+    hits: list[tuple[str, int]] = []
+    runs: list[list[tuple[str, int, str]]] = []
+    for f, n, text in added:
+        last = runs[-1][-1] if runs else None
+        if last is not None and last[0] == f and last[1] + 1 == n:
+            runs[-1].append((f, n, text))
+        else:
+            runs.append([(f, n, text)])
+    for run in runs:
+        joined, starts = "", []
+        for _, n, text in run:
+            starts.append((len(joined), n))
+            joined += re.sub(r"[*_]", "", text) + " "
+        for m in STATUS_REVIEW.finditer(joined):
+            if m.group("true") is None:
+                hits.append((run[0][0], max(n for at, n in starts if at <= m.start("hit"))))
+    return hits
 
 
 def check_status_review(files: list[str], cwd: Path, staged: bool, base: str | None = None) -> list[str]:
@@ -5735,16 +5761,34 @@ def check_status_review(files: list[str], cwd: Path, staged: bool, base: str | N
     except (subprocess.CalledProcessError, UnicodeDecodeError):
         what = "the index" if staged else f"--base {base}"
         return [f"{what}: cannot diff it, so the status lines cannot be checked"]
-    return [f"{f}:{n}: {STATUS_REVIEW_FIX}" for f, n, text in added_status_lines(diff) if STATUS_REVIEW.search(text)]
+    return [f"{f}:{n}: {STATUS_REVIEW_FIX}" for f, n in status_review_hits(added_status_lines(diff))]
 
 
 def status_review_self_test() -> None:
     import inspect
-    for text in ("PR 2 is in review", "In review as PR #788:", "IN REVIEW", "in  review", "(in review)", "in\treview."):
-        assert STATUS_REVIEW.search(text), text
+    def hits(*lines: str) -> list[tuple[str, int]]:
+        return status_review_hits([("docs/status.md", 10 + i, line) for i, line in enumerate(lines)])
+
+    for text in ("PR 2 is in review", "In review as PR #788:", "IN REVIEW", "in  review", "(in review)", "in\treview.",
+                 "in **review**", "**in** review", "_in review_", "is in review, found in review earlier"):
+        assert hits(text) == [("docs/status.md", 10)], text
     for text in ("the reviewer found nothing", "a review in the morning", "in reviews", "within review",
-                 "in-review", "inreview", "reviewed in #788", "merged in #788"):
-        assert not STATUS_REVIEW.search(text), text
+                 "in-review", "inreview", "reviewed in #788", "merged in #788", "found in review", "fixed in review",
+                 "Caught in review", "raised  in **review**", "the bug was found in\treview"):
+        assert hits(text) == [], text
+    # Wrapped: "in" ends one added line and "review" starts the next; the match is reported at the line it starts.
+    assert hits("pull request #119, in", "review)") == [("docs/status.md", 10)]
+    assert hits("a", "it is in", "review", "b") == [("docs/status.md", 11)]
+    assert hits("a bug found", "in review") == [], "an exempt word on the line before still counts"
+    assert hits("is in review", "and in review") == [("docs/status.md", 10), ("docs/status.md", 11)]
+    gap = status_review_hits([("docs/status.md", 3, "it is in"), ("docs/status.md", 5, "review")])
+    assert gap == [], "lines that are not consecutive are not joined"
+    other = status_review_hits([("docs/status.md", 3, "it is in"), ("docs/status-detail.md", 4, "review")])
+    assert other == [], "lines of two files are not joined"
+    # A content line starting "++ " inside a hunk is an added line, not a header that drops the rest of the hunk.
+    plus = ("diff --git a/docs/status.md b/docs/status.md\n--- a/docs/status.md\n+++ b/docs/status.md\n"
+            "@@ -0,0 +1,2 @@\n+++ b/docs/x.md\n+in review\n")
+    assert added_status_lines(plus) == [("docs/status.md", 1, "++ b/docs/x.md"), ("docs/status.md", 2, "in review")]
     diff = ("diff --git a/docs/notes.md b/docs/notes.md\n+++ b/docs/notes.md\n@@ -0,0 +1 @@\n+in review\n"
             "diff --git a/docs/status.md b/docs/status.md\n+++ b/docs/status.md\n@@ -3 +3,2 @@\n-old\n+one\n+two\n"
             "@@ -9,0 +11 @@\n+three\n")
