@@ -7,7 +7,8 @@ import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { addressSpace, authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, prlimitArgs, prlimitPath, probeSandbox, reportsOf, requireNode, sandboxFlags } from "../src/sandbox.ts";
+import { prlimitArgs, prlimitPath } from "../src/prlimit.ts";
+import { addressSpace, authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, probeSandbox, reportsOf, requireNode, sandboxFlags } from "../src/sandbox.ts";
 import { type CheckedFiles, checkModuleFiles } from "../src/shadow.ts";
 import { build, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
@@ -579,5 +580,7 @@ test("a sandbox child runs with a core limit of 0, and every spawn of sandbox.ts
   const prlimitSpawns = uses.filter((use) => /^spawn\((prlimit|prlimitPath\(\)), prlimitArgs\(/.test(use));
   assert.equal(prlimitSpawns.length, 3, uses.join("\n"));
   assert.equal(uses.length, prlimitSpawns.length + 1, `a spawn that is not prlimit with prlimitArgs:\n${uses.join("\n")}`);
-  assert.equal((source.match(/--as=/g) ?? []).length, 1, "an address space limit outside prlimitArgs");
+  assert.equal((source.match(/--as=|--core=/g) ?? []).length, 0, "a limit outside prlimitArgs");
+  const limits = readFileSync(fileURLToPath(new URL("../src/prlimit.ts", import.meta.url)), "utf8");
+  assert.equal((limits.match(/--as=/g) ?? []).length, 1, "prlimitArgs sets the address space once");
 });
