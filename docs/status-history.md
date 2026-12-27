@@ -690,6 +690,14 @@ cannot read with certainty stays `text`, as before. Prepared reads and the prepa
 types, so a hit scans nothing; the scan unprepared statements pay has its bench (`zn-sql/declare`). Decisions 3
 "Values travel as text parameters with declared types" (#824).
 
+## Filter and cursor values Postgres would refuse are refused first (2026-12-27)
+
+A filter string or list item holding a NUL character, a decimal past `numeric`'s limits (131,072 integer
+digits, 16,383 fraction digits) and an instant whose offset is past 15:59 are refused with `ZN-F204` at their
+pointer before any statement, on every read route; the same bounds hold for writes and hand-made cursors
+(`ZN-H457`). A class 22 error that still reaches a read answers `400 ZN-F204` with generic text, logged at warn,
+instead of `500 ZN-H499` at error level. Decisions 4 "Filters" (#844).
+
 ## A contract never runs past a tenant behind its release (2026-12-28)
 
 The pending release's contract, asked for with `--contract` or run first by a new target, now refuses with
