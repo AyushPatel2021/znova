@@ -77,34 +77,9 @@ fn index(m: &Json, model: usize, name: &str) -> usize {
 }
 
 /// The formula fixture with `formula` as the compute of field `name` of model `model` (`depends`
-/// derived from it), and its errors as `(code, pointer)`.
+/// derived from it as the build does), and its errors as `(code, pointer)`.
 fn formula_errors(model: usize, name: &str, formula: &Json) -> Vec<(&'static str, String)> {
-    let mut m = formulas_json();
-    let i = index(&m, model, name);
-    let parsed: Formula =
-        serde_json::from_value(formula.clone()).unwrap_or_else(|e| panic!("{formula}: {e}"));
-    let slot = at(&mut m, &format!("/models/{model}/fields/{i}"));
-    let function = match slot["compute"]["function"].as_str() {
-        Some(f) => f.to_owned(),
-        None => format!("calc$compute${name}"),
-    };
-    set(slot, "/readonly", json!(true));
-    set(
-        slot,
-        "/compute",
-        json!({"function": function, "depends": parsed.paths(), "formula": formula, "store": true}),
-    );
-    let exports = at(&mut m, "/logic/exports")
-        .as_array_mut()
-        .unwrap_or_else(|| panic!("no exports"));
-    if !exports.contains(&json!(function)) {
-        exports.push(json!(function));
-        exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
-    }
-    errors(vec![m])
-        .into_iter()
-        .map(|(code, _, pointer)| (code, pointer))
-        .collect()
+    compute_errors(formulas_json(), model, name, formula, None)
 }
 
 /// `/models/<model>/fields/<i>/compute/formula` of field `name`.
@@ -674,4 +649,165 @@ fn a_module_language_is_a_tag_other_than_en() {
             "{tag}"
         );
     }
+}
+
+// ── A cut's decimals in depends and money in a nested sum (MO1, docs/decisions.md 7.20 part 5) ──
+
+/// `fixture` with `formula` as the compute of field `name` of model `model`, and its errors as
+/// `(code, pointer)`. `depends` as given, else derived as the build derives them: the formula's
+/// paths, and for a cut to the currency into money its currency's decimals last.
+fn compute_errors(
+    mut m: Json,
+    model: usize,
+    name: &str,
+    formula: &Json,
+    depends: Option<Vec<String>>,
+) -> Vec<(&'static str, String)> {
+    let i = index(&m, model, name);
+    let parsed: Formula =
+        serde_json::from_value(formula.clone()).unwrap_or_else(|e| panic!("{formula}: {e}"));
+    let decimals = m["models"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find_map(|x| x["capabilities"]["currency"]["decimals"].as_str())
+        })
+        .map(str::to_owned);
+    let slot = at(&mut m, &format!("/models/{model}/fields/{i}"));
+    let depends = depends.unwrap_or_else(|| {
+        let mut paths = parsed.paths();
+        if let (true, Some(currency), Some(decimals)) = (
+            parsed.has_currency_cut(),
+            slot["type"]["currency"].as_str(),
+            decimals.as_deref(),
+        ) {
+            paths.push(format!("{currency}.{decimals}"));
+        }
+        paths
+    });
+    let function = match slot["compute"]["function"].as_str() {
+        Some(f) => f.to_owned(),
+        None => format!("calc$compute${name}"),
+    };
+    set(slot, "/readonly", json!(true));
+    set(
+        slot,
+        "/compute",
+        json!({"function": function, "depends": depends, "formula": formula, "store": true}),
+    );
+    let exports = at(&mut m, "/logic/exports")
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no exports"));
+    if !exports.contains(&json!(function)) {
+        exports.push(json!(function));
+        exports.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    }
+    errors(vec![m])
+        .into_iter()
+        .map(|(code, _, pointer)| (code, pointer))
+        .collect()
+}
+
+#[test]
+fn a_currency_cut_depends_on_its_currencys_decimals_last() {
+    let total = formula_at(RECORD, "total");
+    let depends = total.replace("/formula", "/depends");
+    let rated = cut(
+        json!({"op": "mul", "args": [field("fee"), field("rate")]}),
+        json!("currency"),
+    );
+    let paths = |p: &[&str]| Some(p.iter().map(|s| (*s).to_owned()).collect());
+    // The decimals last: only the interim refusal until MO2 renders the cut (`ZN-E471`).
+    let interim = (code::MONEY_TARGET, format!("{total}/scale"));
+    assert_eq!(
+        compute_errors(
+            formulas_json(),
+            RECORD,
+            "total",
+            &rated,
+            paths(&["fee", "rate", "currency.decimals"])
+        ),
+        vec![interim.clone()]
+    );
+    // Without them, or not last: depends are not what the build derives (`ZN-E230`).
+    for wrong in [
+        paths(&["fee", "rate"]),
+        paths(&["currency.decimals", "fee", "rate"]),
+    ] {
+        let mut found = compute_errors(formulas_json(), RECORD, "total", &rated, wrong);
+        found.sort();
+        let mut want = vec![(code::FORMULA, depends.clone()), interim.clone()];
+        want.sort();
+        assert_eq!(found, want);
+    }
+    // A path the formula reads already is not listed twice.
+    let reads = cut(
+        add(field("fee"), field("currency.decimals")),
+        json!("currency"),
+    );
+    assert_eq!(
+        compute_errors(
+            formulas_json(),
+            RECORD,
+            "total",
+            &reads,
+            paths(&["fee", "currency.decimals"])
+        ),
+        vec![interim]
+    );
+    // A formula without a cut lists only what it reads.
+    assert_eq!(
+        compute_errors(
+            formulas_json(),
+            RECORD,
+            "total",
+            &field("fee"),
+            paths(&["fee", "currency.decimals"])
+        ),
+        vec![(code::FORMULA, depends)]
+    );
+}
+
+/// The formula fixture with money on the parts of a line (`price`, in the part's own `currency`).
+fn priced_parts() -> Json {
+    let mut m = formulas_json();
+    at(&mut m, "/models/4/fields")
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no part fields"))
+        .extend([
+            json!({"name": "currency", "stable_id": 4, "label": "Currency", "help": "The currency",
+                   "type": {"kind": "ref", "target": "calc:currency"}, "required": true}),
+            json!({"name": "price", "stable_id": 5, "label": "Price", "help": "The price",
+                   "type": {"kind": "money", "currency": "currency"}}),
+        ]);
+    m
+}
+
+#[test]
+fn money_inside_a_sum_inside_a_sum_is_refused() {
+    let parts = json!({"op": "sum", "path": "lines",
+        "of": {"op": "sum", "path": "parts", "of": field("price")}});
+    // The fixture with the money on parts is clean.
+    assert_eq!(errors(vec![priced_parts()]), vec![]);
+    for name in ["total", "taxed"] {
+        let at = formula_at(RECORD, name);
+        assert_eq!(
+            compute_errors(
+                priced_parts(),
+                RECORD,
+                name,
+                &cut(parts.clone(), json!(2)),
+                None
+            ),
+            vec![(code::MONEY_MIX, format!("{at}/args/0/of/of"))],
+            "{name}"
+        );
+    }
+    // A decimal read there is not money: fine.
+    let costs = json!({"op": "sum", "path": "lines",
+        "of": {"op": "sum", "path": "parts", "of": field("cost")}});
+    assert_eq!(
+        compute_errors(priced_parts(), RECORD, "taxed", &cut(costs, json!(2)), None),
+        vec![]
+    );
 }

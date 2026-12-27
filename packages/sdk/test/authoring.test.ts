@@ -339,8 +339,9 @@ function comparable(m: ManifestJson, fixture: string): unknown {
   // them raises its version.
   delete json["views"];
   delete json["view_patches"];
-  // A user's language is new in the money and languages contract (decisions 7.20 part 8): only that key of the
-  // principal.
+  // A user's language is new in the money and languages contract (decisions 7.20 part 8). Only that key of the
+  // principal is dropped, and on both sides: the fixture, written before the contract, has none, while the build
+  // now writes one for modules/base, so every other principal key is still compared.
   const principal = json["principal"];
   if (typeof principal === "object" && principal !== null) Reflect.deleteProperty(principal, "language");
   const raised = RAISED_VERSIONS[fixture];

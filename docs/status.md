@@ -131,8 +131,11 @@ the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E47
 `registry/currency.rs`, each code tested in `zn-engine/tests/money.rs`, the SDK's half in
 `packages/sdk/test/money.test.ts`); the spec examples' base declares the currency capability, and `modules/base`
 0.6.0 (MO0b) declares it and `principal.language` (`base:user_preference`, `language.code`). The `currency`, `fit`
-and `recut` vector groups are in `spec/vectors/formula.json` (MO1v). Next: MO1a and MO1b (the Rust and JavaScript
-evaluators).
+and `recut` vector groups are in `spec/vectors/formula.json` (MO1v). The Rust evaluator passes all three
+(`zn_logic::formula::eval_money` with its `Money` context: the decimals read once per record before the operands,
+`ZN-H411`, `ZN-S363`, and the mix check of a sum of children's money, `ZN-H871`), and `zn check` asks a cut's
+decimals path last in `depends` and refuses money inside a nested sum (`ZN-E472`) (MO1a). Next: MO1b (the
+JavaScript evaluator), then MO2 (SQL and writes).
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's

@@ -21893,6 +21893,28 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   time from exact fractions (the op oracle; for a currency case its refusal from the case alone, then its value
   node by node) and asserts the two agree. The SDK's vector test checks the three groups' shape and floors; the
   evaluators consume them in MO1a and MO1b.
+- MO1a, the Rust half (#429): `zn_logic::formula::eval_money(formula, row, &Money)` evaluates with the money context
+  the vectors' `money` object describes, the JavaScript evaluator's `FormulaMoney` field for field: `decimals` (the
+  path of the target currency's decimals), `currency` (the target's currency reference; `None` checks no sum),
+  `terms` (each relation's currency reference on its rows), `money` (the money fields a sum's term may read,
+  relative to the record, `lines.charge`) and `into` (`MoneyTarget::Money` or `Decimal`). When the formula holds a
+  cut to the currency (`Formula::has_currency_cut`, a sum's term included) the decimals are read once per record and
+  checked before any operand: empty is `Fault::NoCurrency` (`ZN-H411`), anything but a whole number from 0 to
+  `MAX_CURRENCY_DECIMALS` (18) `Fault::Decimals` (`ZN-S363`). Every sum whose term reads one of `money` is then
+  checked before the formula is evaluated, so an empty operand never skips it (`Fault::Mixed`, `ZN-H871`; into
+  money a child in another currency than the record's, into a decimal two currencies among the children; every
+  child counts and an empty currency never mixes); a sum inside a sum's term is not checked, since `zn check`
+  refuses money read there. Every cut to the currency then cuts at the record's decimals, also inside a sum's term
+  (the owner's, never a child's). `eval` and `eval_into` keep their signatures and give `Fault::NoDecimals`
+  (`ZN-S360`, internal) for a cut to the currency; `formula::delta` still answers `None` for one (MO2). `fit` and
+  `recut` are test helpers over `Dec::round` (O7): no production caller exists before MO2 and MO3. `zn check`: a
+  formula with a cut to the currency into money must list `<currency ref>.<decimals field>` last in its `depends`
+  (deduplicated, from `Registry::currency()`), as the SDK derives them (`ZN-E230` otherwise; nothing allocated for
+  any other formula); money read inside a sum inside a sum is `ZN-E472` at that input (O5), since neither the
+  run-time check nor the delta path covers a grandchild's currency. Tests: every case of the three groups in
+  zn-logic, the static result scale of every `currency` case in zn-engine (`Currency` or `Known(0)` into money, a
+  known scale within the target's into a decimal), and a test that base declares the capability and the language.
+  No statement is added; the bench `zn-logic/currency_cut` measures one record's cut (decisions 8 bench gate).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
