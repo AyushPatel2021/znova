@@ -510,7 +510,7 @@ impl Executor {
         before: &mut HashMap<TenantId, Hold>,
         moved: &mut Moved,
     ) -> Result<(), InstallError> {
-        let mut waiting: Vec<(TenantId, Option<Vec<Checked>>)> = Vec::new();
+        let mut waiting: Vec<cascade::Waiting> = Vec::new();
         for &tenant in todo {
             match self
                 .visit_tenant(m, context, tenant, &numbered, before, moved)
@@ -534,14 +534,9 @@ impl Executor {
                 break;
             }
             tokio::time::sleep(poll.pause(deadline - now)).await;
-            let mut still = Vec::new();
-            for (tenant, frozen) in waiting {
-                if let Some(checked) = &frozen
-                    && cascade::still_frozen(&self.db, tenant, checked).await?
-                {
-                    still.push((tenant, frozen));
-                    continue;
-                }
+            // The tenants still frozen are probed only; the others are visited again.
+            let (mut still, visit) = cascade::revisit(&self.db, waiting).await?;
+            for tenant in visit {
                 match self
                     .visit_tenant(m, context, tenant, &numbered, before, moved)
                     .await?

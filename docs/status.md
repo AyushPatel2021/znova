@@ -124,18 +124,20 @@ resolved by Postgres's zone data in `zn-sql`'s `render/bucket.rs` (its gap and r
 `tests/local_time.rs`), which VK2's date buckets (#601) grow.
 Cascade part 3b step 1 (#833; decisions 2.2 "The install's own references"): the install's recompute pages and shipped
 loads check the references their logic sets against records a delete job is deleting and pass the tenant over on a
-hit, a held tenant excepted (`crates/zn-install/tests/cascade_refs.rs`); steps 1b to 7 follow the part 3b plan.
+hit, a held tenant excepted (`crates/zn-install/tests/cascade_refs.rs`). Step 1b: the schema half's one edge key
+hold is proven to span only the foreign key stage (decisions 5 "The install waits for delete jobs"), with the walk's
+poll and the contract lock's waits counted; steps 2 to 7 follow the part 3b plan.
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
 `registry/currency.rs`, each code tested in `zn-engine/tests/money.rs`, the SDK's half in
 `packages/sdk/test/money.test.ts`); the spec examples' base declares the currency capability, and `modules/base`
 0.6.0 (MO0b) declares it and `principal.language` (`base:user_preference`, `language.code`). The `currency`, `fit`
-and `recut` vector groups are in `spec/vectors/formula.json` (MO1v). The Rust evaluator passes all three
-(`zn_logic::formula::eval_money` with its `Money` context: the decimals read once per record before the operands,
-`ZN-H411`, `ZN-S363`, and the mix check of a sum of children's money, `ZN-H871`), and `zn check` asks a cut's
-decimals path last in `depends` and refuses money inside a nested sum (`ZN-E472`) (MO1a). Next: MO1b (the
-JavaScript evaluator), then MO2 (SQL and writes).
+and `recut` vector groups are in `spec/vectors/formula.json` (MO1v), and both evaluators pass them: the bundle's,
+reading the decimals through the money context the build passes (`records.ts` `FormulaMoney`, `glue.ts`
+`decimalsPath`, MO1b), and the Rust one (`zn_logic::formula::eval_money` with its `Money` context), with `zn check`
+accepting the derived decimals path in `depends` and refusing money inside a nested sum (`ZN-E472`) (MO1a). Next:
+MO2 (SQL and writes).
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's

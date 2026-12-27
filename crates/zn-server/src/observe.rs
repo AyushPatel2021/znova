@@ -226,6 +226,16 @@ const AGGREGATE_WAIT: Family = Family {
 };
 /// Bounds of the aggregate wait histogram, in seconds (the wait is at most 5 s).
 const AGGREGATE_WAIT_SECONDS: &[f64] = &[0.0001, 0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
+const WALK_ROWS: Family = Family {
+    name: "zn_http_request_walk_rows_total",
+    help: "Rows the delete walks of HTTP requests reached past their roots (taken by cascade or \
+           emptied by set_null, charged to the write allowance), by route template.",
+};
+const WALK_PAGES: Family = Family {
+    name: "zn_http_request_walk_pages",
+    help: "Pages one HTTP request's delete walks read, every try counted (requests that walked a \
+           delete; per route on the request line, walk_pages).",
+};
 
 /// The HTTP families; one missing when its registration was refused (logged once, `ZN-V902`).
 struct Http {
@@ -241,6 +251,8 @@ struct Http {
     sandbox_wait: Option<Histogram>,
     aggregate_reads: Option<Counter>,
     aggregate_wait: Option<Histogram>,
+    walk_rows: Option<Counter>,
+    walk_pages: Option<Histogram>,
 }
 
 /// Keeps a registered family, or logs why it was refused and goes on without it.
@@ -284,6 +296,10 @@ fn http() -> &'static Http {
                 AGGREGATE_WAIT_SECONDS,
                 Unit::Seconds,
             )),
+            walk_rows: kept(registry.counter(WALK_ROWS, route())),
+            // One histogram for the process, like the aggregate wait: per route it would take 20 x 14
+            // series and bring the registry past half its budget; the request line has it per route.
+            walk_pages: kept(registry.histogram(WALK_PAGES, &[], COUNTS, Unit::Count)),
             registry,
         }
     })
@@ -420,6 +436,16 @@ fn record(
     if aggregates.any() {
         aggregate_samples(h, route, aggregates);
     }
+    // Only a request that walked a delete: one branch for every other.
+    let walk = done.walk;
+    if walk.walks > 0 {
+        if let Some(c) = &h.walk_rows {
+            c.add(&[route], walk.rows);
+        }
+        if let Some(p) = &h.walk_pages {
+            p.observe(&[], u64::from(walk.pages));
+        }
+    }
     if let (Some(e), Some(st)) = (&h.errors, status)
         && st.as_u16() >= 400
     {
@@ -443,6 +469,7 @@ fn record(
             sandbox: logic,
             slow,
             aggregates,
+            walk,
         });
     }
 }
@@ -720,6 +747,7 @@ mod tests {
         assert!(h.round_trips.is_some() && h.db.is_some() && h.errors.is_some());
         assert!(h.in_flight.is_some());
         assert!(h.aggregate_reads.is_some() && h.aggregate_wait.is_some());
+        assert!(h.walk_rows.is_some() && h.walk_pages.is_some());
         let series = registry().series();
         assert!(series < zn_obs::MAX_SERIES / 2, "{series} series");
     }

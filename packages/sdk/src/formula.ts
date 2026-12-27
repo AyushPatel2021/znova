@@ -48,16 +48,10 @@ type FormulaOf<S> =
 export type ManifestFormulaJson = FormulaOf<FormulaScale>;
 
 /**
- * The expression a logic bundle evaluates (`records.ts`): every cut to a number of digits. The build
- * refuses a cut to the currency until the bundle's evaluator takes the decimals as an input (`glue.ts`,
- * decisions 7.20 part 5).
+ * The expression a logic bundle evaluates (`records.ts`), the manifest's own: a cut to the currency takes the
+ * decimals from the formula's money context (`records.ts` `FormulaMoney`, decisions 7.20 part 5).
  */
-export type FormulaJson = FormulaOf<number>;
-
-/** `ast` when every cut in it is to a number of digits; `undefined` when one cuts to the currency. */
-export function digitsOnly(ast: ManifestFormulaJson): FormulaJson | undefined {
-  return hasCurrencyCut(ast) ? undefined : (ast as FormulaJson);
-}
+export type FormulaJson = ManifestFormulaJson;
 
 /** Whether a cut in `ast` rounds to the currency's decimals. */
 export function hasCurrencyCut(ast: ManifestFormulaJson): boolean {

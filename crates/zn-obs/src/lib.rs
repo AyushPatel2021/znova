@@ -36,6 +36,8 @@ pub use context::{
 };
 // Appended: the aggregate share's answers per unit of work (#606).
 pub use context::{Admission, Aggregates, aggregate};
+// Appended: the delete walks per unit of work (#743).
+pub use context::{Walk, walk};
 pub use error::ObsError;
 pub use ids::{Ids, SpanId, TraceId, parse_traceparent, traceparent};
 pub use queue::LineQueue;

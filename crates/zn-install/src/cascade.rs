@@ -1022,5 +1022,33 @@ pub(crate) async fn still_frozen(
     Ok(!rows.is_empty())
 }
 
+// ── one poll of the walk's tenants passed over | review of #832 ──
+
+/// A tenant passed over by the walk, with the targets its references met when it was frozen
+/// (`None`: its own delete job relies on its data, or its phase key was busy).
+pub(crate) type Waiting = (TenantId, Option<Vec<zn_logic::effects::Checked>>);
+
+/// One poll of the walk ([`crate::Executor`]'s walk) over `waiting`: each frozen tenant one probe
+/// ([`still_frozen`]), kept while it is still frozen; the tenants to visit again (every one not
+/// frozen, at no statement, and every frozen one whose targets went), in order.
+///
+/// # Errors
+/// `ZN-M080` from a probe.
+pub(crate) async fn revisit(
+    db: &Db,
+    waiting: Vec<Waiting>,
+) -> Result<(Vec<Waiting>, Vec<TenantId>), InstallError> {
+    let (mut still, mut visit) = (Vec::new(), Vec::new());
+    for (tenant, frozen) in waiting {
+        match &frozen {
+            Some(checked) if still_frozen(db, tenant, checked).await? => {
+                still.push((tenant, frozen));
+            }
+            _ => visit.push(tenant),
+        }
+    }
+    Ok((still, visit))
+}
+
 #[cfg(test)]
 mod tests;

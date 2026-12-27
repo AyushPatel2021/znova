@@ -517,7 +517,9 @@ impl<'a> Writer<'a> {
                 None => Ok(false),
             };
         }
-        self.effects
+        // The rows the walk reached are charged with the root (#743).
+        let cascaded = self
+            .effects
             .deleting(model.handle(), &[id])
             .await
             .map_err(fault)?;
@@ -529,7 +531,7 @@ impl<'a> Writer<'a> {
         } else {
             false
         };
-        let held = self.meter.reserve(1);
+        let held = self.meter.reserve(walk_rows(1, cascaded));
         let deleted = self
             .tx
             .delete(&Delete {
@@ -540,7 +542,7 @@ impl<'a> Writer<'a> {
             })
             .await
             .map_err(|e| changes::db_error(&e, model, true))?;
-        self.meter.answer(held, deleted);
+        self.meter.answer(held, answered(deleted, cascaded));
         if deleted == 0 {
             // Changed between the check above and the delete (it waited for the other request): the
             // guard's answer when it is still in scope, like an update, never "not found". Defence in
@@ -1428,11 +1430,13 @@ impl Writer<'_> {
             return Ok(ran);
         }
         self.effects.mark();
-        self.effects
+        // A run never reaches its own model (`run_deletes`), so no root is charged twice.
+        let cascaded = self
+            .effects
             .deleting(model.handle(), ids)
             .await
             .map_err(fault)?;
-        let held = self.meter.reserve(ids.len());
+        let held = self.meter.reserve(walk_rows(ids.len(), cascaded));
         let deleted = self
             .tx
             .delete(&Delete {
@@ -1443,7 +1447,7 @@ impl Writer<'_> {
             })
             .await
             .map_err(|e| changes::db_error(&e, model, true))?;
-        self.meter.answer(held, deleted);
+        self.meter.answer(held, answered(deleted, cascaded));
         if usize::try_from(deleted).ok() != Some(ids.len()) {
             return self.unwrite().await;
         }
@@ -2393,6 +2397,23 @@ impl Writer<'_> {
     }
 }
 
+// ── Rows a delete's walk reaches, charged (#743; docs/decisions.md 8 "Writes per principal") ──
+
+/// The rows a delete of `roots` reserves: its roots and the `cascaded` rows its walk reached.
+fn walk_rows(roots: usize, cascaded: u64) -> usize {
+    roots.saturating_add(usize::try_from(cascaded).unwrap_or(usize::MAX))
+}
+
+/// The rows a delete's answer charges: the `deleted` roots and the `cascaded` rows below them, or
+/// none when no root was deleted (nothing cascaded then).
+fn answered(deleted: u64, cascaded: u64) -> u64 {
+    if deleted == 0 {
+        0
+    } else {
+        deleted.saturating_add(cascaded)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -2821,5 +2842,15 @@ mod tests {
         let none = super::free_targets(&std::collections::BTreeMap::new())
             .unwrap_or_else(|e| panic!("{}", e.message));
         assert_eq!(none, Cond::True);
+    }
+
+    #[test]
+    fn a_deletes_walk_rows_are_charged_only_with_a_deleted_root() {
+        assert_eq!(super::walk_rows(1, 249), 250);
+        assert_eq!(super::walk_rows(2, 0), 2);
+        assert_eq!(super::walk_rows(usize::MAX, 1), usize::MAX);
+        assert_eq!(super::answered(1, 249), 250);
+        assert_eq!(super::answered(0, 249), 0);
+        assert_eq!(super::answered(u64::MAX, 1), u64::MAX);
     }
 }
