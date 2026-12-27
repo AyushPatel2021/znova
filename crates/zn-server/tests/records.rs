@@ -1069,72 +1069,6 @@ fn a_hand_made_cursor_value_is_refused() -> Result {
                 answer.1
             );
         }
-        // A read and a related list page in a fixed order: demo:item's (title, id) and the notes'
-        // (id). A cursor of any other order is refused before its keys are read, so neither can
-        // carry a decimal or an instant key; each is proven with a key of its own kinds that the
-        // database would refuse (a NUL text, 22021) or that is out of its column's range.
-        let (status, first) = s
-            .post(ACME, USER, "demo:item", "search", &json!({"limit": 1}))
-            .await?;
-        assert_eq!(status, StatusCode::OK, "{first}");
-        let next = first["next"].as_str().ok_or("no search next")?;
-        let id = first["records"][0]["id"].as_i64().ok_or("no id")?;
-        // The real cursor reads; only the swapped key is refused.
-        let real = json!({"ids": [id], "after": next});
-        let (status, page) = s.post(ACME, USER, "demo:item", "read", &real).await?;
-        assert_eq!(status, StatusCode::OK, "{page}");
-        let read = json!({"ids": [id], "after": with_first_key(next, "a\u{0}")?});
-        let answer = s.post(ACME, USER, "demo:item", "read", &read).await?;
-        assert_eq!(
-            err(&answer),
-            (StatusCode::BAD_REQUEST, "ZN-H457", Some("/after")),
-            "read: {}",
-            answer.1
-        );
-        for text in ["one", "two"] {
-            s.create(ACME, USER, "demo:note", &json!({"item": id, "text": text}))
-                .await?;
-        }
-        let related = format!("/api/v1/models/demo:item/records/{id}/related/notes");
-        let (status, first) = s
-            .call(
-                axum::http::Method::POST,
-                ACME,
-                &related,
-                Some(USER),
-                Some(&json!({"limit": 1})),
-            )
-            .await?;
-        assert_eq!(status, StatusCode::OK, "{first}");
-        let next = first["next"].as_str().ok_or("no related next")?;
-        let (status, page) = s
-            .call(
-                axum::http::Method::POST,
-                ACME,
-                &related,
-                Some(USER),
-                Some(&json!({"limit": 1, "after": next})),
-            )
-            .await?;
-        assert_eq!(status, StatusCode::OK, "{page}");
-        let mut body: Json = serde_json::from_slice(&unbase64url(next).ok_or("not a cursor")?)?;
-        body["k"][0] = json!(u64::MAX);
-        let asked = json!({"limit": 1, "after": base64url(body.to_string().as_bytes())});
-        let answer = s
-            .call(
-                axum::http::Method::POST,
-                ACME,
-                &related,
-                Some(USER),
-                Some(&asked),
-            )
-            .await?;
-        assert_eq!(
-            err(&answer),
-            (StatusCode::BAD_REQUEST, "ZN-H457", Some("/after")),
-            "related: {}",
-            answer.1
-        );
         Ok(())
     })?
 }
@@ -1220,6 +1154,84 @@ fn a_read_the_database_refuses_is_400_on_every_read_route() -> Result {
         assert_eq!(
             (status, &body["record"]["title"], &body["record"]["version"]),
             (StatusCode::OK, &json!("boom"), &json!(2))
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_hand_made_read_or_related_cursor_key_is_refused() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        for title in ["a", "b"] {
+            s.create(ACME, USER, "demo:item", &json!({"title": title}))
+                .await?;
+        }
+        // A read and a related list page in a fixed order: demo:item's (title, id) and the notes'
+        // (id). A cursor of any other order is refused before its keys are read, so neither can
+        // carry a decimal or an instant key; each is proven with a key of its own kinds that the
+        // database would refuse (a NUL text, 22021) or that is out of its column's range.
+        let (status, first) = s
+            .post(ACME, USER, "demo:item", "search", &json!({"limit": 1}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let next = first["next"].as_str().ok_or("no search next")?;
+        let id = first["records"][0]["id"].as_i64().ok_or("no id")?;
+        // The real cursor reads; only the swapped key is refused.
+        let whole = json!({"ids": [id], "after": next});
+        let (status, page) = s.post(ACME, USER, "demo:item", "read", &whole).await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let swapped = json!({"ids": [id], "after": with_first_key(next, "a\u{0}")?});
+        let answer = s.post(ACME, USER, "demo:item", "read", &swapped).await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H457", Some("/after")),
+            "read: {}",
+            answer.1
+        );
+        for text in ["one", "two"] {
+            s.create(ACME, USER, "demo:note", &json!({"item": id, "text": text}))
+                .await?;
+        }
+        let related = format!("/api/v1/models/demo:item/records/{id}/related/notes");
+        let (status, first) = s
+            .call(
+                axum::http::Method::POST,
+                ACME,
+                &related,
+                Some(USER),
+                Some(&json!({"limit": 1})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        let next = first["next"].as_str().ok_or("no related next")?;
+        let (status, page) = s
+            .call(
+                axum::http::Method::POST,
+                ACME,
+                &related,
+                Some(USER),
+                Some(&json!({"limit": 1, "after": next})),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let mut body: Json = serde_json::from_slice(&unbase64url(next).ok_or("not a cursor")?)?;
+        body["k"][0] = json!(u64::MAX);
+        let asked = json!({"limit": 1, "after": base64url(body.to_string().as_bytes())});
+        let answer = s
+            .call(
+                axum::http::Method::POST,
+                ACME,
+                &related,
+                Some(USER),
+                Some(&asked),
+            )
+            .await?;
+        assert_eq!(
+            err(&answer),
+            (StatusCode::BAD_REQUEST, "ZN-H457", Some("/after")),
+            "related: {}",
+            answer.1
         );
         Ok(())
     })?

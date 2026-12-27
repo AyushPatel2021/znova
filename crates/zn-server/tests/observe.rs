@@ -1205,14 +1205,16 @@ fn a_refused_value_reaches_neither_answer_nor_log() -> Result {
         )
         .await?;
         assert_eq!(made.0, StatusCode::CREATED, "{}", made.2);
-        // Its database message echoes a canary: 22P02 quotes the text that is not an integer.
+        // Its database message echoes a canary: 22P02 quotes the text that is not an integer
+        // (`invalid input syntax for type integer: "zq-boom844-1"` from Postgres 18). zn-sql's own
+        // errors drop a class 22 message, so the owner's error proves the SQLSTATE only.
         let boom = "zq-boom844";
-        let echoed = s
+        let refused = s
             .owner(&format!("SELECT ('{boom}-' || 1)::int"))
             .await
             .err()
             .ok_or("the cast passed")?;
-        assert!(echoed.to_string().contains(boom), "{echoed}");
+        assert!(refused.to_string().contains("(22P02)"), "{refused}");
         s.owner(&format!(
             "CREATE POLICY zn_boom ON demo_item AS RESTRICTIVE FOR SELECT \
              USING (('{boom}-' || id)::int = 1)"
