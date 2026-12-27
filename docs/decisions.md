@@ -6397,6 +6397,9 @@ measured unless marked as a guess.
     follow-up, not optional** (owner, 2026-12-05: it must be dynamic at any cost): per-currency rounding,
     with the decimal places taken from the record's currency, replaces the fixed scale once the currency
     declaration (R3) exists. Designed in section 7.20 (2026-12-23): `scale: "currency"`, built in MO0 to MO2.
+    In SQL (MO2a) a cut to the currency is `Scale::Currency` inside an `Expr::Money`, whose currency's decimals the
+    statement reads and checks once per record in its own fence (`zn_money_d`, inlined), so the text stays one per
+    formula and the record's currency gives the digits (7.20 "As built").
   - Formula rounding modes and the shared vectors (2026-12-06, C1b part 1): `mul` with a `scale`, `div` and `round` take an optional `mode` (the six names of
     `@znova/sdk/decimal` `Rounding`), written into the manifest only when it is not `half_up`, so every
     manifest without one keeps its bytes and each formula has one form; the schema refuses it on `add`, `sub` and an exact `mul`, and an explicit `half_up` anywhere. SDK:
@@ -6485,7 +6488,11 @@ measured unless marked as a guess.
     fan-out cap) goes to a job that marks them stale until done (C4c, section 11); its payload carries the principal, `run_as_key`,
     `ai_run`, the chain depth and the origin, so 7.14's rules fire from its pages as from the in-statement path. Full `Recompute` stays for install, on demand, and the fan-out of a change to
     something the term reads through a child's `ref` (the product's price changes every line's term):
-    `zn check` warns about such a stored sum, and about a stored sum over `ref_many` (`ZN-E296`). Proven by `zn-logic/tests/delta.rs`: 1,000
+    `zn check` warns about such a stored sum, and about a stored sum over `ref_many` (`ZN-E296`). A sum of
+    children's money into money (7.20, O8 of MO2) keeps the delta path: `Adjust.currencies` carries each owner's
+    delta currency and writes where `delta <> 0 OR (delta currency <> owner currency) IS TRUE`, so a zero delta in
+    another currency still refuses (`ZN-S362`); a cut to the currency over decimal terms and any sum into a decimal
+    target stay a full `Recompute`. Proven by `zn-logic/tests/delta.rs`: 1,000
     random child creates, updates of amount, rate and owner, and deletes over 20 owners in two tenants
     with the same ids, as `zn_app` with row-level security forced; after every step each owner's
     adjusted sum equals a full recompute to the last digit. Wiring into the write path is C4c's
@@ -10465,9 +10472,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     needs a new condition of the query model and comes with them in part 3b.
 - **Reserved zn-sql migration ids** (2026-12-27, lead under autopilot, #753): the cascade part 3b plan holds
   `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
-  listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) and
-  `sql-0018-money` (MO2, #430) are held too, since both designs picked 0017, and `sql-0019-role-rights` for the
-  framework right grants (#822). A pull request that needs a zn-sql id before those land takes the next free one
+  listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) is
+  held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
+  `sql-0019-role-rights` for the framework right grants (#822). A pull request that needs a zn-sql id before those land takes the next free one
   after the highest reserved here, and a reservation is removed in the change that builds it. Grep `sql-00` in
   `crates/` and this file before choosing one.
 
@@ -21966,6 +21973,44 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   bundle checks each sum when it reaches it, so they answer differently only when an earlier operand overflows and a
   later sum mixes, which is unreachable in practice. The shared case of a cut inside a sum over rows of another
   currency with other decimals (MO1b's generator) passes in Rust too.
+- MO2a, money in zn-sql (#430). `zn_sql::money` builds `sql-0018-money` (expand only, functions only, each op
+  `CREATE OR REPLACE`; `zn-server`'s start runs it last), six `IMMUTABLE PARALLEL SAFE` invokers that only the
+  application role executes: `zn_raise_numeric(state text, d int8) RETURNS numeric` (plpgsql; raises one of
+  `ZNM01`-`ZNM04`, else refuses; `d` is a real argument because Postgres evaluates an immutable call with constant
+  arguments when it plans, inside a `CASE` branch that never runs too, which a test shows), `zn_money_d(d int8)
+  RETURNS int4`, `zn_pow10(d int4)` and `zn_unit10(d int4) RETURNS numeric` (`Language::SqlInline`: a `RETURN`
+  standard body with no `SET` clause, so the planner inlines them; their names bind when they are created, the one
+  exception to the fixed search path, and `Function::new` refuses an inline function unless it is one expression,
+  an immutable scalar invoker that PUBLIC may not run), `zn_money_fit(v numeric, d int8, at int4) RETURNS numeric`
+  and `zn_money_mixed(mixed bool, owner int8, at int4) RETURNS int4` (plpgsql, `DETAIL` `{"at", "owner"}`).
+  `PARALLEL SAFE` is a flag of `FunctionSpec` (`parallel_safe`, refused on a volatile function), set for these six
+  only: writing it for every immutable function would change existing ones, which the upgrade test's schema compare
+  would read as drift. The errors are `DbError::Money {state, at, row}` (`ZN-S361`, `ZN-S362`, `ZN-S363`,
+  `ZN-S365`), decoded from the SQLSTATE and the `DETAIL`. The query model: `Scale {Digits, Currency}` on `Round` and
+  `Div`; `Expr::Money(Box<Money {currency, table: CurrencyTable {table, decimals}, value}>)`, rendered as two `OFFSET
+  0` fences (`"zn$k<k>"` holds the decimals read, `"zn$m<k>"` their `zn_money_d`), so `d` is read and checked once
+  per record and a cut inside reads `"zn$m<k>"."d"` (the innermost money wins); charged one node and two fences
+  (zn-engine's `ZN-E271` counts the same); a `Scale::Currency` cut outside one is `ZN-S360`. `Sum.mix: Option<Mix
+  {term, owner}>` renders `CASE WHEN zn_money_mixed(<mixed>, <owner id>, <field>) = 0 THEN coalesce(sum(..), 0) END`
+  with `bool_and(term = owner) IS FALSE` into money and `count(DISTINCT term) > 1` into a decimal. `Insert.money`
+  and `Update.money` are `Vec<Fit {column, currency, table, at}>` (a field, so every write path must decide):
+  every written money value goes through `zn_money_fit` with the decimals of the currency the row holds after the
+  write, and an update that writes a currency column re-fits each money column naming it that it leaves out, in the
+  same `SET` list (no statement more; the computed ones are written by their formula and fitted, never re-fitted).
+  `Adjust.currencies: Option<AdjustMix {owner, of}>` adds a third array, `$4::int8[]`, one currency per owner, and
+  writes `WHERE ("zn$d"."delta" <> 0 OR <mixed>)` so a zero delta in another currency still raises (O8). The decimals
+  come from one writer, `money::decimals` (`tenant_id = $1` and the row's tenant, the currency's key), which MO4
+  extends. The stored-values step's statement is `RecutPage` (`render::recut_page`, `Tx::recut`): one statement per
+  page that reads the rows after a key in id order and locks them (`FOR NO KEY UPDATE`), re-cuts in the same
+  statement the money whose digits past its decimals are zeros, setting only those columns, and answers the last id,
+  the rows, the rows re-cut and per field the values kept that do not fit; MO2b pages it per tenant and model.
+  Rule 17: no statement more anywhere; the fit, the re-fit and the mix are inside the writing statement. Tests: every
+  `currency` and `fit` vector on Postgres as `zn_app`, the exact SQL of each form, `tests/money.rs` (the functions
+  at their edges, the inlining proof by `EXPLAIN (VERBOSE)` in every mode and `proconfig`, every insert and update
+  form and a write run, the re-fit, the mixes, `Adjust`, two tenants with the same currency ids, also as the owner,
+  and the re-cut pages). The bench `zn-sql/currency_cut` (a recompute of `price x rate` cut to the currency in the
+  six modes and a sum with its mix, rendered) measures 98,233.1 instructions and 173 heap blocks per iteration, two
+  statements rendered with their texts and parameters (its baseline from `bench-measure.yml` on the branch).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

@@ -412,7 +412,15 @@ znova/
                                   `render/bucket.rs`: a local time in a zone, `Cond::Local` as
                                   `timezone($zone, $local)` (a date's midnight in its own offset,
                                   decisions 7.1, #810; VK2's date buckets grow here), against
-                                  Postgres in `tests/local_time.rs`
+                                  Postgres in `tests/local_time.rs`; `money` (decisions 7.20: the six
+                                  money functions and migration `sql-0018-money`, `MAX_DECIMALS`,
+                                  the one decimals writer `money::decimals`, `MoneyState`; unit
+                                  tests in `money/tests.rs`), the currency cut `Expr::Money` in
+                                  `render/expr.rs`, the write check, the re-fit and the stored
+                                  values' re-cut page (`Fit`, `RecutPage`, `Tx::recut`) in
+                                  `render/money.rs` (unit tests in `render/tests/money.rs`), live
+                                  in `tests/money.rs` and the vectors in `tests/formula.rs`, the
+                                  cut's render bench `benches/currency_cut.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers, `(tenant_id, column, <default order>, id)` for
