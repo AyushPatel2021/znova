@@ -7,6 +7,12 @@
 //! planner proves a partial index's predicate (`zn_cascade__live__ix`, `state IN (...)`) only
 //! from literals. The probes' aliases hold `$`, which no [`crate::Ident`] can, so they never meet
 //! a caller's alias; each probe is its own subquery, so two of one statement never meet either.
+//!
+//! A correlated probe is a scalar subquery, `(SELECT 1 ... LIMIT 1) IS [NOT] NULL`, never
+//! `EXISTS`: under an `OR` Postgres may run an `EXISTS` as a hashed subplan that reads every row
+//! of the tenant's prefix once (every value row of a finished job beside the one probed, the
+//! hole the design's index rule closes), while a scalar subquery stays one index probe per row.
+//! The gates are uncorrelated `EXISTS`, run once per statement.
 
 use super::cond::and_filter;
 use super::writer::{TENANT, Writer};
@@ -26,8 +32,10 @@ const JOB: &str = "\"zn$j\"";
 const GATE: &str = "\"zn$g\"";
 /// The value table inside the `ZN-H446` probe.
 const VALUE: &str = "\"zn$v\"";
-/// The value table joined to an overlay read's rows.
+/// The value row joined to an overlay read's rows (a lateral subquery).
 const OVERLAY: &str = "\"zn$o\"";
+/// The value table inside that subquery.
+const INNER: &str = "\"zn$x\"";
 
 /// Renders a delete job term ([`Cond::Cascade`]).
 pub(crate) fn term(w: &mut Writer, t: &CascadeTerm) -> Result<(), RenderError> {
@@ -70,9 +78,9 @@ fn gate(w: &mut Writer, states: &[&str]) {
     w.push(")");
 }
 
-/// `EXISTS (the job <alias>."job" names is in one of states)`: one primary key probe.
+/// `(the job <alias>."job" names is in one of states) IS NOT NULL`: one primary key probe.
 fn job_in(w: &mut Writer, alias: &str, states: &[&str]) {
-    w.push("EXISTS (SELECT FROM \"");
+    w.push("(SELECT 1 FROM \"");
     w.push(JOB_TABLE);
     w.push("\" AS ");
     w.push(JOB);
@@ -88,7 +96,7 @@ fn job_in(w: &mut Writer, alias: &str, states: &[&str]) {
     w.push(JOB);
     w.push(".\"state\" IN ");
     literals(w, states);
-    w.push(")");
+    w.push(" LIMIT 1) IS NOT NULL");
 }
 
 /// Job ids start at 1 (an identity column), so a lower one is the caller's bug.
@@ -99,8 +107,8 @@ fn job_id(job: i64) -> Result<(), RenderError> {
     Ok(())
 }
 
-/// `(NOT <gate> OR NOT (<probe> OR ...))`, the gate only for [`Jobs::Hiding`]: a job's own term
-/// knows its job exists. A probe per named column, the row's own id first.
+/// `(NOT <gate> OR (<probe> IS NULL AND ...))`, the gate only for [`Jobs::Hiding`]: a job's own
+/// term knows its job exists. A probe per named column, the row's own id first.
 fn without(w: &mut Writer, x: &Without) -> Result<(), RenderError> {
     if x.row.is_none() && x.refs.is_empty() {
         return Err(RenderError::Overlay("a hiding term that names no column"));
@@ -114,7 +122,7 @@ fn without(w: &mut Writer, x: &Without) -> Result<(), RenderError> {
         gate(w, &HIDING);
         w.push(" OR ");
     }
-    w.push("NOT (");
+    w.push("(");
     let probes = x
         .row
         .iter()
@@ -122,19 +130,21 @@ fn without(w: &mut Writer, x: &Without) -> Result<(), RenderError> {
         .chain(x.refs.iter().map(|(col, table)| (table, col)));
     for (i, (table, col)) in probes.enumerate() {
         if i > 0 {
-            w.push(" OR ");
+            w.push(" AND ");
         }
         work_probe(w, table, col, x.jobs)?;
+        w.push(" IS NULL");
     }
     w.push("))");
     Ok(())
 }
 
-/// `EXISTS (a work row of jobs names the record <col> of <table>)`: the work table's primary key
+/// `(SELECT 1 FROM <a work row of jobs naming the record <col> of <table>> LIMIT 1)`, for the
+/// caller to test for null: the work table's primary key
 /// `(tenant_id, model, id, job)`, all four columns for one job, its prefix and the job's state for
 /// [`Jobs::Hiding`].
 fn work_probe(w: &mut Writer, table: &Ident, col: &Col, jobs: Jobs) -> Result<(), RenderError> {
-    w.push("EXISTS (SELECT FROM \"");
+    w.push("(SELECT 1 FROM \"");
     w.push(WORK_TABLE);
     w.push("\" AS ");
     w.push(WORK);
@@ -159,11 +169,12 @@ fn work_probe(w: &mut Writer, table: &Ident, col: &Col, jobs: Jobs) -> Result<()
         }
         Jobs::Hiding => job_in(w, WORK, &HIDING),
     }
-    w.push(")");
+    w.push(" LIMIT 1)");
     Ok(())
 }
 
-/// `(NOT <gate> OR NOT EXISTS (a value row of the record held by another job in the phase))`:
+/// `(NOT <gate> OR (SELECT 1 FROM <a value row of the record held by another job in the phase>
+/// LIMIT 1) IS NULL)`:
 /// the value table's primary key prefix `(tenant_id, model, id)`, then the job's state by its key.
 fn not_relied(w: &mut Writer, p: &NotRelied) -> Result<(), RenderError> {
     if let Some(job) = p.own_job {
@@ -171,7 +182,7 @@ fn not_relied(w: &mut Writer, p: &NotRelied) -> Result<(), RenderError> {
     }
     w.push("(NOT ");
     gate(w, &PHASE);
-    w.push(" OR NOT EXISTS (SELECT FROM \"");
+    w.push(" OR (SELECT 1 FROM \"");
     w.push(VALUE_TABLE);
     w.push("\" AS ");
     w.push(VALUE);
@@ -195,7 +206,7 @@ fn not_relied(w: &mut Writer, p: &NotRelied) -> Result<(), RenderError> {
     }
     w.push(" AND ");
     job_in(w, VALUE, &PHASE);
-    w.push("))");
+    w.push(" LIMIT 1) IS NULL)");
     Ok(())
 }
 
@@ -276,21 +287,27 @@ fn shape(q: &OverlaySelect) -> Result<(), RenderError> {
 }
 
 /// `CASE WHEN "zn$o"."vals" ? $k THEN ("zn$o"."vals" ->> $k)::<cast> ELSE <col> END`; for `jsonb`
-/// the wrapped value, `("zn$o"."vals" -> $k) -> 0`, so a JSON null value and SQL `NULL` (the
-/// JSON `null` the encoding writes for it, whose element 0 is `NULL`) stay apart
-/// ([`crate::cascade::encode`]).
+/// the wrapped value, `nullif("zn$o"."vals" -> $k, 'null'::jsonb) -> 0`: SQL `NULL` is the bare
+/// JSON `null` the encoding writes for it (`nullif` makes it `NULL`; `-> 0` of a bare scalar
+/// would answer the scalar itself), and a JSON `null` value is `[null]`, whose element 0 is JSON
+/// `null`, so the two stay apart ([`crate::cascade::encode`]).
 fn overlaid(w: &mut Writer, col: &Col, ty: ColumnType) -> Result<(), RenderError> {
     let key = Value::Text(col.column.as_str().to_owned());
     w.push("CASE WHEN ");
     w.push(OVERLAY);
     w.push(".\"vals\" ? ");
     w.value(&key);
-    w.push(" THEN (");
+    w.push(" THEN ");
+    if ty == ColumnType::Jsonb {
+        w.push("nullif(");
+    } else {
+        w.push("(");
+    }
     w.push(OVERLAY);
     if ty == ColumnType::Jsonb {
         w.push(".\"vals\" -> ");
         w.value(&key);
-        w.push(") -> 0");
+        w.push(", 'null'::jsonb) -> 0");
     } else {
         w.push(".\"vals\" ->> ");
         w.value(&key);
@@ -304,8 +321,10 @@ fn overlaid(w: &mut Writer, col: &Col, ty: ColumnType) -> Result<(), RenderError
 }
 
 /// A plain `SELECT`, for use inside a transaction that set the tenant, whose root table reads the
-/// overlay's columns through the job's check-pass values: `LEFT JOIN zn_cascade_value` on its
-/// primary key `(tenant_id, model, id, job)`, one probe per row, composed into the read. Columns
+/// overlay's columns through the job's check-pass values: `LEFT JOIN LATERAL` a `LIMIT 1` read of
+/// `zn_cascade_value` on all four columns of its key `(tenant_id, model, id, job)` (the primary key
+/// or the job's index `(tenant_id, job, model, id)`, one row either way), one probe per loaded row,
+/// composed into the read. Columns
 /// of other aliases, the filter, order and limit render as [`super::select`] renders them.
 ///
 /// # Errors
@@ -336,26 +355,34 @@ pub fn overlay_select(q: &OverlaySelect) -> Result<Statement, RenderError> {
     w.ident(&s.from.table);
     w.push(" AS ");
     w.ident(&s.from.alias);
-    w.push(" LEFT JOIN \"");
+    // A lateral subquery with `LIMIT 1`, so the value row is one probe per loaded row: a plain
+    // join may take the job's rows of the model by an index prefix and match the id as a join
+    // filter, reading every value row of the job for each row (seen with few rows in the stats).
+    w.push(" LEFT JOIN LATERAL (SELECT ");
+    w.push(INNER);
+    w.push(".\"vals\" FROM \"");
     w.push(VALUE_TABLE);
     w.push("\" AS ");
-    w.push(OVERLAY);
-    w.push(" ON ");
-    w.push(OVERLAY);
+    w.push(INNER);
+    w.push(" WHERE ");
+    w.push(INNER);
     w.push(".\"tenant_id\" = ");
     w.push(TENANT);
     w.push(" AND ");
-    w.push(OVERLAY);
+    w.push(INNER);
     w.push(".\"model\" = ");
     w.value(&Value::Text(s.from.table.as_str().to_owned()));
     w.push(" AND ");
-    w.push(OVERLAY);
+    w.push(INNER);
     w.push(".\"id\" = ");
     w.ident(&s.from.alias);
     w.push(".\"id\" AND ");
-    w.push(OVERLAY);
+    w.push(INNER);
     w.push(".\"job\" = ");
     w.value(&Value::Int(o.job));
+    w.push(" LIMIT 1) AS ");
+    w.push(OVERLAY);
+    w.push(" ON TRUE");
     w.push(" WHERE ");
     w.tenant_filter(&s.from.alias);
     and_filter(&mut w, &s.filter)?;

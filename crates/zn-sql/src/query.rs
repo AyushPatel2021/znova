@@ -1211,7 +1211,7 @@ pub struct Overlay {
 }
 
 /// A [`Select`] whose root table reads [`Overlay`]'s columns through the job's values: one
-/// `LEFT JOIN` on the value table's primary key per row, no statement more. Rendered by
+/// lateral `LIMIT 1` read of the value table by its whole key per row, no statement more. Rendered by
 /// `zn_sql::render::overlay_select`; an overlay out of shape is `ZN-S398`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlaySelect {

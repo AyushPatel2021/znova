@@ -60,7 +60,7 @@ fn text(s: &str) -> Value {
     Value::Text(s.to_owned())
 }
 
-const WORK_PROBE: &str = "EXISTS (SELECT FROM \"zn_cascade_work\" AS \"zn$w\" WHERE \"zn$w\".\"tenant_id\" = $1::int8 AND \"zn$w\".\"model\" = ";
+const WORK_PROBE: &str = "(SELECT 1 FROM \"zn_cascade_work\" AS \"zn$w\" WHERE \"zn$w\".\"tenant_id\" = $1::int8 AND \"zn$w\".\"model\" = ";
 
 #[test]
 fn a_jobs_own_hiding_term_probes_the_work_key_for_the_row_and_each_reference_without_a_gate() {
@@ -72,8 +72,9 @@ fn a_jobs_own_hiding_term_probes_the_work_key_for_the_row_and_each_reference_wit
     assert_eq!(
         sql,
         format!(
-            "(NOT ({WORK_PROBE}$2::text AND \"zn$w\".\"id\" = \"t0\".\"id\" AND \"zn$w\".\"job\" = $3::int8) \
-             OR {WORK_PROBE}$4::text AND \"zn$w\".\"id\" = \"t0\".\"customer\" AND \"zn$w\".\"job\" = $5::int8)))"
+            "(({WORK_PROBE}$2::text AND \"zn$w\".\"id\" = \"t0\".\"id\" AND \"zn$w\".\"job\" = $3::int8 LIMIT 1) \
+             IS NULL AND {WORK_PROBE}$4::text AND \"zn$w\".\"id\" = \"t0\".\"customer\" AND \"zn$w\".\"job\" = $5::int8 \
+             LIMIT 1) IS NULL))"
         )
     );
     assert_eq!(
@@ -96,9 +97,9 @@ fn the_hiding_term_of_outside_writes_sits_behind_a_gate_and_joins_the_jobs_state
         sql,
         format!(
             "(NOT EXISTS (SELECT FROM \"zn_cascade\" AS \"zn$g\" WHERE \"zn$g\".\"tenant_id\" = $1::int8 \
-             AND \"zn$g\".\"state\" {states}) OR NOT ({WORK_PROBE}$2::text AND \"zn$w\".\"id\" = \"t0\".\"source\" \
-             AND EXISTS (SELECT FROM \"zn_cascade\" AS \"zn$j\" WHERE \"zn$j\".\"tenant_id\" = $1::int8 AND \
-             \"zn$j\".\"id\" = \"zn$w\".\"job\" AND \"zn$j\".\"state\" {states}))))"
+             AND \"zn$g\".\"state\" {states}) OR ({WORK_PROBE}$2::text AND \"zn$w\".\"id\" = \"t0\".\"source\" \
+             AND (SELECT 1 FROM \"zn_cascade\" AS \"zn$j\" WHERE \"zn$j\".\"tenant_id\" = $1::int8 AND \
+             \"zn$j\".\"id\" = \"zn$w\".\"job\" AND \"zn$j\".\"state\" {states} LIMIT 1) IS NOT NULL LIMIT 1) IS NULL))"
         )
     );
     assert_eq!(params, [Some(Value::Int(7)), Some(text("shop_order"))]);
@@ -109,12 +110,12 @@ fn the_not_relied_probe_reads_the_value_key_prefix_and_skips_the_writers_own_job
     let states = "IN ('checking', 'deleting', 'blocked')";
     let gate = format!(
         "(NOT EXISTS (SELECT FROM \"zn_cascade\" AS \"zn$g\" WHERE \"zn$g\".\"tenant_id\" = $1::int8 AND \
-         \"zn$g\".\"state\" {states}) OR NOT EXISTS (SELECT FROM \"zn_cascade_value\" AS \"zn$v\" WHERE \
+         \"zn$g\".\"state\" {states}) OR (SELECT 1 FROM \"zn_cascade_value\" AS \"zn$v\" WHERE \
          \"zn$v\".\"tenant_id\" = $1::int8 AND \"zn$v\".\"model\" = $2::text AND \"zn$v\".\"id\" = \"t0\".\"id\""
     );
     let job = format!(
-        "EXISTS (SELECT FROM \"zn_cascade\" AS \"zn$j\" WHERE \"zn$j\".\"tenant_id\" = $1::int8 AND \
-         \"zn$j\".\"id\" = \"zn$v\".\"job\" AND \"zn$j\".\"state\" {states})))"
+        "(SELECT 1 FROM \"zn_cascade\" AS \"zn$j\" WHERE \"zn$j\".\"tenant_id\" = $1::int8 AND \
+         \"zn$j\".\"id\" = \"zn$v\".\"job\" AND \"zn$j\".\"state\" {states} LIMIT 1) IS NOT NULL LIMIT 1) IS NULL)"
     );
     let (sql, params) = where_of(relied(None));
     assert_eq!(sql, format!("{gate} AND {job}"));
@@ -247,9 +248,10 @@ fn the_overlay_reads_each_overlaid_column_from_the_jobs_value_else_the_live_colu
         st.sql,
         "SELECT \"t0\".\"id\", \"t0\".\"name\", \
          CASE WHEN \"zn$o\".\"vals\" ? $2::text THEN (\"zn$o\".\"vals\" ->> $3::text)::numeric ELSE \"t0\".\"total\" END, \
-         CASE WHEN \"zn$o\".\"vals\" ? $4::text THEN (\"zn$o\".\"vals\" -> $5::text) -> 0 ELSE \"t0\".\"data\" END \
-         FROM \"shop_order\" AS \"t0\" LEFT JOIN \"zn_cascade_value\" AS \"zn$o\" ON \"zn$o\".\"tenant_id\" = $1::int8 \
-         AND \"zn$o\".\"model\" = $6::text AND \"zn$o\".\"id\" = \"t0\".\"id\" AND \"zn$o\".\"job\" = $7::int8 \
+         CASE WHEN \"zn$o\".\"vals\" ? $4::text THEN nullif(\"zn$o\".\"vals\" -> $5::text, 'null'::jsonb) -> 0 ELSE \"t0\".\"data\" END \
+         FROM \"shop_order\" AS \"t0\" LEFT JOIN LATERAL (SELECT \"zn$x\".\"vals\" FROM \"zn_cascade_value\" AS \"zn$x\" \
+         WHERE \"zn$x\".\"tenant_id\" = $1::int8 AND \"zn$x\".\"model\" = $6::text AND \"zn$x\".\"id\" = \"t0\".\"id\" \
+         AND \"zn$x\".\"job\" = $7::int8 LIMIT 1) AS \"zn$o\" ON TRUE \
          WHERE \"t0\".\"tenant_id\" = $1::int8 AND \"t0\".\"id\" = ANY($8::int8[]) ORDER BY \"t0\".\"id\" ASC NULLS LAST \
          LIMIT $9::int8"
     );

@@ -11,8 +11,9 @@
 //!   part) and `Text` are strings, as zn-sql already holds them;
 //! - `Json` is wrapped, `[value]`, which the read takes element 0 of: a JSON `null` value then
 //!   reads back as JSON `null`, apart from SQL `NULL`;
-//! - SQL `NULL` is JSON `null` with the key present (element 0 of it is `NULL` too). An absent
-//!   key means "read the live column".
+//! - SQL `NULL` is JSON `null` with the key present, which the read takes as `NULL` for every
+//!   type (`->>` of it, and `nullif` before the `jsonb` element). An absent key means "read the
+//!   live column".
 
 use serde_json::{Map, Number, Value as Json};
 
