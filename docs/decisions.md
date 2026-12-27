@@ -8257,8 +8257,9 @@ blamed at the op that caused it; a reference prop (`name`, `widget`, `action`, `
 `ZN-E532`; a tag with no component or allowed element, a prop a component does not take, a required prop missing and
 a child it does not take are `ZN-E531`. Every value is bounded at `MAX_VIEW_ATTR_BYTES` before any grammar reads it:
 an attribute, a directive's expression and an interpolation (`ZN-E519` in a view, `ZN-E535` in a patch's content, at
-the attribute, the directive or the node), an op's `target`, `to` and each `unset` key (`ZN-E535` at the key, the op
-judged no further, so no `ZN-E536` follows) and a patch's view name (`ZN-E535` at `/view_patches/<i>/view`). A `set`
+the attribute, the directive or the node), an op's `target`, `to`, each `unset` key and a `set`'s attribute values
+and directive expressions (`ZN-E535` at the key, the op judged no further, so no `ZN-E536` follows) and a patch's view
+name (`ZN-E535` at `/view_patches/<i>/view`). A `set`
 counts its attributes, directives and `unset` keys against `MAX_VIEW_ATTRS`, the target apart, and `unset` is a set
 of keys (a repeated key is not refused). The shared vectors pin each pointer both sides give (part 3); a vector file
 may write a long case compactly with `fill`, which both runners expand first (its header).

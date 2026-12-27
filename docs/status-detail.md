@@ -1643,7 +1643,7 @@ a finished item moves to `docs/status-history.md`.
       and entry with the expected finding (its format in its description).
     - PR 2, Rust half: ids, policy, the merge (stand-ins, the gone map, slots, the perspective), the components
       registry, the app mode of `zn_template::url`, the tree and patch checks,
-      `locate.rs`, the `views_merge` bench; merged before PR 3. In review as PR #788:
+      `locate.rs`, the `views_merge` bench; merged before PR 3, as #788:
       `views/ids.rs`, `views/policy.rs`, `views/merge.rs`, `view_components.rs`, `check/view_tree.rs` and
       `check/view_patches.rs` after `check::views`, patches stored by `registry::views`; tests
       `tests/view_vectors.rs` (every `both` and `check` case of `views.json`), `tests/view_tree.rs` (each file's
@@ -1654,7 +1654,8 @@ a finished item moves to `docs/status-history.md`.
       `view-files.ts` (`ZN-M053` lifted), the examples (full templates, a patch in `sales_invoicing`), the upgrade
       fixture's template in `/2` and `/3`, the rule 20 measurements of 4.4 part 9.
       Branch `feat/views-ts-710`, built on PR 1's types, limits and `view-policy.json` (read by `view-policy.ts`);
-      its gate waits for PR 2, which writes the code rows naming `zn check` before PR 3 widens them to the SDK. Its
+      PR #774, after PR 2 (#788) wrote the code rows naming `zn check`; it widens `ZN-E530`, `ZN-E533` and `ZN-E535`
+      to the SDK, one row per code. Its
       tests: `view-tree.test.ts`, `view-policy.test.ts` (with the runners of `views.json`, `url.json` and
       `grammars.json`, which gains a name past `MAX_VIEW_ATTR_BYTES`), `view-patch.test.ts`.
     - Frontend phase (Background 8), with the design that settles the open item "Compiled client per module set":

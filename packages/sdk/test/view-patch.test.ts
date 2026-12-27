@@ -322,6 +322,7 @@ test("a set and an op's content hold at most MAX_VIEW_ATTRS keys and values of M
   assert.equal(typeof (await read(PATCH(`<set target="x" ${keys(MAX_VIEW_ATTRS)} />`))), "object");
   assert.equal(typeof (await read(PATCH(`<set target="x" ${keys(MAX_VIEW_ATTRS - 3)} :title="t" @click="go" unset="widget" />`))), "object");
   assert.equal(typeof (await read(PATCH(`<set target="x" title="${"a".repeat(MAX_VIEW_ATTR_BYTES)}" />`))), "object");
+  assert.equal(typeof (await read(PATCH(`<set target="x" v-if="${"a".repeat(MAX_VIEW_ATTR_BYTES)}" />`))), "object");
   assert.equal(typeof (await read(PATCH(`<add target="x" place="end"><b ${keys(MAX_VIEW_ATTRS)} /></add>`))), "object");
   assert.equal(typeof (await read(PATCH(`<add target="x" place="end"><b title="${"a".repeat(MAX_VIEW_ATTR_BYTES)}" /></add>`))), "object");
   await refusedAll([
@@ -329,7 +330,7 @@ test("a set and an op's content hold at most MAX_VIEW_ATTRS keys and values of M
     [PATCH(`<set target="x" ${keys(MAX_VIEW_ATTRS - 2)} :title="t" @click="go" unset="widget" />`), /the set writes 65 keys, more than 64/],
     [PATCH(`<set target="x" unset="${Array.from({ length: MAX_VIEW_ATTRS + 1 }, (_, i) => `u${i}`).join(", ")}" />`), /the set writes 65 keys, more than 64/],
     [PATCH(`<set target="x" title="${"a".repeat(MAX_VIEW_ATTR_BYTES + 1)}" />`), /the attribute title's value is 4097 bytes, more than 4096/],
-    [PATCH(`<set target="x" v-if="${"a".repeat(MAX_VIEW_ATTR_BYTES + 1)}" />`), /4097 bytes, more than 4096/],
+    [PATCH(`<set target="x" v-if="${"a".repeat(MAX_VIEW_ATTR_BYTES + 1)}" />`), /the expression of v-if is 4097 bytes, more than 4096/],
     [PATCH(`<add target="x" place="end"><b ${keys(MAX_VIEW_ATTRS + 1)} /></add>`), /<b> holds 65 attributes and directives, more than 64/],
     [PATCH(`<add target="x" place="end"><b title="${"a".repeat(MAX_VIEW_ATTR_BYTES + 1)}" /></add>`), /the attribute title's value is 4097 bytes/],
   ]);
