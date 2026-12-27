@@ -1070,3 +1070,57 @@ async fn index_waits(owner: &zn_sql::admin::Admin) -> Result<bool, Box<dyn std::
         Err(e) => Err(e.into()),
     }
 }
+
+// ── a contract asked for on a new target waits for any live job that moves | review of #832 ──
+
+#[tokio::test]
+async fn an_asked_contract_on_a_new_target_waits_for_a_walking_job_that_ends() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, m, probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let run = [TenantId(1)];
+    let check = |asked: bool| super::ContractCheck {
+        db: t.db(),
+        tables: vec!["zt_head".to_owned()],
+        run: &run,
+        wait: std::time::Duration::from_secs(60),
+        new_target: true,
+        asked,
+    };
+    job(&owner, 1, "walking").await?;
+    // Not asked for: a walking job relies on no data, so the first check finds nothing and the
+    // lock is held at once: the try, the listing (which lists the tenant) and its read of the
+    // states that rely on data, no poll.
+    let mut waits = super::CascadeWaits::default();
+    let (held, sent) =
+        zn_testkit::measure(super::lock_contract(&m, &check(false), 5, &mut waits)).await;
+    held?;
+    zn_testkit::Budget {
+        statements: 3,
+        round_trips: 3,
+    }
+    .check("a new target's contract, no job relying on data", sent)?;
+    assert!(contract_held(&probe).await?);
+    super::unlock_contract(&m).await?;
+    let mut waits = super::CascadeWaits::default();
+    // Asked for on a new target (every live state, a walking job moving): the run polls with the
+    // lock free between polls, so the job's end commits; then the lock is taken and held.
+    let finish = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        owner
+            .script(
+                "SELECT set_config('zn.tenant_id', '1', false); \
+                 UPDATE zn_cascade SET state = 'done' WHERE tenant_id = 1",
+            )
+            .await
+    };
+    let asked = check(true);
+    let (held, finished) = tokio::join!(super::lock_contract(&m, &asked, 5, &mut waits), finish);
+    finished?;
+    held?;
+    assert!(contract_held(&probe).await?, "held for the contract");
+    assert!(waits.waited_ms >= 300, "{waits:?}");
+    super::unlock_contract(&m).await?;
+    assert!(!contract_held(&probe).await?, "free after the contract");
+    Ok(())
+}
