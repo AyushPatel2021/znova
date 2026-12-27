@@ -6,8 +6,8 @@ mod common;
 use std::error::Error;
 
 use common::{col, setup, table};
-use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, NoTls};
+use zn_sql::param::Bound;
 use zn_sql::query::{CmpOp, Cond, Dir, Exists, OrderBy, Select, Statement, TenantId, Value};
 use zn_sql::render::scoped_select;
 use zn_testkit::TestDb;
@@ -53,29 +53,19 @@ fn blue_items(tenant: i64) -> Select {
     }
 }
 
-/// The parameters as the handle binds them: every one `text`.
-fn texts(st: &Statement) -> Result<Vec<Option<String>>> {
-    st.params
-        .iter()
-        .map(|p| match p {
-            None => Ok(None),
-            Some(Value::Int(i)) => Ok(Some(i.to_string())),
-            Some(Value::Text(s)) => Ok(Some(s.clone())),
-            Some(other) => Err(format!("unexpected parameter {other:?}").into()),
-        })
-        .collect()
+/// The parameters as the handle binds them (`zn_sql::param`): text forms, each declared with the
+/// type of its cast in the SQL.
+fn texts(st: &Statement) -> Result<Vec<Option<Bound>>> {
+    Ok(zn_sql::param::texts(&st.params))
 }
 
 async fn query(
     c: &Client,
     sql: &str,
-    params: &[Option<String>],
+    params: &[Option<Bound>],
 ) -> Result<Vec<tokio_postgres::Row>> {
-    let refs: Vec<(&(dyn ToSql + Sync), Type)> = params
-        .iter()
-        .map(|p| (p as &(dyn ToSql + Sync), Type::TEXT))
-        .collect();
-    Ok(c.query_typed(sql, &refs).await?)
+    Ok(c.query_typed(sql, &zn_sql::param::typed(params, sql))
+        .await?)
 }
 
 #[tokio::test]
@@ -111,7 +101,8 @@ async fn isolation_and_order_hold_under_every_plan() -> Result {
             for r in &rows {
                 assert_eq!(r.try_get::<_, i64>(0)?, tenant, "{settings}");
             }
-            let policy = query(&c, POLICY_ONLY, &[Some(tenant.to_string())]).await?;
+            let tenant_text = zn_sql::param::texts(&[Some(Value::Text(tenant.to_string()))]);
+            let policy = query(&c, POLICY_ONLY, &tenant_text).await?;
             assert_eq!(policy.len(), blue_total, "{settings}");
             for r in &policy {
                 assert_eq!(r.try_get::<_, i64>(0)?, tenant, "{settings}: policy leaked");

@@ -20,11 +20,11 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Statement as Prepared};
 
+use super::lock;
 use super::prepared::both;
 use super::wave::{Raw, Request};
-use super::{lock, text_params};
 use crate::meter;
-use crate::param::texts;
+use crate::param::{texts, typed, untyped};
 use crate::query::Statement;
 
 /// The plan mode a generic opening wave sets for its transaction only, joined to the `BEGIN`'s
@@ -105,8 +105,8 @@ pub(super) fn request<'c>(
     if let Some(prepared) = slots.get(g) {
         let request: Request<'c> = Box::pin(async move {
             let texts = texts(&st.params);
-            let refs = text_params(&texts);
-            let params: Vec<_> = refs.iter().map(|(p, _)| *p).collect();
+            // The prepared statement carries its declared types: no scan of the SQL.
+            let params = untyped(&texts);
             let _sent = meter::send(1);
             if rows {
                 client.query(&prepared, &params).await.map(Raw::Rows)
@@ -118,8 +118,8 @@ pub(super) fn request<'c>(
     }
     let request: Request<'c> = Box::pin(async move {
         let texts = texts(&st.params);
-        let refs = text_params(&texts);
-        let types = vec![Type::TEXT; st.params.len()];
+        let refs = typed(&texts, &st.sql);
+        let types: Vec<Type> = refs.iter().map(|(_, ty)| ty.clone()).collect();
         let _sent = meter::send(1);
         let _prepare = meter::prepare();
         let run = async {

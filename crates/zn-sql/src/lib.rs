@@ -16,7 +16,7 @@ mod decode;
 mod error;
 pub mod ident;
 pub mod meter;
-mod param;
+pub mod param;
 pub mod query;
 pub mod queue;
 pub mod render;
