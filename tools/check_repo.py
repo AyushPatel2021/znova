@@ -295,7 +295,7 @@ def self_test() -> None:
         ".cargo/config.toml": '[registry]\nglobal-min-publish-age = "7 days"\n',
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
         ".nvmrc": "26.13.1\n",
-        "tools/bench-baselines.json": "{}\n",
+        "tools/bench-baselines.json": '{"environment": {"libc6": "1", "libc6-dbg": "1", "valgrind": "1"}}\n',
         "docs/error-codes.md": "| ZN-E101 | x |\n",
         "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n"
                              "packages/\n  sdk/\n\n### Server and build settings\n\n```\n```\n",
@@ -4055,7 +4055,11 @@ def backend_signals_self_test() -> None:
 
 
 # A baseline pushed as null "for CI to fill" is a red perf run by design: tools/bench.py refuses it only there,
-# after a build and a measurement. Get the numbers before the push that adds the bench.
+# after a build and a measurement. Get the numbers before the push that adds the bench. The numbers come with the
+# versions they were measured under (#800, #827): a count that moves then names which of them moved.
+BENCH_PACKAGES = ("libc6", "libc6-dbg", "valgrind")
+
+
 def check_bench_baselines(files: list[str], cwd: Path) -> list[str]:
     path = "tools/bench-baselines.json"
     text = read(path, cwd)
@@ -4067,12 +4071,14 @@ def check_bench_baselines(files: list[str], cwd: Path) -> list[str]:
     except (ValueError, AttributeError):
         return [f"{path}: does not parse as a JSON object"]
     errors = []
-    # The package versions the numbers were measured under (#800): not a bench, and absent in an older file.
+    # The package versions the numbers were measured under (#800, #827): not a bench, and required, so a count
+    # failure can say which of them moved.
     environment = entries.pop("environment", None)
-    if "environment" in baselines and not (isinstance(environment, dict) and environment and all(
-            isinstance(v, str) and v and v != "unknown" for v in environment.values())):
-        errors.append(f"{path}: `environment` must be an object of package versions, written by the measurement "
-                      "(an \"unknown\" version was measured where dpkg was missing: re-measure with bench-measure)")
+    if not (isinstance(environment, dict) and sorted(environment) == sorted(BENCH_PACKAGES) and all(
+            isinstance(v, str) and v.strip() and v.strip().lower() != "unknown" for v in environment.values())):
+        errors.append(f"{path}: `environment` must be an object of the versions of {', '.join(BENCH_PACKAGES)}, "
+                      "written by the measurement with all the numbers (re-measure with bench-measure; an "
+                      "\"unknown\" version was measured where dpkg was missing)")
     for name, entry in entries.items():
         for key in ("ir", "blocks"):
             value = entry.get(key) if isinstance(entry, dict) else None
@@ -4094,17 +4100,30 @@ def bench_baselines_self_test() -> None:
             git("add", path, cwd=root)
             return check_bench_baselines([path], root)
 
-        assert found('{"a": {"ir": 1.5, "blocks": 0}}') == []
+        env = '"environment": {"libc6": "1", "libc6-dbg": "1", "valgrind": "1"}'
+        assert found(f'{{{env}, "a": {{"ir": 1.5, "blocks": 0}}}}') == []
         for entry, keys in (('{"ir": null, "blocks": 1}', ["ir"]), ('{"ir": 1, "blocks": null}', ["blocks"]),
                             ('{"ir": "1", "blocks": true}', ["ir", "blocks"]), ("{}", ["ir", "blocks"]),
                             ('{"ir": NaN, "blocks": Infinity}', ["ir", "blocks"]), ('{"ir": 0, "blocks": 0}', ["ir"]),
                             ("null", ["ir", "blocks"])):
-            errors = found(f'{{"a": {entry}}}')
+            errors = found(f'{{{env}, "a": {entry}}}')
             assert [e.split("`")[1] for e in errors] == keys, (entry, errors)
-        assert found('{"environment": {"libc6": "1"}, "a": {"ir": 1, "blocks": 0}}') == []
-        for bad in ("null", "{}", '"1"', '{"libc6": null}', '{"libc6": ""}', '{"libc6": "unknown"}'):
+        # Baselines without their environment fail (#827), and so does one missing, adding or blanking a package.
+        good_env = {"libc6": "2.39-0ubuntu8.6", "libc6-dbg": "2.39-0ubuntu8.6", "valgrind": "1:3.22.0-0ubuntu3"}
+        assert found(json.dumps({"environment": good_env})) == []
+        assert found(json.dumps({"environment": {**good_env, "libc6": "2.39-0ubuntu8.6,2.39-0ubuntu8.7"}})) == []
+        absent = found('{"a": {"ir": 1, "blocks": 0}}')
+        assert len(absent) == 1 and "`environment` must be" in absent[0], absent
+        bads = ["null", "{}", '"1"', '{"libc6": "1"}', json.dumps({**good_env, "extra": "1"})]
+        for package in BENCH_PACKAGES:
+            bads += [json.dumps({**good_env, package: v}) for v in (None, "", " \t", "unknown", "Unknown", " UNKNOWN ", 1)]
+            bads.append(json.dumps({k: v for k, v in good_env.items() if k != package}))
+        for bad in bads:
             errors = found(f'{{"environment": {bad}}}')
-            assert len(errors) == 1 and "package versions" in errors[0], (bad, errors)
+            assert len(errors) == 1 and "`environment` must be" in errors[0], (bad, errors)
+        # The packages are the ones tools/bench.py records: the two lists cannot drift apart.
+        recorded = re.search(r"^PACKAGES = (\(.*\))$", (Path(__file__).resolve().parent.parent / "tools/bench.py").read_text(), re.M)
+        assert recorded is not None and ast.literal_eval(recorded.group(1)) == BENCH_PACKAGES, recorded
         for broken in ("[", "[]"):
             assert "does not parse" in found(broken)[0], broken
         git("rm", "-q", "-f", path, cwd=root)
@@ -5919,12 +5938,38 @@ def status_review_self_test() -> None:
 # never read as nothing staged); the hook's `names=` line in a repository with a rename out of the folders, a deletion
 # and a non-ASCII name (all three must trigger); `use_pinned_node` with a stand-in `node` of another version (refused)
 # and of the pinned one; and the block that calls them, which must run the very command CI's TypeScript job runs.
+# Every trigger of the hook matches through its `matched` helper, which fails when grep cannot run (#846): no other
+# grep is in the hook's code, `matched` and `lint_paths` fail on a broken grep, and lint runs on every type check
+# trigger as well as on its own paths.
 def typecheck_gate_self_test() -> None:
     repo = Path(__file__).resolve().parent.parent
     hook = (repo / ".githooks/pre-commit").read_text()
-    paths = re.search(r"^typecheck_paths\(\) \{\n.*?^\}\n", hook, re.S | re.M)
+    helper = re.search(r"^matched\(\) \{\n.*?^\}\n", hook, re.S | re.M)
+    found_paths = re.search(r"^typecheck_paths\(\) \{\n.*?^\}\n", hook, re.S | re.M)
+    found_lint = re.search(r"^lint_paths\(\) \{\n.*?^\}\n", hook, re.S | re.M)
     pinned = re.search(r"^use_pinned_node\(\) \{\n.*?^\}\n", hook, re.S | re.M)
-    assert paths and pinned, "self-test: .githooks/pre-commit has no typecheck_paths or use_pinned_node function"
+    assert helper and found_paths and found_lint and pinned, \
+        "self-test: .githooks/pre-commit has no matched, typecheck_paths, lint_paths or use_pinned_node function"
+    # Each matcher runs with the helper it calls.
+    paths = helper.group(0) + found_paths.group(0)
+    lint = helper.group(0) + found_lint.group(0)
+    # The hook's code, comments left out and the helper cut: no grep of any name is left (`egrep`, `fgrep`, `zgrep`,
+    # a `$GREP`), so no trigger reads a broken grep as "no match" (an `if grep -q` or a `grep ... || true`).
+    def stray_grep(text: str) -> bool:
+        code = "\n".join(line for line in text.replace(helper.group(0), "").splitlines() if not line.lstrip().startswith("#"))
+        return re.search(r"(?<![\w$-])\w*grep\b|\$\{?GREP", code) is not None
+
+    assert not stray_grep(hook), "self-test: a trigger of .githooks/pre-commit runs grep outside `matched`"
+    # Mutation check: each planted form is found, and a comment or the helper itself is not.
+    for planted in ("if egrep -q x <<<\"$names\"; then :; fi", "if fgrep -q x <<<\"$names\"; then :; fi",
+                    "zgrep -q x f || true", "if grep -q x <<<\"$names\"; then :; fi", "$GREP -q x f || true",
+                    "${GREP} -q x f || true", "if /usr/bin/grep -q x f; then :; fi"):
+        assert stray_grep(f"{hook}{planted}\n"), f"self-test: the grep scan misses a planted {planted!r}"
+    assert not stray_grep(f"{hook}# if egrep -q x\n"), "self-test: the grep scan reads a comment as code"
+    lint_block = ('linted="$(lint_paths <<<"$names")" || exit 1\nif [ -n "$typed" ] || [ -n "$linted" ]; then\n'
+                  '  use_pinned_node\n  (cd "$root" && pnpm --silent lint) ||')
+    assert re.search(f"^{re.escape(lint_block)}", hook, re.M), \
+        "self-test: the hook runs `pnpm lint` on the pinned Node when typecheck_paths or lint_paths matches"
     names_line = 'names="$(git -c core.quotePath=false diff --cached --name-only --no-renames)"\n'
     assert re.search(f"^{re.escape(names_line)}", hook, re.M), \
         "self-test: the hook lists every staged path, deletions and both sides of a rename, unquoted"
@@ -5949,14 +5994,21 @@ def typecheck_gate_self_test() -> None:
              "modules/dist/manifest.json", "modules/base/dist/schema.lock.json", "modules/base/test/dist/manifest.json",
              "docs/modules/base/dist/manifest.json", "spec/dist/manifest.json"]
 
-    def match(text: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["bash", "-c", f"set -euo pipefail\n{paths.group(0)}typecheck_paths"], input=text,
+    def match(text: str, env: dict[str, str] | None = None, function: str = "typecheck_paths") -> subprocess.CompletedProcess[str]:
+        source = paths if function == "typecheck_paths" else lint if function == "lint_paths" else helper.group(0)
+        return subprocess.run(["bash", "-c", f"set -euo pipefail\n{source}{function}"], input=text,
                               capture_output=True, text=True, check=False, env=env)
 
     found = match("\n".join(must + never) + "\n")
     assert found.returncode == 0 and found.stdout.splitlines() == must, found
     nothing = match("\n".join(never) + "\n")
     assert nothing.returncode == 0 and nothing.stdout == "", nothing
+    # Lint's own paths: any `.ts` or `.vue`, the lint config, the root manifest and the lockfile.
+    lint_must = ["tools/a.ts", "docs/a.vue", "packages/sdk/src/seal.ts", ".oxlintrc.json", "package.json", "pnpm-lock.yaml"]
+    lint_never = ["packages/sdk/package.json", "tsconfig.json", ".nvmrc", "docs/a.md", "packages/sdk/src/a.tsx",
+                  "docs/.oxlintrc.json", "modules/base/dist/manifest.json"]
+    linted = match("\n".join(lint_must + lint_never) + "\n", function="lint_paths")
+    assert linted.returncode == 0 and linted.stdout.splitlines() == lint_must, linted
     # The hook's own `names=` line, in a repository set to detect renames and quote paths: a `.ts` renamed out of the
     # folders, one deleted and a non-ASCII one added must each reach `typecheck_paths`.
     clean = {k: v for k, v in os.environ.items() if k not in GIT_REPO_VARS}
@@ -5978,7 +6030,7 @@ def typecheck_gate_self_test() -> None:
         src.mkdir(parents=True, exist_ok=True)
         (src / "na\u00efve.ts").write_text("export const n = 1;\n")
         subprocess.run(["git", "add", "."], cwd=root, check=True, capture_output=True, env=clean)
-        listed = subprocess.run(["bash", "-c", f'set -euo pipefail\n{line.group(0)}{paths.group(0)}'
+        listed = subprocess.run(["bash", "-c", f'set -euo pipefail\n{line.group(0)}{paths}'
                                  'typecheck_paths <<<"$names"'], cwd=root, capture_output=True, text=True, check=False,
                                 env=clean)
         want_listed = ["packages/sdk/src/gone.ts", "packages/sdk/src/moved.ts", "packages/sdk/src/na\u00efve.ts"]
@@ -5988,8 +6040,16 @@ def typecheck_gate_self_test() -> None:
         bin_dir.mkdir()
         (bin_dir / "grep").write_text("#!/bin/sh\nexit 2\n")
         (bin_dir / "grep").chmod(0o755)
-        broken = match("packages/sdk/src/seal.ts\n", {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"})
-        assert broken.returncode != 0 and "cannot match the staged paths" in broken.stderr, broken
+        broken_env = {**os.environ, "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}
+        broken = match("packages/sdk/src/seal.ts\n", broken_env)
+        assert broken.returncode != 0 and "cannot match the staged paths for the type check" in broken.stderr, broken
+        broken = match("packages/sdk/src/seal.ts\n", broken_env, "lint_paths")
+        assert broken.returncode != 0 and "cannot match the staged paths for lint" in broken.stderr, broken
+        broken = match("a.rs\n", broken_env, "matched the-rust-files '\\.rs$'")
+        assert broken.returncode != 0 and "cannot match the-rust-files (grep exit status 2)" in broken.stderr, broken
+        # Status 1 (no match) is no failure, and prints nothing.
+        none = match("a.md\n", None, "matched the-rust-files '\\.rs$'")
+        assert none.returncode == 0 and none.stdout == "", none
         want = "v" + (repo / ".nvmrc").read_text().strip()
         for version, ok in (("v1.0.0", False), (want, True)):
             (bin_dir / "node").write_text(f"#!/bin/sh\necho {version}\n")
