@@ -118,7 +118,8 @@ Parked jobs (#753; decisions 2.3 "Parked jobs of a suspended tenant"): `zn_job.s
 admitted, after each read of the suspended tenants (`zn_server::jobs::Unparking`, `crates/zn-server/tests/parked.rs`).
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's
-aggregates never hold the scanners every list needs; insights reuse it (decisions 4.1 part 5).
+aggregates never hold the scanners every list needs; insights reuse it (decisions 4.1 part 5). Tested in
+`crates/zn-sql/tests/aggregate.rs` and `crates/zn-server/tests/aggregates.rs`.
 
 ## Tooling, private research, release checklist
 
