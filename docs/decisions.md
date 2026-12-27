@@ -919,8 +919,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     index); paging (a cursor evaluated once, not keyset pages); limits (the page is an operator
     setting, the data never capped); timeouts (each statement runs under the writer lane's
     `statement_timeout`, the fetch loop under the request deadline, the lock under the writers'
-    `lock_timeout`); rate limit (the delete routes' write allowance); monitoring (the meter counts
-    the walk's statements; redo walks and refusals counted by lane); concurrency (the walk's lock
+    `lock_timeout`); rate limit (the delete routes' write allowance, charged for the rows the walk
+    reaches too, #743); monitoring (the meter counts the walk's statements; redo walks and refusals
+    counted by lane; the rows reached past the roots per route, the pages read per process, both
+    on the request line, #743); concurrency (the walk's lock
     within `ZN_LOCK_CAP`, in id order, and its tally, at most three walks at once one after another,
     #741). Does not apply: caching, queues, replication, sharding (a few statements inside the
     request's transaction).
@@ -26247,8 +26249,18 @@ measurement asks for one).
   tokens. Every row a statement answers, reserved before it is sent and replaced by its answer, costs
   `1 / ZN_WRITE_ROWS_PER_TOKEN` (100) more, settled when the bill drops (a cut request is charged its reserves, a
   statement that failed its reserve, rows answered and rolled back stay charged); debt goes down to one burst,
-  and rows past it are counted as unbilled. Rows a delete cascades and rows the logic's recomputes write are not
-  answered by the write path's statements and not charged yet. Past the allowance, `429 ZN-H443` with
+  and rows past it are counted as unbilled. Rows a delete's walk reaches (deleted by cascade or emptied by
+  `set_null`) are charged with the delete (2026-12-27, #743): Postgres answers no statement for them, but the
+  walk read each one already, so the delete reserves its roots and those rows before it is sent, and its answer
+  charges both, or none when no root was deleted; a delete the database refuses stays charged at that reserve,
+  like every failed statement, and a write run that falls back op by op is charged again op by op, like its
+  rolled-back rows. Rows a walk read before the walk itself failed are counted in its metrics but not charged
+  (no reserve yet: one request, bounded by its timeouts and its token). The charge is an upper bound: a row a
+  walk reaches by two edges (a cascade and a `set_null`, or two `set_null` fields) is charged once per edge,
+  since telling them apart would hold every reached id in memory that grows with the walk. Rows the caller
+  cannot read below a root it may delete move the allowance too: accepted, since they go with the delete
+  anyway and the signal is coarse (100 rows a token, seen only through `Retry-After`). Not charged: the rows the logic's
+  recomputes write and link rows a foreign key removes with their record (counted by #775). Past the allowance, `429 ZN-H443` with
   `Retry-After` (whole seconds, at least 1), before the handler reads anything, the same answer whatever the
   target; a request key is claimed after the token, so a refused request claims nothing (a retry after `ZN-H455`
   may meet it and repeats with its key).
@@ -26285,7 +26297,16 @@ measurement asks for one).
     requests, portal accounts in 7.23's.
   - *Measured*: `zn_write_allowance_total{channel,lane,outcome}`, `zn_write_allowance_rows_total`,
     `zn_write_allowance_unbilled_rows_total`, `zn_write_allowance_principals{class}` (`staff`, `portal`, `ledger`)
-    and `zn_write_allowance_evicted_total{class,debt}`; no tenant label and no audit record. Every path adds no
+    and `zn_write_allowance_evicted_total{class,debt}`; a delete's walks (#743) as
+    `zn_http_request_walk_rows_total{route}` (rows reached past the roots) and the histogram
+    `zn_http_request_walk_pages` (pages one request's walks read, every try counted; one for the process, as the
+    aggregate wait: per route its 20 x 14 series took the HTTP registry past half its budget, 2,609 of 5,000),
+    and on the request line as `walk_rows` and `walk_pages` per route, only for a request that walked (HTTP
+    request lines only, job lines do not carry them yet; the scope's
+    `Walk` cell, set up and handed out on every request, moved `zn-obs/request` from 2,889.8 to 2,989.8 instructions
+    per iteration, +3.5 %, `zn-server/layer` +0.5 % and `zn-server/line` +0.4 %, no new allocation (layer's
+    blocks 34.02 to 34.03 per iteration, one block in 10,000 iterations); measured
+    by `bench-measure.yml` on the pull request's branch); no tenant label and no audit record. Every path adds no
     statement (the round-trip budgets are unchanged). Every take and settle passes one lock of the process: a
     bench with a measured baseline follows (#707). Tests run on a hand-moved clock (`WriteClock::manual`, the
     feature `test-clock`, set only by zn-server's dev-dependency on itself), so no test bounds wall time.

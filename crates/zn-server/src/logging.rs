@@ -33,7 +33,7 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::format::{FieldFn, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
 use tracing_subscriber::registry::LookupSpan;
-use zn_obs::{Aggregates, Ids, LineQueue, Sandbox, Stats};
+use zn_obs::{Aggregates, Ids, LineQueue, Sandbox, Stats, Walk};
 
 /// The level `spec` names (`off`, `error`, `warn`, `info`, `debug`, `trace`, any case), else
 /// `fallback`.
@@ -582,6 +582,9 @@ pub struct RequestLine<'a> {
     /// Its aggregate reads at the aggregate share (written only when there were some:
     /// `aggregate_wait_ms`, and `aggregate_refused` when one was refused; #606).
     pub aggregates: Aggregates,
+    /// Its delete walks (written only when there were some: `walk_rows` past their roots and
+    /// `walk_pages`; #743).
+    pub walk: Walk,
 }
 
 /// Writes `d` in milliseconds with three decimals (`1.500`), by integer arithmetic: float
@@ -688,6 +691,13 @@ impl RequestLine<'_> {
                 );
             }
         }
+        let w = self.walk;
+        if w.walks > 0 {
+            out.push_str(",\"walk_rows\":");
+            push_u64(out, w.rows);
+            out.push_str(",\"walk_pages\":");
+            push_u64(out, u64::from(w.pages));
+        }
         if self.slow {
             out.push_str(",\"slow\":true");
         }
@@ -760,6 +770,13 @@ impl RequestLine<'_> {
                     u64::from(a.refused_tenant) + u64::from(a.refused_total),
                 );
             }
+        }
+        let w = self.walk;
+        if w.walks > 0 {
+            out.push_str(" walk_rows=");
+            push_u64(out, w.rows);
+            out.push_str(" walk_pages=");
+            push_u64(out, u64::from(w.pages));
         }
         if self.slow {
             out.push_str(" slow=true");
@@ -1000,6 +1017,7 @@ mod tests {
             sandbox: Sandbox::default(),
             slow: false,
             aggregates: Aggregates::default(),
+            walk: Walk::default(),
         };
         let mut json = String::new();
         line.write(Format::Json, UNIX_EPOCH, &mut json);
@@ -1201,6 +1219,7 @@ mod tests {
             sandbox: Sandbox::default(),
             slow: false,
             aggregates: Aggregates::default(),
+            walk: Walk::default(),
         };
         // No aggregate read, no aggregate fields; an admitted one carries its wait, a refused one
         // its refusals too (#606).
@@ -1247,5 +1266,64 @@ mod tests {
             text.contains(" aggregate_wait_ms=1.250") && !text.contains("aggregate_refused"),
             "{text}"
         );
+    }
+
+    // ── the delete walks (#743) ──
+
+    #[test]
+    fn a_delete_walk_writes_its_rows_and_pages() {
+        let line = RequestLine {
+            ids: Ids {
+                trace: zn_obs::ids::new_trace(),
+                span: zn_obs::ids::new_span(),
+                sampled: false,
+            },
+            route: "DELETE /api/v1/models/{model}/records/{id}",
+            method: "DELETE",
+            status: Some(204),
+            class: "2xx",
+            code: None,
+            channel: "http",
+            tenant: Some(41),
+            company: None,
+            user: Some(7),
+            elapsed: Duration::from_micros(1500),
+            stats: Stats::default(),
+            sandbox: Sandbox::default(),
+            slow: false,
+            aggregates: Aggregates::default(),
+            walk: Walk::default(),
+        };
+        // No walk, no walk fields.
+        let mut json = String::new();
+        line.write(Format::Json, UNIX_EPOCH, &mut json);
+        let mut text = String::new();
+        line.write(Format::Text, UNIX_EPOCH, &mut text);
+        assert!(
+            !json.contains("walk") && !text.contains("walk"),
+            "{json}{text}"
+        );
+        // A walk that reached nothing past its roots still writes both fields.
+        let mut walk = Walk::default();
+        walk.walks = 2;
+        walk.rows = 249;
+        walk.pages = 3;
+        let walked = RequestLine { walk, ..line };
+        let mut json = String::new();
+        walked.write(Format::Json, UNIX_EPOCH, &mut json);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+        assert_eq!(
+            (v["walk_rows"].clone(), v["walk_pages"].clone()),
+            (249.into(), 3.into()),
+            "{json}"
+        );
+        let mut text = String::new();
+        walked.write(Format::Text, UNIX_EPOCH, &mut text);
+        assert!(text.contains(" walk_rows=249 walk_pages=3"), "{text}");
+        walk.rows = 0;
+        walk.pages = 1;
+        let mut text = String::new();
+        RequestLine { walk, ..line }.write(Format::Text, UNIX_EPOCH, &mut text);
+        assert!(text.contains(" walk_rows=0 walk_pages=1"), "{text}");
     }
 }

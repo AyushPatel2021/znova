@@ -486,3 +486,30 @@ fn the_scrape_carries_the_allowance_families_without_a_tenant_label() -> Result 
         Ok(())
     })?
 }
+
+/// A delete is charged for the rows its walk reaches (#743): the item and its 249 notes, which
+/// Postgres deletes by cascade, are 250 rows, as many as the create that wrote them.
+#[test]
+fn a_deletes_cascaded_rows_are_charged_with_it() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        allow(&s, 60, 100)?;
+        let notes: Vec<Json> = (0..249)
+            .map(|n| json!({ "text": format!("n{n}") }))
+            .collect();
+        let body = json!({ "values": { "title": "Big", "notes": notes } });
+        let (status, _, json) =
+            call(&s, Method::POST, ACME, ITEMS, USER, None, Some(&body)).await?;
+        assert_eq!(status, StatusCode::CREATED, "{json}");
+        let id = json["record"]["id"].as_i64().ok_or("no id")?;
+        assert_eq!(s.state.writes().stats().rows, 250);
+        let path = format!("{ITEMS}/{id}");
+        let (status, _, json) = call(&s, Method::DELETE, ACME, &path, USER, None, None).await?;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{json}");
+        // One token for the request and two for 250 rows: 54 of 60 (57 after the create).
+        let left = tokens(&s, s.acme);
+        assert!((left - 54.0).abs() < 1e-9, "{left}");
+        assert_eq!(s.state.writes().stats().rows, 500);
+        Ok(())
+    })?
+}
