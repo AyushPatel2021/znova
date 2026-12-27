@@ -1532,6 +1532,7 @@ pub(crate) fn reads_any(cond: &Cond, tables: &[&Ident]) -> bool {
         Cond::True
         | Cond::False
         | Cond::Cmp { .. }
+        | Cond::Local { .. }
         | Cond::In { .. }
         | Cond::IsNull { .. }
         | Cond::Like { .. }
@@ -2404,7 +2405,7 @@ mod tests {
             companies: vec![2, 3],
             tz: zn_auth::UTC.to_owned(),
         };
-        let user = crate::caller::Caller::new(&Registry::default(), principal, now, 0)
+        let user = crate::caller::Caller::new(&Registry::default(), principal, now, Some(0))
             .unwrap_or_else(|| panic!("company 3 is one of 2 and 3"));
         let p = super::params(&user, now);
         assert_eq!(

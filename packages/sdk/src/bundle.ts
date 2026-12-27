@@ -340,6 +340,8 @@ function libraryImports(parsed: ReadonlyMap<string, ReturnType<typeof splitImpor
  * process too (`sandbox.ts` rebuilds the bundle to check the sandbox's report), where no flag hides it.
  */
 export function stripQuietly(source: string): string {
+  // In a sandbox the seal pins `emitWarning` (`seal.ts` `sealProcess`) and `--disable-warning` already hides the warning.
+  if (Object.getOwnPropertyDescriptor(process, "emitWarning")?.writable === false) return stripTypeScriptTypes(source, { mode: "strip" });
   const emit = process.emitWarning;
   process.emitWarning = (warning: string | Error, ...rest: unknown[]): void => {
     if (!String(warning instanceof Error ? warning.message : warning).includes("stripTypeScriptTypes")) emit.call(process, warning, ...rest);

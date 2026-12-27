@@ -657,7 +657,7 @@ fn a_list_through_several_sole_rules_holds_each_order_once() -> Result {
             1,
             vec![1],
             zn_engine::compile::Date::UNIX_EPOCH,
-            0,
+            zn_engine::compile::UTC.to_owned(),
         )
         .ok_or("no ctx")?;
         let mut compiler = zn_engine::compile::Compiler::new(reg, &ctx);

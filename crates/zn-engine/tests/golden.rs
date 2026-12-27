@@ -6,6 +6,7 @@ use common::{compile, ctx, errors, registry};
 use serde_json::json;
 use zn_engine::check::code;
 use zn_engine::compile::Compiler;
+use zn_engine::filter::Filter;
 use zn_engine::registry::{Operation, Registry};
 
 #[test]
@@ -60,7 +61,7 @@ fn leaves_per_kind() {
         ),
         (
             json!(["last_contacted", "<", {"$date": "today"}]),
-            "t0.last_contacted < ts 2024-01-31T00:00:00+01:00",
+            "t0.last_contacted < local 2024-01-31 Europe/Brussels",
         ),
         (
             json!(["last_contacted", ">=", "2024-01-01T10:00:00Z"]),
@@ -68,7 +69,7 @@ fn leaves_per_kind() {
         ),
         (
             json!(["last_contacted", ">=", "2024-01-01"]),
-            "t0.last_contacted >= ts 2024-01-01T00:00:00+01:00",
+            "t0.last_contacted >= local 2024-01-01 Europe/Brussels",
         ),
         (json!(["owner", "=", {"$ctx": "user"}]), "t0.owner = 7"),
         (
@@ -84,7 +85,7 @@ fn leaves_per_kind() {
         (json!(["id", "in", [1, 2]]), "t0.id IN [1, 2]"),
         (
             json!(["created_at", ">=", "2024-01-01"]),
-            "t0.created_at >= ts 2024-01-01T00:00:00+01:00",
+            "t0.created_at >= local 2024-01-01 Europe/Brussels",
         ),
         (
             json!(["created_by", "not_in", [1]]),
@@ -238,23 +239,23 @@ fn negation_lists_and_days() {
         ),
         (
             json!(["last_contacted", "=", "2024-01-10"]),
-            "(t0.last_contacted >= ts 2024-01-10T00:00:00+01:00 AND t0.last_contacted < ts 2024-01-11T00:00:00+01:00)",
+            "(t0.last_contacted >= local 2024-01-10 Europe/Brussels AND t0.last_contacted < local 2024-01-11 Europe/Brussels)",
         ),
         (
             json!(["last_contacted", "!=", {"$date": "today"}]),
-            "NOT (t0.last_contacted >= ts 2024-01-31T00:00:00+01:00 AND t0.last_contacted < ts 2024-02-01T00:00:00+01:00)",
+            "NOT (t0.last_contacted >= local 2024-01-31 Europe/Brussels AND t0.last_contacted < local 2024-02-01 Europe/Brussels)",
         ),
         (
             json!(["last_contacted", "<=", "2024-01-10"]),
-            "t0.last_contacted < ts 2024-01-11T00:00:00+01:00",
+            "t0.last_contacted < local 2024-01-11 Europe/Brussels",
         ),
         (
             json!(["last_contacted", ">", "2024-01-10"]),
-            "t0.last_contacted >= ts 2024-01-11T00:00:00+01:00",
+            "t0.last_contacted >= local 2024-01-11 Europe/Brussels",
         ),
         (
             json!(["last_contacted", "in", ["2024-01-10", "2024-01-12"]]),
-            "((t0.last_contacted >= ts 2024-01-10T00:00:00+01:00 AND t0.last_contacted < ts 2024-01-11T00:00:00+01:00) OR (t0.last_contacted >= ts 2024-01-12T00:00:00+01:00 AND t0.last_contacted < ts 2024-01-13T00:00:00+01:00))",
+            "((t0.last_contacted >= local 2024-01-10 Europe/Brussels AND t0.last_contacted < local 2024-01-11 Europe/Brussels) OR (t0.last_contacted >= local 2024-01-12 Europe/Brussels AND t0.last_contacted < local 2024-01-13 Europe/Brussels))",
         ),
         (
             json!(["last_contacted", "=", "2024-01-10T08:00:00Z"]),
@@ -316,4 +317,100 @@ fn foreign_handles() {
     assert_eq!(err[0].code, code::INTERNAL);
     let shown = err[0].to_string();
     assert!(shown.starts_with("ZN-F299 at /: "), "{shown}");
+}
+
+// ── a date's midnight in its own offset (#810) ──
+
+#[test]
+fn a_day_for_a_datetime_is_local_midnights_in_the_callers_zone() {
+    let reg = registry();
+    let cases = [
+        // A summer day for a user whose offset today (31 January) is +01:00: the same zone, never
+        // today's offset, so Postgres resolves it at +02:00.
+        (
+            json!(["last_contacted", "=", "2024-07-01"]),
+            "(t0.last_contacted >= local 2024-07-01 Europe/Brussels AND t0.last_contacted < local 2024-07-02 Europe/Brussels)",
+        ),
+        (
+            json!(["last_contacted", "<", "2024-07-01"]),
+            "t0.last_contacted < local 2024-07-01 Europe/Brussels",
+        ),
+        (
+            json!(["last_contacted", ">=", "2024-07-01"]),
+            "t0.last_contacted >= local 2024-07-01 Europe/Brussels",
+        ),
+        // Days and instants in one list: a day is its range, an instant itself.
+        (
+            json!([
+                "last_contacted",
+                "in",
+                ["2024-07-01", "2024-01-10T08:00:00Z"]
+            ]),
+            "((t0.last_contacted >= local 2024-07-01 Europe/Brussels AND t0.last_contacted < local 2024-07-02 Europe/Brussels) OR t0.last_contacted = ts 2024-01-10T08:00:00Z)",
+        ),
+        (
+            json!(["last_contacted", "not_in", ["2024-01-10T08:00:00Z", {"$date": "today"}]]),
+            "NOT (t0.last_contacted = ts 2024-01-10T08:00:00Z OR (t0.last_contacted >= local 2024-01-31 Europe/Brussels AND t0.last_contacted < local 2024-02-01 Europe/Brussels))",
+        ),
+        // Instants alone keep the plain list.
+        (
+            json!(["last_contacted", "in", ["2024-01-10T08:00:00Z"]]),
+            "t0.last_contacted IN [ts 2024-01-10T08:00:00Z]",
+        ),
+    ];
+    for (filter, want) in cases {
+        assert_eq!(
+            compile(&reg, "contacts:contact", &filter, "contacts"),
+            want,
+            "{filter}"
+        );
+    }
+}
+
+#[test]
+fn a_day_beside_a_refused_value_adds_no_finding_of_its_own() {
+    let reg = registry();
+    // The day reaches `scalar` only beside a value it refuses: that value alone is reported.
+    for (bad, at) in [
+        (json!(["last_contacted", "in", ["2024-07-01", 5]]), "/2/1"),
+        (
+            json!(["last_contacted", "in", [{"$date": "today"}, "2024-07-01T25:00:00Z"]]),
+            "/2/1",
+        ),
+    ] {
+        assert_eq!(
+            errors(&reg, "contacts:contact", &bad, "contacts"),
+            [(code::VALUE_TYPE, at.to_owned())],
+            "{bad}"
+        );
+    }
+    let null = json!(["last_contacted", "in", ["2024-07-01", null]]);
+    assert_eq!(
+        errors(&reg, "contacts:contact", &null, "contacts"),
+        [(code::NULL_IN_LIST, "/2/1".to_owned())]
+    );
+    let expr = json!(["last_contacted", "in", ["2024-07-01", {"$date": "today+x"}]]);
+    assert_eq!(
+        errors(&reg, "contacts:contact", &expr, "contacts"),
+        [(code::DATE_EXPR, "/2/1".to_owned())]
+    );
+}
+
+#[test]
+fn a_role_runs_days_are_in_utc() {
+    let reg = registry();
+    let ctx = common::role_ctx();
+    let filter = Filter::from_json(&json!(["last_contacted", "=", "2024-07-01"]))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let cond = Compiler::new(&reg, &ctx)
+        .filter(
+            common::handle(&reg, "contacts:contact"),
+            &filter,
+            "contacts",
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(
+        common::show(&cond),
+        "(t0.last_contacted >= local 2024-07-01 UTC AND t0.last_contacted < local 2024-07-02 UTC)"
+    );
 }

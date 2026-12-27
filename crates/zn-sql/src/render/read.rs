@@ -620,6 +620,7 @@ fn cond_names<'q>(c: &'q Cond, alias: &Ident, out: &mut BTreeSet<&'q Ident>) {
     match c {
         Cond::True | Cond::False => {}
         Cond::Cmp { col, .. }
+        | Cond::Local { col, .. }
         | Cond::In { col, .. }
         | Cond::IsNull { col, .. }
         | Cond::Like { col, .. } => name(col, alias, out),
@@ -916,6 +917,7 @@ fn within(c: &Cond, left: &mut usize) -> bool {
         Cond::True
         | Cond::False
         | Cond::Cmp { .. }
+        | Cond::Local { .. }
         | Cond::In { .. }
         | Cond::IsNull { .. }
         | Cond::Like { .. }
