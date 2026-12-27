@@ -508,17 +508,7 @@ impl fmt::Display for DbError {
                 "the rows below a delete kept changing while it locked them ({tries} walks); \
                  nothing was deleted, retry shortly"
             ),
-            Self::AggregateBusy { .. } => self.fmt_aggregate(f),
-            Self::Money { state, at, row } => {
-                write!(f, "{}", state.describe())?;
-                if let Some(at) = at {
-                    write!(f, " (at {at})")?;
-                }
-                if let Some(row) = row {
-                    write!(f, " (record {row})")?;
-                }
-                Ok(())
-            }
+            Self::AggregateBusy { .. } | Self::Money { .. } => self.fmt_late(f),
         }
     }
 }
@@ -598,6 +588,24 @@ fn verdict(sqlstate: &str, detail: Option<&str>) -> Option<DbError> {
         return Some(DbError::Series { rule, ids });
     }
     Verdict::from_sqlstate(sqlstate, rule).map(|verdict| DbError::Verdict { verdict, op, ids })
+}
+
+impl DbError {
+    /// The text of [`DbError::AggregateBusy`] and [`DbError::Money`] after their code; for money,
+    /// what was refused, its index and record, never the value.
+    fn fmt_late(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::Money { state, at, row } = self else {
+            return self.fmt_aggregate(f);
+        };
+        f.write_str(state.describe())?;
+        if let Some(at) = at {
+            write!(f, " (at {at})")?;
+        }
+        if let Some(row) = row {
+            write!(f, " (record {row})")?;
+        }
+        Ok(())
+    }
 }
 
 /// A money function's raise (`ZNM01`-`ZNM04`, `DETAIL` `{"at": n[, "owner": id]}` or none) as its

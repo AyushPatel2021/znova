@@ -489,8 +489,8 @@ fn round(
 ) -> Result<(), RenderError> {
     let Digits {
         s: scale,
-        pow: p,
-        unit: u,
+        pow: pow10,
+        unit: unit10,
     } = digits(scale, at)?;
     let t = format!("trunc(\"v\", {scale})");
     let cut = match mode {
@@ -506,13 +506,14 @@ fn round(
             w.push(")");
             return Ok(());
         }
-        Rounding::Up => format!("{t} + sign(\"v\" - {t}) * {u}"),
-        Rounding::Floor => format!("{t} - CASE WHEN \"v\" < {t} THEN {u} ELSE 0 END"),
-        Rounding::Ceiling => format!("{t} + CASE WHEN \"v\" > {t} THEN {u} ELSE 0 END"),
+        Rounding::Up => format!("{t} + sign(\"v\" - {t}) * {unit10}"),
+        Rounding::Floor => format!("{t} - CASE WHEN \"v\" < {t} THEN {unit10} ELSE 0 END"),
+        Rounding::Ceiling => format!("{t} + CASE WHEN \"v\" > {t} THEN {unit10} ELSE 0 END"),
         // A tie whose truncated digits are even keeps them; anything else rounds half up, which
         // is the even neighbour at a tie.
         Rounding::HalfEven => format!(
-            "CASE WHEN abs(\"v\" - {t}) * 2 = {u} AND mod(trunc(\"v\" * {p}), 2) = 0 THEN {t} \
+            "CASE WHEN abs(\"v\" - {t}) * 2 = {unit10} AND mod(trunc(\"v\" * {pow10}), 2) = 0 \
+             THEN {t} \
              ELSE round(\"v\", {scale}) END"
         ),
     };
@@ -540,7 +541,9 @@ fn div(
     at: At,
 ) -> Result<(), RenderError> {
     let Digits {
-        pow: p, unit: u, ..
+        pow: pow10,
+        unit: unit10,
+        ..
     } = digits(scale, at)?;
     let k = w.fence();
     let away = "sign(\"n\") * sign(\"d\")";
@@ -564,14 +567,14 @@ fn div(
     w.push("(SELECT (");
     w.push(&q);
     w.push(") * ");
-    w.push(&u);
+    w.push(&unit10);
     w.push(
         " FROM (SELECT div(\"n\", \"d\") AS \"q\", mod(\"n\", \"d\") AS \"r\", \"n\", \"d\" \
          FROM (SELECT ",
     );
     node(w, num, at)?;
     w.push(" * ");
-    w.push(&p);
+    w.push(&pow10);
     w.push(" AS \"n\", NULLIF(");
     node(w, den, at)?;
     w.push(", 0) AS \"d\" OFFSET 0) AS \"zn$e");
@@ -733,23 +736,20 @@ fn mix_open(w: &mut Writer, mix: Option<&Mix>, rows: &Ident, at: At) -> Result<(
     w.push("CASE WHEN ");
     w.push(crate::money::MIXED_FUNCTION);
     w.push("(");
-    match &mix.owner {
-        Some(owner) => {
-            w.push("bool_and(");
-            w.ident(rows);
-            w.push(".");
-            w.ident(&mix.term);
-            w.push(" = ");
-            column(w, owner, None, at)?;
-            w.push(") IS FALSE");
-        }
-        None => {
-            w.push("count(DISTINCT ");
-            w.ident(rows);
-            w.push(".");
-            w.ident(&mix.term);
-            w.push(") > 1");
-        }
+    if let Some(owner) = &mix.owner {
+        w.push("bool_and(");
+        w.ident(rows);
+        w.push(".");
+        w.ident(&mix.term);
+        w.push(" = ");
+        column(w, owner, None, at)?;
+        w.push(") IS FALSE");
+    } else {
+        w.push("count(DISTINCT ");
+        w.ident(rows);
+        w.push(".");
+        w.ident(&mix.term);
+        w.push(") > 1");
     }
     w.push(", ");
     w.ident(at.row);
@@ -770,7 +770,8 @@ fn mix_close(w: &mut Writer, mix: Option<&Mix>) {
 /// OFFSET 0) AS "zn$k<k>" OFFSET 0) AS "zn$m<k>")`: `value` with its currency's decimals at hand.
 fn money(w: &mut Writer, m: &Money, at: At) -> Result<(), RenderError> {
     let outer = &m.currency.alias;
-    let stored_row = !(*outer == *at.sub.target && !at.sub.stored);
+    // An insert's target row has nothing stored: its currency is the new value, its tenant `$1`.
+    let stored_row = *outer != *at.sub.target || at.sub.stored;
     if stored_row && *outer != *at.sub.target && !w.in_scope(outer) {
         return Err(RenderError::UnknownAlias(outer.as_str().to_owned()));
     }

@@ -535,48 +535,9 @@ pub(crate) fn update_with(
         crate::sequence::fill_set(&mut w, f, &q.from.alias, &q.columns, &kinds, ROWS);
     }
     if let Some(s) = &formulas {
-        for (i, (c, e)) in q.computed.iter().enumerate() {
-            w.push(", ");
-            w.ident(c);
-            w.push(" = ");
-            if let Some(f) = money::fit_of(&q.money, c) {
-                let cell = update_currency(q, &kinds, f);
-                money::fit(
-                    &mut w,
-                    f,
-                    |w| expr(w, e, s, i),
-                    cell,
-                    Some(&q.from.alias),
-                    ROWS,
-                )?;
-            } else {
-                expr(&mut w, e, s, i)?;
-            }
-        }
+        update_computed(&mut w, q, &kinds, s)?;
     }
-    // Re-fit: a money column the update leaves out, whose currency column it writes.
-    for f in q.money.iter().filter(|f| {
-        !q.columns.contains(&f.column)
-            && !q.computed.iter().any(|(c, _)| *c == f.column)
-            && q.columns.contains(&f.currency)
-    }) {
-        w.push(", ");
-        w.ident(&f.column);
-        w.push(" = ");
-        let cell = update_currency(q, &kinds, f);
-        let stored = Col {
-            alias: q.from.alias.clone(),
-            column: f.column.clone(),
-        };
-        money::fit(
-            &mut w,
-            f,
-            |w| w.col(&stored),
-            cell,
-            Some(&q.from.alias),
-            ROWS,
-        )?;
-    }
+    refit(&mut w, q, &kinds)?;
     w.push(" FROM (VALUES ");
     for (n, (id, row)) in q.rows.iter().enumerate() {
         w.push(if n == 0 { "(" } else { ", (" });
@@ -1144,4 +1105,46 @@ fn update_currency(q: &Update, kinds: &[Option<Kind>], f: &Fit) -> money::Cell {
         Some(_) => money::Cell::Null,
         None => money::Cell::Stored,
     }
+}
+
+/// `, "f" = <formula>` for each computed column of an update, through the fit when it is money.
+fn update_computed(
+    w: &mut Writer,
+    q: &Update,
+    kinds: &[Option<Kind>],
+    s: &Subst,
+) -> Result<(), RenderError> {
+    for (i, (c, e)) in q.computed.iter().enumerate() {
+        w.push(", ");
+        w.ident(c);
+        w.push(" = ");
+        if let Some(f) = money::fit_of(&q.money, c) {
+            let cell = update_currency(q, kinds, f);
+            money::fit(w, f, |w| expr(w, e, s, i), cell, Some(&q.from.alias), ROWS)?;
+        } else {
+            expr(w, e, s, i)?;
+        }
+    }
+    Ok(())
+}
+
+/// `, "c" = zn_money_fit("<alias>"."c", <decimals of the new currency>, <at>)` for each money
+/// column an update leaves out whose currency column it writes: the re-fit to the new currency.
+fn refit(w: &mut Writer, q: &Update, kinds: &[Option<Kind>]) -> Result<(), RenderError> {
+    for f in q.money.iter().filter(|f| {
+        !q.columns.contains(&f.column)
+            && !q.computed.iter().any(|(c, _)| *c == f.column)
+            && q.columns.contains(&f.currency)
+    }) {
+        w.push(", ");
+        w.ident(&f.column);
+        w.push(" = ");
+        let cell = update_currency(q, kinds, f);
+        let stored = Col {
+            alias: q.from.alias.clone(),
+            column: f.column.clone(),
+        };
+        money::fit(w, f, |w| w.col(&stored), cell, Some(&q.from.alias), ROWS)?;
+    }
+    Ok(())
 }

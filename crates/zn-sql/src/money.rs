@@ -10,7 +10,7 @@
 //! - `zn_money_d(d int8) RETURNS int4`: the decimals of a currency cut, `d` itself from 0 to
 //!   [`MAX_DECIMALS`], else `ZNM04` for a null one (no currency) and `ZNM03` for any other. One
 //!   check for all six rounding modes, so a cut raises whatever its operands hold (decisions 7.20
-//!   "As built", MO1v).
+//!   "As built", the vectors).
 //! - `zn_pow10(d int4)`, `zn_unit10(d int4) RETURNS numeric`: `10^d` and `10^-d` from constant
 //!   tables, `ZNM03` outside 0 to [`MAX_DECIMALS`]. Each element of a table keeps its own scale,
 //!   so a cut gives the text the fixed-digits form gives.

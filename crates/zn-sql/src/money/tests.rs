@@ -124,7 +124,23 @@ fn each_state_has_its_code_and_others_are_not_ours() {
         assert_eq!(MoneyState::from_sqlstate(sqlstate), Some(state));
         assert_eq!(state.sqlstate(), sqlstate);
         assert_eq!(state.code(), code);
-        assert!(!state.describe().is_empty());
+        let e = crate::DbError::Money {
+            state,
+            at: Some(3),
+            row: Some(9),
+        };
+        assert_eq!(e.code(), code);
+        assert_eq!(e.sqlstate(), Some(sqlstate));
+        assert_eq!(
+            e.to_string(),
+            format!("{code}: {} (at 3) (record 9)", state.describe())
+        );
+        let bare = crate::DbError::Money {
+            state,
+            at: None,
+            row: None,
+        };
+        assert_eq!(bare.to_string(), format!("{code}: {}", state.describe()));
     }
     for other in ["ZNM00", "ZNM05", "ZNV01", "22003", ""] {
         assert_eq!(MoneyState::from_sqlstate(other), None, "{other}");
