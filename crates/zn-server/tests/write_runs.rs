@@ -1351,3 +1351,50 @@ fn a_run_deleting_records_the_set_updated_writes_what_op_by_op_writes() -> Resul
         Ok(())
     })?
 }
+
+/// A write set deleting two orders is charged for the orders and the three lines their walk
+/// reaches (#743), the same whether the deletes go as one run or op by op; and a delete the
+/// database refuses (`ZN-H417`, a line restricting its order) stays charged at its reserve: the
+/// order and the two lines its walk reached.
+#[test]
+fn a_write_sets_deletes_are_charged_for_the_rows_their_walks_reach() -> Result {
+    zn_sql::block_on(async {
+        let pair = pair().await?;
+        for s in &pair {
+            let before = s.state.writes().stats().rows;
+            let (answer, _) = run(s, &json!([delete(3), delete(4)])).await?;
+            assert_eq!(answer.0, StatusCode::OK, "{}", answer.1);
+            assert_eq!(
+                s.state.writes().stats().rows - before,
+                5,
+                "two orders, three lines"
+            );
+        }
+        let pair = pair_with(&|sales| {
+            add_field(
+                sales,
+                "sales:order_line",
+                json!({ "name": "alt_order", "stable_id": 93, "label": "Other order",
+                        "help": "An order this line also belongs to",
+                        "type": { "kind": "ref", "target": "sales:order", "on_delete": "restrict" } }),
+            )
+        })
+        .await?;
+        for s in &pair {
+            let a = s.acme.0;
+            s.owner(&format!(
+                "UPDATE sales_order_line SET alt_order = 3 WHERE tenant_id = {a} AND id = 3"
+            ))
+            .await?;
+            let before = s.state.writes().stats().rows;
+            let answer = s.delete(ACME, MIA, "sales:order", 3).await?;
+            assert_eq!(common::err(&answer).1, "ZN-H417", "{}", answer.1);
+            assert_eq!(
+                s.state.writes().stats().rows - before,
+                3,
+                "the order, two lines"
+            );
+        }
+        Ok(())
+    })?
+}

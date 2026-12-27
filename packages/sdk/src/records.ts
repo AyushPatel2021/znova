@@ -76,6 +76,16 @@ const CODE_WRITE = "ZN-M055";
 const CODE_MAIL = "ZN-M108";
 const CODE_READ = "ZN-M052";
 const CODE_COMPANIES_PAGE = "ZN-L620";
+/** A cut to the currency evaluated without its decimals: the glue passes none (internal). */
+const CODE_NO_DECIMALS = "ZN-S360";
+/** A currency's decimals outside 0 to 18. */
+const CODE_DECIMALS = "ZN-S363";
+/** A record whose currency has no decimals: no currency, or one the caller cannot read. */
+const CODE_NO_CURRENCY = "ZN-H411";
+/** A sum of children's money that mixes currencies. */
+const CODE_MIXED = "ZN-H871";
+/** The most decimals a currency declares (decisions 7.20 part 2). */
+const MAX_CURRENCY_DECIMALS = 18;
 
 /** An id as decimal text. */
 const DIGITS = /^-?[0-9]+$/;
@@ -214,8 +224,8 @@ const NONE: readonly string[] = freeze([]);
  */
 export const SYSTEM_VALUES: readonly string[] = freeze(["version", "created_at", "updated_at", "created_by", "updated_by"]);
 
-/** Compiled formulas, by formula and decimal library. */
-const formulas = new WeakMapOf<FormulaJson, WeakMap<Decimal, (row: Record<string, unknown>) => string | null>>();
+/** Compiled formulas, by formula and decimal library, and by money context when there is one. */
+const formulas = new WeakMapOf<FormulaJson, WeakMap<Decimal, Compiled>>();
 
 /** The getter of one field, specialised by kind. */
 function getter(name: string, col: Col): (this: Base) => unknown {
@@ -487,19 +497,19 @@ export function defaults(get: (ctx: unknown) => unknown, name: string, out: Col,
  * A formula over the batch, with no module code (`formula.ts`): compiled once (`compileFormula`, kept per
  * formula like the record class per shape), never for a batch without rows.
  */
-export function formula(ast: FormulaJson, name: string, out: Col, shape: Shape, batch: Batch, dec: Decimal): ColumnsResult {
+export function formula(ast: FormulaJson, name: string, out: Col, shape: Shape, batch: Batch, dec: Decimal, money?: FormulaMoney): ColumnsResult {
   const values: (string | null)[] = new ArrayOf<string | null>(batch.length);
   if (batch.length > 0) {
     const Row = rowClass(shape);
-    const run = compiled(ast, dec);
+    const run = compiled(ast, dec, money);
     for (let i = 0; i < batch.length; i += 1) values[i] = run(new Row(batch, i) as unknown as Record<string, unknown>);
   }
   return columnOf(name, out, values);
 }
 
 /** The value of `ast` for one record (`compileFormula` for a single use). */
-export function evaluate(ast: FormulaJson, row: Record<string, unknown>, dec: Decimal): string | null {
-  return compileFormula(ast, dec)(row);
+export function evaluate(ast: FormulaJson, row: Record<string, unknown>, dec: Decimal, money?: FormulaMoney): string | null {
+  return compileFormula(ast, dec, money)(row);
 }
 
 function decimalOf(v: unknown): Operand {
@@ -1111,16 +1121,22 @@ function createdHandle(v: unknown, rec: Recorder): CreatedHandle | undefined {
 
 // ── Formulas compiled once ──
 
-function compiled(ast: FormulaJson, dec: Decimal): (row: Record<string, unknown>) => string | null {
+function compiled(ast: FormulaJson, dec: Decimal, money: FormulaMoney | undefined): Run {
   let byDec = weakGet(formulas, ast);
   if (byDec === undefined) {
     byDec = new WeakMapOf();
     weakSet(formulas, ast, byDec);
   }
-  let run = weakGet(byDec, dec);
+  let entry = weakGet(byDec, dec);
+  if (entry === undefined) {
+    entry = { plain: undefined, money: new WeakMapOf() };
+    weakSet(byDec, dec, entry);
+  }
+  if (money === undefined) return (entry.plain ??= compileFormula(ast, dec));
+  let run = weakGet(entry.money, money);
   if (run === undefined) {
-    run = compileFormula(ast, dec);
-    weakSet(byDec, dec, run);
+    run = compileFormula(ast, dec, money);
+    weakSet(entry.money, money, run);
   }
   return run;
 }
@@ -1130,13 +1146,26 @@ function compiled(ast: FormulaJson, dec: Decimal): (row: Record<string, unknown>
  * once; values between nodes stay parsed (`Parsed`) and only the result is formatted. A field or literal
  * alone is its text as read; null when an operand has none or a division is by zero.
  */
-export function compileFormula(ast: FormulaJson, dec: Decimal): (row: Record<string, unknown>) => string | null {
+export function compileFormula(ast: FormulaJson, dec: Decimal, money?: FormulaMoney): Run {
   if (holds(ast, "value")) {
     const text = ast.value;
     return () => text;
   }
-  const run = compileNode(ast, dec);
+  const cuts = cutsToCurrency(ast);
+  if (cuts && money === undefined) throw fail(CODE_NO_DECIMALS, "a formula cuts to the currency's decimals, but its evaluator was given none (internal)");
+  const ctx: MoneyCtx | undefined = money === undefined ? undefined : { d: 0, money };
+  const run = compileNode(ast, dec, ctx);
+  if (!cuts || ctx === undefined) {
+    return (row) => {
+      const v = run(row);
+      return v === null || typeof v === "string" ? v : dec.formatDecimal(v);
+    };
+  }
+  // The decimals, read once per record before any operand (decisions 7.20 "As built", MO1v): every cut to the
+  // currency takes this one value, also inside a sum's terms.
+  const steps = pathSteps(ctx.money.decimals);
   return (row) => {
+    ctx.d = decimalsOf(walk(row, steps));
     const v = run(row);
     return v === null || typeof v === "string" ? v : dec.formatDecimal(v);
   };
@@ -1159,7 +1188,7 @@ function walk(row: Record<string, unknown>, steps: readonly string[]): unknown {
   return at;
 }
 
-function compileNode(ast: FormulaJson, dec: Decimal): Node {
+function compileNode(ast: FormulaJson, dec: Decimal, ctx: MoneyCtx | undefined): Node {
   if (holds(ast, "field")) {
     const steps = pathSteps(ast.field);
     return (row) => decimalOf(walk(row, steps));
@@ -1172,9 +1201,11 @@ function compileNode(ast: FormulaJson, dec: Decimal): Node {
   if (ast.op === "sum") {
     const steps = pathSteps(ast.path);
     const path = ast.path;
-    const term = compileNode(ast.of, dec);
+    const term = compileNode(ast.of, dec, ctx);
+    const mixed = mixCheck(ast, ctx);
     return (row) => {
       const items = walk(row, steps);
+      if (mixed !== undefined && isArray(items)) mixed(row, items as Record<string, unknown>[]);
       if (!isArray(items)) throw new TypeErrorOf(`${path} is not a list of records`);
       const present: Parsed[] = [];
       const list = items as Record<string, unknown>[];
@@ -1186,16 +1217,23 @@ function compileNode(ast: FormulaJson, dec: Decimal): Node {
     };
   }
   if (ast.op === "round") {
-    const x = compileNode(ast.args[0], dec);
+    const x = compileNode(ast.args[0], dec, ctx);
     const { scale } = ast;
     const mode = modeOf(ast);
+    if (scale === CURRENCY_SCALE) {
+      const at = currencyCtx(ctx);
+      return (row) => {
+        const a = x(row);
+        return a === null ? null : dec.roundParsed(parsed(a, dec), at.d, mode);
+      };
+    }
     return (row) => {
       const a = x(row);
       return a === null ? null : dec.roundParsed(parsed(a, dec), scale, mode);
     };
   }
-  const x = compileNode(ast.args[0], dec);
-  const y = compileNode(ast.args[1], dec);
+  const x = compileNode(ast.args[0], dec, ctx);
+  const y = compileNode(ast.args[1], dec, ctx);
   switch (ast.op) {
     case "add":
       return (row) => {
@@ -1222,6 +1260,14 @@ function compileNode(ast: FormulaJson, dec: Decimal): Node {
       }
       const { scale } = ast;
       const mode = modeOf(ast);
+      if (scale === CURRENCY_SCALE) {
+        const at = currencyCtx(ctx);
+        return (row) => {
+          const a = x(row);
+          const b = y(row);
+          return a === null || b === null ? null : dec.mulParsed(parsed(a, dec), parsed(b, dec), at.d, mode);
+        };
+      }
       return (row) => {
         const a = x(row);
         const b = y(row);
@@ -1231,6 +1277,16 @@ function compileNode(ast: FormulaJson, dec: Decimal): Node {
     default: {
       const { scale } = ast;
       const mode = modeOf(ast);
+      if (scale === CURRENCY_SCALE) {
+        const at = currencyCtx(ctx);
+        return (row) => {
+          const a = x(row);
+          const b = y(row);
+          if (a === null || b === null) return null;
+          if (typeof b === "object" ? b.units === 0n : exec(ZERO, b) !== null) return null;
+          return dec.divParsed(parsed(a, dec), parsed(b, dec), at.d, mode);
+        };
+      }
       return (row) => {
         const a = x(row);
         const b = y(row);
@@ -1355,4 +1411,136 @@ function refuseSystem(proto: object, loaded: Shape): void {
       },
     });
   }
+}
+
+// ── Money in formulas (decisions 7.20 part 5) ──
+
+/** What a cut to the currency rounds to, as the manifest writes it (`formula.ts` `CURRENCY_SCALE`). */
+const CURRENCY_SCALE = "currency";
+
+/**
+ * The money context of a formula, from the glue: the path of the target currency's decimals, which every cut
+ * to the currency reads (once per record); and, for the run-time mix check of a sum of children's money, the
+ * target's currency reference, each relation's currency reference on its rows, the money fields of those rows
+ * (`lines.charge`: a sum whose term reads one is checked, a sum of a decimal term never is) and the target's
+ * kind (into money every term is in the owner's currency; into a decimal the terms share one).
+ */
+export interface FormulaMoney {
+  readonly decimals: string;
+  readonly currency?: string;
+  readonly terms?: Readonly<Record<string, string>>;
+  readonly money?: readonly string[];
+  readonly into?: "money" | "decimal";
+}
+
+/** A compiled formula: one function of a record. */
+type Run = (row: Record<string, unknown>) => string | null;
+
+/** A formula's compiled forms for one decimal library: without a money context, and per context. */
+interface Compiled {
+  plain: Run | undefined;
+  readonly money: WeakMap<FormulaMoney, Run>;
+}
+
+/** The money context while a record is evaluated: `d` is the record's decimals, set before any operand. */
+interface MoneyCtx {
+  d: number;
+  readonly money: FormulaMoney;
+}
+
+/** The context of a cut to the currency; one compiled without one is an internal error. */
+function currencyCtx(ctx: MoneyCtx | undefined): MoneyCtx {
+  if (ctx === undefined) throw fail(CODE_NO_DECIMALS, "a formula cuts to the currency's decimals, but its evaluator was given none (internal)");
+  return ctx;
+}
+
+/** Whether a cut in `ast` rounds to the currency's decimals (`formula.ts` `hasCurrencyCut`, with own keys only). */
+function cutsToCurrency(ast: FormulaJson): boolean {
+  if (holds(ast, "field") || holds(ast, "value")) return false;
+  if (ast.op === "sum") return cutsToCurrency(ast.of);
+  if (holds(ast, "scale") && ast.scale === CURRENCY_SCALE) return true;
+  for (let i = 0; i < ast.args.length; i += 1) {
+    const arg = ast.args[i];
+    if (arg !== undefined && cutsToCurrency(arg)) return true;
+  }
+  return false;
+}
+
+/** The fields `ast` reads, relative to its record, into `out`. */
+function fieldsOf(ast: FormulaJson, prefix: string, out: string[]): void {
+  if (holds(ast, "field")) {
+    push(out, prefix + ast.field);
+    return;
+  }
+  if (holds(ast, "value")) return;
+  if (ast.op === "sum") {
+    fieldsOf(ast.of, `${prefix}${ast.path}.`, out);
+    return;
+  }
+  for (let i = 0; i < ast.args.length; i += 1) {
+    const arg = ast.args[i];
+    if (arg !== undefined) fieldsOf(arg, prefix, out);
+  }
+}
+
+/** A currency reference's value as text: an id, or a related record's `id`; null for none. */
+function currencyKey(v: unknown): string | null {
+  if (v === null || v === undefined) return null;
+  if (typeof v === "string") return v;
+  if (typeof v === "bigint" || typeof v === "number") return StringOf(v);
+  if (typeof v === "object") return currencyKey((v as Record<string, unknown>)["id"]);
+  throw new TypeErrorOf(`a currency reference is ${typeof v}`);
+}
+
+/**
+ * The run-time mix check of `sum` (ZN-H871), when the context names the relation's currency and the term reads
+ * one of its money fields; undefined otherwise. Every row counts, also one whose term is null, and a null
+ * currency never mixes.
+ */
+function mixCheck(sum: Extract<FormulaJson, { readonly op: "sum" }>, ctx: MoneyCtx | undefined): ((row: Record<string, unknown>, items: readonly Record<string, unknown>[]) => void) | undefined {
+  if (ctx === undefined) return undefined;
+  const { money } = ctx;
+  const terms = hasOwn(money, "terms") ? money.terms : undefined;
+  const owner = hasOwn(money, "currency") ? money.currency : undefined;
+  const fields = hasOwn(money, "money") ? money.money : undefined;
+  if (terms === undefined || owner === undefined || fields === undefined || !hasOwn(terms, sum.path)) return undefined;
+  const step = terms[sum.path] ?? "";
+  const moneyFields = setOf(fields);
+  const read: string[] = [];
+  fieldsOf(sum.of, `${sum.path}.`, read);
+  let reads = false;
+  for (let i = 0; i < read.length; i += 1) if (setHas(moneyFields, read[i] ?? "")) reads = true;
+  if (!reads) return undefined;
+  const ownerSteps = pathSteps(owner);
+  const path = sum.path;
+  if ((hasOwn(money, "into") ? money.into : "money") === "decimal") {
+    return (_row, items) => {
+      let first: string | null = null;
+      for (let i = 0; i < items.length; i += 1) {
+        const c = currencyKey((items[i] ?? {})[step]);
+        if (c === null) continue;
+        if (first === null) first = c;
+        else if (c !== first) throw fail(CODE_MIXED, `the sum of ${path} adds amounts in two currencies`);
+      }
+    };
+  }
+  return (row, items) => {
+    const mine = currencyKey(walk(row, ownerSteps));
+    if (mine === null) return;
+    for (let i = 0; i < items.length; i += 1) {
+      const c = currencyKey((items[i] ?? {})[step]);
+      if (c !== null && c !== mine) throw fail(CODE_MIXED, `the sum of ${path} adds an amount in another currency than this record's`);
+    }
+  };
+}
+
+/** A record's currency decimals, checked: null is ZN-H411, anything but a whole number from 0 to 18 ZN-S363. */
+function decimalsOf(v: unknown): number {
+  if (v === null || v === undefined) throw fail(CODE_NO_CURRENCY, "this record's currency has no decimals (no currency, or one the caller cannot read)");
+  const n = typeof v === "bigint" || typeof v === "number" ? NumberOf(v) : typeof v === "string" && exec(DIGITS, v) !== null ? NumberOf(v) : -1;
+  if (!isInteger(n) || n < 0 || n > MAX_CURRENCY_DECIMALS) {
+    const shown = typeof v === "string" || typeof v === "number" || typeof v === "bigint" ? StringOf(v) : typeof v;
+    throw fail(CODE_DECIMALS, `a currency's decimals are ${shown}, not a whole number from 0 to ${StringOf(MAX_CURRENCY_DECIMALS)}`);
+  }
+  return n;
 }

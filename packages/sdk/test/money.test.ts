@@ -3,14 +3,19 @@
 // each recorded in its manifest form and refused where `zn check` would refuse it (ZN-E470 to ZN-E479).
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
 import { resultScale } from "../src/arithmetic.ts";
-import { CURRENCY_SCALE, digitsOnly, hasCurrencyCut, type ManifestFormulaJson, recordFormula } from "../src/formula.ts";
-import { glue, visibleFields } from "../src/glue.ts";
+import { CURRENCY_SCALE, hasCurrencyCut, type ManifestFormulaJson, recordFormula } from "../src/formula.ts";
+import { currencyOf, glue, visibleFields, withCurrencyDepends } from "../src/glue.ts";
 import { defineModel, f, unique } from "../src/index.ts";
 import type { ManifestJson } from "../src/manifest.ts";
+import type { Batch } from "../src/logic-types.ts";
+import * as decimal from "../src/decimal.ts";
+import * as records from "../src/records.ts";
+import type { FormulaMoney } from "../src/records.ts";
 import { defineModule, MAX_LANGUAGE_TAG } from "../src/module.ts";
 import { build, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
@@ -34,12 +39,10 @@ test("a cut to the currency is recorded as the scale currency", () => {
 test("a formula with a currency cut is told apart from one of digits only", () => {
   const cut = formula((o) => o.q.plus(o.p.round("currency")).round(2));
   assert.equal(hasCurrencyCut(cut), true);
-  assert.equal(digitsOnly(cut), undefined);
   const summed = formula((o) => o.lines.sum((l: O) => l.amount.round("currency")));
   assert.equal(hasCurrencyCut(summed), true);
   const digits = formula((o) => o.q.times(o.p, 4).round(2));
   assert.equal(hasCurrencyCut(digits), false);
-  assert.deepEqual(digitsOnly(digits), digits);
   assert.equal(hasCurrencyCut({ field: "q" }), false);
   assert.equal(hasCurrencyCut({ value: "1" }), false);
 });
@@ -61,13 +64,48 @@ test("the result scale knows the target's currency", () => {
   assert.equal(scale((o) => o.rate.plus(o.quantity)), 4);
 });
 
-test("a logic bundle refuses a formula it cannot evaluate yet", () => {
-  const manifest = { format: 1, module: { name: "t", version: "0.1.0", framework: "^0.1", label: "T", summary: "T" }, models: [] } as unknown as ManifestJson;
-  const entry = (ast: ManifestFormulaJson) => ({ entries: [{ kind: "formula" as const, model: "t:order", name: "total", formula: ast }] });
-  assert.throws(
-    () => glue(manifest, entry(formula((o) => o.q.round("currency"))), visibleFields(manifest, [])),
-    /ZN-M047: computes\.total of t:order cuts to the currency's decimals, which a logic bundle cannot evaluate yet/,
-  );
+test("a cut to the currency reads the decimals in the bundle, and its formula depends on them", () => {
+  const fieldOf = (name: string, type: unknown, compute?: unknown): unknown => ({ name, stable_id: 1, label: name, help: name, type, ...(compute === undefined ? {} : { compute }) });
+  const cut = formula((o) => o.q.round("currency"));
+  const currencies = { id: "b:currency", stable_id: 1, label: "C", help: "C", fields: [fieldOf("code", { kind: "string" }), fieldOf("decimals", { kind: "int" })], capabilities: { currency: { code: "code", decimals: "decimals" } } };
+  const base = { format: 1, module: { name: "b", version: "0.1.0", framework: "^0.1", label: "B", summary: "B" }, models: [currencies] } as unknown as ManifestJson;
+  const order = (currencyType: unknown, totalType: unknown = { kind: "money", currency: "currency" }) => ({
+    format: 1,
+    module: { name: "t", version: "0.1.0", framework: "^0.1", label: "T", summary: "T", depends: ["b"] },
+    models: [{ id: "t:order", stable_id: 1, label: "O", help: "O", fields: [fieldOf("currency", currencyType), fieldOf("q", { kind: "decimal", precision: 12, scale: 4 }), fieldOf("total", totalType, { function: "f", depends: ["q"], formula: cut })] }],
+  }) as unknown as ManifestJson;
+  const good = order({ kind: "ref", target: "b:currency" });
+  const entry = { entries: [{ kind: "formula" as const, model: "t:order", name: "total", formula: cut }] };
+  const text = glue(good, entry, visibleFields(good, [base]), currencyOf([base, good]));
+  // The money context is the glue's last argument, and the decimals path is in the shape the batch loads.
+  assert.match(text, /__znRecords\.formula\(__znS\[\d+\], "total", __znS\[\d+\], __znS\[\d+\], batch, __znDecimal, __znS\[\d+\]\);/);
+  const data = JSON.parse(JSON.parse(/frozenJson\(("(?:[^"\\]|\\.)*")\)/.exec(text)?.[1] ?? '""') as string) as unknown[];
+  assert.deepEqual(data.at(-1), { decimals: "currency.decimals" });
+  assert.ok(data.some((d) => JSON.stringify(d) === JSON.stringify({ q: { k: "decimal" }, currency: { k: "ref", s: { decimals: { k: "int" } }, a: ["code"] } })), JSON.stringify(data));
+  // The build's derived depends: the decimals path last, once; a manifest without a cut is returned as it is.
+  const derived = withCurrencyDepends(good, [base]);
+  assert.deepEqual(derived.models?.[0]?.fields[2]?.compute?.depends, ["q", "currency.decimals"]);
+  assert.deepEqual(withCurrencyDepends(derived, [base]).models?.[0]?.fields[2]?.compute?.depends, ["q", "currency.decimals"]);
+  assert.equal(withCurrencyDepends(base, []), base);
+  // ZN-E473: no model declares the capability, or the reference reaches another model; ZN-M047: the target is no money field.
+  assert.throws(() => glue(good, entry, visibleFields(good, []), currencyOf([good])), /ZN-E473: computes\.total of t:order cuts to the currency's decimals, but no model this module sees declares the currency capability/);
+  const other = order({ kind: "ref", target: "b:other" });
+  assert.throws(() => withCurrencyDepends(other, [base]), /ZN-E473: computes\.total of t:order cuts to the currency's decimals, but t:order\.currency is not a reference to b:currency/);
+  const decimalTarget = order({ kind: "ref", target: "b:currency" }, { kind: "decimal", precision: 12, scale: 2 });
+  assert.throws(() => glue(decimalTarget, entry, visibleFields(decimalTarget, [base]), currencyOf([base])), /ZN-M047: computes\.total of t:order cuts to the currency's decimals, but total is a decimal, not money/);
+  // Two models that declare the capability (zn check's ZN-E474) are named, never read as none.
+  const coins = { ...currencies, id: "t:coin" };
+  const twice = { ...good, models: [...(good.models ?? []), coins] } as unknown as ManifestJson;
+  assert.throws(() => withCurrencyDepends(twice, [base]), /ZN-E473: computes\.total of t:order cuts to the currency's decimals, but more than one model declares the currency capability: b:currency, t:coin/);
+  // A field an extension adds whose formula cuts to the currency depends on the decimals too.
+  const sites = { id: "b:site", stable_id: 2, label: "P", help: "P", fields: [fieldOf("currency", { kind: "ref", target: "b:currency" })] };
+  const withSites = { ...base, models: [currencies, sites] } as unknown as ManifestJson;
+  const extending = {
+    format: 1,
+    module: { name: "x", version: "0.1.0", framework: "^0.1", label: "X", summary: "X", depends: ["b"] },
+    extensions: [{ target: "b:site", fields: [fieldOf("q", { kind: "decimal", precision: 12, scale: 4 }), fieldOf("credit", { kind: "money", currency: "currency" }, { function: "f", depends: ["q"], formula: cut })] }],
+  } as unknown as ManifestJson;
+  assert.deepEqual(withCurrencyDepends(extending, [withSites]).extensions?.[0]?.fields[1]?.compute?.depends, ["q", "currency.decimals"]);
 });
 
 test("a module's source language is a tag other than en", () => {
@@ -150,4 +188,52 @@ test("one model of a module holds the currencies, naming its own fields", async 
       await assert.rejects(() => build({ dir: writeModule(join(dir, name.replaceAll(" ", "_")), module(change)) }), message, name);
     }
   });
+});
+
+test("a module whose formula cuts to the currency builds: its depends end with the decimals, its bundle passes them", async () => {
+  await withScratch(async (dir) => {
+    const ORDER = `import { f, model } from "@znova/sdk";
+export const O = model("crm:order", {
+  label: "Order",
+  help: "Something sold",
+  fields: {
+    currency: f.ref("crm:currency", "Currency").help("Currency of the amounts").required(),
+    q: f.decimal("Quantity", 12, 4).help("How many"),
+    total: f.money("Total").help("The quantity cut to the currency").computed(),
+  },
+  computes: { total: { formula: (o) => o.q.round("currency", "half_even") } },
+});
+`;
+    const root = writeModule(join(dir, "cut"), { "module.ts": MODULE_TS("crm"), "models/currency.ts": CURRENCY("crm:currency"), "models/order.ts": ORDER });
+    const built = await build({ dir: root });
+    const total = built.manifest.models?.find((m) => m.id === "crm:order")?.fields.find((x) => x.name === "total");
+    assert.deepEqual(total?.compute?.depends, ["q", "currency.decimals"]);
+    assert.deepEqual(total?.compute?.formula, { op: "round", args: [{ field: "q" }], scale: "currency", mode: "half_even" });
+    const logic = readFileSync(join(root, "dist", "logic.js"), "utf8");
+    assert.match(logic, /__znRecords\.formula\(__znS\[\d+\], "total", __znS\[\d+\], __znS\[\d+\], batch, __znDecimal, __znS\[\d+\]\);/);
+    assert.ok(logic.includes(String.raw`{\"decimals\":\"currency.decimals\"}`), "the money context in the glue's data");
+  });
+});
+
+test("the bundle's evaluator cuts to the record's own decimals, also inside a sum over rows in another currency, and through the batch path", () => {
+  const money: FormulaMoney = { decimals: "currency.decimals" };
+  // A cut inside a sum's term over rows whose currency (with other decimals) is not the record's: the term reads
+  // no money, so nothing mixes, and every cut takes the record's 2 decimals, never a row's 4.
+  const ast = formula((o) => o.lines.sum((l: O) => l.weight.round("currency")));
+  const row = { currency: { id: "7", decimals: "2" }, lines: [{ weight: "1.005", currency: { id: "9", decimals: "4" } }, { weight: "2.125", currency: { id: "9", decimals: "4" } }] };
+  assert.equal(records.evaluate(ast, row, decimal, money), "3.14");
+  // Without the context a cut to the currency is an internal error; a formula without one needs none.
+  assert.throws(() => records.evaluate(ast, row, decimal), /^Error: ZN-S360: /);
+  assert.equal(records.evaluate(formula((o) => o.q.round(2)), { q: "1.005" }, decimal), "1.01");
+  // The decimals as the server loads an int (a bigint), and their bounds.
+  const cut = formula((o) => o.q.round("currency"));
+  assert.equal(records.evaluate(cut, { q: "1.5", currency: { decimals: 0n } }, decimal, money), "2");
+  assert.equal(records.evaluate(cut, { q: "1.5", currency: { decimals: 18n } }, decimal, money), "1.500000000000000000");
+  for (const d of [19n, -1n, "2.0", "x", 2.5]) assert.throws(() => records.evaluate(cut, { q: "1.5", currency: { decimals: d } }, decimal, money), /^Error: ZN-S363: /, String(d));
+  assert.throws(() => records.evaluate(cut, { q: "1.5", currency: null }, decimal, money), /^Error: ZN-H411: /);
+  // The batch path: the decimals through the currency reference the shape loads.
+  const shape = { q: { k: "decimal" }, currency: { k: "ref", s: { decimals: { k: "int" } } } } as const;
+  const currency = { length: 1, offsets: Uint32Array.from([0, 1]), cols: { id: BigInt64Array.from([7n]), decimals: BigInt64Array.from([1n]) }, valid: {} };
+  const batch = { length: 1, cols: { id: BigInt64Array.from([1n]), q: ["1.25"], currency }, valid: {} } as unknown as Batch;
+  assert.deepEqual(records.formula(cut, "total", { k: "money" }, shape, batch, decimal, money), { cols: { total: ["1.3"] } });
 });

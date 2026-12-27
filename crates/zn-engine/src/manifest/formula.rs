@@ -325,6 +325,20 @@ impl Formula {
             }
         })
     }
+
+    /// Whether a node of the formula cuts to the currency's decimals (`scale: "currency"`), a sum's
+    /// term included: such a formula reads the target currency's decimals once per record, before any
+    /// operand (docs/decisions.md 7.20 part 5), and its `depends` carry their path.
+    #[must_use]
+    pub fn has_currency_cut(&self) -> bool {
+        match self {
+            Self::Field(_) | Self::Value(_) => false,
+            Self::Sum(s) => s.of.has_currency_cut(),
+            Self::Op(o) => {
+                o.scale == Some(FormulaScale::Currency) || o.args.iter().any(Self::has_currency_cut)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -595,6 +609,35 @@ mod tests {
         ];
         for (formula, want) in cases {
             assert_eq!(scale(formula.clone())?, want, "{formula}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_currency_cut_is_found_at_any_depth() -> Result<(), serde_json::Error> {
+        use serde_json::json;
+        let f = |name: &str| json!({ "field": name });
+        let cut = json!({ "op": "round", "args": [f("a")], "scale": "currency" });
+        for (formula, want) in [
+            (f("a"), false),
+            (json!({ "value": "1.5" }), false),
+            (
+                json!({ "op": "round", "args": [f("a")], "scale": 2 }),
+                false,
+            ),
+            (cut.clone(), true),
+            (json!({ "op": "add", "args": [f("b"), cut.clone()] }), true),
+            (json!({ "op": "sum", "path": "lines", "of": cut }), true),
+            (
+                json!({ "op": "sum", "path": "lines", "of": f("charge") }),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                parse(formula.clone())?.has_currency_cut(),
+                want,
+                "{formula}"
+            );
         }
         Ok(())
     }

@@ -414,3 +414,346 @@ fn an_owner_that_is_not_an_id_is_malformed() {
     .unwrap_err();
     assert_eq!(err.code(), "ZN-E230");
 }
+
+// ── Money (docs/decisions.md 7.20 part 5) ──
+
+/// A currency case's money context, owned: `money` of the case, and its money fields from `inputs`.
+struct MoneyCase {
+    decimals: String,
+    currency: String,
+    terms: Vec<(String, String)>,
+    money: Vec<String>,
+    into: MoneyTarget,
+}
+
+impl MoneyCase {
+    fn of(case: &Json) -> Self {
+        let m = &case["money"];
+        let s = |v: &Json| v.as_str().unwrap().to_owned();
+        Self {
+            decimals: s(&m["decimals"]),
+            currency: s(&m["currency"]),
+            terms: m["terms"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), s(v)))
+                .collect(),
+            money: case["inputs"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, kind)| kind["kind"] == "money")
+                .map(|(k, _)| k.clone())
+                .collect(),
+            into: if case["field"]["kind"] == "money" {
+                MoneyTarget::Money
+            } else {
+                MoneyTarget::Decimal
+            },
+        }
+    }
+
+    /// The evaluation of `case`'s formula over its record, as the vectors write it.
+    fn run(&self, case: &Json) -> Json {
+        let terms: Vec<(&str, &str)> = self
+            .terms
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let money: Vec<&str> = self.money.iter().map(String::as_str).collect();
+        let context = Money {
+            decimals: &self.decimals,
+            currency: Some(&self.currency),
+            terms: &terms,
+            money: &money,
+            into: self.into,
+        };
+        let formula: Formula = serde_json::from_value(case["formula"].clone()).unwrap();
+        let field = &case["field"];
+        let got = eval_money(&formula, &Rec::from_case(case), &context).and_then(|v| {
+            if let (Some(v), Some(p), Some(s)) =
+                (&v, field["precision"].as_u64(), field["scale"].as_u64())
+            {
+                v.fits(u8::try_from(p).unwrap(), u8::try_from(s).unwrap())?;
+            }
+            Ok(v)
+        });
+        match got {
+            Err(Fault::Mixed { .. }) => json!("mixed"),
+            Err(Fault::Decimals { .. }) => json!("decimals"),
+            Err(Fault::NoCurrency) => json!("no_currency"),
+            other => text(other),
+        }
+    }
+}
+
+#[test]
+fn every_currency_vector_gives_the_same_digits() {
+    let v = vectors();
+    let cases = v["currency"].as_array().unwrap();
+    assert!(
+        cases.len() >= 450,
+        "the vector file holds the currency cases"
+    );
+    let mut wrong = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, case) in cases.iter().enumerate() {
+        let got = MoneyCase::of(case).run(case);
+        if got != case["expect"] {
+            wrong.push(format!("currency[{i}] {case}: got {got}"));
+        }
+        seen.insert(match case["expect"].as_str() {
+            Some(e @ ("mixed" | "decimals" | "no_currency")) => e.to_owned(),
+            Some(_) => "value".to_owned(),
+            None => "null".to_owned(),
+        });
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert_eq!(
+        seen.into_iter().collect::<Vec<_>>(),
+        ["decimals", "mixed", "no_currency", "null", "value"],
+        "every outcome is pinned"
+    );
+}
+
+/// A value stored at exactly `d` decimals (decisions 7.20 part 4): padded, its trailing zeros past
+/// `d` dropped, refused for a non-zero digit past `d`. A test helper over [`Dec::round`] (no
+/// production caller yet).
+fn fit(value: &Dec, d: u16) -> Option<Dec> {
+    let cut = value.round(d, Rounding::Down).unwrap();
+    (cut.compare(value) == std::cmp::Ordering::Equal).then_some(cut)
+}
+
+#[test]
+fn every_fit_vector_gives_the_same_digits() {
+    let v = vectors();
+    let cases = v["fit"].as_array().unwrap();
+    assert!(cases.len() >= 80, "the vector file holds the fit cases");
+    let mut wrong = Vec::new();
+    for case in cases {
+        let value = dec(&case["value"]).unwrap();
+        let d = u16::try_from(case["decimals"].as_u64().unwrap()).unwrap();
+        let got = fit(&value, d).map_or_else(|| json!("refused"), |v| json!(v.to_string()));
+        if got != case["expect"] {
+            wrong.push(format!("{case}: got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn every_recut_vector_gives_the_same_digits() {
+    let v = vectors();
+    let cases = v["recut"].as_array().unwrap();
+    assert!(cases.len() >= 240, "the vector file holds the recut cases");
+    let mut wrong = Vec::new();
+    for case in cases {
+        let text_in = case["value"].as_str().unwrap();
+        let value = dec(&case["value"]).unwrap();
+        let to = u16::try_from(case["decimals"].as_u64().unwrap()).unwrap();
+        let mode: Option<Rounding> = serde_json::from_value(case["mode"].clone()).unwrap();
+        // A value at its new decimals or fewer is left as stored (the backfill skips it).
+        let got = if value.scale() <= to {
+            json!(text_in)
+        } else {
+            match mode {
+                Some(m) => json!(value.round(to, m).unwrap().to_string()),
+                None => fit(&value, to).map_or_else(|| json!("refused"), |v| json!(v.to_string())),
+            }
+        };
+        if got != case["expect"] {
+            wrong.push(format!("{case}: got {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_currency_cut_without_its_decimals_is_s360() {
+    let f = parse(json!({"op": "round", "args": [{"field": "a"}], "scale": "currency"}));
+    let rec = Rec::from_case(&json!({"row": {"a": "1.25"}}));
+    let err = eval(&f, &rec).unwrap_err();
+    assert_eq!(err, Fault::NoDecimals);
+    assert_eq!(err.code(), "ZN-S360");
+    assert!(err.to_string().starts_with("ZN-S360: "), "{err}");
+}
+
+#[test]
+fn the_money_faults_carry_their_codes() {
+    for (fault, code) in [
+        (Fault::NoCurrency, "ZN-H411"),
+        (
+            Fault::Decimals {
+                found: "19".to_owned(),
+            },
+            "ZN-S363",
+        ),
+        (
+            Fault::Mixed {
+                path: "lines".to_owned(),
+            },
+            "ZN-H871",
+        ),
+    ] {
+        assert_eq!(fault.code(), code);
+        assert!(
+            fault.to_string().starts_with(&format!("{code}: ")),
+            "{fault}"
+        );
+    }
+}
+
+/// The record's decimals are read once, before any operand: an empty operand still refuses bad
+/// decimals, a formula without a cut never reads them, and the owner's decimals cut inside a sum.
+#[test]
+fn the_decimals_are_read_eagerly_and_only_for_a_cut() {
+    let context = Money {
+        decimals: "currency.decimals",
+        currency: Some("currency"),
+        terms: &[("lines", "currency")],
+        money: &["lines.charge"],
+        into: MoneyTarget::Money,
+    };
+    let cut = parse(json!({"op": "round", "args": [{"field": "a"}], "scale": "currency"}));
+    let plain = parse(json!({"op": "add", "args": [{"field": "a"}, {"value": "1"}]}));
+    let rec = |a: Option<&str>, d: Option<&str>| {
+        Rec::from_case(
+            &json!({"row": {"a": a, "currency": "7"}, "related": {"currency.decimals": d}}),
+        )
+    };
+    assert_eq!(
+        eval_money(&cut, &rec(None, Some("19")), &context),
+        Err(Fault::Decimals {
+            found: "19".to_owned()
+        })
+    );
+    assert_eq!(
+        eval_money(&cut, &rec(None, None), &context),
+        Err(Fault::NoCurrency)
+    );
+    assert_eq!(
+        eval_money(&cut, &rec(Some("1"), Some("-1")), &context),
+        Err(Fault::Decimals {
+            found: "-1".to_owned()
+        })
+    );
+    assert_eq!(eval_money(&cut, &rec(None, Some("2")), &context), Ok(None));
+    assert_eq!(
+        eval_money(&plain, &rec(Some("1.5"), None), &context).map(|v| v.map(|d| d.to_string())),
+        Ok(Some("2.5".to_owned()))
+    );
+    // Inside a sum's term the owner's decimals cut, never a child's.
+    let term = parse(json!({"op": "sum", "path": "lines",
+        "of": {"op": "round", "args": [{"field": "charge"}], "scale": "currency"}}));
+    let owner = Rec::from_case(&json!({
+        "row": {"currency": "7"}, "related": {"currency.decimals": "1"},
+        "children": {"lines": [{"row": {"charge": "1.25", "currency": "7"}}]}
+    }));
+    assert_eq!(
+        eval_money(&term, &owner, &context).map(|v| v.map(|d| d.to_string())),
+        Ok(Some("1.3".to_owned()))
+    );
+}
+
+/// The mix check: every child counts, an empty currency never mixes, a sum of a decimal term is
+/// never checked, a relation without a currency reference is not either, and without the record's
+/// currency reference nothing is.
+#[test]
+fn a_sum_of_childrens_money_is_checked_for_mixed_currencies() {
+    let sum = |term: &str| parse(json!({"op": "sum", "path": "lines", "of": {"field": term}}));
+    let owner = |children: Json| {
+        Rec::from_case(
+            &json!({"row": {"currency": "7"}, "related": {"currency.decimals": "2"},
+            "children": {"lines": children}}),
+        )
+    };
+    let money = |into, terms: &'static [(&'static str, &'static str)], currency| Money {
+        decimals: "currency.decimals",
+        currency,
+        terms,
+        money: &["lines.charge"],
+        into,
+    };
+    let lines = &[("lines", "currency")][..];
+    let mixed = Err(Fault::Mixed {
+        path: "lines".to_owned(),
+    });
+    let other = owner(json!([
+        {"row": {"charge": "1", "currency": "7"}},
+        {"row": {"charge": null, "currency": "9"}}
+    ]));
+    let into_money = money(MoneyTarget::Money, lines, Some("currency"));
+    assert_eq!(eval_money(&sum("charge"), &other, &into_money), mixed);
+    // A sum of a term that reads no money is never checked.
+    assert!(eval_money(&sum("weight"), &other, &into_money).is_ok());
+    // A relation without a currency reference, or no record currency: not checked.
+    assert!(
+        eval_money(
+            &sum("charge"),
+            &other,
+            &money(MoneyTarget::Money, &[], Some("currency"))
+        )
+        .is_ok()
+    );
+    assert!(
+        eval_money(
+            &sum("charge"),
+            &other,
+            &money(MoneyTarget::Money, lines, None)
+        )
+        .is_ok()
+    );
+    // An empty currency never mixes.
+    let blank = owner(json!([
+        {"row": {"charge": "1", "currency": "7"}},
+        {"row": {"charge": "2", "currency": null}}
+    ]));
+    assert!(eval_money(&sum("charge"), &blank, &into_money).is_ok());
+    // Into a decimal: one currency other than the record's passes, two mix.
+    let into_decimal = money(MoneyTarget::Decimal, lines, Some("currency"));
+    let nine = owner(json!([
+        {"row": {"charge": "1", "currency": "9"}},
+        {"row": {"charge": "2", "currency": "9"}}
+    ]));
+    assert!(eval_money(&sum("charge"), &nine, &into_decimal).is_ok());
+    assert_eq!(eval_money(&sum("charge"), &other, &into_decimal), mixed);
+    // A record without a currency mixes nothing into money.
+    let without = Rec::from_case(&json!({"row": {"currency": null},
+        "children": {"lines": [{"row": {"charge": "1", "currency": "9"}}]}}));
+    assert!(eval_money(&sum("charge"), &without, &into_money).is_ok());
+    // An empty operand before the sum does not skip the check.
+    let add = parse(json!({"op": "add", "args": [{"field": "gone"},
+        {"op": "sum", "path": "lines", "of": {"field": "charge"}}]}));
+    assert_eq!(eval_money(&add, &other, &into_money), mixed);
+}
+
+#[test]
+fn a_childs_currency_cut_term_is_recomputed_in_full() {
+    // The term's decimals are the owner's currency's, which a child row does not hold (rv853 S1).
+    let sum = parse(json!({"op": "sum", "path": "lines", "of":
+        {"op": "round", "args": [{"field": "amount"}], "scale": "currency"}}));
+    let a = line(Some("7"), Some("2.50"));
+    assert_eq!(deltas(&sum, None, Some(&a)), None);
+    assert_eq!(deltas(&sum, Some(&a), None), None);
+}
+
+#[test]
+fn a_currency_cut_refuses_before_any_operand_even_an_empty_one() {
+    let rec = Rec::from_case(&json!({
+        "row": {"none": null},
+        "children": {"empty": []}
+    }));
+    for f in [
+        json!({"op": "round", "args": [{"field": "none"}], "scale": "currency"}),
+        json!({"op": "sum", "path": "empty", "of":
+            {"op": "round", "args": [{"field": "v"}], "scale": "currency"}}),
+    ] {
+        assert_eq!(eval(&parse(f.clone()), &rec), Err(Fault::NoDecimals), "{f}");
+    }
+}

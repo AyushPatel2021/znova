@@ -266,3 +266,53 @@ test("the money groups have the shape their consumers read", () => {
   }
   assert.ok(money.recut.some((c) => c.expect === "refused") && money.recut.some((c) => digits(c.value) <= c.decimals), "a refusal and an unchanged value");
 });
+
+/** The money context of a currency case: its `money` object, the money fields of its rows and its target. */
+function moneyOf(c: MoneyCase): records.FormulaMoney {
+  const given = c.money as { readonly decimals: string; readonly currency: string; readonly terms: Readonly<Record<string, string>> };
+  const fields = Object.entries(c.inputs).filter(([path, kind]) => kind.kind === "money" && path.includes(".")).map(([path]) => path);
+  return { ...given, money: fields, into: c.field.kind === "money" ? "money" : "decimal" };
+}
+
+/** A currency case's record as logic sees it: a currency reference is a related record (`id`, `decimals`). */
+function moneyRecord(c: MoneyCase): Record<string, unknown> {
+  const ref = (id: Text, more: Record<string, unknown> = {}): unknown => (id === null ? null : { id, ...more });
+  const out = logicRecord({ row: { ...c.row, currency: null }, related: Object.fromEntries(Object.entries(c.related).filter(([path]) => !path.startsWith("currency."))), children: {} });
+  out["currency"] = ref(c.row["currency"] ?? null, { decimals: c.related["currency.decimals"] ?? null });
+  // A row's currency carries its own decimals when the case lists them (they differ from the record's).
+  const rowCurrency = (item: Related): unknown => {
+    const decimals = item.related?.["currency.decimals"];
+    return ref(item.row["currency"] ?? null, decimals === undefined ? {} : { decimals });
+  };
+  for (const [relation, items] of Object.entries(c.children)) out[relation] = items.map((item) => ({ ...item.row, currency: rowCurrency(item) }));
+  return out;
+}
+
+const REFUSAL_CODES: Readonly<Record<string, string>> = { mixed: "ZN-H871", decimals: "ZN-S363", no_currency: "ZN-H411" };
+
+test("the bundle's formula evaluator gives every currency case: the owner's decimals in every cut, read once per record, and the mix check", () => {
+  for (const c of money.currency) {
+    const ast = c.formula as FormulaJson;
+    const run = (): string | null => records.evaluate(ast, moneyRecord(c), decimal, moneyOf(c));
+    const code = c.expect === null ? undefined : REFUSAL_CODES[c.expect];
+    if (code === undefined) assert.equal(run(), c.expect, where(c));
+    else assert.throws(run, (e: unknown) => String(e).startsWith(`Error: ${code}: `), where(c));
+  }
+});
+
+/** O7: a value stored at `decimals` digits through roundParsed; "refused" when a non-zero digit lies past them. */
+function fit(value: string, decimals: number): string {
+  const cut = decimal.formatDecimal(decimal.roundParsed(decimal.parseDecimal(value), decimals, "down"));
+  return decimal.compare(cut, value) === 0 ? cut : "refused";
+}
+
+/** A value recut to the currency's new decimals: unchanged at that many digits or fewer, else cut by `mode` or fitted. */
+function recut(value: string, decimals: number, mode: Rounding | null): string {
+  if ((value.split(".")[1]?.length ?? 0) <= decimals) return value;
+  return mode === null ? fit(value, decimals) : decimal.round(value, decimals, mode);
+}
+
+test("fit and recut give every case through the decimal library's cut", () => {
+  for (const c of money.fit) assert.equal(fit(c.value, c.decimals), c.expect, where(c));
+  for (const c of money.recut) assert.equal(recut(c.value, c.decimals, c.mode), c.expect, where(c));
+});
