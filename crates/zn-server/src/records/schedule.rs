@@ -17,7 +17,7 @@
 
 use axum::http::StatusCode;
 use serde_json::Value as Json;
-use zn_engine::compile::{Access, Compiler, Scope};
+use zn_engine::compile::{Access, Compiler};
 use zn_engine::registry::{Model, Operation, Schedule};
 use zn_logic::LogicFault;
 use zn_logic::load::{Loader, Tree};
@@ -26,6 +26,7 @@ use zn_sql::Tx;
 use zn_sql::query::{CmpOp, Cond, Dir, OrderBy, Select, Value};
 
 use super::apply::{Writer, fault, int};
+use super::callers::{Judged, Written};
 use super::ops::{self, Origin};
 use super::{Sees, root, sys};
 use crate::caller::Caller;
@@ -167,7 +168,7 @@ pub async fn run(
     *halvings = w.halvings();
     settled?;
     // Every written record's scope, one statement per model and scope (rule 17).
-    let checks: Vec<(&Model, &Scope, i64)> = checks.iter().map(|(m, s, id)| (*m, s, *id)).collect();
+    let checks: Vec<Written<'_>> = checks.iter().map(Judged::written).collect();
     w.check_scopes(&checks).await?;
     // The job commits the page: the draw goes now, after every lock the page took.
     w.draw_now().await?;

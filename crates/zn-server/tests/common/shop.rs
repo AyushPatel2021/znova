@@ -786,3 +786,14 @@ pub async fn shop_logic(config: PoolConfig, patch: Patch<'_>) -> Result<Server> 
     let (s, _) = shop_pooled(false, config, None, patch, zn_auth::BreachedFile::Off).await?;
     Ok(s)
 }
+
+/// A [`Patch`]: `sales:user` and `sales:manager` read companies, so a contact's `company` can be
+/// written through the record API (the caller checks' tests, #783; the example `base` declares no
+/// access).
+pub fn companies_readable(sales: &mut Json) -> Result {
+    sales["access"].as_array_mut().ok_or("no access")?.extend([
+        json!({ "model": "base:company", "role": "sales:user", "read": true }),
+        json!({ "model": "base:company", "role": "sales:manager", "read": true }),
+    ]);
+    Ok(())
+}
