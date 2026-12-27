@@ -20,7 +20,9 @@ use crate::physical::SYSTEM_COLUMNS;
 use crate::registry::{Model, Operation, Registry, Schedule};
 
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
-    let ctx = check_ctx();
+    // Built at the first caller check: a load without one allocates nothing here (the views_merge
+    // bench counts its heap blocks).
+    let mut ctx = None;
     for model in reg.models() {
         let module = model.origin.module.as_str();
         for (k, constraint) in model.constraints.iter().enumerate() {
@@ -67,7 +69,8 @@ pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
             // The compiler's own refusal of a path E540 refused already (a computed field that is not
             // stored, say) would report one mistake twice.
             let mut compiled = Vec::new();
-            compile(reg, &ctx, model, filter, module, &fat, &mut compiled);
+            let ctx = ctx.get_or_insert_with(check_ctx);
+            compile(reg, ctx, model, filter, module, &fat, &mut compiled);
             findings.extend(
                 compiled
                     .into_iter()
