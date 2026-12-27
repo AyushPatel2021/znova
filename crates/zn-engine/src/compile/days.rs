@@ -95,7 +95,7 @@ impl Compiler<'_> {
     fn midnight(&self, day: date::Date) -> LocalTime {
         LocalTime {
             local: day.to_string(),
-            zone: self.ctx.zone.clone(),
+            zone: self.ctx.zone().to_owned(),
         }
     }
 }

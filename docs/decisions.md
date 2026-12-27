@@ -10982,7 +10982,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     04:30Z).
   - *The zone*: `Ctx` holds the caller's zone (`Ctx::zone`, `Ctx::for_user`'s last argument) instead of
     an offset: zn-server passes the principal's `tz` only when the zone table knows it (else `UTC`, as
-    for `today`), and a run as a role is `UTC`. The offset stays only for `today`, which zn-server
+    for `today`), and a run as a role is `UTC`. `UTC` is borrowed, so the contexts a registry load
+    builds allocate nothing more (the `views_merge` bench counts heap blocks). The offset stays only for `today`, which zn-server
     works out before it builds the `Ctx`. No zone is taken from a request.
   - *SQL only, by type*: `LocalTime` is no `zn_sql::query::Value` but a condition's operand (lead,
     2026-12-27, from building PR A: `Value` is also the row, parameter and JSON type, and the type of

@@ -41,7 +41,7 @@ static NO_CALLER: LazyLock<Ctx> = LazyLock::new(|| Ctx {
     companies: super::Companies::Listed(Vec::new()),
     tenant: 0,
     today: Date::UNIX_EPOCH,
-    zone: crate::compile::UTC.to_owned(),
+    zone: std::borrow::Cow::Borrowed(crate::compile::UTC),
     inline_companies: INLINE_COMPANIES,
     filter_limits: crate::compile::FilterLimits::DEFAULT,
 });

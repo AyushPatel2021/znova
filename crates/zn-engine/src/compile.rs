@@ -42,6 +42,7 @@ mod value;
 // Appended: the group route's groupable rule, shared with zn check (docs/decisions.md 4.2 part 11.5).
 pub mod group;
 
+use std::borrow::Cow;
 use std::fmt;
 
 use zn_sql::Ident;
@@ -83,8 +84,9 @@ pub struct Ctx {
     /// The user's IANA time zone ([`UTC`] for a run as a role): a date compared with a datetime
     /// means its local midnight in this zone, each date in the offset it has that day, resolved by
     /// Postgres (`zn_sql::query::Cond::Local`; docs/decisions.md 7.1 "A date's midnight in its own
-    /// offset"). zn-server passes only a name its zone table knows, else `UTC`.
-    pub(crate) zone: String,
+    /// offset"). zn-server passes only a name its zone table knows, else `UTC`. Borrowed for `UTC`,
+    /// so the contexts a registry load builds allocate nothing for it.
+    pub(crate) zone: Cow<'static, str>,
     /// Above this many `companies`, a caller with a user compiles `$ctx companies` to a membership
     /// `EXISTS` on the principal's company links instead of one bound array
     /// ([`Ctx::with_inline_companies`], [`INLINE_COMPANIES`] by default).
@@ -353,7 +355,7 @@ impl Ctx {
             companies: Companies::Every,
             tenant,
             today,
-            zone: UTC.to_owned(),
+            zone: Cow::Borrowed(UTC),
             inline_companies: INLINE_COMPANIES,
             filter_limits: FilterLimits::DEFAULT,
         }
@@ -383,7 +385,7 @@ impl Ctx {
             companies: Companies::Listed(companies),
             tenant,
             today,
-            zone,
+            zone: Cow::Owned(zone),
             inline_companies: INLINE_COMPANIES,
             filter_limits: FilterLimits::DEFAULT,
         })
