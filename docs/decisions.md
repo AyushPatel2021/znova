@@ -21914,7 +21914,10 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   run-time check nor the delta path covers a grandchild's currency. Tests: every case of the three groups in
   zn-logic, the static result scale of every `currency` case in zn-engine (`Currency` or `Known(0)` into money, a
   known scale within the target's into a decimal), and a test that base declares the capability and the language.
-  No statement is added; the bench `zn-logic/currency_cut` measures one record's cut (decisions 8 bench gate).
+  No statement is added. The bench `zn-logic/currency_cut` (one record's `price x rate` cut to the currency, the
+  six modes at 2 and 3 decimals in turn) measures 6,916.4 instructions and 20.33 heap blocks a record, most of
+  them the `RowSource` values the record hands out (its baseline from `bench-measure.yml` on the pull request's
+  branch).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

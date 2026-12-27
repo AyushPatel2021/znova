@@ -4,6 +4,11 @@
     "iterations": 2,
     "ir": 903709850.5
   },
+  "zn-logic/currency_cut": {
+    "blocks": 20.33,
+    "iterations": 10000,
+    "ir": 6916.4
+  },
   "zn-obs/render": {
     "blocks": 29.0,
     "iterations": 50,
