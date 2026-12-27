@@ -348,3 +348,70 @@ fn the_template_is_found_outside_script_and_style_and_single_quotes_count() {
     assert_eq!(place(s.path(), &value, text, "/views/0/group_by/0"), at(11));
     assert_eq!(place(s.path(), &value, text, "/views/0/kind"), at(10));
 }
+
+#[test]
+fn template_and_patch_pointers_find_the_recorded_line() {
+    let s = Scratch::new("locate-trees");
+    let dir = s.path();
+    let form = "<template>\n  <form-view model=\"sales:order\">\n    <group id=\"main\">\n      <field\n        name=\"customer\"\n        label=\"Who\"\n      />\n    </group>\n  </form-view>\n</template>\n";
+    let patch = "<template>\n  <patch view=\"sales:order_form\">\n    <add target=\"customer\" place=\"below\">\n      <field name=\"note\" v-if=\"shown\" />\n    </add>\n  </patch>\n</template>\n";
+    let views = dir.join("views");
+    if let Err(e) = std::fs::create_dir_all(&views)
+        .and_then(|()| std::fs::write(views.join("order_form.vue"), form))
+        .and_then(|()| std::fs::write(views.join("order_form_extra.vue"), patch))
+    {
+        panic!("{e}");
+    }
+    let text = r#"{"views": [{"id": "sales:order_form", "kind": "form", "template": [
+        {"tag": "group", "line": 3, "attributes": {"id": "main"}, "children": [
+          {"tag": "field", "line": 4, "attributes": {"name": "customer", "label": "Who"}}]}]},
+        {"id": "sales:gone", "template": [{"tag": "div", "line": 3}]},
+        {"id": "sales:../views/order_form", "template": [{"tag": "div", "line": 3}]}],
+      "view_patches": [{"id": "extra:order_form_extra", "view": "sales:order_form", "line": 2, "ops": [
+        {"op": "add", "target": "customer", "place": "below", "line": 3, "content": [
+          {"tag": "field", "line": 4, "attributes": {"name": "note"},
+           "directives": [{"name": "if", "expression": "shown", "line": 4}]}]}]}]}"#;
+    let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let form_at = |line| Place {
+        file: "views/order_form.vue".to_owned(),
+        line: Some(line),
+    };
+    let patch_at = |line| Place {
+        file: "views/order_form_extra.vue".to_owned(),
+        line: Some(line),
+    };
+    let tree = |pointer: &str| place(dir, &value, text, pointer);
+    // The deepest element, then its attribute when written below it.
+    assert_eq!(tree("/views/0/template/0"), form_at(3));
+    assert_eq!(tree("/views/0/template/0/children/0"), form_at(4));
+    assert_eq!(
+        tree("/views/0/template/0/children/0/attributes/label"),
+        form_at(6)
+    );
+    assert_eq!(
+        tree("/views/0/template/0/children/0/attributes/name"),
+        form_at(5)
+    );
+    // An attribute not written near it, or a key the manifest lacks: the element's line.
+    assert_eq!(
+        tree("/views/0/template/0/children/0/attributes/help"),
+        form_at(4)
+    );
+    assert_eq!(tree("/views/0/template/0/children/7"), form_at(3));
+    // The patch file: its root, an op, its content, a directive.
+    assert_eq!(tree("/view_patches/0"), patch_at(2));
+    assert_eq!(tree("/view_patches/0/id"), patch_at(2));
+    assert_eq!(tree("/view_patches/0/ops/0/target"), patch_at(3));
+    assert_eq!(
+        tree("/view_patches/0/ops/0/content/0/directives/0"),
+        patch_at(4)
+    );
+    // No file, a malformed id, or no line recorded: the manifest's line.
+    for pointer in [
+        "/views/1/template/0",
+        "/views/2/template/0",
+        "/views/0/template",
+    ] {
+        assert_eq!(tree(pointer).file, "dist/manifest.json", "{pointer}");
+    }
+}
