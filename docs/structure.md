@@ -434,7 +434,11 @@ znova/
                                   `install-0007-relaxed`, `tests/relaxed.rs`); the unique index of a
                                   field installed numbered before SQ1 built once, repeated numbers
                                   refused with `ZN-H819` (`apply.rs`, `install-0008-numbered`,
-                                  `tests/numbered.rs`)
+                                  `tests/numbered.rs`); both halves' waits for delete jobs
+                                  (`cascade.rs`, `ZN-M096`; decisions 5 "The install waits for delete
+                                  jobs"; `tests/cascade_hold.rs`) and the check of the references the install's logic sets
+                                  (`recompute.rs`, `shipped/load.rs`; decisions 2.2 "The install's
+                                  own references"; `tests/cascade_refs.rs`)
     zn-logic/                   ● module logic against stored records, shared by the server's write path
                                   and `zn-install`: batch loading (`Loader`: trusted, or cut to the
                                   caller's reads, within the logic input limit while it reads), values between the database, columns and logic JSON, the
