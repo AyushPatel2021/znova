@@ -21629,8 +21629,10 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   - D1: `ZN-E471` refuses only an unknown scale; a fixed number of digits passes until MO2 renders the cut (its
     refusal of `Known(k > 0)` comes then). The spec examples keep `.round(2)` until then, since a cut neither compiles
     to SQL (the compiler answers it as internal) nor runs in a logic bundle (the glue refuses it, `ZN-M047`) before
-    MO1 and MO2; a hand-written manifest with a cut into money passes `zn check` and is refused at install until MO2.
-    So the plan's move of the examples to `.round("currency")` is MO2's.
+    MO1 and MO2. So `zn check` refuses any cut to the currency until MO2 as well: into a money target `ZN-E471` at the
+    cut's `scale` ("a currency cut lands with MO2"), elsewhere `ZN-E470`, since an install that answers internal is
+    worse than an early refusal with a code (lead). MO2 removes the `ZN-E471` trigger, and the plan's move of the
+    examples to `.round("currency")` is MO2's.
   - D2: `modules/base` declares the capability and `principal.language` in MO0b, its own pull request; here only the
     spec examples' base does (`base:currency` gains `decimals`, required, default 2; 0.2.0 to 0.3.0).
   - D3: the catalog format is written with its code in MO6, nothing before.

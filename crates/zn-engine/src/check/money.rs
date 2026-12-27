@@ -10,9 +10,11 @@
 //!   is not required, or no model declares the currency capability;
 //! - `ZN-E474`: the currency capability declared by more than one model, or naming a field that is not
 //!   what its key needs (`registry::currency::problems`);
-//! - `ZN-E479`: a module's source `language` that is not a BCP 47 tag, or written as `en`.
+//! - `ZN-E479`: a module's source `language` that is not a BCP 47 tag, or written as `en`;
+//! - `ZN-E471` (until MO2): a cut to the currency's decimals into a `money` target, which no SQL renders
+//!   yet, at the cut's `scale` (`zn-build` refuses it as `ZN-M047`; MO2 removes this refusal).
 //!
-//! `ZN-E471`, the money target's result scale, is in `formula.rs` with `ZN-E270`; `ZN-E478`, the
+//! `ZN-E471` for the money target's result scale is in `formula.rs` with `ZN-E270`; `ZN-E478`, the
 //! principal's language, is checked while the registry is built (`registry/principal.rs`). Nothing here
 //! allocates for an installation without money, a currency capability or a currency cut: a pointer is
 //! written only for a finding.
@@ -264,10 +266,12 @@ impl<'r> Walk<'r, '_> {
                 self.node(term, &s.of, Some(&inner), &At::Of(at));
             }
             Formula::Op(o) => {
-                if o.scale == Some(FormulaScale::Currency)
-                    && !matches!(self.target, Target::Money(_))
-                {
-                    self.currency_cut(at);
+                if o.scale == Some(FormulaScale::Currency) {
+                    if matches!(self.target, Target::Money(_)) {
+                        self.cut_not_rendered(at);
+                    } else {
+                        self.currency_cut(at);
+                    }
                 }
                 for (i, arg) in o.args.iter().enumerate() {
                     self.node(model, arg, sums, &At::Arg(at, i));
@@ -342,6 +346,21 @@ impl<'r> Walk<'r, '_> {
                 format!("the formula of {:?} {what}", self.field.name),
             )
             .fix("compute amounts of one currency only: the target's own, read on the same record or summed over its children"),
+        );
+    }
+
+    /// `ZN-E471` until MO2 renders a currency cut in SQL (docs/decisions.md 7.20 "As built", D1): an
+    /// install would otherwise answer it as an internal error.
+    fn cut_not_rendered(&mut self, at: &At<'_>) {
+        let pointer = format!("{}/scale", self.pointer(at));
+        self.findings.push(
+            Finding::error(
+                code::MONEY_TARGET,
+                &self.field.origin.module,
+                pointer,
+                "a currency cut lands with MO2: round to a fixed scale for now".to_owned(),
+            )
+            .fix("cut to a number of digits, such as round(2), until the currency cut renders in SQL"),
         );
     }
 }

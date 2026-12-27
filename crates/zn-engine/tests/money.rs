@@ -158,9 +158,16 @@ fn a_currency_cut_needs_a_money_target() {
         formula_errors(RECORD, "taxed", &cut(inner, json!(2))),
         vec![(code::CURRENCY_CUT, format!("{taxed}/args/0/args/0/scale"))]
     );
+    // Into money it is the cut part 5 designs, refused until MO2 renders it in SQL (`ZN-E471`).
+    let total = formula_at(RECORD, "total");
     assert_eq!(
         formula_errors(RECORD, "total", &cut(field("amount"), json!("currency"))),
-        vec![]
+        vec![(code::MONEY_TARGET, format!("{total}/scale"))]
+    );
+    let inner = add(cut(field("fee"), json!("currency")), json!({"value": "1"}));
+    assert_eq!(
+        formula_errors(RECORD, "total", &cut(inner, json!(2))),
+        vec![(code::MONEY_TARGET, format!("{total}/args/0/args/0/scale"))]
     );
 }
 
@@ -168,13 +175,13 @@ fn a_currency_cut_needs_a_money_target() {
 fn a_money_target_takes_its_currency_or_a_known_scale() {
     let total = formula_at(RECORD, "total");
     let charges = sum("lines", "charge");
-    // A sum of the children's money has no known scale: cut it to the currency.
+    // A sum of the children's money has no known scale: cut it (to digits until MO2).
     assert_eq!(
         formula_errors(RECORD, "total", &charges),
         vec![(code::MONEY_TARGET, total.clone())]
     );
     assert_eq!(
-        formula_errors(RECORD, "total", &cut(charges, json!("currency"))),
+        formula_errors(RECORD, "total", &cut(charges, json!(2))),
         vec![]
     );
     // The record's own money in its currency keeps the currency's scale, also added up, and times
@@ -208,7 +215,7 @@ fn a_money_target_takes_its_currency_or_a_known_scale() {
 #[test]
 fn a_formula_reads_money_of_one_currency() {
     // Into money, the children's money in a sum counts as the target's currency (D5).
-    let both = cut(add(field("fee"), sum("lines", "charge")), json!("currency"));
+    let both = cut(add(field("fee"), sum("lines", "charge")), json!(2));
     assert_eq!(formula_errors(RECORD, "total", &both), vec![]);
     // Into a decimal, it counts as its own currency field, which is not the record's.
     let taxed = formula_at(RECORD, "taxed");
@@ -228,7 +235,7 @@ fn a_formula_reads_money_of_one_currency() {
     // Money through a reference is in that record's currency.
     let charge = formula_at(LINE, "charge");
     assert_eq!(
-        formula_errors(LINE, "charge", &cut(field("record.fee"), json!("currency"))),
+        formula_errors(LINE, "charge", &cut(field("record.fee"), json!(2))),
         vec![(code::MONEY_MIX, format!("{charge}/args/0"))]
     );
     // A formula into an int is refused as such (`ZN-E230`), its money not checked again.
