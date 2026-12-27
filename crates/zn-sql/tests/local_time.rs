@@ -6,6 +6,7 @@
 mod common;
 
 use std::error::Error;
+use std::fmt::Write as _;
 
 use common::{col, firsts, items, setup};
 use zn_sql::query::{CmpOp, Cond, LocalTime, Value};
@@ -40,142 +41,152 @@ fn day_in(case: &str, zone: &str, day: &str, next: &str) -> Cond {
     ])
 }
 
-/// Each case: its zone, the day, the next day, the instants a row is stored at, and those inside
-/// the day.
-const CASES: [(&str, &str, &str, &str, &[&str], &[&str]); 7] = [
+/// A day in a zone, rows stored at instants around its ends, and those inside it.
+struct Case {
+    name: &'static str,
+    zone: &'static str,
+    day: &'static str,
+    next: &'static str,
+    stored: [&'static str; 4],
+    inside: [&'static str; 2],
+}
+
+const CASES: [Case; 7] = [
     // A summer day in Berlin is +02:00 whatever the offset today.
-    (
-        "berlin",
-        "Europe/Berlin",
-        "2026-07-01",
-        "2026-07-02",
-        &[
+    Case {
+        name: "berlin",
+        zone: "Europe/Berlin",
+        day: "2026-07-01",
+        next: "2026-07-02",
+        stored: [
             "2026-06-30T21:59:59Z",
             "2026-06-30T22:00:00Z",
             "2026-07-01T21:59:59Z",
             "2026-07-01T22:00:00Z",
         ],
-        &["2026-06-30T22:00:00Z", "2026-07-01T21:59:59Z"],
-    ),
-    (
-        "sydney",
-        "Australia/Sydney",
-        "2026-07-01",
-        "2026-07-02",
-        &[
+        inside: ["2026-06-30T22:00:00Z", "2026-07-01T21:59:59Z"],
+    },
+    Case {
+        name: "sydney",
+        zone: "Australia/Sydney",
+        day: "2026-07-01",
+        next: "2026-07-02",
+        stored: [
             "2026-06-30T13:59:59Z",
             "2026-06-30T14:00:00Z",
             "2026-07-01T13:59:59Z",
             "2026-07-01T14:00:00Z",
         ],
-        &["2026-06-30T14:00:00Z", "2026-07-01T13:59:59Z"],
-    ),
+        inside: ["2026-06-30T14:00:00Z", "2026-07-01T13:59:59Z"],
+    },
     // The southern autumn change: 5 April 2026 has 25 hours, +11:00 at its start, +10:00 at its end.
-    (
-        "sydney_change",
-        "Australia/Sydney",
-        "2026-04-05",
-        "2026-04-06",
-        &[
+    Case {
+        name: "sydney_change",
+        zone: "Australia/Sydney",
+        day: "2026-04-05",
+        next: "2026-04-06",
+        stored: [
             "2026-04-04T12:59:59Z",
             "2026-04-04T13:00:00Z",
             "2026-04-05T13:59:59Z",
             "2026-04-05T14:00:00Z",
         ],
-        &["2026-04-04T13:00:00Z", "2026-04-05T13:59:59Z"],
-    ),
-    (
-        "kolkata",
-        "Asia/Kolkata",
-        "2026-07-01",
-        "2026-07-02",
-        &[
+        inside: ["2026-04-04T13:00:00Z", "2026-04-05T13:59:59Z"],
+    },
+    Case {
+        name: "kolkata",
+        zone: "Asia/Kolkata",
+        day: "2026-07-01",
+        next: "2026-07-02",
+        stored: [
             "2026-06-30T18:29:59Z",
             "2026-06-30T18:30:00Z",
             "2026-07-01T18:29:59Z",
             "2026-07-01T18:30:00Z",
         ],
-        &["2026-06-30T18:30:00Z", "2026-07-01T18:29:59Z"],
-    ),
+        inside: ["2026-06-30T18:30:00Z", "2026-07-01T18:29:59Z"],
+    },
     // Havana repeats 00:00-01:00 on 3 November 2024: midnight is the later occurrence (05:00Z), so
     // 2 November has 25 hours and holds 04:30Z.
-    (
-        "havana_before",
-        "America/Havana",
-        "2024-11-02",
-        "2024-11-03",
-        &[
+    Case {
+        name: "havana_before",
+        zone: "America/Havana",
+        day: "2024-11-02",
+        next: "2024-11-03",
+        stored: [
             "2024-11-02T03:59:59Z",
             "2024-11-02T04:00:00Z",
             "2024-11-03T04:30:00Z",
             "2024-11-03T05:00:00Z",
         ],
-        &["2024-11-02T04:00:00Z", "2024-11-03T04:30:00Z"],
-    ),
-    (
-        "havana",
-        "America/Havana",
-        "2024-11-03",
-        "2024-11-04",
-        &[
+        inside: ["2024-11-02T04:00:00Z", "2024-11-03T04:30:00Z"],
+    },
+    Case {
+        name: "havana",
+        zone: "America/Havana",
+        day: "2024-11-03",
+        next: "2024-11-04",
+        stored: [
             "2024-11-03T04:30:00Z",
             "2024-11-03T05:00:00Z",
             "2024-11-04T04:59:59Z",
             "2024-11-04T05:00:00Z",
         ],
-        &["2024-11-03T05:00:00Z", "2024-11-04T04:59:59Z"],
-    ),
+        inside: ["2024-11-03T05:00:00Z", "2024-11-04T04:59:59Z"],
+    },
     // Santiago skips 00:00-01:00 on 8 September 2024: midnight is taken at the offset before the
     // change (-04:00, 04:00Z), so the day has 23 hours.
-    (
-        "santiago",
-        "America/Santiago",
-        "2024-09-08",
-        "2024-09-09",
-        &[
+    Case {
+        name: "santiago",
+        zone: "America/Santiago",
+        day: "2024-09-08",
+        next: "2024-09-09",
+        stored: [
             "2024-09-08T03:59:59Z",
             "2024-09-08T04:00:00Z",
             "2024-09-09T02:59:59Z",
             "2024-09-09T03:00:00Z",
         ],
-        &["2024-09-08T04:00:00Z", "2024-09-09T02:59:59Z"],
-    ),
+        inside: ["2024-09-08T04:00:00Z", "2024-09-09T02:59:59Z"],
+    },
 ];
 
 /// The setup with one row per case and instant, named `<case>:<instant>`, in tenant 1, and
 /// `filler` more rows an hour apart from 2020 for the plan.
 fn schema(filler: u32) -> String {
     let mut sql = setup();
-    for (case, _, _, _, stored, _) in CASES {
-        for at in stored {
-            sql.push_str(&format!(
-                "INSERT INTO demo_item (tenant_id, name, seen) VALUES (1, '{case}:{at}', '{at}');\n"
-            ));
+    for case in &CASES {
+        for at in case.stored {
+            let name = case.name;
+            let _ = writeln!(
+                sql,
+                "INSERT INTO demo_item (tenant_id, name, seen) VALUES (1, '{name}:{at}', '{at}');"
+            );
         }
     }
-    sql.push_str(&format!(
+    let _ = write!(
+        sql,
         "INSERT INTO demo_item (tenant_id, name, seen) SELECT 1 + g % 2, 'filler', \
          timestamptz '2020-01-01 00:00:00+00' + g * interval '1 hour' \
          FROM generate_series(1, {filler}) g;\n\
          CREATE INDEX demo_item_seen ON demo_item (tenant_id, seen);\n\
          ANALYZE demo_item;\n"
-    ));
+    );
     sql
 }
 
 #[tokio::test]
 async fn each_date_is_its_own_midnight_in_the_zone() -> Result {
     let t = TestDb::new("sql", &schema(0)).await?;
-    for (case, zone, day, next, _, inside) in CASES {
-        let rows = t
-            .db()
-            .select(&items(1, &["name"], day_in(case, zone, day, next)))
-            .await?;
-        let want: Vec<Option<Value>> = inside
+    for case in &CASES {
+        let filter = day_in(case.name, case.zone, case.day, case.next);
+        let rows = t.db().select(&items(1, &["name"], filter)).await?;
+        let want: Vec<Option<Value>> = case
+            .inside
             .iter()
-            .map(|at| Some(Value::Text(format!("{case}:{at}"))))
+            .map(|at| Some(Value::Text(format!("{}:{at}", case.name))))
             .collect();
-        assert_eq!(firsts(rows), want, "{case}");
+        assert_eq!(firsts(rows), want, "{}", case.name);
     }
     // Another tenant's rows never answer: the tenant still scopes the statement.
     let rows = t
