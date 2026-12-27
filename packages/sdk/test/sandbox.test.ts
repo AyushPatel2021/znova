@@ -7,7 +7,7 @@ import process from "node:process";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, probeSandbox, reportsOf, requireNode, sandboxFlags } from "../src/sandbox.ts";
+import { addressSpace, authenticated, MIN_NODE, PROBE_OUTPUT_BYTES, prlimitArgs, prlimitPath, probeSandbox, reportsOf, requireNode, sandboxFlags } from "../src/sandbox.ts";
 import { type CheckedFiles, checkModuleFiles } from "../src/shadow.ts";
 import { build, MODEL_TS, MODULE_TS, withScratch, writeModule } from "./helpers.ts";
 
@@ -546,4 +546,31 @@ test("every failure of an evaluation of many folders removes every private copy"
       else env["TMPDIR"] = before;
     }
   });
+});
+
+// ── The sandbox children write no core files ──
+
+test("a sandbox child runs with a core file size limit of 0, and every prlimit spawn takes its limits from prlimitArgs", async () => {
+  await withScratch(async (dir) => {
+    const probe = fileURLToPath(new URL("./fixtures/core-limit.ts", import.meta.url));
+    const args = [...prlimitArgs(addressSpace()), "--", process.execPath, ...sandboxFlags(dir), "--allow-fs-read=/proc/self/limits", `--allow-fs-read=${probe}`, probe];
+    const child = spawn(prlimitPath(), args, { cwd: dir, env: {}, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => (out += chunk));
+    child.stderr.on("data", (chunk: string) => (err += chunk));
+    const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+    assert.equal(code, 0, err);
+    assert.match(out, /^Max core file size\s+0\s+0\s+bytes\s*$/m);
+  });
+  // The definitions sandbox, the data sandbox, the startup probe and the compile cache warm-up all spawn prlimit;
+  // each takes its limits from prlimitArgs, and no other place names one.
+  const source = readFileSync(fileURLToPath(new URL("../src/sandbox.ts", import.meta.url)), "utf8");
+  const spawns = source.match(/spawn\(prlimit(Path\(\))?,/g) ?? [];
+  assert.ok(spawns.length >= 3, `found ${String(spawns.length)} prlimit spawns`);
+  assert.equal((source.match(/\.\.\.prlimitArgs\(/g) ?? []).length, spawns.length, "a prlimit spawn without prlimitArgs");
+  assert.equal((source.match(/--as=/g) ?? []).length, 1, "an address space limit outside prlimitArgs");
+  assert.equal((source.match(/--core=0/g) ?? []).length, 2, "the core limit is set in prlimitArgs (and named in the header)");
 });
