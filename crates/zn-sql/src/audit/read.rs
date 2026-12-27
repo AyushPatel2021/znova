@@ -412,6 +412,8 @@ impl Db {
         if let Some(cap) = cap {
             bound("audit count cap", cap)?;
         }
+        // An exact count reads every matching record: a slot of the aggregate share first (#606).
+        let _slot = self.admit(tenant, cap.is_none()).await?;
         let rows = self
             .range_rows(&count_statement(tenant, filter, cap), tenant)
             .await?;

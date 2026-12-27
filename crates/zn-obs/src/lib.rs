@@ -34,6 +34,8 @@ pub use context::{
     Begin, Channel, Finished, RouteId, Sandbox, Stats, carry, current, sandbox, scope, set_company,
     set_route, set_tenant, set_user, snapshot,
 };
+// Appended: the aggregate share's answers per unit of work (#606).
+pub use context::{Admission, Aggregates, aggregate};
 pub use error::ObsError;
 pub use ids::{Ids, SpanId, TraceId, parse_traceparent, traceparent};
 pub use queue::LineQueue;
