@@ -620,3 +620,103 @@ fn on_tenant_table(template: &str, role: &str) -> String {
         zn_sql::ddl::TENANT_POLICY
     )
 }
+
+// ── a write lost to a deadlock | #762 ──
+
+/// A line's change locks the line, then waits for its order's total behind another session; that
+/// session then asks for the line, and Postgres ends the deadlock by rolling the change back (the
+/// session waits out a minute before it looks, so the change, at the default second, is always the
+/// one chosen; the write lane's lock bound, 2 s, is longer). The change answers `409 ZN-H454` with
+/// `Retry-After: 1` and wrote nothing; repeated, it is saved.
+#[test]
+fn a_write_lost_to_a_deadlock_answers_a_conflict_to_retry() -> Result {
+    zn_sql::block_on(async {
+        let (s, _) = common::shop::shop(false).await?;
+        let a = s.acme.0;
+        s.owner(&format!(
+            "INSERT INTO sales_order (tenant_id, number, customer, currency, salesperson, state)
+               VALUES ({a}, 'D1', 1, 1, 1, 'draft');
+             INSERT INTO sales_order_line (tenant_id, \"order\", description, quantity, price, amount)
+               VALUES ({a}, 1, 'A', 1, 5, 5);
+             UPDATE sales_order SET total = 5 WHERE tenant_id = {a} AND id = 1"
+        ))
+        .await?;
+        let holder = zn_sql::admin::Admin::connect(s.db.owner_url()).await?;
+        holder
+            .script(&format!(
+                "BEGIN; SET LOCAL deadlock_timeout = '60s';
+                 SELECT 1 FROM sales_order WHERE tenant_id = {a} AND id = 1 FOR UPDATE"
+            ))
+            .await?;
+        let (_, read) = s
+            .get(ACME, common::shop::MIA, "sales:order_line", 1)
+            .await?;
+        let version = read["record"]["version"].clone();
+        let change = || -> Result<Request<Body>> {
+            Ok(Request::builder()
+                .method(Method::PATCH)
+                .uri("/api/v1/models/sales:order_line/records/1")
+                .header(header::HOST, ACME)
+                .header("x-test-user", common::shop::MIA)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"version": version, "values": {"quantity": "3"}}).to_string(),
+                ))?)
+        };
+        let (changed, crossed) = tokio::join!(s.send(change()?), async {
+            // One check a round trip, at most 100,000.
+            let mut checks = 0;
+            while !common::someone_waits_for_a_row(&s).await {
+                checks += 1;
+                if checks == 100_000 {
+                    return Err("the change never waited for its order".into());
+                }
+                tokio::task::yield_now().await;
+            }
+            holder
+                .script(&format!(
+                    "UPDATE sales_order_line SET description = 'B' WHERE tenant_id = {a} AND id = 1"
+                ))
+                .await?;
+            holder.script("ROLLBACK").await?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        });
+        crossed?;
+        let (status, headers, body) = changed?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "ZN-H454", "{body}");
+        assert_eq!(
+            headers
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        // Nothing was written; nothing in the answer names the statement, a table or a pid.
+        for hidden in ["sales_", "deadlock", "process", "SELECT", "UPDATE"] {
+            assert!(!body.to_string().contains(hidden), "{hidden}: {body}");
+        }
+        let (_, line) = s
+            .get(ACME, common::shop::MIA, "sales:order_line", 1)
+            .await?;
+        assert_eq!(line["record"]["description"], json!("A"), "{line}");
+        assert_eq!(
+            line["record"]["quantity"]
+                .as_str()
+                .map(|q| q.starts_with('1')),
+            Some(true),
+            "{line}"
+        );
+        // Repeated, it is saved.
+        let (status, _, body) = s.send(change()?).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (_, order) = s.get(ACME, common::shop::MIA, "sales:order", 1).await?;
+        assert_eq!(
+            order["record"]["total"]
+                .as_str()
+                .map(|t| t.starts_with("15")),
+            Some(true),
+            "{order}"
+        );
+        Ok(())
+    })?
+}
