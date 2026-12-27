@@ -112,7 +112,8 @@ Caller checks (#783; decisions 2.2 "Caller checks"): the contract and the SDK ha
 `caller.ts`, typed to the written row's own stored fields, `ZN-M200` to `ZN-M202`) are in; the engine half
 (`Constraint::Caller`, the schema's `caller` branch, `zn check` `ZN-E540` to `ZN-E543` in `check/callers.rs`,
 `spec/vectors/checks.json`) is in; the server half (one read of the first failing written row per check,
-`zn_sql::render::failing`, judged in the write's transaction, `422 ZN-H950`) is in.
+`zn_sql::render::failing`, judged in the write's transaction by `zn-server`'s `records/callers.rs`,
+`422 ZN-H950`) is in.
 
 ## Tooling, private research, release checklist
 

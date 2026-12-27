@@ -218,7 +218,18 @@ impl Handler for ModuleSchedule {
 /// constraint or the role's scope refused it).
 fn failure(e: &ApiError) -> Failure {
     use crate::error::code as c;
-    let message = format!("{}: {}", e.code, e.message);
+    let message = match (e.code, e.extra.as_deref()) {
+        // The run log names the check and the op, since a job has no body to point into.
+        (c::CALLER_CHECK, Some(("caller_check", member))) => format!(
+            "{}: {} (check {}/{}, op {})",
+            e.code,
+            e.message,
+            member["model"].as_str().unwrap_or_default(),
+            member["check"].as_str().unwrap_or_default(),
+            member["op"]
+        ),
+        _ => format!("{}: {}", e.code, e.message),
+    };
     let retry = match e.code {
         c::VERSION | c::NO_RECORD | c::UNAVAILABLE | c::TIMEOUT | c::INTERNAL => true,
         // `503` is the engine out of time, memory or threads; `422` threw, `500` broke the contract.

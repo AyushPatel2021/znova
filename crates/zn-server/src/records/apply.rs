@@ -35,6 +35,7 @@ use zn_sql::query::{
 use zn_sql::{Ident, Tx};
 
 use super::attach::Attaching;
+use super::callers::{self, Written};
 use super::changes::{self, Changes, Links};
 use super::sequence;
 use super::user_audit::UserAudits;
@@ -1028,12 +1029,45 @@ impl Writer<'_> {
     /// when the count falls short, one more statement, on that path only, tells `409 ZN-H444` from
     /// a scope miss ([`Writer::being_deleted`]).
     ///
+    /// The caller checks each written row runs ([`Written::fires`]) are judged by one more
+    /// statement, sent in the same round trip as the first scope statement and only when one runs
+    /// ([`callers::failing`]): it never raises, so a scope refusal still answers first, then the
+    /// failing row at the lowest position answers `422 ZN-H950` (docs/decisions.md 2.2 "Caller
+    /// checks").
+    ///
     /// # Errors
-    /// `ZN-H403`, `ZN-H444`, database errors.
-    pub async fn check_scopes(&self, checks: &[(&Model, &Scope, i64)]) -> Result<(), ApiError> {
+    /// `ZN-H403`, `ZN-H444`, `ZN-H950`, a caller check that does not compile (`500`), database
+    /// errors.
+    pub async fn check_scopes(&self, written: &[Written<'_>]) -> Result<(), ApiError> {
         let taken = self.take_targets();
         let targets = free_targets(&taken)?;
-        every_target_checked(checks.len(), &targets)?;
+        every_target_checked(written.len(), &targets)?;
+        let judging = callers::failing(self.state, self.caller, written)?;
+        let checks: Vec<(&Model, &Scope, i64)> =
+            written.iter().map(|w| (w.model, w.scope, w.id)).collect();
+        let judged = async {
+            match &judging {
+                Some(statement) => self.tx.failing(&statement.query).await.map(Some),
+                None => Ok(None),
+            }
+        };
+        let (scoped, judged) = tokio::join!(self.scopes_inside(&checks, &targets, &taken), judged);
+        scoped?;
+        if let (Some(statement), Some(found)) = (&judging, judged?)
+            && let Some(refused) = statement.refusal(&found, written)
+        {
+            return Err(refused);
+        }
+        Ok(())
+    }
+
+    /// The scope half of [`Writer::check_scopes`]: one aggregate per model and scope.
+    async fn scopes_inside(
+        &self,
+        checks: &[(&Model, &Scope, i64)],
+        targets: &Cond,
+        taken: &Targets,
+    ) -> Result<(), ApiError> {
         for ((model, scope), ids) in scope_groups(checks) {
             // The ids are distinct (`scope_groups`), so all are inside when the count matches: one
             // row back whatever their number. Nothing written or newly pointed at may be a record a
@@ -1057,7 +1091,7 @@ impl Writer<'_> {
                 .await?;
             let inside = int(rows.first().and_then(|r| r.first()));
             if inside != i64::try_from(ids.len()).ok() {
-                let deleting = self.being_deleted(model, &ids, Some(&taken)).await?;
+                let deleting = self.being_deleted(model, &ids, Some(taken)).await?;
                 return Err(deleting.unwrap_or_else(out_of_scope));
             }
         }
