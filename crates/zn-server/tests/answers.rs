@@ -1314,13 +1314,13 @@ fn decimals_far_longer_than_their_wire_bytes_are_counted_before_decoding() -> Re
         let s = Server::with_pool(&|c| c.answer_bytes = 64 * 1024).await?;
         let t = s.acme.0;
         s.owner(&format!(
-            "INSERT INTO demo_item (tenant_id, title, amount, created_by)
-               SELECT {t}, 'd' || lpad(g::text, 3, '0'), '1e-16000'::numeric, 7
-               FROM generate_series(1, 40) AS g"
+            "WITH u AS (INSERT INTO demo_unit (tenant_id, code) VALUES ({t}, 'big') RETURNING id)
+             INSERT INTO demo_price (tenant_id, unit, amount, created_by)
+               SELECT {t}, u.id, '1e-16000'::numeric, 7 FROM u, generate_series(1, 40) AS g"
         ))
         .await?;
-        let asked = json!({ "fields": ["title", "amount"], "limit": 1000 });
-        let walked = written_pages(&s, "demo:item", "search", &asked).await?;
+        let asked = json!({ "fields": ["unit", "amount"], "limit": 1000 });
+        let walked = written_pages(&s, "demo:price", "search", &asked).await?;
         let mut seen = Vec::new();
         for (len, page) in &walked {
             assert!(*len <= BUDGET, "{len} bytes over {BUDGET}");

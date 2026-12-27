@@ -157,14 +157,36 @@ fn planned_ddl_runs_on_postgres() -> Result {
 /// not know and relies on the default the new release removes, which must still be in place.
 async fn old_release_still_works(t: &TestDb, owner: &Admin) -> Result {
     let tx = t.db().begin(TenantId(1)).await?;
+    // The amount's currency is a required reference (`ZN-E473`), so the item names a unit.
+    let unit = tx
+        .insert(&Insert {
+            tenant: TenantId(1),
+            table: ident("demo_unit")?,
+            alias: ident("demo_unit")?,
+            columns: vec![ident("code")?],
+            computed: Vec::new(),
+            rows: vec![vec![Some(Value::Text("old".into()))]],
+            returning: vec![ident("id")?],
+        })
+        .await?;
+    let unit = match unit.as_slice() {
+        [row] => match row.as_slice() {
+            [Some(Value::Int(id))] => *id,
+            other => return Err(format!("unexpected unit id {other:?}").into()),
+        },
+        other => return Err(format!("expected one unit, got {}", other.len()).into()),
+    };
     let rows = tx
         .insert(&Insert {
             tenant: TenantId(1),
             table: ident("demo_item")?,
             alias: ident("demo_item")?,
-            columns: vec![ident("title")?],
+            columns: vec![ident("title")?, ident("unit")?],
             computed: Vec::new(),
-            rows: vec![vec![Some(Value::Text("written by the old release".into()))]],
+            rows: vec![vec![
+                Some(Value::Text("written by the old release".into())),
+                Some(Value::Int(unit)),
+            ]],
             returning: vec![ident("id")?],
         })
         .await?;
@@ -381,9 +403,21 @@ async fn check_isolation(t: &TestDb, owner: &Admin) -> Result {
         )?)
         .await?,
     )?;
+    let unit = returned_id(
+        tx.insert(&insert(
+            "demo_unit",
+            &["code"],
+            vec![Value::Text("kg".into())],
+        )?)
+        .await?,
+    )?;
     let item = returned_id(
-        tx.insert(&insert("demo_item", &["group"], vec![Value::Int(group)])?)
-            .await?,
+        tx.insert(&insert(
+            "demo_item",
+            &["group", "unit"],
+            vec![Value::Int(group), Value::Int(unit)],
+        )?)
+        .await?,
     )?;
     tx.insert(&insert(
         "demo_tag",
@@ -420,10 +454,12 @@ async fn check_isolation(t: &TestDb, owner: &Admin) -> Result {
         .ok_or("writing another tenant's row must fail")?;
     assert!(err.to_string().contains("row-level security"), "{err}");
 
-    // As the owner (no RLS): a tenant-2 item pointing at tenant 1's group cannot be stored.
+    // As the owner (no RLS): a tenant-2 item pointing at tenant 1's group cannot be stored (its
+    // unit is tenant 2's own, so only the group's key refuses it).
     let err = owner
         .script(&format!(
-            "INSERT INTO demo_item (tenant_id, \"group\") VALUES (2, {group})"
+            "WITH u AS (INSERT INTO demo_unit (tenant_id, code) VALUES (2, 'kg') RETURNING id) \
+             INSERT INTO demo_item (tenant_id, \"group\", unit) SELECT 2, {group}, id FROM u"
         ))
         .await
         .err()
