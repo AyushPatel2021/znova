@@ -359,7 +359,7 @@ impl<'r> Walk<'r, '_> {
                 code::MONEY_TARGET,
                 &self.field.origin.module,
                 pointer,
-                "a currency cut lands with MO2: round to a fixed scale for now".to_owned(),
+                "a currency cut does not render in SQL yet: round to a fixed scale for now".to_owned(),
             )
             .fix("cut to a number of digits, such as round(2), until the currency cut renders in SQL"),
         );
