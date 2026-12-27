@@ -159,13 +159,17 @@ export function withViews(dir: string, manifest: ManifestJson, caps: ViewParseCa
   const off = disabledNames(manifest.module.disabled ?? [], "views");
   const views: ViewJson[] = [];
   const patches: ViewPatchJson[] = [];
+  // A kind is refused as soon as it passes its bound, so no file after the first one too many is parsed.
   for (const name of viewFolder(dir).filter((n) => !off.has(n))) {
     const read = viewFileOf(dir, module, name, caps);
-    if ("ops" in read) patches.push(read);
-    else views.push(read);
+    if ("ops" in read) {
+      patches.push(read);
+      if (patches.length > MAX_VIEW_PATCHES) refuse(`views/ holds ${patches.length} view patches, more than ${MAX_VIEW_PATCHES}`, `keep at most ${MAX_VIEW_PATCHES} view patches in one module: move some to a module of their own`, CODES.viewPatch);
+    } else {
+      views.push(read);
+      if (views.length > MAX_VIEWS) refuse(`views/ holds ${views.length} views, more than ${MAX_VIEWS}`, `keep at most ${MAX_VIEWS} views in one module: move some to a module of their own`, CODES.view);
+    }
   }
-  if (views.length > MAX_VIEWS) refuse(`views/ holds ${views.length} views, more than ${MAX_VIEWS}`, `keep at most ${MAX_VIEWS} views in one module: move some to a module of their own`, CODES.view);
-  if (patches.length > MAX_VIEW_PATCHES) refuse(`views/ holds ${patches.length} view patches, more than ${MAX_VIEW_PATCHES}`, `keep at most ${MAX_VIEW_PATCHES} view patches in one module: move some to a module of their own`, CODES.viewPatch);
   const byView = new Map<string, string>();
   for (const p of patches) {
     const other = byView.get(p.view);

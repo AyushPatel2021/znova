@@ -8419,8 +8419,8 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    - An attribute's refusal names its element's line, since the manifest keeps no line per attribute (a directive
      keeps its own), so the build and `zn check` name the same line; a second element with an explicit id is blamed
      at its line.
-   - An op's own values (`<patch view>`, `target`, `to`, `place`, `index`, `unset`) are bounded by
-     `MAX_VIEW_ATTR_BYTES` before any grammar reads them (`ZN-E535`). A `set` counts its keys as the manifest holds
+   - An op's own values (`<patch view>`, `target`, `to`, `place`, `index`, `unset`) and a `set`'s attribute values
+     and directive expressions are bounded by `MAX_VIEW_ATTR_BYTES` before any grammar reads them (`ZN-E535`). A `set` counts its keys as the manifest holds
      them, as `zn check` does: attributes, directives and `unset` keys, the target apart, at most `MAX_VIEW_ATTRS`.
 
 Frontend phase, with the design that settles "Compiled client per module set": JSON patch files

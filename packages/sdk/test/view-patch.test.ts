@@ -292,6 +292,9 @@ test("withViews writes the patches sorted by id after the views, one patch per v
     assert.equal((withViews(dir, HEAD)).view_patches?.length, MAX_VIEW_PATCHES);
     writeModule(dir, { "views/p512.vue": PATCH('<remove target="x" />', "sales:v512") });
     assert.throws(() => withViews(dir, HEAD), /ZN-E535: views\/ holds 513 view patches, more than 512/);
+    // The refusal comes at the 513th patch: a malformed file after it is never parsed.
+    writeModule(dir, { "views/p999.vue": "<template><patch" });
+    assert.throws(() => withViews(dir, HEAD), /ZN-E535: views\/ holds 513 view patches, more than 512/);
   });
 });
 

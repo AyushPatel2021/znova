@@ -308,6 +308,9 @@ test("a module of MAX_VIEWS views passes and one more view is refused, whatever 
     assert.equal(out.view_patches?.length, 1, "a patch is not counted as a view");
     writeFileSync(join(dir, "views/v512.vue"), VIEW('<list-view model="crm:lead" />'));
     assert.throws(() => withViews(dir, HEAD), /ZN-E519: views\/ holds 513 views, more than 512/);
+    // The refusal comes at the 513th view: a malformed file after it is never parsed.
+    writeFileSync(join(dir, "views/v999.vue"), "<template><div");
+    assert.throws(() => withViews(dir, HEAD), /ZN-E519: views\/ holds 513 views, more than 512/);
   });
 });
 
