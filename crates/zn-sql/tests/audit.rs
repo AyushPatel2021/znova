@@ -1847,3 +1847,32 @@ async fn verify_on(
     )
     .await?)
 }
+
+// ── the aggregate share | docs/decisions.md 8 "Aggregate share" (#606) ──
+
+#[tokio::test]
+async fn an_exact_audit_count_takes_an_aggregate_slot_and_a_capped_one_does_not() -> Result {
+    with_log("", async |log| {
+        seeded(log).await?;
+        let db = log.t.db();
+        let scope = || zn_obs::Begin::new(zn_obs::Channel::Local);
+        let all = audit::Filter::default();
+        let (exact, done) = zn_obs::scope(scope(), db.audit_count(ONE, &all, None)).await;
+        assert_eq!(exact?.n, 12);
+        assert_eq!(
+            done.aggregates.admitted, 1,
+            "an exact count reads every record"
+        );
+        let (capped, done) = zn_obs::scope(scope(), db.audit_count(ONE, &all, Some(4))).await;
+        assert!(capped?.capped);
+        let (page, paged) =
+            zn_obs::scope(scope(), db.audit_page(ONE, &all, None, 3, Some(4))).await;
+        assert_eq!(page?.records.len(), 3);
+        assert!(
+            !done.aggregates.any() && !paged.aggregates.any(),
+            "a capped count and a page with its capped count"
+        );
+        Ok(())
+    })
+    .await
+}

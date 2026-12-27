@@ -50,7 +50,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.24 Templates and PDF reports: one template language for mail bodies, report layouts and partials (allowed HTML elements, `z-` elements, a closed expression grammar checked by an allowlist over its syntax tree in `zn-template`), one evaluator with HTML, text and layout writers that escape by kind, reads as the caller in one statement with pages for large sets, the recipient's language and the brand capability, Typst kept as the engine inside `zn-pdf-worker` only (no network, no files, limits, parts), report runs as jobs, tenant overrides as patches, the compiled template cache.
   - 7.25 Usage metering: daily rows per tenant, meter and key in a monthly partitioned table, AI and mail counts in the wave that commits the work, API calls and active users summed in memory and flushed each minute with a per-process sequence (a stated crash-loss bound, never a double count, a failing tenant isolated), user counts per kind (internal, portal), storage measured by a daily job, the tenant admin's route, `zn usage export` of closed days for outside billing, quotas later.
   - 7.26 Demo data and volume generators: demo files in the shipped format loaded by the executor in pages of two round trips into tenants with a demo mark only (set at create, on a dev database, or on an explicit request with a reason), removal that keeps what real records point at, declared seeded recipes per model run by `zn generate` from scenario files on dev databases only, bulk inserts through `zn-sql`, clearly fake personal data, the build plan.
-- 8. Operations: packaging, write budgets, limits per lane, waves, observability and metrics, listener limits, writes per principal, scale, trusted proxies.
+- 8. Operations: packaging, write budgets, limits per lane, the aggregate share, waves, observability and metrics, listener limits, writes per principal, scale, trusted proxies.
 - 9. Repository: workspace, tests, no fixed file-length limit, public repository, reviews, autopilot, routines, gates, the work queue on GitHub Issues.
 - 10. Dependencies and supply chain: cooldown, no install scripts, register, wrap, write-it-ourselves, licences, releases.
 - 11. Open items: what is still undecided and what settles each.
@@ -5274,8 +5274,24 @@ measured unless marked as a guess.
   environment, `prlimit --as` at 2 GiB (V8's heap flag does not cover ArrayBuffers; the build refuses to
   run without prlimit, so it is Linux-only for now), a 60 s timeout, and 4 MB caps on stdout and stderr.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
-  locks the process exit functions, and replaces `fetch`, `WebSocket`, `EventSource` and timers with
-  non-configurable throwers (`ZN-M034`). `process` is sealed by an allowlist (`seal.ts` `sealProcess`, lead under
+  locks the process exit functions, and seals the globals by an allowlist (`seal.ts` `sealGlobals`, lead under
+  autopilot, 2026-12-27): `GLOBALS_ALLOWED` names each global left working with its reason (the language's
+  built-ins, the platform's data types, web streams, `console`, `crypto`, `performance`, `queueMicrotask`), each
+  made, frozen and pinned before anything is locked; every other global becomes a non-configurable `ZN-M034`
+  thrower, never read first, one a later Node adds included. `GLOBALS_LOCKED` lists the globals reviewed and
+  locked: what reaches outside (`fetch`, `WebSocket`), schedules work for later (the timers,
+  `FinalizationRegistry`, `PerformanceObserver`), keeps the event loop alive (`MessageChannel`, `MessagePort`,
+  `BroadcastChannel`), or is a second code path past `--disallow-code-generation-from-strings` (`WebAssembly`).
+  `MEMBERS_LOCKED` locks the members of allowed globals that wait on the clock (`AbortSignal.timeout`,
+  `Atomics.waitAsync`, `Atomics.wait`); work that ends when it is done (`crypto.subtle`, compression streams)
+  is no different from a loop and stays. `structuredClone` stays only without a transfer list (a stream's
+  transfer makes a message channel that keeps the process alive; the options are read once). The console streams
+  are sockets over pipes, so their chain is sealed by an allowlist too (`sealStdio`, `STDIO_ALLOWED`): the write
+  path stays, and the socket's `setTimeout` (whose timer's class makes timers of any length), its constructor,
+  `connect`, `ref`, the reading side and the pipe handle's `bind`, `listen`, `open`, `readStart` and `ref` become
+  `ZN-M034` throwers. `test/seal-globals.test.ts` enumerates the globals as `seal.test.ts` does `process`, and
+  `test/seal-stdio.test.ts` the console streams' chain, failing too when a timer class is reachable from anything
+  module code holds. `process` is sealed by an allowlist (`seal.ts` `sealProcess`, lead under
   autopilot, 2026-12-27): `PROCESS_ALLOWED` names each member left working with its reason (Node's own event, tick,
   warning and uncaught-error paths, console's `stdout` and `stderr`, `cwd` for path resolution, `hrtime`, facts
   about the running Node), its functions and accessors pinned as non-writable, non-configurable own properties so
@@ -6788,11 +6804,12 @@ planned: each build pull request adds its own to `docs/structure.md` section 7.
   rendered, and only when the insights part is shown. A slow or refused insights read changes nothing in the list.
 - **Limits** (rule 18; settings with defaults, ranges and a test at each limit; out of range at start `ZN-H733`):
   `ZN_INSIGHTS_CARDS` (16, 1 to 256) cards in one view's read, a view above it refused whole with `422 ZN-H735` and
-  nothing sent (the cards come from the registry, so `zn check` warns first, `ZN-E373`); `ZN_INSIGHTS_TIMEOUT_MS` (2,000, 100 to 60,000), the statement's timeout, after which
-  the part answers `504 ZN-H732` and shows that it took too long; `ZN_INSIGHTS_IN_FLIGHT` (4 per process, 1 to 256)
-  aggregate reads at once through `zn-fair` with a share per tenant of at most half, a refusal answering `503
-  ZN-H731` with `Retry-After`, which the client retries once with full jitter. An aggregate scans more rows than a
-  page, so these keep one tenant's dashboards from starving every tenant's lists.
+  nothing sent (the cards come from the registry, so `zn check` warns first, `ZN-E373`). An insights read is an
+  aggregate read and takes a slot of the request pool's aggregate share like every other (section 8 "Aggregate
+  share", #606: `ZN_AGGREGATE_*`, a refusal answering `503 ZN-H731` with `Retry-After`, which the client retries
+  once with full jitter, out of range at start `ZN-H733`); it times out at the range lane's statement bound as
+  `ZN-H453`. `ZN_INSIGHTS_TIMEOUT_MS`, `ZN-H732` and `ZN_INSIGHTS_IN_FLIGHT` are withdrawn (#606: a shorter bound
+  for one kind of statement costs a round trip, and the share already keeps aggregates off half the lane).
 - **A short cache, in the client.** The mechanism is the client's in-memory cache (a POST is not cached through
   `Cache-Control`): it keeps the answer for `ZN_INSIGHTS_CACHE_S` (5 s, 0 to 300; 0 turns it off), keyed by the
   principal, the active company set, the view, the filter and the registry version, and the whole cache is dropped
@@ -6931,7 +6948,8 @@ before the client; the rest come with the frontend phase (status background item
 1. The `children` delta through the parent (part 7), a contract change alone, with `ZN-H734`.
 2. Insights read: `POST .../insights/{view}`, the manifest contract of `<insights-view>` (cards, measures, group
    terms, buckets), the zn-sql aggregate grouped by a date bucket (today's `Aggregate` groups by columns only), the
-   settings, `ZN-H730`-`ZN-H733` and `ZN-H735`, `ZN-E372`, `ZN-E373`, the statement-count and access tests.
+   settings, `ZN-H730` and `ZN-H735` (`ZN-H731` and `ZN-H733` came with the aggregate share, #606), `ZN-E372`,
+   `ZN-E373`, the statement-count and access tests.
 3. The part view types in the manifest and `zn check` (`<parts>`, preview, assistant, module part kinds), with
    `ZN-E370`, `ZN-E371`, `ZN-E374`, `ZN-E375`.
 4. The client: the screen index, chunks per part, the load order, the layout store, the pager and its prefetch, the
@@ -25562,6 +25580,62 @@ measurement asks for one).
   the superuser reserve; a PgBouncer in front changes the count it sees, not the per-process lanes.
   Tests: each zn-testkit database holds 7 (1 reader, 3 scanners, 3 writers, so the suites run the real
   range routing), and the development and CI servers run with `max_connections = 300`.
+- **Aggregate share** (2026-12-27, VK7 #606; CLAUDE.md rule 18). *What*: an aggregate read is one that must read every
+  row its filter matches before it answers: a group (every page of it), an exact count, the audit log's exact count,
+  and later the grouped records read, board heads and cells, the month calendar's day groups, pivot, pie and insights.
+  Pages, capped counts (`count` over `LIMIT cap + 1`), point reads and nested lists (`array_agg` over a limited child
+  page) are not. The class comes from the statement, never from a route: `zn_sql::query::Whole` (an `Aggregate` is
+  whole, a `Read` never is) and the audit count's missing cap. A page sorted on an order no index covers stays a page,
+  so the main list never waits on an aggregate slot; a separate bound for it comes only if measured (rule 20).
+  *The gap it closes*: a tenant may lease 3 of the 4 scanners, each for the 8 s range bound, so one tenant's
+  dashboards could leave every other tenant's lists one scanner.
+  - *The share*: `zn_sql::Db` holds a `zn_fair::Fair<TenantId>` (`db/aggregate.rs`). A whole statement takes one
+    slot first, then answer memory, then the scanner, and gives it back when its rows are read or the read is
+    dropped (the slot travels with the statement, not with the written answer: it guards the database work). Pages
+    take only the scanner, so the two never wait for each other in a cycle. Every channel on the request pool (UI,
+    API, MCP, AI tools) meets it; the job and install pools have none (`AggregateSetting::Off`): jobs keep their own
+    lane and fair share.
+  - *Queue, then refuse*: a slot waits at most `ZN_AGGREGATE_WAIT_MS`, first come, first served among one tenant's
+    reads, and a tenant at its share never holds up another. Then `DbError::AggregateBusy` (`ZN-S337`, logged with
+    the bound that refused), answered `503 ZN-H731` with `Retry-After: 1` and nothing sent. One answer for both
+    bounds: which one refused is in the log and the metric only, so a caller never sees another tenant's load. The
+    client retries once with full jitter, then shows that part as busy.
+  - *Settings* (`docs/structure.md` section 7; out of range at start `ZN-H733` inside `ZN-H430`):
+    `ZN_AGGREGATE_IN_FLIGHT` half of `ZN_DB_SCANNERS` (of `ZN_DB_READERS` without scanners), at least 1, from 1 to
+    that lane's size, so lists always keep the other half; `ZN_AGGREGATE_PER_TENANT` half of that, at least 1, from 1
+    to it; `ZN_AGGREGATE_WAIT_MS` 1,000, from 0 (refuse at once) to 5,000, refused unless it and the range statement
+    bound stay below `ZN_REQUEST_TIMEOUT_MS` (1 + 8 < 10 s); the answer memory and scanner waits come on top, so
+    the request deadline stays the backstop. `zn_sql::DbConfig::aggregates` carries them (`AggregateSetting::Lane` follows the pool's
+    lane by default, `Share` the server's values) and `DbConfig::check` refuses a share that does not fit its lane.
+  - *No shorter statement bound*: `statement_timeout` is armed when a statement starts, so a shorter bound for
+    aggregates alone needs a `SET LOCAL` transaction (a round trip, rule 17) or a client-side drop that closes the
+    scanner (reopen churn under overload). The slot cap already keeps aggregates off half the lane, so the range
+    lane's 8 s stays; this withdraws 4.1 part 5's `ZN_INSIGHTS_TIMEOUT_MS` and `ZN-H732` (an insights read past the
+    bound answers `ZN-H453`) and replaces `ZN_INSIGHTS_IN_FLIGHT` with this share.
+  - *Rejected*: a cost estimate before admission (planner statistics are per table, not per tenant or filter;
+    `EXPLAIN` is a round trip and misjudges under row-level security); weighted slots (zn-fair's `n`), only if
+    measurements show starving; a server cache of aggregates (exact counts are live, and a shared key needs an
+    access signature; the client keeps its 5 s insights cache) and single flight of identical aggregates (no
+    measured repeat rate, the same key problem). Debouncing is the client's: filter edits wait 300 ms, a superseded
+    request is aborted (the drop returns the slot and the scanner), and an exact count runs only on an explicit
+    click.
+  - *Metrics* (no tenant label, section 8 "Per tenant without tenant labels"): `zn_aggregate_reads_total{route,
+    outcome}` (`admitted`, `refused_tenant`, `refused_total`) and `zn_aggregate_wait_seconds` per request, from the
+    unit of work's `zn_obs::Aggregates`; the wait histogram has no route label, since per route it would take 19 x 13
+    series of the registry's budget for a handful of routes, and the request line carries `aggregate_wait_ms` (and
+    `aggregate_refused` when one was refused) per request, only when it read an aggregate. At scrape the share is the
+    `zn_fair_*` families with `pool="aggregates_requests"` (slots in use and in all, waiters, tenants, refusals per
+    bound), as every other fair share, so the design's `zn_aggregate_slots`, `_waiters` and `_tenants` are those.
+  - *Round trips*: admission is in memory, so no statement is added, every budget of
+    `crates/zn-server/tests/roundtrips.rs` is unchanged and a refused read sends none (`crates/zn-sql/tests/aggregate.rs`).
+  - *Traces* (defaults: 4 scanners, 2 slots, 1 per tenant). One tenant opening 20 boards: one runs, 19 queue, and at
+    about 50 ms each (a guess until measured) about 20 fit in the second's wait, the rest answer `ZN-H731` and retry
+    once; a second tenant's board takes slot 2 at once and every tenant's lists keep 2 scanners. A thousand tenants
+    with one board each: first come, first served across tenants, about 40 a second per process, the rest refused
+    after the wait and retried while lists are served; that is capacity, not fairness, and `refused_total` tells the
+    operator to raise `ZN_DB_SCANNERS` or add processes. An exact count over 5 million rows takes a slot, a scanner
+    and one `count(*)` over an index-only scan of `(tenant_id, id)`; past the 8 s bound (around 50 million rows) it
+    answers `ZN-H453`, a protection limit the operator moves, never a data cap, and the capped count stays shown.
 - **Operating at scale (audit 3, 2026-12-05; planned unless marked).**
   - *Partition maintenance* (owner, Q2): `zn maintain`, a one-shot command on the owner connection that the
     operator schedules (a Kubernetes CronJob in SaaS, a systemd timer or a compose service in self-host),
@@ -26395,7 +26469,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | Pub/Sub | one event, many listeners | the Postgres change log (the transactional outbox) feeds caches, realtime and search through consumer cursors (webhooks ride on the events of automations instead, section 7.15 part 1, changed 2026-12-23); core NATS carries only the realtime fan-out (stack table, no JetStream). Decided (owner, 2026-12-05, Q5): one relay per cell (a leader by advisory lock) reads the change log across tenants through `zn_change_tenants` and per tenant through row-level security, and publishes `(model, ids, txid)` per tenant on core NATS (no JetStream, no field values); Postgres stays the log, so a lost message is caught up from the cursor | planned (the change-log work first, NATS later) |
 | Stream processing | millions of live events | change-log consumers by cursor, at-least-once, idempotent handlers. The cursor tracks transactions in progress (`xmax` frontier and an `xip` pending set) so no long transaction stalls a consumer, and every cursor lives in Postgres (section 3, "Change log and history") | planned |
 | WebSockets | real-time updates | one socket per tab, deltas from the change log, filtered through the one access path (rule 9). Planned (audit 3 C2, with Q5, decided): visibility checked per group of sockets with the same access signature (one batched read per group and batch, never per socket), clients resume from their last `txid` and reconnect with full jitter after a deploy. Designed (2026-12-22, section 4.1 part 8): what an open screen subscribes to and does with a message, coalesced per screen, paused in a hidden tab | planned |
-| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); writes per principal: a token bucket per user, key and portal account with an interactive and a job lane, rows charged by their answers, debt to one burst, `429 ZN-H443` with `Retry-After` before the handler reads anything, bounded maps per tenant under one global bound with a debt ledger (built, section 8 "Writes per principal"); per-user and per-tenant limits on other expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Record requests in flight per tenant, `503 ZN-H441`, and connection slots per listener with head and idle timeouts (built, section 8 "Listener limits"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1); AI turns per process, tenant and user through `zn-fair`, turns per user per minute and pending proposals per user (section 7.19 parts 4 and 8); PDF worker slots per process and tenant through `zn-fair` and report runs per user and tenant (section 7.24 part 11) | partly |
+| Rate limiting | too many requests from one user | network-level sign-in limiter (built, per process); a per-tenant share of the writers and scanners with load shedding and `Retry-After` (built, section 8 "Limits per lane"); a per-tenant share of the password-hash slots (`ZN-A532`) and of each sandbox thread's queue (`ZN-L610`), refused rather than queued (built, sections 2.1 and 7.1); answer memory per process with a tenant at most half, `503 ZN-H452` and `Retry-After` when it stays full (built, section 3 "Bytes and memory in flight"); writes per principal: a token bucket per user, key and portal account with an interactive and a job lane, rows charged by their answers, debt to one burst, `429 ZN-H443` with `Retry-After` before the handler reads anything, bounded maps per tenant under one global bound with a debt ledger (built, section 8 "Writes per principal"); per-user and per-tenant limits on other expensive calls (rule 18, audit 4.2); outbound calls: resolver slots, requests and body bytes in flight per tenant and per origin in `zn-egress` (built, section 7.2 "Shared bounds"); session lookups that find no session per client network, `ZN-A533` (built, section 7.1 "Unknown tokens"). Record requests in flight per tenant, `503 ZN-H441`, and connection slots per listener with head and idle timeouts (built, section 8 "Listener limits"). Aggregate reads (groups, exact counts) per process and tenant through `zn-fair`, `503 ZN-H731` with `Retry-After` (built, section 8 "Aggregate share"). Across instances (audit 3 H2): every per-process limit allows N times its rate at N instances; with tenant-affine routing (decided, Q4) a tenant's traffic mostly meets one instance's limits, and per-network sign-in failures already persist in Postgres. Planned: OpenAPI build slots per process and per tenant through `zn-fair` (D4, section 7.1); AI turns per process, tenant and user through `zn-fair`, turns per user per minute and pending proposals per user (section 7.19 parts 4 and 8); PDF worker slots per process and tenant through `zn-fair` and report runs per user and tenant (section 7.24 part 11) | partly |
 | API gateway | one entry point for all services | `zn-server`: host routing, tenant admission, auth, records and actions; files, AI and MCP join behind it | partly |
 | Circuit breaker | one failing service breaks the rest | the database link: a failed reopen backs the lane off with jitter and callers fail fast (built, section 8 "Limits per lane"); per outbound origin in `zn-egress` (built, section 7.2 "Shared bounds"): open after 5 connection failures in a row, refuse at once for 30 s plus jitter, one trial call closes or reopens it, bounded entries; mail, webhooks, AI, object storage and module call definitions (D3, section 2.3 "External calls in a business flow", planned) get it by calling egress; webhooks also get a breaker per endpoint kept in its row, so every instance shares it, with one trial unit (section 7.15 part 6, planned) | built |
 | Replication | a server dies and data must survive | Postgres streaming replication and point-in-time recovery; files replicated by the object store; restore tested. Added (audit 3 R2, C3): per-tenant restore through the tenant move tool fed from a restored copy, a restore epoch that makes projections rebuild, and a restore drill in CI (section 8) | planned (operations) |
