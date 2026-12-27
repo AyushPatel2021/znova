@@ -405,7 +405,10 @@ impl Tx {
         } else {
             self.lane.give_back([client]);
         }
-        Err(finish_failed(verb, sqlstate.as_deref(), e, gone))
+        // A refused `COMMIT` (a deferred constraint, a deadlock found at commit) is counted with the
+        // lane's other failures (#762).
+        self.lane
+            .seen(Err(finish_failed(verb, sqlstate.as_deref(), e, gone)))
     }
 
     /// Removes links of a `ref_many` field; returns how many existed.

@@ -45,6 +45,9 @@ BEGIN
   IF NEW.email = 'slow@commit' THEN
     PERFORM pg_sleep(0.6);
   END IF;
+  IF NEW.email = 'locked@commit' THEN
+    PERFORM 1 FROM demo_item WHERE tenant_id = 1 AND id = 3 FOR UPDATE;
+  END IF;
   RETURN NULL;
 END $$;
 CREATE CONSTRAINT TRIGGER refuse_at_commit AFTER INSERT ON demo_item
@@ -892,5 +895,99 @@ async fn a_commit_whose_caller_is_cancelled_runs_to_its_answer() -> Result {
     tx.rollback().await?;
     let write = db.lanes().write;
     assert_eq!((write.reopens, write.open), (0, 1), "{write:?}");
+    Ok(())
+}
+
+// ── a transaction lost to a deadlock | #762 ──
+
+/// A raw session holds row 1 and waits for row 2, which a write transaction holds; when the
+/// transaction then asks for row 1, Postgres ends the deadlock by rolling it back (`40P01`): the
+/// raw session waits out a minute before it looks, so the transaction, at the default second, is
+/// always the one chosen. The write lane counts it as a deadlock, never as a lock timeout, and it
+/// is retried in a second like one.
+#[tokio::test]
+async fn a_write_lost_to_a_deadlock_is_counted_and_retried_like_a_lock_wait() -> Result {
+    let t = TestDb::new("sql", &schema()).await?;
+    let db = pool(&t, "deadlock", |c| c.scanners = 0).await?;
+    let (holder, conn) = tokio_postgres::connect(
+        &format!("{} application_name=deadlock_holder", t.owner_url()),
+        tokio_postgres::NoTls,
+    )
+    .await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    holder
+        .batch_execute(
+            "BEGIN; SET LOCAL deadlock_timeout = '60s';
+             SELECT 1 FROM demo_item WHERE tenant_id = 1 AND id = 1 FOR UPDATE",
+        )
+        .await?;
+    let delete = |id: i64| Delete {
+        tenant: TenantId(1),
+        from: table("demo_item", "l"),
+        ids: vec![id],
+        filter: Cond::True,
+    };
+    let tx = db.begin(TenantId(1)).await?;
+    assert_eq!(tx.delete(&delete(2)).await?, 1);
+    let waiting =
+        holder.batch_execute("SELECT 1 FROM demo_item WHERE tenant_id = 1 AND id = 2 FOR UPDATE");
+    let watched = async {
+        let watcher = owner(&t).await?;
+        let blocked = until(
+            &watcher,
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE application_name = $1 AND cardinality(pg_blocking_pids(pid)) > 0",
+            "deadlock_holder",
+            1,
+            Duration::from_secs(30),
+        )
+        .await?;
+        assert!(blocked.is_some(), "the holder waits for row 2");
+        let lost = tx.delete(&delete(1)).await.err();
+        tx.rollback().await.ok();
+        Ok::<_, Box<dyn Error>>(lost)
+    };
+    let (waited, lost) = tokio::join!(waiting, watched);
+    let lost = lost?;
+    waited?;
+    holder.batch_execute("ROLLBACK").await?;
+    assert_eq!(lost.as_ref().and_then(sqlstate), Some("40P01"), "{lost:?}");
+    assert_eq!(
+        lost.as_ref().and_then(DbError::retry_after),
+        Some(Duration::from_secs(1))
+    );
+    let write = db.lanes().write;
+    assert_eq!((write.deadlocks, write.lock_timeouts), (1, 0));
+    Ok(())
+}
+
+/// A `COMMIT` refused by a lock wait its deferred trigger ran past (`55P03`) is counted with the
+/// lane's other lock timeouts: the commit's error passes the lane's count too (#762).
+#[tokio::test]
+async fn a_commit_refused_by_a_lock_wait_is_counted() -> Result {
+    let t = TestDb::new("sql", &schema()).await?;
+    let db = pool(&t, "locked_commit", |c| c.scanners = 0).await?;
+    let holder = owner(&t).await?;
+    holder
+        .batch_execute("BEGIN; SELECT 1 FROM demo_item WHERE tenant_id = 1 AND id = 3 FOR UPDATE")
+        .await?;
+    let tx = db.begin(TenantId(1)).await?;
+    tx.insert(&Insert {
+        tenant: TenantId(1),
+        table: id("demo_item"),
+        alias: id("demo_item"),
+        columns: vec![id("email"), id("group")],
+        computed: Vec::new(),
+        rows: vec![vec![text("locked@commit"), None]],
+        returning: vec![],
+    })
+    .await?;
+    assert_eq!(db.lanes().write.lock_timeouts, 0);
+    let e = tx.commit().await.err();
+    holder.batch_execute("ROLLBACK").await?;
+    assert_eq!(e.as_ref().and_then(sqlstate), Some("55P03"), "{e:?}");
+    assert_eq!(db.lanes().write.lock_timeouts, 1);
     Ok(())
 }
