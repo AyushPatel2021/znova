@@ -374,8 +374,8 @@ pub(crate) async fn schema(
         && (changed || gate.contract)
         && !blocked
     {
-        // Never past a tenant of the run that has not finished its data steps (#849).
-        refuse_behind(m, holds, release.id, changed).await?;
+        // Never past a tenant that has not finished its data steps, in the run or not (#849).
+        refuse_behind(holds, release.id, changed).await?;
         let numbered = (r.numbered.before, r.numbered.settled);
         let previous = plan_recorded((&r.before, &state), numbered, app_role)?;
         if plan_sha256(&previous) != release.plan_sha256 {
@@ -1424,25 +1424,28 @@ async fn close_own(
 // ── a contract waits for every tenant of its release | #849 ──
 
 /// Refuses the contract of the pending `release` (asked for, or run first by a new target,
-/// `new_target`) while a tenant of the run under no hold ([`crate::hold::ContractHolds::unheld`])
-/// has not finished its data steps: its finished target recorded before the release, or none
-/// (`ZN-M091`; docs/decisions.md 5 "A contract waits for every tenant of its release"). One
-/// statement per 10,000 such tenants, none for a run without one; before the contract lock, so
-/// nothing changed.
+/// `new_target`) while any tenant of the database under no hold has not finished its data steps:
+/// its finished target recorded before the release, or none (`ZN-M091`; docs/decisions.md 5 "A
+/// contract waits for every tenant of its release"). A contract changes the shared tables for every
+/// tenant, so a run for some tenants (`zn tenant create`, `zn migrate` for a few) sees the others
+/// too. Read through the reviewed cross-tenant listing `zn_behind_tenants` (tenant ids only;
+/// decisions 7.1 "Tenants behind a release listed across tenants"): one statement per 10,000
+/// tenants of the database, before the contract lock, so nothing changed.
 ///
 /// # Errors
 /// `ZN-M091`; `ZN-M080`.
 async fn refuse_behind(
-    m: &Migrator,
     holds: &crate::hold::ContractHolds<'_>,
     release: i64,
     new_target: bool,
 ) -> Result<(), InstallError> {
-    let behind = m
-        .behind_among(release, &holds.unheld())
+    let behind = holds
+        .db()
+        .behind_pages(release, zn_sql::across::MAX_BEHIND_LIMIT)
         .await
         .map_err(InstallError::db(
-            "reading the tenants behind the pending release",
+            "listing the tenants behind the pending release (zn_behind_tenants, from \
+             sql-0020-behind-tenants: run zn migrate)",
         ))?;
     if behind.is_empty() {
         return Ok(());
