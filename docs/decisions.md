@@ -21926,7 +21926,11 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   field whose reference does not reach the capability's model, is `ZN-E473` at the build. The glue passes no `terms`
   yet: the children's currencies, their recompute trigger and the SQL check come with MO2. No shipped module cuts
   to the currency before MO2 (`ZN-E470`/`ZN-E471` still refuse one), so no shipped depends change; `modules/base`
-  0.6.1 and the sales example 0.2.3 only carry the new library in their bundles.
+  0.6.1 and the sales example 0.2.3 only carry the new library in their bundles. zn-engine's `ZN-E230` comparison
+  (`check/authoring.rs`, a formula's `depends` equal to `Formula::paths()`) must accept this derived list, the paths
+  with `<ref>.<decimals>` appended last or left in place when the formula reads it already; MO1a changes `ZN-E230` to
+  match. Every sum closure now also tests `mixed !== undefined` once per record, which costs nothing measurable (the
+  A/B above).
   The generator gains one fixed currency formula (four fills): a cut to the currency inside a sum whose term reads
   no money, over rows in another currency whose decimals (4) differ from the owner's. Such a row lists its
   currency's decimals under its own `related`, and the case's `inputs` list `lines.currency.decimals`, so an

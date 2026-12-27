@@ -194,10 +194,11 @@ function finish(pending: Pending, decisions: Decisions, frozen: boolean, given: 
   }
   // The template files' texts and the views come from the real folder, never from the sandbox.
   const viewed = withViews(dir, withTemplateFiles(dir, numberTemplate(template, lock, owners)), views);
-  // A formula that cuts to the currency depends on the decimals too, found through the dependencies' manifests.
-  const numbered = hasCurrencyCuts(viewed) ? withCurrencyDepends(viewed, manifestsOf(dir, template.depends, modulePath, given)) : viewed;
-  // Paths through a dependency's relations reach a disabled extension's field too: read their manifests.
-  const dependencies = template.disabled.length === 0 ? [] : manifestsOf(dir, template.depends, modulePath, given);
+  // The dependencies' manifests, read once and only when needed: a formula that cuts to the currency depends on the
+  // decimals too, found through them, and paths through a dependency's relations reach a disabled extension's field.
+  const cuts = hasCurrencyCuts(viewed);
+  const dependencies = cuts || template.disabled.length > 0 ? manifestsOf(dir, template.depends, modulePath, given) : [];
+  const numbered = cuts ? withCurrencyDepends(viewed, dependencies) : viewed;
   requireNoDisabledReferences(numbered, template.disabled, kept, dependencies);
   requireExports(numbered, logic);
   const manifest: ManifestJson =

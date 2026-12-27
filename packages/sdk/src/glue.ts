@@ -124,7 +124,7 @@ const SECTION: Readonly<Record<EntryJson["kind"], string>> = { compute: "compute
  * The glue of `behaviour` for module `manifest` (its template), its fields resolved through `visible`;
  * empty when the module has no entries.
  */
-export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: Visible, currency?: CurrencyFields): string {
+export function glue(manifest: ManifestJson, behaviour: BehaviourJson, visible: Visible, currency: readonly CurrencyFields[] = []): string {
   if (behaviour.entries.length === 0) return "";
   const data: unknown[] = [];
   const at = (value: unknown): number => {
@@ -216,10 +216,10 @@ export interface CurrencyFields {
 }
 
 /**
- * The currency capability among `manifests` (a module's and its direct dependencies'): undefined when no model
- * declares it, or more than one does (zn check refuses that, ZN-E474).
+ * Every model among `manifests` (a module's and its direct dependencies') that declares the currency capability:
+ * exactly one resolves a cut to the currency; none, or two (which zn check refuses, ZN-E474), refuse it.
  */
-export function currencyOf(manifests: readonly ManifestJson[]): CurrencyFields | undefined {
+export function currencyOf(manifests: readonly ManifestJson[]): readonly CurrencyFields[] {
   const found: CurrencyFields[] = [];
   for (const m of manifests) {
     for (const model of m.models ?? []) {
@@ -227,16 +227,20 @@ export function currencyOf(manifests: readonly ManifestJson[]): CurrencyFields |
       if (capability !== undefined && !found.some((f) => f.model === model.id)) found.push({ model: model.id, decimals: capability.decimals });
     }
   }
-  return found.length === 1 ? found[0] : undefined;
+  return found;
 }
 
 /**
  * The path a formula's cut to the currency reads its decimals through (`<currency ref>.<decimals field>`): the
  * money field's currency reference, which must point at the model that declares the currency capability.
  */
-export function decimalsPath(visible: Visible, model: string, target: FieldJson, currency: CurrencyFields | undefined, what: string): string {
+export function decimalsPath(visible: Visible, model: string, target: FieldJson, holders: readonly CurrencyFields[], what: string): string {
   if (target.type.kind !== "money") throw new DefinitionError(`${what} cuts to the currency's decimals, but ${target.name} is a ${target.type.kind}, not money`, "cut to a number of digits, or compute a money field", CODES.authoring);
+  const [currency, second] = holders;
   if (currency === undefined) throw new DefinitionError(`${what} cuts to the currency's decimals, but no model this module sees declares the currency capability`, "depend on the module that holds the currency model", CODES.currencyRef);
+  if (second !== undefined) {
+    throw new DefinitionError(`${what} cuts to the currency's decimals, but more than one model declares the currency capability: ${holders.map((h) => h.model).join(", ")}`, "keep the currency capability on one model (zn check refuses two, ZN-E474)", CODES.currencyRef);
+  }
   const ref = target.type.currency;
   const refField = visible.get(model)?.get(ref);
   if (refField?.type.kind !== "ref" || refField.type.target !== currency.model) {

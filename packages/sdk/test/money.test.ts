@@ -93,6 +93,19 @@ test("a cut to the currency reads the decimals in the bundle, and its formula de
   assert.throws(() => withCurrencyDepends(other, [base]), /ZN-E473: computes\.total of t:order cuts to the currency's decimals, but t:order\.currency is not a reference to b:currency/);
   const decimalTarget = order({ kind: "ref", target: "b:currency" }, { kind: "decimal", precision: 12, scale: 2 });
   assert.throws(() => glue(decimalTarget, entry, visibleFields(decimalTarget, [base]), currencyOf([base])), /ZN-M047: computes\.total of t:order cuts to the currency's decimals, but total is a decimal, not money/);
+  // Two models that declare the capability (zn check's ZN-E474) are named, never read as none.
+  const coins = { ...currencies, id: "t:coin" };
+  const twice = { ...good, models: [...(good.models ?? []), coins] } as unknown as ManifestJson;
+  assert.throws(() => withCurrencyDepends(twice, [base]), /ZN-E473: computes\.total of t:order cuts to the currency's decimals, but more than one model declares the currency capability: b:currency, t:coin/);
+  // A field an extension adds whose formula cuts to the currency depends on the decimals too.
+  const sites = { id: "b:site", stable_id: 2, label: "P", help: "P", fields: [fieldOf("currency", { kind: "ref", target: "b:currency" })] };
+  const withSites = { ...base, models: [currencies, sites] } as unknown as ManifestJson;
+  const extending = {
+    format: 1,
+    module: { name: "x", version: "0.1.0", framework: "^0.1", label: "X", summary: "X", depends: ["b"] },
+    extensions: [{ target: "b:site", fields: [fieldOf("q", { kind: "decimal", precision: 12, scale: 4 }), fieldOf("credit", { kind: "money", currency: "currency" }, { function: "f", depends: ["q"], formula: cut })] }],
+  } as unknown as ManifestJson;
+  assert.deepEqual(withCurrencyDepends(extending, [withSites]).extensions?.[0]?.fields[1]?.compute?.depends, ["q", "currency.decimals"]);
 });
 
 test("a module's source language is a tag other than en", () => {

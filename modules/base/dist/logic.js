@@ -2738,7 +2738,15 @@ export const User = model("base:user", {
 
   // The user's language is read from their preferences (decisions 7.20 part 8): readable by its owner only, so the
   // framework reads that one field for a job or another user mailing them.
-  principal: { login: "login", active: "active", roles: "roles.key", company: "company", companies: "companies", tz: "tz", language: { model: "base:user_preference", user: "user", path: "language.code" } },
+  principal: {
+    login: "login",
+    active: "active",
+    roles: "roles.key",
+    company: "company",
+    companies: "companies",
+    tz: "tz",
+    language: { model: "base:user_preference", user: "user", path: "language.code" },
+  },
 
   // Roles, companies and active, login fields grant access: only administrators write the principal
   // model and the models it points at for rights (decisions 7.1).
