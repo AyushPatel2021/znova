@@ -337,6 +337,23 @@ fn read_cases(id: i64) -> Vec<Case> {
             "group",
             json!({ "group_by": ["state"] }),
         ),
+        // Each group with its first records, their display names and the exact counts (#602).
+        post(
+            "group orders by state with records",
+            GROUP,
+            budget(1, 1),
+            "group",
+            json!({ "group_by": ["state"], "measures": [{ "agg": "count" }],
+                    "records": { "fields": ["number", "customer"], "limit": 20 } }),
+        ),
+        post(
+            "a full page of groups with records",
+            GROUP,
+            budget(1, 1),
+            "group",
+            json!({ "group_by": ["state"], "limit": 1,
+                    "records": { "fields": ["number", "customer"], "limit": 1 } }),
+        ),
         // 10,000 orders of up to 1,000 lines: the page is cut to the budget before it is sent.
         post(
             "a search cut to the answer budget",
@@ -350,7 +367,7 @@ fn read_cases(id: i64) -> Vec<Case> {
 
 /// The next pages after cursors (`next`, `more`) the reads before them answered: each one statement;
 /// a cursor of another read is refused before anything is sent.
-fn paging_cases(id: i64, next: &Json, lines: &Json, groups: &Json) -> Vec<Case> {
+fn paging_cases(id: i64, next: &Json, lines: &Json, groups: &Json, grouped: &Json) -> Vec<Case> {
     vec![
         post(
             "search the page after a cursor",
@@ -375,6 +392,14 @@ fn paging_cases(id: i64, next: &Json, lines: &Json, groups: &Json) -> Vec<Case> 
             budget(1, 1),
             "group",
             json!({ "group_by": ["state"], "limit": 1, "after": groups }),
+        ),
+        post(
+            "a group's next on search",
+            SEARCH,
+            budget(1, 1),
+            "search",
+            json!({ "filter": ["state", "=", grouped["key"][0]], "limit": 1,
+                    "after": grouped["next"] }),
         ),
         Case {
             what: "show more of an order's lines",
@@ -416,6 +441,12 @@ fn a_page_after_a_cursor_is_one_statement() -> Result {
             .await?;
         let group = json!({ "group_by": ["state"], "limit": 1 });
         let (_, groups) = s.post(ACME, ALICE, "sales:order", "group", &group).await?;
+        let with_records =
+            json!({ "group_by": ["state"], "records": { "fields": ["number"], "limit": 1 } });
+        let (_, grouped) = s
+            .post(ACME, ALICE, "sales:order", "group", &with_records)
+            .await?;
+        let grouped = &grouped["groups"][0];
         let path = api(&format!("{ORDERS}/records/{id}/related/lines"));
         let (_, first) = s
             .call(
@@ -430,12 +461,13 @@ fn a_page_after_a_cursor_is_one_statement() -> Result {
             ("search", &page["next"]),
             ("group", &groups["next"]),
             ("lines", &first["next"]),
+            ("a group's records", &grouped["next"]),
         ] {
             if !cursor.is_string() {
                 return Err(format!("no {what} cursor: {page} {groups} {first}").into());
             }
         }
-        let cases = paging_cases(id, &page["next"], &first["next"], &groups["next"]);
+        let cases = paging_cases(id, &page["next"], &first["next"], &groups["next"], grouped);
         run(&s, &cases, false).await.map(drop)
     })?
 }
@@ -710,7 +742,13 @@ fn every_route_has_a_budget() -> Result {
     let cases = record_cases(1, 1, &version, &[])
         .into_iter()
         .chain([delete_case(1)])
-        .chain(paging_cases(1, &json!("x"), &json!("x"), &json!("x")))
+        .chain(paging_cases(
+            1,
+            &json!("x"),
+            &json!("x"),
+            &json!("x"),
+            &json!({}),
+        ))
         .chain(health_cases())
         .chain(signed_cases("cookie"))
         .chain(upload_cases())
@@ -812,7 +850,9 @@ const CELLS: &[(&str, Cells, &str)] = &[
     (
         GROUP,
         Cells::Budget,
-        "limit (<= ZN_PAGE_MAX) x (group_by + measures, <= 16), the page cut to ZN_ANSWER_CELLS",
+        "limit (<= ZN_PAGE_MAX) x (group_by + measures, <= 16; with records also 2 per ref key, the \
+         count, the records' array and (records.limit (<= ZN_RELATED_PAGE_MAX) + 1) x its row \
+         width), the page then the records cut to ZN_ANSWER_CELLS",
     ),
     (
         CREATE,
