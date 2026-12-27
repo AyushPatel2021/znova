@@ -4862,11 +4862,12 @@ TS_REGEX_WORDS = {"return", "typeof", "case", "do", "else", "in", "of", "new", "
                   "yield", "await"}
 
 
-def blank_ts(code: str, comments: list[tuple[int, int]] | None = None) -> str:
+def blank_ts(code: str, comments: list[tuple[int, int]] | None = None, keep_substitutions: bool = False) -> str:
     """TypeScript with comments and string, template (their `${}` code too) and regular expression literals each
     turned into spaces, newlines kept, so offsets and line numbers stay true. An unterminated one runs to the end.
     `comments`, when given, gets each comment's (start, end): a reader that needs real comments only (not text
-    inside a string or a template that looks like one) takes them from there (#761)."""
+    inside a string or a template that looks like one) takes them from there (#761). With `keep_substitutions`, the
+    code of a template's `${...}` stays (its own literals blanked) and only the template's text goes (#348)."""
     out, n = list(code), len(code)
 
     def blank(a: int, b: int) -> None:
@@ -4875,16 +4876,27 @@ def blank_ts(code: str, comments: list[tuple[int, int]] | None = None) -> str:
                 out[k] = " "
 
     def template(i: int) -> int:
-        """From just after an opening backtick to just after its closing one."""
+        """From just after an opening backtick to just after its closing one; with `keep_substitutions`, it blanks
+        the template's text itself and leaves each `${...}` body as `scan` left it."""
+        text_from = i
         while i < n:
             if code[i] == "\\":
                 i += 2
             elif code[i] == "`":
+                if keep_substitutions:
+                    blank(text_from, i + 1)
                 return i + 1
             elif code.startswith("${", i):
+                if keep_substitutions:
+                    blank(text_from, i + 2)
                 i = scan(i + 2, True)
+                if keep_substitutions:
+                    blank(i - 1, i)
+                text_from = i
             else:
                 i += 1
+        if keep_substitutions:
+            blank(text_from, n)
         return n
 
     def regex_end(i: int) -> int | None:
@@ -4920,7 +4932,7 @@ def blank_ts(code: str, comments: list[tuple[int, int]] | None = None) -> str:
                 i, last = j + 1, '"'
             elif c == "`":
                 j = template(i + 1)
-                blank(i, j)
+                blank(i, i + 1 if keep_substitutions else j)
                 i, last = j, '"'
             elif code.startswith("//", i):
                 j = code.find("\n", i)
@@ -6055,9 +6067,12 @@ def typecheck_gate_self_test() -> None:
 # as ZN-H495, after the slowest job; editing the glue (`records.ts`) or any module source moves the bundle's sha. Both
 # --staged and --base compare the index with the merge base with main (`--base`'s ref, else origin/main), so a branch
 # that already raised the version may change its dist again, and a merge of main that took main's raise back fails.
-# A module folder is a module (modules/, spec/examples/) or a version of the upgrade fixture; a new or removed one,
-# and a manifest rewritten only in spacing or key order with the same bundle, pass.
-DIST_FILE = re.compile(r"^((?:modules|spec/examples)/[^/]+|spec/upgrade/fixture/[^/]+/[^/]+)/dist/(?:logic\.js|manifest\.json)$")
+# A module folder is what the upgrade test installs: a module of modules/ or a version of the upgrade fixture
+# (spec/examples are not installed there, so they need no raise, #784); a new or removed one, and a manifest rewritten
+# only in spacing or key order with the same bundle, pass. It fails closed: when the base ref exists, no merge base
+# with it is an error; only a staged commit in a clone without origin/main compares with HEAD, and only an unborn HEAD
+# (the first commit) has nothing to compare with.
+DIST_FILE = re.compile(r"^(modules/[^/]+|spec/upgrade/fixture/[^/]+/[^/]+)/dist/(?:logic\.js|manifest\.json)$")
 
 
 def check_dist_versions(files: list[str], cwd: Path, staged: bool, base: str | None = None) -> list[str]:
@@ -6065,15 +6080,25 @@ def check_dist_versions(files: list[str], cwd: Path, staged: bool, base: str | N
     if not (staged or base):
         return []
     ref = base or "origin/main"
-    try:
-        point = git("merge-base", "HEAD", ref, cwd=cwd).strip()
-    except subprocess.CalledProcessError:
-        if base:
-            return [f"--base {base}: no merge base with HEAD, so the module versions of changed dists cannot be checked"]
-        try:  # a clone without origin/main: the commit before this one
-            point = git("rev-parse", "--verify", "-q", "HEAD", cwd=cwd).strip()
+
+    def commit_of(rev: str) -> str | None:
+        try:
+            return git("rev-parse", "--verify", "-q", f"{rev}^{{commit}}", cwd=cwd).strip()
         except subprocess.CalledProcessError:
-            return []  # the first commit: nothing to compare with
+            return None
+
+    if commit_of(ref) is not None:
+        try:
+            point = git("merge-base", "HEAD", ref, cwd=cwd).strip()
+        except subprocess.CalledProcessError:
+            return [f"{ref}: no merge base with HEAD, so the module versions of changed dists cannot be checked"]
+    elif base:
+        return [f"--base {base}: not a commit, so the module versions of changed dists cannot be checked"]
+    else:
+        head = commit_of("HEAD")
+        if head is None:
+            return []  # an unborn HEAD (the first commit): nothing to compare with
+        point = head  # a clone without origin/main: the commit before this one
     try:
         changed = git("diff", "--cached", "--name-only", "--no-renames", point, "--", "*/dist/logic.js",
                       "*/dist/manifest.json", cwd=cwd).splitlines()
@@ -6127,12 +6152,12 @@ def dist_versions_self_test() -> None:
         INDEX_TEXT.pop(root, None)
         return check_dist_versions([], root, staged, base)
 
-    folders = ("modules/base", "spec/examples/sales", "spec/upgrade/fixture/2/upgrade_fixture")
+    folders = ("modules/base", "spec/upgrade/fixture/2/upgrade_fixture")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         g(root, "init", "-q", "-b", "main")
         assert found(root, True) == [], "the first commit has nothing to compare with"
-        for folder in folders:
+        for folder in (*folders, "spec/examples/sales", "spec/upgrade/fixture/3/upgrade_fixture"):
             write(root, folder, "1.0.0", "a\n")
         g(root, "commit", "-q", "-m", "start")
         g(root, "branch", "base")
@@ -6148,6 +6173,10 @@ def dist_versions_self_test() -> None:
             write(root, folder, "1.0.0", "a\n", ', "x": 1')
             assert len(found(root, True)) == 1, folder
             write(root, folder, "1.0.0", "a\n")
+        # An example is not installed by the upgrade test: its dist may change under the same version.
+        write(root, "spec/examples/sales", "1.0.0", "b\n")
+        assert found(root, True) == [], found(root, True)
+        write(root, "spec/examples/sales", "1.0.0", "a\n")
         # Spacing or key order alone is no upgrade.
         (root / "modules/base/dist/manifest.json").write_text('{"module":{"version":"1.0.0","name":"m"}}')
         g(root, "add", "modules/base")
@@ -6173,7 +6202,7 @@ def dist_versions_self_test() -> None:
         assert len(found(root, False, "origin/main")) == 1
         # A module the branch adds or removes passes; a manifest without a version fails, named.
         write(root, "modules/new", "0.1.0", "n\n")
-        g(root, "rm", "-q", "-r", "spec/examples/sales")
+        g(root, "rm", "-q", "-r", "spec/upgrade/fixture/3/upgrade_fixture")
         write(root, "modules/base", "1.0.2", "c\n")
         assert found(root, True) == [], found(root, True)
         (root / "modules/base/dist/manifest.json").write_text('{"module": {}}')
@@ -6184,15 +6213,25 @@ def dist_versions_self_test() -> None:
         write(root, "modules/base", "1.0.2", "c\n")
         write(root, "packages/sdk/x", "1.0.0", "z\n")
         assert found(root, True) == []
-        assert "no merge base" in found(root, False, "0000000000000000000000000000000000000000")[0]
+        assert "not a commit" in found(root, False, "0000000000000000000000000000000000000000")[0]
+        # The base ref exists but shares no history with HEAD: an error, never a fallback to HEAD.
+        g(root, "checkout", "-q", "--orphan", "lone")
+        g(root, "commit", "-q", "-m", "lone")
+        g(root, "checkout", "-q", "work")
+        g(root, "update-ref", "refs/remotes/origin/main", "lone")
+        for staged, base in ((True, None), (False, "origin/main")):
+            errors = found(root, staged, base)
+            assert len(errors) == 1 and errors[0].startswith("origin/main: no merge base with HEAD"), (staged, errors)
 
 
 # Two framework migrations that take one number (RO6, #348): two branches each added `jobs-0005-...` and met at a
-# merge (#704). Every string literal of non-test code under crates/ that reads as a migration id
-# (`<prefix>-<4 digits>-<name>`) is collected; one number with two names fails, wherever each is written, so the
-# branch that merges main fails before CI. Test code (tests/, an inline `#[cfg(test)] mod` or a file of one) repeats
-# and invents ids on purpose and is not read.
+# merge (#704). Every migration id (`<prefix>-<4 digits>-<name>`) defined in non-test code under crates/ is collected,
+# a definition being the string literal of an `id:` field or of a `const ..._MIGRATION: &str` (so a literal such as
+# "ord-2612-0001" never reads as one); one number with two names fails, wherever each is written, so the branch that
+# merges main fails before CI. Test code (tests/, an inline `#[cfg(test)] mod` or a file of one) repeats and invents
+# ids on purpose and is not read.
 MIGRATION_ID = re.compile(r"([a-z][a-z0-9_]*-[0-9]{4})-[a-z0-9][a-z0-9-]*")
+MIGRATION_DEFINITION = re.compile(r"(?:\bid\s*:|\bconst\s+\w*MIGRATION\w*\s*:\s*&\s*(?:'static\s+)?str\s*=)\s*$")
 
 
 def rust_non_test(files: list[str], cwd: Path, folder: str = "src") -> dict[str, tuple[str, set[int]]]:
@@ -6220,7 +6259,8 @@ def check_migration_ids(files: list[str], cwd: Path) -> list[str]:
     names: dict[str, dict[str, str]] = {}
     for f, (text, test_lines) in sorted(rust_non_test(files, cwd).items()):
         for start, _, kind, body in rust_tokens(text):
-            if kind != "string" or body is None or not (m := MIGRATION_ID.fullmatch(body)):
+            if kind != "string" or body is None or not (m := MIGRATION_ID.fullmatch(body)) \
+                    or not MIGRATION_DEFINITION.search(text[max(0, start - 200):start]):
                 continue
             line = text.count("\n", 0, start) + 1
             if line not in test_lines:
@@ -6238,13 +6278,15 @@ def migration_ids_self_test() -> None:
             "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
             "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n',
             "crates/zn-b/Cargo.toml": '[package]\nname = "zn-b"\n',
-            "crates/zn-a/src/lib.rs": 'const STEPS: [&str; 2] = ["jobs-0001-queue", "jobs-0002-lease"];\n'
-                                      'pub const LATER: &str = "jobs-0001-queue";\n#[cfg(test)]\nmod probe;\n'
-                                      '#[cfg(test)]\nmod tests {\n    const X: &str = "jobs-0002-other";\n}\n',
-            "crates/zn-a/src/probe.rs": 'const Y: &str = "jobs-0001-fake";\n',
-            "crates/zn-a/tests/t.rs": 'const Z: &str = "jobs-0002-fake";\n',
-            "crates/zn-b/src/lib.rs": '// "jobs-0002-in-a-comment"\nconst A: &str = "sql-0001-across"; const B: &str '
-                                      '= "server-0006";\nconst C: &str = "a jobs-0002-word in prose";\n',
+            "crates/zn-a/src/lib.rs": 'const STEPS: [M; 2] = [M { id: "jobs-0001-queue" }, M { id: "jobs-0002-lease" }];\n'
+                                      'pub const LATER_MIGRATION: &str = "jobs-0001-queue";\n#[cfg(test)]\nmod probe;\n'
+                                      '#[cfg(test)]\nmod tests {\n    const X: M = M { id: "jobs-0002-other" };\n}\n',
+            "crates/zn-a/src/probe.rs": 'const Y: M = M { id: "jobs-0001-fake" };\n',
+            "crates/zn-a/tests/t.rs": 'const Z: M = M { id: "jobs-0002-fake" };\n',
+            "crates/zn-b/src/lib.rs": '// id: "jobs-0002-in-a-comment"\nconst A: M = M { id: "sql-0001-across" };\n'
+                                      'const B_MIGRATION: &str = "server-0006";\nconst C: &str = "a jobs-0002-word in prose";\n'
+                                      'const REF: &str = "ord-2612-0001"; const OTHER: &str = "ord-2612-0002";\n'
+                                      'fn f() { let x = "jobs-0002-named-elsewhere"; }\n',
         }
 
         def found(changes: dict[str, str]) -> list[str]:
@@ -6256,11 +6298,12 @@ def migration_ids_self_test() -> None:
             return check_migration_ids(git("ls-files", cwd=root).splitlines(), root)
 
         assert found({}) == [], found({})
-        clash = found({"crates/zn-b/src/lib.rs": 'pub const LEASE: &str = "jobs-0002-lease-kinds";\n'})
+        clash = found({"crates/zn-b/src/lib.rs": 'pub const LEASE_MIGRATION: &str = "jobs-0002-lease-kinds";\n'})
         assert clash == ["crates/zn-b/src/lib.rs:1: migration number jobs-0002 is taken twice (jobs-0002-lease at "
                          "crates/zn-a/src/lib.rs:1, jobs-0002-lease-kinds at crates/zn-b/src/lib.rs:1): give the newer "
                          "step the next free number"], clash
-        assert len(found({"crates/zn-b/src/lib.rs": 'const A: &str = r#"sql-0001-a"#;\nconst B: &str = "sql-0001-b";\n'})) == 1
+        assert len(found({"crates/zn-b/src/lib.rs": 'const A: M = M { id: r#"sql-0001-a"# };\n'
+                                                    'pub const B_MIGRATION: &\'static str = "sql-0001-b";\n'})) == 1
         # Test code, comments and other strings are not read.
         assert found({"crates/zn-b/src/x.rs": '#[cfg(test)]\nmod t {\n    const A: &str = "jobs-0001-again";\n}\n'}) == []
 
@@ -6268,12 +6311,17 @@ def migration_ids_self_test() -> None:
 # Debug output left in a test (RO6, #348): a loop printing to stderr reached a pushed commit. Clippy's `print_stdout`
 # covers stdout and `dbg!` in every target, and guard rule 5 a tagged comment; this refuses `eprint!`/`eprintln!` in
 # Rust test code (tests/, an inline `#[cfg(test)] mod`, a file of one) and a console or stream write in a `*.test.ts`.
-# String, template and comment text is blanked first, so module code a test builds as a fixture is not read. Examples
-# and benches (measurement tools that print on purpose) and zn-testkit (its diagnostics) are not test code here. A file
-# that prints on purpose goes in TEST_OUTPUT_ALLOWED with its reason; an entry whose file prints nothing is stale.
+# String, template text and comments are blanked first, so module code a test builds as a fixture is not read, while
+# the code of a template's `${...}` is read. Examples and benches (measurement tools that print on purpose) are not
+# test code here; a crate's non-test code (zn-testkit's diagnostics too) is not either. A file that prints on purpose
+# goes in TEST_OUTPUT_ALLOWED with its reason; an entry whose file prints nothing is stale. Known limit: blank_ts
+# reads `/` after `a++` as a regular expression, so `a++ / 2` may hide the rest of its line.
 TEST_OUTPUT_RS = re.compile(r"(?<![\w$])eprint(?:ln)?\s*!")
-TEST_OUTPUT_TS = re.compile(r"(?<![\w$.])(?:globalThis\s*\.\s*)?(?:console\s*\.\s*(?:log|error|warn|info|debug|trace)"
-                            r"|process\s*\.\s*(?:stdout|stderr)\s*\.\s*write)\s*\(")
+TEST_OUTPUT_TS = re.compile(r"(?<![\w$.])(?:globalThis\s*\??\.\s*)?(?:console\s*(?:\??\.\s*(?:log|error|warn|info|debug|trace)"
+                            r"(?![\w$])|(?:\?\.)?\s*\[)|process\s*\??\.\s*(?:stdout|stderr)\s*\??\.\s*write(?![\w$]))")
+# What follows a match: a call, maybe optional; for the bracket form, a quoted method name read from the original text.
+TEST_OUTPUT_TS_CALL = re.compile(r"\s*(?:\?\.\s*)?\(")
+TEST_OUTPUT_TS_KEY = re.compile(r"\s*([\"'`])(?:log|error|warn|info|debug|trace)\1\s*\]\s*(?:\?\.\s*)?\(")
 TEST_OUTPUT_ALLOWED = {
     "crates/zn-engine/tests/modules.rs": "prints the warnings `zn check` finds in the shipped modules, which pass the "
                                          "test, so a run shows them",
@@ -6291,15 +6339,14 @@ def check_test_output(files: list[str], cwd: Path, allowed: dict[str, str] | Non
         code = blank_rust(text)
         hits[f] = [n for m in TEST_OUTPUT_RS.finditer(code) if (n := code_line(code, m.start())) in test_lines]
     crates, _ = rust_crates(files, cwd)
-    test_files = [f for f in files if f.endswith(".rs") and not f.startswith(f"crates/{TESTKIT}/")
+    test_files = [f for f in files if f.endswith(".rs")
                   and (any(f.startswith(f"{d}/tests/") for d in crates)
                        or (any(f.startswith(f"{d}/src/") for d in crates) and f not in hits))]
     for f, text in read_many(test_files, cwd).items():
         code = blank_rust(text or "")
         hits[f] = [code_line(code, m.start()) for m in TEST_OUTPUT_RS.finditer(code)]
     for f, text in read_many([f for f in files if f.endswith(TEST_FILE_SUFFIX)], cwd).items():
-        code = blank_ts(text or "")
-        hits[f] = sorted({code_line(code, m.start()) for m in TEST_OUTPUT_TS.finditer(code)})
+        hits[f] = ts_output_lines(text or "")
     errors = []
     for f, lines in sorted(hits.items()):
         if f in allowed:
@@ -6311,6 +6358,17 @@ def check_test_output(files: list[str], cwd: Path, allowed: dict[str, str] | Non
         if not hits.get(f):
             errors.append(f"TEST_OUTPUT_ALLOWED: {f} is stale (gone, or prints nothing in test code); drop the entry")
     return errors
+
+
+def ts_output_lines(original: str) -> list[int]:
+    """The lines of a test file's text that write to the console or a standard stream (TEST_OUTPUT_TS)."""
+    code = blank_ts(original, keep_substitutions=True)
+    lines = set()
+    for m in TEST_OUTPUT_TS.finditer(code):
+        bracket = code[m.end() - 1] == "["
+        if (TEST_OUTPUT_TS_KEY if bracket else TEST_OUTPUT_TS_CALL).match(original if bracket else code, m.end()):
+            lines.add(code_line(code, m.start()))
+    return sorted(lines)
 
 
 def test_output_self_test() -> None:
@@ -6328,9 +6386,11 @@ def test_output_self_test() -> None:
             "crates/zn-a/benches/b.rs": 'fn main() { eprintln!("a measurement"); }\n',
             "crates/zn-a/examples/e.rs": 'fn main() { eprintln!("a tool"); }\n',
             f"crates/{TESTKIT}/src/lib.rs": 'fn drop_db() { eprintln!("could not drop"); }\n',
-            "packages/sdk/test/a.test.ts": 'const m = `console.log("fixture ${process.stderr.write("x")}")`;\n'
+            "packages/sdk/test/a.test.ts": 'const m = `console.log("fixture ${name} ${`process.stderr.write(1)`}")`;\n'
                                            '// console.log("comment")\nconst s = "process.stdout.write(1)";\n'
-                                           "logger.console.log(1); my_console.log(2);\n",
+                                           "logger.console.log(1); my_console.log(2); console.table(3);\n"
+                                           'const k = console["group"]; const t = `${{ a: "console.log(x)" }.a}`;\n'
+                                           "const f = console.log; const w = process.stderr.write;\n",
             "packages/sdk/src/a.ts": 'console.error("not a test");\n',
         }
 
@@ -6349,9 +6409,17 @@ def test_output_self_test() -> None:
             "crates/zn-a/src/lib.rs": ("fn p() {}\n#[cfg(test)]\nmod tests {\n    fn t() { eprintln!(\"x\"); }\n}\n", [4]),
             "packages/sdk/test/a.test.ts": ("console.log(x);\nconsole . error(y); globalThis.console.warn(z);\n"
                                             "process.stderr.write(`${a}`);\nprocess.stdout.write('');\n", [1, 2, 3, 4]),
+            # The code of a template's `${...}` is read, at any depth, and every way of reaching a console method.
+            "packages/sdk/test/b.test.ts": ('const m = `fixture ${process.stderr.write("x")}`;\nconsole?.log(x);\n'
+                                            'console["log"](x);\nconsole?.["error"](x); process?.stdout?.write(y);\n'
+                                            "const n = `a ${`b ${console.warn(1)}`}`;\nconsole.info?.(z);\n",
+                                            [1, 2, 3, 4, 5, 6]),
+            f"crates/{TESTKIT}/tests/t.rs": ('fn t() { eprintln!("left over"); }\n', [1]),
         }
         for path, (text, lines) in cases.items():
             assert found({path: text}) == [f"{path}:{n}: {TEST_OUTPUT}" for n in lines], (path, found({path: text}))
+            if path not in tree:
+                (root / path).unlink()
         # An allowed file passes with its reason, needs one, and is stale once it prints nothing.
         loud = {"crates/zn-a/tests/a.rs": 'fn t() { eprintln!("warning"); }\n'}
         assert found(loud, {"crates/zn-a/tests/a.rs": "prints its warnings"}) == []

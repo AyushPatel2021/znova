@@ -2075,22 +2075,26 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
 - Lessons as gates (RO6, #348; each self-tested and mutation-checked):
   - Dist versions (`check_dist_versions`; the upgrade test's check 3 refused a module changed under the same version,
     ZN-H495, only in CI): with `--staged` or `--base`, the index is compared with the merge base of HEAD and the base
-    (`--base`'s ref, else `origin/main`; a clone without it compares with HEAD). A module folder (`modules/*`,
-    `spec/examples/*`, `spec/upgrade/fixture/<version>/*`) whose `dist/logic.js` or `dist/manifest.json` changed fails
-    while its `module.version` equals the merge base's: a branch that already raised it may change the dist again, and
-    a merge of main that brings main's raise to the same version fails. A new or removed module, and a manifest
-    rewritten only in spacing or key order beside the same bundle, pass; a manifest without a version fails, named.
-  - Migration ids (`check_migration_ids`; two branches took `jobs-0005`, #704): every string literal of non-test code
-    under a crate's `src/` (files of a `#[cfg(test)] mod name;` and inline test modules left out) that is a whole
-    migration id (`<prefix>-<4 digits>-<name>`) is collected, and one number with two names fails at the later place.
+    (`--base`'s ref, else `origin/main`; a clone without `origin/main` compares with HEAD). It fails closed: a base
+    that is not a commit, or one with no merge base with HEAD, fails, named; only an unborn HEAD has nothing to
+    compare. A module the upgrade test installs (`modules/*`, `spec/upgrade/fixture/<version>/*`; not `spec/examples`,
+    which it never installs, #784) whose `dist/logic.js` or `dist/manifest.json` changed fails while its
+    `module.version` equals the merge base's: a branch that already raised it may change the dist again, and a merge
+    of main that brings main's raise to the same version fails. A new or removed module, and a manifest rewritten only
+    in spacing or key order beside the same bundle, pass; a manifest without a version fails, named.
+  - Migration ids (`check_migration_ids`; two branches took `jobs-0005`, #704): in non-test code under a crate's
+    `src/` (files of a `#[cfg(test)] mod name;` and inline test modules left out), a string literal that is a whole
+    migration id (`<prefix>-<4 digits>-<name>`) and is defined as one (the value of an `id:` field or of a
+    `const *MIGRATION*: &str`) is collected, and one number with two names fails at the later place.
   - Test output (`check_test_output`; a stderr debug loop reached a pushed commit): `eprint!` or `eprintln!` in Rust
-    test code (a crate's `tests/`, an inline `#[cfg(test)] mod`, a file of one; not `benches/`, `examples/` or
-    zn-testkit, which print on purpose) and `console.log|error|warn|info|debug|trace(` or
-    `process.stdout|stderr.write(` in a `*.test.ts` fail, read after comments and string, template and regular
-    expression text are blanked, so module code a test builds as a fixture is not read. Clippy's `print_stdout` and
-    `dbg_macro` cover the rest of Rust. `TEST_OUTPUT_ALLOWED` names a file that prints on purpose, with its reason
-    (`crates/zn-engine/tests/modules.rs`, the shipped modules' check warnings); an entry whose file prints nothing
-    in test code is stale.
+    test code (a crate's `tests/`, an inline `#[cfg(test)] mod`, a file of one, zn-testkit's included; not
+    `benches/` or `examples/`, which print on purpose, nor a crate's non-test code such as zn-testkit's diagnostics)
+    and a call of `console.log|error|warn|info|debug|trace` (also `console?.log`, `console["log"]`,
+    `globalThis.console`) or `process.stdout|stderr.write` in a `*.test.ts` fail, read after comments and string,
+    template text and regular expression text are blanked, so module code a test builds as a fixture is not read
+    while the code of a template's `${...}` is. Clippy's `print_stdout` and `dbg_macro` cover the rest of Rust.
+    `TEST_OUTPUT_ALLOWED` names a file that prints on purpose, with its reason (`crates/zn-engine/tests/modules.rs`,
+    the shipped modules' check warnings); an entry whose file prints nothing in test code is stale.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
