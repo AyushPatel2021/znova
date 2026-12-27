@@ -30,5 +30,5 @@ test("the SDK's schema/ holds exactly spec/'s JSON schemas, byte for byte", () =
 test("the build checks a manifest against the bundled schemas", () => {
   const manifest = readJson(join(SPEC, "examples", "sales", "dist", "manifest.json")) as ManifestJson;
   checkManifest(manifest);
-  assert.throws(() => checkManifest({ ...manifest, unknown_key: 1 } as unknown as ManifestJson), /ZN-M\d+: the definitions produced a manifest that does not match spec\/manifest\.schema\.json/);
+  assert.throws(() => checkManifest({ ...manifest, unknown_key: 1 } as unknown as ManifestJson), /ZN-M\d+: the definitions produced a manifest that does not match @znova\/sdk\/manifest\.schema\.json/);
 });

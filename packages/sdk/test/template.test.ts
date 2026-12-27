@@ -77,7 +77,7 @@ test("inherited names never stand in for stable ids", () => {
   assert.throws(() => numberTemplate(readTemplate(template()), stale, new Map()), /ZN-M030: crm:lead\.constructor has no stable id/);
 });
 
-test("the finished manifest must match spec/manifest.schema.json", () => {
+test("the finished manifest must match @znova/sdk/manifest.schema.json", () => {
   const good = readJson(join(SPEC, "examples", "sales", "dist/manifest.json")) as ManifestJson;
   checkManifest(good);
   const bad: readonly unknown[] = [

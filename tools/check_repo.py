@@ -356,6 +356,9 @@ def self_test() -> None:
         "modules/base/module.ts": "export default {};\n",
         "packages/sdk/package.json": "{\"name\": \"@znova/sdk\"}\n",
         "packages/sdk/src/index.ts": "export {};\n",
+        # The schema copies gate fails a repository whose SDK ships no schema.
+        "spec/a.schema.json": "{}\n",
+        "packages/sdk/schema/a.schema.json": "{}\n",
         # The Vue import gate: its one wrapper (VUE_IMPORT_ALLOWED), or the entry fails as stale.
         "packages/sdk/src/view-parse.ts": "import type * as Vue from \"@vue/compiler-dom\";\n",
     }
@@ -5697,7 +5700,8 @@ def check_schema_copies(files: list[str], cwd: Path) -> list[str]:
     sources = {f[len(SCHEMA_SOURCE):] for f in files
                if f.startswith(SCHEMA_SOURCE) and f.endswith(".schema.json") and "/" not in f[len(SCHEMA_SOURCE):]}
     copies = {f[len(SCHEMA_COPIES):] for f in files if f.startswith(SCHEMA_COPIES)}
-    errors = []
+    # Both sides empty (a moved folder, a renamed constant) would read as equal: the SDK always ships some schema.
+    errors = [] if copies else [f"{SCHEMA_COPIES} holds no schema: the SDK ships copies of {SCHEMA_SOURCE}*.schema.json"]
     for name in sorted(sources | copies):
         if name not in copies:
             errors.append(f"{SCHEMA_SOURCE}{name} has no copy in {SCHEMA_COPIES}: cp {SCHEMA_SOURCE}{name} {SCHEMA_COPIES}")
@@ -5737,6 +5741,8 @@ def schema_copies_self_test() -> None:
                          "packages/sdk/schema/",
                          "packages/sdk/schema/e.json is not a copy of a spec/*.schema.json: remove it, or add its "
                          "source"], found
+        assert check_schema_copies([], root) == ["packages/sdk/schema/ holds no schema: the SDK ships copies of "
+                                                 "spec/*.schema.json"], "both sides empty fails"
 
 
 if __name__ == "__main__":

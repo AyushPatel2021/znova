@@ -1100,7 +1100,7 @@ built in the same run; a folder given twice, one module twice or a cycle is `ZN-
 neither among the folders nor built on the module path `ZN-M121`, both before anything is written, and
 `--rename` / `--retire` take one folder. Up to `ZN_BUILD_SANDBOXES` folders are evaluated at once
 (default: the processors Node may use, at most 4). A module whose inputs are all as at its last build
-(its folder but `dist/`, the SDK, the `spec/` schemas, Node, TypeScript, the view parser's packages (every
+(its folder but `dist/`, the SDK, the SDK's `schema/` copies, Node, TypeScript, the view parser's packages (every
 package of `@vue/compiler-dom`'s resolved closure, by manifest hash and real path), the definition limits, and the
 manifests and lockfiles of the modules it reads) and whose files are what that build wrote is reused and printed as `unchanged`
 (`packages/sdk/src/stamp.ts`, decisions 4 "Build cache and parallel sandboxes"); the record of the last

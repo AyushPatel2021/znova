@@ -208,7 +208,7 @@ export function checkManifest(manifest: ManifestJson): void {
   const errors = schemas.validate("manifest.schema.json", manifest);
   if (errors.length > 0) {
     throw new DefinitionError(
-      `the definitions produced a manifest that does not match spec/manifest.schema.json:\n  - ${errors.slice(0, 20).join("\n  - ")}`,
+      `the definitions produced a manifest that does not match @znova/sdk/manifest.schema.json:\n  - ${errors.slice(0, 20).join("\n  - ")}`,
       undefined,
       CODES.evaluation,
     );
