@@ -211,7 +211,7 @@ detail" (read the matching bullet before changing a gate or when one fails).
   pools from `DbConfig::requests|jobs|install`, every `Semaphore::new` through `zn-fair` or `SEMAPHORE_ALLOWED`,
   secrets in `Debug` (write `Debug` by hand like zn-auth's `Token`), private paths, password-like literals and account
   file paths, check commands and `git` piped without `pipefail`, session-ending calls in a condition, null bench
-  baselines, guide and code settings, tool self-tests, status rows and numbers, the review log section, and raised
+  baselines or baselines without their environment, guide and code settings, tool self-tests, status rows and numbers, the review log section, and raised
   codes (a code row of `docs/error-codes.md` must be raised in code or say reserved), test-only crate features (also
   forwarded through another crate's `[features]`) only in dev-dependencies, and no tokio `test-util` in any
   manifest, `Cargo.lock` naming the dependencies of each member's manifest, one row per error code and no upper

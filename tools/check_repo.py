@@ -295,7 +295,7 @@ def self_test() -> None:
         ".cargo/config.toml": '[registry]\nglobal-min-publish-age = "7 days"\n',
         "rust-toolchain.toml": '[toolchain]\nchannel = "1.100.0"\n',
         ".nvmrc": "26.13.1\n",
-        "tools/bench-baselines.json": "{}\n",
+        "tools/bench-baselines.json": '{"environment": {"libc6": "1", "libc6-dbg": "1", "valgrind": "1"}}\n',
         "docs/error-codes.md": "| ZN-E101 | x |\n",
         "docs/structure.md": "crates/\n  zn-a/\n  zn-runtime/\n  zn-egress/\n  zn-testkit/\n  zn-sql/\n  zn-server/\n"
                              "packages/\n  sdk/\n\n### Server and build settings\n\n```\n```\n",
@@ -4055,7 +4055,11 @@ def backend_signals_self_test() -> None:
 
 
 # A baseline pushed as null "for CI to fill" is a red perf run by design: tools/bench.py refuses it only there,
-# after a build and a measurement. Get the numbers before the push that adds the bench.
+# after a build and a measurement. Get the numbers before the push that adds the bench. The numbers come with the
+# versions they were measured under (#800, #827): a count that moves then names which of them moved.
+BENCH_PACKAGES = ("libc6", "libc6-dbg", "valgrind")
+
+
 def check_bench_baselines(files: list[str], cwd: Path) -> list[str]:
     path = "tools/bench-baselines.json"
     text = read(path, cwd)
@@ -4067,12 +4071,14 @@ def check_bench_baselines(files: list[str], cwd: Path) -> list[str]:
     except (ValueError, AttributeError):
         return [f"{path}: does not parse as a JSON object"]
     errors = []
-    # The package versions the numbers were measured under (#800): not a bench, and absent in an older file.
+    # The package versions the numbers were measured under (#800, #827): not a bench, and required, so a count
+    # failure can say which of them moved.
     environment = entries.pop("environment", None)
-    if "environment" in baselines and not (isinstance(environment, dict) and environment and all(
+    if not (isinstance(environment, dict) and sorted(environment) == sorted(BENCH_PACKAGES) and all(
             isinstance(v, str) and v and v != "unknown" for v in environment.values())):
-        errors.append(f"{path}: `environment` must be an object of package versions, written by the measurement "
-                      "(an \"unknown\" version was measured where dpkg was missing: re-measure with bench-measure)")
+        errors.append(f"{path}: `environment` must be an object of the versions of {', '.join(BENCH_PACKAGES)}, "
+                      "written by the measurement with all the numbers (re-measure with bench-measure; an "
+                      "\"unknown\" version was measured where dpkg was missing)")
     for name, entry in entries.items():
         for key in ("ir", "blocks"):
             value = entry.get(key) if isinstance(entry, dict) else None
@@ -4094,17 +4100,30 @@ def bench_baselines_self_test() -> None:
             git("add", path, cwd=root)
             return check_bench_baselines([path], root)
 
-        assert found('{"a": {"ir": 1.5, "blocks": 0}}') == []
+        env = '"environment": {"libc6": "1", "libc6-dbg": "1", "valgrind": "1"}'
+        assert found(f'{{{env}, "a": {{"ir": 1.5, "blocks": 0}}}}') == []
         for entry, keys in (('{"ir": null, "blocks": 1}', ["ir"]), ('{"ir": 1, "blocks": null}', ["blocks"]),
                             ('{"ir": "1", "blocks": true}', ["ir", "blocks"]), ("{}", ["ir", "blocks"]),
                             ('{"ir": NaN, "blocks": Infinity}', ["ir", "blocks"]), ('{"ir": 0, "blocks": 0}', ["ir"]),
                             ("null", ["ir", "blocks"])):
-            errors = found(f'{{"a": {entry}}}')
+            errors = found(f'{{{env}, "a": {entry}}}')
             assert [e.split("`")[1] for e in errors] == keys, (entry, errors)
-        assert found('{"environment": {"libc6": "1"}, "a": {"ir": 1, "blocks": 0}}') == []
-        for bad in ("null", "{}", '"1"', '{"libc6": null}', '{"libc6": ""}', '{"libc6": "unknown"}'):
+        # Baselines without their environment fail (#827), and so does one missing, adding or blanking a package.
+        good_env = {"libc6": "2.39-0ubuntu8.6", "libc6-dbg": "2.39-0ubuntu8.6", "valgrind": "1:3.22.0-0ubuntu3"}
+        assert found(json.dumps({"environment": good_env})) == []
+        assert found(json.dumps({"environment": {**good_env, "libc6": "2.39-0ubuntu8.6,2.39-0ubuntu8.7"}})) == []
+        absent = found('{"a": {"ir": 1, "blocks": 0}}')
+        assert len(absent) == 1 and "`environment` must be" in absent[0], absent
+        bads = ["null", "{}", '"1"', '{"libc6": "1"}', json.dumps({**good_env, "extra": "1"})]
+        for package in BENCH_PACKAGES:
+            bads += [json.dumps({**good_env, package: v}) for v in (None, "", "unknown", 1)]
+            bads.append(json.dumps({k: v for k, v in good_env.items() if k != package}))
+        for bad in bads:
             errors = found(f'{{"environment": {bad}}}')
-            assert len(errors) == 1 and "package versions" in errors[0], (bad, errors)
+            assert len(errors) == 1 and "`environment` must be" in errors[0], (bad, errors)
+        # The packages are the ones tools/bench.py records: the two lists cannot drift apart.
+        recorded = re.search(r"^PACKAGES = (\(.*\))$", (Path(__file__).resolve().parent.parent / "tools/bench.py").read_text(), re.M)
+        assert recorded is not None and ast.literal_eval(recorded.group(1)) == BENCH_PACKAGES, recorded
         for broken in ("[", "[]"):
             assert "does not parse" in found(broken)[0], broken
         git("rm", "-q", "-f", path, cwd=root)
