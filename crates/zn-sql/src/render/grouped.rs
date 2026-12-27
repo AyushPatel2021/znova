@@ -6,13 +6,14 @@
 //! Scoped (on a scanner), grouped by a nullable `state`:
 //!
 //! ```text
-//! SELECT "zn$g".*, "k1"."id", "k1"."name", "zn$r"."a"
+//! SELECT "zn$g".*, "k1"."id", "k1"."d", "zn$r"."a"
 //! FROM (SELECT set_config('zn.tenant_id', ($1::int8)::text, true) AS "t") AS "zn$t"
 //! CROSS JOIN LATERAL (SELECT "t0"."state" AS "c0", count(*) AS "c1", sum("t0"."amount") AS "c2"
 //!   FROM <table> AS "t0" WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND <scope, filter, keyset>
 //!   GROUP BY "t0"."state" ORDER BY "t0"."state" ASC NULLS LAST LIMIT $g) AS "zn$g"
-//! [LEFT JOIN LATERAL (SELECT "k1"."id", "k1"."name" FROM <target> AS "k1" WHERE "zn$t"."t" IS NOT NULL
-//!    AND <tenant> AND "k1"."id" = "zn$g"."c0" AND <target scope> LIMIT 1) AS "k1" ON true]
+//! [LEFT JOIN LATERAL (SELECT "k1"."id" AS "id", "k1"."name" AS "d" FROM <target> AS "k1" WHERE
+//!    "zn$t"."t" IS NOT NULL AND <tenant> AND "k1"."id" = "zn$g"."c0" AND <target scope>
+//!    LIMIT 1 OFFSET 0) AS "k1" ON true]
 //! LEFT JOIN LATERAL (SELECT array_agg(ROW("zn$x"."c0", ...) ORDER BY "zn$x"."o0" ...) AS "a" FROM (
 //!   (SELECT <columns>, <refs>, <files>, <order keys> FROM (SELECT "g1".* FROM <table> AS "g1"
 //!      WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND <scope, filter>
@@ -114,11 +115,10 @@ fn grouped_in(
         w.ident(alias);
         w.push(".\"id\"");
         key_out(&mut w, &mut n);
-        if let Some(d) = &r.display {
+        if r.display.is_some() {
             w.push(", ");
             w.ident(alias);
-            w.push(".");
-            w.ident(d);
+            w.push(".\"d\"");
             key_out(&mut w, &mut n);
         }
     }
@@ -212,11 +212,13 @@ fn group_page(w: &mut Writer, q: &GroupedRead, scoped: bool) -> Result<(), Rende
     Ok(())
 }
 
-/// ` LEFT JOIN LATERAL (SELECT <alias>."id"[, <alias>.<display>] FROM <target> AS <alias> WHERE
-/// ["zn$t"."t" IS NOT NULL AND] <tenant> AND <alias>.id = "zn$g"."c<i>" AND <filter> LIMIT 1) AS
-/// <alias> ON true`, `i` the group term `r.column` is; the alias stays in scope for the select list.
-/// Returns it. A lateral the planner cannot flatten (the `LIMIT`; the id is the key, so it cuts
-/// nothing), and gated on the tenant setting when scoped, so the target's rows (and its row level
+/// ` LEFT JOIN LATERAL (SELECT <alias>."id" AS "id"[, <alias>.<display> AS "d"] FROM <target> AS
+/// <alias> WHERE ["zn$t"."t" IS NOT NULL AND] <tenant> AND <alias>.id = "zn$g"."c<i>" AND <filter>
+/// LIMIT 1 OFFSET 0) AS <alias> ON true`, `i` the group term `r.column` is; the alias stays in scope
+/// for the select list, which reads its outputs as `"id"` and `"d"`, so a display column itself
+/// named `id` is never ambiguous. Returns it. A lateral the planner cannot flatten (the fence: either
+/// `LIMIT 1` or `OFFSET 0` alone blocks the subquery pull-up, `OFFSET 0` is the repository's idiom
+/// and the id is the key, so neither cuts anything), and gated on the tenant setting when scoped, so the target's rows (and its row level
 /// policy, which reads the setting) are read per group, after `set_config`, whatever join methods
 /// the planner may use (#848): a plain join beside `zn$t`, or a lateral it pulls up into one, may be
 /// planned as a hash or merge join that reads the target first and loses every key's id and display.
@@ -240,12 +242,13 @@ fn key_join(
         " LEFT JOIN LATERAL (SELECT "
     });
     w.ident(&r.from.alias);
-    w.push(".\"id\"");
+    w.push(".\"id\" AS \"id\"");
     if let Some(d) = &r.display {
         w.push(", ");
         w.ident(&r.from.alias);
         w.push(".");
         w.ident(d);
+        w.push(" AS \"d\"");
     }
     w.push(" FROM ");
     w.ident(&r.from.table);
@@ -261,7 +264,7 @@ fn key_join(
     w.push(".\"id\" = ");
     w.push(&group_col(i));
     and_filter(w, &r.filter)?;
-    w.push(" LIMIT 1) AS ");
+    w.push(" LIMIT 1 OFFSET 0) AS ");
     w.ident(&r.from.alias);
     w.push(" ON true");
     Ok(r.from.alias.clone())

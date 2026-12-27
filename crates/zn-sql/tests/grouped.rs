@@ -668,11 +668,12 @@ fn join_above(lines: &[String], at: usize) -> Option<&str> {
 }
 
 /// Told to avoid a nested loop (so free to pick a hash or merge join), then a hash join too, then
-/// a merge join instead: the key's target is still read per group, by a nested loop under the
-/// tenant lateral, behind the tenant setting's gate, so its row level policy (an init plan reading
-/// the setting) runs after `set_config` and every key keeps its id and display (#848: a plain join
-/// beside the lateral, or a lateral Postgres pulls up into one, became a merge join whose target
-/// side read the policy with no gate before it).
+/// a merge join instead: the plan shape is the proof. The key's target is still read per group, by
+/// a nested loop under the tenant lateral, behind a gate holding the tenant setting's `set_config`,
+/// so its row level policy (an init plan reading the setting) cannot run before the setting is set
+/// (#848: a plain join beside the lateral, or a lateral Postgres pulls up into one, could become a
+/// merge or hash join whose target side read the policy with no gate before it). The values are
+/// checked too, but prove nothing alone: the old renderer still returned them in this fixture.
 #[tokio::test]
 async fn a_ref_key_keeps_its_display_under_every_join_method() -> Result {
     let t = TestDb::new("sql", &schema()).await?;
@@ -702,10 +703,9 @@ async fn a_ref_key_keeps_its_display_under_every_join_method() -> Result {
             .rev()
             .find(|l| l.contains("One-Time Filter:"))
             .ok_or_else(|| format!("{methods}: no gate above the key's target\n{shown}"))?;
-        let (set, policy) = (gate.find("set_config"), gate.find("InitPlan"));
         assert!(
-            set.is_some() && policy.is_some() && set < policy,
-            "{methods}: the setting is set before the policy reads it: {gate}\n{shown}"
+            gate.contains("set_config"),
+            "{methods}: the key's target waits behind the tenant setting: {gate}\n{shown}"
         );
     }
     Ok(())

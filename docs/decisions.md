@@ -7165,15 +7165,18 @@ lists what the backend has and what is missing, each piece to get its own issue.
     whole groups, a first group alone over `ZN_ANSWER_BYTES` keeping the records that fit with its `next` set.
   - Budgets (`crates/zn-server/tests/roundtrips.rs`): one statement for a page of groups with records, a full page
     of them and a group's next on `search`.
-  - *A `ref` key is read per group, behind the tenant gate* (2026-12-27, #848): `LEFT JOIN LATERAL (SELECT id,
-    display FROM <target> WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND id = <key> AND <scope> LIMIT 1) ON true`.
+  - *A `ref` key is read per group, behind the tenant gate* (2026-12-27, #848): `LEFT JOIN LATERAL (SELECT id AS
+    "id", display AS "d" FROM <target> WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND id = <key> AND <scope> LIMIT 1
+    OFFSET 0) ON true` (its outputs named so a display column itself named `id` is never ambiguous).
     The plain `LEFT JOIN` beside the tenant lateral could be planned as a merge or hash join that reads the target
     first, so its row level policy (an init plan reading the tenant setting) ran before `set_config` and every key
     lost its id and display (closed, nothing seen). A lateral alone is not enough: Postgres pulls a simple one up
-    into a plain join (measured: the same merge join, the gate only a join filter), so the `LIMIT 1` keeps it a
-    subquery (the id is the key, so it cuts nothing), read by a nested loop per group of the page (at most the
+    into a plain join (measured: the same merge join, the gate only a join filter), so the fence keeps it a
+    subquery (either `LIMIT 1` or `OFFSET 0` alone blocks the pull-up; `OFFSET 0` is the repository's idiom, and
+    the id is the key, so neither cuts anything), read by a nested loop per group of the page (at most the
     group limit, one primary key probe each), its gate set before the policy. `crates/zn-sql/tests/grouped.rs`
-    proves it with each join method turned off in turn; the round-trip budgets are unchanged (one statement).
+    proves it by the plan shape (a nested loop, the gate holding `set_config` above the target) with each join
+    method turned off in turn, the values alone proving nothing; the round-trip budgets are unchanged (one statement).
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
