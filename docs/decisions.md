@@ -21711,6 +21711,13 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   - The TypeScript formula type splits: `ManifestFormulaJson` (scale a number or `"currency"`) is what a manifest
     holds, `FormulaJson` (digits only) what `records.ts` evaluates, so the logic glue and every committed dist keep
     their bytes until MO1.
+- MO0b, base (#428): `modules/base` 0.6.0 declares `capabilities.currency` on `base:currency` (`code`, `decimals`,
+  `symbol`, the fields as they were: `code` unique on its own through `code_unique`, `decimals` a required `int`
+  with default 2 and base's 0 to 6 check, `symbol` optional) and `principal.language` as part 8 names it, `{ model:
+  "base:user_preference", user: "user", path: "language.code" }` (`user` unique on its own through `user_unique`,
+  `language.code` a stored string that is not secret). It lands after MO0's reader, the order 4.2 part 11.3 asks
+  for. No field, constraint or table changes, so the schema lock and the data half stay as they were (`SYNC_VERSION`
+  unchanged); the bundle changes only by the two declarations. Nothing reads the language before MO5.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

@@ -126,8 +126,9 @@ Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.cur
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
 `registry/currency.rs`, each code tested in `zn-engine/tests/money.rs`, the SDK's half in
-`packages/sdk/test/money.test.ts`); the spec examples' base declares the currency capability. Next: MO0b
-(`modules/base` declares the capability and `principal.language`), then MO1 (vectors and evaluators).
+`packages/sdk/test/money.test.ts`); the spec examples' base declares the currency capability, and `modules/base`
+0.6.0 (MO0b) declares it and `principal.language` (`base:user_preference`, `language.code`). Next: MO1 (vectors and
+evaluators).
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's

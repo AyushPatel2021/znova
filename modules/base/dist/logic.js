@@ -2338,7 +2338,9 @@ export const Currency = model("base:currency", {
     active: f.bool("Active").help("Offered when amounts are entered; inactive currencies stay on existing records").default(true),
   },
 
-  capabilities: { search: ["code", "name"] },
+  // The currency of every money amount (decisions 7.20 part 2): the framework reads the code, the decimals amounts
+  // are cut to and the symbol from these fields.
+  capabilities: { search: ["code", "name"], currency: { code: "code", decimals: "decimals", symbol: "symbol" } },
 
   checks: {
     code_unique: { unique: ["code"], message: "This currency already exists" },
@@ -2546,7 +2548,17 @@ export const User = model("base:user", {
     login_sign_in_form: { uses: (u) => [u.login], test: (u) => loginInSignInForm(u.login), field: "login", message: "The login is lower case, without spaces at either end" },
   },
 
-  principal: { login: "login", active: "active", roles: "roles.key", company: "company", companies: "companies", tz: "tz" },
+  // The user's language is read from their preferences (decisions 7.20 part 8): readable by its owner only, so the
+  // framework reads that one field for a job or another user mailing them.
+  principal: {
+    login: "login",
+    active: "active",
+    roles: "roles.key",
+    company: "company",
+    companies: "companies",
+    tz: "tz",
+    language: { model: "base:user_preference", user: "user", path: "language.code" },
+  },
 
   // Roles, companies and active, login fields grant access: only administrators write the principal
   // model and the models it points at for rights (decisions 7.1).
