@@ -10263,9 +10263,10 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     needs a new condition of the query model and comes with them in part 3b.
 - **Reserved zn-sql migration ids** (2026-12-27, lead under autopilot, #753): the cascade part 3b plan holds
   `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
-  listing of section 7.1 took `sql-0016-parked-tenants`. A pull request that needs a zn-sql id before those land
-  takes the next free one after the highest reserved here, and a reservation is removed in the change that
-  builds it. Grep `sql-00` in `crates/` and this file before choosing one.
+  listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) and
+  `sql-0018-money` (MO2, #430) are held too, since both designs picked 0017. A pull request that needs a zn-sql
+  id before those land takes the next free one after the highest reserved here, and a reservation is removed in
+  the change that builds it. Grep `sql-00` in `crates/` and this file before choosing one.
 
 ## 6. AI
 
