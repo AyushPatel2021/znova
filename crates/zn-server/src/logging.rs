@@ -33,7 +33,7 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::format::{FieldFn, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
 use tracing_subscriber::registry::LookupSpan;
-use zn_obs::{Ids, LineQueue, Sandbox, Stats};
+use zn_obs::{Aggregates, Ids, LineQueue, Sandbox, Stats};
 
 /// The level `spec` names (`off`, `error`, `warn`, `info`, `debug`, `trace`, any case), else
 /// `fallback`.
@@ -579,6 +579,9 @@ pub struct RequestLine<'a> {
     pub sandbox: Sandbox,
     /// Slower than `ZN_LOG_SLOW_MS` (written at `warn`).
     pub slow: bool,
+    /// Its aggregate reads at the aggregate share (written only when there were some:
+    /// `aggregate_wait_ms`, and `aggregate_refused` when one was refused; #606).
+    pub aggregates: Aggregates,
 }
 
 /// Writes `d` in milliseconds with three decimals (`1.500`), by integer arithmetic: float
@@ -673,6 +676,18 @@ impl RequestLine<'_> {
             out.push_str(",\"sandbox_wait_ms\":");
             millis(out, logic.waited);
         }
+        let a = self.aggregates;
+        if a.any() {
+            out.push_str(",\"aggregate_wait_ms\":");
+            millis(out, a.waited);
+            if a.refused() {
+                out.push_str(",\"aggregate_refused\":");
+                push_u64(
+                    out,
+                    u64::from(a.refused_tenant) + u64::from(a.refused_total),
+                );
+            }
+        }
         if self.slow {
             out.push_str(",\"slow\":true");
         }
@@ -733,6 +748,18 @@ impl RequestLine<'_> {
             millis(out, logic.ran);
             out.push_str(" sandbox_wait_ms=");
             millis(out, logic.waited);
+        }
+        let a = self.aggregates;
+        if a.any() {
+            out.push_str(" aggregate_wait_ms=");
+            millis(out, a.waited);
+            if a.refused() {
+                out.push_str(" aggregate_refused=");
+                push_u64(
+                    out,
+                    u64::from(a.refused_tenant) + u64::from(a.refused_total),
+                );
+            }
         }
         if self.slow {
             out.push_str(" slow=true");
@@ -972,6 +999,7 @@ mod tests {
             stats: Stats::default(),
             sandbox: Sandbox::default(),
             slow: false,
+            aggregates: Aggregates::default(),
         };
         let mut json = String::new();
         line.write(Format::Json, UNIX_EPOCH, &mut json);
@@ -1147,5 +1175,77 @@ mod tests {
             millis(&mut out, d);
             assert_eq!(out, text);
         }
+    }
+
+    // ── the aggregate share (#606) ──
+
+    #[test]
+    fn the_request_line_names_aggregate_reads_only_when_there_were_some() {
+        let line = RequestLine {
+            ids: zn_obs::Ids {
+                trace: zn_obs::ids::new_trace(),
+                span: zn_obs::ids::new_span(),
+                sampled: false,
+            },
+            route: "POST /api/v1/models/{model}/count",
+            method: "POST",
+            status: Some(503),
+            class: "5xx",
+            code: Some("ZN-H731"),
+            channel: "http",
+            tenant: Some(41),
+            company: None,
+            user: Some(7),
+            elapsed: Duration::from_micros(1500),
+            stats: Stats::default(),
+            sandbox: Sandbox::default(),
+            slow: false,
+            aggregates: Aggregates::default(),
+        };
+        // No aggregate read, no aggregate fields; an admitted one carries its wait, a refused one
+        // its refusals too (#606).
+        let mut json = String::new();
+        line.write(Format::Json, UNIX_EPOCH, &mut json);
+        let mut text = String::new();
+        line.write(Format::Text, UNIX_EPOCH, &mut text);
+        assert!(
+            !json.contains("aggregate") && !text.contains("aggregate"),
+            "no aggregate, no aggregate fields"
+        );
+        let mut aggregates = Aggregates::default();
+        aggregates.admitted = 1;
+        aggregates.waited = Duration::from_micros(1250);
+        let admitted = RequestLine { aggregates, ..line };
+        let mut json = String::new();
+        admitted.write(Format::Json, UNIX_EPOCH, &mut json);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+        assert_eq!(v["aggregate_wait_ms"], 1.25, "{json}");
+        assert!(v.get("aggregate_refused").is_none(), "{json}");
+        aggregates.refused_tenant = 1;
+        aggregates.refused_total = 2;
+        let refused = RequestLine { aggregates, ..line };
+        let mut json = String::new();
+        refused.write(Format::Json, UNIX_EPOCH, &mut json);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+        assert_eq!(
+            (
+                v["aggregate_wait_ms"].clone(),
+                v["aggregate_refused"].clone()
+            ),
+            (1.25.into(), 3.into()),
+            "{json}"
+        );
+        let mut text = String::new();
+        refused.write(Format::Text, UNIX_EPOCH, &mut text);
+        assert!(
+            text.contains(" aggregate_wait_ms=1.250 aggregate_refused=3"),
+            "{text}"
+        );
+        let mut text = String::new();
+        admitted.write(Format::Text, UNIX_EPOCH, &mut text);
+        assert!(
+            text.contains(" aggregate_wait_ms=1.250") && !text.contains("aggregate_refused"),
+            "{text}"
+        );
     }
 }

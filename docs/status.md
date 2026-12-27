@@ -121,6 +121,11 @@ decisions 7.1 "A date's midnight in its own offset"): `Ctx` carries the zone and
 resolved by Postgres's zone data in `zn-sql`'s `render/bucket.rs` (its gap and repeated-hour rules pinned in
 `tests/local_time.rs`), which VK2's date buckets (#601) grow.
 
+Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
+`zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's
+aggregates never hold the scanners every list needs; insights reuse it (decisions 4.1 part 5). Tested in
+`crates/zn-sql/tests/aggregate.rs` and `crates/zn-server/tests/aggregates.rs`.
+
 ## Tooling, private research, release checklist
 
 Node is pinned in `.nvmrc`; CI is GitHub-hosted only; research lives in a private repository. Full text:
