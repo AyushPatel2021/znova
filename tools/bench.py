@@ -219,7 +219,7 @@ def dpkg_version(package: str) -> str:
     try:
         run = subprocess.run(["dpkg-query", "-W", "-f=${Version}\\n", package], capture_output=True, text=True,
                              check=False, timeout=60)
-    except FileNotFoundError:
+    except (OSError, subprocess.SubprocessError):  # no dpkg, not runnable, or past its timeout
         return "unknown"
     # One line per installed architecture.
     versions = sorted(set(run.stdout.split()))

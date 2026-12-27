@@ -2075,7 +2075,7 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   measures the branch it is dispatched on (`--ref <branch>`; no SHA, and no fork's commit can be named) as
   the `perf` job does (`tools/bench.py measure`), compares
   nothing, and uploads `bench-measured.json` in the shape of `tools/bench-baselines.json` (`environment`
-  included: copy it with the numbers). Red only on a real
+  included: copy it only together with all the numbers, never beside a few benches' numbers). Red only on a real
   error (build failure, no valgrind, a bench that dies, nothing measured). It runs in the branch's own
   cache scope, restores the perf job's cargo cache and never saves it. The branch must hold the workflow file
   (merge `main` first if it predates it). `tools/check_repo.py` (`check_bench_measure`,
