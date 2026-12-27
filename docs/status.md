@@ -144,6 +144,9 @@ view's default grouping (`zn_engine::paths` `grouped.rs`: its shown terms, then 
 `crates/zn-sql/tests/grouped.rs` (answers, the byte cut, the plans: one index range per group, the null group too)
 and `crates/zn-server/tests/grouped.rs` (search continues a group, cuts with `next`, refusals, trust, admission);
 bench `zn-server/grouped` (fit and render, 20 groups of 20).
+The build's child processes, the sandbox children and the module check's parser, start under `prlimit` with a core
+limit of 0 and their own address space (`packages/sdk/src/prlimit.ts`); the parser's grows with its request,
+and a parser out of memory fails once as `ZN-M036` with a hint (decisions 4 "The check's own bounds").
 
 ## Tooling, private research, release checklist
 

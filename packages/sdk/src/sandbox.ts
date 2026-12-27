@@ -5,7 +5,7 @@
 // Confinement: Node's permission model (no grant beyond reading the copy, the SDK and the `typescript`
 // package whose scanner the logic bundle uses), an empty
 // environment, `prlimit --as` on the address space (V8's heap flag does not cover ArrayBuffers) and a
-// core limit of 0, soft and hard (`prlimitArgs`), a
+// core limit of 0, soft and hard (`prlimit.ts` `prlimitArgs`), a
 // wall-clock timeout, and caps on everything the child prints. Its result is accepted only with a valid
 // HMAC under a key made for the run (`authenticated`), since definition code can open fd 3 itself.
 // Before the first run, the Node pin is enforced (`requireSandboxedNode`): a Node older than `MIN_NODE`
@@ -25,6 +25,7 @@ import { type Bundle, bundleLogic } from "./bundle.ts";
 import { copyDefinitions, removeCopy } from "./copy.ts";
 import { disabledNames, disabledOf } from "./disabled.ts";
 import { type Code, CODES, DefinitionError } from "./errors.ts";
+import { prlimitArgs, prlimitPath } from "./prlimit.ts";
 import type { LogicAnswer, LogicCall, LogicResult, LogicRunner } from "./data-check.ts";
 import type { WireCall, WireColumn } from "./data-logic.ts";
 import type { SandboxError } from "./evaluate.ts";
@@ -54,7 +55,6 @@ export function addressSpace(heapMb: number = DEFAULT_HEAP_MB): number {
 export const OUTPUT_CAP_BYTES = 4 * 1024 * 1024;
 /** How much of the definitions' own output is shown in the build log. */
 const ECHO_BYTES = 16 * 1024;
-const PRLIMIT_PATHS = ["/usr/bin/prlimit", "/bin/prlimit"];
 const PROBE = fileURLToPath(new URL("./probe.ts", import.meta.url));
 /**
  * The lowest Node the build runs on, the one in the repository's `.nvmrc` (a test checks they agree).
@@ -100,19 +100,6 @@ function typescriptFolders(): string[] {
       throw new DefinitionError(`the typescript package was not found in a node_modules folder above ${SDK_SRC}`, "run pnpm install", CODES.evaluation);
     }
   }
-}
-
-/** `prlimit` from util-linux, which caps the child's address space; the build refuses to run without it. */
-export function prlimitPath(): string {
-  const found = PRLIMIT_PATHS.find((path) => existsSync(path));
-  if (found === undefined) {
-    throw new DefinitionError(
-      `prlimit was not found (looked in ${PRLIMIT_PATHS.join(", ")}); the build needs it to cap the memory of the sandbox`,
-      "install util-linux (Linux); other systems are not supported by zn-build yet",
-      CODES.evaluation,
-    );
-  }
-  return found;
 }
 
 /**
@@ -729,15 +716,4 @@ export function logicResult(result: unknown, length: number): LogicResult | unde
     checked.push({ row, message });
   }
   return checked;
-}
-
-// ── The sandbox children's limits ──
-
-/**
- * The whole `prlimit` argument list of a sandbox child: its limits (`addressBytes` of address space and a core
- * limit of 0, soft and hard), then this Node running `argv`. Every spawn here is `prlimit` with this list, so
- * no child starts with other limits or without them.
- */
-export function prlimitArgs(addressBytes: number, argv: readonly string[]): string[] {
-  return [`--as=${String(addressBytes)}`, "--core=0", "--", process.execPath, ...argv];
 }
