@@ -10,7 +10,10 @@
 //! 3. a shipped record created with a reference its own logic computes (`prepare`) pointing at such
 //!    a record rolls its module's load back and passes the tenant over; nothing of the load stays;
 //! 4. a shipped change whose recompute (the load's settle) would point at such a record does the
-//!    same.
+//!    same;
+//! 5. rule 17: the check of the references a created record's own logic sets costs one statement per
+//!    target model and tenant, however many records, only when such a reference is set, and none for
+//!    a held tenant.
 mod common;
 
 use common::{Result, T1, T2, database, empty_lock, people, rows};
@@ -361,5 +364,57 @@ async fn a_shipped_change_recomputing_a_reference_to_a_record_being_deleted_roll
     assert!(passed_over(&result, &[T1.0]), "{result:?}");
     assert_eq!(f.cards(T1).await?, cards(&[("First", None)]));
     assert_eq!(f.cards(T2).await?, cards(&[("First", Some("Three"))]));
+    Ok(())
+}
+
+/// What the upgrade shipping two new cards from One sends, with One naming Three as its next in
+/// both tenants (`next`, so both cards' computed owner is Three) or in none (no owner), and with T1
+/// held or not. No delete job: every check passes.
+async fn sent_creating(next: bool, held: bool) -> Result<zn_testkit::Counts> {
+    let f = fixture(Owner::Via).await?;
+    if next {
+        for tenant in BOTH {
+            f.next(tenant, "One", "Three").await?;
+        }
+    }
+    if held {
+        f.hold(T1).await?;
+    }
+    let three = [
+        ("c1", "First", "o1"),
+        ("c2", "Second", "o1"),
+        ("c3", "Third", "o1"),
+    ];
+    let modules = modules(&f.path, "1.1.0", Owner::Via, &three)?;
+    let (outcome, sent) =
+        zn_testkit::measure(Box::pin(f.executor.run(&modules, &BOTH, &no_wait()?))).await;
+    assert_eq!(outcome?.held, vec![]);
+    // First was computed before One named a next (set by SQL, nothing recomputes it).
+    let owner = next.then_some("Three");
+    let expected = cards(&[("First", None), ("Second", owner), ("Third", owner)]);
+    for tenant in BOTH {
+        assert_eq!(f.cards(tenant).await?, expected, "{tenant:?}");
+    }
+    Ok(sent)
+}
+
+#[tokio::test]
+async fn a_created_records_own_reference_costs_one_read_per_target_model_and_tenant() -> Result {
+    // Two new cards per tenant, both pointing at Three: one read of `desk_owner` per tenant.
+    let set = sent_creating(true, false).await?;
+    let unset = sent_creating(false, false).await?;
+    assert_eq!(
+        (set.statements, set.round_trips),
+        (unset.statements + 2, unset.round_trips + 2),
+        "{set} against {unset}"
+    );
+    // T1 held keeps its checks off: only T2 reads.
+    let held_set = sent_creating(true, true).await?;
+    let held_unset = sent_creating(false, true).await?;
+    assert_eq!(
+        (held_set.statements, held_set.round_trips),
+        (held_unset.statements + 1, held_unset.round_trips + 1),
+        "{held_set} against {held_unset}"
+    );
     Ok(())
 }
