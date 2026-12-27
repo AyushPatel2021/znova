@@ -190,6 +190,8 @@ pub struct Pass {
     pub outcomes: Vec<(i64, Outcome)>,
     /// Jobs made `dead` because no worker ran their kind within the grace (`ZN-J820`).
     pub unhandled: u64,
+    /// Jobs parked because the tenant is suspended ([`Admit::Suspended`], #753).
+    pub parked: u64,
 }
 
 /// What a worker runs for a tenant (docs/decisions.md 2.3).
@@ -201,6 +203,11 @@ pub enum Admit {
     /// Upkeep is a `zn.*` kind registered plain and run as the framework, not marked tenant work
     /// ([`Handlers::with_tenant_work`]); no effect, caller-carrying or module kind.
     FrameworkOnly,
+    /// Framework upkeep only, as [`Admit::FrameworkOnly`], for a tenant the host's fresh view says
+    /// is suspended (#753): each lease also parks the tenant's other jobs ([`Admit::parks`]), so the
+    /// due listing stops returning it until the host makes them due again. A stale view, a held
+    /// tenant and any other refusal stay [`Admit::FrameworkOnly`] and park nothing.
+    Suspended,
 }
 
 impl Admit {
@@ -211,6 +218,12 @@ impl Admit {
         self == Self::All
             || (kind.starts_with(FRAMEWORK_KINDS)
                 && handlers.entry(kind).is_some_and(Entry::upkeep))
+    }
+
+    /// Whether a lease under this admission parks the jobs it does not lease ([`Admit::Suspended`]).
+    #[must_use]
+    pub fn parks(self) -> bool {
+        self == Self::Suspended
     }
 }
 
@@ -342,6 +355,8 @@ pub(crate) struct Visit {
     /// of them is buried for having no handler (`zn_sql::queue::Leases::bury_in`, #776), so a skip
     /// may back off up to that time.
     pub(crate) bury_in: Option<Duration>,
+    /// Jobs its lease parked ([`Admit::Suspended`], #753): work done, so never a reason to skip.
+    pub(crate) parked: u64,
 }
 
 impl Worker {
@@ -475,6 +490,7 @@ impl Worker {
             expired: visit.expired,
             outcomes,
             unhandled: visit.unhandled,
+            parked: visit.parked,
         })
     }
 
@@ -536,6 +552,7 @@ impl Worker {
             lease: config.lease,
             bury: config.bury_page,
             unhandled: Some(self.unhandled()),
+            park: admit.parks(),
         };
         let mut wave = Wave::new();
         let at = wave.push(Item::Fixed(queue::lease_item(tenant, &ask)));
@@ -574,8 +591,10 @@ impl Worker {
             jobs: leased,
             effects,
             bury_in,
+            parked,
         } = leased;
         self.buried(tenant, expired, unhandled, &unhandled_kinds);
+        self.inner.metrics.parked(parked);
         slots.truncate(leased.len());
         effect_slots.truncate(effects.len());
         Ok(Visit {
@@ -588,6 +607,7 @@ impl Worker {
             unhandled,
             starved: short && !effect_kinds.is_empty(),
             bury_in,
+            parked,
         })
     }
 
@@ -1437,6 +1457,7 @@ impl Visit {
             unhandled: 0,
             starved: true,
             bury_in: None,
+            parked: 0,
         }
     }
 }

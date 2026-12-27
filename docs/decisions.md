@@ -1502,7 +1502,8 @@ only wake a worker sooner.
   `zn_jobs_barren_backed_off` (skips not yet ended, counted in the walk that drops ended ones, at most
   once a poll, and set with `zn_jobs_barren_tenants` from the same map, never above it: #772); no tenant
   label. The cause of most such tenants (a suspended tenant's leftover jobs
-  stay ready for good) is a separate item; the relist bounds the delay. Tested: `serve/tests.rs` (the
+  stayed ready for good) is now parked (*Parked jobs of a suspended tenant* below); the relist bounds the
+  delay for the rest (held tenants, a stale admission view, kinds no worker here runs). Tested: `serve/tests.rs` (the
   decision: all skips, full, the wrap from a `None` and a `Some` start, inside one listing and with a
   `None` answer, one half still walking, the refill once a poll, the cap at 0, 1 and 10, a page with
   a visit starting the series over), `tests/barren.rs` over a round-robin walk of 250 barren
@@ -1514,7 +1515,83 @@ only wake a worker sooner.
   `tests/across.rs` for the three facts of the real listing the relist reads (a short half from the
   start answers its last tenant, a walk round from a marker without a job answers the last tenant
   before it, a half at its limit lists exactly the limit), the setting's limits in `worker.rs` and
-  zn-server's config. *Prepared lease*
+  zn-server's config. *Parked jobs of a suspended tenant* (2026-12-27, #753; rules 17, 18, 19, 20): a
+  suspended tenant is admitted for framework upkeep only, and the worker knows its module jobs' kinds, so
+  the burial of unknown kinds (#598) skips them; they stayed `ready` (and a run-out lease `running`) for the
+  whole suspension, kept the tenant in both halves of the due listing, cost a descent and a slot of its page
+  on every listing and a barren visit each skip, so the listing cost grew with suspended tenants per poll
+  (#733 was its symptom). Now such jobs move to a new state, `parked`, outside every partial index the
+  listing walks, and come back to `ready` once the tenant is admitted again. *Parking*, in the lease (no
+  statement more): `zn_jobs::Admit` gains `Suspended` (framework upkeep only, as `FrameworkOnly`, and
+  `parks()`); zn-server's `admitted` answers it only when the suspended view is fresh and
+  `tenant_admission` refuses the tenant as suspended (checked before held, so a tenant both suspended and
+  held parks). A stale view, a held tenant and every other refusal stay `FrameworkOnly` and park nothing,
+  so an outage of the control connection never parks anything. Under `Suspended` the lease's last
+  parameter turns on two CTEs (`pk`, `pb`): per kind the worker knows and does not lease, ready rows in
+  `(run_at, id)` order and running rows whose lease ran out **with attempts left**, up to
+  `ZN_JOBS_BURY_PAGE` ready plus as many run-out running (two `UNION ALL` branches, `LIMIT $7` each),
+  `FOR UPDATE SKIP LOCKED`, become `parked` with the lease cleared; a row
+  parked from `running` gets `run_at = now()`, so the unpark keeps `run_at` for every row and no column
+  records where a row came from. Rows on their last attempt are the burial's (`x`/`b`), unknown kinds the
+  unknown-kind burial's (`o`/`ob`), leased kinds the lease's (`p`/`f`): no row is in two data-modifying
+  CTEs of the statement. A parked row keeps its attempts, payload and key (an enqueue of the same key
+  adds nothing), the sweep keeps it, upkeep (`zn.*`) is never parked. The lease answers the count parked
+  (`Leases::parked`, its 15th column); a visit that parked counts as work for the barren skip, so the
+  tenant is visited again until its last page is parked and the listing no longer returns it: after
+  `ceil(N / ZN_JOBS_BURY_PAGE)` visits it costs nothing per poll. *Unparking*, fast on the edge and level
+  on a slow pass: no statement can change a tenant's status (on the control connection) and its jobs in
+  one transaction, and the operator edits the status (7.10's commands are not built), so each worker's
+  `zn_jobs::Unparker` reconciles. zn-server runs a round after each read of the suspended tenants that
+  succeeded (`AppState::suspended_read`, every `ZN_SUSPENDED_REFRESH_MS`); a stale view runs none, since a
+  tenant suspended meanwhile would be unparked. The tenants that left the view since the last fresh read
+  (`Suspended::left`) join a pending set; on the first round and then every `ZN_JOBS_UNPARK_PASS_S` (60 s
+  by default, 1 to 86,400, `ZN-J748`) a full pass lists every tenant holding parked jobs
+  (`zn_parked_tenants`, 7.1 "Parked jobs listed across tenants", pages of 10,000, each page within
+  `ZN_JOBS_VISIT_MS`, so a pass never outgrows its bound with the tenants holding parked jobs) and adds
+  those not in the view, page by page, which catches a reactivation no worker saw as an edge (a restart
+  after it, a re-park by a worker whose view was still old). A failed pass keeps the pages it listed, the
+  round still drains the pending set and answers the pass's error after it, and the pass is tried again
+  after half the worker's retry window for its failures in a row (`zn_jobs::Config::retry_window`,
+  30 s doubling up to an hour) plus up to as much jitter, at most one `ZN_JOBS_UNPARK_PASS_S`, so a failing
+  listing is never sent every round. Then at most `ZN_JOBS_UNPARK_PAGES` (100 by default, 1 to 10,000,
+  `ZN-J747`) unpark statements, round robin over the pending tenants, each a page of `ZN_JOBS_BURY_PAGE`
+  rows back to `ready` (`queue::UNPARK`, `MATERIALIZED`, `FOR UPDATE SKIP LOCKED`, guarded by the state)
+  in its own one-statement transaction within `ZN_JOBS_VISIT_MS`; a tenant leaves the set on a page that
+  moves nothing, a pending tenant suspended again is dropped, an error keeps the rest pending for the next
+  round. Rejected: burying such jobs after a grace. Work is lost when a suspension outlasts
+  `ZN_JOBS_KEEP_DEAD_H` (a billing suspension can), the purge frees the idempotency keys so the same work
+  can be queued twice, every reactivation needs a `zn jobs requeue`, the listing cost stays until the
+  grace ends, and the burial cannot tell a suspended tenant from a stale view (every tenant framework
+  only), so one long control outage would bury every tenant's module jobs. *Statements* (rule 17): the
+  due listing and the lease unchanged (1 each; a visit 4, `tests/budget.rs`); an edge round 4 per unpark
+  page (`BEGIN` with the tenant, the page, `COMMIT`; one round trip each), no listing; a full pass one
+  listing statement per 10,000 tenants with parked jobs plus its unpark pages under the same bound; a
+  round with nothing pending and no pass due sends nothing; idle with nothing parked, one empty listing
+  per worker per pass. *Measured* (rule 20, Postgres 18 of `dev/compose.yaml`, `EXPLAIN (ANALYZE,
+  BUFFERS)`): a page of 10,000 tenants with one parked job each beside 100,000 parked jobs of one tenant
+  is one statement of 30,027 shared buffers (3 per tenant, one descent of `zn_job__parked__ix` each,
+  never the big tenant's rows) in about 72 ms, so a pass over 10,000 suspended tenants a minute costs one
+  such statement per worker. Migration `jobs-0010-parked` (an expand step, section 5 "Planner risk"): the state
+  check widened `NOT VALID` (R0, drop and add in one statement), then validated (R1, a scan under `SHARE
+  UPDATE EXCLUSIVE`, writers go on), then `zn_job__parked__ix (tenant_id) WHERE state = 'parked'` built
+  concurrently (R1); no data change, so `SYNC_VERSION` stays; it adds `held` too
+  (#749's state, no reader yet); `jobs-0001` keeps its four released states. No plan of the queue's
+  readers moves (zn-sql `tests/queue_plans.rs`). Reported: `zn_jobs_parked_total`,
+  `zn_jobs_unparked_total`, `zn_jobs_parked_tenants` (every tenant the last full pass listed, also when
+  its unpark pages were cut short by the bound); no tenant label. The RO2 seed holds no parked row: the
+  release before refuses the state by its check, and parking needs a suspended tenant, which the seed
+  cannot make; the upgrade adds the state, the index and the function and a second run changes nothing.
+  The cascade's live queue states gain `parked` with its part 3b, which is not built yet. Tested:
+  zn-jobs `tests/parked.rs` (parking in pages, the listing without the tenant and the others' counts
+  unchanged, upkeep runs, last attempts and unknown kinds left to their burials, no other admission
+  parks and the lease sends the same statements, the key and the sweep, `run_at` of a parked running
+  row, the visits until the tenant leaves the listing, edge rounds bounded per round with no listing,
+  the full pass at start and every pass and a missed change, a restart, a tenant suspended again, the
+  gauge, the budgets), zn-server `tests/parked.rs` (only a fresh suspended refusal parks, a held tenant
+  is not parked, a reactivation unparks and the jobs run in `run_at` order, the spawned rounds follow each
+  fresh read), zn-sql `tests/across.rs` (the function) and `tests/queue_plans.rs` (the plans, the
+  validation beside an open writer), the settings at their limits in `park.rs` and zn-server's config.
+  *Prepared lease*
   (#661, designed 2026-12-25, built in its own pull request; rule 17 and rule 20): the lease is sent
   unnamed, so Postgres parses and plans it on every lease, 2.1 to 2.3 ms of planning against 1 to 4.6 ms
   of execution. Each writer connection now prepares it once and runs it on one generic plan. Measured
@@ -10147,6 +10224,11 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     `tests/across.rs`: the pager over 1,001 tables in slices.
   - *Not built here:* the comparison of a job's edges with `pg_constraint` (its start and the worker's adoption)
     needs a new condition of the query model and comes with them in part 3b.
+- **Reserved zn-sql migration ids** (2026-12-27, lead under autopilot, #753): the cascade part 3b plan holds
+  `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
+  listing of section 7.1 took `sql-0016-parked-tenants`. A pull request that needs a zn-sql id before those land
+  takes the next free one after the highest reserved here, and a reservation is removed in the change that
+  builds it. Grep `sql-00` in `crates/` and this file before choosing one.
 
 ## 6. AI
 
@@ -10293,7 +10375,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   tested. The set: `zn_due_tenants` (tenants with a ready job or a schedule due), `zn_queue_depth`
   (capped counts only), `zn_held_tenants` (held tenants with the number of their hold's code, added
   2026-12-18 below), `zn_change_tenants` (tenants with new change rows) and `zn_cascade_tenants`
-  (tenants with a live delete job, added 2026-12-26 below); adding one is a decision
+  (tenants with a live delete job, added 2026-12-26 below) and `zn_parked_tenants` (tenants with a
+  parked job, added 2026-12-27 below); adding one is a decision
   recorded here. Each is created by a framework migration through a typed `DdlOp::Function` with its body
   a constant in zn-sql (rule 7), `SET search_path` fixed, `EXECUTE` revoked from `PUBLIC` and granted to
   the application role only, and is owned by a dedicated `NOLOGIN` role (`zn_across` by default; never
@@ -10567,8 +10650,8 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
     the view, a stale view is not ready until a success; 10,000 suspended in two statements and
     10,001 in two; the background loop; the index migration once; a start that cannot read is
     refused, `ZN-H512`), `crates/zn-server/tests/role_runs.rs` and `jobs.rs` (a suspended tenant runs
-    its sweep but no module schedule, one statement per poll; a stale view runs framework work only
-    for every tenant),
+    its sweep but no module schedule, its module jobs parked (#753), one statement per poll; a stale
+    view runs framework work only for every tenant),
     `crates/zn-sql/tests/control.rs` (keyset pages, the active tenant left out, the limits, the
     application role refused).
 - **Three connections, three roles:** the owner (`ZN_ADMIN_DATABASE_URL`) only runs framework
@@ -11951,6 +12034,24 @@ and the module sandbox. The enforced rules live in `CLAUDE.md`. Key choices:
   the catalog, the columns granted, tenant ids only (`model`, `state`, `cursor`, `starter` are not columns of
   the answer), the application role reads no other tenant's job, another role is refused, the limit clamped in
   the body, the bounds refused before anything is sent, keyset pages.
+- **Parked jobs listed across tenants (2026-12-27, #753; CLAUDE.md rules 8, 17, 18, 19).** Each worker's
+  full unpark pass (section 2.3 *Parked jobs of a suspended tenant*) must find every tenant holding a parked
+  job without probing every tenant. A fifth reviewed definer, `zn_parked_tenants(after int8, "limit" int4)
+  RETURNS TABLE (tenant_id int8)`, in the shape of `zn_held_tenants`: owned by the across role, which reads
+  the job table through the columns it is already granted (the job columns of `zn_due_tenants`) and its
+  policy; `EXECUTE` to the application role only; **tenant ids only**. Its body
+  (`zn_sql::across::PARKED_TENANTS_BODY`) is a loose index scan over the partial index `zn_job__parked__ix
+  (tenant_id) WHERE state = 'parked'`: one descent per listed tenant whatever its number of parked jobs,
+  every other state outside the index, after `after` in tenant order, at most `least(greatest($2, 1),
+  10000)` tenants. `ddl::DEFINERS` grows to five; the start check `ZN-H497` and the catalog test cover it
+  like the others. `Db::parked_tenants(after, limit)` refuses a limit outside 1 to 10,000 with `ZN-S390`
+  before anything is sent; zn-jobs' pass pages it itself, each page within `ZN_JOBS_VISIT_MS` (section 2.3).
+  Migration `sql-0016-parked-tenants` (risk R0), last in the server's lists (the definer binds `zn_job` and its parked state when created, so after `jobs-0010-parked`). *Round trips:*
+  one statement while fewer than 10,000 tenants hold parked jobs, one more per further 10,000; measured
+  at 10,000 tenants beside 100,000 parked jobs of one of them: 30,027 shared buffers, 3 per tenant.
+  *Tests* (zn-sql `tests/across.rs`): the catalog, the columns granted, tenant ids only, the application
+  role reads no other tenant's job, another role is refused, the limit clamped in the body, the bound
+  refused before anything is sent, keyset pages, one descent per tenant at a page of 10,000.
 
 ### 7.2 Egress (batch D)
 

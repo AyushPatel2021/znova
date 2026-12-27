@@ -1,7 +1,7 @@
 //! The DDL of the job queue: `zn_job` and `zn_job_schedule`, tenant tables with FORCE RLS and grants
 //! to the application role (docs/decisions.md 2.3). zn-jobs puts them in its framework migration.
 
-use super::{JOB_TABLE, SCHEDULE_TABLE, STATES};
+use super::{JOB_TABLE, RELEASED_STATES, SCHEDULE_TABLE, STATES};
 use crate::IdentError;
 use crate::ddl::{
     AppRole, Check, Column, ColumnType, Compare, CreateTable, DdlOp, DefaultExpr, Identity, Index,
@@ -85,7 +85,11 @@ fn job(app_role: &AppRole) -> Result<Vec<DdlOp>, IdentError> {
                 name: object(t, "state", "ck")?,
                 check: Check::OneOf {
                     column: id("state")?,
-                    values: STATES.into_iter().filter_map(SqlText::new).collect(),
+                    values: STATES[..RELEASED_STATES]
+                        .iter()
+                        .copied()
+                        .filter_map(SqlText::new)
+                        .collect(),
                 },
             },
             max_chars(t, "kind", 128)?,
@@ -204,7 +208,7 @@ pub fn lease_indexes() -> Result<Vec<DdlOp>, IdentError> {
 /// Never in practice: every name is a constant the tests prove valid.
 pub fn purge_index() -> Result<Vec<DdlOp>, IdentError> {
     let t = JOB_TABLE;
-    let finished = STATES[2..]
+    let finished = STATES[2..RELEASED_STATES]
         .iter()
         .map(|state| {
             SqlText::new(state)
@@ -367,4 +371,61 @@ pub fn state_index_drop() -> Result<Vec<DdlOp>, IdentError> {
     Ok(vec![DdlOp::DropIndex {
         name: object(JOB_TABLE, "state", "ix")?,
     }])
+}
+
+// ── a suspended tenant's jobs set aside | parked jobs (#753) ──
+
+/// The state check of `zn_job` over every one of [`STATES`].
+fn state_check() -> Result<NamedCheck, IdentError> {
+    Ok(NamedCheck {
+        name: object(JOB_TABLE, "state", "ck")?,
+        check: Check::OneOf {
+            column: id("state")?,
+            values: STATES.into_iter().filter_map(SqlText::new).collect(),
+        },
+    })
+}
+
+/// The ops of `jobs-0010-parked` (#753, docs/decisions.md 2.3 "Parked jobs of a suspended tenant"):
+/// - the state check widened to `parked` and `held` (#749's, which writes it later), dropped and added
+///   again `NOT VALID` in one statement, so no moment is left without a check and no row is read
+///   under its brief `ACCESS EXCLUSIVE` lock;
+/// - then validated in its own step, which reads every row under `SHARE UPDATE EXCLUSIVE`, so the
+///   queue's writers go on;
+/// - then `zn_job__parked__ix (tenant_id) WHERE state = 'parked'`, built concurrently: the walk of
+///   the tenants holding parked jobs (`zn_parked_tenants`, one descent per tenant) and each tenant's
+///   unpark page read it; the queue's other rows never touch it.
+///
+/// # Errors
+/// Never in practice: every name is a constant the tests prove valid.
+pub fn parked_states() -> Result<Vec<DdlOp>, IdentError> {
+    let t = JOB_TABLE;
+    let parked = SqlText::new(STATES[4])
+        .map(Literal::Text)
+        // Only a NUL makes a text unrenderable.
+        .ok_or(IdentError::InvalidChar('\0'))?;
+    Ok(vec![
+        DdlOp::AddCheck {
+            table: id(t)?,
+            check: state_check()?,
+            replace: true,
+        },
+        DdlOp::ValidateConstraint {
+            table: id(t)?,
+            name: object(t, "state", "ck")?,
+        },
+        DdlOp::CreatePartialIndex(PartialIndex {
+            index: Index {
+                name: object(t, "parked", "ix")?,
+                table: id(t)?,
+                columns: vec![id(TENANT_COLUMN)?],
+                unique: false,
+                desc_nulls_last: Vec::new(),
+            },
+            filter: IndexFilter::Equals {
+                column: id("state")?,
+                value: parked,
+            },
+        }),
+    ])
 }

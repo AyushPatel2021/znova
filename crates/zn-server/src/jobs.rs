@@ -358,7 +358,8 @@ impl Due for Admitted {
 }
 
 /// What the worker runs for `tenant`: everything, or framework work only while the admission check
-/// refuses it, and for every tenant while the suspended or the held view is stale (its refreshes
+/// refuses it (a suspended tenant's other jobs parked, [`Admit::Suspended`], #753), and for every
+/// tenant while the suspended or the held view is stale (its refreshes
 /// failed for [`crate::holds::STALE_INTERVALS`] intervals): the worker fails closed, as it did when
 /// it read the control table itself and a failed read stopped the poll, instead of running module
 /// work for a tenant suspended or held since (docs/decisions.md 7.1 "Suspended tenants listed while
@@ -388,7 +389,13 @@ fn admitted(state: &AppState, tenant: TenantId) -> Admit {
                 code = refused.code(),
                 "framework jobs only"
             );
-            Admit::FrameworkOnly
+            // Suspended on a fresh view (both checked above): its other jobs are parked (#753). A
+            // held tenant parks nothing: its release wakes it soon (decisions 2.3).
+            if matches!(refused, crate::admission::Refused::Suspended(_)) {
+                Admit::Suspended
+            } else {
+                Admit::FrameworkOnly
+            }
         }
     }
 }
@@ -545,4 +552,105 @@ mod tests {
         let names = all.map(|a| a.iter().map(|s| s.name.clone()).collect::<Vec<_>>());
         assert_eq!(names, Ok(vec![zn_jobs::SWEEP_SCHEDULE.to_owned()]));
     }
+}
+
+// ── a suspended tenant's parked jobs made due again (#753; decisions 2.3 "Parked jobs of a suspended
+// tenant") ──
+
+/// The unpark side of parked jobs in the serving process: a [`zn_jobs::Unparker`] driven by the
+/// reads of the suspended tenants ([`crate::suspended`]). Each round diffs the view against the one
+/// the last round saw, so a tenant admitted again is unparked at the next read (the edge), and the
+/// unparker's full pass catches what no round saw (a restart, a tenant parked again by a worker
+/// whose view was older). Nothing is unparked on a stale view.
+#[derive(Debug)]
+pub struct Unparking {
+    unparker: zn_jobs::Unparker,
+    /// The view the last round saw.
+    seen: std::sync::Arc<crate::suspended::Suspended>,
+}
+
+impl Unparking {
+    /// Rounds of `unparker` from the view of `state` now.
+    #[must_use]
+    pub fn new(unparker: zn_jobs::Unparker, state: &AppState) -> Self {
+        Self {
+            unparker,
+            seen: state.suspended(),
+        }
+    }
+
+    /// One round after a read of the suspended tenants ([`zn_jobs::Unparker::round`]): the tenants
+    /// the view left out since the last round, the view itself as the suspended set. `None`, and
+    /// nothing sent, while the view is stale: the tenants left out wait for the next fresh read.
+    ///
+    /// # Errors
+    /// As [`zn_jobs::Unparker::round`]: the tenants not done stay pending for the next round.
+    pub async fn round(
+        &mut self,
+        state: &AppState,
+    ) -> Option<Result<zn_jobs::Unparked, zn_jobs::JobsError>> {
+        if state.suspended_watch().stale() {
+            return None;
+        }
+        let now = state.suspended();
+        let resumed = self.seen.left(&now);
+        // The unparker keeps them pending whatever the round does, so the view moves on.
+        self.seen = std::sync::Arc::clone(&now);
+        let suspended = |t: TenantId| now.contains(t);
+        Some(
+            self.unparker
+                .round(&resumed, suspended, std::time::Instant::now())
+                .await,
+        )
+    }
+
+    /// Tenants still pending.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.unparker.pending()
+    }
+}
+
+/// Runs `unparking` after each read of the suspended tenants that succeeded
+/// ([`AppState::suspended_read`]) until aborted; a failed round is logged and the next one tries
+/// again. Each round is bounded (`ZN_JOBS_UNPARK_PAGES` statements, each within `ZN_JOBS_VISIT_MS`).
+#[must_use]
+pub fn unpark(mut unparking: Unparking, state: AppState) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            state.suspended_read().notified().await;
+            match unparking.round(&state).await {
+                None => tracing::debug!(
+                    code = crate::error::code::SUSPENDED_UNREAD,
+                    "no parked job made ready: the suspended tenants could not be read"
+                ),
+                Some(Err(e)) => tracing::warn!(
+                    code = e.code(),
+                    error = %e,
+                    "parked jobs were not all made ready; the next round goes on"
+                ),
+                Some(Ok(done)) if done.jobs > 0 => tracing::info!(
+                    jobs = done.jobs,
+                    pages = done.pages,
+                    pending = done.pending,
+                    "parked jobs of tenants no longer suspended made ready"
+                ),
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+}
+
+/// The unparker of `worker`'s parked jobs with `config`, none without a worker.
+///
+/// # Errors
+/// [`StartError::Jobs`] with `ZN-J747` or `ZN-J748` for a setting outside its range.
+pub fn unparker(
+    worker: Option<&zn_jobs::Worker>,
+    config: zn_jobs::UnparkConfig,
+) -> Result<Option<zn_jobs::Unparker>, StartError> {
+    worker
+        .map(|w| zn_jobs::Unparker::new(w.clone(), config))
+        .transpose()
+        .map_err(|e| StartError::Jobs(e.to_string()))
 }
