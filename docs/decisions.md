@@ -919,8 +919,10 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     index); paging (a cursor evaluated once, not keyset pages); limits (the page is an operator
     setting, the data never capped); timeouts (each statement runs under the writer lane's
     `statement_timeout`, the fetch loop under the request deadline, the lock under the writers'
-    `lock_timeout`); rate limit (the delete routes' write allowance); monitoring (the meter counts
-    the walk's statements; redo walks and refusals counted by lane); concurrency (the walk's lock
+    `lock_timeout`); rate limit (the delete routes' write allowance, charged for the rows the walk
+    reaches too, #743); monitoring (the meter counts the walk's statements; redo walks and refusals
+    counted by lane; the rows reached past the roots per route, the pages read per process, both
+    on the request line, #743); concurrency (the walk's lock
     within `ZN_LOCK_CAP`, in id order, and its tally, at most three walks at once one after another,
     #741). Does not apply: caching, queues, replication, sharding (a few statements inside the
     request's transaction).
@@ -26177,8 +26179,9 @@ measurement asks for one).
     `zn_write_allowance_unbilled_rows_total`, `zn_write_allowance_principals{class}` (`staff`, `portal`, `ledger`)
     and `zn_write_allowance_evicted_total{class,debt}`; a delete's walks (#743) as
     `zn_http_request_walk_rows_total{route}` (rows reached past the roots) and the histogram
-    `zn_http_request_walk_pages{route}` (pages one request's walks read, every try counted), and on the request line
-    as `walk_rows` and `walk_pages`, only for a request that walked; no tenant label and no audit record. Every path adds no
+    `zn_http_request_walk_pages` (pages one request's walks read, every try counted; one for the process, as the
+    aggregate wait: per route its 20 x 14 series took the HTTP registry past half its budget, 2,609 of 5,000),
+    and on the request line as `walk_rows` and `walk_pages` per route, only for a request that walked; no tenant label and no audit record. Every path adds no
     statement (the round-trip budgets are unchanged). Every take and settle passes one lock of the process: a
     bench with a measured baseline follows (#707). Tests run on a hand-moved clock (`WriteClock::manual`, the
     feature `test-clock`, set only by zn-server's dev-dependency on itself), so no test bounds wall time.

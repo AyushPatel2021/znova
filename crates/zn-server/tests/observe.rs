@@ -1205,15 +1205,14 @@ fn a_deletes_walk_moves_its_route_series_and_its_line_never_by_tenant() -> Resul
         // counts of this request are on its line.
         let rows = format!("zn_http_request_walk_rows_total{{route=\"{route}\"}}");
         assert!(moved(&rows) >= 2.0, "{after}");
-        let pages = format!("zn_http_request_walk_pages_count{{route=\"{route}\"}}");
-        assert!(moved(&pages) >= 1.0, "{after}");
+        assert!(moved("zn_http_request_walk_pages_count") >= 1.0, "{after}");
         let line = line_of(&request_id(&headers)).ok_or("no request line")?;
         assert_eq!(
             (line["walk_rows"].as_u64(), line["walk_pages"].as_u64()),
             (Some(2), Some(1)),
             "{line}"
         );
-        // Both families are there, by route only.
+        // Both families are there, the rows by route, the pages for the process; never by tenant.
         let walk_series: Vec<&str> = after
             .lines()
             .filter(|l| l.starts_with("zn_http_request_walk_"))
