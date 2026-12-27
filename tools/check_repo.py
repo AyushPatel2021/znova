@@ -285,7 +285,8 @@ def run(cwd: Path, staged: bool, base: str | None = None) -> list[str]:
                 + check_code_settings(files, cwd) + check_bench_measure(files, cwd) + check_vue_imports(files, cwd)
                 + check_dependency_exceptions(files, cwd) + check_test_stdout(files, cwd)
                 + check_note_dates(files, cwd, staged, base) + check_schema_copies(files, cwd)
-                + check_status_review(files, cwd, staged, base))
+                + check_status_review(files, cwd, staged, base) + check_dist_versions(files, cwd, staged, base)
+                + check_migration_ids(files, cwd) + check_test_output(files, cwd))
     finally:
         del INDEX_TEXT[cwd]
 
@@ -609,6 +610,9 @@ def self_test() -> None:
     schema_copies_self_test()
     status_review_self_test()
     typecheck_gate_self_test()
+    dist_versions_self_test()
+    migration_ids_self_test()
+    test_output_self_test()
     print("check_repo self-test passed")
 
 
@@ -6043,6 +6047,321 @@ def typecheck_gate_self_test() -> None:
             else:
                 assert run.returncode != 0 and f"need Node {want}" in run.stderr, run
 
+
+
+# ── Lessons as gates (RO6) | #348 ──
+
+# A module's dist that changed under the same version (RO6, #348): the upgrade test (RO2, check 3) refuses it in CI,
+# as ZN-H495, after the slowest job; editing the glue (`records.ts`) or any module source moves the bundle's sha. Both
+# --staged and --base compare the index with the merge base with main (`--base`'s ref, else origin/main), so a branch
+# that already raised the version may change its dist again, and a merge of main that took main's raise back fails.
+# A module folder is a module (modules/, spec/examples/) or a version of the upgrade fixture; a new or removed one,
+# and a manifest rewritten only in spacing or key order with the same bundle, pass.
+DIST_FILE = re.compile(r"^((?:modules|spec/examples)/[^/]+|spec/upgrade/fixture/[^/]+/[^/]+)/dist/(?:logic\.js|manifest\.json)$")
+
+
+def check_dist_versions(files: list[str], cwd: Path, staged: bool, base: str | None = None) -> list[str]:
+    del files  # the changed dists come from the diff with the merge base
+    if not (staged or base):
+        return []
+    ref = base or "origin/main"
+    try:
+        point = git("merge-base", "HEAD", ref, cwd=cwd).strip()
+    except subprocess.CalledProcessError:
+        if base:
+            return [f"--base {base}: no merge base with HEAD, so the module versions of changed dists cannot be checked"]
+        try:  # a clone without origin/main: the commit before this one
+            point = git("rev-parse", "--verify", "-q", "HEAD", cwd=cwd).strip()
+        except subprocess.CalledProcessError:
+            return []  # the first commit: nothing to compare with
+    try:
+        changed = git("diff", "--cached", "--name-only", "--no-renames", point, "--", "*/dist/logic.js",
+                      "*/dist/manifest.json", cwd=cwd).splitlines()
+    except subprocess.CalledProcessError:
+        return [f"cannot diff the index with {point[:12]}, so the module versions of changed dists cannot be checked"]
+    errors = []
+    for root in sorted({m.group(1) for f in changed if (m := DIST_FILE.match(f))}):
+        now = read(f"{root}/dist/manifest.json", cwd)
+        try:
+            old = git("show", f"{point}:{root}/dist/manifest.json", cwd=cwd)
+        except subprocess.CalledProcessError:
+            continue  # a module this branch adds
+        if now is None:
+            continue  # a module this branch removes
+        try:
+            new_doc, old_doc = json.loads(now), json.loads(old)
+            version, before = new_doc["module"]["version"], old_doc["module"]["version"]
+        except (ValueError, KeyError, TypeError):
+            errors.append(f"{root}/dist/manifest.json: no module.version to compare with {point[:12]}")
+            continue
+        if version != before:
+            continue
+        try:
+            old_logic: str | None = git("show", f"{point}:{root}/dist/logic.js", cwd=cwd)
+        except subprocess.CalledProcessError:
+            old_logic = None
+        if new_doc == old_doc and read(f"{root}/dist/logic.js", cwd) == old_logic:
+            continue  # spacing or key order only: no upgrade
+        errors.append(f"{root}: its dist changed since the merge base with {ref} ({point[:12]}) but module.version is "
+                      f"still {version}: raise `version` in its module.ts and rebuild (the upgrade test refuses a "
+                      "changed module under the same version, ZN-H495)")
+    return errors
+
+
+def dist_versions_self_test() -> None:
+    clean = {k: v for k, v in os.environ.items() if k not in GIT_REPO_VARS}
+    ident = ["-c", "core.hooksPath=", "-c", "user.name=t", "-c", "user.email=t@example.com"]
+
+    def g(root: Path, *args: str) -> str:
+        return subprocess.run(["git", *ident, *args], cwd=root, check=True, capture_output=True, text=True,
+                              env=clean).stdout
+
+    def write(root: Path, folder: str, version: str, logic: str, extra: str = "") -> None:
+        dist = root / folder / "dist"
+        dist.mkdir(parents=True, exist_ok=True)
+        (dist / "manifest.json").write_text(f'{{"module": {{"name": "m", "version": "{version}"}}{extra}}}\n')
+        (dist / "logic.js").write_text(logic)
+        g(root, "add", folder)
+
+    def found(root: Path, staged: bool, base: str | None = None) -> list[str]:
+        INDEX_TEXT.pop(root, None)
+        return check_dist_versions([], root, staged, base)
+
+    folders = ("modules/base", "spec/examples/sales", "spec/upgrade/fixture/2/upgrade_fixture")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        g(root, "init", "-q", "-b", "main")
+        assert found(root, True) == [], "the first commit has nothing to compare with"
+        for folder in folders:
+            write(root, folder, "1.0.0", "a\n")
+        g(root, "commit", "-q", "-m", "start")
+        g(root, "branch", "base")
+        g(root, "checkout", "-q", "-b", "work")
+        assert found(root, True) == [] and found(root, False, "base") == []
+        assert found(root, False) == [], "nothing to diff without --staged or --base"
+        # Staged, no origin/main: compared with HEAD. A changed bundle or manifest under the same version fails.
+        for folder in folders:
+            write(root, folder, "1.0.0", "b\n")
+            errors = found(root, True)
+            assert len(errors) == 1 and errors[0].startswith(f"{folder}: its dist changed") \
+                and "still 1.0.0" in errors[0], (folder, errors)
+            write(root, folder, "1.0.0", "a\n", ', "x": 1')
+            assert len(found(root, True)) == 1, folder
+            write(root, folder, "1.0.0", "a\n")
+        # Spacing or key order alone is no upgrade.
+        (root / "modules/base/dist/manifest.json").write_text('{"module":{"version":"1.0.0","name":"m"}}')
+        g(root, "add", "modules/base")
+        assert found(root, True) == [], found(root, True)
+        # A raise passes, and a second change on the branch after it still passes: the merge base decides.
+        write(root, "modules/base", "1.0.1", "b\n")
+        assert found(root, True) == []
+        g(root, "commit", "-q", "-m", "raise")
+        write(root, "modules/base", "1.0.1", "c\n")
+        assert found(root, False, "base") == [], "the merge base has 1.0.0"
+        g(root, "commit", "-q", "-m", "again")
+        g(root, "update-ref", "refs/remotes/origin/main", "base")
+        assert found(root, True) == [] and found(root, False, "base") == []
+        # Main raises the same module to the branch's version: after the merge the branch must raise again.
+        g(root, "checkout", "-q", "base")
+        write(root, "modules/base", "1.0.1", "main\n")
+        g(root, "commit", "-q", "-m", "main raises")
+        g(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+        g(root, "checkout", "-q", "work")
+        g(root, "merge", "-q", "-s", "ours", "-m", "merge main", "origin/main")
+        errors = found(root, True)
+        assert len(errors) == 1 and "merge base with origin/main" in errors[0] and "still 1.0.1" in errors[0], errors
+        assert len(found(root, False, "origin/main")) == 1
+        # A module the branch adds or removes passes; a manifest without a version fails, named.
+        write(root, "modules/new", "0.1.0", "n\n")
+        g(root, "rm", "-q", "-r", "spec/examples/sales")
+        write(root, "modules/base", "1.0.2", "c\n")
+        assert found(root, True) == [], found(root, True)
+        (root / "modules/base/dist/manifest.json").write_text('{"module": {}}')
+        g(root, "add", "modules/base")
+        assert found(root, True) == ["modules/base/dist/manifest.json: no module.version to compare with "
+                                     f"{g(root, 'merge-base', 'HEAD', 'origin/main').strip()[:12]}"], found(root, True)
+        # A file elsewhere named like a dist is not a module's.
+        write(root, "modules/base", "1.0.2", "c\n")
+        write(root, "packages/sdk/x", "1.0.0", "z\n")
+        assert found(root, True) == []
+        assert "no merge base" in found(root, False, "0000000000000000000000000000000000000000")[0]
+
+
+# Two framework migrations that take one number (RO6, #348): two branches each added `jobs-0005-...` and met at a
+# merge (#704). Every string literal of non-test code under crates/ that reads as a migration id
+# (`<prefix>-<4 digits>-<name>`) is collected; one number with two names fails, wherever each is written, so the
+# branch that merges main fails before CI. Test code (tests/, an inline `#[cfg(test)] mod` or a file of one) repeats
+# and invents ids on purpose and is not read.
+MIGRATION_ID = re.compile(r"([a-z][a-z0-9_]*-[0-9]{4})-[a-z0-9][a-z0-9-]*")
+
+
+def rust_non_test(files: list[str], cwd: Path, folder: str = "src") -> dict[str, tuple[str, set[int]]]:
+    """Each `.rs` file under a crate's `folder` that is not a file of a `#[cfg(test)] mod name;`, with its text and
+    the lines of its inline test modules. A test module whose braces never close leaves the file whole."""
+    crates, _ = rust_crates(files, cwd)
+    sources = [f for f in files if f.endswith(".rs") and any(f.startswith(f"{d}/{folder}/") for d in crates)]
+    texts = {f: t for f, t in read_many(sources, cwd).items() if t is not None}
+    blank = {f: blank_rust(t) for f, t in texts.items()}
+    test_mods = []
+    for f, code in blank.items():
+        stem = f.rsplit("/", 1)[0] if f.endswith(("/lib.rs", "/main.rs", "/mod.rs")) else f[:-3]
+        test_mods += [f"{stem}/{m.group(1)}" for m in CFG_TEST_MOD.finditer(code) if m.group(2) == ";"]
+    out = {}
+    for f, code in blank.items():
+        if any(f == f"{t}.rs" or f.startswith(f"{t}/") for t in test_mods):
+            continue
+        kept, _ = without_test_mods(code)
+        lines = {n for n, (a, b) in enumerate(zip(code.split("\n"), kept.split("\n")), 1) if a != b}
+        out[f] = (texts[f], lines)
+    return out
+
+
+def check_migration_ids(files: list[str], cwd: Path) -> list[str]:
+    names: dict[str, dict[str, str]] = {}
+    for f, (text, test_lines) in sorted(rust_non_test(files, cwd).items()):
+        for start, _, kind, body in rust_tokens(text):
+            if kind != "string" or body is None or not (m := MIGRATION_ID.fullmatch(body)):
+                continue
+            line = text.count("\n", 0, start) + 1
+            if line not in test_lines:
+                names.setdefault(m.group(1), {}).setdefault(body, f"{f}:{line}")
+    return [f"{places[ids[1]]}: migration number {number} is taken twice ({', '.join(f'{i} at {places[i]}' for i in ids)}):"
+            " give the newer step the next free number"
+            for number, places in sorted(names.items()) if len(ids := sorted(places)) > 1]
+
+
+def migration_ids_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        tree = {
+            "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
+            "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n',
+            "crates/zn-b/Cargo.toml": '[package]\nname = "zn-b"\n',
+            "crates/zn-a/src/lib.rs": 'const STEPS: [&str; 2] = ["jobs-0001-queue", "jobs-0002-lease"];\n'
+                                      'pub const LATER: &str = "jobs-0001-queue";\n#[cfg(test)]\nmod probe;\n'
+                                      '#[cfg(test)]\nmod tests {\n    const X: &str = "jobs-0002-other";\n}\n',
+            "crates/zn-a/src/probe.rs": 'const Y: &str = "jobs-0001-fake";\n',
+            "crates/zn-a/tests/t.rs": 'const Z: &str = "jobs-0002-fake";\n',
+            "crates/zn-b/src/lib.rs": '// "jobs-0002-in-a-comment"\nconst A: &str = "sql-0001-across"; const B: &str '
+                                      '= "server-0006";\nconst C: &str = "a jobs-0002-word in prose";\n',
+        }
+
+        def found(changes: dict[str, str]) -> list[str]:
+            for path, text in {**tree, **changes}.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            git("add", "-A", cwd=root)
+            INDEX_TEXT.pop(root, None)
+            return check_migration_ids(git("ls-files", cwd=root).splitlines(), root)
+
+        assert found({}) == [], found({})
+        clash = found({"crates/zn-b/src/lib.rs": 'pub const LEASE: &str = "jobs-0002-lease-kinds";\n'})
+        assert clash == ["crates/zn-b/src/lib.rs:1: migration number jobs-0002 is taken twice (jobs-0002-lease at "
+                         "crates/zn-a/src/lib.rs:1, jobs-0002-lease-kinds at crates/zn-b/src/lib.rs:1): give the newer "
+                         "step the next free number"], clash
+        assert len(found({"crates/zn-b/src/lib.rs": 'const A: &str = r#"sql-0001-a"#;\nconst B: &str = "sql-0001-b";\n'})) == 1
+        # Test code, comments and other strings are not read.
+        assert found({"crates/zn-b/src/x.rs": '#[cfg(test)]\nmod t {\n    const A: &str = "jobs-0001-again";\n}\n'}) == []
+
+
+# Debug output left in a test (RO6, #348): a loop printing to stderr reached a pushed commit. Clippy's `print_stdout`
+# covers stdout and `dbg!` in every target, and guard rule 5 a tagged comment; this refuses `eprint!`/`eprintln!` in
+# Rust test code (tests/, an inline `#[cfg(test)] mod`, a file of one) and a console or stream write in a `*.test.ts`.
+# String, template and comment text is blanked first, so module code a test builds as a fixture is not read. Examples
+# and benches (measurement tools that print on purpose) and zn-testkit (its diagnostics) are not test code here. A file
+# that prints on purpose goes in TEST_OUTPUT_ALLOWED with its reason; an entry whose file prints nothing is stale.
+TEST_OUTPUT_RS = re.compile(r"(?<![\w$])eprint(?:ln)?\s*!")
+TEST_OUTPUT_TS = re.compile(r"(?<![\w$.])(?:globalThis\s*\.\s*)?(?:console\s*\.\s*(?:log|error|warn|info|debug|trace)"
+                            r"|process\s*\.\s*(?:stdout|stderr)\s*\.\s*write)\s*\(")
+TEST_OUTPUT_ALLOWED = {
+    "crates/zn-engine/tests/modules.rs": "prints the warnings `zn check` finds in the shipped modules, which pass the "
+                                         "test, so a run shows them",
+}
+TEST_OUTPUT = "a test prints (left-over debug output?): assert instead, or list the file in TEST_OUTPUT_ALLOWED with its reason"
+
+
+def check_test_output(files: list[str], cwd: Path, allowed: dict[str, str] | None = None) -> list[str]:
+    if allowed is None:
+        allowed, listed = TEST_OUTPUT_ALLOWED, "tools/check_repo.py" in files
+    else:
+        listed = True
+    hits: dict[str, list[int]] = {}
+    for f, (text, test_lines) in rust_non_test(files, cwd, "src").items():
+        code = blank_rust(text)
+        hits[f] = [n for m in TEST_OUTPUT_RS.finditer(code) if (n := code_line(code, m.start())) in test_lines]
+    crates, _ = rust_crates(files, cwd)
+    test_files = [f for f in files if f.endswith(".rs") and not f.startswith(f"crates/{TESTKIT}/")
+                  and (any(f.startswith(f"{d}/tests/") for d in crates)
+                       or (any(f.startswith(f"{d}/src/") for d in crates) and f not in hits))]
+    for f, text in read_many(test_files, cwd).items():
+        code = blank_rust(text or "")
+        hits[f] = [code_line(code, m.start()) for m in TEST_OUTPUT_RS.finditer(code)]
+    for f, text in read_many([f for f in files if f.endswith(TEST_FILE_SUFFIX)], cwd).items():
+        code = blank_ts(text or "")
+        hits[f] = sorted({code_line(code, m.start()) for m in TEST_OUTPUT_TS.finditer(code)})
+    errors = []
+    for f, lines in sorted(hits.items()):
+        if f in allowed:
+            if not allowed[f].strip():
+                errors.append(f"TEST_OUTPUT_ALLOWED: {f} has no reason")
+            continue
+        errors += [f"{f}:{n}: {TEST_OUTPUT}" for n in lines]
+    for f in sorted(allowed) if listed else []:
+        if not hits.get(f):
+            errors.append(f"TEST_OUTPUT_ALLOWED: {f} is stale (gone, or prints nothing in test code); drop the entry")
+    return errors
+
+
+def test_output_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        git("init", "-q", cwd=root)
+        tree = {
+            "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n',
+            "crates/zn-a/Cargo.toml": '[package]\nname = "zn-a"\n',
+            f"crates/{TESTKIT}/Cargo.toml": f'[package]\nname = "{TESTKIT}"\n',
+            "crates/zn-a/src/lib.rs": 'fn main_path() { eprintln!("a real diagnostic"); }\n#[cfg(test)]\nmod t;\n'
+                                      '#[cfg(test)]\nmod tests {\n    fn ok() { let s = "eprintln!(x)"; }\n}\n',
+            "crates/zn-a/src/t.rs": "fn quiet() {}\n",
+            "crates/zn-a/tests/a.rs": '// eprintln!("in a comment")\nfn t() { assert!(true); }\n',
+            "crates/zn-a/benches/b.rs": 'fn main() { eprintln!("a measurement"); }\n',
+            "crates/zn-a/examples/e.rs": 'fn main() { eprintln!("a tool"); }\n',
+            f"crates/{TESTKIT}/src/lib.rs": 'fn drop_db() { eprintln!("could not drop"); }\n',
+            "packages/sdk/test/a.test.ts": 'const m = `console.log("fixture ${process.stderr.write("x")}")`;\n'
+                                           '// console.log("comment")\nconst s = "process.stdout.write(1)";\n'
+                                           "logger.console.log(1); my_console.log(2);\n",
+            "packages/sdk/src/a.ts": 'console.error("not a test");\n',
+        }
+
+        def found(changes: dict[str, str], allowed: dict[str, str] | None = None) -> list[str]:
+            for path, text in {**tree, **changes}.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(text)
+            git("add", "-A", cwd=root)
+            INDEX_TEXT.pop(root, None)
+            return check_test_output(git("ls-files", cwd=root).splitlines(), root, {} if allowed is None else allowed)
+
+        assert found({}) == [], found({})
+        cases = {
+            "crates/zn-a/tests/a.rs": ("fn t() {\n    eprintln!(\"{x:?}\");\n}\n", [2]),
+            "crates/zn-a/src/t.rs": ("fn t() { eprint! (\"x\"); }\n", [1]),
+            "crates/zn-a/src/lib.rs": ("fn p() {}\n#[cfg(test)]\nmod tests {\n    fn t() { eprintln!(\"x\"); }\n}\n", [4]),
+            "packages/sdk/test/a.test.ts": ("console.log(x);\nconsole . error(y); globalThis.console.warn(z);\n"
+                                            "process.stderr.write(`${a}`);\nprocess.stdout.write('');\n", [1, 2, 3, 4]),
+        }
+        for path, (text, lines) in cases.items():
+            assert found({path: text}) == [f"{path}:{n}: {TEST_OUTPUT}" for n in lines], (path, found({path: text}))
+        # An allowed file passes with its reason, needs one, and is stale once it prints nothing.
+        loud = {"crates/zn-a/tests/a.rs": 'fn t() { eprintln!("warning"); }\n'}
+        assert found(loud, {"crates/zn-a/tests/a.rs": "prints its warnings"}) == []
+        assert found(loud, {"crates/zn-a/tests/a.rs": " "}) == ["TEST_OUTPUT_ALLOWED: crates/zn-a/tests/a.rs has no reason"]
+        assert found({}, {"crates/zn-a/tests/a.rs": "r", "crates/zn-a/tests/gone.rs": "r"}) == [
+            "TEST_OUTPUT_ALLOWED: crates/zn-a/tests/a.rs is stale (gone, or prints nothing in test code); drop the entry",
+            "TEST_OUTPUT_ALLOWED: crates/zn-a/tests/gone.rs is stale (gone, or prints nothing in test code); drop the entry"]
+        # The default list names this repository's files: another tree (these fixtures) has none of them stale.
+        INDEX_TEXT.pop(root, None)
+        assert check_test_output(git("ls-files", cwd=root).splitlines(), root) == []
 
 if __name__ == "__main__":
     sys.exit(main())
