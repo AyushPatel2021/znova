@@ -1643,7 +1643,7 @@ a finished item moves to `docs/status-history.md`.
       and entry with the expected finding (its format in its description).
     - PR 2, Rust half: ids, policy, the merge (stand-ins, the gone map, slots, the perspective), the components
       registry, the app mode of `zn_template::url`, the tree and patch checks,
-      `locate.rs`, the `views_merge` bench; merged before PR 3. In review as PR #788:
+      `locate.rs`, the `views_merge` bench; merged before PR 3, in #788:
       `views/ids.rs`, `views/policy.rs`, `views/merge.rs`, `view_components.rs`, `check/view_tree.rs` and
       `check/view_patches.rs` after `check::views`, patches stored by `registry::views`; tests
       `tests/view_vectors.rs` (every `both` and `check` case of `views.json`), `tests/view_tree.rs` (each file's
