@@ -10504,7 +10504,7 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   - *Not built here:* the comparison of a job's edges with `pg_constraint` (its start and the worker's adoption)
     needs a new condition of the query model and comes with them in part 3b.
   - *A contract waits for every tenant of its release* (2026-12-27, review 2026-12-27c, #849; every tenant of the
-    database and the release's key, both by the lead's decision of 2026-12-28). The job checks above see only live jobs: a tenant a run left
+    database and the release's key, both lead under autopilot, 2026-12-28). The job checks above see only live jobs: a tenant a run left
     unmoved (`ZN-M096`: a job checking or deleting its records, or a reference its logic sets meeting a record
     being deleted) whose job has ended since showed nothing, so the next deploy's new target contracted the
     pending release past a tenant that never ran its data steps, and so did `--contract` on the installed target.
@@ -10578,9 +10578,10 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) and
   `sql-0018-money` (MO2, #430) are held too, since both designs picked 0017, and `sql-0019-role-rights` for the
-  framework right grants (#822). A pull request that needs a zn-sql id before those land takes the next free one
-  after the highest reserved here, and a reservation is removed in the change that builds it. Grep `sql-00` in
-  `crates/` and this file before choosing one. The same goes for zn-install ids (`install-00`):
+  framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and `sql-0021-id-range` and
+  `sql-0022-id-range-validate` are held for #754 (identity column checks). A pull request that needs a zn-sql id
+  before those land takes the next free one after the highest reserved here, and a reservation is removed in the
+  change that builds it. Grep `sql-00` in `crates/` and this file before choosing one. The same goes for zn-install ids (`install-00`):
   `install-0009-release-sync` is taken by #849 (section 5 "A contract waits for every tenant of its release"), so
   the next free one is `install-0010`.
 
