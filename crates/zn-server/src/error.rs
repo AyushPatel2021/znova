@@ -714,4 +714,38 @@ mod tests {
             Some(&b"1"[..])
         );
     }
+
+    #[test]
+    fn a_value_a_read_refuses_is_400_without_the_value_and_other_errors_keep_theirs() {
+        let query = |s: &str, message: &str| DbError::Query {
+            sqlstate: Some(s.to_owned()),
+            constraint: None,
+            message: message.into(),
+        };
+        for state in ["22003", "22021", "22008", "22012", "22P02"] {
+            let e = ApiError::read(&query(state, "value zq-canary-844 out of range"));
+            assert_eq!(
+                (e.status, e.code),
+                (StatusCode::BAD_REQUEST, "ZN-F204"),
+                "{state}"
+            );
+            assert_eq!(e.pointer, None);
+            let shown = format!("{} {:?} {}", e.message, e, e.body());
+            assert!(!shown.contains("zq-canary-844"), "{shown}");
+        }
+        // Outside class 22, the answer `ApiError::db` gives.
+        let slow = ApiError::read(&query("57014", "canceling statement"));
+        assert_eq!(
+            (slow.status, slow.code),
+            (StatusCode::SERVICE_UNAVAILABLE, code::SLOW)
+        );
+        let other = ApiError::read(&query("23505", "duplicate"));
+        assert_eq!(
+            (other.status, other.code),
+            (
+                ApiError::db(&query("23505", "duplicate")).status,
+                ApiError::db(&query("23505", "duplicate")).code
+            )
+        );
+    }
 }

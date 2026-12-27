@@ -866,3 +866,264 @@ fn a_day_filter_on_a_datetime_is_the_day_in_the_callers_zone() -> Result {
         Ok(())
     })?
 }
+
+// ── values Postgres would refuse never reach it, and a read it refuses is a 400 | #844 ──
+
+/// Every read route that takes a caller filter, with `filter`: search, the capped and the exact
+/// count, group, and group with its records.
+async fn every_read_route(
+    s: &Server,
+    filter: &Json,
+) -> Result<Vec<(&'static str, (StatusCode, Json))>> {
+    let mut out = Vec::new();
+    for (name, route, body) in [
+        (
+            "search",
+            "search",
+            json!({"filter": filter, "fields": ["title"]}),
+        ),
+        ("count", "count", json!({"filter": filter})),
+        (
+            "exact count",
+            "count",
+            json!({"filter": filter, "exact": true}),
+        ),
+        (
+            "group",
+            "group",
+            json!({"filter": filter, "group_by": ["state"], "measures": [{"agg": "count"}]}),
+        ),
+        (
+            "grouped",
+            "group",
+            json!({"filter": filter, "group_by": ["state"],
+                   "records": {"fields": ["title"], "limit": 2}}),
+        ),
+    ] {
+        out.push((name, s.post(ACME, USER, "demo:item", route, &body).await?));
+    }
+    Ok(out)
+}
+
+/// `n` digits after the point, every one counted. (The integer digits' bound, 131,072, is past
+/// the test server's 64 KiB body; the engine's unit tests hold its edges.)
+fn fraction_digits(n: usize) -> String {
+    format!("0.{}", "1".repeat(n))
+}
+
+#[test]
+fn a_refused_filter_value_is_400_on_every_filter_route() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        s.create(
+            ACME,
+            USER,
+            "demo:item",
+            &json!({"title": "a", "ratio": "1.50"}),
+        )
+        .await?;
+        let nul = "zq\u{0}canary";
+        let cases = [
+            (json!(["title", "=", nul]), "/filter/2"),
+            (json!(["title", "in", ["a", nul]]), "/filter/2/1"),
+            (json!(["title", "contains", nul]), "/filter/2"),
+            (json!(["state", "=", nul]), "/filter/2"),
+            (json!(["ratio", "=", fraction_digits(16_384)]), "/filter/2"),
+            (
+                json!(["seen_at", "<", "2026-01-31T09:30:00+16:00"]),
+                "/filter/2",
+            ),
+            (
+                json!(["seen_at", "in", ["2026-01-31", "2026-01-31T09:30:00-16:00"]]),
+                "/filter/2/1",
+            ),
+        ];
+        for (filter, pointer) in &cases {
+            for (route, answer) in every_read_route(&s, filter).await? {
+                assert_eq!(
+                    err(&answer),
+                    (StatusCode::BAD_REQUEST, "ZN-F204", Some(*pointer)),
+                    "{route} {}: {}",
+                    filter[1],
+                    answer.1
+                );
+                assert!(!answer.1.to_string().contains("canary"), "{}", answer.1);
+            }
+        }
+        Ok(())
+    })?
+}
+
+#[test]
+fn the_numeric_limits_themselves_filter() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        s.create(
+            ACME,
+            USER,
+            "demo:item",
+            &json!({"title": "a", "ratio": "1.50"}),
+        )
+        .await?;
+        for filter in [
+            json!(["ratio", "<", fraction_digits(16_383)]),
+            json!(["seen_at", "<", "2026-01-31T09:30:00+15:59"]),
+        ] {
+            for (route, (status, body)) in every_read_route(&s, &filter).await? {
+                assert_eq!(status, StatusCode::OK, "{route}: {body}");
+            }
+        }
+        Ok(())
+    })?
+}
+
+/// base64url without padding, as the server writes cursors.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..=chunk.len() {
+            out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+        }
+    }
+    out
+}
+
+/// The bytes of base64url `text` without padding.
+fn unbase64url(text: &str) -> Option<Vec<u8>> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let (mut bits, mut held, mut out) = (0u32, 0, Vec::new());
+    for c in text.bytes() {
+        let six = u32::try_from(ALPHABET.iter().position(|&a| a == c)?).ok()?;
+        bits = (bits << 6) | six;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push(u8::try_from((bits >> held) & 0xff).ok()?);
+            bits &= (1 << held) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// `cursor` with its first key replaced by `key`.
+fn with_first_key(cursor: &str, key: &str) -> Result<String> {
+    let mut body: Json = serde_json::from_slice(&unbase64url(cursor).ok_or("not a cursor")?)?;
+    body["k"][0] = json!(key);
+    Ok(base64url(body.to_string().as_bytes()))
+}
+
+#[test]
+fn a_hand_made_cursor_value_is_refused() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        for (title, ratio, seen) in [
+            ("a", "1.50", "2026-01-01T00:00:00Z"),
+            ("b", "2.50", "2026-01-02T00:00:00Z"),
+        ] {
+            s.create(
+                ACME,
+                USER,
+                "demo:item",
+                &json!({"title": title, "ratio": ratio, "seen_at": seen}),
+            )
+            .await?;
+        }
+        let over = fraction_digits(16_384);
+        for (field, key) in [
+            ("ratio", over.as_str()),
+            ("seen_at", "2026-01-31T09:30:00+16:00"),
+        ] {
+            // Search: a real `next`, its key swapped.
+            let page = json!({"fields": ["title"], "order": [{"field": field}], "limit": 1});
+            let (status, first) = s.post(ACME, USER, "demo:item", "search", &page).await?;
+            assert_eq!(status, StatusCode::OK, "{first}");
+            let next = first["next"].as_str().ok_or("no next")?;
+            let mut asked = page.clone();
+            asked["after"] = json!(with_first_key(next, key)?);
+            let answer = s.post(ACME, USER, "demo:item", "search", &asked).await?;
+            assert_eq!(
+                err(&answer),
+                (StatusCode::BAD_REQUEST, "ZN-H457", Some("/after")),
+                "search {field}: {}",
+                answer.1
+            );
+            // Group: the same, over groups keyed by the field.
+            let groups = json!({"group_by": [field], "measures": [{"agg": "count"}], "limit": 1});
+            let (status, first) = s.post(ACME, USER, "demo:item", "group", &groups).await?;
+            assert_eq!(status, StatusCode::OK, "{first}");
+            let next = first["next"].as_str().ok_or("no group next")?;
+            let mut asked = groups.clone();
+            asked["after"] = json!(with_first_key(next, key)?);
+            let answer = s.post(ACME, USER, "demo:item", "group", &asked).await?;
+            assert_eq!(
+                err(&answer),
+                (StatusCode::BAD_REQUEST, "ZN-H457", Some("/after")),
+                "group {field}: {}",
+                answer.1
+            );
+        }
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_read_the_database_refuses_is_400_on_every_read_route() -> Result {
+    zn_sql::block_on(async {
+        // Each server has a database of its own, so the policy below reaches no other test.
+        let s = Server::new().await?;
+        let id = s
+            .create(ACME, USER, "demo:item", &json!({"title": "a"}))
+            .await?;
+        s.create(ACME, USER, "demo:note", &json!({"item": id, "body": "n"}))
+            .await
+            .ok();
+        // Every row read now divides by zero (22012).
+        s.owner(
+            "CREATE POLICY zn_boom ON demo_item AS RESTRICTIVE FOR SELECT \
+             USING (1 / (id - id) = 1)",
+        )
+        .await?;
+        let mut answers = every_read_route(&s, &json!(["title", "=", "a"])).await?;
+        let path = format!("/api/v1/models/demo:item/records/{id}");
+        answers.push(("get", s.get(ACME, USER, "demo:item", id).await?));
+        answers.push((
+            "read",
+            s.post(
+                ACME,
+                USER,
+                "demo:item",
+                "read",
+                &json!({"ids": [id], "fields": ["title"]}),
+            )
+            .await?,
+        ));
+        let related = format!("{path}/related/notes");
+        answers.push((
+            "related",
+            s.call(
+                axum::http::Method::POST,
+                ACME,
+                &related,
+                Some(USER),
+                Some(&json!({})),
+            )
+            .await?,
+        ));
+        for (route, answer) in &answers {
+            assert_eq!(
+                err(answer),
+                (StatusCode::BAD_REQUEST, "ZN-F204", None),
+                "{route}: {}",
+                answer.1
+            );
+        }
+        Ok(())
+    })?
+}
