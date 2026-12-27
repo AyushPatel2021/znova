@@ -6392,6 +6392,7 @@ measured unless marked as a guess.
     `"overflow"` (what zn-logic refuses as `ZN-H409`). The fixed seed and our own generator (splitmix64)
     make the output the same bytes on every Python version; `tools/check_repo.py` fails when the
     committed file is not what the generator writes, and the JavaScript evaluator passes every case.
+    Three money groups follow (`currency`, `fit` and `recut`, decisions 7.20 part 5 and its MO1v entry).
     Reason: three evaluators drift unless one file outside all three decides every digit.
   - Formula scale checks, compile and the Rust evaluator (2026-12-11, C1b part 2). `zn check` works out a formula's result scale without data
     (`Formula::scale`, `ResultScale::Known(k) | Unknown`: a `decimal(p,s)` field gives `s`, `int` 0,
@@ -21840,6 +21841,32 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   `language.code` a stored string that is not secret). It lands after MO0's reader, the order 4.2 part 11.3 asks
   for. No field, constraint or table changes, so the schema lock and the data half stay as they were (`SYNC_VERSION`
   unchanged); the bundle changes only by the two declarations. Nothing reads the language before MO5.
+- MO1v, the vectors (#429): `spec/vectors/formula.json` gains three top-level groups after `formulas`, written by
+  the generator's section "currency, fit, recut" from its own `Rng(SEED_MONEY)`, so every earlier case keeps its
+  bytes (the file changes only in its description line and the appended groups). `currency` (480 cases): each case
+  holds a `money` object (`decimals: "currency.decimals"`, `currency: "currency"`, `terms: {"lines": "currency"}`,
+  the paths a consumer's context reads), the `inputs` with the currency ref, its decimals and each child's
+  currency, and `expect` as text, `null`, `"mixed"`, `"decimals"` (outside 0 to 18) or `"no_currency"` (decimals
+  null). A grid of 378 (the six modes at decimals 0, 1, 2, 3, 4, 6 and 18, nine cases each), fixed formulas (the
+  owner's decimals inside a sum term, the two rules below, sums into a `decimal(14,2)` target) and random formulas
+  that fill the rest, each with a static result scale of `Currency` or 0 into money (E471) and no static mix (E472).
+  Two rules the vectors settle:
+  - The decimals are read once per record, before any operand, when the formula holds a cut to the currency, and
+    every one of the six modes refuses a null `d` (`"no_currency"`) or a `d` outside 0 to 18 (`"decimals"`), also
+    when an operand is null and the formula's value would be null. The reason is SQL: `d` is computed once per
+    record in an `OFFSET 0` fence, so MO2 passes that one `d` through one checking function for every mode, which
+    raises whatever the operands hold. This departs from the SQL text above, where `half_up` is `round(x, d)` and
+    `down` `trunc(x, d)` with `d` unchecked: those two would answer a null `d` with null and a `d` past 18 without a
+    word, while the other four modes raise through `zn_pow10`. One check for all six keeps every evaluator and
+    every mode on the same answer.
+  - In a mix check every child counts, also one whose term is null, and a null currency, on the owner or on a
+    child, never mixes: a null currency is no currency yet, never a second one.
+  No case holds two refusal causes, since SQL's order between them is undefined. `fit` (84): value, decimals,
+  stored text or `"refused"`. `recut` (245): value, new decimals, `mode` (always written, `null` for none) and the
+  stored text, unchanged when its scale is at most the new decimals. The generator derives every case a second
+  time from exact fractions (the op oracle; for a currency case its refusal from the case alone, then its value
+  node by node) and asserts the two agree. The SDK's vector test checks the three groups' shape and floors; the
+  evaluators consume them in MO1a and MO1b.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -21851,6 +21878,9 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 - MO1, the vectors and the evaluators: the generator's currency, `fit` and `recut` groups; `ResultScale::Currency`;
   the Rust and JavaScript evaluators with the decimals input. Acceptance: both pass every case, `check_repo`'s vector
   check passes.
+  It lands in three pull requests: MO1v the vectors alone (the generator and the regenerated file), then MO1a the
+  Rust half (zn-logic's evaluator, zn-engine's checks) and MO1b the JavaScript half (the bundle's evaluator, the
+  glue), each consuming the merged vectors.
 - MO2, SQL and writes: `zn_money_fit`, `zn_money_mixed`, `zn_pow10` (a framework migration), the currency cut's
   rendering, the write check and the re-fit on a currency change, the `Recompute` and `Adjust` currency checks, the
   once-per-tenant check of stored values (in `SOURCES`, with `SYNC_VERSION` raised); `ZN-S360`-`ZN-S363`,
