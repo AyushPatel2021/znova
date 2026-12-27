@@ -5644,6 +5644,18 @@ measured unless marked as a guess.
   related row the role cannot read compares as empty, as for any caller).
   Sorts put nulls last and always end in `id`. Caller filters are capped (200 nodes, 1000 values per
   list, 5000 in total) so a statement stays far below Postgres' 65535 parameters.
+  Values Postgres would refuse are refused first (2026-12-27, #844; rules 18 and 19): a filter string,
+  list item or relative date holding a NUL character (`22021` in Postgres) is `ZN-F204` at its pointer,
+  checked in the compiler's one leaf before any arm that would echo the value (an enum key's); a decimal
+  past `numeric`'s text limits (131,072 integer digits, leading zeros not counted; 16,383 fraction digits,
+  every zero counted; measured on Postgres 18) is refused by `zn_sql::ddl::Decimal::new`, the one bound a
+  filter, a cursor key and a write share; an instant's offset may be at most 15:59 either way
+  (`zn_engine::compile::is_timestamp`, which the record API's write and cursor checks and the audit
+  filter call too). Backstop on reads only (`ApiError::read`): a class 22 SQLSTATE that still reaches a
+  search, count, group, grouped, read, related or audit read is `400 ZN-F204` with generic text, no
+  pointer, logged at warn with its SQLSTATE and never the value. Not in `db_answer`: there it would also
+  turn a fault of a write path into a client 400; writes keep their own mapping (`422`). A hand-made
+  cursor key past these bounds stays `400 ZN-H457`.
 - **Visibility:** a module references models, roles and fields of its own and of the modules it lists
   directly in `depends`; transitive dependencies are not enough, and a module never sees fields a
   dependent module added to its models (also inside its record rules and constraints). A bridge with a

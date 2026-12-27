@@ -1169,3 +1169,71 @@ fn aggregate_reads_are_counted_by_route_and_outcome_never_by_tenant() -> Result 
         Ok(())
     })?
 }
+
+/// A filter value Postgres would refuse, and a read Postgres refuses (#844): each is a 400 whose
+/// body and log lines hold none of the values, and no request line is at error level.
+#[test]
+fn a_refused_value_reaches_neither_answer_nor_log() -> Result {
+    logs();
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        let text = ["zq", "obs844", "4d2e"].join("-");
+        let digits = "8448".repeat(4_096);
+        let instant = "2026-01-31T09:31:07+16:00";
+        let search = |filter: Json| {
+            request(
+                Method::POST,
+                "/api/v1/models/demo:item/search",
+                Some(USER),
+                Some(&json!({"filter": filter, "fields": ["title"]})),
+            )
+        };
+        let mut sends = vec![
+            search(json!(["title", "=", format!("{text}\u{0}")]))?,
+            search(json!(["ratio", "=", format!("0.{digits}")]))?,
+            search(json!(["seen_at", "<", instant]))?,
+        ];
+        // The backstop: every row read divides by zero.
+        let made = send(
+            &s.app,
+            request(
+                Method::POST,
+                "/api/v1/models/demo:item/records",
+                Some(USER),
+                Some(&json!({"values": {"title": "a"}})),
+            )?,
+        )
+        .await?;
+        assert_eq!(made.0, StatusCode::CREATED, "{}", made.2);
+        s.owner(
+            "CREATE POLICY zn_boom ON demo_item AS RESTRICTIVE FOR SELECT \
+             USING (1 / (id - id) = 1)",
+        )
+        .await?;
+        sends.push(search(json!(["title", "=", "a"]))?);
+        let mut ids = Vec::new();
+        for req in sends {
+            let (status, headers, body) = send(&s.app, req).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains("ZN-F204"), "{body}");
+            for canary in [text.as_str(), "84488448", "09:31:07+16"] {
+                assert!(!body.contains(canary), "{canary} in {body}");
+            }
+            ids.push(request_id(&headers));
+        }
+        let written = log_text();
+        for canary in [text.as_str(), "84488448", "09:31:07+16"] {
+            assert!(!written.contains(canary), "{canary} reached the log");
+        }
+        for id in ids {
+            let line = line_of(&id).ok_or("no request line")?;
+            assert_eq!(
+                (line["status"].clone(), line["code"].clone()),
+                (400.into(), "ZN-F204".into()),
+                "{line}"
+            );
+            assert_ne!(line["level"], "ERROR", "{line}");
+        }
+        Ok(())
+    })?
+}
