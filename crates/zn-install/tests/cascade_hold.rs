@@ -501,9 +501,17 @@ async fn a_contract_asked_for_is_refused_while_a_tenant_would_be_passed_over() -
     assert!(refused(&result, &[1], &[], false), "{result:?}");
     f.set_state(T1, job, "done").await?;
     f.set_state(T2, walking, "done").await?;
-    let outcome = f.upgrade(&contract).await?;
+    // Tenant 1 has not run the notes release's data steps: no contract past it (#849) until a run
+    // without --contract moves it.
+    let result = f.upgrade(&contract).await;
+    assert!(
+        matches!(&result, Err(InstallError::ContractBehind { tenants, new_target: false, .. }) if tenants == &[1]),
+        "{result:?}"
+    );
+    let outcome = f.upgrade(&waiting(0)?).await?;
     let moved: Vec<TenantId> = outcome.tenants.iter().map(|r| r.tenant).collect();
     assert_eq!(moved, [T1], "tenant 2 moved in the run before: {outcome:?}");
+    let outcome = f.upgrade(&contract).await?;
     assert!(outcome.contracted.is_some(), "{outcome:?}");
     Ok(())
 }
@@ -536,13 +544,20 @@ async fn a_move_into_checking_in_flight_makes_the_contract_wait_then_refuse() ->
         .await?;
     assert!(f.probe.try_contract_lock().await?, "free after the refusal");
     assert!(f.probe.unlock_contract().await?);
-    // Its expand steps ran and it stays expanded, as a contract not asked for: the next run asked
-    // to contract moves the tenants and contracts it.
+    // Its expand steps ran and it stays expanded, as a contract not asked for. The refused run
+    // moved no tenant, so the next run asked to contract is refused for both (#849); a run
+    // without --contract moves them, and the one after contracts it.
     let (state, _) = f.executor.installed().await?;
     assert!(state.target.iter().any(|m| m.module.version == "1.1.0"));
+    let result = f.upgrade(&contract(0)?).await;
+    assert!(
+        matches!(&result, Err(InstallError::ContractBehind { release: r, tenants, new_target: false }) if *r == release && tenants == &[1, 2]),
+        "{result:?}"
+    );
+    let moved = f.upgrade(&waiting(0)?).await?;
+    assert_eq!(moved.tenants.len(), 2, "{moved:?}");
     let outcome = f.upgrade(&contract(0)?).await?;
     assert_eq!(outcome.contracted, Some(release), "{outcome:?}");
-    assert_eq!(outcome.tenants.len(), 2, "{outcome:?}");
     assert!(
         f.probe.try_contract_lock().await?,
         "free after the contract"

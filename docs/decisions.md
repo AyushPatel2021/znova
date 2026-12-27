@@ -10495,7 +10495,10 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     target, naming only it (a tenant under a released hold, its row forgotten, is not named), nothing changed and
     the lock free, and once the installed release ran again the new target contracts and installs; a tenant moved
     on a later visit of the run lets the next target contract; `tests/skip.rs` pages 10,001 tenants in 2
-    statements and none for no tenant.
+    statements and none for no tenant. What changed for operators: `zn migrate --contract` run again after a run
+    that moved no tenant (its own contract refused under the lock, before its walk) or left one unmoved used to
+    contract the release before those tenants moved; it is now refused until a run without `--contract` moves
+    them (the two tests of that path say so).
 - **Reserved zn-sql migration ids** (2026-12-27, lead under autopilot, #753): the cascade part 3b plan holds
   `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) and

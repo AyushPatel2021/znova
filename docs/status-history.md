@@ -689,3 +689,14 @@ measured-review database, generic plans about twice as fast, partition pruning a
 cannot read with certainty stays `text`, as before. Prepared reads and the prepared lease are prepared with the
 types, so a hit scans nothing; the scan unprepared statements pay has its bench (`zn-sql/declare`). Decisions 3
 "Values travel as text parameters with declared types" (#824).
+
+## A contract never runs past a tenant behind its release (2026-12-28)
+
+The pending release's contract, asked for with `--contract` or run first by a new target, now refuses with
+`ZN-M091` (`InstallError::ContractBehind`, the release and the tenants named, nothing changed) while a tenant of the
+run under no hold has not finished that release's data steps: its `zn_tenant_sync` row missing or written before the
+release's row. Before, a tenant a run left unmoved (`ZN-M096`) whose delete job had ended since was not seen, so the
+next deploy contracted past it. One statement per 10,000 tenants of the run (`Migrator::behind_among`); the holds
+still decide for held tenants. The way out is the installed release run again, which moves them. With it: the walk
+names its `ZN-M096` tenants in the run's order again, a planner test also checks a fresh install's keys are made in
+the foreign key stage, and two doc wordings. Decisions 5 "A contract waits for every tenant of its release" (#849).
