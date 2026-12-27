@@ -700,14 +700,15 @@ SEED_MONEY = 0x5EED_C0A1_2026_1227
 MONEY_DESCRIPTION = (
     " currency: formula cases with the same keys and money {decimals, currency, terms}: the path of the target "
     "currency's decimals, the target's currency reference and each relation's currency reference (a reference's "
-    "value is its id as integer text, in row); a scale \"currency\" cuts to the owner's decimals, also inside a sum, "
-    "read once per record before any operand when the formula holds such a cut: null is \"no_currency\", outside 0 "
-    "to 18 \"decimals\"; a sum whose term reads a child's money is \"mixed\" when a child's currency is not the "
-    "owner's (into money) or the children hold two currencies (into a decimal), every child counting and a null "
-    "currency never mixing; no case holds two refusals. fit: {value, decimals, expect}: the value stored with exactly "
-    "decimals digits, or \"refused\" for a non-zero digit past them. recut: {value, decimals, mode (null: none), "
-    "expect}: a value of at most decimals digits is unchanged; otherwise it is cut by mode, or without one fitted as "
-    "fit does.")
+    "value is its id as integer text, in row); inputs always list currency and currency.decimals, and "
+    "lines.currency when the formula reads lines, whether or not the formula reads them itself; a scale \"currency\" "
+    "cuts to the owner's decimals, also inside a sum, read once per record before any operand when the formula "
+    "holds such a cut: null is \"no_currency\", outside 0 to 18 \"decimals\"; a sum whose term reads a child's money "
+    "is \"mixed\" when a child's currency is not the owner's (into money) or the children hold two currencies (into "
+    "a decimal), every child counting and a null currency never mixing; no case holds two refusals. fit: {value, "
+    "decimals, expect}: the value stored with exactly decimals digits, or \"refused\" for a non-zero digit past "
+    "them. recut: {value, decimals, mode (null: none), expect}: a value of at most decimals digits is unchanged; "
+    "otherwise it is cut by mode, or without one fitted as fit does.")
 # The decimals the money groups run at: the ISO 4217 minor units in use, 6, and 18, the most a currency declares.
 MONEY_DECIMALS = [0, 1, 2, 3, 4, 6, 18]
 MAX_CURRENCY_DECIMALS = 18
@@ -1023,6 +1024,7 @@ def currency_fixed(rng: Rng) -> list[dict]:
         (total_cut, money, [OWNER, None, OWNER], None, 0, None, None),
         (total_two, two, [OWNER, OWNER], None, 0, None, None),
         (total_two, two, [OWNER, OTHER, OWNER], None, 0, None, None),
+        (total_two, two, [OTHER, None, OTHER], None, 0, None, None),
         (term_cut, money, [OWNER, None, OWNER], None, 0, None, None),
         (factor, money, None, None, 0, None, None),
         (price_rate, money, None, None, 0, None, "price"),
@@ -1133,7 +1135,7 @@ def fit_cases(rng: Rng) -> list[dict]:
             text(dec(number(rng, 3, d, negative=True)).quantize(Decimal(1).scaleb(-(d + 1)))),
             text(add(dec(number(rng, 3, d)), Decimal(1 + rng.below(9)).scaleb(-(d + 1)))),
             text(sub(dec(number(rng, 3, d, negative=True)), Decimal(1 + rng.below(9)).scaleb(-(d + 3)))),
-            "0", "0." + "0" * (d + 1), "0." + "0" * max(d, 1),
+            "0", "0." + "0" * (d + 1), "0." + "0" * d if d > 0 else "0.00",
             rng.digits(38 - d) + ("." + "".join(str(rng.below(10)) for _ in range(d)) if d > 0 else ""),
         ]
         for v in values:
@@ -1220,6 +1222,8 @@ def money_groups() -> tuple[list[dict], list[dict], list[dict]]:
         assert grid_oracle(case) == case["expect"], (case, grid_oracle(case))
     currency = grid + currency_fixed(rng)
     currency += currency_random(rng, 480 - len(currency))
+    for case in currency:
+        assert frac_money(case) == case["expect"], (case, frac_money(case))
     fits = fit_cases(rng)
     for case in fits:
         assert frac_fit(case["value"], case["decimals"]) == case["expect"], case
@@ -1228,6 +1232,52 @@ def money_groups() -> tuple[list[dict], list[dict], list[dict]]:
         assert frac_recut(case["value"], case["decimals"], case["mode"]) == case["expect"], case
     assert len(currency) >= 450 and len(fits) >= 80 and len(recuts) >= 240, (len(currency), len(fits), len(recuts))
     return currency, fits, recuts
+
+
+def frac_money(case: dict) -> str | None:
+    """A currency case again from the case alone: its refusal from the decimals and the children's currencies, and
+    otherwise its value through the op oracle (exact fractions, never `decimal`), the owner's decimals in every cut
+    to the currency."""
+    def nodes_of(f: dict) -> list[dict]:
+        inner = [f["of"]] if "of" in f else f.get("args", [])
+        return [f] + [n for a in inner for n in nodes_of(a)]
+    every = nodes_of(case["formula"])
+    d = case["related"]["currency.decimals"]
+    if any(n.get("scale") == CURRENCY for n in every):
+        if d is None:
+            return "no_currency"
+        if not 0 <= int(d) <= MAX_CURRENCY_DECIMALS:
+            return "decimals"
+    owner = case["row"]["currency"]
+    for n in every:
+        if n.get("op") != "sum":
+            continue
+        fields = [m["field"] for m in nodes_of(n["of"]) if "field" in m]
+        if not any(case["inputs"][f"{n['path']}.{name}"]["kind"] == "money" for name in fields):
+            continue
+        currencies = [c["row"]["currency"] for c in case["children"].get(n["path"], [])]
+        if case["field"]["kind"] == "money":
+            mixed = owner is not None and any(c is not None and c != owner for c in currencies)
+        else:
+            mixed = len({c for c in currencies if c is not None}) > 1
+        if mixed:
+            return "mixed"
+
+    def value(f: dict, row: dict, related: dict, children: dict) -> str | None:
+        if "field" in f:
+            return (related if "." in f["field"] else row).get(f["field"])
+        if "value" in f:
+            return f["value"]
+        if f["op"] == "sum":
+            items = children.get(f["path"], [])
+            return oracle({"op": "sum", "args": [value(f["of"], i["row"], i.get("related", {}), i.get("children", {}))
+                                                 for i in items]})
+        op = {"op": f["op"], "args": [value(a, row, related, children) for a in f["args"]]}
+        if "scale" in f:
+            op |= {"scale": int(d) if f["scale"] == CURRENCY else f["scale"], "mode": f.get("mode", "half_up")}
+        return oracle(op)
+
+    return value(case["formula"], case["row"], case["related"], case["children"])
 
 
 if __name__ == "__main__":

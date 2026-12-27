@@ -21787,14 +21787,25 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   holds a `money` object (`decimals: "currency.decimals"`, `currency: "currency"`, `terms: {"lines": "currency"}`,
   the paths a consumer's context reads), the `inputs` with the currency ref, its decimals and each child's
   currency, and `expect` as text, `null`, `"mixed"`, `"decimals"` (outside 0 to 18) or `"no_currency"` (decimals
-  null). A grid of 378 (the six modes at decimals 0, 1, 2, 3, 4, 6 and 18, nine cases each) is checked against the
-  exact-fraction op oracle; fixed formulas pin the owner's decimals inside a sum term, the eager decimals check with
-  a null operand (O3), every child counting in a mix and a null currency never mixing (O4), and a sum into a
-  `decimal(14,2)` target; random formulas fill the rest, each with a static result scale of `Currency` or 0 into
-  money (E471) and no static mix (E472). No case holds two refusal causes, since SQL's order between them is
-  undefined. `fit` (84): value, decimals, stored text or `"refused"`. `recut` (245): value, new decimals, `mode`
-  (always written, `null` for none) and the stored text, unchanged when its scale is at most the new decimals.
-  Both are checked against exact fractions. The SDK's vector test checks the three groups' shape and floors; the
+  null). A grid of 378 (the six modes at decimals 0, 1, 2, 3, 4, 6 and 18, nine cases each), fixed formulas (the
+  owner's decimals inside a sum term, the two rules below, sums into a `decimal(14,2)` target) and random formulas
+  that fill the rest, each with a static result scale of `Currency` or 0 into money (E471) and no static mix (E472).
+  Two rules the vectors settle:
+  - The decimals are read once per record, before any operand, when the formula holds a cut to the currency, and
+    every one of the six modes refuses a null `d` (`"no_currency"`) or a `d` outside 0 to 18 (`"decimals"`), also
+    when an operand is null and the formula's value would be null. The reason is SQL: `d` is computed once per
+    record in an `OFFSET 0` fence, so MO2 passes that one `d` through one checking function for every mode, which
+    raises whatever the operands hold. This departs from the SQL text above, where `half_up` is `round(x, d)` and
+    `down` `trunc(x, d)` with `d` unchecked: those two would answer a null `d` with null and a `d` past 18 without a
+    word, while the other four modes raise through `zn_pow10`. One check for all six keeps every evaluator and
+    every mode on the same answer.
+  - In a mix check every child counts, also one whose term is null, and a null currency, on the owner or on a
+    child, never mixes: a null currency is no currency yet, never a second one.
+  No case holds two refusal causes, since SQL's order between them is undefined. `fit` (84): value, decimals,
+  stored text or `"refused"`. `recut` (245): value, new decimals, `mode` (always written, `null` for none) and the
+  stored text, unchanged when its scale is at most the new decimals. The generator derives every case a second
+  time from exact fractions (the op oracle; for a currency case its refusal from the case alone, then its value
+  node by node) and asserts the two agree. The SDK's vector test checks the three groups' shape and floors; the
   evaluators consume them in MO1a and MO1b.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
@@ -21807,6 +21818,9 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
 - MO1, the vectors and the evaluators: the generator's currency, `fit` and `recut` groups; `ResultScale::Currency`;
   the Rust and JavaScript evaluators with the decimals input. Acceptance: both pass every case, `check_repo`'s vector
   check passes.
+  It lands in three pull requests: MO1v the vectors alone (the generator and the regenerated file), then MO1a the
+  Rust half (zn-logic's evaluator, zn-engine's checks) and MO1b the JavaScript half (the bundle's evaluator, the
+  glue), each consuming the merged vectors.
 - MO2, SQL and writes: `zn_money_fit`, `zn_money_mixed`, `zn_pow10` (a framework migration), the currency cut's
   rendering, the write check and the re-fit on a currency change, the `Recompute` and `Adjust` currency checks, the
   once-per-tenant check of stored values (in `SOURCES`, with `SYNC_VERSION` raised); `ZN-S360`-`ZN-S363`,
