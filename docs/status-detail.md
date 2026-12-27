@@ -1744,8 +1744,9 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
    exists, treat `created_by`/`updated_by` as refs in `records/fields.rs` `Selection` so reads hide
    users the caller cannot read.
    Small follow-ups: the killable worker process as the logic engine's last-resort limit (decisions 2.1)
-   and isolated JS workers with no network, credentials or secrets (decisions 10); enforce the build-script allowlist (decisions 10; rquickjs-sys runs `cc`), `physical::Catalog` iterator (retired-name reuse),
-   bundle `spec/manifest.schema.json` with the SDK; zn-auth follow-ups: the session sweep itself is done
+   and isolated JS workers with no network, credentials or secrets (decisions 10); enforce the build-script allowlist (decisions 10; rquickjs-sys runs `cc`), `physical::Catalog` iterator (retired-name reuse;
+   #340's Rust half: its TypeScript half is done, the SDK ships `spec/manifest.schema.json` and the schema it refers to
+   as byte copies in its own `schema/`, decisions 4 "Modules"); zn-auth follow-ups: the session sweep itself is done
    (`zn_auth::sweep`, run by the `zn:sweep` job), its server wiring is done (#30, 5f0027d); breached-password checks
    on new passwords (needs zn-egress), the sign-in limiter to Valkey when the server scales out, NFC
    normalisation of logins and zeroizing password buffers (each needs a dependency: argon2's `zeroize`

@@ -5147,6 +5147,13 @@ measured unless marked as a guess.
   document is derived from it too, but never shipped as a file: the server generates it per caller from
   the loaded registry (every installed manifest merged, `extend()` included) and that caller's role set,
   and `zn openapi` prints the same document from a module path (section 7.1 "The OpenAPI document").
+  The schema's source is `spec/manifest.schema.json` (with `spec/filter-ast.schema.json`, which it refers to), what
+  zn-engine's contract test reads; the SDK ships byte copies in its own `schema/` folder and `zn-build` checks every
+  manifest against those, so an installed SDK reads nothing outside its package (lead under autopilot, 2026-12-27,
+  #340). A copy, not a build step: the SDK runs from its sources through Node's type stripping, with no build of its
+  own to hang a step on, and a copy needs no network and no dependency. `packages/sdk/test/schema-copies.test.ts`
+  and `tools/check_repo.py` (`check_schema_copies`) fail when a copy differs from its source or the folders hold
+  other schemas, so the two never drift; the package exports the manifest schema as `@znova/sdk/manifest.schema.json`.
 - Definitions are pure: evaluated without I/O at build time; a fetch or database call fails the build.
   `zn-build` enforces it in two layers. First it copies the module folder into a fresh private folder,
   refusing symbolic links, hard-linked and special files (`ZN-M037`), because Node's read grant follows
@@ -5163,7 +5170,7 @@ measured unless marked as a guess.
   `schema.lock.json`, and checks the child's output as untrusted data (definition code can still shape
   its content; `--frozen-intrinsics` makes prototype tampering throw, as an extra layer only): shape, no
   `__proto__` keys, no self-dependency, roles named after the module, every referenced model and role
-  within the module or its `depends`, then the numbered manifest against `spec/manifest.schema.json`. It writes only into
+  within the module or its `depends`, then the numbered manifest against the SDK's copy of `spec/manifest.schema.json`. It writes only into
   a real module folder and `dist/`, over regular files or none (`ZN-E525`; zn-types' `.gen/models.d.ts` alike), all
   checked for every folder of the run before anything is evaluated or written. Each output goes to a temporary file
   created exclusively beside it, is flushed, then renamed into place: the bundle and the lockfile first, the manifest
