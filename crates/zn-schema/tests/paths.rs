@@ -577,8 +577,9 @@ fn every_covered_path_of_the_shipped_modules_has_its_index() {
             "{name}: the shipped modules sort on uncovered fields"
         );
         // The planner's own indexes are a budget: three install statements each (docs/decisions.md
-        // section 5 "Indexes for declared paths", "Measured").
-        let want = if name == "modules" { 8 } else { 7 };
+        // section 5 "Indexes for declared paths", "Measured"). The examples' sales list grouped by
+        // state and salesperson adds its grouping's index (#602).
+        let want = 8;
         let built = fresh
             .steps
             .iter()

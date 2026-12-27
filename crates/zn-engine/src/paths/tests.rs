@@ -919,3 +919,123 @@ fn a_list_index_only_for_a_rule_every_read_of_a_role_carries() {
         [flag_listed(), ("title, id".to_owned(), false)]
     );
 }
+
+// ── The index of a view's default grouping (docs/decisions.md 4.2 part 3, #602) ──
+
+/// `demo:doc` sorted by `order` with `views` (`[kind, group_by]`), each `demo:v<i>` of the doc.
+fn grouping(order: &Json, views: &[(&str, Json)]) -> Vec<Manifest> {
+    let manifests = listing_rules(order, &[], &json!(["code", "=", "x"]));
+    let mut value = serde_json::to_value(&manifests[0]).unwrap_or_else(|e| panic!("{e}"));
+    let views: Vec<Json> = views
+        .iter()
+        .enumerate()
+        .map(|(i, (kind, group_by))| {
+            json!({"id": format!("demo:v{i}"), "kind": kind, "model": "demo:doc",
+                   "group_by": group_by})
+        })
+        .collect();
+    value["views"] = json!(views);
+    vec![serde_json::from_value(value).unwrap_or_else(|e| panic!("{e}"))]
+}
+
+/// The grouping indexes planned, as [`filter_keys`] names them.
+fn grouping_keys(manifests: &[Manifest]) -> Vec<String> {
+    filter_keys(manifests)
+        .into_iter()
+        .map(|(key, _)| key)
+        .zip(
+            planned(manifests)
+                .into_iter()
+                .filter(|p| !matches!(p, Planned::Order(_))),
+        )
+        .filter(|(_, p)| matches!(p, Planned::Grouped(..)))
+        .map(|(key, _)| key)
+        .collect()
+}
+
+#[test]
+fn a_views_grouping_gets_its_terms_then_the_default_order() {
+    let order = json!([{"field": "title", "desc": true}]);
+    let views = [
+        ("board", json!(["flag", "parent", "code"])),
+        ("timeline", json!(["parent", "flag"])),
+        ("list", json!(["code", "flag", "parent"])),
+    ];
+    // A board's two terms, a timeline's one, a list's first two; the order after them, without a
+    // term already held.
+    assert_eq!(
+        grouping_keys(&grouping(&order, &views)),
+        [
+            "flag, parent, title desc, id desc",
+            "parent, title desc, id desc",
+            "code, flag, title desc, id desc",
+        ]
+    );
+    let by_title = [("board", json!(["title"]))];
+    assert_eq!(
+        grouping_keys(&grouping(&order, &by_title)),
+        ["title, id desc"]
+    );
+    // No default order: the terms then id.
+    assert_eq!(
+        grouping_keys(&grouping(&json!([]), &[("board", json!(["flag"]))])),
+        ["flag, id"]
+    );
+    // The grouping is a declared path: each term it holds is a need of its view.
+    let needs: Vec<(String, String)> = needs(&grouping(&order, &views[..1]))
+        .into_iter()
+        .filter(|n| matches!(n.used, Use::Grouping(_)))
+        .map(|n| (n.used.to_string(), n.pointer))
+        .collect();
+    assert_eq!(
+        needs,
+        [
+            (
+                "the grouping of view demo:v0".to_owned(),
+                "/views/0/group_by/0".to_owned()
+            ),
+            (
+                "the grouping of view demo:v0".to_owned(),
+                "/views/0/group_by/1".to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_grouping_read_whole_or_unindexable_declares_no_index() {
+    let order = json!([{"field": "title"}]);
+    let none = |views: &[(&str, Json)]| grouping_keys(&grouping(&order, views));
+    // A chart, a pivot and a calendar read their groups whole.
+    for kind in ["chart", "pivot", "calendar", "form"] {
+        assert_eq!(
+            none(&[(kind, json!(["flag"]))]),
+            Vec::<String>::new(),
+            "{kind}"
+        );
+    }
+    // A bucket term ends the terms: before it, the ones it follows still count.
+    let bucket = json!({"field": "title", "bucket": "month"});
+    assert_eq!(none(&[("board", json!([bucket]))]), Vec::<String>::new());
+    assert_eq!(
+        none(&[("board", json!(["flag", bucket]))]),
+        ["flag, title, id"]
+    );
+    // An unbounded first term (indexed by the author or not), or a key too wide for an entry.
+    assert_eq!(none(&[("board", json!(["remark"]))]), Vec::<String>::new());
+    assert_eq!(
+        none(&[("board", json!(["flag", "remark"]))]),
+        ["flag, title, id"]
+    );
+    assert_eq!(
+        none(&[("board", json!(["long_a", "long_b"]))]),
+        Vec::<String>::new()
+    );
+    // A secret, json or file term is refused by the grouping check: no path, no second finding.
+    let refused = grouping(&order, &[("board", json!(["token"]))]);
+    assert!(
+        needs(&refused)
+            .iter()
+            .all(|n| !matches!(n.used, Use::Grouping(_)))
+    );
+}

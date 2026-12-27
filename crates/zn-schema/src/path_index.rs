@@ -1,8 +1,10 @@
 //! Indexes for declared paths (CLAUDE.md rule 18; docs/decisions.md section 5 "Indexes for declared
 //! paths"): every filter path `zn_engine::paths` marks `Cover::Derived` gets `(tenant_id, column,
 //! id)`, an equality condition of a record rule that every read of one of its roles carries gets
-//! `(tenant_id, column, <default order>, id)` in its place, and every default order the primary key
-//! does not serve gets `(tenant_id, t1, t2, ..., id)`
+//! `(tenant_id, column, <default order>, id)` in its place, a view's default grouping gets
+//! `(tenant_id, k1[, k2], <default order>, id)` (the group route's group page and each group's
+//! records), and every default order the primary key does not serve gets `(tenant_id, t1, t2, ...,
+//! id)`
 //! with each term in its direction (`DESC NULLS LAST` for a descending one; every column ascending,
 //! read backward, for an all-descending order of never-null terms; `zn_engine::paths::orders`),
 //! built `CONCURRENTLY` (R1 on a table that may hold rows), so a
@@ -91,6 +93,12 @@ impl Planner<'_> {
                 Planned::Listed(need, _) => Wanted {
                     subject: format!("{}.{}", need.model_id, need.leaf_name()),
                     reason: format!("declared path: {}, in the default order", need.used),
+                    module: need.module,
+                    pointer: need.pointer,
+                },
+                Planned::Grouped(need, _) => Wanted {
+                    subject: format!("{}.{}", need.model_id, need.leaf_name()),
+                    reason: format!("declared path: {}, then the default order", need.used),
                     module: need.module,
                     pointer: need.pointer,
                 },
