@@ -114,8 +114,11 @@ impl std::error::Error for Fault {}
 /// # Errors
 /// [`Fault::Overflow`] when an intermediate value leaves `numeric`'s range; [`Fault::Malformed`]
 /// for a formula `zn check` refuses; [`Fault::NoDecimals`] for a cut to the currency, which needs
-/// [`eval_money`].
+/// [`eval_money`], refused before any operand is read, so an empty value or an empty sum refuses too.
 pub fn eval(f: &Formula, row: &impl RowSource) -> Result<Option<Dec>, Fault> {
+    if f.has_currency_cut() {
+        return Err(Fault::NoDecimals);
+    }
     node(f, row, "", None)
 }
 
@@ -241,6 +244,7 @@ pub enum Relation<'a> {
 /// formula is not a `sum` over one `children` relation (optionally rounded to a scale every term
 /// already fits, as `round(sum(lines.amount), 2)`), the relation is a `ref_many`, the term holds a
 /// `sum` itself (a grandchild's write changes a child's term: the owners are recomputed in full),
+/// the term cuts to the currency (its decimals are the owner's, which the child row does not hold),
 /// or a term has more decimals than that scale.
 ///
 /// # Errors
@@ -264,7 +268,7 @@ pub fn delta<R: RowSource>(
         },
         _ => return Ok(None),
     };
-    if holds_sum(term) {
+    if holds_sum(term) || term.has_currency_cut() {
         return Ok(None);
     }
     let mut out: Vec<(i64, Dec)> = Vec::new();

@@ -753,8 +753,34 @@ fn a_currency_cut_depends_on_its_currencys_decimals_last() {
             &reads,
             paths(&["fee", "currency.decimals"])
         ),
-        vec![interim]
+        vec![interim.clone()]
     );
+    // Read first, it stays where the formula reads it: never moved last (rv853 S2).
+    let first = cut(
+        add(field("currency.decimals"), field("fee")),
+        json!("currency"),
+    );
+    assert_eq!(
+        compute_errors(
+            formulas_json(),
+            RECORD,
+            "total",
+            &first,
+            paths(&["currency.decimals", "fee"])
+        ),
+        vec![interim.clone()]
+    );
+    let mut moved = compute_errors(
+        formulas_json(),
+        RECORD,
+        "total",
+        &first,
+        paths(&["fee", "currency.decimals"]),
+    );
+    moved.sort();
+    let mut want = vec![(code::FORMULA, depends.clone()), interim];
+    want.sort();
+    assert_eq!(moved, want);
     // A formula without a cut lists only what it reads.
     assert_eq!(
         compute_errors(

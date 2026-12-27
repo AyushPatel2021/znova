@@ -732,3 +732,28 @@ fn a_sum_of_childrens_money_is_checked_for_mixed_currencies() {
         {"op": "sum", "path": "lines", "of": {"field": "charge"}}]}));
     assert_eq!(eval_money(&add, &other, &into_money), mixed);
 }
+
+#[test]
+fn a_childs_currency_cut_term_is_recomputed_in_full() {
+    // The term's decimals are the owner's currency's, which a child row does not hold (rv853 S1).
+    let sum = parse(json!({"op": "sum", "path": "lines", "of":
+        {"op": "round", "args": [{"field": "amount"}], "scale": "currency"}}));
+    let a = line(Some("7"), Some("2.50"));
+    assert_eq!(deltas(&sum, None, Some(&a)), None);
+    assert_eq!(deltas(&sum, Some(&a), None), None);
+}
+
+#[test]
+fn a_currency_cut_refuses_before_any_operand_even_an_empty_one() {
+    let rec = Rec::from_case(&json!({
+        "row": {"none": null},
+        "children": {"empty": []}
+    }));
+    for f in [
+        json!({"op": "round", "args": [{"field": "none"}], "scale": "currency"}),
+        json!({"op": "sum", "path": "empty", "of":
+            {"op": "round", "args": [{"field": "v"}], "scale": "currency"}}),
+    ] {
+        assert_eq!(eval(&parse(f.clone()), &rec), Err(Fault::NoDecimals), "{f}");
+    }
+}
