@@ -546,11 +546,9 @@ async fn set_phase(m: &Migrator, id: i64, phase: ReleasePhase) -> Result<(), Ins
 }
 
 /// Applies the steps of `phase` in order; returns how many ran. With `edges`, the delete jobs' edge
-/// key is taken right before the first step of each run of adjacent steps that add a foreign key
-/// into an installed table (after the drain of any live job started since the pre-check or the run
-/// before) and released right after the last step of the run commits, or when a step fails
-/// ([`crate::cascade::EdgeHold`]); between runs it is free, so a start is not refused during a
-/// long index build.
+/// key is taken right before the first step that adds a foreign key into an installed table (after
+/// the drain of any live job started since the pre-check) and released right after the last one
+/// commits, or when a step fails ([`crate::cascade::EdgeHold`]).
 pub(crate) async fn run(
     m: &Migrator,
     plan: &Plan,
@@ -561,7 +559,7 @@ pub(crate) async fn run(
     let mut ran = 0;
     for (i, step) in plan.steps.iter().filter(|s| s.phase == phase).enumerate() {
         if let Some(e) = edges.as_deref_mut()
-            && e.starts(i)
+            && i == e.first()
         {
             e.take(m).await?;
         }
@@ -575,7 +573,7 @@ pub(crate) async fn run(
             }
         }
         if let Some(e) = edges.as_deref_mut()
-            && e.ends(i)
+            && i == e.last()
         {
             e.release(m).await?;
         }

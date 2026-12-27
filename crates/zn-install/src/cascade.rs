@@ -126,10 +126,9 @@ pub(crate) struct EdgeSteps {
     pub models: Vec<String>,
     /// The constraint names of the steps, in plan order.
     pub names: Vec<String>,
-    /// The runs of adjacent steps among the phase's steps, each its first and last position, in
-    /// plan order and never empty: the edge key is held over each run and free between them
-    /// (another step in between may be a long index build).
-    pub runs: Vec<(usize, usize)>,
+    /// The positions of the first and the last of them among the phase's steps.
+    pub first: usize,
+    pub last: usize,
 }
 
 /// The delete action letter Postgres holds for `action` (`pg_constraint.confdeltype`).
@@ -182,9 +181,9 @@ pub(crate) async fn edge_steps(
             found.push((i, fk));
         }
     }
-    if found.is_empty() {
+    let (Some(&(first, _)), Some(&(last, _))) = (found.first(), found.last()) else {
         return Ok(None);
-    }
+    };
     let registry = Registry::load(&installed.target, &installed.catalog()?)
         .map_err(InstallError::Manifests)?;
     let into: BTreeSet<&str> = found.iter().map(|(_, fk)| fk.ref_table.as_str()).collect();
@@ -194,7 +193,8 @@ pub(crate) async fn edge_steps(
             .iter()
             .map(|(_, fk)| fk.name.as_str().to_owned())
             .collect(),
-        runs: runs(found.iter().map(|&(i, _)| i)),
+        first,
+        last,
     }))
 }
 
@@ -276,14 +276,12 @@ impl<'a> EdgeHold<'a> {
         self.waits
     }
 
-    /// Whether the phase's step at `i` starts a run of trigger steps: the key is taken before it.
-    pub(crate) fn starts(&self, i: usize) -> bool {
-        self.steps.runs.iter().any(|&(first, _)| first == i)
+    pub(crate) fn first(&self) -> usize {
+        self.steps.first
     }
 
-    /// Whether the phase's step at `i` ends a run of trigger steps: the key is released after it.
-    pub(crate) fn ends(&self, i: usize) -> bool {
-        self.steps.runs.iter().any(|&(_, last)| last == i)
+    pub(crate) fn last(&self) -> usize {
+        self.steps.last
     }
 
     /// The tenants with a live job of the steps' root tables, every page.
@@ -309,7 +307,7 @@ impl<'a> EdgeHold<'a> {
 
     /// Before the release is recorded: one listing; with live jobs, the breaker, then the drain
     /// holding the edge key, which is released once none is left (the steps before the first key
-    /// may be long index builds; [`EdgeHold::take`] takes it again before each run of them).
+    /// may be long index builds; [`EdgeHold::take`] takes it again).
     ///
     /// # Errors
     /// `ZN-M096` past the wait or when a held tenant's job cannot move; `ZN-M080`; `ZN-M079` when
@@ -326,12 +324,11 @@ impl<'a> EdgeHold<'a> {
         released
     }
 
-    /// Right before the first step of each run: the edge key, then the listing again, whose
-    /// snapshot comes after every start that held the key ended; live jobs started since the
-    /// pre-check, or since the run before released the key, are drained in phase. The key stays
-    /// held until [`EdgeHold::release`]. A refusal here says the phase ran in part: the release is
-    /// recorded before its first step, so the next run resumes it, also when the first trigger is
-    /// the phase's first step.
+    /// Right before the first step: the edge key, then the listing again, whose snapshot comes
+    /// after every start that held the key ended; live jobs started since the pre-check are
+    /// drained in phase. The key stays held until [`EdgeHold::release`]. A refusal here says the
+    /// phase ran in part: the release is recorded before its first step, so the next run resumes
+    /// it, also when the first trigger is the phase's first step.
     ///
     /// # Errors
     /// As [`EdgeHold::precheck`], the key released first.
@@ -1023,21 +1020,6 @@ pub(crate) async fn still_frozen(
         "reading whether the records a tenant's references met are still being deleted",
     ))?;
     Ok(!rows.is_empty())
-}
-
-// ── the edge key per run of trigger steps | cascade part 3b step 1b ──
-
-/// The runs of adjacent positions among `positions` (ascending), each its first and last: `0, 1, 3`
-/// is `(0, 1), (3, 3)`. Empty for none.
-fn runs(positions: impl IntoIterator<Item = usize>) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for i in positions {
-        match out.last_mut() {
-            Some((_, last)) if last.checked_add(1) == Some(i) => *last = i,
-            _ => out.push((i, i)),
-        }
-    }
-    out
 }
 
 // ── one poll of the walk's tenants passed over | review of #832 ──

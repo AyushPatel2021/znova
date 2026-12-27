@@ -124,9 +124,9 @@ resolved by Postgres's zone data in `zn-sql`'s `render/bucket.rs` (its gap and r
 `tests/local_time.rs`), which VK2's date buckets (#601) grow.
 Cascade part 3b step 1 (#833; decisions 2.2 "The install's own references"): the install's recompute pages and shipped
 loads check the references their logic sets against records a delete job is deleting and pass the tenant over on a
-hit, a held tenant excepted (`crates/zn-install/tests/cascade_refs.rs`). Step 1b: the schema half holds the edge
-key per run of adjacent trigger steps, free between runs (decisions 5 "The install waits for delete jobs"); steps 2 to
-7 follow the part 3b plan.
+hit, a held tenant excepted (`crates/zn-install/tests/cascade_refs.rs`). Step 1b: the schema half's one edge key
+hold is proven to span only the foreign key stage (decisions 5 "The install waits for delete jobs"), with the walk's
+poll and the contract lock's waits counted; steps 2 to 7 follow the part 3b plan.
 Money and languages, the contract (MO0, #428; decisions 7.20): `capabilities.currency`, `scale: "currency"`
 (`FormulaScale`, `ResultScale::Currency`), `principal.language` and a module's source `language` in the manifest,
 the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E479` (`check/money.rs`,
