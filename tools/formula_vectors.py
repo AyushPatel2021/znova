@@ -668,12 +668,17 @@ def generate() -> str:
     formula_cases = formulas(rng)
     for case in formula_cases:
         check_inputs(case)
-    lines = ["{", f'  "description": {json.dumps(DESCRIPTION)},', '  "ops": [']
+    currency_cases, fit_group, recut_group = money_groups()
+    lines = ["{", f'  "description": {json.dumps(DESCRIPTION + MONEY_DESCRIPTION)},', '  "ops": [']
     lines += [f"    {json.dumps(c)}," for c in op_cases]
     lines[-1] = lines[-1].rstrip(",")
     lines += ["  ],", '  "formulas": [']
     lines += [f"    {json.dumps(c)}," for c in formula_cases]
     lines[-1] = lines[-1].rstrip(",")
+    for name, group in (("currency", currency_cases), ("fit", fit_group), ("recut", recut_group)):
+        lines += ["  ],", f'  "{name}": [']
+        lines += [f"    {json.dumps(c)}," for c in group]
+        lines[-1] = lines[-1].rstrip(",")
     lines += ["  ]", "}", ""]
     return "\n".join(lines)
 
@@ -686,6 +691,543 @@ def main() -> int:
         (Path(__file__).resolve().parent.parent / OUT).write_text(out)
         print(f"wrote {OUT}")
     return 0
+
+
+# ── currency, fit, recut (decisions 7.20 part 5) ──
+
+# The money groups draw from their own generator, so every case before them keeps its bytes.
+SEED_MONEY = 0x5EED_C0A1_2026_1227
+MONEY_DESCRIPTION = (
+    " currency: formula cases with the same keys and money {decimals, currency, terms}: the path of the target "
+    "currency's decimals, the target's currency reference and each relation's currency reference (a reference's "
+    "value is its id as integer text, in row); a scale \"currency\" cuts to the owner's decimals, also inside a sum, "
+    "read once per record before any operand when the formula holds such a cut: null is \"no_currency\", outside 0 "
+    "to 18 \"decimals\"; a sum whose term reads a child's money is \"mixed\" when a child's currency is not the "
+    "owner's (into money) or the children hold two currencies (into a decimal), every child counting and a null "
+    "currency never mixing; no case holds two refusals. fit: {value, decimals, expect}: the value stored with exactly "
+    "decimals digits, or \"refused\" for a non-zero digit past them. recut: {value, decimals, mode (null: none), "
+    "expect}: a value of at most decimals digits is unchanged; otherwise it is cut by mode, or without one fitted as "
+    "fit does.")
+# The decimals the money groups run at: the ISO 4217 minor units in use, 6, and 18, the most a currency declares.
+MONEY_DECIMALS = [0, 1, 2, 3, 4, 6, 18]
+MAX_CURRENCY_DECIMALS = 18
+# Currency ids (a ref's value is its id as integer text): the owner's, and another one.
+OWNER = "7"
+OTHER = "9"
+# The money context of every currency case, the evaluators' own (Rust `Money`, the JavaScript `money`): the path of
+# the target currency's decimals, the target's currency reference, and each relation's currency reference.
+MONEY = {"decimals": "currency.decimals", "currency": "currency", "terms": {"lines": "currency"}}
+# The paths through references, flattened into the model as the other models do.
+MREF = {
+    "currency": {"kind": "ref"},
+    "currency.decimals": {"kind": "int"},
+    "customer": {"kind": "ref"},
+    "customer.region": {"kind": "ref"},
+    "customer.region.factor": {"kind": "decimal", "precision": 6, "scale": 4},
+}
+# The owner: `amount` is money in the owner's currency; `measure` (decimal(40,20)) holds the ties a currency cut
+# meets, which money in the target's currency never holds (it has at most d decimals), and `per` divides it.
+MTOP = {
+    "quantity": {"kind": "int"},
+    "price": {"kind": "decimal", "precision": 12, "scale": 2},
+    "rate": {"kind": "decimal", "precision": 7, "scale": 4},
+    "measure": {"kind": "decimal", "precision": 40, "scale": 20},
+    "per": {"kind": "decimal", "precision": 6, "scale": 2},
+    "amount": {"kind": "money"},
+    **MREF,
+    "lines": {"kind": "children"},
+}
+# A child: `charge` is money in the child's own `currency`.
+MLINE = {
+    "count": {"kind": "int"},
+    "weight": {"kind": "decimal", "precision": 10, "scale": 3},
+    "charge": {"kind": "money"},
+    "currency": {"kind": "ref"},
+}
+MRELATIONS = {"lines": MLINE}
+CURRENCY = "currency"
+# An exact `mul` past the formula limit makes the whole formula's scale unknown, even under a cut.
+OVER = "over"
+
+
+def money_scale(f: dict, model: dict = MTOP) -> int | str | None:
+    """The static result scale `zn check` derives (`Formula::scale`, `resultScale`): a number, "currency" or
+    None (unknown). A money field of the owner is in the target's currency; a child's money is unknown."""
+    out = money_scale_at(f, model)
+    return None if out == OVER else out
+
+
+def money_scale_at(f: dict, model: dict) -> int | str | None:
+    if "field" in f:
+        kind = model[f["field"]]["kind"]
+        if kind == "money":
+            return CURRENCY if model is MTOP else None
+        return 0 if kind == "int" else model[f["field"]]["scale"]
+    if "value" in f:
+        return scale_of(dec(f["value"]))
+    if f["op"] == "sum":
+        return money_scale_at(f["of"], MRELATIONS[f["path"]])
+    scales = [money_scale_at(a, model) for a in f["args"]]
+    if OVER in scales:
+        return OVER
+    if "scale" in f:
+        return f["scale"]
+    a, b = scales
+    if isinstance(a, int) and isinstance(b, int):
+        if f["op"] == "mul":
+            return a + b if a + b <= 255 else OVER
+        return max(a, b)
+    if a == CURRENCY and b == CURRENCY:
+        return CURRENCY if f["op"] in ("add", "sub") else None
+    if (a, b) in ((CURRENCY, 0), (0, CURRENCY)):
+        return CURRENCY
+    return None
+
+
+def money_reads(f: dict, model: dict, prefix: str, out: dict) -> None:
+    """Every path `f` reads over the money models, with the relations and references on the way, into `out`."""
+    if "field" in f:
+        steps = f["field"].split(".")
+        for i in range(1, len(steps) + 1):
+            p = ".".join(steps[:i])
+            out[prefix + p] = model[p]
+    elif "value" in f:
+        return
+    elif f["op"] == "sum":
+        out[prefix + f["path"]] = model[f["path"]]
+        money_reads(f["of"], MRELATIONS[f["path"]], f"{prefix}{f['path']}.", out)
+    else:
+        for a in f["args"]:
+            money_reads(a, model, prefix, out)
+
+
+def has_currency_cut(f: dict) -> bool:
+    if "field" in f or "value" in f:
+        return False
+    if f["op"] == "sum":
+        return has_currency_cut(f["of"])
+    return f.get("scale") == CURRENCY or any(has_currency_cut(a) for a in f["args"])
+
+
+def money_terms(f: dict) -> list[dict]:
+    """The terms of every sum in `f` that read a child's money: the sums the run-time mix check covers."""
+    if "field" in f or "value" in f:
+        return []
+    if f["op"] == "sum":
+        read: dict = {}
+        money_reads(f["of"], MRELATIONS[f["path"]], "", read)
+        return [f] if any(k["kind"] == "money" for k in read.values()) else []
+    return [t for a in f["args"] for t in money_terms(a)]
+
+
+def money_evaluate(f: dict, rec: dict, d: int | None) -> Decimal | None:
+    """The formula's value over `rec`; a cut to the currency cuts to the owner's `d`, also inside a sum."""
+    if "field" in f:
+        name = f["field"]
+        v = rec["row"].get(name) if "." not in name else rec.get("related", {}).get(name)
+        return None if v is None else dec(v)
+    if "value" in f:
+        return dec(f["value"])
+    if f["op"] == "sum":
+        return total([money_evaluate(f["of"], child, d) for child in rec.get("children", {}).get(f["path"], [])])
+    values = [money_evaluate(a, rec, d) for a in f["args"]]
+    if any(v is None for v in values):
+        return None
+    mode = f.get("mode", "half_up")
+    scale = f.get("scale")
+    if scale == CURRENCY:
+        assert d is not None, f
+        scale = d
+    if f["op"] == "round":
+        return cut(values[0], scale, mode)  # type: ignore[arg-type]
+    a, b = values
+    assert a is not None and b is not None
+    if f["op"] == "add":
+        return add(a, b)
+    if f["op"] == "sub":
+        return sub(a, b)
+    if f["op"] == "mul":
+        return mul(a, b) if scale is None else cut(mul(a, b), scale, mode)
+    return div(a, b, scale, mode)  # type: ignore[arg-type]
+
+
+def refusals(f: dict, rec: dict, into_money: bool) -> list[str]:
+    """Why the record is refused: the owner's decimals, read once per record before any operand when the
+    formula holds a cut to the currency (null "no_currency", outside 0 to 18 "decimals"), and a sum of a child's
+    money that mixes currencies ("mixed": every child counts, also one whose term is null; a null currency on
+    either side never mixes)."""
+    out: list[str] = []
+    if has_currency_cut(f):
+        d = rec["related"]["currency.decimals"]
+        if d is None:
+            out.append("no_currency")
+        elif not 0 <= int(d) <= MAX_CURRENCY_DECIMALS:
+            out.append("decimals")
+    owner = rec["row"]["currency"]
+    for s in money_terms(f):
+        children = [c["row"]["currency"] for c in rec["children"].get(s["path"], [])]
+        if into_money:
+            mixed = owner is not None and any(c is not None and c != owner for c in children)
+        else:
+            mixed = len({c for c in children if c is not None}) > 1
+        if mixed and "mixed" not in out:
+            out.append("mixed")
+    return out
+
+
+def money_value(rng: Rng, kind: dict, d: int) -> str | None:
+    """A value as written: a decimal at exactly its scale, an int, or money holding at most `d` decimals."""
+    if kind["kind"] == "money":
+        return number(rng, rng.pick([0, 1, 2, 4]), rng.below(d + 1))
+    if kind["kind"] == "int":
+        return number(rng, rng.pick([1, 2, 3]), 0)
+    whole = min(kind["precision"] - kind["scale"], rng.pick([0, 1, 2, 3, 4]))
+    return number(rng, whole, kind["scale"])
+
+
+def money_record(rng: Rng, f: dict, d: int, decimals: str | None, children: list[str | None] | None,
+                 nulls: int = 8) -> dict:
+    """Values for every path `f` reads, the owner's currency in its row and the decimals among its related
+    values; each child's currency in its row, from `children` or drawn (mostly the owner's)."""
+    paths: dict = {}
+    money_reads(f, MTOP, "", paths)
+    rec: dict = {"row": {"currency": OWNER}, "related": {"currency.decimals": decimals}, "children": {}}
+    for p, kind in paths.items():
+        if kind["kind"] in ("ref", "children"):
+            continue
+        v = None if rng.chance(nulls) else money_value(rng, kind, d)
+        if "." in p and p.split(".")[0] in MRELATIONS:
+            continue
+        rec["related" if "." in p else "row"][p] = v
+    if "lines" in paths:
+        if children is None:
+            children = [rng.pick([OWNER] * 8 + [OTHER, None]) for _ in range(rng.below(5))]
+        items = []
+        for currency in children:
+            row: dict = {"currency": currency}
+            for p, kind in paths.items():
+                if p.startswith("lines.") and kind["kind"] != "ref":
+                    row[p[len("lines."):]] = None if rng.chance(nulls) else money_value(rng, kind, d)
+            items.append({"row": row})
+        rec["children"]["lines"] = items
+    return rec
+
+
+def money_case(f: dict, field: dict, rec: dict) -> dict:
+    """The currency case of `f` into `field` over `rec`: refused, or the value at its own scale."""
+    into_money = field["kind"] == "money"
+    scale = money_scale(f)
+    # Only what `zn check` lets through: into money the scale is the currency's or 0, with no money read through
+    # a reference; into a decimal a known scale within the target's and no cut to the currency.
+    if into_money:
+        assert scale in (CURRENCY, 0), (f, scale)
+    else:
+        assert isinstance(scale, int) and scale <= field["scale"] and not has_currency_cut(f), (f, scale)
+    causes = refusals(f, rec, into_money)
+    # SQL's order between two refusals is not fixed, so no case holds two.
+    assert len(causes) <= 1, (f, rec, causes)
+    inputs: dict = {"currency": MTOP["currency"], "currency.decimals": MTOP["currency.decimals"]}
+    money_reads(f, MTOP, "", inputs)
+    if "lines" in inputs:
+        inputs["lines.currency"] = MLINE["currency"]
+    if causes:
+        expect: str | None = causes[0]
+    else:
+        d = rec["related"]["currency.decimals"]
+        value = money_evaluate(f, rec, None if d is None else int(d))
+        expect = text(value)
+        if value is not None and into_money and d is not None:
+            # A formula's result is cut to the currency's decimals or holds fewer (part 4's invariant).
+            assert scale_of(value) <= int(d), (f, rec, expect)
+        if value is not None and not into_money:
+            assert integer_digits(value) <= field["precision"] - field["scale"], (f, rec, expect)
+    return {"formula": f, "inputs": dict(sorted(inputs.items())), "money": MONEY, "field": field, "row": rec["row"],
+            "related": rec["related"], "children": rec["children"], "expect": expect}
+
+
+def with_mode(node: dict, mode: str) -> dict:
+    """The node as the manifest IR writes it: its mode only when it is not half_up."""
+    return {**node, "mode": mode} if mode != "half_up" else node
+
+
+def padded(value: Decimal, scale: int) -> str:
+    """`value` at exactly `scale` decimals (only zeros added)."""
+    out = text(value.quantize(Decimal(1).scaleb(-scale)))
+    assert out is not None
+    return out
+
+
+def money_tie(rng: Rng, d: int, negative: bool) -> Decimal:
+    """A value half way between two neighbours at `d` decimals."""
+    t = Decimal(rng.below(10 ** min(6, d + 3)) * 10 + 5).scaleb(-(d + 1))
+    return t.copy_negate() if negative else t
+
+
+def currency_grid(rng: Rng) -> list[dict]:
+    """Every mode at every decimals: ties of both signs, a near tie, a value already at d, money holding fewer
+    decimals than d (padded), a tie times an odd whole number, exact and near ties of a division, and 1/3."""
+    measure, per, quantity, amount = {"field": "measure"}, {"field": "per"}, {"field": "quantity"}, {"field": "amount"}
+    out: list[dict] = []
+    for mode in MODES:
+        for d in MONEY_DECIMALS:
+            step = Decimal(1).scaleb(-min(d + 3, 20))
+            # A divisor with two decimals, or a whole one at 18, so a tie times it still fits decimal(40,20).
+            def divisor_at() -> Decimal:
+                while True:
+                    b = dec(number(rng, 2, 2 if d <= 15 else 0))
+                    if not b.is_zero():
+                        return b
+            cut_round = with_mode({"op": "round", "args": [measure], "scale": CURRENCY}, mode)
+            cut_amount = with_mode({"op": "round", "args": [amount], "scale": CURRENCY}, mode)
+            cut_mul = with_mode({"op": "mul", "args": [measure, quantity], "scale": CURRENCY}, mode)
+            cut_div = with_mode({"op": "div", "args": [measure, per], "scale": CURRENCY}, mode)
+            near = add(money_tie(rng, d, rng.chance(50)), step if rng.chance(50) else -step)
+            b1, b2 = divisor_at(), divisor_at()
+            rows = [
+                (cut_round, {"measure": padded(money_tie(rng, d, False), 20)}),
+                (cut_round, {"measure": padded(money_tie(rng, d, True), 20)}),
+                (cut_round, {"measure": padded(near, 20)}),
+                (cut_round, {"measure": padded(dec(number(rng, 4, d)), 20)}),
+                (cut_amount, {"amount": number(rng, 3, rng.below(d) if d > 0 else 0)}),
+                (cut_mul, {"measure": padded(money_tie(rng, d, rng.chance(50)), 20),
+                           "quantity": str((2 * rng.below(50) + 1) * (-1 if rng.chance(40) else 1))}),
+                (cut_div, {"measure": padded(mul(money_tie(rng, d, rng.chance(50)), b1), 20), "per": padded(b1, 2)}),
+                (cut_div, {"measure": padded(mul(near, b2), 20), "per": padded(b2, 2)}),
+                (cut_div, {"measure": padded(dec(rng.pick(["1", "-2"])), 20), "per": "3.00"}),
+            ]
+            for f, values in rows:
+                rec = {"row": {"currency": OWNER, **values}, "related": {"currency.decimals": str(d)}, "children": {}}
+                out.append(money_case(f, {"kind": "money"}, rec))
+    return out
+
+
+def currency_fixed(rng: Rng) -> list[dict]:
+    """The formulas and records every evaluator must meet by name, four fills each."""
+    price, rate, amount, charge = {"field": "price"}, {"field": "rate"}, {"field": "amount"}, {"field": "charge"}
+    money, two = {"kind": "money"}, {"kind": "decimal", "precision": 14, "scale": 2}
+    price_rate = {"op": "mul", "args": [price, rate], "scale": CURRENCY}
+    total_cut = {"op": "round", "args": [{"op": "sum", "path": "lines", "of": charge}], "scale": CURRENCY}
+    total_two = {"op": "round", "args": [{"op": "sum", "path": "lines", "of": charge}], "scale": 2}
+    term_cut = {"op": "sum", "path": "lines", "of": {"op": "round", "args": [
+        {"op": "mul", "args": [charge, {"field": "weight"}]}], "scale": CURRENCY}}
+    factor = {"op": "mul", "args": [{"field": "customer.region.factor"}, amount], "scale": CURRENCY, "mode": "half_even"}
+    # (formula, target, children's currencies or None to draw, decimals or None to draw a valid one, nulls %,
+    # the child whose term is null, the field the record leaves null)
+    specs: list[tuple] = [
+        (amount, money, None, None, 0, None, None),
+        *[(with_mode(price_rate, mode), money, None, None, 0, None, None) for mode in MODES],
+        (total_cut, money, [OWNER, OWNER, OWNER], None, 0, None, None),
+        (total_cut, money, [OWNER, OTHER, OWNER], None, 0, None, None),
+        (total_cut, money, [OWNER, OTHER], None, 0, 1, None),
+        (total_cut, money, [], None, 0, None, None),
+        (total_cut, money, [OWNER, None, OWNER], None, 0, None, None),
+        (total_two, two, [OWNER, OWNER], None, 0, None, None),
+        (total_two, two, [OWNER, OTHER, OWNER], None, 0, None, None),
+        (term_cut, money, [OWNER, None, OWNER], None, 0, None, None),
+        (factor, money, None, None, 0, None, None),
+        (price_rate, money, None, None, 0, None, "price"),
+        (price_rate, money, None, "null", 0, None, None),
+        (price_rate, money, None, "19", 0, None, None),
+        (price_rate, money, None, "-1", 0, None, None),
+        (price_rate, money, None, "null", 0, None, "rate"),
+        (price_rate, money, None, "19", 0, None, "price"),
+    ]
+    out: list[dict] = []
+    for f, field, children, decimals, nulls, null_child, null_field in specs:
+        for fill in range(4):
+            d = [2, 0, 3, 18][fill]
+            given = None if decimals is None else (None if decimals == "null" else decimals)
+            rec = money_record(rng, f, d, str(d) if decimals is None else given, children, nulls)
+            if null_child is not None:
+                rec["children"]["lines"][null_child]["row"]["charge"] = None
+            if null_field is not None:
+                rec["row"][null_field] = None
+            if f is amount:
+                # Money written before a raise: fewer decimals than the currency's, kept as stored.
+                rec["row"]["amount"] = number(rng, 3, rng.below(d) if d > 0 else 0, negative=fill == 3)
+            out.append(money_case(f, field, rec))
+    return out
+
+
+def money_build(rng: Rng, model: dict, depth: int, cuts: bool) -> dict:
+    """A random formula over the money models; `cuts`: it may cut to the currency (only into money)."""
+    choice = rng.below(10) if depth > 0 else rng.below(3)
+    numeric = [p for p, k in model.items() if k["kind"] in ("int", "decimal", "money") and p != "currency.decimals"]
+    if choice <= 1:
+        return {"field": rng.pick(numeric)}
+    if choice == 2:
+        return literal(rng)
+    if choice in (3, 4):
+        return {"op": rng.pick(["add", "sub"]), "args": [money_build(rng, model, depth - 1, cuts),
+                                                          money_build(rng, model, depth - 1, cuts)]}
+    if choice == 5:
+        args = [money_build(rng, model, depth - 1, cuts), money_build(rng, model, depth - 1, cuts)]
+        return {"op": "mul", "args": args} if rng.chance(50) else money_cut(rng, "mul", args, cuts)
+    if choice == 6:
+        return money_cut(rng, "div", [money_build(rng, model, depth - 1, cuts), nonzero_literal(rng)], cuts)
+    if choice == 7:
+        return money_cut(rng, "round", [money_build(rng, model, depth - 1, cuts)], cuts)
+    if "lines" not in model:
+        return {"field": rng.pick(numeric)}
+    return {"op": "sum", "path": "lines", "of": money_build(rng, MLINE, depth - 1, cuts)}
+
+
+def money_cut(rng: Rng, op: str, args: list[dict], cuts: bool) -> dict:
+    """A cut to the currency (when allowed) or to a number of decimals, by a random mode."""
+    scale = CURRENCY if cuts and rng.chance(50) else rng.pick([0, 1, 2, 3])
+    return with_mode({"op": op, "args": args, "scale": scale}, rng.pick(list(MODES)))
+
+
+def currency_fields(f: dict, model: dict = MTOP, prefix: str = "") -> set[str]:
+    """The currency references of the money `f` reads (the owner's `currency`, a child's `lines.currency`)."""
+    read: dict = {}
+    money_reads(f, model, prefix, read)
+    out = set()
+    for p, k in read.items():
+        if k["kind"] == "money":
+            out.add(p.rpartition(".")[0] + ".currency" if "." in p else "currency")
+    return out
+
+
+def currency_random(rng: Rng, count: int) -> list[dict]:
+    """Random formulas `zn check` accepts, into money or a decimal, over the owner and its children."""
+    out: list[dict] = []
+    while len(out) < count:
+        into_money = rng.chance(60)
+        f = money_build(rng, MTOP, 1 + rng.below(3), into_money)
+        # Money of two currency fields into a decimal is refused statically (ZN-E472).
+        if not into_money and len(currency_fields(f)) > 1:
+            continue
+        scale = money_scale(f)
+        if into_money and scale not in (CURRENCY, 0):
+            f = with_mode({"op": "round", "args": [f], "scale": CURRENCY}, rng.pick(list(MODES)))
+        if not into_money and (not isinstance(scale, int) or scale > 8):
+            f = with_mode({"op": "round", "args": [f], "scale": rng.pick([0, 2, 4])}, rng.pick(list(MODES)))
+        if nodes(f) > 30:
+            continue
+        d = rng.pick(MONEY_DECIMALS)
+        rec = money_record(rng, f, d, str(d), None)
+        if len(refusals(f, rec, into_money)) > 1:
+            continue
+        if into_money:
+            field: dict = {"kind": "money"}
+        else:
+            s = money_scale(f)
+            assert isinstance(s, int)
+            value = money_evaluate(f, rec, d) if not refusals(f, rec, False) else None
+            digits = 0 if value is None else integer_digits(value)
+            field = {"kind": "decimal", "precision": s + max(digits, 1) + rng.below(6), "scale": s}
+        out.append(money_case(f, field, rec))
+    return out
+
+
+def fit_cases(rng: Rng) -> list[dict]:
+    """A value and its currency's decimals: the value stored with exactly that many, or "refused" when a non-zero
+    digit lies past them (trailing zeros pass); zero is never negative."""
+    out: list[dict] = []
+    for d in MONEY_DECIMALS:
+        values = [
+            number(rng, 4, d), number(rng, 4, d, negative=True),
+            number(rng, 3, rng.below(d) if d > 0 else 0), number(rng, 3, rng.below(d) if d > 0 else 0, negative=True),
+            text(dec(number(rng, 3, d)).quantize(Decimal(1).scaleb(-(d + 2)))),
+            text(dec(number(rng, 3, d, negative=True)).quantize(Decimal(1).scaleb(-(d + 1)))),
+            text(add(dec(number(rng, 3, d)), Decimal(1 + rng.below(9)).scaleb(-(d + 1)))),
+            text(sub(dec(number(rng, 3, d, negative=True)), Decimal(1 + rng.below(9)).scaleb(-(d + 3)))),
+            "0", "0." + "0" * (d + 1), "0." + "0" * max(d, 1),
+            rng.digits(38 - d) + ("." + "".join(str(rng.below(10)) for _ in range(d)) if d > 0 else ""),
+        ]
+        for v in values:
+            assert v is not None
+            out.append({"value": v, "decimals": d, "expect": fitted(dec(v), d)})
+    return out
+
+
+def fitted(v: Decimal, d: int) -> str:
+    c = cut(v, d, "half_up")
+    out = text(c) if c == v else "refused"
+    assert out is not None
+    return out
+
+
+def recut_cases(rng: Rng) -> list[dict]:
+    """A value, the currency's new decimals and a mode (null: none): a value whose scale is at most the new
+    decimals is unchanged (the backfill skips it); otherwise it is cut by the mode, or without one fitted, which
+    drops trailing zeros and refuses a lost digit."""
+    out: list[dict] = []
+    for to in MONEY_DECIMALS:
+        for mode in [*MODES, None]:
+            step = Decimal(1).scaleb(-(to + 3))
+            values = [
+                text(money_tie(rng, to, False)),
+                text(add(money_tie(rng, to, rng.chance(50)), step if rng.chance(50) else -step)),
+                number(rng, 4, rng.below(to + 1)),
+                text(dec(number(rng, 4, to)).quantize(Decimal(1).scaleb(-(to + 1 + rng.below(3))))),
+                text(money_tie(rng, to, True)),
+            ]
+            for v in values:
+                assert v is not None
+                out.append({"value": v, "decimals": to, "mode": mode, "expect": recut(dec(v), to, mode)})
+    return out
+
+
+def recut(v: Decimal, to: int, mode: str | None) -> str:
+    if scale_of(v) <= to:
+        out = text(v)
+    elif mode is not None:
+        out = text(cut(v, to, mode))
+    else:
+        out = fitted(v, to)
+    assert out is not None
+    return out
+
+
+def frac_text(units: int, s: int) -> str:
+    body = str(abs(units)).rjust(s + 1, "0")
+    out = body if s == 0 else f"{body[:-s]}.{body[-s:]}"
+    return f"-{out}" if units < 0 else out
+
+
+def frac_fit(v: str, d: int) -> str:
+    """fit again, from exact fractions."""
+    x = Fraction(v) * 10**d
+    return frac_text(int(x), d) if x.denominator == 1 else "refused"
+
+
+def frac_recut(v: str, to: int, mode: str | None) -> str:
+    """recut again, from exact fractions and the op oracle's integer rounding."""
+    if len(v.partition(".")[2]) <= to:
+        return v
+    if mode is None:
+        return frac_fit(v, to)
+    out = oracle({"op": "round", "args": [v], "scale": to, "mode": mode})
+    assert out is not None
+    return out
+
+
+def grid_oracle(case: dict) -> str | None:
+    """A grid case again, as the op it is with the owner's decimals as its scale, from the op oracle."""
+    f, row = case["formula"], case["row"]
+    args = [row[a["field"]] for a in f["args"]]
+    return oracle({"op": f["op"], "args": args, "scale": int(case["related"]["currency.decimals"]),
+                   "mode": f.get("mode", "half_up")})
+
+
+def money_groups() -> tuple[list[dict], list[dict], list[dict]]:
+    """The currency, fit and recut groups, each case checked against exact fractions where it is one operation."""
+    rng = Rng(SEED_MONEY)
+    grid = currency_grid(rng)
+    for case in grid:
+        assert grid_oracle(case) == case["expect"], (case, grid_oracle(case))
+    currency = grid + currency_fixed(rng)
+    currency += currency_random(rng, 480 - len(currency))
+    fits = fit_cases(rng)
+    for case in fits:
+        assert frac_fit(case["value"], case["decimals"]) == case["expect"], case
+    recuts = recut_cases(rng)
+    for case in recuts:
+        assert frac_recut(case["value"], case["decimals"], case["mode"]) == case["expect"], case
+    assert len(currency) >= 450 and len(fits) >= 80 and len(recuts) >= 240, (len(currency), len(fits), len(recuts))
+    return currency, fits, recuts
 
 
 if __name__ == "__main__":
