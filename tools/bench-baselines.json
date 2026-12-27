@@ -61,8 +61,8 @@
   },
   "zn-sql/currency_cut": {
     "blocks": 173.0,
-    "iterations": 10000,
-    "ir": 98233.1
+    "ir": 98233.1,
+    "iterations": 10000
   },
   "zn-sql/declare": {
     "blocks": 0.0,
