@@ -1195,8 +1195,8 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     the condition names: the verdict depends on who writes, and judging untouched fields again would stop a
     colleague with fewer companies from editing a note. A field is set when the op names it, even with the value
     it already holds, so no old value is read (lead, 2026-12-26). System columns count when the write path sets
-    them: `created_by` and `created_at` on a create, `updated_by` and `updated_at` on every update, so a check
-    naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
+    them: `created_by` and `created_at` on a create, `version`, `updated_at` and `updated_by` on every update, so
+    a check naming `updated_by` runs on every update. A relation delta that sets a child's inverse field sets it on the
     child. Shipped data, demo data, generators and the install's recomputes have no caller, so caller checks
     never run there. Every channel with a caller (UI, API, import, AI proposals, actions, jobs) runs them
     through the one write path (rule 9).
@@ -1253,10 +1253,45 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
     condition names (`chainLock` in `chain.ts` says why a field is not editable), and the type of `field` already
     leaves out computed and readonly fields.
     An extension's `checks: { name: false }` needed no change (the SDK cannot see the target's checks; the engine
-    resolves the name). The manifest schema's `caller` branch comes with the engine pull request, so until it
-    lands a module declaring a caller check builds no manifest; no example or module declares one yet, and the
-    end-to-end build test (a module with a caller check through zn-build) lands with that pull request: the
-    engine PR adds a test of the `disabled.ts` caller case and a template test that flips from the schema refusal.
+    resolves the name). The manifest schema's `caller` branch came with the engine pull request, with the
+    end-to-end build test, a test of the `disabled.ts` caller case and the template test (below).
+  - *As built, the engine half* (2026-12-27, #783). `Constraint::Caller { name, filter, message, field }` in the
+    manifest and the `caller` branch of `spec/manifest.schema.json`; `Constraint::caller_depends` derives the
+    depends (the distinct paths the filter reads, in reading order), `Constraint::caller_runs` says whether a
+    write runs the check (every create; an update when the op names a path the filter reads, or the path is
+    `version`, `updated_at` or `updated_by`, which the write path sets on every update: `manifest::UPDATE_SETS`,
+    as `records/apply.rs` bumps them), for the
+    server half to call, and `Constraint::name` names any kind. A caller check carrying `depends` is not read
+    (the depends are derived, never stored).
+    `check/callers.rs` runs after every other check: the filter type-checked by the rules' `Compiler::filter`, as
+    a record rule's, and `ZN-E540` (a path through a reference, a `ref_many` or `children` field, a computed field;
+    the compiler's own refusal of a path `ZN-E540` refused is dropped, one mistake one finding), `ZN-E541` (no
+    caller key, at the filter; every `$ctx tenant`, at its value, in a list or beside a branch naming the caller
+    too), `ZN-E542` (`field` not named by the condition, or a system column, readonly, computed or numbered: a
+    field the user edits) and the warning `ZN-E543` at a schedule's `run_as` for each caller check naming
+    `$ctx user` or `$ctx company` on a model its role may create, or update when an update can run the check,
+    whether or not another branch passes (the checks gathered once, then matched per schedule). An update can
+    run it when the filter reads a field an op can name (any but a system column) or `version`, `updated_at` or
+    `updated_by`; a check reading only `created_by`, `created_at` and other system columns runs on a create
+    alone, so a role that only updates is not warned for it (wider than "every person-key path is
+    `created_by`": a check that also reads `state` runs on an update setting `state`, and its `created_by`
+    branch folds to false there too). The privacy check judges a caller check's
+    filter as a record rule's (`ZN-E262`); the planner renders nothing (R0); `registry/disable.rs` switches a
+    caller check off like a logic check and names both in its texts. `spec/vectors/checks.json` holds the
+    refusals (`check`, each with every finding), the meaning (`meaning`: a filter, a row, a caller of kind
+    user, role run or portal, and whether it passes, judged in a tenant whose companies are 3, 4 and 9) and when
+    it runs (`runs`: a filter, an op, the fields it sets, and whether it runs). It serves the engine and the
+    server half; the SDK refuses the same as `check` at authoring, but no SDK test reads the file yet (a
+    follow-up). `zn check` passes every meaning and runs case, each meaning case compiles for a user and a role
+    run, a failing role run case naming `$ctx user` or `$ctx company` compiles to false whatever the row (a
+    negation too) and a passing one does not, and `caller_runs` gives every runs case. `ZN-E544` stays free. End to end:
+    `spec/examples/contacts` declares `own_company` on `contacts:contact` (the company empty or one of the
+    caller's; version raised to 0.1.1, dists rebuilt), which zn-build records, the schema takes and `zn check`
+    passes (`tests/contract.rs`); `template.test.ts` checks the schema takes a caller check with exactly its keys
+    and refuses another key, and `disabled.test.ts` that a caller check reaching a disabled extension's field is
+    `ZN-M042` like a `where` check. The upgrade that brings this runs every tenant's data half once: the
+    shipped-data loader (`shipped/load.rs`, in `zn_install::sync::SOURCES`) names a constraint through
+    `Constraint::name`, so its source hash changes.
 
 ### 2.3 Jobs and schedules (2026-11-22)
 
@@ -7179,7 +7214,7 @@ by part 10. Nothing here is built.
   model, label, default grouping and kind keys (11.2). It does not write the template tree (the root's children) yet:
   that comes with the views pipeline and its readers (the tree checks of 4 "Views": fields, widgets, actions and
   patch targets; patches; the client compile and the open item "Compiled client per module set"), as one more
-  optional key, `template`, under 11.3's rule for new keys. Also not in VK1: a view's default order and filter
+  optional key, `template`, under 11.3's rule for new keys (written since 4.4 PR 3). Also not in VK1: a view's default order and filter
   (#642), part 10's `mode`, `zoom`, `type` and measures (#627 build step 1, `ZN-E515`, `ZN-E516`), the
   declared-path indexes of `start` and `end` (VK4) and of a board's grouping (VK10), a screen's `views` (4.3 step
   5) and the part kinds (4.1 steps 2 and 3). Reason: one manifest change now for every root key already decided,
@@ -7992,12 +8027,24 @@ sides of its edge, by the build and by the check.
   (`<patch>` node 1 at depth 1, op elements at depth 2, their content from depth 3). A merged tree counts the view's
   root, every live node and one per stand-in and slot (part 6). Rust adds the root when it counts a manifest's
   nodes, so a file the build accepts at the edge passes the check at the same edge (a vector at 10,000 and 10,001).
+  Such a vector is kept small by a `fill` in its file (`{"times": N, "source": S, "node": NODE}`, N a whole number
+  from 0): both runners replace the one `@@fill@@` of the source with S repeated N times, literally (no replacement
+  patterns), and the one `{"fill": true}` node of the entry with N copies of NODE, in place, before the case runs.
+  That node stands only in a list of nodes (the value of a `template`, `children` or `content` key); anywhere else,
+  or a count of marks other than one, fails the case, and a file without `fill` holds neither mark; both runners
+  give each malformed form the same message (lead under autopilot, 2026-12-26: the expanded cases would add about
+  3 MB to `views.json`).
+- `unset` is bounded as a whole by the build (its text, separators included, at most `MAX_VIEW_ATTR_BYTES`, as
+  every op value), and key by key by `zn check` (each key of the manifest's list at most `MAX_VIEW_ATTR_BYTES`). The
+  build is the stricter side: a file it accepts gives a manifest the check accepts, while a hand-edited manifest may
+  hold keys whose joined text is past the build's bound, which the check accepts as long as each key and their count
+  (`MAX_VIEW_ATTRS`) are within bounds.
 
 | Constant | Value | Bounds | Code | Reason |
 |---|---|---|---|---|
 | `MAX_VIEW_NODES`, `MAX_VIEW_DEPTH` | 10,000, 32 (VK1) | one view file's tree; one patch file's tree with its ops and content | `ZN-E519` (view), `ZN-E535` (patch) | as VK1 |
 | `MAX_VIEW_ATTR_BYTES` | 4,096 | one attribute value or directive expression, in bytes | `ZN-E519` / `ZN-E535` | a longer expression belongs in the view's script |
-| `MAX_VIEW_ATTRS` | 64 | attributes and directives of one element, a `set` op included | `ZN-E519` / `ZN-E535` | above any component's props |
+| `MAX_VIEW_ATTRS` | 64 | attributes and directives of one element; a `set` op's keys (attributes, directives and `unset` keys, its target apart) | `ZN-E519` / `ZN-E535` | above any component's props |
 | `MAX_VIEW_ID_BYTES` | 63 | an explicit id, `[a-z][a-z0-9_]*` | `ZN-E533` | the name grammar of 4 "Names"; no `@`, `:` or `>`, which targets use |
 | `MAX_TARGET_STEPS` | 8 | steps of one target path | `ZN-E535` | deeper than any nesting a target needs to assert |
 | `MAX_VIEW_PATCHES` | 512 | patch files of one module, counted apart from `MAX_VIEWS` | `ZN-E535` | the reason of `MAX_VIEWS`: walked at every load |
@@ -8079,8 +8126,9 @@ build per file and by `zn check` on every tree and every op's content (`ZN-E530`
   caption code dd div dl dt em figcaption figure footer h1 h2 h3 h4 h5 h6 header hr i img kbd li main mark nav ol p
   pre q s section small span strong sub sup table tbody td tfoot th thead time tr u ul`. Anything else is refused,
   with a test each for `iframe`, `frame`, `frameset`, `object`, `embed`, `applet`, `base`, `meta`, `link`, `script`,
-  `style`, `form`, `input`, `textarea`, `select`, `button`, `svg`, `math`, `noscript` and Vue's `component`, `slot`,
-  `teleport`, `keep-alive`, `suspense`, `transition`. A tag with a capital is refused (write the kebab-case name).
+  `style`, `form`, `input`, `textarea`, `select`, `button`, `svg`, `math`, `noscript`, `fencedframe`, `portal` and
+  Vue's `component`, `slot`, `teleport`, `keep-alive`, `suspense`, `transition`. A tag with a capital is refused
+  (write the kebab-case name).
 - **Attributes**: the global set (`class`, `title`, `lang`, `dir`, `role`, `aria-*` and `data-*` with a suffix
   `[a-z][a-z0-9-]*`, not `data` itself), the element's own list, `id`, and a component's props. No `style` and no
   `on*` (VK1), no `is` in any form, no `srcdoc`, no `srcset`, no `ping`, no `:style` in a module view (tokens and
@@ -8247,8 +8295,9 @@ blamed at the op that caused it; a reference prop (`name`, `widget`, `action`, `
 `ZN-E532`; a tag with no component or allowed element, a prop a component does not take, a required prop missing and
 a child it does not take are `ZN-E531`. Every value is bounded at `MAX_VIEW_ATTR_BYTES` before any grammar reads it:
 an attribute, a directive's expression and an interpolation (`ZN-E519` in a view, `ZN-E535` in a patch's content, at
-the attribute, the directive or the node), an op's `target`, `to` and each `unset` key (`ZN-E535` at the key, the op
-judged no further, so no `ZN-E536` follows) and a patch's view name (`ZN-E535` at `/view_patches/<i>/view`). A `set`
+the attribute, the directive or the node), an op's `target`, `to`, each `unset` key and a `set`'s attribute values
+and directive expressions (`ZN-E535` at the key, the op judged no further, so no `ZN-E536` follows) and a patch's view
+name (`ZN-E535` at `/view_patches/<i>/view`). A `set`
 counts its attributes, directives and `unset` keys against `MAX_VIEW_ATTRS`, the target apart, and `unset` is a set
 of keys (a repeated key is not refused). The shared vectors pin each pointer both sides give (part 3); a vector file
 may write a long case compactly with `fill`, which both runners expand first (its header).
@@ -8266,6 +8315,15 @@ may write a long case compactly with `fill`, which both runners expand first (it
   blank line near a view's top moves every node's `line`, so the manifest changes and the module raises its version
   for an edit that shows nothing), measured on the examples and handed to C1 (#260), which owns the manifest's size
   and churn.
+- Rule 20 as measured by PR 3 on the examples (`views.test.ts` pins their trees): 15 template nodes over the four
+  sales views take 851 bytes as compact JSON (the manifests the release state document holds, before any storage
+  overhead), 57 bytes per node, and 1,868 bytes in
+  the committed `dist/manifest.json` (two-space indent), 125 per node. The state document grows by those 851 bytes
+  for sales and 285 for sales_invoicing's patch of 2 ops; the committed manifests grow by 2,324 bytes (sales, 12.9%),
+  646 (sales_invoicing, 64.8%: a small bridge) and 296 (the upgrade fixture's `/2`, 5.5%). Line churn: a blank
+  line under `<template>` of `order_form.vue` moves all 6 nodes' `line`, and the same in the patch moves its 4 (the
+  root, 2 ops, 1 content node), so an edit that shows nothing changes the manifest and raises the version. Handed to
+  C1 (#260) as measured; nothing here needs a change before it.
 
 **10. Traces.** The base view, `sales:order_form` of `sales`: `<form-view model="sales:order" name="order_form">`
 holding `<group id="main">` with `<field name="customer" />` and `<field name="quoted_on" />`, then `<tabs>` with `<tab
@@ -8377,6 +8435,31 @@ first (it writes the code rows naming `zn check`; PR 3 widens them to name the S
    code and line; each bound at its edge; each refused element, attribute, modifier and URL form beside accepted
    ones; text and interpolations kept; the tree equal to the template compiled alone; sorted output, and a module
    without templates or patches byte-identical; `--frozen` over the examples.
+   As built (lead under autopilot, 2026-12-26, each choice where part 5 left a gap, so the build and `zn check` read
+   alike):
+   - `key` is a global attribute, static or bound; an explicit `id` is static only (`:id` is `ZN-E533`), since a
+     patch target must be known at build.
+   - A `<template>` element needs `v-if`, `v-else-if`, `v-else`, `v-for` or `v-slot`, so a bare one is no wrapper
+     a patch could not see through. `v-else` and `v-once` take no value; every other directive but `v-on` and
+     `v-slot` needs a non-blank expression.
+   - An interpolation's expression is bounded by `MAX_VIEW_ATTR_BYTES`, as an attribute's value. A static URL is
+     checked on components too, since a component may render it as a link.
+   - A `set` key is written in its normal (kebab-case) form, so one key has one spelling across modules.
+   - The rule 3 forms stay `ZN-E519` and run before the policy (part 8), so a binding of `innerHTML` written as
+     `:inner-h-t-m-l.camel` is `ZN-E519` at build; `views.json` keeps the camel modifier case on `:label.camel`.
+   - Vue's own judgement of a built-in (its core components) refuses beside `refused_tags`, so a built-in Vue adds
+     later is refused before the list names it.
+   - A text node's line is where its white space starts, as Vue's location gives it; `views.json` keeps mixed text
+     on one line, so both sides agree whatever a runner decides for text after a line break.
+   - A name grammar refuses a name over `MAX_VIEW_ATTR_BYTES` before its pattern runs, as zn-engine's
+     `MAX_MATCH_BYTES` (`grammars.json` holds a 4,097-byte name). The policy is read once from `view-policy.json`
+     (`view-policy.ts`); `refused_attributes` is compared without case.
+   - An attribute's refusal names its element's line, since the manifest keeps no line per attribute (a directive
+     keeps its own), so the build and `zn check` name the same line; a second element with an explicit id is blamed
+     at its line.
+   - An op's own values (`<patch view>`, `target`, `to`, `place`, `index`, `unset`) and a `set`'s attribute values
+     and directive expressions are bounded by `MAX_VIEW_ATTR_BYTES` before any grammar reads them (`ZN-E535`). A `set` counts its keys as the manifest holds
+     them, as `zn check` does: attributes, directives and `unset` keys, the target apart, at most `MAX_VIEW_ATTRS`.
 
 Frontend phase, with the design that settles "Compiled client per module set": JSON patch files
 (`views/<name>.patch.json`, which 4 "Views" also accepts); the script and style join (a reader, then a writer); the
@@ -25813,6 +25896,13 @@ measurement asks for one).
   the release binary's inlining across crates. When the gate moves with no change to a benched path,
   re-measure through `bench-measure.yml`, and revisit `codegen-units` if that recurs. The cache key holds
   no profile, so a later `[profile.bench]` change renames it again.
+- **The bench environment is recorded, not pinned** (lead, 2026-12-27, autopilot; #800, rule 20). Installing the
+  pinned valgrind brings libc6-dbg from the distribution's updates, which upgrades libc6, so the C library under
+  the counts moves (guess until measured: how far it moves a count). `tools/bench.py` prints the versions of
+  libc6, libc6-dbg and valgrind and the baselines file holds those of its numbers (`environment`). A count out
+  of range under other versions still fails, and names the change: passing it would let a real regression in
+  with any package update. Other versions with counts in range are a note, so an update alone breaks nothing.
+  Pinning libc was not chosen: the archive drops superseded updates, so a pinned version stops installing.
 - **Heap blocks are exact** (b-flake, 2026-12-26, autopilot; #728, rule 20). The gate's heap-block check
   stays exact (to 0.01 per iteration), so every allocation a bench makes, start-up included, must not depend
   on timing: `tools/bench.py` subtracts a 0-iteration run from an N-iteration run, and a block made in only
@@ -25832,6 +25922,18 @@ measurement asks for one).
   so the baseline is unchanged. A bench whose start-up starts a thread, waits on a channel or touches a
   lazily made global must make it in the same way in every order; the cure for a fraction is the
   allocation that depends on timing, never a looser check.
+- **A seeded start-up needs enough iterations** (b-788, 2026-12-27, autopilot; #406, rule 20). The host cache
+  picks a host's shard and keys each shard's index with hashers seeded per process (`tenant/cache.rs`,
+  `tenant/clock.rs`), on purpose, so nobody can aim hosts at one shard. `zn-server/host` looked up one fixed
+  host, so the seed chose its shard and probe sequence and the count moved by over 4 % (1,397 against 1,456;
+  main red twice). Looking up each of the 1,000 cached hosts in turn averages the lookups, but three
+  `bench-measure.yml` runs of one commit still spread by 2.3 % (1,385.7, 1,392.2, 1,417.7 at 10,000
+  iterations): the 0-iteration run and the N-iteration run are two processes with two seeds, so filling the
+  cache (each shard's size and growth follow the seed) costs a different amount in each, and that remainder
+  reaches the count divided by N. At 100,000 iterations three runs read 1,401.9, 1,403.7 and 1,402.3 (0.13 %),
+  and the baseline holds the median. The production seeds stay (a fixed seed would let hosts be aimed at a
+  shard); a bench whose start-up depends on a per-process seed runs enough iterations that its start-up's
+  spread, divided by N, stays far below the gate's 2 %, measured over at least three runs of one commit.
 
 ## 9. Repository
 

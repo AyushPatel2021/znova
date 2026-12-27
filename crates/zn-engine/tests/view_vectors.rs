@@ -93,7 +93,7 @@ fn every_check_case_finds_exactly_what_it_expects() {
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
     assert_eq!(
         (both, only_check, build),
-        (33, 6, 1),
+        (64, 6, 1),
         "the cases of each side"
     );
 }

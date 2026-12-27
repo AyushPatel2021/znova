@@ -20,7 +20,12 @@ statement budgets do). Heap blocks per iteration must match to 0.01. A bench wit
 does a baseline without a bench.
 
 Instruction counts are deterministic for one binary; the toolchain and the dependencies are pinned, the
-runner image is pinned in CI, and the band covers CPU feature detection. Valgrind is a CI tool (the pinned
+runner image is pinned in CI, and the band covers CPU feature detection. The C library is not pinned:
+installing valgrind upgrades libc6 from the distribution's updates (#800). So `check`, `update` and
+`measure` print the installed versions of libc6, libc6-dbg and valgrind, the baselines file holds those of
+its numbers in one top-level `environment` object (`update` writes it, `measure` puts it in its JSON), and
+a count out of range under another environment says so. It still fails. A different environment with
+every count in range is only a note. Valgrind is a CI tool (the pinned
 Ubuntu image's package), never linked or shipped. Standard library only.
 """
 
@@ -36,6 +41,8 @@ ABOVE = 0.02
 BELOW = 0.05
 BLOCKS_EXACT = 0.01
 DEFAULT_ITERATIONS = 10_000
+ENVIRONMENT = "environment"
+PACKAGES = ("libc6", "libc6-dbg", "valgrind")
 
 
 def benches(root: Path, jobs: str | None) -> dict[str, str]:
@@ -156,6 +163,8 @@ def disagreements(baselines: dict, declared_counts: dict[str, int]) -> list[str]
 
 
 def check(baselines: dict, measured: dict) -> list[str]:
+    """The failures of `measured` against the baselines file, its `environment` object left out."""
+    baselines = {name: base for name, base in baselines.items() if name != ENVIRONMENT}
     errors = []
     for name in sorted(set(baselines) - set(measured)):
         errors.append(f"{name}: a baseline without a bench; remove it (tools/bench.py update)")
@@ -176,6 +185,8 @@ def main() -> int:
         sys.exit(__doc__)
     root = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
                                check=True).stdout.strip())
+    environment = current_environment()
+    print(f"bench: environment: {json.dumps(environment)}", flush=True)
     path = root / BASELINES
     baselines = json.loads(path.read_text()) if path.exists() else {}
     found = benches(root, os.environ.get("ZN_BENCH_JOBS", "2"))
@@ -189,16 +200,108 @@ def main() -> int:
         measured[name] = measure_one(exe, iterations(name, baselines, declared_counts))
         print(f"bench: {name}: {json.dumps(measured[name])}", flush=True)
     if command == "update":
-        path.write_text(json.dumps(measured, indent=2, sort_keys=True) + "\n")
+        path.write_text(document(environment, measured) + "\n")
         print(f"bench: wrote {BASELINES}")
         return 0
     if command == "measure":
-        print(json.dumps(measured, indent=2, sort_keys=True))
+        print(document(environment, measured))
         return 0
-    errors = check(baselines, measured)
+    errors, notes = verdict(baselines, measured, environment)
+    for note in notes:
+        print(f"bench: note: {note}")
     for e in errors:
         print(f"bench: {e}", file=sys.stderr)
     return 1 if errors else 0
+
+
+def dpkg_version(package: str) -> str:
+    """The installed version of a package, or "unknown" (no dpkg, or not installed): never empty, never null."""
+    try:
+        run = subprocess.run(["dpkg-query", "-W", "-f=${Version}\\n", package], capture_output=True, text=True,
+                             check=False, timeout=60)
+    except (OSError, subprocess.SubprocessError):  # no dpkg, not runnable, or past its timeout
+        return "unknown"
+    # One line per installed architecture.
+    versions = sorted(set(run.stdout.split()))
+    return ",".join(versions) if run.returncode == 0 and versions else "unknown"
+
+
+def current_environment() -> dict[str, str]:
+    return {package: dpkg_version(package) for package in PACKAGES}
+
+
+def document(environment: dict[str, str], measured: dict) -> str:
+    """The baselines file's text."""
+    return json.dumps({ENVIRONMENT: environment, **measured}, indent=2, sort_keys=True)
+
+
+def verdict(baselines: dict, measured: dict, environment: dict[str, str]) -> tuple[list[str], list[str]]:
+    """`check`'s failures and notes, with what the environment says about them."""
+    errors, notes = check(baselines, measured), []
+    recorded = baselines.get(ENVIRONMENT)
+    # A count out of range: a bench with numbers on both sides that `compare` refuses.
+    moved = any(isinstance(base := baselines.get(name, {}).get("ir"), (int, float))
+                and compare(name, baselines[name], got) for name, got in measured.items())
+    if not isinstance(recorded, dict):
+        if moved:
+            errors.append("environment unknown: the baselines record none, so a count may differ because of "
+                          f"{', '.join(PACKAGES)}: re-measure with bench-measure")
+        return errors, notes
+    changed = ", ".join(f"{p} {recorded.get(p, 'unknown')} -> {environment[p]}" for p in PACKAGES
+                        if recorded.get(p) != environment[p])
+    if changed:
+        message = f"environment changed ({changed})"
+        if moved:
+            errors.append(f"{message}: re-measure with bench-measure")
+        else:
+            notes.append(f"{message}; every count is in range")
+    return errors, notes
+
+
+def environment_self_test() -> None:
+    old = {"libc6": "1", "libc6-dbg": "1", "valgrind": "3"}
+    new = {**old, "libc6": "2", "libc6-dbg": "2"}
+    numbers = {"iterations": 10, "ir": 1000.0, "blocks": 1.0}
+    base = {ENVIRONMENT: old, "a": numbers}
+    within, out = {"a": numbers}, {"a": {**numbers, "ir": 2000.0}}
+    assert verdict(base, within, old) == ([], []), verdict(base, within, old)
+    errors, notes = verdict(base, out, old)
+    assert len(errors) == 1 and notes == [] and "environment" not in errors[0], (errors, notes)
+    errors, notes = verdict(base, within, new)
+    assert errors == [] and len(notes) == 1 and "libc6 1 -> 2, libc6-dbg 1 -> 2)" in notes[0], (errors, notes)
+    for got in (out, {"a": {**numbers, "ir": 1.0}}, {"a": {**numbers, "blocks": 2.0}}):
+        errors, notes = verdict(base, got, new)
+        assert len(errors) == 2 and notes == [], (errors, notes)
+        assert errors[1] == ("environment changed (libc6 1 -> 2, libc6-dbg 1 -> 2): re-measure with "
+                             "bench-measure"), errors
+    errors, notes = verdict({ENVIRONMENT: {"libc6": "1", "libc6-dbg": "1"}, "a": numbers}, out, old)
+    assert "(valgrind unknown -> 3)" in errors[-1], errors
+    # No environment in the file: silent when in range, said in a failure, never a crash.
+    assert verdict({"a": numbers}, within, new) == ([], [])
+    errors, notes = verdict({"a": numbers}, out, new)
+    assert len(errors) == 2 and "environment unknown" in errors[1] and notes == [], (errors, notes)
+    # Only a count out of range blames the environment: a bench or a baseline missing does not.
+    for file, got in ((base, {}), (base, {**within, "b": numbers}),
+                      ({**base, "a": {**numbers, "ir": None}}, within)):
+        errors, notes = verdict(file, got, new)
+        assert len(errors) == 1 and "environment" not in errors[0] and len(notes) == 1, (errors, notes)
+    text = json.loads(document(new, within))
+    assert text == {ENVIRONMENT: new, "a": numbers}, text
+    assert verdict(text, within, new) == ([], [])
+    real = subprocess.run
+    try:
+        for code, stdout, want in ((0, "8.14\n", "8.14"), (0, "2\n2\n", "2"), (0, "3\n2\n", "2,3"),
+                                   (0, "", "unknown"), (1, "8\n", "unknown")):
+            subprocess.run = lambda *a, code=code, stdout=stdout, **k: subprocess.CompletedProcess(a, code, stdout, "")
+            assert dpkg_version("libc6") == want, (code, stdout, dpkg_version("libc6"))
+
+        def missing(*_a, **_k):
+            raise FileNotFoundError("dpkg-query")
+
+        subprocess.run = missing
+        assert current_environment() == dict.fromkeys(PACKAGES, "unknown"), current_environment()
+    finally:
+        subprocess.run = real
 
 
 def self_test() -> None:
@@ -253,6 +356,7 @@ def self_test() -> None:
             assert "not a positive integer" in str(stop), stop
         else:
             raise AssertionError(f"declared iterations {bad!r} was accepted")
+    environment_self_test()
     print("bench self-test passed")
 
 

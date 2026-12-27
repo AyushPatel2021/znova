@@ -175,7 +175,7 @@ pub struct ModelExtension {
     pub target: String,
     /// Fields this module adds; their stable ids come from this module's lockfile.
     pub fields: Vec<Field>,
-    /// Logic constraints of the target this module switches off, by name, sorted.
+    /// Logic or caller checks of the target this module switches off, by name, sorted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disable: Vec<String>,
 }
@@ -397,6 +397,19 @@ pub enum Constraint {
         depends: Vec<String>,
         message: String,
     },
+    /// A condition on the written row that names the caller (`$ctx user`, `company` or `companies`),
+    /// judged under the caller's context on every created row and on an update when the op or the write
+    /// path sets a path it reads (docs/decisions.md 2.2 "Caller checks"). Its depends are the paths
+    /// `filter` reads, derived ([`Constraint::caller_depends`]), never stored. No database object: the
+    /// planner renders nothing.
+    Caller {
+        name: String,
+        filter: Filter,
+        message: String,
+        /// The field a failure points the user at: one `filter` names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+    },
 }
 
 /// The fix text of a check constraint the planner cannot render (`ZN-M060` at install, `ZN-E335` in
@@ -404,12 +417,67 @@ pub enum Constraint {
 pub const CHECK_UNPLANNED_FIX: &str =
     "enforce it in a constraint function in logic until the planner renders filter checks";
 
+/// The system columns the write path sets on every update, whatever the op names (decisions 2.2
+/// "Caller checks", "When it runs"): the row's `version` and who changed it when.
+pub const UPDATE_SETS: [&str; 3] = ["version", "updated_at", "updated_by"];
+
 impl Constraint {
     /// Whether the schema planner can render this constraint today. A `where` check cannot until the
     /// filter compiler renders DDL checks (decisions 5); `zn check` refuses what the planner refuses.
     #[must_use]
     pub const fn planner_renders(&self) -> bool {
         !matches!(self, Self::Check { .. })
+    }
+
+    /// The constraint's name, unique on its model.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Unique { name, .. }
+            | Self::Check { name, .. }
+            | Self::Logic { name, .. }
+            | Self::Caller { name, .. } => name,
+        }
+    }
+
+    /// A caller check's depends: the distinct paths its filter reads, in the order it first reads
+    /// them. An update runs the check exactly when the op or the write path sets one of these
+    /// ([`Constraint::caller_runs`]; decisions 2.2 "Caller checks", "When it runs"). Empty for any
+    /// other kind.
+    #[must_use]
+    pub fn caller_depends(&self) -> Vec<&str> {
+        let Self::Caller { filter, .. } = self else {
+            return Vec::new();
+        };
+        let mut out: Vec<&str> = Vec::new();
+        let mut todo = vec![filter];
+        while let Some(f) = todo.pop() {
+            match f {
+                Filter::And(items) | Filter::Or(items) => todo.extend(items.iter().rev()),
+                Filter::Not(inner) => todo.push(inner),
+                Filter::Cond(c) => {
+                    if !out.contains(&c.path.as_str()) {
+                        out.push(&c.path);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a write runs this caller check (decisions 2.2 "Caller checks", "When it runs"): on
+    /// every created row; on an update only when the op or the write path sets a path the filter
+    /// reads. `sets` holds the fields the op names, one it sets to the value it already holds included
+    /// (no old value is read); the write path adds [`UPDATE_SETS`] to every update, while `created_by`
+    /// and `created_at` are set only on a create. Never for any other kind.
+    #[must_use]
+    pub fn caller_runs(&self, create: bool, sets: &[&str]) -> bool {
+        matches!(self, Self::Caller { .. })
+            && (create
+                || self
+                    .caller_depends()
+                    .iter()
+                    .any(|p| sets.contains(p) || UPDATE_SETS.contains(p)))
     }
 }
 

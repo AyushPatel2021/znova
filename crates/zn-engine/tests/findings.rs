@@ -498,6 +498,7 @@ fn every_code_has_a_test() {
         include_str!("views.rs"),
         include_str!("view_tree.rs"),
         include_str!("view_patches.rs"),
+        include_str!("callers.rs"),
     ]
     .concat();
     let docs = include_str!("../../../docs/error-codes.md");
