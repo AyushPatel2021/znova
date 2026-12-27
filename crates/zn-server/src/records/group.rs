@@ -235,7 +235,8 @@ pub async fn group(
             filter,
             limit: Some(limit),
         })
-        .await?;
+        .await
+        .map_err(|e| ApiError::read(&e))?;
     let full = limit > 0 && usize::try_from(limit).ok() == Some(found.rows.len());
     let next = match found
         .rows

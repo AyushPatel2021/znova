@@ -347,6 +347,30 @@ impl ApiError {
         }
         Json::Object(body)
     }
+
+    /// A read's database error (#844): a value Postgres refuses for its type or range (SQLSTATE
+    /// class `22`, which the engine's checks should have caught first) is `400 ZN-F204` with
+    /// generic text and no pointer, logged at `warn` with its code and SQLSTATE only, never the
+    /// value; anything else as [`ApiError::db`]. Only reads use it: on a write a class 22 error
+    /// is answered by the write's own mapping, and here it could hide a server fault.
+    #[must_use]
+    pub fn read(e: &DbError) -> Self {
+        match e.sqlstate() {
+            Some(s) if s.starts_with("22") => {
+                tracing::warn!(
+                    code = zn_engine::check::code::VALUE_TYPE,
+                    sqlstate = %s,
+                    "the database refused a value of a read"
+                );
+                Self::new(
+                    StatusCode::BAD_REQUEST,
+                    zn_engine::check::code::VALUE_TYPE,
+                    "a value is invalid for its type or out of range",
+                )
+            }
+            _ => Self::db(e),
+        }
+    }
 }
 
 impl From<DbError> for ApiError {

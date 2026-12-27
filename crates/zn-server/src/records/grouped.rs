@@ -315,7 +315,7 @@ impl Page {
             // `fit_grouped` keeps every read within the bound; should one slip past, it is the
             // same answer.
             Err(DbError::AnswerCells { asked, max }) => Err(page::too_wide(asked, max)),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(ApiError::read(&e)),
         }
     }
 }

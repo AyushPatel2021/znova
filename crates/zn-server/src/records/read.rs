@@ -210,7 +210,7 @@ pub async fn fetch<'a>(
         Ok(rows) => rows,
         // `fit` keeps every read within the bound; should one slip past, it is the same answer.
         Err(DbError::AnswerCells { asked, max }) => return Err(page::too_wide(asked, max)),
-        Err(e) => return Err(e.into()),
+        Err(e) => return Err(ApiError::read(&e)),
     };
     Ok(Fetched { plan, rows, paged })
 }
@@ -420,7 +420,8 @@ pub async fn count(
                 filter: scope.rows,
                 limit: None,
             })
-            .await?;
+            .await
+            .map_err(|e| ApiError::read(&e))?;
         let n = match rows.first().and_then(|r| r.first()) {
             Some(Some(Value::Int(n))) => *n,
             _ => 0,
@@ -448,7 +449,8 @@ pub async fn count(
                 keyset: None,
                 arms: Vec::new(),
             })
-            .await?;
+            .await
+            .map_err(|e| ApiError::read(&e))?;
         found.count.map_or((0, false), |c| (c.n, c.capped))
     };
     Ok(respond(
