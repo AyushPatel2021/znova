@@ -2057,7 +2057,11 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   is measured; built in the `bench` profile, no LTO and 16 code generation units, decisions 8 "The bench
   profile") under valgrind through `tools/bench.py check`: instructions per iteration above
   `tools/bench-baselines.json` by 2 % or below it by 5 % fail, heap blocks per iteration exact, a bench
-  without a baseline or a baseline without a bench fails. `tools/check_repo.py` fails on a reporting
+  without a baseline or a baseline without a bench fails. `check`, `update` and `measure` print the dpkg
+  versions of libc6, libc6-dbg and valgrind (installing valgrind upgrades libc6, #800); the baselines file
+  holds those of its numbers in one top-level `environment` object, written by `update`; a count out of range
+  under other versions, or under a file that records none, says so and still fails; other versions with every
+  count in range are a note. `tools/check_repo.py` fails on a reporting
   method outside tests (`pub fn x(&self) -> XStats`, a `pub fn x(&self)` whose return type holds an `XStat` or
   `XStats` type, such as `-> [(&str, KeyStat); 4]`, or any `pub fn stats(&self ...)`) that
   `crates/zn-server/src/metrics.rs` does not read (the call `.x(` and the `XStats` type in its code,
@@ -2070,7 +2074,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
 - Manual bench measurement (`.github/workflows/bench-measure.yml`, `workflow_dispatch`, no inputs): builds and
   measures the branch it is dispatched on (`--ref <branch>`; no SHA, and no fork's commit can be named) as
   the `perf` job does (`tools/bench.py measure`), compares
-  nothing, and uploads `bench-measured.json` in the shape of `tools/bench-baselines.json`. Red only on a real
+  nothing, and uploads `bench-measured.json` in the shape of `tools/bench-baselines.json` (`environment`
+  included: copy it with the numbers). Red only on a real
   error (build failure, no valgrind, a bench that dies, nothing measured). It runs in the branch's own
   cache scope, restores the perf job's cargo cache and never saves it. The branch must hold the workflow file
   (merge `main` first if it predates it). `tools/check_repo.py` (`check_bench_measure`,
