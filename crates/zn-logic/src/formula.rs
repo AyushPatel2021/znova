@@ -143,9 +143,14 @@ fn malformed(pointer: &str, why: &'static str) -> Fault {
     }
 }
 
-/// `f`'s value over `row`; `d` is the record's currency decimals when the formula cuts to them
+/// `f`'s value over `row`; `places` is the record's currency decimals when the formula cuts to them
 /// (the owner's, also inside a sum's term).
-fn node(f: &Formula, row: &impl RowSource, at: &str, d: Option<u16>) -> Result<Option<Dec>, Fault> {
+fn node(
+    f: &Formula,
+    row: &impl RowSource,
+    at: &str,
+    places: Option<u16>,
+) -> Result<Option<Dec>, Fault> {
     match f {
         Formula::Field(n) => Ok(row.value(&n.field)),
         Formula::Value(v) => v.value.parse::<Dec>().map(Some).map_err(|_| {
@@ -158,24 +163,29 @@ fn node(f: &Formula, row: &impl RowSource, at: &str, d: Option<u16>) -> Result<O
             let mut total = Dec::zero();
             let mut terms = 0usize;
             for child in row.rows(&s.path) {
-                if let Some(v) = node(&s.of, child, &format!("{at}/of"), d)? {
+                if let Some(v) = node(&s.of, child, &format!("{at}/of"), places)? {
                     total = if terms == 0 { v } else { total.add(&v)? };
                     terms += 1;
                 }
             }
             Ok(Some(total))
         }
-        Formula::Op(o) => op(o, row, at, d),
+        Formula::Op(o) => op(o, row, at, places),
     }
 }
 
-fn op(o: &OpNode, row: &impl RowSource, at: &str, d: Option<u16>) -> Result<Option<Dec>, Fault> {
+fn op(
+    o: &OpNode,
+    row: &impl RowSource,
+    at: &str,
+    places: Option<u16>,
+) -> Result<Option<Dec>, Fault> {
     if o.args.len() != o.op.arity() {
         return Err(malformed(at, "has the wrong number of arguments"));
     }
     let mut values = Vec::with_capacity(o.args.len());
     for (i, a) in o.args.iter().enumerate() {
-        match node(a, row, &format!("{at}/args/{i}"), d)? {
+        match node(a, row, &format!("{at}/args/{i}"), places)? {
             Some(v) => values.push(v),
             None => return Ok(None),
         }
@@ -185,7 +195,7 @@ fn op(o: &OpNode, row: &impl RowSource, at: &str, d: Option<u16>) -> Result<Opti
         None => None,
         Some(FormulaScale::Digits(s)) => Some(s),
         // The record's currency decimals, read once before any operand ([`eval_money`]).
-        Some(FormulaScale::Currency) => Some(d.ok_or(Fault::NoDecimals)?),
+        Some(FormulaScale::Currency) => Some(places.ok_or(Fault::NoDecimals)?),
     };
     let (a, b) = match values.as_slice() {
         [a] => (a, None),
@@ -350,13 +360,13 @@ pub fn eval_money(
     row: &impl RowSource,
     money: &Money<'_>,
 ) -> Result<Option<Dec>, Fault> {
-    let d = if f.has_currency_cut() {
+    let places = if f.has_currency_cut() {
         Some(decimals(row.value(money.decimals))?)
     } else {
         None
     };
     mixes(f, row, money)?;
-    node(f, row, "", d)
+    node(f, row, "", places)
 }
 
 /// The record's currency decimals, checked.

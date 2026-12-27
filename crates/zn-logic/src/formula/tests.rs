@@ -724,9 +724,9 @@ fn a_sum_of_childrens_money_is_checked_for_mixed_currencies() {
     assert!(eval_money(&sum("charge"), &nine, &into_decimal).is_ok());
     assert_eq!(eval_money(&sum("charge"), &other, &into_decimal), mixed);
     // A record without a currency mixes nothing into money.
-    let none = Rec::from_case(&json!({"row": {"currency": null},
+    let without = Rec::from_case(&json!({"row": {"currency": null},
         "children": {"lines": [{"row": {"charge": "1", "currency": "9"}}]}}));
-    assert!(eval_money(&sum("charge"), &none, &into_money).is_ok());
+    assert!(eval_money(&sum("charge"), &without, &into_money).is_ok());
     // An empty operand before the sum does not skip the check.
     let add = parse(json!({"op": "add", "args": [{"field": "gone"},
         {"op": "sum", "path": "lines", "of": {"field": "charge"}}]}));
