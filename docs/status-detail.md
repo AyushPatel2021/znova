@@ -1643,7 +1643,7 @@ a finished item moves to `docs/status-history.md`.
       and entry with the expected finding (its format in its description).
     - PR 2, Rust half: ids, policy, the merge (stand-ins, the gone map, slots, the perspective), the components
       registry, the app mode of `zn_template::url`, the tree and patch checks,
-      `locate.rs`, the `views_merge` bench; merged before PR 3. In review as PR #788:
+      `locate.rs`, the `views_merge` bench; merged before PR 3, in #788:
       `views/ids.rs`, `views/policy.rs`, `views/merge.rs`, `view_components.rs`, `check/view_tree.rs` and
       `check/view_patches.rs` after `check::views`, patches stored by `registry::views`; tests
       `tests/view_vectors.rs` (every `both` and `check` case of `views.json`), `tests/view_tree.rs` (each file's
@@ -1686,7 +1686,7 @@ Follow-ups from merged work (small, each its own pull request or folded into a n
   merged (#713, #721). Part 2 merged (#730): the tables `zn_cascade` and `zn_cascade_work`
   (`sql-0011-cascade`), the transaction id in every writing transaction's opening statement, the checks for
   records being deleted composed into statements already sent, and `409 ZN-H444` (tests in
-  `crates/zn-server/tests/cascade.rs`). Part 3a, branch `feat/cascade-3a` (the install hold): a shipped
+  `crates/zn-server/tests/cascade.rs`). Part 3a merged in #768 (the install hold): a shipped
   reference to a record being deleted waits unrecorded; `sql-0012-cascade-tenants` (the cross-tenant listing
   `zn_cascade_tenants`, the check pass's scratch table `zn_cascade_value`, `zn_cascade.ahead` and `queue_job`);
   the edge key, the phase key and the foreign key action read on the migrator (tests in

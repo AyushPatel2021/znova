@@ -627,9 +627,118 @@ async fn a_new_targets_contract_refuses_a_job_outliving_the_wait_with_the_lock_f
     );
     assert!(waits.waited_ms >= 300, "{waits:?}");
     // Each poll: the try, the listing, the tenant's read and the release; at least the first and
-    // the one at the deadline.
+    // the one at the deadline, and the backoff (50 ms doubling) gives at most five in 300 ms.
     assert!(
-        sent.statements >= 8 && sent.statements % 4 == 0,
+        (8..=20).contains(&sent.statements) && sent.statements % 4 == 0,
+        "{} statements",
+        sent.statements
+    );
+    assert!(!contract_held(&probe).await?, "free after the refusal");
+    Ok(())
+}
+
+// ── a contract waits only while a job it finds is checking or deleting (review of #796) ──
+
+/// A job of `tenant` on `model` in `state`.
+async fn job_on(owner: &zn_sql::admin::Admin, tenant: i64, model: &str, state: &str) -> TestResult {
+    owner
+        .script(&format!(
+            "SELECT set_config('zn.tenant_id', '{tenant}', false); \
+             INSERT INTO zn_cascade (tenant_id, model, state, edges) \
+             VALUES ({tenant}, '{model}', '{state}', decode(repeat('ab', 32), 'hex'))"
+        ))
+        .await?;
+    Ok(())
+}
+
+#[test]
+fn blocked_sorts_below_every_other_phase_state() {
+    // phase_state reads a tenant's states in descending order and judges the first.
+    use zn_sql::cascade::PHASE;
+    assert!(PHASE.contains(&super::BLOCKED));
+    for state in PHASE.iter().filter(|s| **s != super::BLOCKED) {
+        assert!(*state > super::BLOCKED, "{state}");
+        assert!(state.bytes().all(|b| b.is_ascii_lowercase()), "{state}");
+    }
+}
+
+#[tokio::test]
+async fn a_new_targets_contract_refuses_at_once_when_every_job_found_is_blocked() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, m, probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let run = [TenantId(1), TenantId(2)];
+    let check = super::ContractCheck {
+        db: t.db(),
+        tables: vec!["zt_head".to_owned(), "zt_more_1".to_owned()],
+        run: &run,
+        wait: std::time::Duration::from_secs(60),
+        new_target: true,
+    };
+    job_on(&owner, 1, "zt_head", "blocked").await?;
+    job_on(&owner, 2, "zt_head", "blocked").await?;
+    job_on(&owner, 2, "zt_more_1", "blocked").await?;
+    let mut waits = super::CascadeWaits::default();
+    let (refused, sent) =
+        zn_testkit::measure(super::lock_contract(&m, &check, 5, &mut waits)).await;
+    assert!(
+        matches!(&refused, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: true, .. }) if tenants == &[1, 2]),
+        "{refused:?}"
+    );
+    // One check and no poll, whatever the wait: the try, the listing, each tenant's read and the
+    // release.
+    zn_testkit::Budget {
+        statements: 5,
+        round_trips: 5,
+    }
+    .check("every job found blocked, one check", sent)?;
+    assert!(!contract_held(&probe).await?, "free after the refusal");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_targets_contract_waits_while_one_job_found_is_checking() -> TestResult {
+    use zn_sql::query::TenantId;
+    let (t, m, probe) = database().await?;
+    let owner = zn_sql::admin::Admin::connect(t.owner_url()).await?;
+    let run = [TenantId(1), TenantId(2)];
+    let check = super::ContractCheck {
+        db: t.db(),
+        tables: vec!["zt_head".to_owned(), "zt_more_1".to_owned()],
+        run: &run,
+        wait: std::time::Duration::from_secs(60),
+        new_target: true,
+    };
+    // Tenant 1: a blocked job beside a checking one, which its read finds first; tenant 2: blocked.
+    job_on(&owner, 1, "zt_head", "blocked").await?;
+    job_on(&owner, 1, "zt_more_1", "checking").await?;
+    job_on(&owner, 2, "zt_head", "blocked").await?;
+    let finish = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        owner
+            .script(
+                "SELECT set_config('zn.tenant_id', '1', false); \
+                 UPDATE zn_cascade SET state = 'done' WHERE tenant_id = 1",
+            )
+            .await
+    };
+    let mut waits = super::CascadeWaits::default();
+    let ((held, sent), finished) = tokio::join!(
+        zn_testkit::measure(super::lock_contract(&m, &check, 5, &mut waits)),
+        finish
+    );
+    finished?;
+    // Waited while tenant 1's job was checking; once only blocked jobs are left, refused at the next
+    // check, long before the minute's wait: each poll is five statements at most (the try, the
+    // listing, two reads, the release), and the backoff from 50 ms gives a handful in that time,
+    // where a minute takes over sixty.
+    assert!(
+        matches!(&held, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: true, .. }) if tenants == &[2]),
+        "{held:?}"
+    );
+    assert!(waits.waited_ms >= 300, "{waits:?}");
+    assert!(
+        (9..=60).contains(&sent.statements),
         "{} statements",
         sent.statements
     );

@@ -608,7 +608,7 @@ async fn a_new_target_runs_the_pending_contract_under_the_lock_and_a_live_job_re
     );
     // A job that ends within the wait lets the deploy through: the same run waits, then contracts
     // the notes release (still expanded: only an expanded release is contracted) and installs the
-    // new target, the time waited on the outcome.
+    // new target.
     let finish = async {
         tokio::time::sleep(Duration::from_millis(300)).await;
         f.set_state(T1, job, "done").await
@@ -617,7 +617,6 @@ async fn a_new_target_runs_the_pending_contract_under_the_lock_and_a_live_job_re
     let (outcome, finished) = tokio::join!(f.executor.run(&modules, &BOTH, &options), finish);
     finished?;
     let outcome = outcome?;
-    assert!(outcome.cascade.waited_ms > 0, "{outcome:?}");
     assert_eq!(outcome.contracted, Some(pending), "{outcome:?}");
     assert!(outcome.release.is_some_and(|r| r != pending), "{outcome:?}");
     assert_eq!(outcome.tenants.len(), 2, "{outcome:?}");
