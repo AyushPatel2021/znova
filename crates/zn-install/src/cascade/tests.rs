@@ -731,14 +731,16 @@ async fn a_new_targets_contract_waits_while_one_job_found_is_checking() -> TestR
     // Waited while tenant 1's job was checking; once only blocked jobs are left, refused at the next
     // check, long before the minute's wait: each poll is five statements at most (the try, the
     // listing, two reads, the release), and the backoff from 50 ms gives a handful in that time,
-    // where a minute takes over sixty.
+    // where a minute's wait takes about sixty polls at the 1 s cap, at least 240 statements. The bound
+    // leaves room for the job's update landing seconds late on a loaded runner (polls at the cap add
+    // five statements each), so it proves the early refusal without timing the runner.
     assert!(
         matches!(&held, Err(crate::InstallError::ContractJobs { release: Some(5), tenants, new_target: true, .. }) if tenants == &[2]),
         "{held:?}"
     );
     assert!(waits.waited_ms >= 300, "{waits:?}");
     assert!(
-        (9..=60).contains(&sent.statements),
+        (9..=200).contains(&sent.statements),
         "{} statements",
         sent.statements
     );
