@@ -48,5 +48,10 @@
     "blocks": 16.01,
     "iterations": 2000,
     "ir": 17377.4
+  },
+  "zn-sql/declare": {
+    "blocks": 0.0,
+    "iterations": 10000,
+    "ir": 6700.0
   }
 }

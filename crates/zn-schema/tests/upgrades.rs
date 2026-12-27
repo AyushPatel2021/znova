@@ -940,3 +940,104 @@ fn an_installed_numbered_fields_index_name_is_taken_whether_or_not_it_is_built()
         assert_eq!(codes(&err), [code::NAME_TAKEN], "held {held}");
     }
 }
+
+/// The positions of the expand phase's `AddForeignKey` steps among that phase's steps.
+fn key_positions(plan: &Plan) -> Vec<usize> {
+    plan.steps
+        .iter()
+        .filter(|s| s.phase == Phase::Expand)
+        .enumerate()
+        .filter(|(_, s)| matches!(s.op, zn_sql::ddl::DdlOp::AddForeignKey(_)))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Whether `positions` (ascending) are one contiguous block.
+fn one_block(positions: &[usize]) -> bool {
+    positions.windows(2).all(|w| w[0] + 1 == w[1])
+}
+
+/// The install holds the delete jobs' edge key from the first expand `AddForeignKey` to the last
+/// (docs/decisions.md 5 "The install waits for delete jobs"): that span must hold no table, index
+/// or validation step, so every such step of a plan sits in one block, made in the foreign key
+/// stage as a `NOT VALID` catalog change.
+#[test]
+fn an_expand_phases_foreign_keys_are_one_block_with_no_build_between() {
+    let plan = upgrade(
+        &item(&json!([text("name", 1)]), &json!({})),
+        &demo(&json!([
+            model(
+                "demo:item",
+                1,
+                &json!([
+                    text("name", 1),
+                    reference("owner", 2, "set_null"),
+                    string("code", 3, Some(20)),
+                    field(
+                        "rating",
+                        4,
+                        &json!({"kind": "int"}),
+                        &json!({"index": true})
+                    ),
+                    field(
+                        "note",
+                        5,
+                        &json!({"kind": "ref", "target": "demo:note", "on_delete": "restrict"}),
+                        &json!({})
+                    )
+                ]),
+                &json!({})
+            ),
+            model("demo:tag", 2, &json!([text("name", 1)]), &json!({})),
+            model(
+                "demo:note",
+                3,
+                &json!([
+                    text("body", 1),
+                    reference("tag", 2, "cascade"),
+                    field(
+                        "item",
+                        3,
+                        &json!({"kind": "ref", "target": "demo:item", "on_delete": "cascade"}),
+                        &json!({"index": true})
+                    )
+                ]),
+                &json!({})
+            )
+        ])),
+        &Retired::default(),
+    )
+    .expect("upgrade plans");
+    let stages: Vec<Stage> = plan
+        .steps
+        .iter()
+        .filter(|s| s.phase == Phase::Expand)
+        .map(|s| s.stage)
+        .collect();
+    for needed in [
+        Stage::CreateTable,
+        Stage::AddColumn,
+        Stage::Check,
+        Stage::Validate,
+        Stage::Index,
+    ] {
+        assert!(stages.contains(&needed), "{needed:?} in {stages:?}");
+    }
+    let keys = key_positions(&plan);
+    assert!(keys.len() >= 4, "{keys:?}: {stages:?}");
+    assert!(one_block(&keys), "{keys:?}: {stages:?}");
+    for i in keys {
+        assert_eq!(stages[i], Stage::ForeignKey, "{stages:?}");
+    }
+    // The same for a fresh install of every kind of field.
+    let fresh = common::fresh(&common::fixture("every_kind"));
+    let keys = key_positions(&fresh);
+    assert_ne!(keys, Vec::<usize>::new(), "a key in every_kind");
+    assert!(one_block(&keys), "{keys:?}");
+}
+
+#[test]
+fn one_block_is_adjacency() {
+    assert!(one_block(&[]) && one_block(&[3]) && one_block(&[2, 3, 4]));
+    assert!(!one_block(&[1, 3]) && !one_block(&[0, 1, 3]));
+}

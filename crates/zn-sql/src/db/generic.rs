@@ -20,11 +20,11 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::Type;
 use tokio_postgres::{Client, Statement as Prepared};
 
+use super::lock;
 use super::prepared::both;
 use super::wave::{Raw, Request};
-use super::{lock, text_params};
 use crate::meter;
-use crate::param::texts;
+use crate::param::{texts, typed, untyped};
 use crate::query::Statement;
 
 /// The plan mode a generic opening wave sets for its transaction only, joined to the `BEGIN`'s
@@ -105,8 +105,8 @@ pub(super) fn request<'c>(
     if let Some(prepared) = slots.get(g) {
         let request: Request<'c> = Box::pin(async move {
             let texts = texts(&st.params);
-            let refs = text_params(&texts);
-            let params: Vec<_> = refs.iter().map(|(p, _)| *p).collect();
+            // The prepared statement carries its declared types: no scan of the SQL.
+            let params = untyped(&texts);
             let _sent = meter::send(1);
             if rows {
                 client.query(&prepared, &params).await.map(Raw::Rows)
@@ -118,8 +118,8 @@ pub(super) fn request<'c>(
     }
     let request: Request<'c> = Box::pin(async move {
         let texts = texts(&st.params);
-        let refs = text_params(&texts);
-        let types = vec![Type::TEXT; st.params.len()];
+        let refs = typed(&texts, &st.sql);
+        let types: Vec<Type> = refs.iter().map(|(_, ty)| ty.clone()).collect();
         let _sent = meter::send(1);
         let _prepare = meter::prepare();
         let run = async {
@@ -272,5 +272,35 @@ mod tests {
         assert_eq!((hit, answer), (false, Ok(3)));
         assert_eq!(prepares.load(Ordering::Relaxed), 2);
         assert_eq!(plans(&client, &st.sql).await.0, 1);
+    }
+
+    // ── declared parameter types (#824) ──
+
+    #[tokio::test]
+    async fn a_generic_statement_is_prepared_with_the_types_of_its_casts() {
+        let client = connect().await;
+        let (slots, prepares) = (Slots::default(), AtomicU64::new(0));
+        let st = Statement {
+            sql: "SELECT g FROM generate_series($2::date, $2::date + $1::int4, '1 day') AS g"
+                .to_owned(),
+            params: vec![
+                Some(crate::query::Value::Int(2)),
+                Some(crate::query::Value::Date("2026-01-30".into())),
+            ],
+        };
+        let generic = format!("BEGIN; SELECT 1{FORCE_GENERIC}");
+        for want in [false, true] {
+            let (hit, answer) = once(&client, &slots, &prepares, &st, &generic).await;
+            assert_eq!((hit, answer), (want, Ok(3)));
+        }
+        let types: String = client
+            .query_one(
+                "SELECT parameter_types::text FROM pg_prepared_statements WHERE statement = $1",
+                &[&st.sql],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
+            .get(0);
+        assert_eq!(types, "{integer,date}");
     }
 }

@@ -42,3 +42,7 @@ admin = []
 # for the round-trip budget tests; a release build never carries it. It also carries
 # `Tx::declare_reach_recursive`, which tests compare with the level form of the delete walk.
 meter = []
+
+[[bench]]
+name = "declare"
+harness = false
