@@ -21938,6 +21938,35 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   no money, over rows in another currency whose decimals (4) differ from the owner's. Such a row lists its
   currency's decimals under its own `related`, and the case's `inputs` list `lines.currency.decimals`, so an
   evaluator that read a row's decimals inside a sum fails the shared vectors in both languages.
+- MO1a, the Rust half (#429): `zn_logic::formula::eval_money(formula, row, &Money)` evaluates with the money context
+  the vectors' `money` object describes, the JavaScript evaluator's `FormulaMoney` field for field: `decimals` (the
+  path of the target currency's decimals), `currency` (the target's currency reference; `None` checks no sum),
+  `terms` (each relation's currency reference on its rows), `money` (the money fields a sum's term may read,
+  relative to the record, `lines.charge`) and `into` (`MoneyTarget::Money` or `Decimal`). When the formula holds a
+  cut to the currency (`Formula::has_currency_cut`, a sum's term included) the decimals are read once per record and
+  checked before any operand: empty is `Fault::NoCurrency` (`ZN-H411`), anything but a whole number from 0 to
+  `MAX_CURRENCY_DECIMALS` (18) `Fault::Decimals` (`ZN-S363`). Every sum whose term reads one of `money` is then
+  checked before the formula is evaluated, so an empty operand never skips it (`Fault::Mixed`, `ZN-H871`; into
+  money a child in another currency than the record's, into a decimal two currencies among the children; every
+  child counts and an empty currency never mixes); a sum inside a sum's term is not checked, since `zn check`
+  refuses money read there. Every cut to the currency then cuts at the record's decimals, also inside a sum's term
+  (the owner's, never a child's). `eval` and `eval_into` keep their signatures and give `Fault::NoDecimals`
+  (`ZN-S360`, internal) for a formula holding a cut to the currency, before any operand, so an empty value or an empty sum refuses too, as the bundle's evaluator does; `formula::delta` answers `None` (a full recompute) for a sum whose term cuts to the currency, since the decimals are the owner's (MO2). `fit` and
+  `recut` are test helpers over `Dec::round` (O7): no production caller exists before MO2 and MO3. `zn check`: a
+  formula with a cut to the currency into money must list `<currency ref>.<decimals field>` in its `depends`,
+  appended last, or left where the formula reads it already (from `Registry::currency()`), as the SDK derives them (`ZN-E230` otherwise; nothing allocated for
+  any other formula); money read inside a sum inside a sum is `ZN-E472` at that input (O5), since neither the
+  run-time check nor the delta path covers a grandchild's currency. Tests: every case of the three groups in
+  zn-logic, the static result scale of every `currency` case in zn-engine (`Currency` or `Known(0)` into money, a
+  known scale within the target's into a decimal), and a test that base declares the capability and the language.
+  No statement is added. The bench `zn-logic/currency_cut` (one record's `price x rate` cut to the currency, the
+  six modes at 2 and 3 decimals in turn) measures 6,916.4 instructions and 20.33 heap blocks a record, most of
+  them the `RowSource` values the record hands out (its baseline from `bench-measure.yml` on the pull request's
+  branch).
+  The mix checks differ from the bundle's in order only: Rust runs every sum's check before evaluating, while the
+  bundle checks each sum when it reaches it, so they answer differently only when an earlier operand overflows and a
+  later sum mixes, which is unreachable in practice. The shared case of a cut inside a sum over rows of another
+  currency with other decimals (MO1b's generator) passes in Rust too.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
