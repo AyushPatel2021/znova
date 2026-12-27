@@ -37,7 +37,7 @@ fn registry(m: Vec<Json>) -> Registry {
 /// The rows `sales:user` may read on `model`.
 fn read_rows(reg: &Registry, model: &str) -> Cond {
     let ctx = Date::new(2024, 1, 31)
-        .and_then(|today| Ctx::for_user(1, 7, 3, vec![3, 4], today, 60))
+        .and_then(|today| Ctx::for_user(1, 7, 3, vec![3, 4], today, "Europe/Brussels".to_owned()))
         .unwrap_or_else(|| panic!("a valid ctx"));
     let handle = reg
         .model(model)

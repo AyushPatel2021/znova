@@ -1030,3 +1030,6 @@ mod reach;
 pub use reach::{ReachCursor, close_reach, declare_reach, fetch_reach};
 // Appended: the lock before a delete's walk (#741).
 pub use reach::{Tally, lock_reach};
+
+// ── Local times and, with VK2, date buckets (docs/decisions.md 7.1, #810) ──
+mod bucket;

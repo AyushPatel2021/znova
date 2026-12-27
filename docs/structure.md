@@ -386,7 +386,11 @@ znova/
                                   depth, the role may `UPDATE`, `DELETE`, `TRUNCATE` or
                                   `MAINTAIN`, or `INSERT` into when read only; unit tests in
                                   `append_only/tests.rs`, zn-server's `migrate.rs` over every
-                                  list, live in zn-server's `tests/startup.rs`; decisions 7.1)
+                                  list, live in zn-server's `tests/startup.rs`; decisions 7.1);
+                                  `render/bucket.rs`: a local time in a zone, `Cond::Local` as
+                                  `timezone($zone, $local)` (a date's midnight in its own offset,
+                                  decisions 7.1, #810; VK2's date buckets grow here), against
+                                  Postgres in `tests/local_time.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers, `(tenant_id, column, <default order>, id)` for

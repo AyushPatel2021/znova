@@ -750,3 +750,99 @@ fn the_largest_filter_settings_run_on_every_route() -> Result {
         Ok(())
     })?
 }
+
+// ── a date's midnight in the caller's own zone, each date in its offset (#810) ──
+
+/// The titles of the items whose `seen_at` matches `filter`, searched by a user in `zone`, in
+/// `seen_at` order.
+async fn seen_in(s: &Server, zone: &str, filter: &Json) -> Result<Vec<String>> {
+    let user = format!("{USER};{zone}");
+    let body = json!({"filter": filter, "fields": ["title"], "order": [{"field": "seen_at"}]});
+    let (status, body) = s.post(ACME, &user, "demo:item", "search", &body).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(body["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["title"].as_str().map(str::to_owned))
+        .collect())
+}
+
+#[test]
+fn a_day_filter_on_a_datetime_is_the_day_in_the_callers_zone() -> Result {
+    zn_sql::block_on(async {
+        let s = Server::new().await?;
+        // Each instant once, titled by its letter: the starts and last seconds of 1 July in
+        // Sydney (B, G), Kolkata (D, I) and Berlin (F, K), and around Havana's repeated hour (M,
+        // N) and Santiago's gap (O, P).
+        let stored = [
+            ("A", "2026-06-30T13:59:59Z"),
+            ("B", "2026-06-30T14:00:00Z"),
+            ("C", "2026-06-30T18:29:59Z"),
+            ("D", "2026-06-30T18:30:00Z"),
+            ("E", "2026-06-30T21:59:59Z"),
+            ("F", "2026-06-30T22:00:00Z"),
+            ("G", "2026-07-01T13:59:59Z"),
+            ("H", "2026-07-01T14:00:00Z"),
+            ("I", "2026-07-01T18:29:59Z"),
+            ("J", "2026-07-01T18:30:00Z"),
+            ("K", "2026-07-01T21:59:59Z"),
+            ("L", "2026-07-01T22:00:00Z"),
+            ("M", "2024-11-03T04:30:00Z"),
+            ("N", "2024-11-03T05:00:00Z"),
+            ("O", "2024-09-08T03:59:59Z"),
+            ("P", "2024-09-08T04:00:00Z"),
+        ];
+        for (title, at) in stored {
+            s.create(
+                ACME,
+                USER,
+                "demo:item",
+                &json!({"title": title, "seen_at": at}),
+            )
+            .await?;
+        }
+        let july = json!(["seen_at", "=", "2026-07-01"]);
+        // A CET user, whose offset today may be +01:00: 1 July is +02:00, 22:00Z to 22:00Z.
+        assert_eq!(
+            seen_in(&s, "Europe/Berlin", &july).await?,
+            ["F", "G", "H", "I", "J", "K"]
+        );
+        assert_eq!(
+            seen_in(&s, "Australia/Sydney", &july).await?,
+            ["B", "C", "D", "E", "F", "G"]
+        );
+        assert_eq!(
+            seen_in(&s, "Asia/Kolkata", &july).await?,
+            ["D", "E", "F", "G", "H", "I"]
+        );
+        // A zone the zone table does not know is UTC.
+        assert_eq!(
+            seen_in(&s, "Mars/Olympus", &july).await?,
+            ["G", "H", "I", "J", "K", "L"]
+        );
+        // Havana's midnight of 3 November 2024 is the later 00:00 (05:00Z): 04:30Z is 2 November.
+        let havana = |day: &str| json!(["seen_at", "=", day]);
+        assert_eq!(
+            seen_in(&s, "America/Havana", &havana("2024-11-02")).await?,
+            ["M"]
+        );
+        assert_eq!(
+            seen_in(&s, "America/Havana", &havana("2024-11-03")).await?,
+            ["N"]
+        );
+        // Santiago's 8 September 2024 starts at the offset before the gap (04:00Z).
+        assert_eq!(
+            seen_in(&s, "America/Santiago", &havana("2024-09-07")).await?,
+            ["O"]
+        );
+        assert_eq!(
+            seen_in(&s, "America/Santiago", &havana("2024-09-08")).await?,
+            ["P"]
+        );
+        // The other operators take the same midnights: before 1 July in Berlin ends at F.
+        let before = seen_in(&s, "Europe/Berlin", &json!(["seen_at", "<", "2026-07-01"])).await?;
+        assert_eq!(before.last().map(String::as_str), Some("E"), "{before:?}");
+        Ok(())
+    })?
+}
