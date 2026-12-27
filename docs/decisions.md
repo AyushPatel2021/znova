@@ -26708,27 +26708,34 @@ measurement asks for one).
   - *A module's dist changes without a version raise.* Editing `records.ts` (the glue) or any module source moves
     the `logic.js` sha, and the upgrade test's check 3 then fails in CI (ZN-H495), a job that is not yet required.
     Gate: `check_repo.py --staged` and `--base` refuse a change to a module's or fixture's
-    `dist/logic.js` or `dist/manifest.json` that keeps the `version` of its `module.ts`.
+    `dist/logic.js` or `dist/manifest.json` when the `version` of its `module.ts` equals the one at the merge base
+    with `main` (in both modes), so a second dist change on a branch that already raised the version passes.
   - *Two branches take the same migration number.* Two steps named `jobs-0005-...` met at a merge (#704). Gate:
-    `check_repo.py` refuses two framework migration ids with the same `<prefix>-<number>` across `crates/`, so the
-    clash fails on the branch that merges `main`, before CI.
+    `check_repo.py` refuses two framework migration ids with the same `<prefix>-<number>` defined in non-test code
+    of `crates/` (tests repeat ids on purpose), so the clash fails on the branch that merges `main`, before CI.
   - *Debug output left in a test.* A loop printing to stderr reached a pushed commit. The temporary debug mark
     (guard rule 5) catches only a tagged comment, and clippy's `print_stdout` does not cover stderr. Gate:
     `check_repo.py` refuses `eprintln!` in Rust test code and `console.log`, `console.error` or
-    `process.stderr.write` in a `*.test.ts`, with an allowlist and a reason for each kept one.
+    `process.stderr.write` in a `*.test.ts`, with an allowlist and a reason for each kept one. String literals are
+    blanked before the scan, so module code a test builds as a fixture (`confinement.test.ts`, `sandbox.test.ts`)
+    is not read as the test's own output. The first allowlist entry: `zn-engine/tests/modules.rs`, which prints the
+    shipped modules' check warnings on purpose.
   - *A builder commit whose subject ends in `(#N)`.* `check_status_rows` reads that as already merged, and only
     the squash merge adds it. Gate: `guard.sh --msg` (the commit-msg hook, never `--history`, since every squash
     commit on `main` ends this way) refuses a subject ending in `(#<number>)`.
-  - *A `gh` command that cannot work here.* `gh pr edit` and `gh issue view` fail on the Projects classic GraphQL
-    field, and `gh api` takes no `-R` (the repository goes in the endpoint path). Each of these made a loop or a
-    monitor spin on an error. Gate: `pre_bash.py` refuses those three forms and names the `gh api` call to use
-    instead.
+  - *A `gh` command that cannot work here.* `gh pr edit` and `gh issue view` without `--json` fail on the Projects
+    classic GraphQL field (`gh issue view N --json title,body,comments` works), and `gh api` takes no `-R` (the
+    repository goes in the endpoint path). Each of these made a loop or a monitor spin on an error. Gate:
+    `pre_bash.py` refuses `gh pr edit`, `gh issue view` without `--json` and `gh api -R`, and names the call to use
+    instead; its self-test's allowed cases (`gh issue view 7`, `gh pr edit 3 --body-file=...`) change with it.
   - *A piped test run cut short.* `cargo test ... | head -N` stops the run at line N and exits 0. The pipe check
     (`check_unchecked_pipes`) covers scripts, not an agent's own shell. Gate: `pre_bash.py` refuses `cargo test`,
-    `pnpm test` or `node --test` piped into `head` (`grep` and `tail` read the whole run).
+    `pnpm test` or `node --test` piped into `head`, `grep -q` or `grep -m` (a plain `grep` or `tail` reads the
+    whole run).
   - *A shared Cargo target directory.* One `CARGO_TARGET_DIR` across worktrees mixed the workspace crates of
-    different branches, and a build went falsely green. Gate: `pre_bash.py` refuses setting `CARGO_TARGET_DIR` to a
-    path outside the worktree it runs in.
+    different branches, and a build went falsely green. Gate: `pre_bash.py` refuses a `CARGO_TARGET_DIR` shared
+    across worktrees (the same path whichever worktree runs it, such as `/tmp/target`); a directory of the
+    worktree's own, inside it or outside, passes.
 
 ## 10. Dependencies and supply chain
 
