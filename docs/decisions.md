@@ -7139,8 +7139,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
   right, puts it back); a quick add in a column is one create with the group's value. A manual order inside a column
   is docs/design.md's "Bulk actions and moves" item, not decided here.
 - **As built** (VK3 PR 1, #602; lead, 2026-12-27). One statement as decided: the group page's aggregate (the count
-  first, then the measures as asked; `values` holds them exactly, no default count), a `LEFT JOIN` per `ref` key under
-  its target's read scope (the key stays a raw id, its display name goes in `refs`), and a lateral per group whose
+  first, then the measures as asked; `values` holds them exactly, no default count), a `LEFT JOIN LATERAL` per `ref`
+  key under its target's read scope (the key stays a raw id, its display name goes in `refs`), and a lateral per group whose
   array is a `UNION ALL` of gated branches, one per key shape: `=` for a key that never holds null, `IS NOT NULL AND
   =` and `IS NULL` (gated by the group's own key, one-time filters) for a nullable one, up to `GATED_NULL_TERMS` = 2
   nullable keys (4 branches); past that one null-safe branch reads the group without an index range, under the lane
@@ -7165,6 +7165,15 @@ lists what the backend has and what is missing, each piece to get its own issue.
     whole groups, a first group alone over `ZN_ANSWER_BYTES` keeping the records that fit with its `next` set.
   - Budgets (`crates/zn-server/tests/roundtrips.rs`): one statement for a page of groups with records, a full page
     of them and a group's next on `search`.
+  - *A `ref` key is read per group, behind the tenant gate* (2026-12-27, #848): `LEFT JOIN LATERAL (SELECT id,
+    display FROM <target> WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND id = <key> AND <scope> LIMIT 1) ON true`.
+    The plain `LEFT JOIN` beside the tenant lateral could be planned as a merge or hash join that reads the target
+    first, so its row level policy (an init plan reading the tenant setting) ran before `set_config` and every key
+    lost its id and display (closed, nothing seen). A lateral alone is not enough: Postgres pulls a simple one up
+    into a plain join (measured: the same merge join, the gate only a join filter), so the `LIMIT 1` keeps it a
+    subquery (the id is the key, so it cuts nothing), read by a nested loop per group of the page (at most the
+    group limit, one primary key probe each), its gate set before the policy. `crates/zn-sql/tests/grouped.rs`
+    proves it with each join method turned off in turn; the round-trip budgets are unchanged (one statement).
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
