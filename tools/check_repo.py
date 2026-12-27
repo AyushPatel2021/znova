@@ -4075,7 +4075,7 @@ def check_bench_baselines(files: list[str], cwd: Path) -> list[str]:
     # failure can say which of them moved.
     environment = entries.pop("environment", None)
     if not (isinstance(environment, dict) and sorted(environment) == sorted(BENCH_PACKAGES) and all(
-            isinstance(v, str) and v and v != "unknown" for v in environment.values())):
+            isinstance(v, str) and v.strip() and v.strip().lower() != "unknown" for v in environment.values())):
         errors.append(f"{path}: `environment` must be an object of the versions of {', '.join(BENCH_PACKAGES)}, "
                       "written by the measurement with all the numbers (re-measure with bench-measure; an "
                       "\"unknown\" version was measured where dpkg was missing)")
@@ -4116,7 +4116,7 @@ def bench_baselines_self_test() -> None:
         assert len(absent) == 1 and "`environment` must be" in absent[0], absent
         bads = ["null", "{}", '"1"', '{"libc6": "1"}', json.dumps({**good_env, "extra": "1"})]
         for package in BENCH_PACKAGES:
-            bads += [json.dumps({**good_env, package: v}) for v in (None, "", "unknown", 1)]
+            bads += [json.dumps({**good_env, package: v}) for v in (None, "", " \t", "unknown", "Unknown", " UNKNOWN ", 1)]
             bads.append(json.dumps({k: v for k, v in good_env.items() if k != package}))
         for bad in bads:
             errors = found(f'{{"environment": {bad}}}')
