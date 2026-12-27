@@ -1695,6 +1695,13 @@ impl Source for AggregateSlots {
     }
 }
 
+// ── transactions lost to a deadlock, by lane | #762 ──
+
+const DEADLOCKS: Family = Family {
+    name: "zn_db_deadlocks_total",
+    help: "Transactions Postgres rolled back to end a deadlock (40P01, answered ZN-H454 or ZN-H452).",
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2116,10 +2123,3 @@ mod tests {
         std::fs::remove_dir_all(&dir)
     }
 }
-
-// ── transactions lost to a deadlock, by lane | #762 ──
-
-const DEADLOCKS: Family = Family {
-    name: "zn_db_deadlocks_total",
-    help: "Transactions Postgres rolled back to end a deadlock (40P01, answered ZN-H454 or ZN-H452).",
-};

@@ -275,18 +275,7 @@ impl ApiError {
             }
             DbError::Query {
                 sqlstate: Some(s), ..
-            } if s == "55P03" || s == "40P01" || s == "40001" => {
-                if s == "55P03" {
-                    tracing::warn!(code = code::LOCKED, sqlstate = %s, "a lock wait ran past its bound");
-                } else {
-                    tracing::warn!(code = code::LOCKED, sqlstate = %s, "a transaction lost to another");
-                }
-                Self::new(
-                    StatusCode::CONFLICT,
-                    code::LOCKED,
-                    "another change holds this record; retry shortly",
-                )
-            }
+            } if s == "55P03" || s == "40P01" || s == "40001" => lost_to_another(s),
             DbError::Ended(_) => {
                 tracing::warn!(code = code::TIMEOUT, error = %e, "the server ended the transaction");
                 Self::new(
@@ -434,6 +423,24 @@ fn aggregate_busy(tenant_share: bool, waited_ms: u64) -> ApiError {
     )
 }
 
+// ── a write that lost to another change | #762 ──
+
+/// `409 ZN-H454`: a write's lock wait ran past its bound (`55P03`), or the write lost a deadlock
+/// (`40P01`) or a serialization conflict (`40001`) and was rolled back; the log line says which.
+fn lost_to_another(sqlstate: &str) -> ApiError {
+    let what = if sqlstate == "55P03" {
+        "a lock wait ran past its bound"
+    } else {
+        "a transaction lost to another"
+    };
+    tracing::warn!(code = code::LOCKED, sqlstate, "{what}");
+    ApiError::new(
+        StatusCode::CONFLICT,
+        code::LOCKED,
+        "another change holds this record; retry shortly",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,19 +551,6 @@ mod tests {
             ),
             (
                 query("55P03"),
-                StatusCode::CONFLICT,
-                code::LOCKED,
-                Some("1"),
-            ),
-            // A transaction lost to another, rolled back: retried like a lock wait (#762).
-            (
-                query("40P01"),
-                StatusCode::CONFLICT,
-                code::LOCKED,
-                Some("1"),
-            ),
-            (
-                query("40001"),
                 StatusCode::CONFLICT,
                 code::LOCKED,
                 Some("1"),
@@ -710,5 +704,38 @@ mod tests {
                 .map(HeaderValue::as_bytes),
             Some(&b"1"[..])
         );
+    }
+
+    // ── a write that lost to another change | #762 ──
+
+    #[test]
+    fn a_transaction_lost_to_another_is_a_conflict_to_retry_shortly() {
+        for state in ["40P01", "40001"] {
+            let e = DbError::Query {
+                sqlstate: Some(state.to_owned()),
+                constraint: None,
+                message: "deadlock detected: Process 41 waits for ShareLock on relation 5000"
+                    .into(),
+            };
+            let answer = ApiError::db(&e);
+            assert_eq!(
+                (answer.status, answer.code),
+                (StatusCode::CONFLICT, code::LOCKED),
+                "{state}"
+            );
+            // Postgres's detail names processes and relations: never in the answer (rule 19).
+            for hidden in ["41", "5000", "deadlock", "Process", "relation"] {
+                assert!(!answer.message.contains(hidden), "{}", answer.message);
+            }
+            let response = answer.into_response();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .map(HeaderValue::as_bytes),
+                Some(&b"1"[..]),
+                "{state}"
+            );
+        }
     }
 }
