@@ -9,14 +9,16 @@ import { freezeExit, sealGlobals, stdioMembers } from "../../src/seal.ts";
 
 const TIMER_CLASSES = new Set(["Timeout", "Immediate", "TimersList"]);
 // With "control" as its argument: a socket timer made before the seal, which the walk below must find.
-if (process.argv.includes("control")) process.stdout.setTimeout(1e9);
+/** A console stream's `setTimeout`, which the local types do not declare: a socket's. */
+const setTimeoutOn = (stream: object, ms: number): unknown => (Reflect.get(stream, "setTimeout") as (this: object, ms: number) => unknown).call(stream, ms);
+if (process.argv.includes("control")) setTimeoutOn(process.stdout, 1e9);
 const before = stdioMembers();
 freezeExit();
 sealGlobals();
 // The route a model file would take: a timer on a console stream, whose class makes more.
 for (const stream of [process.stdout, process.stderr]) {
   try {
-    stream.setTimeout(1);
+    setTimeoutOn(stream, 1);
   } catch {
     // Refused: what the seal is for.
   }
