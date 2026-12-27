@@ -26257,7 +26257,11 @@ measurement asks for one).
     `zn_http_request_walk_rows_total{route}` (rows reached past the roots) and the histogram
     `zn_http_request_walk_pages` (pages one request's walks read, every try counted; one for the process, as the
     aggregate wait: per route its 20 x 14 series took the HTTP registry past half its budget, 2,609 of 5,000),
-    and on the request line as `walk_rows` and `walk_pages` per route, only for a request that walked; no tenant label and no audit record. Every path adds no
+    and on the request line as `walk_rows` and `walk_pages` per route, only for a request that walked (the scope's
+    `Walk` cell, set up and handed out on every request, moved `zn-obs/request` from 2,889.8 to 2,989.8 instructions
+    per iteration, +3.5 %, `zn-server/layer` +0.5 % and `zn-server/line` +0.4 %, no new allocation (layer's
+    blocks 34.02 to 34.03 per iteration, one block in 10,000 iterations); measured
+    by `bench-measure.yml` on the pull request's branch); no tenant label and no audit record. Every path adds no
     statement (the round-trip budgets are unchanged). Every take and settle passes one lock of the process: a
     bench with a measured baseline follows (#707). Tests run on a hand-moved clock (`WriteClock::manual`, the
     feature `test-clock`, set only by zn-server's dev-dependency on itself), so no test bounds wall time.
