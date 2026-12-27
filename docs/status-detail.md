@@ -1653,9 +1653,9 @@ a finished item moves to `docs/status-history.md`.
     - PR 3, TypeScript half, beside PR 2 on disjoint files: the full parse, `view-tree.ts`, `view-patch.ts`,
       `view-files.ts` (`ZN-M053` lifted), the examples (full templates, a patch in `sales_invoicing`), the upgrade
       fixture's template in `/2` and `/3`, the rule 20 measurements of 4.4 part 9.
-      Branch `feat/views-ts-710`, built on PR 1's types, limits and `view-policy.json` (read by `view-policy.ts`);
-      PR #774, after PR 2 (#788) wrote the code rows naming `zn check`; it widens `ZN-E530`, `ZN-E533` and `ZN-E535`
-      to the SDK, one row per code. Its
+      Built on PR 1's types, limits and `view-policy.json` (read by `view-policy.ts`); merged after PR 2, in #774,
+      which widens the rows #788 wrote for `zn check` to the SDK, one row per code for `ZN-E530`, `ZN-E533` and
+      `ZN-E535`. Its
       tests: `view-tree.test.ts`, `view-policy.test.ts` (with the runners of `views.json`, `url.json` and
       `grammars.json`, which gains a name past `MAX_VIEW_ATTR_BYTES`), `view-patch.test.ts`.
     - Frontend phase (Background 8), with the design that settles the open item "Compiled client per module set":
