@@ -190,10 +190,12 @@ pub fn needs(manifests: &[Manifest]) -> Vec<Need> {
             );
         }
         for (i, view) in manifest.views.iter().enumerate() {
-            for (k, field) in grouped::shown(view) {
-                if !grouped::groupable(&index, module, &view.model, field) {
-                    continue;
-                }
+            let depends = &manifest.module.depends;
+            // A term the grouping check refuses ends the terms, as a bucket does: an index without
+            // it would not be in the page's order.
+            let terms = grouped::shown(view)
+                .take_while(|(_, f)| grouped::groupable(&index, module, depends, &view.model, f));
+            for (k, field) in terms {
                 let pointer = format!("/views/{i}/group_by/{k}");
                 let used = Use::Grouping(view.id.clone());
                 at(&view.model, pointer, field, used, Read::by(Op::Eq));

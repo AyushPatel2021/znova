@@ -1039,3 +1039,76 @@ fn a_grouping_read_whole_or_unindexable_declares_no_index() {
             .all(|n| !matches!(n.used, Use::Grouping(_)))
     );
 }
+
+/// `base:thing` (ordered by `id`), `ext` adding `region` to it, and `app` (depending on `depends`)
+/// with a board of the thing grouped by `group_by`.
+fn extended(depends: &[&str], group_by: &Json) -> Vec<Manifest> {
+    let module = |name: &str, depends: &[&str]| {
+        json!({"name": name, "version": "0.1.0", "framework": "^0.1", "label": "L", "summary": "S",
+               "depends": depends})
+    };
+    let base = json!({"format": 1, "module": module("base", &[]),
+        "models": [{"id": "base:thing", "stable_id": 1, "label": "Thing", "help": "H",
+                    "fields": [field("code", 1, &json!({"kind": "string", "max": 8}))]}]});
+    let ext = json!({"format": 1, "module": module("ext", &["base"]),
+        "extensions": [{"target": "base:thing",
+                        "fields": [field("region", 1, &json!({"kind": "string", "max": 20}))]}]});
+    let app = json!({"format": 1, "module": module("app", depends),
+        "views": [{"id": "app:things", "kind": "board", "model": "base:thing",
+                   "group_by": group_by}]});
+    [base, ext, app]
+        .into_iter()
+        .map(|j| serde_json::from_value(j).unwrap_or_else(|e| panic!("{e}")))
+        .collect()
+}
+
+/// The grouping indexes of `manifests`: per index, each column's declaring module and stable id
+/// (`id` for the system column).
+fn grouped_leaves(manifests: &[Manifest]) -> Vec<Vec<String>> {
+    planned(manifests)
+        .into_iter()
+        .filter_map(|p| match p {
+            Planned::Grouped(_, key) => Some(
+                key.into_iter()
+                    .map(|(leaf, _)| match leaf {
+                        Leaf::System(s) => s.to_owned(),
+                        Leaf::Field(k) => format!("{}#{}", k.declared_by, k.stable_id),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_term_a_dependency_adds_gets_its_index_and_an_unseen_one_none() {
+    // `app` depends on `ext`, which adds `region`: the term is seen, as `zn check` sees it.
+    let seen = extended(&["base", "ext"], &json!(["region", "code"]));
+    assert_eq!(grouped_leaves(&seen), [["ext#1", "base#1", "id"]]);
+    // Without the dependency the grouping check refuses the term: no path, and the terms after it
+    // end with it.
+    let unseen = extended(&["base"], &json!(["region", "code"]));
+    assert_eq!(grouped_leaves(&unseen), Vec::<Vec<String>>::new());
+    assert!(
+        needs(&unseen)
+            .iter()
+            .all(|n| !matches!(n.used, Use::Grouping(_)))
+    );
+}
+
+#[test]
+fn a_refused_term_ends_the_terms() {
+    let order = json!([{"field": "title"}]);
+    // `token` is secret: no `(flag, title, id)` for a page ordered by (token, flag).
+    let manifests = grouping(&order, &[("board", json!(["token", "flag"]))]);
+    assert_eq!(grouping_keys(&manifests), Vec::<String>::new());
+    assert!(
+        needs(&manifests)
+            .iter()
+            .all(|n| !matches!(n.used, Use::Grouping(_)))
+    );
+    // After a kept term, a refused one ends the key there.
+    let manifests = grouping(&order, &[("board", json!(["flag", "token"]))]);
+    assert_eq!(grouping_keys(&manifests), ["flag, title, id"]);
+}

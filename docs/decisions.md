@@ -9176,8 +9176,10 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     records as one range in the model's order (`k = key` or `k IS NULL`), stopping at the limit. A key on an
     unbounded or secret column, or a key wider than an entry holds (the list index's 2,600 bytes), stops the
     terms; with no indexable first term there is no index and the term warns `ZN-E330`. A term the grouping check
-    refuses (secret, json, file, no column) or a field of a module the view's module may not declare a path on (an
-    extension of a third module) declares nothing, so it never adds a second finding beside its refusal. The
+    refuses (secret, sensitive, json, file, no column, or a field of a module the view's module does not see: itself
+    or a direct dependency, as `Registry::sees` reads it, so an extension a dependency adds is seen) declares
+    nothing, so it never adds a second finding beside its refusal, and it ends the terms, as a bucket does: an index
+    without it would not be in the page's order. The
     spec examples' sales list (`state`, `salesperson`) gets `(state, salesperson, ordered_at desc, number, id)`:
     8 path indexes there now (`crates/zn-schema/tests/paths.rs`), three install statements each. A user-picked
     grouping without one is answered whole under the lane limits. Index data only, so `SYNC_VERSION` stays.

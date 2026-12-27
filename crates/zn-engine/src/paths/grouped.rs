@@ -112,19 +112,23 @@ pub(super) fn terms(
     (bytes <= KEY_BYTES).then_some((first, key))
 }
 
-/// Whether field `name` of `model` is a term the grouping of a view of `module` may use, as `zn
-/// check` reads it (`crate::compile::group::term`): a stored column of its own that is not secret,
-/// json or a file, declared by the model's module or by `module` (one it always sees). Any other
-/// term is refused there, or seen only through a dependency this list does not read, so it declares
-/// no path here (and no second finding beside the refusal).
-pub(super) fn groupable(index: &Index<'_>, module: &str, model: &str, name: &str) -> bool {
-    let Some(entry) = index.models.get(model) else {
+/// Whether field `name` of `model` is a term the grouping of a view of `module` (which depends on
+/// `depends`) may use, by the rules `zn check` applies to it: a stored column of its own that is not
+/// secret, sensitive, json or a file (`crate::compile::group::term`), of a module the view's module
+/// sees, itself or a direct dependency (`crate::registry::Registry::sees`, as `check/views.rs`
+/// reads a term). Any other term is refused there, so it declares no path here (and no second
+/// finding beside the refusal), and it ends the terms after it ([`super::needs`]).
+pub(super) fn groupable(
+    index: &Index<'_>,
+    module: &str,
+    depends: &[String],
+    model: &str,
+    name: &str,
+) -> bool {
+    let Some((key, f)) = index.models.get(model).and_then(|e| e.fields.get(name)) else {
         return false;
     };
-    let Some((key, f)) = entry.fields.get(name) else {
-        return false;
-    };
-    let seen = key.declared_by == entry.key.module || key.declared_by == module;
+    let seen = key.declared_by == module || depends.contains(&key.declared_by);
     let stored = f.compute.as_ref().is_none_or(|c| c.store);
     let kind = !matches!(
         f.kind,
@@ -133,5 +137,5 @@ pub(super) fn groupable(index: &Index<'_>, module: &str, model: &str, name: &str
             | FieldKind::Json
             | FieldKind::File { .. }
     );
-    seen && stored && kind && !f.secret
+    seen && stored && kind && !f.secret && !f.sensitive
 }
