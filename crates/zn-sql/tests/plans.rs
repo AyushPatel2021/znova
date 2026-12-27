@@ -55,8 +55,8 @@ fn blue_items(tenant: i64) -> Select {
 
 /// The parameters as the handle binds them (`zn_sql::param`): text forms, each declared with the
 /// type of its cast in the SQL.
-fn texts(st: &Statement) -> Result<Vec<Option<Bound>>> {
-    Ok(zn_sql::param::texts(&st.params))
+fn texts(st: &Statement) -> Vec<Option<Bound>> {
+    zn_sql::param::texts(&st.params)
 }
 
 async fn query(
@@ -87,7 +87,7 @@ async fn isolation_and_order_hold_under_every_plan() -> Result {
         c.batch_execute(&settings).await?;
         for (tenant, blue_total) in [(1_i64, 1002_usize), (2, 1001)] {
             let st = scoped_select(&blue_items(tenant))?;
-            let params = texts(&st)?;
+            let params = texts(&st);
             let rows = query(&c, &st.sql, &params).await?;
             let ids: Vec<i64> = rows
                 .iter()
@@ -213,13 +213,13 @@ async fn a_deep_keyset_page_starts_at_its_cursor_in_the_index() -> Result {
         limit: Some(1),
         offset: Some(48_999),
     })?;
-    let rows = query(&c, &st.sql, &texts(&st)?).await?;
+    let rows = query(&c, &st.sql, &texts(&st)).await?;
     let anchor: Vec<i64> = match rows.first() {
         Some(r) => vec![i64::from(r.try_get::<_, i32>(0)?), r.try_get(1)?],
         None => return Err("no anchor row".into()),
     };
     let st = scoped_select(&page_after(anchor[0], anchor[1]))?;
-    let params = texts(&st)?;
+    let params = texts(&st);
     let rows = query(&c, &st.sql, &params).await?;
     let page: Vec<(i64, i64)> = rows
         .iter()
@@ -234,7 +234,7 @@ async fn a_deep_keyset_page_starts_at_its_cursor_in_the_index() -> Result {
         limit: Some(7),
         offset: Some(49_000),
     })?;
-    let want: Vec<(i64, i64)> = query(&c, &st_next.sql, &texts(&st_next)?)
+    let want: Vec<(i64, i64)> = query(&c, &st_next.sql, &texts(&st_next))
         .await?
         .iter()
         .map(|r| Ok((i64::from(r.try_get::<_, i32>(0)?), r.try_get(1)?)))
@@ -343,7 +343,7 @@ fn px_select(filter: Cond, order: Vec<OrderBy>, offset: Option<u32>) -> Select {
 /// The plan of `select` as `zn_app`, one line per row.
 async fn px_plan(c: &Client, select: &Select) -> Result<String> {
     let st = scoped_select(select)?;
-    let lines: Vec<String> = query(c, &format!("EXPLAIN (COSTS OFF) {}", st.sql), &texts(&st)?)
+    let lines: Vec<String> = query(c, &format!("EXPLAIN (COSTS OFF) {}", st.sql), &texts(&st))
         .await?
         .iter()
         .map(|r| r.try_get(0))
@@ -354,7 +354,7 @@ async fn px_plan(c: &Client, select: &Select) -> Result<String> {
 /// The `(n, id)` pairs `select` returns as `zn_app`.
 async fn px_rows(c: &Client, select: &Select) -> Result<Vec<(i64, i64)>> {
     let st = scoped_select(select)?;
-    query(c, &st.sql, &texts(&st)?)
+    query(c, &st.sql, &texts(&st))
         .await?
         .iter()
         .map(|r| Ok((i64::from(r.try_get::<_, i32>(0)?), r.try_get(1)?)))
@@ -437,7 +437,7 @@ async fn path_indexes_serve_their_order_and_filter_without_a_sort() -> Result {
         columns: vec![col("p", "m")],
         ..last
     })?;
-    let tail = query(&c, &st.sql, &texts(&st)?).await?;
+    let tail = query(&c, &st.sql, &texts(&st)).await?;
     assert_eq!(tail.len(), 7);
     for r in &tail {
         assert_eq!(r.try_get::<_, Option<i32>>(0)?, None, "nulls last");
@@ -527,7 +527,7 @@ async fn a_many_term_order_index_serves_a_nullable_first_term_without_a_sort() -
 /// The `(m, n, id)` triples `select` returns as `zn_app`.
 async fn px_triples(c: &Client, select: &Select) -> Result<Vec<(Option<i64>, i64, i64)>> {
     let st = scoped_select(select)?;
-    query(c, &st.sql, &texts(&st)?)
+    query(c, &st.sql, &texts(&st))
         .await?
         .iter()
         .map(|r| {
@@ -619,7 +619,7 @@ async fn a_read_cut_first_holds_isolation_and_order_under_every_plan() -> Result
         for tenant in [1_i64, 2] {
             let st = zn_sql::render::scoped_read(&items_by_amount(tenant, 50))?;
             assert!(st.sql.contains(r#"(SELECT "t0".* FROM"#), "the cut form");
-            let params = texts(&st)?;
+            let params = texts(&st);
             let rows = query(&c, &st.sql, &params).await?;
             let page: Vec<(i64, i64)> = rows
                 .iter()
@@ -656,7 +656,7 @@ async fn a_cut_read_runs_its_nested_rows_once_per_row_of_the_page() -> Result {
         let _ = conn.await;
     });
     let st = zn_sql::render::scoped_read(&items_by_amount(1, 5))?;
-    let params = texts(&st)?;
+    let params = texts(&st);
     let plan: Vec<String> = query(
         &c,
         &format!(
@@ -927,7 +927,7 @@ async fn px_split_plan(c: &Client, read: &zn_sql::query::Read) -> Result<String>
         "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) {}",
         st.sql
     );
-    let lines: Vec<String> = query(c, &sql, &texts(&st)?)
+    let lines: Vec<String> = query(c, &sql, &texts(&st))
         .await?
         .iter()
         .map(|r| r.try_get(0))
@@ -941,7 +941,7 @@ async fn px_split_triples(
     read: &zn_sql::query::Read,
 ) -> Result<Vec<(Option<i64>, i64, i64)>> {
     let st = zn_sql::render::scoped_read(read)?;
-    query(c, &st.sql, &texts(&st)?)
+    query(c, &st.sql, &texts(&st))
         .await?
         .iter()
         .map(|r| {
@@ -1330,7 +1330,7 @@ async fn a_row_membership_reads_a_page_of_pairs_through_the_key() -> Result {
         filter: Cond::True,
         ..items_at(1, &[])
     })?;
-    let pairs: Vec<(i64, i64)> = query(&c, &st.sql, &texts(&st)?)
+    let pairs: Vec<(i64, i64)> = query(&c, &st.sql, &texts(&st))
         .await?
         .iter()
         .map(|r| Ok((r.try_get(0)?, r.try_get::<_, Option<i64>>(1)?.unwrap_or(0))))
@@ -1343,7 +1343,7 @@ async fn a_row_membership_reads_a_page_of_pairs_through_the_key() -> Result {
         asked.push((pairs[1].0, pairs[1].1 + 10));
         asked.push((4, 3));
         let st = scoped_select(&items_at(1, &asked))?;
-        let params = texts(&st)?;
+        let params = texts(&st);
         let got: Vec<(i64, i64)> = query(&c, &st.sql, &params)
             .await?
             .iter()
@@ -1410,7 +1410,7 @@ async fn a_list_index_reads_a_skewed_equality_filter_without_walking_the_order()
             "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
             st.sql
         );
-        let lines: Vec<String> = query(&c, &sql, &texts(&st)?)
+        let lines: Vec<String> = query(&c, &sql, &texts(&st))
             .await?
             .iter()
             .map(|r| r.try_get(0))

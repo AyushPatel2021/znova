@@ -273,4 +273,34 @@ mod tests {
         assert_eq!(prepares.load(Ordering::Relaxed), 2);
         assert_eq!(plans(&client, &st.sql).await.0, 1);
     }
+
+    // ── declared parameter types (#824) ──
+
+    #[tokio::test]
+    async fn a_generic_statement_is_prepared_with_the_types_of_its_casts() {
+        let client = connect().await;
+        let (slots, prepares) = (Slots::default(), AtomicU64::new(0));
+        let st = Statement {
+            sql: "SELECT g FROM generate_series($2::date, $2::date + $1::int4, '1 day') AS g"
+                .to_owned(),
+            params: vec![
+                Some(crate::query::Value::Int(2)),
+                Some(crate::query::Value::Date("2026-01-30".into())),
+            ],
+        };
+        let generic = format!("BEGIN; SELECT 1{FORCE_GENERIC}");
+        for want in [false, true] {
+            let (hit, answer) = once(&client, &slots, &prepares, &st, &generic).await;
+            assert_eq!((hit, answer), (want, Ok(3)));
+        }
+        let types: String = client
+            .query_one(
+                "SELECT parameter_types::text FROM pg_prepared_statements WHERE statement = $1",
+                &[&st.sql],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
+            .get(0);
+        assert_eq!(types, "{integer,date}");
+    }
 }

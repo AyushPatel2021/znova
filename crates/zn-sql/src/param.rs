@@ -411,12 +411,12 @@ mod tests {
         for (name, one, many) in &CASTS {
             assert_eq!(
                 types(&format!("SELECT $1::{name}"), 1),
-                [one.clone()],
+                std::slice::from_ref(one),
                 "{name}"
             );
             assert_eq!(
                 types(&format!("SELECT $1::{name}[]"), 1),
-                [many.clone()],
+                std::slice::from_ref(many),
                 "{name}[]"
             );
             assert_eq!(
@@ -436,7 +436,10 @@ mod tests {
 
     #[test]
     fn a_placeholder_of_many_digits_is_read_whole() {
-        let sql: String = (1..=12).map(|i| format!(" ${i}::int4")).collect();
+        let mut sql = String::new();
+        for i in 1..=12 {
+            let _ = write!(sql, " ${i}::int4");
+        }
         let want = vec![Type::INT4; 12];
         assert_eq!(types(&sql, 12), want);
         assert_eq!(types("SELECT $12::date", 12)[11], Type::DATE);
@@ -524,7 +527,7 @@ mod tests {
             for two in sequences.iter().step_by(7) {
                 let mut sql = String::from("SELECT 1");
                 for (a, b) in one.iter().zip(two.iter().chain(std::iter::repeat(&0))) {
-                    sql.push_str(&format!(", $1{}, '$2', $2{}", forms[*a].0, forms[*b].0));
+                    let _ = write!(sql, ", $1{}, '$2', $2{}", forms[*a].0, forms[*b].0);
                 }
                 let used_two: Vec<usize> = two.iter().take(one.len()).copied().collect();
                 assert_eq!(

@@ -729,4 +729,35 @@ mod tests {
         assert!(r.run(&other, false).await.is_ok());
         assert_eq!(r.prepared(), 1);
     }
+
+    // ── declared parameter types (#824) ──
+
+    #[tokio::test]
+    async fn a_statement_is_prepared_with_the_types_of_its_casts_and_a_hit_binds_them() {
+        let r = Reader::new(connect().await);
+        let st = Statement {
+            sql: "SELECT $1::int8 + 1, $2::date, $3::text, $4".to_owned(),
+            params: vec![
+                Some(Value::Int(1)),
+                Some(Value::Date("2026-01-31".into())),
+                None,
+                Some(Value::Text("x".into())),
+            ],
+        };
+        for _ in 0..2 {
+            let rows = r.run(&st, true).await.unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(rows.len(), 1);
+        }
+        assert_eq!(r.prepared(), 1);
+        let types: String = r
+            .client
+            .query_one(
+                "SELECT parameter_types::text FROM pg_prepared_statements WHERE statement = $1",
+                &[&st.sql],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{e}"))
+            .get(0);
+        assert_eq!(types, "{bigint,date,text,text}");
+    }
 }
