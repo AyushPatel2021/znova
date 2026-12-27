@@ -139,8 +139,8 @@ reading the decimals through the money context the build passes (`records.ts` `F
 accepting the derived decimals path in `depends` and refusing money inside a nested sum (`ZN-E472`) (MO1a). MO2a
 (zn-sql): the money functions of `sql-0018-money` (`zn_sql::money`), the currency cut in SQL (`Expr::Money`,
 `Scale::Currency`), the write check and re-fit in inserts and updates (`Fit`, `render/money.rs`) and the run-time
-currency checks of `Recompute` and `Adjust` (`Mix`, `AdjustMix`), proven by the `currency` and `fit` vectors and
-by hand on Postgres (`crates/zn-sql/tests/money.rs`). Next: MO2b (the wiring), then MO2c.
+currency checks of `Recompute` and `Adjust` (`Mix`, `AdjustMix`), proven by the `currency` and `fit` vectors, the
+exact SQL of each form and by hand on Postgres (`crates/zn-sql/tests/money.rs`). Next: MO2b (the wiring), then MO2c.
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's

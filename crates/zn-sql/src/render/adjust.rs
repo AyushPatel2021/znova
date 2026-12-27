@@ -343,4 +343,61 @@ mod tests {
             .is_ok()
         );
     }
+
+    // ── the currency check of a money sum (docs/decisions.md 7.20 part 5) ──
+
+    fn mixed(owners: Vec<i64>, deltas: &[&str], of: Vec<Option<i64>>) -> Adjust {
+        Adjust {
+            currencies: Some(AdjustMix {
+                owner: Ident::new("currency").unwrap_or_else(|e| panic!("{e}")),
+                of,
+            }),
+            ..q(owners, deltas)
+        }
+    }
+
+    #[test]
+    fn a_money_sum_carries_each_deltas_currency() -> Result<(), RenderError> {
+        let all = adjust(&mixed(
+            vec![3, 1, 2],
+            &["1", "0", "2"],
+            vec![Some(9), None, Some(7)],
+        ))?;
+        assert_eq!(all.len(), 1);
+        // A zero delta is written when its currency is another than its owner's, to raise.
+        assert_eq!(
+            all[0].sql,
+            "UPDATE \"sales_order\" AS \"zn$a\" SET \"total\" = CASE WHEN zn_money_mixed((\"zn$d\".\
+             \"currency\" <> \"zn$a\".\"currency\") IS TRUE, \"zn$a\".\"id\", 0) = 0 THEN \
+             coalesce(\"zn$a\".\"total\", 0) + \"zn$d\".\"delta\" END FROM unnest($2::int8[], \
+             $3::numeric[], $4::int8[]) AS \"zn$d\" (\"id\", \"delta\", \"currency\") WHERE \
+             \"zn$a\".\"tenant_id\" = $1::int8 AND \"zn$a\".\"id\" = \"zn$d\".\"id\" AND \
+             (\"zn$d\".\"delta\" <> 0 OR (\"zn$d\".\"currency\" <> \"zn$a\".\"currency\") IS TRUE) \
+             RETURNING \"zn$a\".\"id\""
+        );
+        // In id order, each currency with its owner.
+        assert_eq!(
+            all[0].params[1..],
+            [
+                Some(Value::Text("{1,2,3}".into())),
+                Some(Value::Text("{\"0\",\"2\",\"1\"}".into())),
+                Some(Value::Text("{NULL,7,9}".into())),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_money_sum_without_a_currency_per_owner_is_refused() {
+        let code = |r: Result<Vec<Statement>, RenderError>| r.err().map(|e| e.code());
+        assert_eq!(
+            code(adjust(&mixed(vec![1, 2], &["1", "2"], vec![Some(7)]))),
+            Some("ZN-S303")
+        );
+        let mut system = mixed(vec![1], &["1"], vec![Some(7)]);
+        if let Some(m) = system.currencies.as_mut() {
+            m.owner = Ident::new("tenant_id").unwrap_or_else(|e| panic!("{e}"));
+        }
+        assert_eq!(code(adjust(&system)), Some("ZN-S305"));
+    }
 }
