@@ -5279,8 +5279,8 @@ measured unless marked as a guess.
   links. The copy is evaluated in a child Node process under the permission model: read access to the
   copy and the SDK sources only, no file writes, child processes, workers, addons or network, an empty
   environment, `prlimit --as` at 2 GiB (V8's heap flag does not cover ArrayBuffers; the build refuses to
-  run without prlimit, so it is Linux-only for now) and a core limit of 0, soft and hard (`sandbox.ts`
-  `prlimitArgs` builds every sandbox child's whole `prlimit` argument list), a 60 s timeout, and 4 MB caps on stdout and stderr.
+  run without prlimit, so it is Linux-only for now) and a core limit of 0, soft and hard (`prlimit.ts`
+  `prlimitArgs` builds the whole `prlimit` argument list of every child of the build), a 60 s timeout, and 4 MB caps on stdout and stderr.
   Before any definition loads, the child captures `writeSync`, `JSON.stringify` and the low-level exit,
   locks the process exit functions, and seals the globals by an allowlist (`seal.ts` `sealGlobals`, lead under
   autopilot, 2026-12-27): `GLOBALS_ALLOWED` names each global left working with its reason (the language's
@@ -6144,6 +6144,19 @@ measured unless marked as a guess.
       given up at the deadline on both tries with the request and the stage named; one that exits before
       answering costs one more try and the result is the same as a clean run; the time bound's error names
       the last stage; each setting at its bounds and one past them.
+      The parser starts under `prlimit` like the sandbox children (`prlimit.ts` `prlimitArgs`): a core limit of
+      0, soft and hard, and an address space of `PARSER_ADDRESS_SPACE_BYTES` (2 GiB, the sandbox's) plus
+      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of its request (`parserAddressSpace`). Measured on the VM
+      with the pinned Node and TypeScript: on `modules/base` (340 KB) the parser peaks at 111 MB resident and its
+      compiler at 21 MB, but the compiler reserves about 1.2 GiB of address space from the start, so the pair
+      stops at 1 GiB and passes at 1.25 GiB; 2 GiB leaves 60 % over that. A batch at the 32 MB bound (54 files)
+      peaks at 1.5 GB resident in the parser and 1.9 to 2.5 GB in the compiler (3.2 to 3.7 GiB of address
+      space); V8 sizes its heap from the address space (about a quarter, by these runs), so a fixed limit stops it (at 4 and at 6 GiB)
+      and 8 GiB passes; at 256 per byte it gets 10.5 GiB. So the limit grows with the batch, as the batch's time
+      and output bounds do, and never refuses a batch those bounds let through; it is a constant, not a setting,
+      like the sandbox's own address space. Tests: the parser reads its own limits (the core limit 0 and the
+      address space for two requests a megabyte apart, counted in bytes), and every spawn of `shadow.ts` is
+      `prlimit` with `prlimitArgs` (mutation-checked).
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through

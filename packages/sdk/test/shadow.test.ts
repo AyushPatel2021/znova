@@ -13,7 +13,7 @@ import { test } from "node:test";
 import * as url from "node:url";
 
 import { DefinitionError } from "../src/errors.ts";
-import { batchesOf, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
+import { batchesOf, CHECK_TRIES, checkFolders, checkModuleFiles, findShadowedBuilders, MAX_SHADOW_DEPTH, PARSER_ADDRESS_SPACE_BYTES, PARSER_ADDRESS_SPACE_PER_BYTE, parserAddressSpace, readFolders, readSources, SHADOW_BATCH_BYTES, SHADOW_BATCH_FOLDERS, SHADOW_OUTPUT_BYTES, SHADOW_STDERR_BYTES } from "../src/shadow.ts";
 import { REPO, withScratch, writeModule } from "./helpers.ts";
 
 const SDK = 'import { always, f, model, never, today } from "@znova/sdk";\n';
@@ -617,3 +617,41 @@ test("a parser gone before it reads its request fails as that batch, never as a 
   assert.deepEqual(stray, [], "no error escaped the run");
 });
 
+// ── The parser's limits ──
+
+test("the parser runs with an address space for its request and a core limit of 0, and every spawn of shadow.ts is prlimit with prlimitArgs", async () => {
+  assert.equal(PARSER_ADDRESS_SPACE_BYTES, 2 * 1024 * 1024 * 1024);
+  assert.equal(parserAddressSpace(0), PARSER_ADDRESS_SPACE_BYTES);
+  assert.equal(parserAddressSpace(1000), PARSER_ADDRESS_SPACE_BYTES + 1000 * PARSER_ADDRESS_SPACE_PER_BYTE);
+  // The limits as the parser itself reads them, for a request of a few bytes and one of a megabyte more, in
+  // two-byte characters, so the request is counted in bytes, never in characters.
+  const limits = new URL("./fixtures/shadow/limits.ts", import.meta.url).pathname;
+  const asked: number[] = [];
+  for (const sources of [new Map([["a.ts", "export {};\n"]]), new Map([["a.ts", `export {};\n${"\u00e9".repeat(512 * 1024)}`]])]) {
+    const error = await findShadowedBuilders(sources, { timeoutMs: FAR_MS, parser: limits }).then(
+      () => "the parser did not fail",
+      (e: unknown) => String(e),
+    );
+    assert.match(error, /^Max core file size\s+0\s+0\s+bytes\s*$/m);
+    const space = /^Max address space\s+(\d+)\s+(\d+)\s+bytes\s*$/m.exec(error);
+    assert.ok(space !== null && space[1] === space[2], error);
+    const bytes = Number(space[1]);
+    assert.ok(bytes > PARSER_ADDRESS_SPACE_BYTES && (bytes - PARSER_ADDRESS_SPACE_BYTES) % PARSER_ADDRESS_SPACE_PER_BYTE === 0, error);
+    asked.push((bytes - PARSER_ADDRESS_SPACE_BYTES) / PARSER_ADDRESS_SPACE_PER_BYTE);
+  }
+  // The second request is the first with a megabyte more of source.
+  assert.equal((asked[1] ?? 0) - (asked[0] ?? 0), 1024 * 1024, `request bytes ${asked.join(", ")}`);
+  // The one spawn of shadow.ts starts prlimit with prlimitArgs as its whole argument list. Every other use of
+  // `spawn` (a call, a copy of it under another name) or of another child process function fails here.
+  const source = readFileSync(join(REPO, "packages/sdk/src/shadow.ts"), "utf8");
+  const imports = source.match(/^import .*"node:child_process";$/gm) ?? [];
+  assert.deepEqual(imports, ['import { spawn } from "node:child_process";'], "shadow.ts imports spawn alone");
+  assert.equal((source.match(/child_process/g) ?? []).length, 1, "shadow.ts names child_process once, in its import");
+  // Comment lines name spawn in prose; the code is every other line.
+  const code = source.split("\n").filter((line) => !/^\s*(\/\/|\/\*|\*)/.test(line)).join("\n");
+  const uses = [...code.matchAll(/\bspawn\b/g)].map((at) => code.slice(at.index, at.index + 40));
+  const prlimitSpawns = uses.filter((use) => use.startsWith("spawn(prlimitPath(), prlimitArgs("));
+  assert.equal(prlimitSpawns.length, 1, uses.join("\n"));
+  assert.equal(uses.length, prlimitSpawns.length + 1, `a spawn that is not prlimit with prlimitArgs:\n${uses.join("\n")}`);
+  assert.equal((source.match(/--as=|--core=/g) ?? []).length, 0, "a limit outside prlimitArgs");
+});

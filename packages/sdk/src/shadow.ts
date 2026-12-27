@@ -11,8 +11,9 @@
 // (`hooks.ts`), so what runs is what was checked; a file Node could not load as it is (`unreadable`) gets
 // no hash, and the sandbox refuses it with the reason.
 //
-// The parser runs in a child process of its own (which starts the TypeScript compiler), in a process
-// group the build stops: within SHADOW_TIMEOUT_MS (`ZN_BUILD_CHECK_MS`), as soon as the child exits, and
+// The parser runs in a child process of its own (which starts the TypeScript compiler), under `prlimit`
+// with a core limit of 0 and an address space for its request (`parserAddressSpace`), in a process group the
+// build stops: within SHADOW_TIMEOUT_MS (`ZN_BUILD_CHECK_MS`), as soon as the child exits, and
 // when the answer is in. Its stderr is kept up to SHADOW_STDERR_BYTES for the error message, apart from
 // its stage marks (`STAGE_MARK`), of which the last names where a failed parser was; its answer is capped
 // at SHADOW_OUTPUT_BYTES. Each compiler request has its own deadline inside the parser
@@ -33,6 +34,7 @@ import { fileURLToPath } from "node:url";
 
 import { type FileHint, type HintList, MAX_HINTS, readHint } from "./arithmetic.ts";
 import { type Code, CODES, DefinitionError } from "./errors.ts";
+import { prlimitArgs, prlimitPath } from "./prlimit.ts";
 import type { PurityCode } from "./purity.ts";
 import { CHECK_BATCH_BYTES, CHECK_BATCH_FOLDERS, CHECK_MS, CHECK_REQUEST_MS } from "./settings.ts";
 
@@ -85,6 +87,19 @@ export const SHADOW_BATCH_BYTES = CHECK_BATCH_BYTES.fallback;
 export const SHADOW_BATCH_FOLDERS = CHECK_BATCH_FOLDERS.fallback;
 /** Deepest syntax tree node the check reads (the file is 0, a statement 1); deeper is ZN-M092. */
 export const MAX_SHADOW_DEPTH = 1_000;
+/**
+ * The parser's address space (`prlimit --as`, `prlimit.ts`) before its request: 2 GiB, the sandbox's own. Its
+ * compiler alone reserves about 1.2 GiB from the start, and on `modules/base` the parser stops at 1 GiB and
+ * passes at 1.25 GiB (decisions 4 "The check's own bounds").
+ */
+export const PARSER_ADDRESS_SPACE_BYTES = 2 * 1024 * 1024 * 1024;
+/**
+ * The parser's address space per byte of its request, on top of {@link PARSER_ADDRESS_SPACE_BYTES}, so the limit
+ * grows with the batch the parser reads and never refuses one the batch bounds let through: V8 sizes its heap
+ * from the address space (about a quarter), and a 32 MB batch needs a heap of about 1.5 GB (it stops at 6 GiB and passes
+ * at 8 GiB; decisions 4 "The check's own bounds").
+ */
+export const PARSER_ADDRESS_SPACE_PER_BYTE = 256;
 
 const PARSER = fileURLToPath(new URL("./shadow-parse.ts", import.meta.url));
 
@@ -198,7 +213,10 @@ async function askOnce(
   // module code, so it writes the entries of the SDK and TypeScript files it loads (and flushes them
   // before it answers).
   const env = { GOMAXPROCS: String(COMPILER_THREADS), ...(bounds.compileCache === undefined ? {} : { NODE_COMPILE_CACHE: bounds.compileCache }) };
-  const child = spawn(process.execPath, ["--disable-warning=ExperimentalWarning", bounds.parser ?? PARSER], { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
+  // The request, written whole once the parser runs: its size in bytes sets the parser's address space.
+  const body = new TextEncoder().encode(JSON.stringify({ ...request, requestMs, ...(bounds.compiler === undefined ? {} : { compiler: bounds.compiler }) }));
+  const argv = ["--disable-warning=ExperimentalWarning", bounds.parser ?? PARSER];
+  const child = spawn(prlimitPath(), prlimitArgs(parserAddressSpace(body.length), argv), { env, stdio: ["pipe", "pipe", "pipe"], detached: true });
   const stop = (): void => {
     // The whole group: the parser and the compiler it started.
     try {
@@ -272,7 +290,7 @@ async function askOnce(
         drained = setTimeout(() => ended(code, signal), SHADOW_CLOSE_MS);
       });
       child.on("close", ended);
-      child.stdin.end(JSON.stringify({ ...request, requestMs, ...(bounds.compiler === undefined ? {} : { compiler: bounds.compiler }) }));
+      child.stdin.end(body);
     });
   } finally {
     bounds.signal?.removeEventListener("abort", stop);
@@ -587,4 +605,11 @@ function decodeChunks(chunks: readonly Uint8Array[]): string {
     at += chunk.length;
   }
   return new TextDecoder().decode(all);
+}
+
+// ── The parser's limits ──
+
+/** The parser's address space for a request of `requestBytes` bytes: {@link PARSER_ADDRESS_SPACE_BYTES} and {@link PARSER_ADDRESS_SPACE_PER_BYTE} per byte. */
+export function parserAddressSpace(requestBytes: number): number {
+  return PARSER_ADDRESS_SPACE_BYTES + PARSER_ADDRESS_SPACE_PER_BYTE * requestBytes;
 }
