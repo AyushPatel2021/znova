@@ -614,3 +614,31 @@ fn an_at_least_check_bounds_a_number_from_below() {
     );
     assert!(one(&at_least(-5)).contains("CHECK (\"size\" >= -5)"));
 }
+
+#[test]
+fn a_decimal_stops_at_the_digits_numeric_takes() {
+    let ints = |n: usize| "7".repeat(n);
+    let fracs = |n: usize| "0".repeat(n);
+    // Leading zeros are not integer digits; every fraction digit counts, zeros too.
+    for good in [
+        ints(DECIMAL_INTEGER_DIGITS_MAX),
+        format!("-000{}", ints(DECIMAL_INTEGER_DIGITS_MAX)),
+        format!("{}.5", ints(DECIMAL_INTEGER_DIGITS_MAX)),
+        format!("0.{}", fracs(DECIMAL_FRACTION_DIGITS_MAX)),
+        format!("-1.{}", fracs(DECIMAL_FRACTION_DIGITS_MAX)),
+    ] {
+        assert!(Decimal::new(&good).is_some(), "{} chars", good.len());
+    }
+    for bad in [
+        ints(DECIMAL_INTEGER_DIGITS_MAX + 1),
+        format!("-000{}", ints(DECIMAL_INTEGER_DIGITS_MAX + 1)),
+        format!("0.{}", fracs(DECIMAL_FRACTION_DIGITS_MAX + 1)),
+        format!("-1.{}", fracs(DECIMAL_FRACTION_DIGITS_MAX + 1)),
+    ] {
+        assert!(Decimal::new(&bad).is_none(), "{} chars", bad.len());
+    }
+    assert_eq!(
+        (DECIMAL_INTEGER_DIGITS_MAX, DECIMAL_FRACTION_DIGITS_MAX),
+        (131_072, 16_383)
+    );
+}

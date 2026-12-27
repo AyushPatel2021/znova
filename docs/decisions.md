@@ -5646,6 +5646,21 @@ measured unless marked as a guess.
   related row the role cannot read compares as empty, as for any caller).
   Sorts put nulls last and always end in `id`. Caller filters are capped (200 nodes, 1000 values per
   list, 5000 in total) so a statement stays far below Postgres' 65535 parameters.
+  Values Postgres would refuse are refused first (2026-12-27, #844; rules 18 and 19): a filter string,
+  list item or relative date holding a NUL character (`22021` in Postgres) is `ZN-F204` at its pointer,
+  checked in the compiler's one leaf before any arm that would echo the value (an enum key's); a decimal
+  past `numeric`'s text limits (131,072 integer digits, leading zeros not counted; 16,383 fraction digits,
+  every zero counted; measured on Postgres 18) is refused by `zn_sql::ddl::Decimal::new`, the one bound a
+  filter, a cursor key and a write share; an instant's offset may be at most 15:59 either way
+  (`zn_engine::compile::is_timestamp`, which the record API's write and cursor checks and the audit
+  filter call too). Backstop on reads only (`ApiError::read`): a class 22 SQLSTATE that still reaches a
+  search, count, group, grouped, read, related or audit read is `400 ZN-F204` with generic text, no
+  pointer, logged at warn with its SQLSTATE and never the value. Not in `db_answer`: there it would also
+  turn a fault of a write path into a client 400; writes keep their own mapping (`422`), and a write's
+  read-back of the committed record (`records::read::one`, which shares the read's `fetch`) maps with
+  `ApiError::db`, because `fetch` takes its mapper from the caller: a refusal after the commit is a server
+  fault, never a client 400 (tested with a policy that refuses only that read). A hand-made
+  cursor key past these bounds stays `400 ZN-H457`.
 - **Visibility:** a module references models, roles and fields of its own and of the modules it lists
   directly in `depends`; transitive dependencies are not enough, and a module never sees fields a
   dependent module added to its models (also inside its record rules and constraints). A bridge with a
@@ -6217,18 +6232,30 @@ measured unless marked as a guess.
       the last stage; each setting at its bounds and one past them.
       The parser starts under `prlimit` like the sandbox children (`prlimit.ts` `prlimitArgs`): a core limit of
       0, soft and hard, and an address space of `PARSER_ADDRESS_SPACE_BYTES` (2 GiB, the sandbox's) plus
-      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of its request (`parserAddressSpace`); a parser that runs out
+      `PARSER_ADDRESS_SPACE_PER_BYTE` (256) per byte of the source it reads (`parserAddressSpace`); a parser that runs out
       of memory under it fails as `ZN-M036` naming its address space, and is not tried again. Measured with the
       pinned Node and TypeScript: on `modules/base` (340 KB) the parser peaks at 111 MB resident and its
       compiler at 21 MB, but the compiler reserves about 1.2 GiB of address space from the start, so the pair
       stops at 1 GiB and passes at 1.25 GiB; 2 GiB leaves 60 % over that. A batch at the 32 MB bound (54 files)
       peaks at 1.5 GB resident in the parser and 1.9 to 2.5 GB in the compiler (3.2 to 3.7 GiB of address
       space); V8 sizes its heap from the address space (about a quarter, by these runs), so a fixed limit stops it (at 4 and at 6 GiB)
-      and 8 GiB passes; at 256 per byte it gets 10.5 GiB. So the limit grows with the batch, as the batch's time
-      and output bounds do, and never refuses a batch those bounds let through; it is a constant, not a setting,
-      like the sandbox's own address space. Tests: the parser reads its own limits (the core limit 0 and the
-      address space for two requests a megabyte apart, counted in bytes), and every spawn of `shadow.ts` is
-      `prlimit` with `prlimitArgs` (mutation-checked).
+      and 8 GiB passes; at 256 per byte it gets 10 GiB. So the limit grows with the batch, as the batch's time
+      and output bounds do. It counts the UTF-8 bytes of the files' text, not the bytes of the JSON request,
+      whose escapes count some characters up to six times. Its growth has a top, the operator setting
+      `ZN_BUILD_CHECK_ADDRESS_MB` (rule 18: a limit is a setting): a folder over the batch bound goes alone, so
+      with a raised `ZN_BUILD_COPY_BYTES` the space would otherwise grow without end. Batches are cut to fit under
+      the ceiling as well as under `ZN_BUILD_CHECK_BATCH_BYTES` (each holds at most the source the ceiling admits,
+      `ceilingBytes`), so it never refuses a batch those bounds let through and could split: only a module folder
+      that needs more on its own is refused, as `ZN-M036` before its parser starts, the fix naming the setting
+      (splitting its files changes nothing, the count is the folder's total). Its default, 10240 MiB, is what a
+      batch of 32 MB of source needs (the default copy limit of one folder and the default batch bound), so the
+      defaults never refuse what they let through; 2048 (no source at all) to 264192 (a folder at the copy
+      limit's most, 1 GiB). Tests: the parser reads its own limits (the core limit 0 and the address space for
+      requests a megabyte of two-byte characters apart, and for source the JSON escapes six times, counted in
+      source bytes); a folder at the ceiling runs under exactly it and one byte over is refused without a parser,
+      also when it is over the batch bound too; two folders that fit only apart go to two parsers, each at or
+      under the ceiling; the defaults agree; and every spawn of `shadow.ts` is `prlimit` with `prlimitArgs`
+      (mutation-checked).
       Every file the definitions load is a `.ts` ES module of the folder (ZN-M094): a `.cts`, `.mts`,
       `.js`, `.json` or test file is refused at `resolve`, and a `.ts` file that would run as CommonJS
       (no import or export) at `load`, since CommonJS reaches every built-in module through
@@ -7148,8 +7175,8 @@ lists what the backend has and what is missing, each piece to get its own issue.
   right, puts it back); a quick add in a column is one create with the group's value. A manual order inside a column
   is docs/design.md's "Bulk actions and moves" item, not decided here.
 - **As built** (VK3 PR 1, #602; lead, 2026-12-27). One statement as decided: the group page's aggregate (the count
-  first, then the measures as asked; `values` holds them exactly, no default count), a `LEFT JOIN` per `ref` key under
-  its target's read scope (the key stays a raw id, its display name goes in `refs`), and a lateral per group whose
+  first, then the measures as asked; `values` holds them exactly, no default count), a `LEFT JOIN LATERAL` per `ref`
+  key under its target's read scope (the key stays a raw id, its display name goes in `refs`), and a lateral per group whose
   array is a `UNION ALL` of gated branches, one per key shape: `=` for a key that never holds null, `IS NOT NULL AND
   =` and `IS NULL` (gated by the group's own key, one-time filters) for a nullable one, up to `GATED_NULL_TERMS` = 2
   nullable keys (4 branches); past that one null-safe branch reads the group without an index range, under the lane
@@ -7174,6 +7201,18 @@ lists what the backend has and what is missing, each piece to get its own issue.
     whole groups, a first group alone over `ZN_ANSWER_BYTES` keeping the records that fit with its `next` set.
   - Budgets (`crates/zn-server/tests/roundtrips.rs`): one statement for a page of groups with records, a full page
     of them and a group's next on `search`.
+  - *A `ref` key is read per group, behind the tenant gate* (2026-12-27, #848): `LEFT JOIN LATERAL (SELECT id AS
+    "id", display AS "d" FROM <target> WHERE "zn$t"."t" IS NOT NULL AND <tenant> AND id = <key> AND <scope> LIMIT 1
+    OFFSET 0) ON true` (its outputs named so a display column itself named `id` is never ambiguous).
+    The plain `LEFT JOIN` beside the tenant lateral could be planned as a merge or hash join that reads the target
+    first, so its row level policy (an init plan reading the tenant setting) ran before `set_config` and every key
+    lost its id and display (closed, nothing seen). A lateral alone is not enough: Postgres pulls a simple one up
+    into a plain join (measured: the same merge join, the gate only a join filter), so the fence keeps it a
+    subquery (either `LIMIT 1` or `OFFSET 0` alone blocks the pull-up; `OFFSET 0` is the repository's idiom, and
+    the id is the key, so neither cuts anything), read by a nested loop per group of the page (at most the
+    group limit, one primary key probe each), its gate set before the policy. `crates/zn-sql/tests/grouped.rs`
+    proves it by the plan shape (a nested loop, the gate holding `set_config` above the target) with each join
+    method turned off in turn, the values alone proving nothing; the round-trip budgets are unchanged (one statement).
 - **Board lanes: a board's second term** (lead, 2026-12-25, #609). A board whose grouping has two terms shows the
   first as its columns and the second as lanes: rows across the board in which every column repeats, so the columns
   line up in every lane. A third term and later are not shown. A grouping of one term is the board above, unchanged.
@@ -26745,6 +26784,42 @@ measurement asks for one).
     does not run doctests (`cargo test --doc` stays). Recorded in section 10's table; adopted only through section
     10's rules (a release binary with its checksum pinned, as cargo-deny is, the 7-day cooldown, a row in
     `DEPENDENCIES.md`) when the shard measurements above ask for it.
+- **Lessons a script could catch** (RO6, #348; a draft list, 2026-12-28). A lesson that repeats becomes a gate
+  (CLAUDE.md "Routines"). These recorded lessons have no gate yet and a script could catch them. Each one that is
+  built goes in `tools/guard.sh`, `tools/check_repo.py` or `tools/hooks/pre_bash.py` with a self-test, and moves
+  to the RO6 row of `docs/status.md`. Lessons that need judgement (a design traced through the gates, a check of
+  every caller of a refused route) stay with the reviews.
+  - *A module's dist changes without a version raise.* Editing `records.ts` (the glue) or any module source moves
+    the `logic.js` sha, and the upgrade test's check 3 then fails in CI (ZN-H495), a job that is not yet required.
+    Gate: `check_repo.py --staged` and `--base` refuse a change to a module's or fixture's
+    `dist/logic.js` or `dist/manifest.json` when the `version` of its `module.ts` equals the one at the merge base
+    with `main` (in both modes), so a second dist change on a branch that already raised the version passes.
+  - *Two branches take the same migration number.* Two steps named `jobs-0005-...` met at a merge (#704). Gate:
+    `check_repo.py` refuses two framework migration ids with the same `<prefix>-<number>` defined in non-test code
+    of `crates/` (tests repeat ids on purpose), so the clash fails on the branch that merges `main`, before CI.
+  - *Debug output left in a test.* A loop printing to stderr reached a pushed commit. The temporary debug mark
+    (guard rule 5) catches only a tagged comment, and clippy's `print_stdout` does not cover stderr. Gate:
+    `check_repo.py` refuses `eprintln!` in Rust test code and `console.log`, `console.error` or
+    `process.stderr.write` in a `*.test.ts`, with an allowlist and a reason for each kept one. String literals are
+    blanked before the scan, so module code a test builds as a fixture (`confinement.test.ts`, `sandbox.test.ts`)
+    is not read as the test's own output. The first allowlist entry: `zn-engine/tests/modules.rs`, which prints the
+    shipped modules' check warnings on purpose.
+  - *A builder commit whose subject ends in `(#N)`.* `check_status_rows` reads that as already merged, and only
+    the squash merge adds it. Gate: `guard.sh --msg` (the commit-msg hook, never `--history`, since every squash
+    commit on `main` ends this way) refuses a subject ending in `(#<number>)`.
+  - *A `gh` command that cannot work here.* `gh pr edit` and `gh issue view` without `--json` fail on the Projects
+    classic GraphQL field (`gh issue view N --json title,body,comments` works), and `gh api` takes no `-R` (the
+    repository goes in the endpoint path). Each of these made a loop or a monitor spin on an error. Gate:
+    `pre_bash.py` refuses `gh pr edit`, `gh issue view` without `--json` and `gh api -R`, and names the call to use
+    instead; its self-test's allowed cases (`gh issue view 7`, `gh pr edit 3 --body-file=...`) change with it.
+  - *A piped test run cut short.* `cargo test ... | head -N` stops the run at line N and exits 0. The pipe check
+    (`check_unchecked_pipes`) covers scripts, not an agent's own shell. Gate: `pre_bash.py` refuses `cargo test`,
+    `pnpm test` or `node --test` piped into `head`, `grep -q` or `grep -m` (a plain `grep` or `tail` reads the
+    whole run).
+  - *A shared Cargo target directory.* One `CARGO_TARGET_DIR` across worktrees mixed the workspace crates of
+    different branches, and a build went falsely green. Gate: `pre_bash.py` refuses a `CARGO_TARGET_DIR` shared
+    across worktrees (the same path whichever worktree runs it, such as `/tmp/target`); a directory of the
+    worktree's own, inside it or outside, passes.
 
 ## 10. Dependencies and supply chain
 

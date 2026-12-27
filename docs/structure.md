@@ -1111,7 +1111,7 @@ next to `zn` (above its binary, or in the repository it was built in; never one 
 on the Node.js pinned in the `.nvmrc` above it (`ZN_NODE`, else `node` on PATH at that version, else
 `$NVM_DIR`'s, `~/.nvm` by default), passing it only `PATH`, `HOME`, `NVM_DIR`, `ZN_NODE`, `ZN_LOG`,
 `ZN_MODULE_PATH`, `TMPDIR`, `XDG_CACHE_HOME`, `ZN_BUILD_DEFINITION_DEPTH`, `ZN_BUILD_DEFINITION_NODES`,
-`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`, `ZN_BUILD_DATA_ROWS` and `ZN_BUILD_DATA_BYTES` (as
+`ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`, `ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CACHE`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`, `ZN_BUILD_DATA_ROWS`, `ZN_BUILD_DATA_BYTES` and `ZN_BUILD_CHECK_ADDRESS_MB` (as
 `zn help build` lists them); `zn check` runs no Node.js. `zn check` points each finding at the source file and line
 (`check/locate.rs`: the model, security or principal file, a view's `views/<name>.vue` at its root attribute, a
 template or patch pointer's `views/<name>.vue` at the deepest line the manifest records, else the line in
@@ -1160,12 +1160,12 @@ the sandbox only reads, pruned after 30 idle days: decisions 4
 "The compile cache"), never in the
 repository, and CI sets it `off`, so CI always builds; a cache folder another user could write to is not
 used; `zn build` passes `ZN_BUILD_CACHE`, `ZN_BUILD_SANDBOXES`, `ZN_BUILD_CHECK_BATCH_FOLDERS`,
-`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`, `ZN_BUILD_DATA_ROWS`, `ZN_BUILD_DATA_BYTES` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
+`ZN_BUILD_CHECK_BATCH_BYTES`, `ZN_BUILD_COPY_BYTES`, `ZN_BUILD_SANDBOX_MS`, `ZN_BUILD_SANDBOX_HEAP_MB`, `ZN_BUILD_RESULT_BYTES`, `ZN_BUILD_CHECK_MS`, `ZN_BUILD_CHECK_REQUEST_MS`, `ZN_BUILD_VIEW_MS`, `ZN_BUILD_VIEW_HEAP_MB`, `ZN_BUILD_DATA_ROWS`, `ZN_BUILD_DATA_BYTES`, `ZN_BUILD_CHECK_ADDRESS_MB` and `XDG_CACHE_HOME` through to it; the private copy leaves out `node_modules`, `dist`, `.git` and the top-level `data/` and `demo/` (shipped records, read by install from the folder, never copied, hashed or capped); `--rebuild` builds everything; a cache problem is the warning
 `ZN-M123`, a setting out of range `ZN-M122`. `--rename crm:lead.fee=amount` keeps a field's id and data, `--rename crm:lead=crm:deal` a model's,
 `--retire` drops softly, `--frozen` fails instead of changing the lockfile (CI). Definitions run from a
 private copy of the folder in a sandboxed Node process (needs `prlimit`, util-linux): before it starts,
 every `.ts` file of the copy but tests is stripped by Node and read with TypeScript's own parser, in a
-bounded child process (`shadow-parse.ts`, under `prlimit` with a core limit of 0 and an address space of 2 GiB plus 256 bytes per byte of its request, `prlimit.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; `ZN_BUILD_CHECK_MS` (30 s) and 4 MB of answer per folder in the batch, `ZN_BUILD_CHECK_REQUEST_MS` (10 s) per compiler request, one more try with a new compiler when it stops or stalls, its last stage mark named in every error: decisions 4 "The check's own bounds"; a batch's files are read only when it is sent; its compiler reads the sources and nothing else, from a full request file system and a host file system serving only them, `shadow-host.ts`), for a `today`, `always` or `never` that is not the SDK's
+bounded child process (`shadow-parse.ts`, under `prlimit` with a core limit of 0 and an address space of 2 GiB plus 256 bytes per byte of its source, at most `ZN_BUILD_CHECK_ADDRESS_MB` (batches are cut to fit under it; a folder that needs more on its own is `ZN-M036`), `prlimit.ts`, one per batch of at most 16 folders and 32 MB of source, `ZN_BUILD_CHECK_BATCH_FOLDERS` and `ZN_BUILD_CHECK_BATCH_BYTES`, so the compiler starts once per batch; `ZN_BUILD_CHECK_MS` (30 s) and 4 MB of answer per folder in the batch, `ZN_BUILD_CHECK_REQUEST_MS` (10 s) per compiler request, one more try with a new compiler when it stops or stalls, its last stage mark named in every error: decisions 4 "The check's own bounds"; a batch's files are read only when it is sent; its compiler reads the sources and nothing else, from a full request file system and a host file system serving only them, `shadow-host.ts`), for a `today`, `always` or `never` that is not the SDK's
 (`packages/sdk/src/shadow.ts`, ZN-M092), for a name starting with `__zn` (ZN-M135) and for a binding of a
 global of the logic runtime, or an assignment of one by name (ZN-M136, the list `packages/sdk/src/runtime-globals.json`, held
 equal to `zn_runtime::GLOBALS` by `crates/zn-runtime/tests/conformance`; the same parse reads every compute
@@ -1229,6 +1229,11 @@ ZN_BUILD_CHECK_BATCH_BYTES 33554432
 (per folder of a parser batch, 1000..3600000),
 ZN_BUILD_CHECK_REQUEST_MS 10000 (per compiler
 request, 100..3600000),
+ZN_BUILD_CHECK_ADDRESS_MB 10240 (the parser's
+most address space, 2048..264192: 2 GiB plus
+256 bytes per byte of its batch's source;
+batches are cut to fit; a folder that needs
+more on its own is ZN-M036),
 ZN_BUILD_COPY_BYTES 33554432
 (definitions per module folder, 1..1073741824;
 data/ and demo/ are not copied or counted),
@@ -1971,8 +1976,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   (`check_backend_signals`: `pg_terminate_backend` or `pg_cancel_backend` directly after `WHERE`, `AND` or `OR`,
   since SQL may run it before the filters beside it). Also bench baselines (`check_bench_baselines`: every
   entry of `tools/bench-baselines.json` has a number for `ir` and `blocks`, so a null left for CI to fill fails
-  at commit, not in the perf job; an `environment` object, when present, is non-empty and names a real version for
-  each package, never an empty one or "unknown").
+  at commit, not in the perf job; the `environment` object is required (#827) and names a real version of each of
+  libc6, libc6-dbg and valgrind and nothing else, never an empty one or "unknown", so a count failure names what
+  moved; the self-test holds the three names equal to `tools/bench.py`'s `PACKAGES`).
 - Decimal context (`check_decimal_context`, RO6), reading the index with Python's `ast`: every tracked `.py` file
   that imports `decimal` installs a context trapping both `Inexact` and `Rounded` (`setcontext` or
   `with localcontext` of such a `Context`, or `getcontext().traps[...] = True` for both), since the default one
@@ -2250,8 +2256,9 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   deleted, both sides of a rename counted and non-ASCII paths unquoted (`git -c core.quotePath=false diff --cached
   --name-only --no-renames`; `typecheck_paths`; a `grep` that cannot run fails the commit), on the `.nvmrc` Node
   only (`use_pinned_node` loads nvm when PATH has another and refuses the commit when it still is not; RO6, after a
-  type the local Node declarations lack turned CI red twice), `pnpm lint`
-  when a TypeScript file is staged, and the
+  type the local Node declarations lack turned CI red twice), `pnpm lint` on the same triggers and when any
+  `.ts` or `.vue` file, `.oxlintrc.json`, the root `package.json` or `pnpm-lock.yaml` is staged (`lint_paths`; a
+  package manifest or a tsconfig changes what the type-aware rules see), and the
   self-test of every repository tool that is staged (`guard.sh`, `check_repo.py`, `hooks/pre_bash.py`,
   `push_crates.py`, `code_map.py`, `bench.py`, `test_timings.py`, `upgrade_gate.py`), as CI runs them: `--staged` never runs a self-test, and an
   allowlist entry the self-test's fixtures did not use once turned CI red. The self-tests run without git's
@@ -2267,4 +2274,8 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   `check_repo.py`'s self-test runs both as written (#745), and runs `typecheck_paths` and `use_pinned_node` as
   written too (paths that must and must not trigger the type check, a broken `grep`, the hook's `names=` line in a
   repository with a rename out of the folders, a deletion and a non-ASCII name, a stand-in `node` of another version
-  and of the pinned one) and holds the hook's command and its failure exit equal to CI's.
+  and of the pinned one) and holds the hook's command and its failure exit equal to CI's. Every trigger of the hook
+  (the self-tests, fmt, the type check, lint, the dist rebuild and its status) matches through one helper, `matched`,
+  which accepts grep's status 0 or 1 only, so a grep that cannot run fails the commit (#846); the self-test runs
+  `matched` and `lint_paths` with a broken `grep`, checks lint's paths and that lint runs on every type check trigger
+  too, and fails on any other grep in the hook's code.

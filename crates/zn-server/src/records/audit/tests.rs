@@ -115,10 +115,14 @@ fn an_offset_postgres_holds_is_taken_to_its_edge() {
             "{at}"
         );
     }
-    assert!(!offset_held("2026-01-01T00:00:00+16:00"));
-    assert!(!offset_held("2026-01-01T00:00:00-16:00"));
-    assert!(!offset_held("+1"));
-    assert!(!offset_held("2026-01-01T00:00:00+ab:00"));
+    // Past it, refused here with the key's pointer (the instant check holds the bound, #844).
+    for past in [
+        "2026-01-01T00:00:00+16:00",
+        "2026-01-01T00:00:00-16:00",
+        "2026-01-01T00:00:00+ab:00",
+    ] {
+        assert!(filter(map(&json!({ "from": past }))).is_err(), "{past}");
+    }
 }
 
 #[test]
