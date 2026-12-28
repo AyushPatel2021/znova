@@ -341,8 +341,14 @@ pub(crate) async fn schema(
         out.older = true;
         return marked(m, out, newest, &view).await;
     }
-    let (plan, sha, older_expanding, repeats) =
-        planned(m, &r, (target, retired, app_role), gate, holds.known()).await?;
+    let (plan, sha, older_expanding, repeats) = planned(
+        m,
+        &r,
+        (target, retired, app_role),
+        gate,
+        (holds.known(), holds.db()),
+    )
+    .await?;
     out.repeats = repeats;
     out.plan = plan.clone();
     out.plan_sha256.clone_from(&sha);
@@ -1188,7 +1194,10 @@ pub(crate) fn carry(approved: Option<&str>, full: &Plan, reduced: &Plan) -> Opti
 /// records no release and tries no build its rows refuse, and the repeats name the tenants to hold.
 /// With a tenant held for another reason the run plans without the builds whatever the count says,
 /// so the hold never refuses the run (`ZN-M091`) and the walk moves that tenant first; the next run
-/// builds. Otherwise the plan runs as it is when nothing repeats any more or a count failed
+/// builds. So it does too, once nothing repeats any more, while a tenant has not finished the data
+/// steps of the settled release still expanded ([`behind_numbers`]): the build's release would
+/// contract that one first, which waits for that tenant (#849), and only this run's walk can move
+/// it. Otherwise the plan runs as it is when nothing repeats any more or a count failed
 /// (logged; the build then finds out). A new target is never held back here: it records its
 /// release and tries the build once, as any run. The count is [`Migrator::numbered_duplicates`]:
 /// two round trips per page of 500 tenants and one to restore the session, per index counted.
@@ -1196,7 +1205,7 @@ async fn while_repeating(
     m: &Migrator,
     r: &Releases,
     (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
-    (gate, held): (&Gate, &[i64]),
+    (gate, held, db): (&Gate, &[i64], &zn_sql::Db),
     plan: Plan,
 ) -> Result<(Plan, Option<Repeats>), InstallError> {
     // Only a settled release still expanded makes a hold refuse the run (`ZN-M091`, its contract
@@ -1239,8 +1248,13 @@ async fn while_repeating(
             }
         }
     }
-    // Held tenants never wait on a build that is the only change: the walk moves them first.
-    Ok(if held { (reduced, None) } else { (plan, None) })
+    // Held tenants never wait on a build that is the only change: the walk moves them first, as it
+    // does the tenants behind the release the build would contract first.
+    Ok(if held || behind_numbers(db, r, gate).await? {
+        (reduced, None)
+    } else {
+        (plan, None)
+    })
 }
 
 /// The plan from the installed state toward `target` ([`plan_toward`]), without the numbered
@@ -1254,11 +1268,11 @@ async fn planned(
     r: &Releases,
     (target, retired, app_role): (&[Manifest], &Retired, &AppRole),
     gate: &Gate,
-    held: &[i64],
+    (held, db): (&[i64], &zn_sql::Db),
 ) -> Result<(Plan, String, bool, Option<Repeats>), InstallError> {
     let (plan, older_expanding) = plan_toward(r, target, retired, app_role)?;
     let (plan, repeats) =
-        while_repeating(m, r, (target, retired, app_role), (gate, held), plan).await?;
+        while_repeating(m, r, (target, retired, app_role), (gate, held, db), plan).await?;
     let sha = plan_sha256(&plan);
     if let Some((release, recorded, _)) = &r.expanding
         && *recorded != sha
@@ -1804,4 +1818,37 @@ mod tests {
         assert_eq!(carry(Some(&plan_sha256(&reduced)), &full, &reduced), None);
         assert_eq!(carry(None, &full, &reduced), None);
     }
+}
+
+/// Whether, with tenants held for repeated numbers ([`Gate::numbers_held`]) whose numbers no longer
+/// repeat, a tenant of the database has not finished the data steps of the settled release, still
+/// expanded ([`refuse_behind`]'s listing): such a tenant is one a walk passed over or never reached,
+/// or one held for its numbers whose finished target an earlier framework deleted (docs/decisions.md
+/// 7.17 part 4 (2)). The build's release would contract the settled one first and be refused for it
+/// (`ZN-M091`) before any walk could move it, run after run; so the run plans without the builds,
+/// its walk moves the tenant (recording it, [`zn_sql::control::migrator::HELD_NUMBERS_KEY`] for a
+/// held one) and the next run builds. One listing statement per 10,000 tenants, only on that path
+/// (a run that then builds lists them again before its contract); none otherwise.
+///
+/// # Errors
+/// `ZN-M080` when the listing fails.
+async fn behind_numbers(db: &zn_sql::Db, r: &Releases, gate: &Gate) -> Result<bool, InstallError> {
+    let Some(release) = r
+        .settled
+        .as_ref()
+        .filter(|s| s.phase == ReleasePhase::Expanded)
+    else {
+        return Ok(false);
+    };
+    if gate.numbers_held.is_empty() {
+        return Ok(false);
+    }
+    let behind = db
+        .behind_pages(release.id, zn_sql::across::MAX_BEHIND_LIMIT)
+        .await
+        .map_err(InstallError::db(
+            "listing the tenants behind the settled release (zn_behind_tenants, from \
+             sql-0020-behind-tenants: run zn migrate)",
+        ))?;
+    Ok(!behind.is_empty())
 }

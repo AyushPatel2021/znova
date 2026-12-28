@@ -27,7 +27,7 @@ pub use release::{
     DEV, FLAG_TABLE, NUMBERED_COLUMN, RELEASE_SYNC_COLUMN, RELEASE_TABLE, Release, ReleasePhase,
     release_numbered_column, release_sync_column, release_tables,
 };
-pub use sync::{SYNC_PAGE, SYNC_TABLE, sync_table};
+pub use sync::{HELD_NUMBERS_KEY, SYNC_PAGE, SYNC_TABLE, sync_table};
 
 /// The advisory lock that serialises framework migrations across server processes.
 pub const MIGRATION_LOCK: i64 = 0x7a6e_5f6d_6967_7261;
