@@ -3667,6 +3667,9 @@ only wake a worker sooner.
     the error and the attempt's backoff, attempts less one), so only runs that fail before any progress spend
     attempts and a long job that keeps moving is never buried for the failures of its life; a `Never` failure
     still buries. Chosen over counting consecutive failures, which needs a column more for the same effect.
+    The bound on retries: a handler resumes at the page that failed, so when that page fails again the next
+    run fails before any progress and spends its attempt; a page that keeps failing is buried after
+    `max_attempts` runs past the last committed page.
     (2) The runner reads the worker's stopping flag: once the shutdown began, a page that goes on gives the job
     back with its own `COMMIT` (`Later{0}`, `ready` at once for the next worker, no attempt spent, no
     `ZN-J705`), and a run halted before a page (in a pause, or before its first) gives it back in one write.
@@ -3694,12 +3697,16 @@ only wake a worker sooner.
     buries with the page rolled back; a stolen lease rolls its page back and runs no other; a held tenant never
     leases one; a cut at shutdown keeps the committed pages; the statements of a three-page job pinned with
     `zn_testkit::Budget`; and for #898: a failure after a committed page retried with the attempt given back
-    even on the last attempt, a failure before any page buried on it; a stopping worker giving the job back
+    even on the last attempt, a failure before any page buried on it, and a page failing again where its run
+    resumed spending the attempt (two runs, the second buried); a stopping worker giving the job back
     with the page's commit (under `serve`, and with the visit's statements pinned: no statement more than a
-    page that goes on) and from its pause, no page after, each stop landing where the test puts it (the
+    page that goes on) and from its pause (the visit pinned at one write more), no page after, each stop
+    landing where the test puts it (the
     test-only `Worker::stop_leasing`, called from the admission check), never raced against a timer; a slice spent keeping a 5 s pause; no third page
     started in a 3 s lease after two of a second; admission refused during a page and before the first, then
-    the job going on once admitted) and the unit tests of the runner's next move, of the pace at its edges
+    the job going on once admitted; every due time checked exactly against the page's own transaction time,
+    which the test table records, so a late check on a loaded runner cannot fail it) and the unit tests of
+    the runner's next move, of the pace at its edges
     (and the longest slice below the default lease's deadline), of the registration checks, and of the two
     settings at their edges in zn-server's configuration.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).

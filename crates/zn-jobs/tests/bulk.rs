@@ -155,14 +155,18 @@ async fn due_now(owner: &Admin, id: i64) -> common::Result {
     Ok(())
 }
 
-/// Fails unless job `id` is due after `low` and at most `high` seconds from the database's now.
-async fn due_within(owner: &Admin, id: i64, low: u32, high: u32) -> common::Result {
+/// Fails unless job `id` is due exactly `wait` after its last page's transaction time. The page's
+/// `job_run` row (`at`) and the release that gave the job back with its commit read the same
+/// transaction's `now()`, so the check holds however late it runs.
+async fn due_after_page(owner: &Admin, id: i64, wait: Duration) -> common::Result {
+    let ms = wait.as_millis();
     owner
         .script(&format!(
-            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM zn_job WHERE id = {id} \
-             AND run_at > now() + interval '{low} seconds' \
-             AND run_at <= now() + interval '{high} seconds') \
-             THEN RAISE EXCEPTION 'job {id} is not due within {low} to {high} s'; END IF; END $$"
+            "DO $$ DECLARE d interval; BEGIN \
+             SELECT run_at - (SELECT max(at) FROM job_run WHERE job = {id}) INTO d \
+             FROM zn_job WHERE id = {id}; \
+             IF d IS DISTINCT FROM interval '{ms} milliseconds' THEN \
+             RAISE EXCEPTION 'job {id} is due % after its last page, not {ms} ms', d; END IF; END $$"
         ))
         .await
         .map_err(|e| format!("{e}").into())
@@ -233,7 +237,7 @@ async fn bulk_yields_after_its_slice_and_gives_the_attempt_back() -> common::Res
             ("ready", 0),
             "the yield gave back the attempt of page {page}"
         );
-        due_within(&owner, id, 0, 1).await?;
+        due_after_page(&owner, id, MIN_LATER).await?;
         assert!(
             w.pass(T1).await?.outcomes.is_empty(),
             "not due before its wait"
@@ -271,7 +275,7 @@ async fn bulk_pause_of_a_second_releases_the_slot() -> common::Result {
     for id in [first, second] {
         let (state, attempts, _) = row(t.db(), T1, id).await?;
         assert_eq!((state.as_str(), attempts), ("ready", 0), "job {id}");
-        due_within(&owner, id, 0, 1).await?;
+        due_after_page(&owner, id, MIN_LATER).await?;
     }
     assert!(w.pass(T1).await?.outcomes.is_empty(), "both still pausing");
     Ok(())
@@ -336,7 +340,7 @@ async fn bulk_wait_keeps_the_page_and_releases_later() -> common::Result {
     let (state, attempts, _) = row(t.db(), T1, id).await?;
     assert_eq!((state.as_str(), attempts), ("ready", 0));
     // The wait counts from the page's own transaction time, on the database's clock.
-    due_within(&owner, id, 30, 60).await?;
+    due_after_page(&owner, id, Duration::from_secs(60)).await?;
     Ok(())
 }
 
@@ -671,20 +675,46 @@ async fn bulk_stop_during_a_page_gives_the_job_back_in_its_own_commit() -> commo
     Ok(())
 }
 
+/// The release that gives a job back between pages, in a transaction of its own sent as one wave
+/// (`BEGIN` with the tenant, the release guarded by the lease token, `COMMIT`; `budget.rs`
+/// `PER_FAILED_JOB` less the failed transaction).
+const RELEASE_WRITE: Budget = Budget {
+    statements: 4,
+    round_trips: 1,
+};
+
 #[tokio::test]
 async fn bulk_stop_during_a_pause_writes_no_page_more() -> common::Result {
     let t = database().await?;
     let owner = Admin::connect(t.owner_url()).await?;
-    let pager = Pager::new(&[Page::More, Page::More, Page::Done], t.owner_url());
-    // The stop lands when page 1 goes on, after the flag was read: page 1 commits with the lease
-    // check and pauses, and the run gives the job back before page 2.
     let pace = Pace::new(MAX_BULK_RUN, Duration::from_millis(50));
+    // Warm the statement caches with the same run once, then drop its job.
+    let pager = Pager::new(&[Page::More, Page::More, Page::Done], t.owner_url());
+    let (warm, slot) = stopped_worker(t.db(), &pager, pace, 2)?;
+    let first = add(t.db()).await?;
+    assert_eq!(warm.pass(T1).await?.outcomes, [(first, Outcome::Later)]);
+    drop(slot.lock().map(|mut held| held.take()));
+    owner
+        .script(&format!("DELETE FROM zn_job WHERE id = {first}"))
+        .await?;
+    owner.script("DELETE FROM job_run").await?;
+    // The stop lands when page 1 goes on, after the flag was read: page 1 commits with the lease
+    // check and pauses, and the run gives the job back before page 2, in the one write more.
+    let pager = Pager::new(&[Page::More, Page::More, Page::Done], t.owner_url());
     let (w, slot) = stopped_worker(t.db(), &pager, pace, 2)?;
     let id = add(t.db()).await?;
-    let pass = w.pass(T1).await;
+    let (pass, sent) = measure(w.pass(T1)).await;
     drop(slot.lock().map(|mut held| held.take()));
     assert_eq!(pass?.outcomes, [(id, Outcome::Later)]);
     assert_eq!(pager.pages(), 1, "the pause ended in the stop");
+    Budget {
+        statements: IDLE.statements + PER_PAGE.statements + RELEASE_WRITE.statements,
+        round_trips: IDLE.round_trips + PER_PAGE.round_trips + RELEASE_WRITE.round_trips,
+    }
+    .check(
+        "a visit whose bulk run gives the job back in its pause at the stop",
+        sent,
+    )?;
     assert_eq!(runs(t.db(), T1).await?, [id]);
     assert_eq!(row(t.db(), T1, id).await?, ("ready".to_owned(), 0, None));
     due_already(&owner, id).await?;
@@ -702,13 +732,14 @@ async fn bulk_slice_spent_keeps_a_pause_longer_than_the_shortest_wait() -> commo
     assert_eq!(w.pass(T1).await?.outcomes, [(id, Outcome::Later)]);
     assert_eq!(pager.pages(), 1);
     // The pause passes the slice: the job waits the pause, not the shortest wait.
-    due_within(&owner, id, 3, 5).await?;
+    due_after_page(&owner, id, pause).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn bulk_never_starts_a_page_that_would_pass_the_lease() -> common::Result {
     let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
     // A lease of 3 s ends the run at 2.7 s; pages of at least 1 s: page 3 could not end in time.
     let slow = Page::Slow(Duration::from_secs(1));
     let pager = Pager::new(&[slow, slow, slow, Page::Done], t.owner_url());
@@ -724,9 +755,10 @@ async fn bulk_never_starts_a_page_that_would_pass_the_lease() -> common::Result 
     assert_eq!(w.pass(T1).await?.outcomes, [(id, Outcome::Later)]);
     assert_eq!(pager.pages(), 2, "page 3 never started");
     assert_eq!(runs(t.db(), T1).await?, [id, id]);
-    // Given back (the wait counts from page 2's transaction time, a second before its commit), not
-    // cut at the lease's end: no attempt spent, no `ZN-J705`.
+    // Given back with page 2's commit, not cut at the lease's end: no attempt spent, no `ZN-J705`,
+    // due the shortest wait after page 2's transaction time.
     assert_eq!(row(t.db(), T1, id).await?, ("ready".to_owned(), 0, None));
+    due_after_page(&owner, id, MIN_LATER).await?;
     Ok(())
 }
 
@@ -751,7 +783,7 @@ async fn bulk_admission_is_asked_before_every_page() -> common::Result {
     assert_eq!(pager.pages(), 2);
     assert_eq!(runs(t.db(), T1).await?, [id, id]);
     assert_eq!(row(t.db(), T1, id).await?, ("ready".to_owned(), 0, None));
-    due_within(&owner, id, 0, 1).await?;
+    due_after_page(&owner, id, MIN_LATER).await?;
     // Still held: given back before its first page, nothing written.
     due_now(&owner, id).await?;
     assert_eq!(w.pass(T1).await?.outcomes, [(id, Outcome::Later)]);
@@ -765,5 +797,25 @@ async fn bulk_admission_is_asked_before_every_page() -> common::Result {
     assert_eq!(w.pass(T1).await?.outcomes, [(id, Outcome::Done)]);
     assert_eq!(pager.pages(), 4);
     assert_eq!(runs(t.db(), T1).await?, [id, id, id, id]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bulk_page_that_fails_again_where_it_resumes_spends_the_attempt() -> common::Result {
+    let t = database().await?;
+    // Page 2 fails after page 1 committed: the attempt is given back. The handler resumes at the
+    // page that failed, which fails again before any progress: that run spends the attempt, so a
+    // page that keeps failing is buried after `max_attempts` runs past the last progress.
+    let pager = Pager::new(&[Page::More, Page::Retry, Page::Retry], t.owner_url());
+    let w = worker(t.db(), &pager, steady(), quick())?;
+    let id = add_tries(t.db(), 1).await?;
+    assert_eq!(w.pass(T1).await?.outcomes, [(id, Outcome::Retried)]);
+    assert_eq!(row(t.db(), T1, id).await?.1, 0, "the attempt given back");
+    assert_eq!(w.pass(T1).await?.outcomes, [(id, Outcome::Buried)]);
+    assert_eq!(pager.pages(), 3, "two runs: pages 1 and 2, then page 3");
+    assert_eq!(runs(t.db(), T1).await?, [id], "only page 1 kept");
+    let (state, attempts, error) = row(t.db(), T1, id).await?;
+    assert_eq!((state.as_str(), attempts), ("dead", 1));
+    assert_eq!(error.as_deref(), Some("ZN-J703: page 3 failed"));
     Ok(())
 }
