@@ -5,7 +5,10 @@
 //! budget ends the page at a whole group and fits a first group alone; the plans read each group's
 //! records as one index range in order (no sort, the null branch included), the group page by its
 //! index (no hash aggregate), a twin order backwards; a read trusting the relaxed view goes out
-//! only before its instant.
+//! only before its instant; an unindexed grouping split by group count (the small groups by one
+//! partitioned scan, the large ones by gated laterals) answers what the laterals answer at every
+//! split, reads the small groups' records once behind the tenant gate, skips the scan when no
+//! group is small, sends a group of exactly the split by the scan alone, in one statement (#841).
 mod common;
 
 use std::error::Error;
@@ -16,8 +19,8 @@ use tokio_postgres::NoTls;
 use tokio_postgres::types::{ToSql, Type};
 use zn_sql::db::{GroupedRows, MIN_ANSWER_BYTES, Sent, Trust};
 use zn_sql::query::{
-    Agg, Aggregate, CmpOp, Cond, Dir, GroupRecords, GroupedRead, OrderBy, RefJoin, Statement,
-    TenantId, Value,
+    Agg, Aggregate, CmpOp, Cond, Dir, GroupRecords, GroupedRead, KeyPath, OrderBy, RefJoin,
+    Statement, TenantId, Value,
 };
 use zn_sql::render::scoped_grouped_read;
 use zn_sql::{Db, DbConfig};
@@ -107,6 +110,7 @@ fn cards(keys: &[(&str, bool)], limit: u32, cap: u32) -> GroupedRead {
             order: vec![asc("g1", "seq"), asc("g1", "id")],
             cap,
             names: vec![],
+            path: KeyPath::Index,
         },
     }
 }
@@ -706,6 +710,504 @@ async fn a_ref_key_keeps_its_display_under_every_join_method() -> Result {
         assert!(
             gate.contains("set_config"),
             "{methods}: the key's target waits behind the tenant setting: {gate}\n{shown}"
+        );
+    }
+    Ok(())
+}
+
+// ── One partitioned scan for an unindexed grouping | #841 ──
+
+/// `q` read along `path`.
+fn along(q: &GroupedRead, path: KeyPath) -> GroupedRead {
+    let mut q = q.clone();
+    q.records.path = path;
+    q
+}
+
+/// Every read the laterals answer, as the scan must answer it: groups by one nullable, one
+/// required, two and three nullable keys and none; a page of one and the page after a cursor (the
+/// null group last); a narrowed records filter; no match; a twin order; a `ref` key under its
+/// scope, and the records' own `ref` with its display.
+fn variants() -> Vec<(&'static str, GroupedRead)> {
+    let mut out = vec![
+        ("state", cards(&[("state", true)], 20, 20)),
+        ("state, two a group", cards(&[("state", true)], 20, 2)),
+        ("kind (required)", cards(&[("kind", false)], 20, 1)),
+        (
+            "state, owner",
+            cards(&[("state", true), ("owner", true)], 20, 3),
+        ),
+        (
+            "state, owner, amount",
+            cards(&[("state", true), ("owner", true), ("amount", true)], 20, 3),
+        ),
+        ("no grouping", cards(&[], 20, 2)),
+        ("a page of one", cards(&[("state", true)], 1, 5)),
+    ];
+    let mut after = cards(&[("state", true)], 20, 5);
+    after.groups.filter = zn_sql::keyset(&[asc("t0", "state")], &[text("open")], &[true]);
+    out.push(("after open", after));
+    // A filter that drops each group's head (its sequence 0 cards): numbered before the filter, a
+    // group would keep fewer than its cap.
+    let mut narrowed = cards(&[("state", true)], 20, 5);
+    narrowed.records.filter = Cond::Cmp {
+        col: col("g1", "seq"),
+        op: CmpOp::Gt,
+        value: Value::Int(0),
+    };
+    out.push(("narrowed records", narrowed));
+    let mut none = cards(&[("state", true)], 20, 5);
+    none.groups.filter = Cond::False;
+    none.records.filter = Cond::False;
+    out.push(("no match", none));
+    let mut twin = cards(&[("state", true)], 20, 4);
+    twin.records.order = vec![
+        OrderBy {
+            col: col("g1", "seq"),
+            dir: Dir::Desc,
+            nulls_first: true,
+        },
+        OrderBy {
+            col: col("g1", "id"),
+            dir: Dir::Desc,
+            nulls_first: true,
+        },
+    ];
+    out.push(("twin order", twin));
+    let mut named = cards(&[("owner", true)], 20, 2);
+    named.key_refs = vec![RefJoin {
+        column: col("t0", "owner"),
+        from: table("person", "k1"),
+        filter: Cond::Cmp {
+            col: col("k1", "name"),
+            op: CmpOp::Ne,
+            value: Value::Text("Hid".into()),
+        },
+        display: Some(id("name")),
+        inner: false,
+    }];
+    named.records.columns.push(col("g1", "owner"));
+    named.records.refs = vec![RefJoin {
+        column: col("g1", "owner"),
+        from: table("person", "r1"),
+        filter: Cond::Cmp {
+            col: col("r1", "name"),
+            op: CmpOp::Ne,
+            value: Value::Text("Hid".into()),
+        },
+        display: Some(id("name")),
+        inner: false,
+    }];
+    out.push(("ref key and record refs", named));
+    out
+}
+
+/// Every group read by the scan (no count passes it).
+const ALL_SCANNED: KeyPath = KeyPath::Scan { rows: u32::MAX };
+
+/// The splits the answers are compared at: every group by its lateral, the pages mixed (the 3
+/// `won` cards, or every group of the fixture, by the scan, the larger groups of the 15,000 by
+/// their laterals), and every group by the scan.
+const SPLITS: [KeyPath; 4] = [
+    KeyPath::Scan { rows: 0 },
+    KeyPath::Scan { rows: 3 },
+    KeyPath::Scan { rows: 100 },
+    ALL_SCANNED,
+];
+
+/// Every split answers the same groups, counts, measures, key names and records in the same order,
+/// with the same `more` on every group, as the laterals, over the fixture and over 15,000 more cards
+/// (where the null group holds 12,004 and each list is cut at its cap).
+#[tokio::test]
+async fn the_scan_answers_exactly_what_the_laterals_answer() -> Result {
+    for fixture in [schema(), format!("{}{MANY}", schema())] {
+        let t = TestDb::new("sql", &fixture).await?;
+        for (what, q) in variants() {
+            let laterals = t.db().grouped(&along(&q, KeyPath::Index)).await?;
+            for split in SPLITS {
+                let scan = t.db().grouped(&along(&q, split)).await?;
+                assert_eq!(scan.groups, laterals.groups, "{what}, {split:?}");
+                assert_eq!(scan.cut, laterals.cut, "{what}, {split:?}");
+                assert_eq!(scan.bytes, laterals.bytes, "{what}, {split:?}");
+            }
+        }
+        // The narrowed records hold their cap of sequences past 0: the filter runs before the
+        // numbering.
+        let narrowed = variants()
+            .into_iter()
+            .find(|v| v.0 == "narrowed records")
+            .ok_or("no narrowed variant")?
+            .1;
+        let open = t.db().grouped(&along(&narrowed, ALL_SCANNED)).await?;
+        let first = shown(&open).first().map(|s| s.2.clone());
+        assert_eq!(
+            first,
+            Some(if fixture.contains("'m' || g") {
+                // Sequence 1 holds 3 of the fixture's open cards and 6 of the 3,000 (`p1`, `p501`,
+                // ...): the first five by id are the fixture's three, then `p1` and `p501`.
+                vec!["o3", "o4", "o5", "p1", "p501"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                names("o", 3..8)
+            })
+        );
+        // The answers themselves, not two equal mistakes: the first variant as the laterals'
+        // own test reads it.
+        let found = t
+            .db()
+            .grouped(&along(&cards(&[("state", true)], 20, 2), ALL_SCANNED))
+            .await?;
+        let counts: Vec<Option<Value>> = shown(&found).into_iter().map(|s| s.1).collect();
+        let many = fixture.contains("'m' || g");
+        assert_eq!(
+            counts,
+            if many {
+                vec![
+                    Some(Value::Int(3_057)),
+                    Some(Value::Int(3)),
+                    Some(Value::Int(12_004)),
+                ]
+            } else {
+                vec![
+                    Some(Value::Int(57)),
+                    Some(Value::Int(3)),
+                    Some(Value::Int(4)),
+                ]
+            }
+        );
+        let open = shown(&found).first().map(|s| s.2.clone());
+        assert_eq!(
+            open,
+            Some(if many {
+                vec!["o0".to_owned(), "o1".to_owned()]
+            } else {
+                names("o", 0..2)
+            })
+        );
+        assert!(
+            shown(&found).iter().all(|s| s.3),
+            "every group holds more than two"
+        );
+        // The null group keeps its records: the page's keys meet the rows null-safely.
+        let null = shown(&found).pop().ok_or("no null group")?;
+        assert_eq!(null.0, vec![None]);
+        assert_eq!(null.2.len(), 2, "{null:?}");
+        // Two nullable keys: the null pairs keep theirs too.
+        let pairs = t
+            .db()
+            .grouped(&along(
+                &cards(&[("state", true), ("owner", true)], 20, 2),
+                ALL_SCANNED,
+            ))
+            .await?;
+        let both_null = shown(&pairs).pop().ok_or("no group")?;
+        assert_eq!(both_null.0, vec![None, None]);
+        assert_eq!(both_null.2.len(), 2, "{both_null:?}");
+    }
+    Ok(())
+}
+
+/// The scan of a read, `EXPLAIN (ANALYZE)` after `methods` as `zn_app`: its plan lines.
+async fn analyzed(t: &TestDb, st: &Statement, methods: &str) -> Result<Vec<String>> {
+    let (c, conn) = tokio_postgres::connect(t.app_url(), NoTls).await?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    c.batch_execute(methods).await?;
+    let params = texts(st)?;
+    let refs: Vec<(&(dyn ToSql + Sync), Type)> = params
+        .iter()
+        .map(|p| (p as &(dyn ToSql + Sync), Type::TEXT))
+        .collect();
+    Ok(c.query_typed(
+        &format!(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {}",
+            st.sql
+        ),
+        &refs,
+    )
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect::<std::result::Result<_, _>>()?)
+}
+
+/// The loops of each plan node that reads the records' table (`card g1`) and ran.
+fn record_scans(lines: &[String]) -> Vec<(usize, u64)> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            l.contains(" card g1") && l.contains("Scan") && !l.contains("never executed")
+        })
+        .map(|(i, l)| {
+            let loops = l
+                .split("loops=")
+                .nth(1)
+                .and_then(|r| r.split(')').next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            (i, loops)
+        })
+        .collect()
+}
+
+/// A page of 20 groups by `seq` (no index leads with it) over 15,000 more cards: the laterals read
+/// the table once per group (20 loops) along the filter, the scan side once, numbered by one
+/// window, with each join method avoided in turn (meeting the keys by a nested loop, the planner
+/// may probe an index per key instead, each loop one group's rows), and always behind the gate
+/// that holds the tenant setting's `set_config`, so the row level policy never runs before the
+/// setting.
+#[tokio::test]
+async fn the_scan_reads_the_records_once_not_once_per_group() -> Result {
+    let t = TestDb::new("sql", &format!("{}{MANY}", schema())).await?;
+    let mut q = cards(&[("seq", false)], 20, 5);
+    q.groups.measures = vec![(Agg::Count, None)];
+    let laterals = analyzed(&t, &scoped_grouped_read(&along(&q, KeyPath::Index))?, "").await?;
+    // The split at its default sends these groups of about 33 cards to the scan.
+    let scan = KeyPath::Scan { rows: 2000 };
+    let shown = laterals.join("\n");
+    assert!(
+        record_scans(&laterals)
+            .iter()
+            .all(|&(_, loops)| loops == 20)
+            && !record_scans(&laterals).is_empty(),
+        "the laterals read the records per group\n{shown}"
+    );
+    for methods in [
+        "RESET ALL",
+        "SET enable_hashjoin = off",
+        "SET enable_mergejoin = off",
+        "SET enable_nestloop = off",
+    ] {
+        let lines = analyzed(&t, &scoped_grouped_read(&along(&q, scan))?, methods).await?;
+        let shown = lines.join("\n");
+        let scans = record_scans(&lines);
+        assert_eq!(
+            scans.len(),
+            1,
+            "{methods}: one scan of the records\n{shown}"
+        );
+        let (at, loops) = scans[0];
+        // Read once, or, where the planner meets the page's keys by a nested loop (with the hash
+        // join avoided, and also by default since the semi join reads only the small groups' keys),
+        // by an index probe per key (Postgres 18 skips over the index's leading column): then each
+        // loop reads one group's own rows by an index condition on the key, never the filter's
+        // whole range.
+        let node = &lines[at..];
+        let cond = node
+            .iter()
+            .skip(1)
+            .take_while(|l| !l.contains("->"))
+            .find(|l| l.contains("Index Cond:"));
+        assert!(
+            loops == 1 || (loops == 20 && cond.is_some_and(|c| c.contains("seq = "))),
+            "{methods}: read once, or one group's rows a loop\n{shown}"
+        );
+        assert!(
+            window_ran(&lines),
+            "{methods}: one window numbers every group, and it ran\n{shown}"
+        );
+        let gate = lines[..at]
+            .iter()
+            .rev()
+            .find(|l| l.contains("One-Time Filter:"))
+            .ok_or_else(|| format!("{methods}: no gate above the records\n{shown}"))?;
+        assert!(gate.contains("set_config"), "{methods}: {gate}\n{shown}");
+    }
+    // The window check fails on a regression to the laterals: at 0 every group goes by its lateral
+    // and the window, still in the plan, numbers nothing.
+    let none = analyzed(
+        &t,
+        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 0 }))?,
+        "RESET ALL",
+    )
+    .await?;
+    assert!(
+        !window_ran(&none) && none.iter().any(|l| l.contains("WindowAgg")),
+        "at 0 the window numbers nothing\n{}",
+        none.join("\n")
+    );
+    // And one statement, one round trip (rule 17), after a first read warms the connection.
+    let scan = along(&q, scan);
+    t.db().grouped(&scan).await?;
+    let (found, sent) = zn_sql::meter::measure(t.db().grouped(&scan)).await;
+    assert_eq!(found?.groups.len(), 20);
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    Ok(())
+}
+
+// ── A few large groups go by their laterals, and the scan reads nothing | #841 ──
+
+/// 1,000,000 cards of tenant 1 in five kinds of 200,000 (`k0` to `k4`, between the fixture's
+/// `deal` and `task`), with an index for the records' order, as the planner builds one for every
+/// model's order: a grouping by `kind` (which no index leads with) of very few values.
+const BIG: &str = r"
+INSERT INTO card (tenant_id, state, kind, seq, name)
+  SELECT 1, 'open', 'k' || (g % 5), g, 'b' || g FROM generate_series(1, 1000000) g;
+CREATE INDEX card_order ON card (tenant_id, seq, id);
+ANALYZE card;
+";
+
+/// Five groups of 200,000 split at the default: each by its own lateral, which stops at the cap
+/// (`cap + 1` rows a loop), while the scan side's semi join finds no small group and reads no more
+/// than the one row the hash join fetches before it builds; a page of the five with the small
+/// `deal` and `task` beside them answers as the laterals do and as the scan alone does, in one
+/// statement.
+#[tokio::test]
+async fn a_few_large_groups_go_by_their_laterals_and_the_scan_reads_nothing() -> Result {
+    let t = TestDb::new("sql", &format!("{}{BIG}", schema())).await?;
+    let split = KeyPath::Scan { rows: 2000 };
+    // The page after `deal` of five: the five kinds, `task` on the next page.
+    let mut big = cards(&[("kind", false)], 5, 5);
+    big.groups.measures = vec![(Agg::Count, None)];
+    big.groups.filter = zn_sql::keyset(&[asc("t0", "kind")], &[text("deal")], &[false]);
+    let lines = analyzed(&t, &scoped_grouped_read(&along(&big, split))?, "RESET ALL").await?;
+    let shown_plan = lines.join("\n");
+    let window = lines
+        .iter()
+        .position(|l| l.contains("WindowAgg"))
+        .ok_or_else(|| format!("no window\n{shown_plan}"))?;
+    assert!(
+        lines[window].contains("actual rows=0.00"),
+        "the scan numbers no row\n{shown_plan}"
+    );
+    let semi = lines
+        .iter()
+        .position(|l| l.contains("Semi Join"))
+        .ok_or_else(|| format!("no semi join\n{shown_plan}"))?;
+    assert!(
+        lines[semi].contains("actual rows=0.00"),
+        "no small group\n{shown_plan}"
+    );
+    // Every read of the cards ran at most one row (the scan side's first fetch) or one lateral
+    // branch per group, each loop at most `cap + 1` rows.
+    for (at, loops) in record_scans(&lines) {
+        let rows: f64 = lines[at]
+            .split("actual rows=")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| format!("no rows on {}", lines[at]))?;
+        assert!(
+            (loops == 1 && rows <= 1.0) || (loops == 5 && rows <= 6.0),
+            "{}\n{shown_plan}",
+            lines[at]
+        );
+    }
+    assert!(
+        record_scans(&lines).iter().any(|&(_, loops)| loops == 5),
+        "a lateral per large group\n{shown_plan}"
+    );
+    let found = t.db().grouped(&along(&big, split)).await?;
+    let groups = shown(&found);
+    assert_eq!(
+        groups.iter().map(|g| g.1.clone()).collect::<Vec<_>>(),
+        vec![Some(Value::Int(200_000)); 5]
+    );
+    assert!(groups.iter().all(|g| g.2.len() == 5 && g.3), "{groups:?}");
+    // `k0` holds the multiples of 5, read by sequence.
+    assert_eq!(
+        groups.first().map(|g| g.2.clone()),
+        Some(
+            ["b5", "b10", "b15", "b20", "b25"]
+                .map(str::to_owned)
+                .to_vec()
+        )
+    );
+    // A mixed page: `deal` (3) and `task` (61) by the scan, the five kinds by their laterals.
+    let mut mixed = cards(&[("kind", false)], 20, 5);
+    mixed.groups.measures = vec![(Agg::Count, None)];
+    let laterals = t.db().grouped(&along(&mixed, KeyPath::Index)).await?;
+    let split_found = t.db().grouped(&along(&mixed, split)).await?;
+    assert_eq!(split_found.groups, laterals.groups);
+    assert_eq!(split_found.groups.len(), 7);
+    let scanned = t.db().grouped(&along(&mixed, ALL_SCANNED)).await?;
+    assert_eq!(scanned.groups, laterals.groups);
+    // One statement, one round trip (rule 17).
+    let (again, sent) = zn_sql::meter::measure(t.db().grouped(&along(&mixed, split))).await;
+    assert_eq!(again?.groups, laterals.groups);
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
+    Ok(())
+}
+
+// ── The split's edges in the plan | #841 ──
+
+/// The `actual rows` of a plan line, when it ran.
+fn actual_rows(line: &str) -> Option<f64> {
+    line.split("actual rows=")
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .and_then(|n| n.parse().ok())
+}
+
+/// Whether the plan holds exactly one window and it numbered at least one row: the scan side read
+/// the small groups' records (a lateral that skip-scans the records' table per key would match the
+/// loops alone).
+fn window_ran(lines: &[String]) -> bool {
+    let windows: Vec<&String> = lines.iter().filter(|l| l.contains("WindowAgg")).collect();
+    windows.len() == 1
+        && windows
+            .iter()
+            .all(|l| !l.contains("never executed") && actual_rows(l).is_some_and(|rows| rows > 0.0))
+}
+
+/// The reads of the records' table that ran inside a lateral branch: those whose nearest gate above
+/// holds the large-group condition on the page's count (`"zn$p".c1 > $s`).
+fn lateral_reads(lines: &[String]) -> usize {
+    record_scans(lines)
+        .into_iter()
+        .filter(|&(at, _)| {
+            lines[..at]
+                .iter()
+                .rev()
+                .find(|l| l.contains("One-Time Filter:"))
+                .is_some_and(|gate| gate.contains("\"zn$p\".c1 > "))
+        })
+        .count()
+}
+
+/// A group of exactly `rows` records is small: the scan side reads it and no lateral branch runs
+/// (a gate of `>=` would send it down both sides, and the answer, preferring the scan's, would not
+/// show it). The page after `open` holds only `won`, 3 cards: at 3 the scan side numbers them and
+/// every lateral branch is never executed; at 2 the group is large and its lateral reads it.
+#[tokio::test]
+async fn a_group_of_exactly_the_split_runs_no_lateral() -> Result {
+    let t = TestDb::new("sql", &schema()).await?;
+    let mut q = cards(&[("state", true)], 1, 5);
+    q.groups.filter = zn_sql::keyset(&[asc("t0", "state")], &[text("open")], &[true]);
+    let at = analyzed(
+        &t,
+        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 3 }))?,
+        "RESET ALL",
+    )
+    .await?;
+    let shown_at = at.join("\n");
+    assert_eq!(lateral_reads(&at), 0, "no lateral at 3\n{shown_at}");
+    assert!(window_ran(&at), "the scan reads won at 3\n{shown_at}");
+    let below = analyzed(
+        &t,
+        &scoped_grouped_read(&along(&q, KeyPath::Scan { rows: 2 }))?,
+        "RESET ALL",
+    )
+    .await?;
+    let shown_below = below.join("\n");
+    assert_eq!(lateral_reads(&below), 1, "a lateral at 2\n{shown_below}");
+    assert!(!window_ran(&below), "no scan at 2\n{shown_below}");
+    // Both answer `won` with its three cards.
+    for rows in [2, 3] {
+        let found = t.db().grouped(&along(&q, KeyPath::Scan { rows })).await?;
+        assert_eq!(
+            shown(&found),
+            vec![(
+                vec![text("won")],
+                Some(Value::Int(3)),
+                names("w", 0..3),
+                false
+            )],
+            "{rows}"
         );
     }
     Ok(())

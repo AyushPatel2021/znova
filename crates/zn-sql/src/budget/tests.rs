@@ -274,6 +274,7 @@ fn grouped(
             order: vec![],
             cap,
             names: vec![],
+            path: crate::query::KeyPath::Index,
         },
     }
 }

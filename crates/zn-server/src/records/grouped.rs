@@ -32,7 +32,7 @@ use zn_engine::registry::{Model, ModelRef};
 use zn_sql::DbError;
 use zn_sql::db::Sent;
 use zn_sql::keyset;
-use zn_sql::query::{Agg, Aggregate, Col, Cond, Dir, GroupedRead, OrderBy, Select};
+use zn_sql::query::{Agg, Aggregate, Col, Cond, Dir, GroupedRead, KeyPath, OrderBy, Select};
 
 use super::cursor::Keys;
 use super::fields::{Defaults, Selection, select};
@@ -211,6 +211,7 @@ pub async fn records(
         .unwrap_or(DEFAULT_LIMIT)
         .min(reads.page_max);
     let keys = key_cols(&grouping.group_by, &groups.keys.nullable);
+    let path = key_path(model, &grouping.group_by, reads.group_scan_rows);
     let mut read = GroupedRead {
         groups: Aggregate {
             tenant: caller.tenant(),
@@ -221,7 +222,7 @@ pub async fn records(
             limit: Some(asked_groups),
         },
         key_refs: key_joins,
-        records: plan.group_records(&ident(RECORDS_ALIAS)?, &keys, &rows, asked.cap)?,
+        records: plan.group_records(&ident(RECORDS_ALIAS)?, &keys, &rows, asked.cap, path)?,
     };
     // Before the keysets: the fit reads the limits and widths only, so the trusted copy keeps it.
     page::fit_grouped(&mut read, state.db().answer_cells())?;
@@ -317,6 +318,21 @@ impl Page {
             Err(DbError::AnswerCells { asked, max }) => Err(page::too_wide(asked, max)),
             Err(e) => Err(ApiError::read(&e)),
         }
+    }
+}
+
+// ── The key path of the records (docs/decisions.md section 5, *A view's grouping*, #841) ──
+
+/// How the groups' records are read: a lateral per group when an index the planner builds on
+/// `model` leads with the group terms' columns ([`Model::groups_by_index`]); otherwise the groups
+/// of at most `scan_rows` records by one partitioned scan for the page and the larger ones by a
+/// lateral each (`ZN_GROUP_SCAN_ROWS`).
+fn key_path(model: &Model, group_by: &[Col], scan_rows: u32) -> KeyPath {
+    let columns: Vec<zn_sql::Ident> = group_by.iter().map(|c| c.column.clone()).collect();
+    if model.groups_by_index(&columns) {
+        KeyPath::Index
+    } else {
+        KeyPath::Scan { rows: scan_rows }
     }
 }
 
