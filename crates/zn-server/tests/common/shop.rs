@@ -339,6 +339,11 @@ async fn shop_pooled(
         zn_sql::sequence::framework_migrations(&app_role()?)?,
         // The delete jobs' tables, which every write checks (docs/decisions.md 2.2).
         zn_sql::cascade::framework_migrations(&app_role()?)?,
+        // The check pass's value rows, which every write's settle probes (2.2 part 3b step 4).
+        zn_sql::cascade::tenant_migrations(
+            &app_role()?,
+            &zn_sql::ddl::AppRole::new(zn_sql::Ident::new(zn_sql::across::DEFAULT_ACROSS_ROLE)?)?,
+        )?,
     ];
     zn_server::migrate::run(db.owner_url(), &lists).await?;
     let (manifests, bundle) = manifests_patched(patch)?;

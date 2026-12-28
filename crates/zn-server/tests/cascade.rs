@@ -790,8 +790,13 @@ fn h446_refuses_a_write_changing_a_value_a_job_relies_on_in_each_state_of_the_ph
                 "{state}"
             );
             // It names nothing: no pointer, no model, record or job.
+            let mut named = body.clone();
+            named
+                .as_object_mut()
+                .ok_or("not an object")?
+                .remove("request");
             assert_eq!(
-                body,
+                named,
                 json!({
                     "code": "ZN-H446",
                     "message": "this change would alter a computed value a delete job relies on",
@@ -912,7 +917,8 @@ fn h446_every_channel_meets_the_job() -> Result {
         lines(&s).await?;
         rely(&s, s.acme, "deleting", "sales_order", &[1]).await?;
         // A create of a line of order 1 makes its total due.
-        let line = json!({"order": 1, "description": "C", "quantity": "1", "price": "1"});
+        let line =
+            json!({"values": {"order": 1, "description": "C", "quantity": "1", "price": "1"}});
         let create = s
             .post(ACME, MIA, "sales:order_line", "records", &line)
             .await?;
@@ -957,10 +963,20 @@ fn h446_unreadable_answers_like_missing() -> Result {
                     .await
             }
         };
+        // Bob's first request loads him into the principal cache: warm it first.
+        patch(999).await?;
         let (unreadable, sent_unreadable) = measure(patch(1)).await;
         let (missing, sent_missing) = measure(patch(999)).await;
         let (unreadable, missing) = (unreadable?, missing?);
-        assert_eq!(unreadable, missing, "the same answer");
+        // The same answer but for the id it echoes and the request id.
+        assert_eq!(err(&unreadable), err(&missing), "the same answer");
+        assert_eq!(
+            unreadable.1["message"]
+                .as_str()
+                .map(|m| m.replace(" 1 ", " 999 ")),
+            missing.1["message"].as_str().map(str::to_owned),
+            "the same message"
+        );
         assert_eq!(err(&unreadable).1, "ZN-H406", "{unreadable:?}");
         assert_eq!(sent_unreadable, sent_missing, "the same statements");
         assert!(untouched(&s).await, "nothing written");
@@ -974,7 +990,8 @@ fn h446_key_replay_runs_again() -> Result {
         let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
         lines(&s).await?;
         rely(&s, s.acme, "checking", "sales_order", &[1]).await?;
-        let line = json!({"order": 1, "description": "C", "quantity": "1", "price": "1"});
+        let line =
+            json!({"values": {"order": 1, "description": "C", "quantity": "1", "price": "1"}});
         let create = || -> Result<axum::http::Request<axum::body::Body>> {
             Ok(axum::http::Request::builder()
                 .method(axum::http::Method::POST)
@@ -1116,14 +1133,16 @@ fn gates_cost_nothing_without_a_job() -> Result {
     zn_sql::block_on(async {
         let s = shop_patched(zn_sql::db::LOCK_CAP, &|_| Ok(())).await?;
         lines(&s).await?;
-        let warm = edit_line(&s, 1, json!({"quantity": "2"})).await?;
+        // A quantity no measured write sets, so each of them changes the totals it recomputes.
+        let warm = edit_line(&s, 1, json!({"quantity": "20"})).await?;
         assert_eq!(warm.0, StatusCode::OK, "{}", warm.2);
         let srv = &s;
         let writes = |n: u32| async move {
             let quantity = format!("{}", n + 2);
             let (patch, patched) = measure(edit_line(srv, 1, json!({"quantity": quantity}))).await;
             assert_eq!(patch?.0, StatusCode::OK);
-            let line = json!({"order": 1, "description": "C", "quantity": "1", "price": "1"});
+            let line =
+                json!({"values": {"order": 1, "description": "C", "quantity": "1", "price": "1"}});
             let (create, created) =
                 measure(srv.post(ACME, MIA, "sales:order_line", "records", &line)).await;
             let create = create?;
@@ -1142,9 +1161,11 @@ fn gates_cost_nothing_without_a_job() -> Result {
         hide_in(&s, s.acme, "deleting", "sales_order", &[4]).await?;
         hide_in(&s, s.acme, "blocked", "contacts_contact", &[2]).await?;
         let after = writes(1).await?;
+        let sent = |c: &[zn_testkit::Counts; 4]| c.map(|c| (c.statements, c.round_trips));
         assert_eq!(
-            after, before,
-            "a live job adds no statement: update, create, delete, action"
+            sent(&after),
+            sent(&before),
+            "a live job adds no statement: update, create, delete, action: {after:?} against {before:?}"
         );
         Ok(())
     })?
@@ -1177,8 +1198,9 @@ fn a_write_run_stays_together_while_a_job_deletes() -> Result {
         let (answer, apart) = measure(run(&alone, &updates("C", "D"))).await;
         assert_eq!(answer?.0, StatusCode::OK);
         assert_eq!(
-            with_job, no_job,
-            "a run of updates sends what it sent with no job"
+            (with_job.statements, with_job.round_trips),
+            (no_job.statements, no_job.round_trips),
+            "a run of updates sends what it sent with no job: {with_job:?} against {no_job:?}"
         );
         assert!(
             with_job.statements < apart.statements,
