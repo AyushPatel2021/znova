@@ -85,7 +85,10 @@ pub use park::{
 };
 // Appended: bulk jobs, page by page inside one lease (#833 step 5a).
 mod bulk;
-pub use bulk::{BulkHandler, Pace, Paging, Step};
+pub use bulk::{
+    Admission, BULK_PAUSE, BULK_RUN, BulkHandler, MAX_BULK_PAUSE, MAX_BULK_RUN, MIN_BULK_RUN, Pace,
+    Paging, Step,
+};
 
 /// The kind of the framework sweep job.
 pub const SWEEP_KIND: &str = "zn.sweep";

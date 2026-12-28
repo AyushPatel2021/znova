@@ -21,9 +21,11 @@ pub type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 pub const T1: TenantId = TenantId(1);
 pub const T2: TenantId = TenantId(2);
 
-/// Every committed run of a job: the effect that must happen exactly once per success.
+/// Every committed run of a job: the effect that must happen exactly once per success, with its
+/// transaction's time (`at`), which a release in the same transaction counts from.
 pub const SETUP: &str = "CREATE TABLE job_run (id bigint GENERATED ALWAYS AS IDENTITY, \
-     tenant_id bigint NOT NULL, job bigint NOT NULL, PRIMARY KEY (tenant_id, id))";
+     tenant_id bigint NOT NULL, job bigint NOT NULL, at timestamptz NOT NULL DEFAULT now(), \
+     PRIMARY KEY (tenant_id, id))";
 
 pub async fn database() -> Result<TestDb> {
     let t = TestDb::new("jobs", SETUP).await?;

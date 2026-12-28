@@ -1905,3 +1905,55 @@ impl Worker {
         }
     }
 }
+
+// ── a bulk run that failed after committing pages | #898 ──
+
+impl Worker {
+    /// Releases a bulk job whose run committed at least one page before `cause` (a retryable
+    /// failure, or the end of its lease) stopped it: `ready` again after the backoff of its attempt,
+    /// with the error, and the attempt its lease took given back
+    /// ([`zn_sql::queue::Release::Progressed`]), so only runs that fail before any progress spend
+    /// attempts and a long job that keeps moving is never buried for the failures of its life
+    /// (docs/decisions.md 2.3 "Bulk jobs"). Logged as [`Worker::release`] logs, with its code and
+    /// digest only.
+    pub(crate) async fn release_progressed(
+        &self,
+        tenant: TenantId,
+        row: &Leased,
+        cause: &str,
+    ) -> Result<Outcome, DbError> {
+        let message = if cause.starts_with("ZN-J") {
+            clipped(cause)
+        } else {
+            clipped(&format!("{}: {cause}", code::FAILED))
+        };
+        let wait = self.inner.config.backoff(row.attempts).as_secs();
+        let how = Release::Progressed {
+            delay_secs: u32::try_from(wait).unwrap_or(u32::MAX),
+            error: &message,
+        };
+        let released = self.release_write(tenant, row, &how).await?;
+        tracing::info!(
+            job = row.id,
+            kind = %row.kind,
+            retry = true,
+            progressed = true,
+            code = code_of(cause, code::FAILED),
+            error = %digest(cause),
+            "job failed"
+        );
+        Ok(if released {
+            Outcome::Retried
+        } else {
+            Outcome::LeaseLost
+        })
+    }
+
+    /// Tells the worker it is stopping, as the start of a shutdown does ([`Worker::serve`]): no new
+    /// lease, and a bulk run gives its job back at its next page boundary. Test builds only (the
+    /// `test-pass` feature), so a test can stop a run at a point it chooses without a timer.
+    #[cfg(any(test, feature = "test-pass"))]
+    pub fn stop_leasing(&self) {
+        self.inner.stopping.store(true, Ordering::Release);
+    }
+}
