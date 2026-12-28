@@ -746,7 +746,7 @@ impl Tx {
     }
 }
 
-// ── Rows removed by a key column (docs/decisions.md 7.1, #833 step 3) ──
+// ── Rows removed by a key column (docs/decisions.md 2.2 "Removing users", #833 step 3) ──
 
 impl Tx {
     /// Runs a [`crate::query::DeleteKeyed`]: deletes the rows whose key is one of `q.keys` and

@@ -217,7 +217,7 @@ async fn the_setup_mark_upgrades_a_credential_of_the_previous_release() -> Resul
     Ok(())
 }
 
-// ── Removing users | docs/decisions.md 7.1, #833 step 3 ──
+// ── Removing users | docs/decisions.md 2.2 "Removing users", #833 step 3 ──
 
 /// A wrong password from [`ADDRESS`], for the failure rows a credential carries.
 const WRONG: &str = "not the password at all";
@@ -315,10 +315,97 @@ async fn remove_users_past_the_lock_cap_is_refused_before_sending() -> Result {
     );
     assert_eq!(sent.statements, 0, "{sent}");
     tx.rollback().await?;
+    // The cap counts distinct users: two given five times pass at a cap of 2, in one statement;
+    // three distinct given four times are refused before anything is sent.
     let tx = db.begin(T1).await?;
-    let mut gone = remove_users(&tx, &[7, 8]).await?;
+    let (refused, sent) = measure(remove_users(&tx, &[9, 7, 8, 7])).await;
+    assert_eq!(
+        refused,
+        Err(AuthError::Database(DbError::LockCapSetting {
+            asked: 3,
+            max: 2
+        }))
+    );
+    assert_eq!(sent.statements, 0, "{sent}");
+    let (gone, sent) = measure(remove_users(&tx, &[8, 7, 8, 7, 8])).await;
+    let mut gone = gone?;
     gone.sort_unstable();
     assert_eq!(gone, [7, 8]);
+    assert_eq!((sent.statements, sent.round_trips), (1, 1), "{sent}");
     tx.commit().await?;
+    Ok(())
+}
+
+/// 2,000 credentials in each of two tenants (users 1 to 2,000), so the planner has a choice between
+/// the user key and a scan of the table.
+const MANY_CREDENTIALS: &str = r#"
+INSERT INTO zn_credential (tenant_id, "user", login, password_hash, auth_epoch)
+  SELECT t, u, 'u' || u || '@example.org', 'not a hash', 1
+  FROM generate_series(1, 2) t, generate_series(1, 2000) u;
+ANALYZE zn_credential;
+"#;
+
+/// A script that plans `sql` (bound with tenant 1 and the users `{5,900,1999}`) as the application
+/// role with the tenant set, as a writer sends it, after `methods`, and fails unless the plan names
+/// the credential's user key and holds no sequential scan. zn-auth holds no Postgres client (CLAUDE.md
+/// rule 7), so the owner's script reads the plan inside the database and answers by failing.
+fn plan_check(sql: &str, methods: &str) -> String {
+    format!(
+        r#"DO $check$
+DECLARE
+  plan text := '';
+  line text;
+BEGIN
+  SET LOCAL ROLE zn_app;
+  PERFORM set_config('zn.tenant_id', '1', true);
+  {methods}
+  FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || $sql${sql}$sql$ USING 1::int8, '{{5,900,1999}}'::text LOOP
+    plan := plan || line || E'\n';
+  END LOOP;
+  IF position('zn_credential__user__uq' IN plan) = 0 OR position('Seq Scan' IN plan) > 0 THEN
+    RAISE EXCEPTION 'the keyed delete does not read the user key: %', plan;
+  END IF;
+END
+$check$;"#
+    )
+}
+
+/// `remove_users`' statement reads the credential's `(tenant_id, user)` unique index
+/// (`zn_credential__user__uq`), never the whole table, on the real credential table among 4,000
+/// credentials, as the application role under row-level security. With index scans turned off the
+/// same check fails, so it is not a check that always passes.
+#[tokio::test]
+async fn remove_users_reads_the_user_key_not_the_table() -> Result {
+    let t = database().await?;
+    let owner = Admin::connect(t.owner_url()).await?;
+    owner.script(MANY_CREDENTIALS).await?;
+    let names = |table: &str, alias: &str| -> Result<zn_sql::query::TableRef> {
+        Ok(zn_sql::query::TableRef {
+            table: Ident::new(table)?,
+            alias: Ident::new(alias)?,
+        })
+    };
+    let st = zn_sql::render::delete_keyed(&zn_sql::query::DeleteKeyed {
+        tenant: T1,
+        from: names("zn_credential", "c")?,
+        key: Ident::new("user")?,
+        keys: vec![1_999, 5, 900, 5],
+    })?;
+    assert!(
+        st.sql.contains("= ANY($2::int8[])"),
+        "one array of users: {}",
+        st.sql
+    );
+    owner
+        .script(&plan_check(&st.sql, ""))
+        .await
+        .map_err(|e| format!("{e}"))?;
+    let forced = owner
+        .script(&plan_check(
+            &st.sql,
+            "SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off;",
+        ))
+        .await;
+    assert!(forced.is_err(), "the check fails on a sequential scan");
     Ok(())
 }

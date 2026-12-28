@@ -130,7 +130,7 @@ pub fn revoke_item(
     Ok(Some(bump))
 }
 
-// ── Removing users | docs/decisions.md 7.1, #833 step 3 ──
+// ── Removing users | docs/decisions.md 2.2 "Removing users", #833 step 3 ──
 
 /// Deletes the credentials of `users` inside `tx`, with their sessions and failure rows (they
 /// cascade), and answers the users whose credential went: a user without one is left out. One
