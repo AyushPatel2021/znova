@@ -436,3 +436,99 @@ fn the_hiding_states_are_the_phase_past_its_check() {
         .collect();
     assert_eq!(visible, ["checking"]);
 }
+
+// ── which rows a job relies on (#833 step 4) ──
+
+fn reliance_of(ids: &[i64], own_job: Option<i64>, filter: Cond) -> Reliance {
+    Reliance {
+        tenant: TenantId(7),
+        from: TableRef {
+            table: id("shop_order"),
+            alias: id("t0"),
+        },
+        columns: vec![],
+        ids: ids.to_vec(),
+        own_job,
+        filter,
+    }
+}
+
+#[test]
+fn the_reliance_read_answers_the_not_relied_probes_job_for_the_ids_asked() {
+    let states = "IN ('checking', 'deleting', 'blocked')";
+    let st = reliance(&reliance_of(&[3, 5], None, Cond::True)).unwrap();
+    assert_eq!(
+        st.sql,
+        format!(
+            "SELECT \"t0\".\"id\", CASE WHEN EXISTS (SELECT FROM \"zn_cascade\" AS \"zn$g\" WHERE \
+             \"zn$g\".\"tenant_id\" = $1::int8 AND \"zn$g\".\"state\" {states}) THEN (SELECT \
+             \"zn$v\".\"job\" FROM \"zn_cascade_value\" AS \"zn$v\" WHERE \"zn$v\".\"tenant_id\" = \
+             $1::int8 AND \"zn$v\".\"model\" = $2::text AND \"zn$v\".\"id\" = \"t0\".\"id\" AND (SELECT \
+             1 FROM \"zn_cascade\" AS \"zn$j\" WHERE \"zn$j\".\"tenant_id\" = $1::int8 AND \
+             \"zn$j\".\"id\" = \"zn$v\".\"job\" AND \"zn$j\".\"state\" {states} LIMIT 1) IS NOT NULL \
+             LIMIT 1) END FROM \"shop_order\" AS \"t0\" WHERE \"t0\".\"tenant_id\" = $1::int8 AND \
+             \"t0\".\"id\" = ANY($3::int8[]) ORDER BY \"t0\".\"id\""
+        )
+    );
+    assert_eq!(
+        st.params,
+        [
+            Some(Value::Int(7)),
+            Some(text("shop_order")),
+            Some(text("{\"3\",\"5\"}"))
+        ]
+    );
+    // The writer's own job left out, and a filter after the ids.
+    let st = reliance(&reliance_of(
+        &[3],
+        Some(41),
+        hiding(Jobs::Hiding, true, &[]),
+    ))
+    .unwrap();
+    assert!(
+        st.sql
+            .contains("\"zn$v\".\"job\" <> $3::int8 AND (SELECT 1"),
+        "{}",
+        st.sql
+    );
+    assert!(
+        st.sql
+            .contains("\"t0\".\"id\" = ANY($4::int8[]) AND (NOT EXISTS"),
+        "{}",
+        st.sql
+    );
+}
+
+#[test]
+fn the_reliance_read_reads_its_columns_after_the_job() {
+    let mut r = reliance_of(&[3], None, Cond::True);
+    r.columns = vec![col("t0", "total"), col("t0", "name")];
+    let st = reliance(&r).unwrap();
+    assert!(
+        st.sql
+            .contains(" END, \"t0\".\"total\", \"t0\".\"name\" FROM \"shop_order\""),
+        "{}",
+        st.sql
+    );
+    r.columns = vec![col("zz", "total")];
+    assert_eq!(reliance(&r).unwrap_err().code(), "ZN-S309");
+}
+
+#[test]
+fn a_reliance_read_out_of_shape_is_refused() {
+    let bad = |r: Reliance| reliance(&r).unwrap_err();
+    assert_eq!(bad(reliance_of(&[], None, Cond::True)).code(), "ZN-S302");
+    let page: Vec<i64> = (1..=i64::try_from(crate::render::MAX_ROW_IN_ROWS).unwrap()).collect();
+    assert!(reliance(&reliance_of(&page, None, Cond::True)).is_ok());
+    let over: Vec<i64> = (0..=i64::try_from(crate::render::MAX_ROW_IN_ROWS).unwrap()).collect();
+    assert_eq!(bad(reliance_of(&over, None, Cond::True)).code(), "ZN-S314");
+    assert_eq!(
+        bad(reliance_of(&[1], Some(0), Cond::True)).code(),
+        "ZN-S398"
+    );
+    let stray = Cond::IsNull {
+        col: col("zz", "id"),
+        negated: false,
+    };
+    assert_eq!(bad(reliance_of(&[1], None, stray)).code(), "ZN-S309");
+}
