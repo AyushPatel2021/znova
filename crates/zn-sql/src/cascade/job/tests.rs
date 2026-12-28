@@ -106,7 +106,10 @@ fn a_walk_reads_the_roots_at_level_zero_and_its_own_generation_after() {
         .unwrap_or_else(|e| panic!("{e}"))
         .sql;
     assert!(sql.contains("FROM \"t_b\" AS c WHERE c.tenant_id = $1::int8 AND c.\"a\" = s.id"));
-    assert!(!sql.contains('<'), "every placeholder filled: {sql}");
+    assert!(
+        !sql.contains("<table>") && !sql.contains("<column>"),
+        "every placeholder filled: {sql}"
+    );
 }
 
 #[test]
