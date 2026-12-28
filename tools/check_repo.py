@@ -6426,8 +6426,10 @@ def test_output_self_test() -> None:
             "crates/zn-a/tests/a.rs": ("fn t() {\n    eprintln!(\"{x:?}\");\n}\n", [2]),
             "crates/zn-a/src/t.rs": ("fn t() { eprint! (\"x\"); }\n", [1]),
             "crates/zn-a/src/lib.rs": ("fn p() {}\n#[cfg(test)]\nmod tests {\n    fn t() { eprintln!(\"x\"); }\n}\n", [4]),
-            "packages/sdk/test/a.test.ts": ("console.log(x);\nconsole . error(y); globalThis.console.warn(z);\n"
-                                            "process.stderr.write(`${a}`);\nprocess.stdout.write('');\n", [1, 2, 3, 4]),
+            "packages/sdk/test/a.test.ts": ("console.log(x);\nconsole . error(y);\nglobalThis.console.warn(z);\n"
+                                            "process.stderr.write(`${a}`);\nprocess.stdout.write('');\n"
+                                            "globalThis.process.stderr.write(w);\nglobalThis?.console?.[\"info\"](v);\n",
+                                            [1, 2, 3, 4, 5, 6, 7]),
             # The code of a template's `${...}` is read, at any depth, and every way of reaching a console method.
             "packages/sdk/test/b.test.ts": ('const m = `fixture ${process.stderr.write("x")}`;\nconsole?.log(x);\n'
                                             'console["log"](x);\nconsole?.["error"](x);\nprocess?.stdout?.write(y);\n'
