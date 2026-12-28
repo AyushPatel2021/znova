@@ -406,6 +406,11 @@ async fn remove_users_reads_the_user_key_not_the_table() -> Result {
             "SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off;",
         ))
         .await;
-    assert!(forced.is_err(), "the check fails on a sequential scan");
+    // The check's own refusal, never a role or `SET` error passing by accident.
+    let refused = forced.err().map(|e| format!("{e}")).unwrap_or_default();
+    assert!(
+        refused.contains("does not read the user key"),
+        "the check fails on a sequential scan: {refused:?}"
+    );
     Ok(())
 }

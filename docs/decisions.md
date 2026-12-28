@@ -1226,13 +1226,14 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       a delete with a credential costs exactly what one without costs. `principals_changed` stays with the
       callers, after their commit.
     - *Tests:* zn-auth `tests/credential.rs` (`remove_users_one_and_many`: one user with its sessions and failure
-      rows, three with one already gone and repeats, none, another tenant untouched, each counted; the cap and
-      one past it, counted in distinct users: repeats at the cap pass in one statement, three distinct given four
-      times are refused with nothing sent; and the plan on the real credential table among 4,000 credentials, as
-      the application role with the tenant set: it names `zn_credential__user__uq` and holds no sequential scan,
-      and the same check fails with index scans off), zn-sql `render/tests/writes.rs` (the statement, its one sorted array, no key refused) and
-      `tests/writes.rs` (the executed plan reads the `(tenant_id, user)`-shaped unique index, no sequential scan;
-      row-level security alone leaves another tenant's rows; repeats counted once at the cap and one past it).
+      rows, three with one already gone and repeats, none, another tenant untouched, each counted; the cap and one
+      past it, counted in distinct users: repeats at the cap pass in one statement, three distinct given four times
+      are refused with nothing sent; and the plan on the real credential table among 4,000 credentials, as the
+      application role with the tenant set: it names `zn_credential__user__uq` and holds no sequential scan, and the
+      same check fails with index scans off), zn-sql `render/tests/writes.rs` (the statement, its one sorted array,
+      no key refused) and `tests/writes.rs` (the executed plan reads the `(tenant_id, user)`-shaped unique index, no
+      sequential scan; row-level security alone leaves another tenant's rows; repeats counted once at the cap and
+      one past it).
   - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it

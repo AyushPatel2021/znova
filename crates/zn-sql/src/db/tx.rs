@@ -754,9 +754,9 @@ impl Tx {
     ///
     /// # Errors
     /// `ZN-S334` ([`DbError::LockCapSetting`]) more distinct keys than [`Tx::lock_cap`] (a repeat
-    /// counts once), refused before
-    /// anything is sent (the caller hands more to a job, never cuts them); `ZN-S302` no key
-    /// (nothing sent); as [`Tx::select`]; `ZN-S322` an answer of another shape.
+    /// counts once), refused before anything is sent (the caller hands more to a job, never cuts
+    /// them); `ZN-S302` no key (nothing sent); as [`Tx::select`]; `ZN-S322` an answer of another
+    /// shape.
     pub async fn delete_keyed(&self, q: &crate::query::DeleteKeyed) -> Result<Vec<i64>, DbError> {
         // Counted without repeats: a repeated key deletes no second row. Within the cap as given,
         // it is within the cap without repeats, so only a longer list is sorted here.
