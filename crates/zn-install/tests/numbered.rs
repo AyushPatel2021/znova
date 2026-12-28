@@ -195,10 +195,7 @@ async fn numbers_held_twice_hold_their_tenants_while_the_rest_upgrade() -> Resul
     run(&executor, &modules).await?;
     // The last tenant, outside every later run, finished release 1 in a run of its own (its row
     // the run's, not one made by hand), so whether it holds back a contract is the executor's.
-    let last = [TenantId(501)];
-    executor
-        .run(&modules, &last, &zn_install::Options::default())
-        .await?;
+    run_for(&executor, &modules, &[TenantId(501)]).await?;
     installed_before(&t).await?;
     // Two numbers twice in T1 (and unnumbered rows, which never clash), one three times in T2,
     // one twice in the last tenant: four numbers held more than once.
@@ -1209,9 +1206,7 @@ async fn a_tenant_held_for_its_numbers_that_never_moved_holds_back_the_contract(
     );
     assert_eq!(index(&Admin::connect(t.owner_url()).await?).await?, None);
     // Once a run moves tenant 3, the next run builds the index after release 2's contract.
-    executor
-        .run(&modules, &[t3], &zn_install::Options::default())
-        .await?;
+    run_for(&executor, &modules, &[t3]).await?;
     synced(&t, &[3], HELD, 2, true).await?;
     let built = run(&executor, &modules).await?;
     assert_eq!((built.contracted, built.release), (Some(2), Some(3)));
@@ -1272,4 +1267,15 @@ async fn tenants_held_for_numbers_by_the_framework_before_move_then_contract() -
     let next = run(&executor, &v2).await?;
     assert_eq!(next.release, Some(4));
     Ok(())
+}
+
+/// A plain run of `modules` for `tenants`.
+async fn run_for(
+    executor: &zn_install::Executor,
+    modules: &[Module],
+    tenants: &[TenantId],
+) -> std::result::Result<zn_install::Outcome, zn_install::InstallError> {
+    executor
+        .run(modules, tenants, &zn_install::Options::default())
+        .await
 }

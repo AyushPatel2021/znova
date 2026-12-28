@@ -1497,6 +1497,39 @@ async fn record(
         .map_err(InstallError::db("recording the schema release"))
 }
 
+/// Whether, with tenants held for repeated numbers ([`Gate::numbers_held`]) whose numbers no longer
+/// repeat, a tenant of the database has not finished the data steps of the settled release, still
+/// expanded ([`refuse_behind`]'s listing): such a tenant is one a walk passed over or never reached,
+/// or one held for its numbers whose finished target an earlier framework deleted (docs/decisions.md
+/// 7.17 part 4 (2)). The build's release would contract the settled one first and be refused for it
+/// (`ZN-M091`) before any walk could move it, run after run; so the run plans without the builds,
+/// its walk moves the tenant (recording it, [`zn_sql::control::migrator::HELD_NUMBERS_KEY`] for a
+/// held one) and the next run builds. One listing statement per 10,000 tenants, only on that path
+/// (a run that then builds lists them again before its contract); none otherwise.
+///
+/// # Errors
+/// `ZN-M080` when the listing fails.
+async fn behind_numbers(db: &zn_sql::Db, r: &Releases, gate: &Gate) -> Result<bool, InstallError> {
+    let Some(release) = r
+        .settled
+        .as_ref()
+        .filter(|s| s.phase == ReleasePhase::Expanded)
+    else {
+        return Ok(false);
+    };
+    if gate.numbers_held.is_empty() {
+        return Ok(false);
+    }
+    let behind = db
+        .behind_pages(release.id, zn_sql::across::MAX_BEHIND_LIMIT)
+        .await
+        .map_err(InstallError::db(
+            "listing the tenants behind the settled release (zn_behind_tenants, from \
+             sql-0020-behind-tenants: run zn migrate)",
+        ))?;
+    Ok(!behind.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1818,37 +1851,4 @@ mod tests {
         assert_eq!(carry(Some(&plan_sha256(&reduced)), &full, &reduced), None);
         assert_eq!(carry(None, &full, &reduced), None);
     }
-}
-
-/// Whether, with tenants held for repeated numbers ([`Gate::numbers_held`]) whose numbers no longer
-/// repeat, a tenant of the database has not finished the data steps of the settled release, still
-/// expanded ([`refuse_behind`]'s listing): such a tenant is one a walk passed over or never reached,
-/// or one held for its numbers whose finished target an earlier framework deleted (docs/decisions.md
-/// 7.17 part 4 (2)). The build's release would contract the settled one first and be refused for it
-/// (`ZN-M091`) before any walk could move it, run after run; so the run plans without the builds,
-/// its walk moves the tenant (recording it, [`zn_sql::control::migrator::HELD_NUMBERS_KEY`] for a
-/// held one) and the next run builds. One listing statement per 10,000 tenants, only on that path
-/// (a run that then builds lists them again before its contract); none otherwise.
-///
-/// # Errors
-/// `ZN-M080` when the listing fails.
-async fn behind_numbers(db: &zn_sql::Db, r: &Releases, gate: &Gate) -> Result<bool, InstallError> {
-    let Some(release) = r
-        .settled
-        .as_ref()
-        .filter(|s| s.phase == ReleasePhase::Expanded)
-    else {
-        return Ok(false);
-    };
-    if gate.numbers_held.is_empty() {
-        return Ok(false);
-    }
-    let behind = db
-        .behind_pages(release.id, zn_sql::across::MAX_BEHIND_LIMIT)
-        .await
-        .map_err(InstallError::db(
-            "listing the tenants behind the settled release (zn_behind_tenants, from \
-             sql-0020-behind-tenants: run zn migrate)",
-        ))?;
-    Ok(!behind.is_empty())
 }

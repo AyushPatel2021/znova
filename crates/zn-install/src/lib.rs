@@ -385,13 +385,7 @@ impl Executor {
             Registry::load(target, &schema.state.catalog()?).map_err(InstallError::Manifests)?;
         let todo = if schema.older { &[][..] } else { &stale[..] };
         let mut moved = if todo.is_empty() {
-            Moved {
-                reports: Vec::new(),
-                held: Vec::new(),
-                holds,
-                numbers: Vec::new(),
-                cascade: cascade::CascadeWaits::default(),
-            }
+            Moved::none(holds)
         } else {
             let plan = Plan::new(&registry);
             let compute = options.compute.get();
@@ -1217,6 +1211,17 @@ impl Moved {
             if !self.held.iter().any(|o| o.tenant == h.tenant) {
                 self.held.push(h);
             }
+        }
+    }
+
+    /// No tenant moved: only the `holds` there were.
+    fn none(holds: Vec<Hold>) -> Self {
+        Self {
+            reports: Vec::new(),
+            held: Vec::new(),
+            holds,
+            numbers: Vec::new(),
+            cascade: cascade::CascadeWaits::default(),
         }
     }
 }

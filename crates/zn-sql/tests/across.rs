@@ -2185,7 +2185,7 @@ async fn behind_definer_walks_10000_tenants_a_statement() -> Result {
     Ok(())
 }
 
-/// A connection whose notices gather in the list returned with it (auto_explain's plans, logged at
+/// A connection whose notices gather in the list returned with it (`auto_explain`'s plans, logged at
 /// `NOTICE`).
 async fn noticed(url: &str) -> Result<(Client, Arc<Mutex<Vec<String>>>)> {
     let (client, mut conn) = tokio_postgres::connect(url, NoTls).await?;
