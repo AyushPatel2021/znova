@@ -635,3 +635,85 @@ fn a_numbering_notes_a_large_run_once_per_id() {
     assert_eq!(d.tables[0].1[0].ids.len(), 10_001);
     assert_eq!(d.tables[0].1[0].ids.last(), Some(&10_001));
 }
+
+// ── the draw's answer | #557 ──
+
+#[test]
+fn drawn_decodes_the_answer_and_refuses_another_shape() {
+    let n = |v: i64| Some(Value::Int(v));
+    let row = vec![n(0), n(5), n(3), n(2)];
+    assert_eq!(
+        drawn(std::slice::from_ref(&row)),
+        Ok(Drawn {
+            numbered: 5,
+            gapless: 3,
+            fast: 2
+        })
+    );
+    for bad in [
+        vec![],
+        vec![row.clone(), row.clone()],
+        vec![row[..3].to_vec()],
+        vec![vec![n(0), n(5), n(3), None]],
+        vec![vec![n(0), n(5), n(-1), n(2)]],
+        vec![vec![n(0), n(5), Some(Value::Text("3".into())), n(2)]],
+    ] {
+        assert!(
+            matches!(drawn(&bad), Err(crate::DbError::Decode(_))),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn the_draw_answers_its_numbers_per_kind() {
+    let gapless = numbered(Assign::Create);
+    let fast = Numbered {
+        kind: Kind::Fast,
+        column: Ident::new("code").unwrap_or_else(|e| panic!("{e}")),
+        ..numbered(Assign::Create)
+    };
+    let d = Draw {
+        tenant: TenantId(1),
+        tables: vec![(
+            Ident::new("doc").unwrap_or_else(|e| panic!("{e}")),
+            vec![
+                Target {
+                    field: &gapless,
+                    ids: vec![1],
+                    kept: vec![],
+                },
+                Target {
+                    field: &fast,
+                    ids: vec![2],
+                    kept: vec![],
+                },
+            ],
+        )],
+    };
+    let sql = draw(&d).unwrap_or_else(|e| panic!("{e}")).sql;
+    assert!(
+        sql.ends_with(
+            " AS \"numbered\", (0 + (SELECT count(*) FROM \"r0\"))::int8 AS \"gapless\", (0 + \
+             (SELECT count(*) FROM \"r1\"))::int8 AS \"fast\""
+        ),
+        "{sql}"
+    );
+    // A kind with no target answers 0.
+    let only = Draw {
+        tenant: TenantId(1),
+        tables: vec![(
+            Ident::new("doc").unwrap_or_else(|e| panic!("{e}")),
+            vec![Target {
+                field: &gapless,
+                ids: vec![1],
+                kept: vec![],
+            }],
+        )],
+    };
+    let sql = draw(&only).unwrap_or_else(|e| panic!("{e}")).sql;
+    assert!(
+        sql.ends_with(" AS \"gapless\", (0)::int8 AS \"fast\""),
+        "{sql}"
+    );
+}

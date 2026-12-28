@@ -493,6 +493,138 @@ fn a_schedule_page_draws_before_its_job_commits() -> Result {
         }
         numbers.sort_by_key(ToString::to_string);
         assert_eq!(numbers, [json!("ORD-2503-0001"), json!("ORD-2503-0002")]);
+        // Counted once the page's draw answered (#557).
+        assert_eq!(s.state.sequence_meter().snapshot().gapless, 2);
+        Ok(())
+    })?
+}
+
+// ── draw metrics | #557 ──
+
+/// Patches `version` and `values` of order `id` as Alice.
+async fn patch(s: &Server, id: i64, values: Json) -> Result<(axum::http::StatusCode, Json)> {
+    let version = record(s, id).await?["version"].clone();
+    s.patch(
+        ACME,
+        ALICE,
+        ORDER,
+        id,
+        &json!({ "version": version, "values": values }),
+    )
+    .await
+}
+
+#[test]
+fn draws_are_counted_per_kind_and_refusals_per_reason() -> Result {
+    zn_sql::block_on(async {
+        let s = shop().await?;
+        let stat = || s.state.sequence_meter().snapshot();
+        assert_eq!(stat(), zn_server::records::SequenceStat::default());
+        let mut ids = Vec::new();
+        for day in ["2026-12-03", "2026-12-04"] {
+            ids.push(
+                s.create(ACME, ALICE, ORDER, &quote(day, &json!({})))
+                    .await?,
+            );
+        }
+        assert_eq!(stat().gapless, 0, "a quotation draws nothing");
+        let (status, body) = confirm(&s, &ids).await?;
+        assert!(status.is_success(), "{status} {body}");
+        assert_eq!(stat().gapless, 2);
+        // Refused: a number given by a non-administrator, a number written, a series moved.
+        let given = quote("2026-12-03", &json!({ "number": "ORD-2612-0040" }));
+        let refused = s
+            .post(ACME, ALICE, ORDER, "records", &json!({ "values": given }))
+            .await?;
+        assert_eq!(err(&refused).1, "ZN-H810");
+        let written = patch(&s, ids[0], json!({ "number": "ORD-2612-0009" })).await?;
+        assert_eq!(err(&written).1, "ZN-H811");
+        let moved = patch(&s, ids[0], json!({ "quoted_on": "2027-01-03" })).await?;
+        assert_eq!(err(&moved).1, "ZN-H812");
+        // December's counter at its maximum: the next draw would pass it.
+        s.owner(&format!(
+            "UPDATE zn_sequence_counter SET next = {} WHERE tenant_id = {}",
+            zn_sql::sequence::COUNTER_MAX,
+            s.acme.0
+        ))
+        .await?;
+        let last = s
+            .create(ACME, ALICE, ORDER, &quote("2026-12-05", &json!({})))
+            .await?;
+        let exhausted = confirm(&s, &[last]).await?;
+        assert_eq!(err(&exhausted).1, "ZN-S351", "{exhausted:?}");
+        assert_eq!(
+            stat(),
+            zn_server::records::SequenceStat {
+                gapless: 2,
+                fast: 0,
+                explicit: 1,
+                immutable: 1,
+                series: 1,
+                held: 0,
+                exhausted: 1,
+            }
+        );
+        Ok(())
+    })?
+}
+
+#[test]
+fn a_commit_that_fails_after_its_draw_counts_no_number() -> Result {
+    zn_sql::block_on(async {
+        let s = shop().await?;
+        // Checked at COMMIT, after the draw answered: a numbered order fails the transaction.
+        s.owner(
+            "CREATE FUNCTION zt_refuse_numbered() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF NEW.number IS NOT NULL THEN RAISE EXCEPTION 'refused at commit'; END IF; \
+             RETURN NEW; END $$; \
+             CREATE CONSTRAINT TRIGGER zt_refuse_numbered AFTER UPDATE ON sales_order \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION zt_refuse_numbered();",
+        )
+        .await?;
+        let id = s
+            .create(ACME, ALICE, ORDER, &quote("2026-12-03", &json!({})))
+            .await?;
+        let (status, body) = confirm(&s, &[id]).await?;
+        assert!(!status.is_success(), "{status} {body}");
+        assert_eq!(record(&s, id).await?["number"], Json::Null, "rolled back");
+        assert_eq!(
+            s.state.sequence_meter().snapshot(),
+            zn_server::records::SequenceStat::default(),
+            "a rolled-back draw counts no number and no refusal"
+        );
+        Ok(())
+    })?
+}
+
+/// The order numbered as it is created, as a `fast` sequence.
+fn numbered_fast_on_create(sales: &mut Json) -> Result {
+    numbered_number(sales)?;
+    let order = sales["models"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["id"] == ORDER))
+        .ok_or("no sales:order")?;
+    for f in order["fields"].as_array_mut().ok_or("no fields")? {
+        if f["name"] == "number" {
+            f["sequence"]["assign"] = json!("create");
+            f["sequence"]["kind"] = json!("fast");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_create_numbered_as_it_is_made_counts_its_kind() -> Result {
+    zn_sql::block_on(async {
+        let s = shop_patched(10_000, &numbered_fast_on_create).await?;
+        for day in ["2026-12-03", "2026-12-04", "2026-12-05"] {
+            let id = s
+                .create(ACME, ALICE, ORDER, &quote(day, &json!({})))
+                .await?;
+            assert!(record(&s, id).await?["number"].is_string());
+        }
+        let stat = s.state.sequence_meter().snapshot();
+        assert_eq!((stat.fast, stat.gapless), (3, 0));
         Ok(())
     })?
 }
