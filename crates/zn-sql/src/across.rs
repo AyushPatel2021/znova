@@ -272,7 +272,8 @@ const HELD: &str = "SELECT \"tenant_id\" FROM \"zn_held_tenants\"($1::int8, $2::
 /// current schema with the fixed search path, which the audit role's own check judges and names
 /// (`ZN-H666`; a missing audit role leaves nothing out), 14 the first other function or relation (table, view, sequence, ...) it owns,
 /// 15 every definer tolerated for a newer release, by name, as a JSON array (null unless `$4`, and
-/// when there is none).
+/// when there is none), 16 the connection's current schema, where the planner creates module tables
+/// (a delete job's edge gate names it, never the search path: [`crate::cascade::Reach`]).
 const ACROSS_ROLE: &str = "SELECT r.rolcanlogin, r.rolsuper, r.rolbypassrls, \
      (SELECT min(m.rolname)::text FROM pg_roles AS m \
       WHERE m.oid <> r.oid AND pg_has_role(r.oid, m.oid, 'MEMBER')), \
@@ -311,7 +312,8 @@ const ACROSS_ROLE: &str = "SELECT r.rolcanlogin, r.rolsuper, r.rolbypassrls, \
       || oidvectortypes(p.proargtypes) || ')' AS name \
       FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace \
       WHERE $4::bool AND p.proowner = r.oid AND p.prosecdef AND NOT p.oid = ANY (v.oids) \
-      AND n.nspname = current_schema() AND p.proconfig = ARRAY[$3::text]) AS f) \
+      AND n.nspname = current_schema() AND p.proconfig = ARRAY[$3::text]) AS f), \
+     current_schema()::text \
      FROM pg_roles AS r \
      CROSS JOIN LATERAL (SELECT coalesce(array_agg(f.oid) FILTER (WHERE f.oid IS NOT NULL), \
       '{}'::oid[]) AS oids FROM (SELECT to_regprocedure(format('%I.%s', current_schema(), y.sig))::oid \
@@ -558,7 +560,7 @@ fn names(cell: Option<&Option<Value>>) -> Result<Option<Vec<String>>, DbError> {
 }
 
 /// The columns of [`ACROSS_ROLE`].
-const ROLE_COLUMNS: usize = 16;
+const ROLE_COLUMNS: usize = 17;
 
 /// The role row's first problem, in the order the server reports them.
 fn role_row(rows: &[Row]) -> Result<AcrossRole, DbError> {
@@ -668,23 +670,7 @@ impl Db {
         audit: &Ident,
         newer: bool,
     ) -> Result<AcrossRole, DbError> {
-        let names: Vec<String> = DEFINERS.iter().map(Definer::signature).collect();
-        let writers: Vec<String> = crate::ddl::WRITERS
-            .iter()
-            .map(crate::ddl::Writer::signature)
-            .collect();
-        let st = Statement {
-            sql: ACROSS_ROLE.to_owned(),
-            params: vec![
-                Some(Value::Text(role.as_str().to_owned())),
-                Some(Value::Json(serde_json::json!(names))),
-                Some(Value::Text(format!("search_path={SEARCH_PATH}"))),
-                Some(Value::Bool(newer)),
-                Some(Value::Text(audit.as_str().to_owned())),
-                Some(Value::Json(serde_json::json!(writers))),
-            ],
-        };
-        role_row(&self.run_read(&st).await?)
+        self.across_check(role, audit, newer).await.map(|c| c.role)
     }
 }
 
@@ -1381,4 +1367,63 @@ pub fn behind_migrations(
         id: BEHIND_MIGRATION,
         ops: vec![behind_function(app_role, across_role)?],
     }])
+}
+
+// ── the planner's schema, read with the across role check (#833 step 5a, design N9) ──
+
+/// The start check's answer ([`Db::across_check`]): the across role, and the schema the planner
+/// creates module tables in, read in the same statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcrossCheck {
+    pub role: AcrossRole,
+    /// The connection's current schema (`current_schema()`).
+    pub schema: String,
+}
+
+impl Db {
+    /// [`Db::across_role`], and the connection's current schema, where the planner creates module
+    /// tables (a delete job's edge gate names it, never the search path): the same one statement.
+    ///
+    /// # Errors
+    /// `ZN-S320`, `ZN-S321`, `ZN-S322` (also with no current schema).
+    pub async fn across_check(
+        &self,
+        role: &Ident,
+        audit: &Ident,
+        newer: bool,
+    ) -> Result<AcrossCheck, DbError> {
+        let names: Vec<String> = DEFINERS.iter().map(Definer::signature).collect();
+        let writers: Vec<String> = crate::ddl::WRITERS
+            .iter()
+            .map(crate::ddl::Writer::signature)
+            .collect();
+        let st = Statement {
+            sql: ACROSS_ROLE.to_owned(),
+            params: vec![
+                Some(Value::Text(role.as_str().to_owned())),
+                Some(Value::Json(serde_json::json!(names))),
+                Some(Value::Text(format!("search_path={SEARCH_PATH}"))),
+                Some(Value::Bool(newer)),
+                Some(Value::Text(audit.as_str().to_owned())),
+                Some(Value::Json(serde_json::json!(writers))),
+            ],
+        };
+        let rows = self.run_read(&st).await?;
+        Ok(AcrossCheck {
+            role: role_row(&rows)?,
+            schema: schema_of(&rows)?,
+        })
+    }
+}
+
+/// The last column of the role check: the current schema. With no role row the schema is read as
+/// the empty name (the start refuses the missing role first).
+fn schema_of(rows: &[Row]) -> Result<String, DbError> {
+    match rows.first().map(|r| r.get(ROLE_COLUMNS - 1)) {
+        None => Ok(String::new()),
+        Some(Some(Some(Value::Text(s)))) => Ok(s.clone()),
+        Some(_) => Err(DbError::Decode(
+            "the across role row has no current schema".to_owned(),
+        )),
+    }
 }

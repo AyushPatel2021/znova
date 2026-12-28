@@ -1036,19 +1036,7 @@ pub fn released(answer: Option<&Answer>) -> Result<bool, DbError> {
 /// work whose lease another worker may hold. Needs `zn_guard` (`zn_sql::wave::framework_migrations`).
 #[must_use]
 pub fn complete_held(tenant: TenantId, id: i64, token: &str) -> Fixed {
-    let mut statement = release_statement(tenant, id, token, &Release::Complete);
-    statement.sql = format!(
-        "WITH u AS ({} RETURNING 1) SELECT zn_guard(CASE WHEN count(*) = 1 THEN '{{}}'::int8[] \
-         ELSE ARRAY[$2::int8] END, 'ZNV01', 0, 0) FROM u",
-        statement.sql
-    );
-    Fixed {
-        tenant,
-        statement,
-        rows: true,
-        what: "job completion",
-        audit: None,
-    }
+    release_held(tenant, id, token, &Release::Complete)
 }
 
 /// The kind names of a lease's answer: a JSON array of at most [`UNHANDLED_NAMES`] texts.
@@ -1534,3 +1522,8 @@ mod tests {
         );
     }
 }
+
+// ── a bulk job's guards (docs/decisions.md 2.3 "Bulk jobs", #833 step 5a) ──
+
+mod held;
+pub use held::{ENQUEUE_COLUMNS, lease_held, release_held};

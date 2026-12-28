@@ -286,7 +286,7 @@ fn a_scope_field_must_pick_a_series() {
 }
 
 #[test]
-fn a_fast_sequence_cannot_be_scoped_by_a_formula() {
+fn a_sequence_of_either_kind_cannot_be_scoped_by_a_formula() {
     let weight = json!({"name": "weight", "stable_id": 8, "label": "Weight", "help": "A weight",
         "type": {"kind": "int"}, "readonly": true,
         "compute": {"function": "computeWeight", "depends": ["state"], "store": true,
@@ -302,7 +302,11 @@ fn a_fast_sequence_cannot_be_scoped_by_a_formula() {
         add_field(m, ORDER, weight);
         set(m, &at("/scope"), json!(["weight"]));
     });
-    assert_eq!(gapless, sales(&[]));
+    assert_eq!(
+        gapless,
+        sales(&[(code::SEQUENCE_SCOPE, &at("/scope/0"))]),
+        "a recompute would move the series of a gapless number too (#558)"
+    );
 }
 
 #[test]
@@ -726,4 +730,111 @@ fn the_draw_carries_the_declared_kind() {
         let kinds: Vec<_> = drawn.iter().map(|(_, n)| n.kind).collect();
         assert_eq!(kinds, [want], "{declared}");
     }
+}
+
+// ── scope fields a write could move | #558 ──
+
+/// The `ZN-E433` findings of one change to the numbered fixture, with their message and fix.
+fn scope_findings(change: impl FnOnce(&mut Vec<Json>)) -> Vec<(String, String, String)> {
+    let mut m = numbered();
+    change(&mut m);
+    check(&manifests(m))
+        .into_iter()
+        .filter(|f| f.code == code::SEQUENCE_SCOPE)
+        .map(|f| (f.pointer, f.message, f.fix.unwrap_or_default()))
+        .collect()
+}
+
+/// An int field of the order computed and stored, by logic alone or with a formula.
+fn computed_scope(formula: bool) -> Json {
+    let mut compute = json!({"function": "computeBand", "depends": ["state"], "store": true});
+    if formula {
+        obj(&mut compute).insert("formula".to_owned(), json!({"field": "state"}));
+    }
+    json!({"name": "band", "stable_id": 8, "label": "Band", "help": "A band",
+        "type": {"kind": "int"}, "readonly": true, "compute": compute})
+}
+
+/// A reference of the order to a currency, deleted as `on_delete` says (the default when none).
+fn currency_ref(on_delete: Option<&str>) -> Json {
+    let mut kind = json!({"kind": "ref", "target": "sales:currency"});
+    if let Some(on_delete) = on_delete {
+        obj(&mut kind).insert("on_delete".to_owned(), json!(on_delete));
+    }
+    json!({"name": "billed_in", "stable_id": 8, "label": "Billed in", "help": "Currency billed in",
+        "type": kind, "index": true})
+}
+
+#[test]
+fn a_computed_scope_field_is_refused_for_a_gapless_sequence() {
+    for formula in [false, true] {
+        let found = scope_findings(|m| {
+            add_field(m, ORDER, computed_scope(formula));
+            set(m, &at("/scope"), json!(["customer", "band"]));
+        });
+        assert_eq!(found.len(), 1, "formula {formula}: {found:?}");
+        let (pointer, message, fix) = &found[0];
+        assert_eq!(pointer, &at("/scope/1"));
+        assert!(
+            message.contains("\"band\" is computed, so a recompute could move"),
+            "{message}"
+        );
+        assert!(message.contains("give it a default function"), "{message}");
+        assert!(fix.contains("customer") && !fix.contains("band"), "{fix}");
+    }
+}
+
+#[test]
+fn a_fast_sequence_scoped_by_a_formula_is_refused_as_computed() {
+    let found = scope_findings(|m| {
+        add_field(m, ORDER, computed_scope(true));
+        set(m, &at("/kind"), json!("fast"));
+        set(m, &at("/assign"), json!("create"));
+        set(m, &at("/scope"), json!(["band"]));
+    });
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, at("/scope/0"));
+    assert!(found[0].1.contains("is computed"), "{}", found[0].1);
+}
+
+#[test]
+fn a_scope_reference_set_to_null_by_a_delete_is_refused() {
+    let found = scope_findings(|m| {
+        add_field(m, ORDER, currency_ref(Some("set_null")));
+        set(m, &at("/scope"), json!(["billed_in"]));
+    });
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (pointer, message, fix) = &found[0];
+    assert_eq!(pointer, &at("/scope/0"));
+    assert!(
+        message.contains("\"billed_in\" is set to null when the record it points at is deleted"),
+        "{message}"
+    );
+    assert!(message.contains("use restrict or cascade"), "{message}");
+    assert!(
+        fix.contains("customer") && !fix.contains("billed_in"),
+        "{fix}"
+    );
+}
+
+#[test]
+fn a_scope_reference_that_restricts_or_cascades_is_accepted() {
+    for on_delete in [None, Some("restrict"), Some("cascade")] {
+        let found = one(|m| {
+            add_field(m, ORDER, currency_ref(on_delete));
+            set(m, &at("/scope"), json!(["billed_in"]));
+        });
+        assert_eq!(found, sales(&[]), "{on_delete:?}");
+    }
+}
+
+#[test]
+fn a_computed_or_set_null_field_outside_the_scope_is_not_a_finding() {
+    let found = one(|m| {
+        add_field(m, ORDER, computed_scope(false));
+        let mut billed = currency_ref(Some("set_null"));
+        obj(&mut billed).insert("stable_id".to_owned(), json!(9));
+        add_field(m, ORDER, billed);
+    });
+    assert_eq!(found, sales(&[]));
 }

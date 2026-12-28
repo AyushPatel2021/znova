@@ -14,7 +14,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 2.1 Module logic engine: QuickJS runtime, tiers, call shape, deadlines, frozen realm, runtime cache, formulas, limits.
   - 2.2 Module logic contract: what a module declares and ships for its logic, and what the build and `zn check` verify; deletes too big for one request (the delete jobs' tables, the checks for records being deleted), caller checks (a write-time test against the caller's context).
   - 2.3 Jobs and schedules: `zn-jobs`, leases, effect jobs, fairness, external calls in a business flow, writes in runs.
-- 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys.
+- 3. Data: Postgres as the only store, cells and id ranges, answers and budgets, no data caps and keyset paging, request keys, the answer of a delete that starts a job.
   - 3.1 Import and export: CSV and XLSX through the filestore and an isolated worker, pages as the calling user, the dry run, undo, export in keyset pages and parts, the job scanners' lane, the security bar.
 - 4. Modules, views and UI: one schema (the manifest), filters, authoring, build cache, the SDK's public entry, views, widgets, tokens, reports and mail.
   - 4.1 Screen parts, load priority and client speed: a view type per part (insights, preview, assistant, module part kinds such as the discussion's timeline), the main view first and every part lazy, insights after the list with a short client cache, summary tables only where measured, the record pager's prefetch, pagers for lists and lines, live updates on the change log, optimistic saves deferred.
@@ -1220,6 +1220,76 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       with no job; the `ZN-H446` probe refuses a write to a row another job in the phase relies on and nothing else,
       by the primary key beside 100,000 rows of a finished job, its buffers bounded (at most one index level more
       at 100,000 than at 100); the overlay joins by the whole key.
+  - *The delete job's statements (part 3b step 5a, 2026-12-28, lead under autopilot, #833; zn-sql only, inert
+    until step 5b's handler runs them).* Each is one statement on the job's tenant transaction (the job lane or
+    the request's, FORCE RLS), every filter and join led by `tenant_id`; every write changes at most the
+    transaction's lock cap of rows (`ZN_LOCK_CAP`, asked past it: `ZN-S334` before anything is sent), and every
+    read is a keyset page or a "first N" over an index of the job's rows. A shape no caller may send (a start
+    without roots, a walk page of no rows, a next place that is no walk, a cursor past its octets) is `ZN-S399`
+    before anything is sent.
+    - *The typed cursor* (`zn_sql::cascade::Cursor`, `cascade/cursor.rs`): written only by `Cursor::encode` and
+      read only by `Cursor::decode` (strict: an unknown phase or key, a missing or mistyped key, more than 512
+      octets refused), one variant per phase in the order a job moves through them: the walk (`s0`, level, edge,
+      the keyset inside the edge, `joined`, `found`), the re-walk's escapee pages, the fence, the wait for the
+      phase move, the check pass's phases (`clear`, `zero`, `round`, `constraint`, `checked`; step 6 fills them),
+      step 7's recount, and `refused` with what it was refused for (model and constraint, `None` for a refusal of
+      the install's breaker; the jobs route reads the constraint's message from the registry when it answers the
+      refusal, a fixed generic message once a release removed the constraint, step 6b) and where its clean-up
+      stands. Every variant fits in
+      `MAX_CURSOR_OCTETS` (512, as Postgres prints it: `octet_length(cursor::text)`, counted the same in Rust and
+      pinned against Postgres) but a refusal whose texts are too long, which `encode` refuses.
+    - *The start* (`Tx::cascade_start`, `cascade/start.rs`): one statement of data-modifying parts behind one
+      gate, the release's expected foreign keys (`Reach`, below): it draws both ids (`nextval` of the job's and
+      the queue's identity sequences, never `currval`, which a pooled session may hold from an older job), inserts
+      the job `walking` at its first cursor, its distinct roots at round 0 and its queue job (kind
+      `zn_sql::cascade::JOB_KIND`, `zn.cascade.delete`, run as the framework, payload `{"job": <id>}`, keyed
+      `cascade:<id>`, the queue's own column list `zn_sql::queue::ENQUEUE_COLUMNS`), the job's `queue_job` that
+      queue row's id. A failing gate writes nothing and answers no job. The caller sends `Tx::edge_guard` before
+      it: +2 statements, 0 round trips on the request (5b pins it).
+    - *The edge gate* (`Reach`, `Tx::cascade_edges_match`, `cascade/edges.rs`): every foreign key into the tables
+      a job may delete from, whoever owns it and in whatever schema, as `"<name>:<confdeltype>"` sorted by bytes
+      (`COLLATE "C"`), equal to the release's list. The tables are found in the planner's schema by name
+      (`pg_namespace`, `pg_class`), never through the search path, so a same-named table elsewhere is never
+      read; a missing table drops its keys, so the lists differ. The schema is read once at the server's start by
+      the role check (`Db::across_check`, which `Db::across_role` now calls; its one statement reads
+      `current_schema()` beside the role's rights, no statement more).
+    - *A page's statements* (`cascade/job.rs`): the job read every page starts with (`FOR NO KEY UPDATE`, which
+      serialises two workers of one job and the install's breaker on the row; the fence's poll rides in it as
+      `pg_snapshot_xmin(pg_current_snapshot()) >= fence_xid`); the adoption of a job another release started
+      (only while its `edges` are still the ones the worker saw and the gate passes: before the point of no
+      return a new generation, past it the recount cursor); the walk's page per edge (the sources of one level of
+      one model from the round index, each source's children by the foreign key's index, `LIMIT` the rows left in
+      the page, the rows inserted at their round or a joiner's round moved up, never a root's, the cursor patched
+      in place in the same statement); the re-walk's escapee page (the job's rows of an older round of the
+      generation, deleted in pages over the round index, the cursor's count patched); the fence's start
+      (`fence_xid` the page transaction's own id, only from `walking`: every transaction that held an id
+      before it holds a smaller one; not the snapshot's `xmax`, the last completed id plus one, which a running
+      transaction may hold: a writer's open id equal to it passed the fence at once in the test); the phase move
+      (into `checking` unless another job of the tenant is in the phase or an older job waits in `fencing` with
+      its queue job live, which it then waits behind, `ahead`); the clean-up pages of the work rows, then of the
+      value rows (the first N of the job by `(tenant_id, job, model, id)`; also run in `fencing` before the phase
+      move, the amendment of step 6's design); the job row's deletion once its rows are gone (refused or done
+      only); and a plain state move.
+      Per record 0; per page bounded by the edges of the schema; nothing in a per-record loop.
+    - *The route's read* (`Tx::cascade_status`, `cascade/route.rs`): one statement, the job only when the caller
+      started it (anything else reads as no job), with the job it waits behind, whether the caller started that
+      one too, and whether that one still holds it back.
+    - *Run as the framework* (D5): the job is never caller-carrying, because every access decision is taken at
+      its start and the walk runs under the starter's principal as it was then, the same rule as an inline
+      delete, whose foreign key cascade removes children without per-row checks. A starter who loses sign-in
+      past the point of no return does not bury the job; one who could not delete the root at start is refused
+      at start (5b's tests). The starter is data for the route and step 7's events. No AI path starts a job in 3b
+      (`ai: never` on the route until 3c decides).
+    - *Fan-out* (D4): a source with F children in one inner model reads F index entries per page while it is the
+      walk's source (the foreign key's index is `(tenant_id, column)`, not ordered by id), F^2 / cap over its
+      pages; accepted and tested at 3 x cap + 1. An index ordered by id is built only if 3c's bench measures it slow.
+    - *Tests:* `cascade/cursor/tests.rs`, `cascade/job/tests.rs` and `tests/cascade_job.rs` as `zn_app` (the gate
+      equal and every difference, in its schema only; the start's rows in one statement and nothing behind a
+      failing gate; walk pages at most the cap resuming from the cursor at 3 x cap + 1; a diamond once and a cycle
+      ending; levels read by the round index at depth 1,000; joiners and escapees in pages, roots kept; the fence
+      passing only after an older transaction ends; the phase move one per tenant, oldest first, waiting only for
+      live older jobs; one adoption for two workers; the route for its starter only in one statement; the
+      clean-up in pages; every statement led by `tenant_id`; the role check's schema).
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
     principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
     users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,
@@ -1244,7 +1314,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       no key refused) and `tests/writes.rs` (the executed plan reads the `(tenant_id, user)`-shaped unique index, no
       sequential scan; row-level security alone leaves another tenant's rows; repeats counted once at the cap and
       one past it).
-  - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
+  - *Left for part 3:* the job's `cursor` octet bound landed in step 5a (`sql-0023-cascade-walk`). Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it
     after the walk can go with the cascade unnoted until the delete runs as a job; so does a redo walk grown past
@@ -3503,6 +3573,39 @@ only wake a worker sooner.
       amount; the statement counts), `audit_users.rs` (a user updated then deleted in
       one action, with its records), `write_runs.rs` (the same with a run of deletes, run and op by op
       equal), unit tests of `Checks` and `reads_stored`, and of `Plan::stored_columns` in zn-logic.
+- **Bulk jobs** (#833 part 3b step 5a, 2026-12-28, lead under autopilot, D2 and D7 of the step's design;
+  `zn_jobs::BulkHandler`, `crates/zn-jobs/src/bulk.rs`). A job too big for one transaction (the delete job's walk,
+  its check pass and its pages) keeps one queue row for its whole life and commits page by page inside one lease.
+  `Handlers::with_bulk(kind, handler, Pace)` registers it as tenant work (a tenant admitted for framework work
+  only never leases it) on the writer lane, counted with plain jobs in the tenant's writer slots. Per page: a job
+  lane transaction (its id taken in its first statement, its statement timeout the lease left plus half the
+  margin, as a plain job's), the handler's `page`, then one commit wave whose guard rides the `COMMIT`:
+  - `Step::More`: the lease check (`zn_sql::queue::lease_held`, `ZNV01` unless the job is `running` under the
+    worker's token, changing nothing). A lost lease rolls the page back and stops the run (`Outcome::LeaseLost`):
+    no page after it. Then the run yields when its slice (`Pace::run`, cut at the lease's deadline less its
+    margin) would pass during the pause, or pauses (`Pace::pause`): under `MIN_LATER` (1 s) it sleeps holding no
+    transaction, no connection and no row lock, only its writer slot; `MIN_LATER` or more gives the job back
+    instead (D7), so a long pause frees the slot. A yield and a long pause are the held release
+    (`release_held(Later)`) folded into the same page's commit in place of the lease check, so they cost no round
+    trip more (a refinement of the design's separate `release_later`, which needed one): the job `ready` again
+    after the wait, the attempt its lease took given back.
+  - `Step::Wait(d)`: the held release `Later{d}` with the page's `COMMIT`, the page's work kept, the attempt given
+    back, `ready` again `d` after the page's transaction time on the database's clock (at least `MIN_LATER`; past
+    `MAX_LATER` the page rolls back and the job is buried with `ZN-J713`, as a plain job's `Failure::Later`).
+  - `Step::Done`: the existing completion (`complete_held`) with the last page.
+  - A failure rolls the page back and releases the job as a plain job's failure would; a timeout at the lease's
+    deadline the same (`ZN-J705`). A cut at shutdown drops the page in flight only: every page before it stays.
+  - Round trips (rule 17): a page costs the handler's statements and one guard statement, no round trip more
+    than its `COMMIT` (a page is what a plain job costs, 5 statements in 3 round trips with one write). Limits
+    (rule 18): the slice, the pause, the lease and the tenant's writer share bound a run; a run of any size keeps
+    one queue row. Metrics: `zn_job_bulk_pages_total` and `zn_job_bulk_yields_total` by kind.
+  - Tests: `crates/zn-jobs/tests/bulk.rs` as `zn_app` (pages kept when a later page fails; one lease runs every
+    page to the completion; a spent slice yields once per page with the attempt given back and the job not due
+    before its wait; a pause of a second gives the slot to the next job; a short pause holds no transaction and
+    no row lock, probed inside it; a wait keeps its page, due on the database's clock; a wait past the longest
+    buries with the page rolled back; a stolen lease rolls its page back and runs no other; a held tenant never
+    leases one; a cut at shutdown keeps the committed pages; the statements of a three-page job pinned with
+    `zn_testkit::Budget`) and the unit tests of the runner's next move.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data
@@ -3972,7 +4075,8 @@ only wake a worker sooner.
   - *What is stored.* A pointer, never field values (rule 11): a create's `{model, id, made}` with
     `made` the names of the `children` fields it gave (bounded by the model, never by the data: a create
     of any size is never refused for its key, data is never capped), an update's `{model, id}`, nothing
-    for a delete, an action's answer (ids and messages) up to `ZN_IDEMPOTENCY_ANSWER_BYTES` (65,536, 1,024
+    for a delete that finished inline, `{job}` for one that started a job ("The answer of a delete that starts a
+    job" below), an action's answer (ids and messages) up to `ZN_IDEMPOTENCY_ANSWER_BYTES` (65,536, 1,024
     to 1,048,576; over it `422 ZN-H473`, rolled back, never cut; actions only, since only their answer
     is stored whole). A replay reads the record again as the caller with the code a first answer uses,
     a create's children through those names (a list longer than `ZN_RELATED_PAGE_MAX` continues in
@@ -4663,6 +4767,23 @@ only wake a worker sooner.
     bounded by its ids); the capped count of 10,001 5.5 ms trusted against 8.8 ms closed, the closed one
     filtering from the tenant's first row. Failing closed therefore costs a search page nothing measurable
     and its count up to the rows before the cursor, only while no fresh view is held.
+- **The answer of a delete that starts a job** (contract (part 3c PR A); built in PRs D and E; 2026-12-28, #877). A
+  delete too big for one request (2.2 "Deletes too big for one request") becomes a delete job, so its answer says
+  which of the two happened, in one shape for every channel through `zn-server`:
+  - `DELETE /api/v1/models/{model}/records/{id}` answers `204` with no body when the walk deleted every row inline,
+    or `202 {"job": <id>}` with `Location: /api/v1/jobs/<id>` when it started a job (nothing deleted yet; the job's
+    route says how far it got). The job id is a JSON number, like a record id.
+  - An action (the only write set answered to a caller; a schedule's run names its jobs on its job line, PR E)
+    carries `jobs: [{"kind": "delete", "model", "ids", "job"}]` when its write set started one: `model` the root
+    model, `ids` the roots that job deletes. Those ids are then not in `deleted`, which lists only what the request
+    itself deleted. `jobs` is left out when no job started, like `deferred`.
+  - A replay with the same request key ("Request keys" above) answers the same status, body and `Location`: a
+    retry of a delete that started a job gets the same `202` and the same job, never a second job. A retry
+    without a key while the job runs is refused `409 ZN-H444` (its root is frozen; 2.2); send a key to get the
+    same `202`.
+  - The 7.13 trash answer (`200 {"trash"}`) joins the same set of answers when part DP4 builds it.
+  - The client types are `@znova/sdk/api`'s `JobId`, `JobStarted`, `StartedJob` and `ActionAnswer.jobs`; the jobs
+    route's own answer gets its types when that route is built, read from what it sends.
 
 ### 3.1 Import and export: design (2026-12-21, lead under autopilot; built in its own pull requests)
 
@@ -10593,7 +10714,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     creates, and short catalog changes), never
     an index or table build; `zn-schema`'s planner tests fail a plan whose expand `AddForeignKey` steps are not one
     block. Taking the key per run of adjacent triggers was built and dropped: it cost three statements and a wait
-    point per run for no shorter hold. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
+    point per run for no shorter hold. Confirmed for the delete job's start (2026-12-28, part 3b step 5a, D9): a start
+    during that block gets `ZN-H445` from its try guard and retries a second later; no start falls between runs, since
+    there is one run. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
     to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`; per wait point: the drain, the
     retake of the key before the first trigger step, the contract lock before each contract a run runs (for the
     pending release's contract that a run of a new target runs first, its poll of the jobs found below too),
@@ -10882,11 +11005,27 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) is
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
   `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
-  `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks). A pull request
+  `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks).
+  `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454) and `sql-0014`
+  and `sql-0015` stay held for #749, so the next free one is `sql-0025`. A pull request
   that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
   reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
   "A contract waits for every tenant of its release"), so the next free one is `install-0010`.
+- **The delete job's walk (`sql-0023-cascade-walk`, 2026-12-28, #833 part 3b step 5a, lead under autopilot, D3 and
+  D8; `zn_sql::cascade::walk_migrations`, appended to the cascade tenant migrations so the server applies it with
+  them)**, risk R0, expand only, no new table (the upgrade gate's check 6 and its seed unchanged):
+  - `zn_cascade_work__round__ix` `(tenant_id, job, round, model, id)`, built concurrently: a walk page reads the
+    sources of one level of one model (`round`) in id order, a re-walk deletes its escapees (`0 < round < s0`) in
+    pages, both by this index. Without it each level would read every member of the job (O(levels x members)).
+  - `zn_cascade__cursor__ck`, `octet_length(cursor::text) <= 512` (`Check::JsonOctets`, a new DDL check kind
+    beside the others), added `NOT VALID` then validated in a step of its own: the bound the typed cursor
+    (`zn_sql::cascade::Cursor`, `MAX_CURSOR_OCTETS`) holds by construction, kept by the database for any writer.
+    Before this release the column held only test rows or the rows of refused jobs, all far below it.
+  - Tests: `crates/zn-sql/tests/cascade_job.rs` (the index exists and a walk at chain depth 1,000 reads a level
+    by it, its buffers bounded; the check passes 512 octets and refuses 513 by its name; the Rust count of the
+    printed octets equals Postgres's) and the cascade migration tests that apply every tenant migration in
+    order.
 
 ## 6. AI
 
@@ -17842,8 +17981,8 @@ server and the CLI, `ZN-E380`-`ZN-E389` for `zn check`, `ZN-J750`-`ZN-J759` for 
   row: one undo of one request, whatever its size, and one purge time for a parent and its children.
 - **Routes** (each in `observe::ROUTES`, counted in `roundtrips.rs`, MCP and chat tools through the same path):
   - `DELETE /api/v1/models/{model}/records/{id}` on a trash model answers `200 { "trash": { "id", "purge_at" } }`
-    (a model without a trash keeps `204`); a write set or action that trashes carries `trash` in its answer. A
-    replay with the same request key answers the same body.
+    (a model without a trash keeps `204`, or `202 {"job"}`, section 3); a write set or action that trashes
+    carries `trash` in its answer. A replay with the same request key answers the same body.
   - `GET /api/v1/models/{model}/trash` (fields, keyset `after`, newest first through the trash index) and
     `GET .../trash/{id}` read trashed records; `GET /api/v1/trash` lists batches newest first, keyset, each one
     only when an `EXISTS` finds one of its root rows inside the caller's delete scope with trash visibility
@@ -19749,7 +19888,11 @@ time zone.
 - **The scope** lists fields whose values pick the series: `ref` (a company), `enum`, `string` or `int`, stored, of
   the model, visible to the declaring module. Every company-owned model that numbers per company
   names its company field here; nothing about companies is special in the framework (rule 5). A null scope value is
-  its own series.
+  its own series. A scope field has no compute, for either kind, and a `ref` among them restricts (the default) or
+  cascades, never sets null (`ZN-E433`, #558): a recompute, or the delete of the record it points at, would write the
+  column outside the update guard (`ZN-H812`, part 4) and move a numbered record into another series. A cascade
+  deletes the numbered records with it, which moves none. A series key derived from other fields comes from a default
+  function, which runs once, at create, before the number.
 - **The date** is a stored `date` field of the model without a compute, read at the draw. When no `date` is declared,
   the period comes from the tenant's today. When the declared date is null at the assignment, the write that
   assigns fills it: the create's insert writes `COALESCE(<date>, <today>)`, and the update that sets the `when` value
@@ -19838,6 +19981,10 @@ time zone.
   Reasons: a counter is never held across a sandbox call or a client round trip, whatever wave count the write
   takes; and every record a draw depends on already holds its final scope and date, computes and trigger ops
   included.
+  A delete job (2.2 "The delete job's statements (part 3b step 5a)") keeps this order untouched: it runs as the
+  framework, every access decision taken at its start and the walk under the starter's principal as it was then
+  (D5 of part 3b step 5, 2026-12-28), and its walk, fence and clean-up pages lock only its own job and work rows,
+  never a user row, and draw no number.
 - **Implicit locks count too** (re-review of #404). Outside the riding case the draw is the last statement that
   locks a row on purpose, but Postgres takes locks no statement names: a foreign key check takes `FOR KEY SHARE` on
   the parent row, and that waits on a writer holding the parent `FOR UPDATE` (a delete; a key update cannot happen,
@@ -19899,9 +20046,8 @@ time zone.
   in one order, two writes can never reach two counters in opposite order, whether they draw from two sequences,
   from two series of one sequence (an action numbering orders of two companies) or through two numbered models: no
   counter-versus-counter cycle, and no separate lock-first statement is needed; with the accounting of implicit locks
-  above, no `40P01` through a counter but the accepted duplicate-key case. The scope and date values it reads are the
-  stored ones after every recompute, so a scope or date valued in SQL by a formula compute takes the same
-  value the compute wrote: there is one expression, the compute's own.
+  above, no `40P01` through a counter but the accepted duplicate-key case. The scope fields and the date are stored
+  columns no compute writes (`ZN-E433`, `ZN-E434`), so the values a draw reads are those the write set.
 - **Riding in the write: 0 statements more.** The draw's CTEs ride inside the statement that writes the numbered
   records, and no statement is added, when all of these hold: the transaction has exactly one statement that writes
   numbered records (the insert of a create or an import page, or the update that sets a `when` value); that
@@ -19909,17 +20055,17 @@ time zone.
   in the sandbox after the insert rules riding out); nothing after it in that wave locks a row the transaction did
   not insert itself, except the parents of its references, which the leading CTE (0) takes first (above, "Implicit
   locks count too"); and the values its records are numbered by are final when it runs (the scope and date bound in
-  the insert, the date filled there, or stored on the rows a `when` update reads; no formula compute values them and
-  no later statement changes them). In a riding page the counts are grouped per series key in CTE (2) before the
-  counter insert reads them, so each counter row appears once in the `INSERT ... SELECT` and a page of 1,000 records
-  of one series moves its row once (`next = next + 1000`), never meeting Postgres's refusal of an `ON CONFLICT DO
-  UPDATE` that would affect one row a second time. This is nearly every interactive create of a model numbered at
-  `create` without logic constraints. The order create of section 8 "Write budgets" numbers nothing (the sales order
-  is numbered at confirm, part 2), so it stays as it is; a confirm rides when its run's update meets the conditions.
-  Every other case (a record inserted in an earlier wave, by a commit trigger's ops included; two numbered models; a
-  later recompute of a parent that already existed; a scope or date valued in SQL; a sandbox call or an unknown
-  reference after the statement) sends the draw as its own statement, as above (1 statement more, 0 round trips);
-  the records it numbers hold a null number until then, seen by no other transaction.
+  the insert, the date filled there, or stored on the rows a `when` update reads; no later statement changes them).
+  In a riding page the counts are grouped per series key in CTE (2) before the counter insert reads them, so each
+  counter row appears once in the `INSERT ... SELECT` and a page of 1,000 records of one series moves its row once
+  (`next = next + 1000`), never meeting Postgres's refusal of an `ON CONFLICT DO UPDATE` that would affect one row a
+  second time. This is nearly every interactive create of a model numbered at `create` without logic constraints. The
+  order create of section 8 "Write budgets" numbers nothing (the sales order is numbered at confirm, part 2), so it
+  stays as it is; a confirm rides when its run's update meets the conditions. Every other case (a record inserted in
+  an earlier wave, by a commit trigger's ops included; two numbered models; a later recompute of a parent that already
+  existed; a sandbox call or an unknown reference after the statement) sends the draw as its own statement, as above
+  (1 statement more, 0 round trips); the records it numbers hold a null number until then, seen by no other
+  transaction.
 - **What the draw writes, as others see it.** The date fill is a value of the caller's own insert or update (part
   2), so it is part of that write like any field: in its version bump, its `updated_at`, its change row and the
   realtime event read from it. The number, when the draw rides, is a column of that same insert or update, so the
@@ -19971,12 +20117,12 @@ time zone.
   connection wait). The cache holds at most `ZN_SEQUENCE_BLOCKS_CACHED` keys (4,096; 64 to 1,000,000), one tenant at
   most half of them (a fair share, rule 18), evicting the least recently used; an evicted block's numbers are
   dropped (gaps, which `fast` allows), and a restart drops every block, as it drops id blocks. `zn check` refuses a
-  `fast` sequence whose scope field gets its value in SQL (a formula compute, `ZN-E433`), since a warm block is
-  picked before the statement runs. A block number can collide only with a value kept by an import or an explicit
-  create after the block was reserved (part 4): on that `409 ZN-H416` from the numbered field's unique index, the
-  write path drops the key's block, refills it (the refill reads the raised counter) and retries the write once from
-  its start, as a transient conflict (a write whose logic already ran in the sandbox runs it again, since its
-  transaction is gone); a second conflict answers `409 ZN-H416` like any explicit collision.
+  scope field with a compute for every sequence (`ZN-E433`, part 2), so the key of a warm block, picked before the
+  statement runs, is the one the write stores. A block number can collide only with a value kept by an import or an
+  explicit create after the block was reserved (part 4): on that `409 ZN-H416` from the numbered field's unique
+  index, the write path drops the key's block, refills it (the refill reads the raised counter) and retries the write
+  once from its start, as a transient conflict (a write whose logic already ran in the sandbox runs it again, since
+  its transaction is gone); a second conflict answers `409 ZN-H416` like any explicit collision.
 - **One renderer.** The format compiles once, at registry load, into an SQL expression over the counter, the date
   and literal parameters (`zn_sql::sequence`); both kinds render through it, a fast number entering as a parameter,
   so the text is built in one place. `@znova/sdk/testing` gets a twin, `sequenceOf(model, field).render({ n, date
@@ -20113,7 +20259,7 @@ time zone.
   statements); every other
   numbering transaction, 1 statement more and 0 round trips, however many records, models, sequences and series it
   numbers and however many trigger levels it runs (a record inserted in an earlier wave or by a commit trigger, two
-  numbered models, a later recompute of an existing parent, a scope or date valued in SQL); a `when` assignment, by
+  numbered models, a later recompute of an existing parent); a `when` assignment, by
   one update or by a run of 100 records, 0 statements more when it rides, else that 1; an update setting a scope or
   date field of a numbered model, the guard probe (0 or 1 statement, 0 round trips); a fast create from a warm block
   0, from a cold key known before `BEGIN` 1 statement and 1 round trip more whatever the number of keys, from a cold
@@ -20151,24 +20297,24 @@ time zone.
   moves its counter once by 1,000; a commit
   trigger that creates a numbered record gets its number in the wave that carries `COMMIT`, and while the test holds
   that trigger's sandbox call open a second writer of the same series commits (no counter is held across the call);
-  two concurrent confirms of one quotation give it one number and move the counter by one, no gap; a create whose
-  company is set by a formula compute lands in the series of the computed value; a transaction holding a counter past
-  the lane's lock wait makes the next draw answer `ZN-H454` within the bound, never hang; creates dated 31 December
-  and 1 January land in two series; with the tenant's zone (7.20) set, two principals in `Pacific/Kiritimati` (UTC+14)
-  and `Etc/GMT+12` (UTC-12) creating at the same instant land in the period of the tenant's zone, and a record
-  confirmed with a null date gets the tenant's today written into it by the confirming update, in its version and
-  change row; two tenants with the same scope values draw
-  independent series from `start`; an import page that keeps `ORD-2612-0040` and draws two in that series gives 41 and
-  42 and leaves the counter at 43, and a kept number whose date parts name another period than its row's date is a
-  dry-run row error (`ZN-H812`); after a restore, a series first drawn after T (a company or month with no counter row
-  at T) is refused like the others until its sequence is confirmed, a confirm with `next` for it starts it there, and
-  a fast series first made after the restore starts at `start + ZN_RESTORE_SEQUENCE_GAP`; N parallel fast creates
-  across two processes give N distinct numbers, ascending per process; a counter raised while a process holds an older
-  block still gives distinct numbers, and a block number that hits a value an import kept is retried once with a fresh
-  block and succeeds; a fast refill with one writer connection in the pool completes (it runs on the write's own
-  connection before `BEGIN`); a fast key first known inside a transaction is drawn there and its spare numbers serve
-  the next create with no refill; scope keys built for one series by a draw, a refill, a kept-value raise and an
-  administrator's raise are equal (one row, the vectors' keys).
+  two concurrent confirms of one quotation give it one number and move the counter by one, no gap; a scope field
+  with a compute (formula or logic) or a scope ref that sets null is refused at `zn check` (`ZN-E433`); a transaction
+  holding a counter past the lane's lock wait makes the next draw answer `ZN-H454` within the bound, never hang;
+  creates dated 31 December and 1 January land in two series; with the tenant's zone (7.20) set, two principals in
+  `Pacific/Kiritimati` (UTC+14) and `Etc/GMT+12` (UTC-12) creating at the same instant land in the period of the
+  tenant's zone, and a record confirmed with a null date gets the tenant's today written into it by the confirming
+  update, in its version and change row; two tenants with the same scope values draw independent series from `start`;
+  an import page that keeps `ORD-2612-0040` and draws two in that series gives 41 and 42 and leaves the counter at 43,
+  and a kept number whose date parts name another period than its row's date is a dry-run row error (`ZN-H812`); after
+  a restore, a series first drawn after T (a company or month with no counter row at T) is refused like the others
+  until its sequence is confirmed, a confirm with `next` for it starts it there, and a fast series first made after
+  the restore starts at `start + ZN_RESTORE_SEQUENCE_GAP`; N parallel fast creates across two processes give N
+  distinct numbers, ascending per process; a counter raised while a process holds an older block still gives distinct
+  numbers, and a block number that hits a value an import kept is retried once with a fresh block and succeeds; a fast
+  refill with one writer connection in the pool completes (it runs on the write's own connection before `BEGIN`); a
+  fast key first known inside a transaction is drawn there and its spare numbers serve the next create with no refill;
+  scope keys built for one series by a draw, a refill, a kept-value raise and an administrator's raise are equal (one
+  row, the vectors' keys).
 - **Security tests** (rule 19), each route and path: a sequence of another tenant, of an unreadable model or
   unknown answers exactly like a missing one (`404 ZN-H813`, same body, same statements); a caller without
   `sequence.manage` is refused on the routes and on explicit values (`ZN-H814`, `ZN-H810`), and no AI path may
@@ -20519,6 +20665,27 @@ counts, the measured contention, the names of the functions and settings it adde
   fast create counted as fast, a schedule page's draw, a schedule page refused at the counter's maximum counted as
   `exhausted` by `draw_now` with no number), `tests/observe.rs` (every series present, no other label), and
   `keep_at`'s cases in `records/key.rs`.
+- #558 (scope fields no write moves; builder under autopilot, 2026-12-28). Traced on main, the writes that can
+  change a numbered record's series inputs: the record API update and the update runs of logic ops (guarded,
+  `ZN-H812`); logic setting a numbered field (a contract fault); the series date (`ZN-E434` already refuses a
+  computed one, no reference writes it, and shipped updates keep the tenant's value). Two were not guarded: a scope
+  field that is a stored compute, formula or logic, written by `zn_logic`'s effects on every settle (a recompute of
+  another model's write included: an order's company computed from its customer's moves every numbered order when
+  the customer is edited) and by the install's release recompute; and a scope `ref` with `on_delete: set_null`,
+  nulled by the foreign key when the record it points at is deleted (the record delete and #833's delete jobs), a
+  null scope being its own series. `ZN-E433` now refuses both at `zn check` (it refused only a formula on a `fast`
+  scope): a scope field has no compute, for either kind, and a scope `ref` restricts or cascades. Every write that
+  can change a scope value is then the guarded update, at 0 statements and 0 round trips on every path, the install
+  included (no zn-install change, no `SYNC_VERSION`); no shipped module or example was refused (the sales order's
+  `company` is a plain restricting ref, the upgrade fixture's `kind` a plain enum). The alternative, a guard in the
+  effects' write, an install path keeping or holding a moved record and a probe before a delete, was not taken: its
+  refusal would land on a write to another model, answered for records the editor may not read (rule 9), the
+  install would need its own path and leave a compute stale on numbered rows, and a delete would need a probe of
+  every numbered model pointing at the record. Not built yet, and to go through the update guard when built: the
+  import's update mode (3.1) and revert (7.13). Tests: zn-engine `tests/sequence.rs` (a logic or formula compute as
+  scope for a gapless sequence, a formula for a fast one, a set-null ref, each `ZN-E433` with the field left out of
+  the fix's list; restrict, cascade and the default accepted; a computed or set-null field outside the scope no
+  finding).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

@@ -522,3 +522,18 @@ fn a_definer_a_newer_release_added_is_tolerated_after_every_problem() {
     newer[0] = Some(flag(true));
     assert_eq!(role_row(&[newer]), Ok(AcrossRole::Unfit(Unfit::Login)));
 }
+
+// ── the planner's schema, read with the across role check (#833 step 5a) ──
+
+#[test]
+fn the_role_check_reads_the_current_schema_last() {
+    let mut row = fit_row();
+    row[ROLE_COLUMNS - 1] = Some(Value::Text("public".into()));
+    assert_eq!(schema_of(&[row]), Ok("public".to_owned()));
+    assert_eq!(schema_of(&[]), Ok(String::new()), "no role row, no schema");
+    let code = |rows: &[Row]| schema_of(rows).err().map(|e| e.code());
+    assert_eq!(code(&[fit_row()]), Some("ZN-S322"), "not a text");
+    let mut null = fit_row();
+    null[ROLE_COLUMNS - 1] = None;
+    assert_eq!(code(&[null]), Some("ZN-S322"), "no current schema");
+}
