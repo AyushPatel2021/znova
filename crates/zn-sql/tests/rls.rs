@@ -188,6 +188,7 @@ async fn a_session_setting_leaks_and_the_db_never_leaves_one() -> Result {
         computed: Vec::new(),
         rows: vec![vec![text(email)]],
         returning: vec![],
+        money: Vec::new(),
     };
     let tx = db.begin(TenantId(1)).await?;
     tx.insert(&new_item(1, "x@a")).await?;

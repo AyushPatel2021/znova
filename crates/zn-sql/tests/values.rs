@@ -40,6 +40,7 @@ async fn every_kind_round_trips() -> Result {
             computed: Vec::new(),
             rows: vec![row.clone(), vec![None; cols.len()]],
             returning: vec![id("id")],
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(ids.len(), 2);
@@ -74,6 +75,7 @@ async fn floats_keep_special_values() -> Result {
             .map(|v| vec![Some(Value::Float(*v))])
             .collect(),
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;
@@ -248,6 +250,7 @@ async fn rejected_values_are_not_echoed_in_errors() -> Result {
             computed: Vec::new(),
             rows: vec![vec![Some(Value::Decimal("4111-1111-secret".into()))]],
             returning: vec![],
+            money: Vec::new(),
         })
         .await
         .err();

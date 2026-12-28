@@ -161,6 +161,7 @@ async fn set_text(
         rows: vec![(id, vec![Some(txt(value))])],
         filter: zn_sql::query::Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;
@@ -706,6 +707,7 @@ async fn a_data_load_whose_row_is_locked_is_tried_again_until_the_lock_is_free()
             rows: vec![(eur, vec![Some(txt("Euro"))])],
             filter: zn_sql::query::Cond::True,
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await?;
     let modules = atlas_path(&path, &currencies("Euro (EU)", "Dollar", None))?;

@@ -165,6 +165,7 @@ async fn the_setup_mark_upgrades_a_credential_of_the_previous_release() -> Resul
             Some(Value::Int(1)),
         ]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;

@@ -93,6 +93,7 @@ async fn a_job_stuck_in_a_statement_is_cut_off_at_its_lease_end() -> common::Res
         computed: Vec::new(),
         rows: vec![vec![Some(Value::Int(0))]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;

@@ -136,8 +136,12 @@ the schema and the SDK; `zn check` `ZN-E470` to `ZN-E474`, `ZN-E478` and `ZN-E47
 and `recut` vector groups are in `spec/vectors/formula.json` (MO1v), and both evaluators pass them: the bundle's,
 reading the decimals through the money context the build passes (`records.ts` `FormulaMoney`, `glue.ts`
 `decimalsPath`, MO1b), and the Rust one (`zn_logic::formula::eval_money` with its `Money` context), with `zn check`
-accepting the derived decimals path in `depends` and refusing money inside a nested sum (`ZN-E472`) (MO1a). Next:
-MO2 (SQL and writes).
+accepting the derived decimals path in `depends` and refusing money inside a nested sum (`ZN-E472`) (MO1a). MO2a
+(zn-sql): the money functions of `sql-0018-money` (`zn_sql::money`), the currency cut in SQL (`Expr::Money`,
+`Scale::Currency`), the write check and re-fit in inserts and updates (`Fit`, `render/money.rs`) and the run-time
+currency checks of `Recompute` and `Adjust` (`Mix`, `AdjustMix`), proven by the `currency` and `fit` vectors, the
+exact SQL of each form and by hand on Postgres (`crates/zn-sql/tests/money.rs`), with the page that re-cuts money
+stored before the fit (`Tx::recut`) and a bench of the cut's render (`zn-sql/currency_cut`). Next: MO2b (the wiring), then MO2c.
 
 Aggregate share (#606; decisions 8 "Aggregate share"): a group or an exact count takes a slot of the request pool's
 `zn_fair` share first (`zn_sql::db::aggregate`, `ZN_AGGREGATE_*`, `ZN-S337` answered `503 ZN-H731`), so one tenant's

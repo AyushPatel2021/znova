@@ -258,6 +258,7 @@ async fn a_transaction_reads_its_own_writes_in_one_statement() -> Result {
         computed: Vec::new(),
         rows: vec![vec![text("eve"), Some(Value::Int(1))]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     let mut q = groups_with_items(1, 5);

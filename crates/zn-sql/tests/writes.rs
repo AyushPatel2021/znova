@@ -21,6 +21,7 @@ fn insert(tenant: i64, emails: &[&str]) -> Insert {
         computed: Vec::new(),
         rows: emails.iter().map(|e| vec![text(e), None]).collect(),
         returning: vec![id("id"), id("email")],
+        money: Vec::new(),
     }
 }
 
@@ -71,6 +72,7 @@ async fn insert_update_delete_in_one_transaction() -> Result {
             ],
             filter: Cond::True,
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(changed, 2);
@@ -88,6 +90,7 @@ async fn insert_update_delete_in_one_transaction() -> Result {
                 value: Value::Text("first".into()),
             },
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(guarded, 1);
@@ -125,6 +128,7 @@ async fn other_tenants_rows_are_out_of_reach() -> Result {
         rows: vec![(4, vec![text("stolen")])],
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     };
     assert_eq!(tx.update(&upd).await?, 0);
     let del = Delete {
@@ -362,6 +366,7 @@ async fn returned_rows_are_matched_to_their_inserted_rows() -> Result {
             computed: Vec::new(),
             rows,
             returning: vec![id("email"), id("amount_text"), id("group"), id("id")],
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(returned.len(), emails.len());
@@ -409,6 +414,7 @@ async fn returned_rows_are_matched_to_their_inserted_rows() -> Result {
                     computed: Vec::new(),
                     rows,
                     returning: vec![id("id")],
+                    money: Vec::new(),
                 })
                 .await
                 .err();
@@ -581,6 +587,7 @@ async fn rolling_back_to_a_savepoint_gives_back_the_reads_locks_only() -> Result
             rows: vec![(free, vec![text("z@s")])],
             filter: Cond::True,
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await?,
         1
@@ -740,6 +747,7 @@ fn rename_to_v2(rows: &[(i64, &str)], filter: Cond, old: &[&str]) -> Update {
             .collect(),
         filter,
         old: old.iter().map(|c| id(c)).collect(),
+        money: Vec::new(),
     }
 }
 
@@ -756,6 +764,7 @@ async fn a_guarded_update_returns_what_it_overwrote_by_id_in_one_statement() -> 
         rows: vec![(2, vec![Some(Value::Int(3))])],
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;

@@ -408,7 +408,7 @@ fn create_function(f: &Function) -> String {
         }
     };
     let language = match spec.language {
-        Language::SqlAtomic => "sql",
+        Language::SqlAtomic | Language::SqlInline => "sql",
         Language::Plpgsql => "plpgsql",
     };
     let volatility = match spec.volatility {
@@ -420,14 +420,27 @@ fn create_function(f: &Function) -> String {
         Security::Invoker => "INVOKER",
         Security::Definer { .. } | Security::Writer { .. } => "DEFINER",
     };
+    let parallel = if spec.parallel_safe {
+        " PARALLEL SAFE"
+    } else {
+        ""
+    };
     let body = spec.body.trim();
-    let body = match spec.language {
-        Language::SqlAtomic => format!("BEGIN ATOMIC\n{body}\nEND"),
-        Language::Plpgsql => format!("AS {QUOTE_TAG}\n{body}\n{QUOTE_TAG}"),
+    // An inline function has no `SET` clause: it would stop the planner from inlining it
+    // (`Language::SqlInline`); its standard body binds its names when it is created.
+    let (path, body) = match spec.language {
+        Language::SqlAtomic => (true, format!("BEGIN ATOMIC\n{body}\nEND")),
+        Language::Plpgsql => (true, format!("AS {QUOTE_TAG}\n{body}\n{QUOTE_TAG}")),
+        Language::SqlInline => (false, format!("RETURN {body}")),
+    };
+    let path = if path {
+        format!(" SET search_path = {SEARCH_PATH}")
+    } else {
+        String::new()
     };
     format!(
-        "CREATE OR REPLACE FUNCTION {}({})\n RETURNS {returns}\n LANGUAGE {language} {volatility} \
-         SECURITY {security} SET search_path = {SEARCH_PATH}\n{body}",
+        "CREATE OR REPLACE FUNCTION {}({})\n RETURNS {returns}\n LANGUAGE {language} \
+         {volatility}{parallel} SECURITY {security}{path}\n{body}",
         spec.name,
         args.join(", ")
     )
