@@ -190,7 +190,9 @@ const BULK_PAGES: Family = Family {
 const BULK_YIELDS: Family = Family {
     name: "zn_job_bulk_yields_total",
     help: "Runs of a bulk job that gave the job back at a page boundary, its slice spent \
-           (ZN_BULK_RUN_S) or its pause long enough to free the slot (ZN_BULK_PAUSE_MS), by kind.",
+           (ZN_BULK_RUN_S, or too little of it left for its longest page), its pause long enough \
+           to free the slot (ZN_BULK_PAUSE_MS), the worker stopping or the tenant no longer \
+           admitted, by kind.",
 };
 
 /// The label sets of one list of kinds, made once per process and kept (label values are

@@ -382,6 +382,10 @@ pub struct Config {
     /// ZN-H731`, refused unless it and `ZN_DB_RANGE_STATEMENT_TIMEOUT_MS` stay below
     /// `ZN_REQUEST_TIMEOUT_MS` (`zn_sql::DbConfig::aggregates`).
     pub aggregates: zn_sql::db::AggregateShare,
+    /// The pace of bulk jobs (docs/decisions.md 2.3 "Bulk jobs", #898): `ZN_BULK_RUN_S` (30, 1 to
+    /// 290, else `ZN-H516`), how long one run goes before it gives its slot back; `ZN_BULK_PAUSE_MS`
+    /// (50, 0 to 60,000, else `ZN-H517`), the pause between its pages.
+    pub bulk_pace: zn_jobs::Pace,
     /// `ZN_JOBS_RELIED_GIVE_UP_H` (24, 1 to 720 hours, else `ZN-H519`): how long after its enqueue a
     /// job page refused by a delete job's reliance (`ZN-H446`, a schedule page) keeps waiting for
     /// the job before it is buried (docs/decisions.md 2.2, part 3b; #833).
@@ -533,6 +537,7 @@ impl fmt::Debug for Config {
             .field("jobs_relist_max", &self.jobs_relist_max)
             .field("jobs_unpark", &self.jobs_unpark)
             .field("aggregates", &self.aggregates)
+            .field("bulk_pace", &self.bulk_pace)
             .field("jobs_relied_give_up", &self.jobs_relied_give_up)
             .finish()
     }
@@ -590,7 +595,6 @@ impl Config {
         let (readers, writers, scanners) = db_lanes(&get)?;
         // No scanner: the writers lease ranges alone.
         let leased = writers.min(if scanners == 0 { writers } else { scanners });
-        let share = u64::try_from(Waits::share(leased)).unwrap_or(1);
         let millis = |var: &'static str, default: u64| {
             number(&get, var, default, 1, MAX_TIMEOUT_MS).map(Duration::from_millis)
         };
@@ -600,10 +604,7 @@ impl Config {
         let config = Self {
             scanners,
             db_wait: millis("ZN_DB_WAIT_MS", 1000)?,
-            per_tenant: usize_of(
-                number(&get, "ZN_DB_PER_TENANT", share, 1, 256)?,
-                "ZN_DB_PER_TENANT",
-            )?,
+            per_tenant: db_per_tenant(&get, leased)?,
             point_statement: millis("ZN_DB_POINT_STATEMENT_TIMEOUT_MS", 2000)?,
             range_statement: millis("ZN_DB_RANGE_STATEMENT_TIMEOUT_MS", 8000)?,
             write_statement: millis("ZN_DB_STATEMENT_TIMEOUT_MS", 5000)?,
@@ -680,6 +681,7 @@ impl Config {
             jobs_relist_max: jobs_relist_max(&get)?,
             jobs_unpark: jobs_unpark(&get)?,
             aggregates: aggregate_share(&get, if scanners == 0 { readers } else { scanners })?,
+            bulk_pace: bulk_pace(&get)?,
             jobs_relied_give_up: jobs_relied_give_up(&get)?,
         };
         config.relax_fits()?;
@@ -2711,6 +2713,34 @@ fn aggregate_fits(config: &Config) -> Result<(), ConfigError> {
     ))
 }
 
+// ── the pace of bulk jobs | docs/decisions.md 2.3 "Bulk jobs" (#898) ──
+
+/// `ZN_BULK_RUN_S` ([`zn_jobs::MIN_BULK_RUN`] to [`zn_jobs::MAX_BULK_RUN`] seconds,
+/// [`zn_jobs::BULK_RUN`] by default, else `ZN-H516`) and `ZN_BULK_PAUSE_MS` (0 to
+/// [`zn_jobs::MAX_BULK_PAUSE`], [`zn_jobs::BULK_PAUSE`] by default, else `ZN-H517`).
+fn bulk_pace(get: &impl Fn(&str) -> Option<String>) -> Result<zn_jobs::Pace, ConfigError> {
+    let run = number(
+        get,
+        "ZN_BULK_RUN_S",
+        zn_jobs::BULK_RUN.as_secs(),
+        zn_jobs::MIN_BULK_RUN.as_secs(),
+        zn_jobs::MAX_BULK_RUN.as_secs(),
+    )
+    .map_err(|e| err(e.var, format!("ZN-H516: {}", e.reason)))?;
+    let pause = number(
+        get,
+        "ZN_BULK_PAUSE_MS",
+        u64::try_from(zn_jobs::BULK_PAUSE.as_millis()).unwrap_or(u64::MAX),
+        0,
+        u64::try_from(zn_jobs::MAX_BULK_PAUSE.as_millis()).unwrap_or(u64::MAX),
+    )
+    .map_err(|e| err(e.var, format!("ZN-H517: {}", e.reason)))?;
+    Ok(zn_jobs::Pace::new(
+        Duration::from_secs(run),
+        Duration::from_millis(pause),
+    ))
+}
+
 // ── a job page a delete job's reliance refused | #833 step 4 ──
 
 /// `ZN_JOBS_RELIED_GIVE_UP_H`: 1 to 720 hours ([`crate::jobs::MAX_RELIED_GIVE_UP`]),
@@ -2726,6 +2756,21 @@ fn jobs_relied_give_up(get: &impl Fn(&str) -> Option<String>) -> Result<Duration
     )
     .map(|h| Duration::from_secs(h * 3600))
     .map_err(|e| err(e.var, format!("ZN-H519: {}", e.reason)))
+}
+
+// ── the request lanes' share per tenant, out of `from_vars` (#898: its length) ──
+
+/// `ZN_DB_PER_TENANT`: 1 to 256, by default the fair share ([`Waits::share`]) of the `leased`
+/// lanes (the writers, or the scanners when fewer).
+fn db_per_tenant(
+    get: &impl Fn(&str) -> Option<String>,
+    leased: usize,
+) -> Result<usize, ConfigError> {
+    let share = u64::try_from(Waits::share(leased)).unwrap_or(1);
+    usize_of(
+        number(get, "ZN_DB_PER_TENANT", share, 1, 256)?,
+        "ZN_DB_PER_TENANT",
+    )
 }
 
 #[cfg(test)]
@@ -5845,6 +5890,38 @@ mod tests {
         );
         assert_eq!(sum("0", "9999", "10000"), Ok((2, 1, 0)));
         assert!(sum("1", "9999", "10000").is_err());
+    }
+
+    // ── the pace of bulk jobs | docs/decisions.md 2.3 "Bulk jobs" (#898) ──
+
+    #[test]
+    fn the_bulk_pace_is_checked_at_its_limits_with_its_codes() {
+        let pace = |vars: &[(&str, &str)]| with(vars).map(|c| c.bulk_pace);
+        assert_eq!(pace(&[]), Ok(zn_jobs::Pace::default()));
+        let run = |v: &str| pace(&[("ZN_BULK_RUN_S", v)]).map(|p| p.run());
+        assert_eq!(run("1"), Ok(zn_jobs::MIN_BULK_RUN));
+        assert_eq!(run("290"), Ok(zn_jobs::MAX_BULK_RUN));
+        for value in ["0", "291", "-1", "1.5"] {
+            let refused = run(value).map_err(|e| e.to_string());
+            assert!(
+                refused.as_ref().is_err_and(|e| e.starts_with(
+                    "ZN-H430: ZN_BULK_RUN_S: ZN-H516: expected a whole number from 1 to 290"
+                )),
+                "{value}: {refused:?}"
+            );
+        }
+        let pause = |v: &str| pace(&[("ZN_BULK_PAUSE_MS", v)]).map(|p| p.pause());
+        assert_eq!(pause("0"), Ok(Duration::ZERO));
+        assert_eq!(pause("60000"), Ok(zn_jobs::MAX_BULK_PAUSE));
+        for value in ["60001", "-1", "1.5"] {
+            let refused = pause(value).map_err(|e| e.to_string());
+            assert!(
+                refused.as_ref().is_err_and(|e| e.starts_with(
+                    "ZN-H430: ZN_BULK_PAUSE_MS: ZN-H517: expected a whole number from 0 to 60000"
+                )),
+                "{value}: {refused:?}"
+            );
+        }
     }
 
     // ── a job page a delete job's reliance refused | #833 step 4 ──
