@@ -19821,7 +19821,11 @@ time zone.
 - **The scope** lists fields whose values pick the series: `ref` (a company), `enum`, `string` or `int`, stored, of
   the model, visible to the declaring module. Every company-owned model that numbers per company
   names its company field here; nothing about companies is special in the framework (rule 5). A null scope value is
-  its own series.
+  its own series. A scope field has no compute, for either kind, and a `ref` among them restricts (the default) or
+  cascades, never sets null (`ZN-E433`, #558): a recompute, or the delete of the record it points at, would write the
+  column outside the update guard (`ZN-H812`, part 4) and move a numbered record into another series. A cascade
+  deletes the numbered records with it, which moves none. A series key derived from other fields comes from a default
+  function, which runs once, at create, before the number.
 - **The date** is a stored `date` field of the model without a compute, read at the draw. When no `date` is declared,
   the period comes from the tenant's today. When the declared date is null at the assignment, the write that
   assigns fills it: the create's insert writes `COALESCE(<date>, <today>)`, and the update that sets the `when` value
@@ -19975,9 +19979,8 @@ time zone.
   in one order, two writes can never reach two counters in opposite order, whether they draw from two sequences,
   from two series of one sequence (an action numbering orders of two companies) or through two numbered models: no
   counter-versus-counter cycle, and no separate lock-first statement is needed; with the accounting of implicit locks
-  above, no `40P01` through a counter but the accepted duplicate-key case. The scope and date values it reads are the
-  stored ones after every recompute, so a scope or date valued in SQL by a formula compute takes the same
-  value the compute wrote: there is one expression, the compute's own.
+  above, no `40P01` through a counter but the accepted duplicate-key case. The scope fields and the date are stored
+  columns no compute writes (`ZN-E433`, `ZN-E434`), so the values a draw reads are those the write set.
 - **Riding in the write: 0 statements more.** The draw's CTEs ride inside the statement that writes the numbered
   records, and no statement is added, when all of these hold: the transaction has exactly one statement that writes
   numbered records (the insert of a create or an import page, or the update that sets a `when` value); that
@@ -19985,17 +19988,17 @@ time zone.
   in the sandbox after the insert rules riding out); nothing after it in that wave locks a row the transaction did
   not insert itself, except the parents of its references, which the leading CTE (0) takes first (above, "Implicit
   locks count too"); and the values its records are numbered by are final when it runs (the scope and date bound in
-  the insert, the date filled there, or stored on the rows a `when` update reads; no formula compute values them and
-  no later statement changes them). In a riding page the counts are grouped per series key in CTE (2) before the
-  counter insert reads them, so each counter row appears once in the `INSERT ... SELECT` and a page of 1,000 records
-  of one series moves its row once (`next = next + 1000`), never meeting Postgres's refusal of an `ON CONFLICT DO
-  UPDATE` that would affect one row a second time. This is nearly every interactive create of a model numbered at
-  `create` without logic constraints. The order create of section 8 "Write budgets" numbers nothing (the sales order
-  is numbered at confirm, part 2), so it stays as it is; a confirm rides when its run's update meets the conditions.
-  Every other case (a record inserted in an earlier wave, by a commit trigger's ops included; two numbered models; a
-  later recompute of a parent that already existed; a scope or date valued in SQL; a sandbox call or an unknown
-  reference after the statement) sends the draw as its own statement, as above (1 statement more, 0 round trips);
-  the records it numbers hold a null number until then, seen by no other transaction.
+  the insert, the date filled there, or stored on the rows a `when` update reads; no later statement changes them).
+  In a riding page the counts are grouped per series key in CTE (2) before the counter insert reads them, so each
+  counter row appears once in the `INSERT ... SELECT` and a page of 1,000 records of one series moves its row once
+  (`next = next + 1000`), never meeting Postgres's refusal of an `ON CONFLICT DO UPDATE` that would affect one row a
+  second time. This is nearly every interactive create of a model numbered at `create` without logic constraints. The
+  order create of section 8 "Write budgets" numbers nothing (the sales order is numbered at confirm, part 2), so it
+  stays as it is; a confirm rides when its run's update meets the conditions. Every other case (a record inserted in
+  an earlier wave, by a commit trigger's ops included; two numbered models; a later recompute of a parent that already
+  existed; a sandbox call or an unknown reference after the statement) sends the draw as its own statement, as above
+  (1 statement more, 0 round trips); the records it numbers hold a null number until then, seen by no other
+  transaction.
 - **What the draw writes, as others see it.** The date fill is a value of the caller's own insert or update (part
   2), so it is part of that write like any field: in its version bump, its `updated_at`, its change row and the
   realtime event read from it. The number, when the draw rides, is a column of that same insert or update, so the
@@ -20047,12 +20050,12 @@ time zone.
   connection wait). The cache holds at most `ZN_SEQUENCE_BLOCKS_CACHED` keys (4,096; 64 to 1,000,000), one tenant at
   most half of them (a fair share, rule 18), evicting the least recently used; an evicted block's numbers are
   dropped (gaps, which `fast` allows), and a restart drops every block, as it drops id blocks. `zn check` refuses a
-  `fast` sequence whose scope field gets its value in SQL (a formula compute, `ZN-E433`), since a warm block is
-  picked before the statement runs. A block number can collide only with a value kept by an import or an explicit
-  create after the block was reserved (part 4): on that `409 ZN-H416` from the numbered field's unique index, the
-  write path drops the key's block, refills it (the refill reads the raised counter) and retries the write once from
-  its start, as a transient conflict (a write whose logic already ran in the sandbox runs it again, since its
-  transaction is gone); a second conflict answers `409 ZN-H416` like any explicit collision.
+  scope field with a compute for every sequence (`ZN-E433`, part 2), so the key of a warm block, picked before the
+  statement runs, is the one the write stores. A block number can collide only with a value kept by an import or an
+  explicit create after the block was reserved (part 4): on that `409 ZN-H416` from the numbered field's unique
+  index, the write path drops the key's block, refills it (the refill reads the raised counter) and retries the write
+  once from its start, as a transient conflict (a write whose logic already ran in the sandbox runs it again, since
+  its transaction is gone); a second conflict answers `409 ZN-H416` like any explicit collision.
 - **One renderer.** The format compiles once, at registry load, into an SQL expression over the counter, the date
   and literal parameters (`zn_sql::sequence`); both kinds render through it, a fast number entering as a parameter,
   so the text is built in one place. `@znova/sdk/testing` gets a twin, `sequenceOf(model, field).render({ n, date
@@ -20189,7 +20192,7 @@ time zone.
   statements); every other
   numbering transaction, 1 statement more and 0 round trips, however many records, models, sequences and series it
   numbers and however many trigger levels it runs (a record inserted in an earlier wave or by a commit trigger, two
-  numbered models, a later recompute of an existing parent, a scope or date valued in SQL); a `when` assignment, by
+  numbered models, a later recompute of an existing parent); a `when` assignment, by
   one update or by a run of 100 records, 0 statements more when it rides, else that 1; an update setting a scope or
   date field of a numbered model, the guard probe (0 or 1 statement, 0 round trips); a fast create from a warm block
   0, from a cold key known before `BEGIN` 1 statement and 1 round trip more whatever the number of keys, from a cold
@@ -20227,24 +20230,24 @@ time zone.
   moves its counter once by 1,000; a commit
   trigger that creates a numbered record gets its number in the wave that carries `COMMIT`, and while the test holds
   that trigger's sandbox call open a second writer of the same series commits (no counter is held across the call);
-  two concurrent confirms of one quotation give it one number and move the counter by one, no gap; a create whose
-  company is set by a formula compute lands in the series of the computed value; a transaction holding a counter past
-  the lane's lock wait makes the next draw answer `ZN-H454` within the bound, never hang; creates dated 31 December
-  and 1 January land in two series; with the tenant's zone (7.20) set, two principals in `Pacific/Kiritimati` (UTC+14)
-  and `Etc/GMT+12` (UTC-12) creating at the same instant land in the period of the tenant's zone, and a record
-  confirmed with a null date gets the tenant's today written into it by the confirming update, in its version and
-  change row; two tenants with the same scope values draw
-  independent series from `start`; an import page that keeps `ORD-2612-0040` and draws two in that series gives 41 and
-  42 and leaves the counter at 43, and a kept number whose date parts name another period than its row's date is a
-  dry-run row error (`ZN-H812`); after a restore, a series first drawn after T (a company or month with no counter row
-  at T) is refused like the others until its sequence is confirmed, a confirm with `next` for it starts it there, and
-  a fast series first made after the restore starts at `start + ZN_RESTORE_SEQUENCE_GAP`; N parallel fast creates
-  across two processes give N distinct numbers, ascending per process; a counter raised while a process holds an older
-  block still gives distinct numbers, and a block number that hits a value an import kept is retried once with a fresh
-  block and succeeds; a fast refill with one writer connection in the pool completes (it runs on the write's own
-  connection before `BEGIN`); a fast key first known inside a transaction is drawn there and its spare numbers serve
-  the next create with no refill; scope keys built for one series by a draw, a refill, a kept-value raise and an
-  administrator's raise are equal (one row, the vectors' keys).
+  two concurrent confirms of one quotation give it one number and move the counter by one, no gap; a scope field
+  with a compute (formula or logic) or a scope ref that sets null is refused at `zn check` (`ZN-E433`); a transaction
+  holding a counter past the lane's lock wait makes the next draw answer `ZN-H454` within the bound, never hang;
+  creates dated 31 December and 1 January land in two series; with the tenant's zone (7.20) set, two principals in
+  `Pacific/Kiritimati` (UTC+14) and `Etc/GMT+12` (UTC-12) creating at the same instant land in the period of the
+  tenant's zone, and a record confirmed with a null date gets the tenant's today written into it by the confirming
+  update, in its version and change row; two tenants with the same scope values draw independent series from `start`;
+  an import page that keeps `ORD-2612-0040` and draws two in that series gives 41 and 42 and leaves the counter at 43,
+  and a kept number whose date parts name another period than its row's date is a dry-run row error (`ZN-H812`); after
+  a restore, a series first drawn after T (a company or month with no counter row at T) is refused like the others
+  until its sequence is confirmed, a confirm with `next` for it starts it there, and a fast series first made after
+  the restore starts at `start + ZN_RESTORE_SEQUENCE_GAP`; N parallel fast creates across two processes give N
+  distinct numbers, ascending per process; a counter raised while a process holds an older block still gives distinct
+  numbers, and a block number that hits a value an import kept is retried once with a fresh block and succeeds; a fast
+  refill with one writer connection in the pool completes (it runs on the write's own connection before `BEGIN`); a
+  fast key first known inside a transaction is drawn there and its spare numbers serve the next create with no refill;
+  scope keys built for one series by a draw, a refill, a kept-value raise and an administrator's raise are equal (one
+  row, the vectors' keys).
 - **Security tests** (rule 19), each route and path: a sequence of another tenant, of an unreadable model or
   unknown answers exactly like a missing one (`404 ZN-H813`, same body, same statements); a caller without
   `sequence.manage` is refused on the routes and on explicit values (`ZN-H814`, `ZN-H810`), and no AI path may
@@ -20595,6 +20598,27 @@ counts, the measured contention, the names of the functions and settings it adde
   fast create counted as fast, a schedule page's draw, a schedule page refused at the counter's maximum counted as
   `exhausted` by `draw_now` with no number), `tests/observe.rs` (every series present, no other label), and
   `keep_at`'s cases in `records/key.rs`.
+- #558 (scope fields no write moves; builder under autopilot, 2026-12-28). Traced on main, the writes that can
+  change a numbered record's series inputs: the record API update and the update runs of logic ops (guarded,
+  `ZN-H812`); logic setting a numbered field (a contract fault); the series date (`ZN-E434` already refuses a
+  computed one, no reference writes it, and shipped updates keep the tenant's value). Two were not guarded: a scope
+  field that is a stored compute, formula or logic, written by `zn_logic`'s effects on every settle (a recompute of
+  another model's write included: an order's company computed from its customer's moves every numbered order when
+  the customer is edited) and by the install's release recompute; and a scope `ref` with `on_delete: set_null`,
+  nulled by the foreign key when the record it points at is deleted (the record delete and #833's delete jobs), a
+  null scope being its own series. `ZN-E433` now refuses both at `zn check` (it refused only a formula on a `fast`
+  scope): a scope field has no compute, for either kind, and a scope `ref` restricts or cascades. Every write that
+  can change a scope value is then the guarded update, at 0 statements and 0 round trips on every path, the install
+  included (no zn-install change, no `SYNC_VERSION`); no shipped module or example was refused (the sales order's
+  `company` is a plain restricting ref, the upgrade fixture's `kind` a plain enum). The alternative, a guard in the
+  effects' write, an install path keeping or holding a moved record and a probe before a delete, was not taken: its
+  refusal would land on a write to another model, answered for records the editor may not read (rule 9), the
+  install would need its own path and leave a compute stale on numbered rows, and a delete would need a probe of
+  every numbered model pointing at the record. Not built yet, and to go through the update guard when built: the
+  import's update mode (3.1) and revert (7.13). Tests: zn-engine `tests/sequence.rs` (a logic or formula compute as
+  scope for a gapless sequence, a formula for a fast one, a set-null ref, each `ZN-E433` with the field left out of
+  the fix's list; restrict, cascade and the default accepted; a computed or set-null field outside the scope no
+  finding).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 

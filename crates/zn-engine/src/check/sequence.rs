@@ -9,8 +9,8 @@ use super::local::Local;
 use super::names::list;
 use super::{Finding, code};
 use crate::manifest::{
-    Assign, COUNTER_MAX, Constraint, Field as ManifestField, FieldKind, Format, SCOPE_MAX,
-    Sequence, SequenceKind, WHEN_MAX,
+    Assign, COUNTER_MAX, Constraint, Field as ManifestField, FieldKind, Format, OnDelete,
+    SCOPE_MAX, Sequence, SequenceKind, WHEN_MAX,
 };
 use crate::registry::{Field, Model, Registry, Storage};
 
@@ -236,8 +236,10 @@ fn reset_name(seq: &Sequence) -> &'static str {
 
 // ── Against the registry ──
 
-/// The scope (`ZN-E433`), date (`ZN-E434`) and `when` (`ZN-E435`) fields of every numbered field, and
-/// every stored compute whose dependency closure reaches a numbered field (`ZN-E439`).
+/// The scope (`ZN-E433`: among others, stored without a compute and never set to null by a delete, so
+/// only the guarded update moves a series), date (`ZN-E434`) and `when` (`ZN-E435`) fields of every
+/// numbered field, and every stored compute whose dependency closure reaches a numbered field
+/// (`ZN-E439`).
 pub(super) fn check(reg: &Registry, findings: &mut Vec<Finding>) {
     for model in reg.models() {
         for f in model.fields() {
@@ -313,21 +315,27 @@ impl<'a> Series<'a, '_> {
                 Ok(f) if f.pii || f.sensitive => Some(format!(
                     "{name:?} is personal, and a series key is kept outside the record"
                 )),
-                Ok(f)
-                    if seq.kind == SequenceKind::Fast
-                        && f.compute.as_ref().is_some_and(|c| c.formula.is_some()) =>
-                {
-                    Some(format!(
-                        "{name:?} gets its value in SQL, which a fast draw cannot read while the \
-                         write is rendered"
-                    ))
-                }
+                // #558: a recompute or a deleted reference would move a numbered record into another
+                // series without the update guard (ZN-H812) seeing it.
+                Ok(f) if f.compute.is_some() => Some(format!(
+                    "{name:?} is computed, so a recompute could move a numbered record into another \
+                     series; give it a default function instead"
+                )),
+                Ok(f) if sets_null(f) => Some(format!(
+                    "{name:?} is set to null when the record it points at is deleted, which would \
+                     move a numbered record into another series; use restrict or cascade"
+                )),
                 Ok(_) => None,
             };
             if let Some(why) = why {
                 let fix = format!(
                     "pick the series by stored ref, enum, string or int fields, one of: {}",
-                    self.names(|f| scope_kind(f) && !f.pii && !f.sensitive && f.sequence.is_none())
+                    self.names(|f| scope_kind(f)
+                        && !f.pii
+                        && !f.sensitive
+                        && f.sequence.is_none()
+                        && f.compute.is_none()
+                        && !sets_null(f))
                 );
                 self.push(
                     code::SEQUENCE_SCOPE,
@@ -518,4 +526,17 @@ fn number_of(
         .depends
         .iter()
         .find_map(|path| reaches(reg, model, path, seen))
+}
+
+// ── Scope fields no write moves | #558 ──
+
+/// A reference the database sets to null when the record it points at is deleted.
+fn sets_null(f: &Field) -> bool {
+    matches!(
+        f.kind,
+        FieldKind::Ref {
+            on_delete: OnDelete::SetNull,
+            ..
+        }
+    )
 }
