@@ -1269,6 +1269,7 @@ fn an_instant_outside_the_utc_years_1_to_9999_is_refused_before_anything_is_sent
             "0001-01-01T15:58:59.999999+15:59",
             "9999-12-31T23:59:59-15:59",
             "9999-12-31T08:01:00-15:59",
+            "9999-12-31T23:59:59.9999999Z",
         ] {
             let body = json!({"values": {"title": "past", "seen_at": past}});
             let (answer, sent) = measure(s.post(ACME, USER, "demo:item", "records", &body)).await;

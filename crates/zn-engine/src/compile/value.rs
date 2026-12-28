@@ -555,11 +555,15 @@ fn nul_at(value: &FilterValue, at: &str) -> Option<String> {
     }
 }
 
-/// Whether an instant valid in form falls within the UTC years 1 to 9999: only the first day, with
-/// an offset ahead of UTC, and the last day, with one behind it, can leave them. `rest` is the time
-/// after the `T`, `zone` the offset (`Z` or `+HH:MM` / `-HH:MM`), both checked already; a fraction
-/// never moves the answer (at the first day's edge the whole seconds decide, at the last one the
-/// sum of whole seconds stays below a day).
+/// Whether an instant valid in form falls within the UTC years 1 to 9999 as Postgres stores it:
+/// only the first day, with an offset ahead of UTC, and the last day can leave them. `rest` is the
+/// time after the `T` (its fraction too), `zone` the offset (`Z` or `+HH:MM` / `-HH:MM`), both
+/// checked already. On the first day the whole seconds decide: a fraction only moves the instant
+/// later. On the last day Postgres rounds a fraction of 7 to 9 digits to microseconds, so one at
+/// `.999999` and more digits in the day's last UTC second becomes the next year's first instant:
+/// it is refused, as is any instant whose UTC time of day passes the day, whatever the offset's
+/// sign (`Z` reads as `+00:00`). Refusing every such fraction is the bound, a digit past `.999999`
+/// that would round down included.
 fn within_utc_years(day: &str, rest: &str, zone: &str) -> bool {
     let part = |s: &str, at: std::ops::Range<usize>| {
         s.get(at).and_then(|p| p.parse::<u32>().ok()).unwrap_or(0)
@@ -568,9 +572,26 @@ fn within_utc_years(day: &str, rest: &str, zone: &str) -> bool {
     let offset = part(zone, 1..3) * 3_600 + part(zone, 4..6) * 60;
     match (day, zone.as_bytes().first()) {
         ("0001-01-01", Some(b'+')) => secs >= offset,
-        ("9999-12-31", Some(b'-')) => secs + offset < 86_400,
+        ("9999-12-31", sign) => {
+            let utc = if sign == Some(&b'-') {
+                secs + offset
+            } else {
+                secs.saturating_sub(offset)
+            };
+            utc < 86_399 || (utc == 86_399 && !rounds_up(rest))
+        }
         _ => true,
     }
+}
+
+/// Whether the fraction of `rest` (the time after the `T`) has more than six digits and starts
+/// with `999999`, so Postgres's rounding to microseconds may carry it into the next second.
+fn rounds_up(rest: &str) -> bool {
+    let Some(frac) = rest.get(8..).and_then(|f| f.strip_prefix('.')) else {
+        return false;
+    };
+    let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 6 && frac.starts_with("999999")
 }
 
 #[cfg(test)]
@@ -639,7 +660,11 @@ mod tests {
             "0001-01-01T00:00:00+00:00",
             "9999-12-31T23:59:59.999999Z",
             "9999-12-31T08:00:59-15:59",
-            "9999-12-31T08:00:59.999999999-15:59",
+            "9999-12-31T08:00:59.999999-15:59",
+            "9999-12-31T23:59:59.999999+00:00",
+            "9999-12-31T23:59:59.9999989Z",
+            "9999-12-31T23:59:58.9999999Z",
+            "9999-12-31T07:59:59.999999999+15:59",
             "9999-12-31T23:59:59+15:59",
             "9999-12-31T23:59:59-00:00",
         ] {
@@ -668,6 +693,12 @@ mod tests {
             "9999-12-31T08:01:00-15:59",
             "9999-12-31T23:59:00-00:01",
             "0000-12-31T23:59:59Z",
+            // On the last day, a fraction of 7 to 9 digits Postgres rounds into the next year.
+            "9999-12-31T08:00:59.999999999-15:59",
+            "9999-12-31T23:59:59.9999999Z",
+            "9999-12-31T23:59:59.9999999+00:00",
+            "9999-12-31T23:59:59.999999999-00:00",
+            "9999-12-31T23:59:59.9999990Z",
         ] {
             assert!(!is_timestamp(bad), "{bad}");
         }
