@@ -23039,6 +23039,11 @@ in memory (risk R1 below).
   key): one tenant-led scan that takes the next `ZN_SEARCH_PRESCAN_CANDIDATES` by Hamming distance after that key, then
   the exact rerank, the cursor holding both keys. Answers past the first round say `exact: false`, and `more: false` is
   never sent while chunks of the set remain unscanned.
+  The `(distance, id)` cursor orders the pages of one round only, and each new round starts its own order. A record
+  belongs to the round of its first candidate chunk in (Hamming distance, chunk key) order, so a later round leaves out
+  every record that has a chunk before that round's start key: a tenant-led `NOT EXISTS` on the same record, needing
+  nothing in the cursor beyond the two keys. SE6 tests both cases beside R5: a nearer record found in a later round is
+  still answered, and a record answered in the first round never comes back through another of its chunks.
 - **`exact: true`** on any search runs the exact path whatever the set's size, as an exact count is always reachable
   beside a capped one; it is paged the same way and runs on the scanners' lane with its fair share, inline while its
   sets together hold at most `ZN_FIND_INLINE_ROWS` 768-dimension equivalents and as a job of the caller past that (part
