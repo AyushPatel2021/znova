@@ -82,6 +82,8 @@ pub struct Action {
 /// is no `secret` key), and no key acts on a field's stored value: no `sensitive`, `lookup`, `erase`,
 /// `ai`, `subject` or `sequence`. A sealed value never travels as an argument, since arguments are copied
 /// in clear into an AI proposal's request and the chat steps (decisions 2.2 "Action arguments", 7.19).
+/// Nor is an argument `untrusted` (decisions 7.19 part 6): it comes from the caller and is never stored,
+/// so no AI tool reads it back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Param {
@@ -242,6 +244,7 @@ mod tests {
             "ai",
             "subject",
             "sequence",
+            "untrusted",
         ] {
             let mut bad = src.clone();
             bad["params"][0][key] = json!(true);

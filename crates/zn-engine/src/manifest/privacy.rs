@@ -1,7 +1,8 @@
 //! The privacy declarations of the manifest (docs/decisions.md 7.11 part 1): what an erasure does to a
 //! record that refers to a person (`Field::subject`), a model's retention policy (`Model::retention`)
 //! and the field kinds each flag allows. The flags themselves (`sensitive`, `lookup`, `erase`, `ai`,
-//! `person`) live on `Field` and `Model`; `zn check` enforces the rules (`ZN-E260`-`ZN-E269`).
+//! `person`) live on `Field` and `Model`; `zn check` enforces the rules (`ZN-E260`-`ZN-E269`). The AI
+//! contract's `untrusted` flag reads the kinds that hold text here too (`ZN-E251`, decisions 7.19 part 6).
 
 use serde::{Deserialize, Serialize};
 
@@ -103,6 +104,24 @@ impl FieldKind {
             Self::Ref { .. } | Self::RefMany { .. } | Self::Children { .. } | Self::File { .. }
         )
     }
+
+    /// Whether a value of this kind holds text that can carry instructions, so the field may be flagged
+    /// `untrusted` (decisions 7.19 part 6): the string-like kinds, json, and a file, whose name and media
+    /// type come from outside and reach a model as metadata.
+    #[must_use]
+    pub fn holds_text(&self) -> bool {
+        matches!(
+            self,
+            Self::String { .. }
+                | Self::Text
+                | Self::RichText
+                | Self::Email
+                | Self::Phone
+                | Self::Url
+                | Self::Json
+                | Self::File { .. }
+        )
+    }
 }
 
 #[cfg(test)]
@@ -183,5 +202,38 @@ mod tests {
         assert!(
             !kind(json!({"kind": "string", "max": PLACEHOLDER_MAX_CHARS - 1})).has_placeholder()
         );
+    }
+
+    #[test]
+    fn kinds_that_hold_text_may_be_untrusted() {
+        let kind =
+            |v: serde_json::Value| -> FieldKind { serde_json::from_value(v).expect("valid kind") };
+        for v in [
+            json!({"kind": "string"}),
+            json!({"kind": "string", "max": 8}),
+            json!({"kind": "text"}),
+            json!({"kind": "rich_text"}),
+            json!({"kind": "email"}),
+            json!({"kind": "phone"}),
+            json!({"kind": "url"}),
+            json!({"kind": "json"}),
+            json!({"kind": "file"}),
+        ] {
+            assert!(kind(v.clone()).holds_text(), "{v}");
+        }
+        for v in [
+            json!({"kind": "bool"}),
+            json!({"kind": "int"}),
+            json!({"kind": "decimal", "precision": 9, "scale": 2}),
+            json!({"kind": "money", "currency": "currency"}),
+            json!({"kind": "date"}),
+            json!({"kind": "datetime"}),
+            json!({"kind": "enum", "values": [{"key": "a", "label": "A"}]}),
+            json!({"kind": "ref", "target": "a:b"}),
+            json!({"kind": "ref_many", "target": "a:b"}),
+            json!({"kind": "children", "target": "a:b", "inverse": "c"}),
+        ] {
+            assert!(!kind(v.clone()).holds_text(), "{v}");
+        }
     }
 }

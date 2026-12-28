@@ -248,6 +248,7 @@ function fieldJson(name: string, def: FieldDef): FieldJson {
     ...(def.lookup === true ? { lookup: true as const } : {}),
     ...(def.erase !== undefined ? { erase: def.erase } : {}),
     ...(def.ai === true ? { ai: true as const } : {}),
+    ...(def.untrusted === true ? { untrusted: true as const } : {}),
     ...(def.subject !== undefined ? { subject: def.subject } : {}),
     ...(def.default !== undefined ? { default: def.default } : {}),
     ...(def.compute !== undefined ? { compute: def.compute } : {}),
