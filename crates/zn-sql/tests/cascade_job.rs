@@ -1350,3 +1350,52 @@ async fn the_walk_migration_holds_its_index_and_bounds_the_cursor() -> Result {
     );
     Ok(())
 }
+
+// ── 8. the values cleared while fencing (brief-s6 amendment) ──
+
+#[tokio::test]
+async fn values_cleared_in_pages_while_fencing_then_await() -> Result {
+    let (_t, owner, db) = migrated(3).await?;
+    let job = job_in(&owner, 1, "fencing", 1, Some("ready")).await?;
+    let other = job_in(&owner, 1, "fencing", 2, Some("ready")).await?;
+    owner
+        .batch_execute(&format!(
+            "INSERT INTO zn_cascade_value (tenant_id, job, model, id) \
+             SELECT 1, {job}, 'zt_task', g FROM generate_series(1, 4) g; \
+             INSERT INTO zn_cascade_value (tenant_id, job, model, id) VALUES (1, {other}, 'zt_task', 1);"
+        ))
+        .await?;
+    let mut pages = Vec::new();
+    for _ in 0..2 {
+        let tx = db.begin(TenantId(1)).await?;
+        let (gone, sent) = measure(tx.cascade_clean_values(job, Some(&Cursor::Await))).await;
+        Budget {
+            statements: 1,
+            round_trips: 1,
+        }
+        .check("a value clean-up page", sent)?;
+        pages.push(gone?);
+        let row = tx.cascade_job(job).await?.ok_or("the job")?;
+        assert_eq!(row.state, JobState::Fencing, "the clean-up moves no state");
+        tx.commit().await?;
+    }
+    // A full page leaves the cursor; the last, short one sets it, ready for the phase move.
+    assert_eq!(pages, vec![3, 1]);
+    let tx = db.begin(TenantId(1)).await?;
+    let row = tx.cascade_job(job).await?.ok_or("the job")?;
+    assert_eq!(
+        (row.state, row.cursor),
+        (JobState::Fencing, Some(Cursor::Await))
+    );
+    tx.commit().await?;
+    assert_eq!(
+        int(
+            &owner,
+            &format!("SELECT count(*) FROM zn_cascade_value WHERE job = {other}")
+        )
+        .await?,
+        1,
+        "the other job's values stay"
+    );
+    Ok(())
+}
