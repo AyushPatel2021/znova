@@ -120,3 +120,84 @@ fn a_link_row_goes_with_either_end() {
         ]
     );
 }
+
+// ── the widest model (rule 18) | #833 step 4 ──
+
+/// The examples' registry with `sales:wide`, a model of `refs` `cascade` references to orders.
+fn wide_registry(refs: u32) -> Registry {
+    let mut sales: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../spec/examples/sales/dist/manifest.json"
+    ))
+    .unwrap_or_else(|e| panic!("{e}"));
+    let mut fields = vec![serde_json::json!({
+        "name": "name", "stable_id": 1, "label": "Name", "help": "Its name",
+        "type": {"kind": "string", "max": 40}, "pii": false
+    })];
+    for i in 1..=refs {
+        fields.push(serde_json::json!({
+            "name": format!("r{i}"), "stable_id": i + 1, "label": format!("R{i}"),
+            "help": "An order it goes with",
+            "type": {"kind": "ref", "target": "sales:order", "on_delete": "cascade"}
+        }));
+    }
+    sales["models"]
+        .as_array_mut()
+        .unwrap_or_else(|| panic!("no models"))
+        .push(serde_json::json!({
+            "id": "sales:wide", "stable_id": 99, "label": "Wide",
+            "help": "A row going with many orders", "fields": fields
+        }));
+    let texts = [
+        include_str!("../../../../spec/examples/base/dist/manifest.json"),
+        include_str!("../../../../spec/examples/contacts/dist/manifest.json"),
+    ];
+    let mut manifests: Vec<Manifest> = texts
+        .iter()
+        .map(|t| serde_json::from_str(t).unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    manifests.push(serde_json::from_value(sales).unwrap_or_else(|e| panic!("{e}")));
+    Registry::load(&manifests, &Catalog::default()).unwrap_or_else(|e| panic!("{e:?}"))
+}
+
+/// A model with 32 `cascade` references: its hiding term names each with its own id, one probe and
+/// one bound model name apiece, so the statement carrying it stays far inside `MAX_PARAMS` and the
+/// term inside `MAX_ARM_NODES` for any arms a read takes.
+#[test]
+fn the_widest_models_term_stays_within_its_bounds() {
+    use zn_sql::query::{Select, TableRef, TenantId};
+    let reg = wide_registry(32);
+    let wide = model(&reg, "sales:wide");
+    let t0 = id("t0");
+    let term = hidden(&reg, wide, &t0, None).unwrap();
+    let (row, refs) = parts(&term);
+    assert_eq!(row, Some(pair("sales_wide", "id")));
+    assert_eq!(refs.len(), 32);
+    assert!(refs.iter().all(|(_, t)| t == "sales_order"), "{refs:?}");
+    assert!(zn_sql::render::arms_fit(&term, 9), "the default arms");
+    assert!(
+        zn_sql::render::arms_fit(&term, zn_sql::render::MAX_ARM_NODES / 64),
+        "128 arms"
+    );
+    let q = Select {
+        tenant: TenantId(1),
+        from: TableRef {
+            table: wide.table.clone(),
+            alias: t0.clone(),
+        },
+        columns: vec![Col {
+            alias: t0,
+            column: id("id"),
+        }],
+        filter: term,
+        order: vec![],
+        limit: None,
+        offset: None,
+    };
+    let st = zn_sql::render::select_for_update(&q).unwrap();
+    assert_eq!(
+        st.params.len(),
+        1 + 33,
+        "the tenant, then one model name per probe"
+    );
+    assert!(st.params.len() < zn_sql::render::MAX_PARAMS);
+}
