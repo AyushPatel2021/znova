@@ -1045,6 +1045,10 @@ pub struct GroupRecords {
     pub cap: u32,
     /// The byte lengths of the names each column's value is written under ([`Names`]).
     pub names: Vec<u32>,
+    /// How the groups' records are read: one index range per group, or one partitioned scan for
+    /// the whole page when no index leads with the keys (docs/decisions.md section 5, *A view's
+    /// grouping*, #841).
+    pub path: KeyPath,
 }
 
 /// A page of groups, each with its count, its measures and its first records, in one statement
@@ -1097,4 +1101,19 @@ impl Whole for GroupedRead {
     fn whole(&self) -> bool {
         true
     }
+}
+
+/// How a [`GroupRecords`] reads each group's records (docs/decisions.md section 5, *A view's
+/// grouping*, #841). Chosen by the caller from the indexes the planner builds, never guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPath {
+    /// An index the planner builds leads, after `tenant_id`, with exactly the key columns (in any
+    /// order): each group's records are read by a lateral of their own, one index range each,
+    /// stopping at the cap.
+    Index,
+    /// No index leads with the key columns: one scan of the rows the groups count, restricted to
+    /// the page's keys, numbers each group's rows in the records' order (`row_number() OVER
+    /// (PARTITION BY <keys> ...)`) and keeps the first `cap + 1` of each. A lateral per group would
+    /// read the whole range of the filter once per group (groups x rows); this reads it once.
+    Scan,
 }

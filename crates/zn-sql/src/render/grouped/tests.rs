@@ -1,6 +1,7 @@
 //! The grouped records read's statement: its whole text for one required key, the branches for 0,
 //! 1, 2 and 3 nullable keys, no grouping, a twin order, a `ref` key, the scoped and guarded forms,
-//! values bound once, and each refusal.
+//! values bound once, and each refusal; then the same for the partitioned scan of an unindexed
+//! grouping (#841).
 
 #![allow(clippy::unwrap_used)]
 
@@ -56,6 +57,7 @@ fn grouped(keys: &[(&str, bool)]) -> GroupedRead {
             order: vec![asc("g1", "name"), asc("g1", "id")],
             cap: 5,
             names: vec![],
+            path: KeyPath::Index,
         },
     }
 }
@@ -421,4 +423,251 @@ fn branches_combine_the_nullable_keys_only() {
         vec![vec![Match::Same, Match::Same, Match::Same]]
     );
     assert!(!twin(&[]));
+}
+
+// ── One partitioned scan for an unindexed grouping (#841) ──
+
+/// [`grouped`] read along [`KeyPath::Scan`].
+fn scanned(keys: &[(&str, bool)]) -> GroupedRead {
+    let mut q = grouped(keys);
+    q.records.path = KeyPath::Scan;
+    q
+}
+
+#[test]
+fn an_unindexed_key_reads_every_group_by_one_partitioned_scan() {
+    let st = grouped_read(&scanned(&[("state", false)])).unwrap();
+    assert_eq!(
+        st.sql,
+        concat!(
+            r#"SELECT "zn$g"."c0", "zn$g"."c1", "zn$g"."a" FROM (WITH "zn$p" AS MATERIALIZED ("#,
+            r#"SELECT "t0"."state" AS "c0", count(*) AS "c1" FROM "sales_order" AS "t0" "#,
+            r#"WHERE "t0"."tenant_id" = $1::int8 GROUP BY "t0"."state" "#,
+            r#"ORDER BY "t0"."state" ASC NULLS LAST LIMIT $2::int8) "#,
+            r#"SELECT "zn$p".*, "zn$r"."a" FROM "zn$p" LEFT JOIN (SELECT "zn$x"."k0", "#,
+            r#"array_agg(ROW("zn$x"."c0", "zn$x"."c1") "#,
+            r#"ORDER BY "zn$x"."o0" ASC NULLS LAST, "zn$x"."o1" ASC NULLS LAST) AS "a" FROM ("#,
+            r#"SELECT "g1"."id" AS "c0", "g1"."name" AS "c1", "g1"."name" AS "o0", "g1"."id" AS "o1", "#,
+            r#""g1"."state" AS "k0" FROM (SELECT "g1".*, row_number() OVER (PARTITION BY "g1"."state" "#,
+            r#"ORDER BY "g1"."name" ASC NULLS LAST, "g1"."id" ASC NULLS LAST) AS "zn$n" "#,
+            r#"FROM "sales_order" AS "g1" WHERE "g1"."tenant_id" = $1::int8 "#,
+            r#"AND ("g1"."state") IN (SELECT "zn$p"."c0" FROM "zn$p")) AS "g1" "#,
+            r#"WHERE "g1"."zn$n" <= $3::int8) AS "zn$x" GROUP BY "zn$x"."k0") AS "zn$r" "#,
+            r#"ON "zn$r"."k0" = "zn$p"."c0") AS "zn$g" ORDER BY "zn$g"."c0" ASC NULLS LAST"#,
+        )
+    );
+    // The same values as the laterals: tenant, page, cap + 1.
+    assert_eq!(
+        st.params,
+        vec![
+            Some(Value::Int(7)),
+            Some(Value::Int(20)),
+            Some(Value::Int(6))
+        ]
+    );
+}
+
+#[test]
+fn a_nullable_key_of_the_scan_compares_as_an_array_in_one_scan_at_any_count() {
+    // One nullable key beside a required one: the array on both sides of the semi join and the
+    // join back, the required key plain.
+    let s = sql(&scanned(&[("state", true), ("kind", false)]));
+    assert!(
+        s.contains(concat!(
+            r#"AND (ARRAY["g1"."state"], "g1"."kind") IN "#,
+            r#"(SELECT ARRAY["zn$p"."c0"], "zn$p"."c1" FROM "zn$p")"#
+        )),
+        "{s}"
+    );
+    assert!(
+        s.contains(r#"ON ARRAY["zn$r"."k0"] = ARRAY["zn$p"."c0"] AND "zn$r"."k1" = "zn$p"."c1")"#),
+        "{s}"
+    );
+    assert!(
+        s.contains(r#"PARTITION BY "g1"."state", "g1"."kind" ORDER BY"#),
+        "{s}"
+    );
+    // Past the gated terms of the laterals: still one scan, no branch, no null-safe compare.
+    let keys = [("a", true), ("b", true), ("c", true), ("d", false)];
+    assert_eq!(keys.iter().filter(|k| k.1).count(), GATED_NULL_TERMS + 1);
+    let s = sql(&scanned(&keys));
+    assert_eq!(s.matches(r#"FROM "sales_order" AS "g1""#).count(), 1, "{s}");
+    assert!(!s.contains(" UNION ALL ") && !s.contains("DISTINCT"), "{s}");
+    assert!(
+        s.contains(r#"(ARRAY["g1"."a"], ARRAY["g1"."b"], ARRAY["g1"."c"], "g1"."d") IN"#),
+        "{s}"
+    );
+    assert!(
+        s.contains(r#"GROUP BY "zn$x"."k0", "zn$x"."k1", "zn$x"."k2", "zn$x"."k3")"#),
+        "{s}"
+    );
+}
+
+#[test]
+fn a_scan_without_a_grouping_numbers_the_one_group_without_a_partition() {
+    let s = sql(&scanned(&[]));
+    assert!(
+        s.contains(r#"row_number() OVER (ORDER BY "g1"."name" ASC NULLS LAST, "g1"."id" ASC NULLS LAST) AS "zn$n""#),
+        "{s}"
+    );
+    assert!(!s.contains("PARTITION BY") && !s.contains(" IN ("), "{s}");
+    assert!(!s.contains("GROUP BY"), "{s}");
+    assert!(
+        s.starts_with(r#"SELECT "zn$g"."c0", "zn$g"."a" FROM"#),
+        "{s}"
+    );
+    assert!(
+        s.ends_with(r#"AS "zn$r" ON true) AS "zn$g""#),
+        "no outer order: {s}"
+    );
+    // An order of no terms: the window numbers in no order (the model always ends in `id`).
+    let mut q = scanned(&[("state", false)]);
+    q.records.order.clear();
+    let s = sql(&q);
+    assert!(
+        s.contains(r#"row_number() OVER (PARTITION BY "g1"."state") AS "zn$n""#),
+        "{s}"
+    );
+}
+
+#[test]
+fn the_scoped_scan_guards_both_tables_binds_each_value_once_and_keeps_the_key_refs_gated() {
+    let mut q = scanned(&[("customer", true)]);
+    q.records.filter = Cond::Cmp {
+        col: col("g1", "amount"),
+        op: CmpOp::Gt,
+        value: Value::Int(100),
+    };
+    q.groups.filter = Cond::Cmp {
+        col: col("t0", "amount"),
+        op: CmpOp::Gt,
+        value: Value::Int(100),
+    };
+    q.key_refs = vec![RefJoin {
+        column: col("t0", "customer"),
+        from: TableRef {
+            table: id("contacts_contact"),
+            alias: id("k1"),
+        },
+        filter: Cond::True,
+        display: Some(id("name")),
+        inner: false,
+    }];
+    let st = scoped_grouped_read(&q).unwrap();
+    assert!(
+        st.sql.starts_with(concat!(
+            r#"SELECT "zn$g"."c0", "zn$g"."c1", "k1"."id" AS "j0", "k1"."d" AS "j1", "zn$g"."a" "#,
+            r#"FROM (SELECT set_config('zn.tenant_id', ($1::int8)::text, true) AS "t") AS "zn$t" "#,
+            r#"CROSS JOIN LATERAL (WITH "zn$p" AS MATERIALIZED (SELECT "t0"."customer" AS "c0", "#,
+            r#"count(*) AS "c1" FROM "sales_order" AS "t0" WHERE "zn$t"."t" IS NOT NULL AND "#,
+            r#""t0"."tenant_id" = $1::int8 AND "t0"."amount" > $2::int8 "#
+        )),
+        "{}",
+        st.sql
+    );
+    assert!(
+        st.sql.contains(concat!(
+            r#"FROM "sales_order" AS "g1" WHERE "zn$t"."t" IS NOT NULL AND "g1"."tenant_id" = $1::int8 "#,
+            r#"AND "g1"."amount" > $4::int8 AND (ARRAY["g1"."customer"]) IN"#
+        )),
+        "{}",
+        st.sql
+    );
+    // The key's lateral reads per group after the page, behind the gate (#848).
+    assert!(
+        st.sql.contains(concat!(
+            r#") AS "zn$g" LEFT JOIN LATERAL (SELECT "k1"."id" AS "id", "k1"."name" AS "d" "#,
+            r#"FROM "contacts_contact" AS "k1" WHERE "zn$t"."t" IS NOT NULL AND "#,
+            r#""k1"."tenant_id" = $1::int8 AND "k1"."id" = "zn$g"."c0" LIMIT 1 OFFSET 0) AS "k1" ON true "#,
+            r#"ORDER BY "zn$g"."c0" ASC NULLS LAST"#
+        )),
+        "{}",
+        st.sql
+    );
+    assert_eq!(
+        st.params.len(),
+        5,
+        "tenant, page filter, limit, records filter, cap"
+    );
+    let guarded = guarded_grouped_read(&q, "2026-12-27T10:00:00Z").unwrap();
+    assert!(
+        guarded.sql.contains(&format!(
+            r#"AS "t" WHERE "{}"($6::text) = 0) AS "zn$t" CROSS JOIN LATERAL (WITH "zn$p""#,
+            crate::control::GUARD_FUNCTION
+        )),
+        "{}",
+        guarded.sql
+    );
+}
+
+#[test]
+fn the_scan_joins_refs_and_files_once_after_the_cut() {
+    let mut q = scanned(&[("state", true)]);
+    q.records.columns.push(col("g1", "customer"));
+    q.records.columns.push(col("g1", "photo"));
+    q.records.refs = vec![RefJoin {
+        column: col("g1", "customer"),
+        from: TableRef {
+            table: id("contacts_contact"),
+            alias: id("r1"),
+        },
+        filter: Cond::True,
+        display: Some(id("name")),
+        inner: false,
+    }];
+    q.records.files = vec![crate::query::FileJoin {
+        column: col("g1", "photo"),
+        file: id("f2"),
+        blob: id("b3"),
+    }];
+    let s = sql(&q);
+    assert_eq!(
+        s.matches(r#"LEFT JOIN "contacts_contact" AS "r1""#).count(),
+        1,
+        "{s}"
+    );
+    assert_eq!(
+        s.matches(r#"LEFT JOIN "zn_file" AS "f2""#).count(),
+        1,
+        "{s}"
+    );
+    // The joins come after the numbered rows and before the cut, so only kept rows join.
+    let joins = s.find(r#"LEFT JOIN "contacts_contact" AS "r1""#).unwrap();
+    let numbered = s.find(r#"FROM "zn$p")) AS "g1""#).unwrap();
+    let cut = s.find(r#"WHERE "g1"."zn$n" <= $3::int8"#).unwrap();
+    assert!(numbered < joins && joins < cut, "{s}");
+    assert!(
+        s.contains(r#""zn$x"."c10")"#) && !s.contains(r#""zn$x"."c11""#),
+        "{s}"
+    );
+}
+
+#[test]
+fn each_refusal_of_the_scan_has_its_code() {
+    let mut q = scanned(&[("state", true)]);
+    q.records.keys.pop();
+    assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S303"));
+    let mut q = scanned(&[("state", true)]);
+    q.records.columns.clear();
+    assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S302"));
+    let mut q = scanned(&[("state", true)]);
+    q.records.cap = super::super::MAX_LIMIT + 1;
+    assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S301"));
+    // A records alias that shadows a key join's alias.
+    let mut q = scanned(&[("customer", true)]);
+    q.key_refs = vec![RefJoin {
+        column: col("t0", "customer"),
+        from: TableRef {
+            table: id("contacts_contact"),
+            alias: id("g1"),
+        },
+        filter: Cond::True,
+        display: None,
+        inner: false,
+    }];
+    assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S304"));
+    // A records column on an alias out of scope.
+    let mut q = scanned(&[("state", true)]);
+    q.records.columns.push(col("t0", "name"));
+    assert_eq!(grouped_read(&q).err().map(|e| e.code()), Some("ZN-S309"));
 }

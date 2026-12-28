@@ -33,8 +33,8 @@ use zn_engine::physical::{LINK_SOURCE, LINK_TARGET};
 use zn_engine::registry::{Field, Model, ModelRef, Operation, Registry, Storage};
 use zn_sql::db::{Deferred, FileMeta, GroupedRows, Joined, NestedRows, ReadRows};
 use zn_sql::query::{
-    Col, Cond, Dir, FileJoin, GroupRecords, Names, Nested, NestedNames, OrderBy, Read, RefJoin,
-    Select, TableRef, Value,
+    Col, Cond, Dir, FileJoin, GroupRecords, KeyPath, Names, Nested, NestedNames, OrderBy, Read,
+    RefJoin, Select, TableRef, Value,
 };
 use zn_sql::{Ident, keyset};
 
@@ -937,7 +937,8 @@ impl<'a> Plan<'a> {
     /// (its columns, joins, files and order, the joins under their targets' scopes) moved from the
     /// root alias to `alias`: `keys` the group terms' columns at the root alias with whether each
     /// may hold nulls, `filter` the rows the groups count (the caller's scope and filter, without
-    /// the group page's keyset) at the root alias, `cap` records a group.
+    /// the group page's keyset) at the root alias, `cap` records a group, read along `path` (one
+    /// index range per group, or one partitioned scan when no index leads with the keys).
     ///
     /// # Errors
     /// Internal, for a plan with related lists (a grouped read refuses them first).
@@ -947,6 +948,7 @@ impl<'a> Plan<'a> {
         keys: &[(Col, bool)],
         filter: &Cond,
         cap: u32,
+        path: KeyPath,
     ) -> Result<GroupRecords, ApiError> {
         if !self.read.nested.is_empty() {
             return Err(ApiError::internal("a grouped read lists no related rows"));
@@ -988,6 +990,7 @@ impl<'a> Plan<'a> {
             order: rebase_order(self.read.root.order.clone(), &root, alias),
             cap,
             names: self.read.names.root.clone(),
+            path,
         })
     }
 

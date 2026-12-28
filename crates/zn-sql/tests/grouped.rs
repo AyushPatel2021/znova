@@ -107,6 +107,7 @@ fn cards(keys: &[(&str, bool)], limit: u32, cap: u32) -> GroupedRead {
             order: vec![asc("g1", "seq"), asc("g1", "id")],
             cap,
             names: vec![],
+            path: zn_sql::query::KeyPath::Index,
         },
     }
 }

@@ -167,6 +167,49 @@ fn flatten<'c>(c: &'c Cond, or: bool, out: &mut Vec<&'c Cond>) {
     }
 }
 
+// ── A grouping's key path (docs/decisions.md section 5, *A view's grouping*, #841) ──
+
+impl Model {
+    /// Whether an index the planner builds on this model's table leads, after `tenant_id`, with
+    /// exactly `columns` (in any order): then a group's rows, every key fixed, are one range of
+    /// it, and a grouped read reads each group's records with a lateral of its own
+    /// (`zn_sql::query::KeyPath::Index`); otherwise one partitioned scan reads them for the whole
+    /// page (`KeyPath::Scan`). The indexes are the planner's own, never guessed from names: the
+    /// keys of [`Model::held`] (the declared paths' indexes and the primary key), the
+    /// `(tenant_id, column)` index of a `ref` field or one marked `index` (`zn_schema` plans both),
+    /// and a unique constraint's `(tenant_id, fields...)`. No columns: true, nothing to range on.
+    #[must_use]
+    pub fn groups_by_index(&self, columns: &[Ident]) -> bool {
+        let wanted: HashSet<&Ident> = columns.iter().collect();
+        if wanted.is_empty() {
+            return true;
+        }
+        let leads = |key: &mut dyn Iterator<Item = Option<&Ident>>| {
+            let mut seen = HashSet::with_capacity(wanted.len());
+            key.take(wanted.len())
+                .all(|c| c.is_some_and(|c| wanted.contains(c) && seen.insert(c)))
+                && seen.len() == wanted.len()
+        };
+        self.keys
+            .iter()
+            .any(|key| leads(&mut key.iter().map(|(c, _)| Some(c))))
+            || self.fields.iter().any(|f| {
+                (f.index || matches!(f.kind, crate::manifest::FieldKind::Ref { .. }))
+                    && leads(&mut std::iter::once(f.column()))
+            })
+            || self.constraints.iter().any(|c| {
+                let crate::manifest::Constraint::Unique { fields, .. } = c else {
+                    return false;
+                };
+                leads(
+                    &mut fields
+                        .iter()
+                        .map(|name| self.field(name).and_then(super::Field::column)),
+                )
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value as Json, json};
