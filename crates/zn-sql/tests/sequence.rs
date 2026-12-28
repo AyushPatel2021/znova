@@ -118,6 +118,7 @@ fn doc(assign: Assign) -> Numbered {
         date: Some(id("dated")),
         assign,
         start: 1,
+        kind: zn_sql::sequence::Kind::Gapless,
     }
 }
 
@@ -133,6 +134,7 @@ fn note() -> Numbered {
         date: None,
         assign: Assign::Create,
         start: 100,
+        kind: zn_sql::sequence::Kind::Gapless,
     }
 }
 
@@ -912,6 +914,7 @@ fn code() -> Numbered {
         date: None,
         assign: Assign::Create,
         start: 1,
+        kind: zn_sql::sequence::Kind::Gapless,
     }
 }
 
@@ -1092,6 +1095,7 @@ fn tagged() -> Numbered {
         date: None,
         assign: Assign::Create,
         start: 1,
+        kind: zn_sql::sequence::Kind::Gapless,
     }
 }
 
@@ -1245,6 +1249,152 @@ async fn a_record_whose_series_the_counter_map_misses_is_refused() -> Result {
     assert_eq!(
         (row.get::<_, i64>(0), row.get::<_, Option<String>>(1)),
         (7, None)
+    );
+    Ok(())
+}
+
+// ── draw counts | #557 ──
+
+/// Sends `draw` alone and commits: what it answered.
+async fn drawn_by(db: &Db, draw: &Draw<'_>) -> Result<sequence::Drawn> {
+    let mut wave = Wave::new();
+    let at = wave.push(Item::Fixed(sequence::draw_item(draw)?));
+    let (tx, answers) = db.open(TenantId(1), Opening::default(), wave).await?;
+    let drawn = match answers.get(at) {
+        Some(Answer::Rows(rows)) => sequence::drawn(rows)?,
+        other => return Err(format!("the draw answered {other:?}").into()),
+    };
+    tx.commit().await?;
+    Ok(drawn)
+}
+
+/// [`code`] as a fast field.
+fn fast_code() -> Numbered {
+    Numbered {
+        kind: sequence::Kind::Fast,
+        ..code()
+    }
+}
+
+#[tokio::test]
+async fn a_draw_counts_its_records_once_and_its_numbers_per_kind() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let (gapless, fast) = (doc(Assign::Create), fast_code());
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(&tx, &[(1, Some("2026-12-03"), None); 6], false).await?;
+    tx.commit().await?;
+    // Three records draw a gapless number, two others a fast one.
+    let five = Draw {
+        tenant: TenantId(1),
+        tables: vec![(
+            id("seq_doc"),
+            vec![
+                Target {
+                    field: &gapless,
+                    ids: ids[..3].to_vec(),
+                    kept: vec![],
+                },
+                Target {
+                    field: &fast,
+                    ids: ids[3..5].to_vec(),
+                    kept: vec![],
+                },
+            ],
+        )],
+    };
+    let want = sequence::Drawn {
+        numbered: 5,
+        gapless: 3,
+        fast: 2,
+    };
+    assert_eq!(drawn_by(db, &five).await?, want);
+    // One record drawing both fields: one record, two numbers.
+    let both = Draw {
+        tenant: TenantId(1),
+        tables: vec![(
+            id("seq_doc"),
+            vec![
+                Target {
+                    field: &gapless,
+                    ids: vec![ids[5]],
+                    kept: vec![],
+                },
+                Target {
+                    field: &fast,
+                    ids: vec![ids[5]],
+                    kept: vec![],
+                },
+            ],
+        )],
+    };
+    let want = sequence::Drawn {
+        numbered: 1,
+        gapless: 1,
+        fast: 1,
+    };
+    assert_eq!(drawn_by(db, &both).await?, want);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_when_draw_counts_only_the_records_it_numbers() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let owner = raw(t.owner_url()).await?;
+    let f = doc(Assign::When {
+        column: id("state"),
+        values: vec!["confirmed".into()],
+    });
+    let mut ids = Vec::new();
+    for (state, number) in [
+        ("confirmed", Some("D-2612-007")),
+        ("confirmed", None),
+        ("confirmed", None),
+        ("draft", None),
+    ] {
+        let row = owner
+            .query_one(
+                "INSERT INTO seq_doc (tenant_id, company, dated, state, number) \
+                 VALUES (1, 1, '2026-12-03', $1, $2) RETURNING id",
+                &[&state, &number],
+            )
+            .await?;
+        ids.push(row.get::<_, i64>(0));
+    }
+    // The first holds a number already and the last is not at the value: two are numbered.
+    let want = sequence::Drawn {
+        numbered: 2,
+        gapless: 2,
+        fast: 0,
+    };
+    assert_eq!(
+        drawn_by(db, &one("seq_doc", &f, ids.clone(), vec![])).await?,
+        want
+    );
+    // Again: nothing is due.
+    assert_eq!(
+        drawn_by(db, &one("seq_doc", &f, ids, vec![])).await?,
+        sequence::Drawn::default()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_draw_that_only_keeps_numbers_counts_none() -> Result {
+    let t = migrated().await?;
+    let db = t.db();
+    let f = doc(Assign::Create);
+    let tx = db.begin(TenantId(1)).await?;
+    let ids = insert_docs(&tx, &[(1, Some("2026-12-03"), Some("D-2612-040"))], false).await?;
+    tx.commit().await?;
+    let kept: Vec<Kept> = sequence::kept(ids[0], &f.parts, "D-2612-040")
+        .into_iter()
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        drawn_by(db, &one("seq_doc", &f, ids, kept)).await?,
+        sequence::Drawn::default()
     );
     Ok(())
 }

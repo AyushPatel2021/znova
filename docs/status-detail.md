@@ -1298,6 +1298,10 @@ a finished item moves to `docs/status-history.md`.
       against Postgres in `crates/zn-sql/tests/sequence.rs`; the write path (`zn-server` `records/sequence.rs`,
       the draw pipelined with `COMMIT`, `ZN-H810`-`ZN-H812`), shipped data, the planner's unique index and
       `ZN-H818`; `Model::numbered` in the registry (decisions 7.17 "As built", SQ1).
+    - Draw metrics and benches (#557): `Numbered.kind`, the draw's numbers per kind read after `COMMIT`,
+      `zn_sequence_draws_total{kind}` and `zn_sequence_refused_total{reason}`, and the benches
+      `zn-sql/sequence_draw`, `sequence_draw_page` and `sequence_format`, merged in #889 (decisions 7.17 "As
+      built", #557).
 
 ## Next 42: Incoming webhooks
 

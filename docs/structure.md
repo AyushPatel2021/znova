@@ -127,7 +127,8 @@ znova/
                                   decisions 7.8 "As built, step 3b"); gapless numbering on the
                                   write paths (`records/sequence.rs`, the draw and the
                                   `sequence.explicit` record in `records/key.rs`' commit, decisions
-                                  7.17), `tests/sequence.rs`; caller checks on the write path
+                                  7.17, the draws' meter `SequenceMeter` read by `metrics.rs`
+                                  `Sequences`), `tests/sequence.rs`; caller checks on the write path
                                   (`records/callers.rs`: which checks a written row runs, judged in
                                   the write's transaction, `422 ZN-H950`; decisions 2.2), unit tests
                                   in `records/callers/tests.rs`, live in `tests/callers.rs`;
@@ -347,7 +348,9 @@ znova/
                                   renderer, the draw, the date fills, `Numbering` with a
                                   create's numbering and its `sequence.explicit` record;
                                   decisions 7.17), unit tests in `sequence/tests.rs`, live in
-                                  `tests/sequence.rs`; `cascade` (the delete jobs' tables
+                                  `tests/sequence.rs`, the render benches `benches/sequence_draw.rs`,
+                                  `benches/sequence_draw_page.rs` and `benches/sequence_format.rs`
+                                  (#557); `cascade` (the delete jobs' tables
                                   `zn_cascade` and `zn_cascade_work`, migration
                                   `sql-0011-cascade`, the checks `frozen_row`, `free_row`,
                                   `frozen_targets` and `free_targets` every write composes in;

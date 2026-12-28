@@ -50,3 +50,18 @@ harness = false
 [[bench]]
 name = "currency_cut"
 harness = false
+
+[[bench]]
+name = "sequence_draw"
+harness = false
+
+[[bench]]
+name = "sequence_draw_page"
+harness = false
+
+[[bench]]
+name = "sequence_format"
+harness = false
+
+[package.metadata.zn-bench.iterations]
+sequence_draw_page = 100
