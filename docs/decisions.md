@@ -1220,6 +1220,76 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       with no job; the `ZN-H446` probe refuses a write to a row another job in the phase relies on and nothing else,
       by the primary key beside 100,000 rows of a finished job, its buffers bounded (at most one index level more
       at 100,000 than at 100); the overlay joins by the whole key.
+  - *The delete job's statements (part 3b step 5a, 2026-12-28, lead under autopilot, #833; zn-sql only, inert
+    until step 5b's handler runs them).* Each is one statement on the job's tenant transaction (the job lane or
+    the request's, FORCE RLS), every filter and join led by `tenant_id`; every write changes at most the
+    transaction's lock cap of rows (`ZN_LOCK_CAP`, asked past it: `ZN-S334` before anything is sent), and every
+    read is a keyset page or a "first N" over an index of the job's rows. A shape no caller may send (a start
+    without roots, a walk page of no rows, a next place that is no walk, a cursor past its octets) is `ZN-S399`
+    before anything is sent.
+    - *The typed cursor* (`zn_sql::cascade::Cursor`, `cascade/cursor.rs`): written only by `Cursor::encode` and
+      read only by `Cursor::decode` (strict: an unknown phase or key, a missing or mistyped key, more than 512
+      octets refused), one variant per phase in the order a job moves through them: the walk (`s0`, level, edge,
+      the keyset inside the edge, `joined`, `found`), the re-walk's escapee pages, the fence, the wait for the
+      phase move, the check pass's phases (`clear`, `zero`, `round`, `constraint`, `checked`; step 6 fills them),
+      step 7's recount, and `refused` with what it was refused for (model and constraint, `None` for a refusal of
+      the install's breaker; the jobs route reads the constraint's message from the registry when it answers the
+      refusal, a fixed generic message once a release removed the constraint, step 6b) and where its clean-up
+      stands. Every variant fits in
+      `MAX_CURSOR_OCTETS` (512, as Postgres prints it: `octet_length(cursor::text)`, counted the same in Rust and
+      pinned against Postgres) but a refusal whose texts are too long, which `encode` refuses.
+    - *The start* (`Tx::cascade_start`, `cascade/start.rs`): one statement of data-modifying parts behind one
+      gate, the release's expected foreign keys (`Reach`, below): it draws both ids (`nextval` of the job's and
+      the queue's identity sequences, never `currval`, which a pooled session may hold from an older job), inserts
+      the job `walking` at its first cursor, its distinct roots at round 0 and its queue job (kind
+      `zn_sql::cascade::JOB_KIND`, `zn.cascade.delete`, run as the framework, payload `{"job": <id>}`, keyed
+      `cascade:<id>`, the queue's own column list `zn_sql::queue::ENQUEUE_COLUMNS`), the job's `queue_job` that
+      queue row's id. A failing gate writes nothing and answers no job. The caller sends `Tx::edge_guard` before
+      it: +2 statements, 0 round trips on the request (5b pins it).
+    - *The edge gate* (`Reach`, `Tx::cascade_edges_match`, `cascade/edges.rs`): every foreign key into the tables
+      a job may delete from, whoever owns it and in whatever schema, as `"<name>:<confdeltype>"` sorted by bytes
+      (`COLLATE "C"`), equal to the release's list. The tables are found in the planner's schema by name
+      (`pg_namespace`, `pg_class`), never through the search path, so a same-named table elsewhere is never
+      read; a missing table drops its keys, so the lists differ. The schema is read once at the server's start by
+      the role check (`Db::across_check`, which `Db::across_role` now calls; its one statement reads
+      `current_schema()` beside the role's rights, no statement more).
+    - *A page's statements* (`cascade/job.rs`): the job read every page starts with (`FOR NO KEY UPDATE`, which
+      serialises two workers of one job and the install's breaker on the row; the fence's poll rides in it as
+      `pg_snapshot_xmin(pg_current_snapshot()) >= fence_xid`); the adoption of a job another release started
+      (only while its `edges` are still the ones the worker saw and the gate passes: before the point of no
+      return a new generation, past it the recount cursor); the walk's page per edge (the sources of one level of
+      one model from the round index, each source's children by the foreign key's index, `LIMIT` the rows left in
+      the page, the rows inserted at their round or a joiner's round moved up, never a root's, the cursor patched
+      in place in the same statement); the re-walk's escapee page (the job's rows of an older round of the
+      generation, deleted in pages over the round index, the cursor's count patched); the fence's start
+      (`fence_xid` the page transaction's own id, only from `walking`: every transaction that held an id
+      before it holds a smaller one; not the snapshot's `xmax`, the last completed id plus one, which a running
+      transaction may hold: a writer's open id equal to it passed the fence at once in the test); the phase move
+      (into `checking` unless another job of the tenant is in the phase or an older job waits in `fencing` with
+      its queue job live, which it then waits behind, `ahead`); the clean-up pages of the work rows, then of the
+      value rows (the first N of the job by `(tenant_id, job, model, id)`; also run in `fencing` before the phase
+      move, the amendment of step 6's design); the job row's deletion once its rows are gone (refused or done
+      only); and a plain state move.
+      Per record 0; per page bounded by the edges of the schema; nothing in a per-record loop.
+    - *The route's read* (`Tx::cascade_status`, `cascade/route.rs`): one statement, the job only when the caller
+      started it (anything else reads as no job), with the job it waits behind, whether the caller started that
+      one too, and whether that one still holds it back.
+    - *Run as the framework* (D5): the job is never caller-carrying, because every access decision is taken at
+      its start and the walk runs under the starter's principal as it was then, the same rule as an inline
+      delete, whose foreign key cascade removes children without per-row checks. A starter who loses sign-in
+      past the point of no return does not bury the job; one who could not delete the root at start is refused
+      at start (5b's tests). The starter is data for the route and step 7's events. No AI path starts a job in 3b
+      (`ai: never` on the route until 3c decides).
+    - *Fan-out* (D4): a source with F children in one inner model reads F index entries per page while it is the
+      walk's source (the foreign key's index is `(tenant_id, column)`, not ordered by id), F^2 / cap over its
+      pages; accepted and tested at 3 x cap + 1. An index ordered by id is built only if 3c's bench measures it slow.
+    - *Tests:* `cascade/cursor/tests.rs`, `cascade/job/tests.rs` and `tests/cascade_job.rs` as `zn_app` (the gate
+      equal and every difference, in its schema only; the start's rows in one statement and nothing behind a
+      failing gate; walk pages at most the cap resuming from the cursor at 3 x cap + 1; a diamond once and a cycle
+      ending; levels read by the round index at depth 1,000; joiners and escapees in pages, roots kept; the fence
+      passing only after an older transaction ends; the phase move one per tenant, oldest first, waiting only for
+      live older jobs; one adoption for two workers; the route for its starter only in one statement; the
+      clean-up in pages; every statement led by `tenant_id`; the role check's schema).
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
     principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
     users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,
@@ -1244,7 +1314,7 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       no key refused) and `tests/writes.rs` (the executed plan reads the `(tenant_id, user)`-shaped unique index, no
       sequential scan; row-level security alone leaves another tenant's rows; repeats counted once at the cap and
       one past it).
-  - *Left for part 3:* the job's `cursor` gets an octet bound when part 3 defines its shape. Part 3c (the request
+  - *Left for part 3:* the job's `cursor` octet bound landed in step 5a (`sql-0023-cascade-walk`). Part 3c (the request
     switch, which sends such a walk to a job) closes the gap of a walk past `ZN_LOCK_CAP` (2.2 "Rows attached
     during a walk", #741): such a walk is read without its lock, so a row another transaction attaches below it
     after the walk can go with the cascade unnoted until the delete runs as a job; so does a redo walk grown past
@@ -3503,6 +3573,39 @@ only wake a worker sooner.
       amount; the statement counts), `audit_users.rs` (a user updated then deleted in
       one action, with its records), `write_runs.rs` (the same with a run of deletes, run and op by op
       equal), unit tests of `Checks` and `reads_stored`, and of `Plan::stored_columns` in zn-logic.
+- **Bulk jobs** (#833 part 3b step 5a, 2026-12-28, lead under autopilot, D2 and D7 of the step's design;
+  `zn_jobs::BulkHandler`, `crates/zn-jobs/src/bulk.rs`). A job too big for one transaction (the delete job's walk,
+  its check pass and its pages) keeps one queue row for its whole life and commits page by page inside one lease.
+  `Handlers::with_bulk(kind, handler, Pace)` registers it as tenant work (a tenant admitted for framework work
+  only never leases it) on the writer lane, counted with plain jobs in the tenant's writer slots. Per page: a job
+  lane transaction (its id taken in its first statement, its statement timeout the lease left plus half the
+  margin, as a plain job's), the handler's `page`, then one commit wave whose guard rides the `COMMIT`:
+  - `Step::More`: the lease check (`zn_sql::queue::lease_held`, `ZNV01` unless the job is `running` under the
+    worker's token, changing nothing). A lost lease rolls the page back and stops the run (`Outcome::LeaseLost`):
+    no page after it. Then the run yields when its slice (`Pace::run`, cut at the lease's deadline less its
+    margin) would pass during the pause, or pauses (`Pace::pause`): under `MIN_LATER` (1 s) it sleeps holding no
+    transaction, no connection and no row lock, only its writer slot; `MIN_LATER` or more gives the job back
+    instead (D7), so a long pause frees the slot. A yield and a long pause are the held release
+    (`release_held(Later)`) folded into the same page's commit in place of the lease check, so they cost no round
+    trip more (a refinement of the design's separate `release_later`, which needed one): the job `ready` again
+    after the wait, the attempt its lease took given back.
+  - `Step::Wait(d)`: the held release `Later{d}` with the page's `COMMIT`, the page's work kept, the attempt given
+    back, `ready` again `d` after the page's transaction time on the database's clock (at least `MIN_LATER`; past
+    `MAX_LATER` the page rolls back and the job is buried with `ZN-J713`, as a plain job's `Failure::Later`).
+  - `Step::Done`: the existing completion (`complete_held`) with the last page.
+  - A failure rolls the page back and releases the job as a plain job's failure would; a timeout at the lease's
+    deadline the same (`ZN-J705`). A cut at shutdown drops the page in flight only: every page before it stays.
+  - Round trips (rule 17): a page costs the handler's statements and one guard statement, no round trip more
+    than its `COMMIT` (a page is what a plain job costs, 5 statements in 3 round trips with one write). Limits
+    (rule 18): the slice, the pause, the lease and the tenant's writer share bound a run; a run of any size keeps
+    one queue row. Metrics: `zn_job_bulk_pages_total` and `zn_job_bulk_yields_total` by kind.
+  - Tests: `crates/zn-jobs/tests/bulk.rs` as `zn_app` (pages kept when a later page fails; one lease runs every
+    page to the completion; a spent slice yields once per page with the attempt given back and the job not due
+    before its wait; a pause of a second gives the slot to the next job; a short pause holds no transaction and
+    no row lock, probed inside it; a wait keeps its page, due on the database's clock; a wait past the longest
+    buries with the page rolled back; a stolen lease rolls its page back and runs no other; a held tenant never
+    leases one; a cut at shutdown keeps the committed pages; the statements of a three-page job pinned with
+    `zn_testkit::Budget`) and the unit tests of the runner's next move.
 - **Codes:** `ZN-J7xx` (docs/error-codes.md).
 
 ## 3. Data
@@ -10544,7 +10647,9 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
     creates, and short catalog changes), never
     an index or table build; `zn-schema`'s planner tests fail a plan whose expand `AddForeignKey` steps are not one
     block. Taking the key per run of adjacent triggers was built and dropped: it cost three statements and a wait
-    point per run for no shorter hold. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
+    point per run for no shorter hold. Confirmed for the delete job's start (2026-12-28, part 3b step 5a, D9): a start
+    during that block gets `ZN-H445` from its try guard and retries a second later; no start falls between runs, since
+    there is one run. Past `ZN_INSTALL_CASCADE_WAIT_MS` (900,000; 0
     to 86,400,000, 0 refuses at once; `zn migrate --cascade-wait-ms`; `ZN-M102`; per wait point: the drain, the
     retake of the key before the first trigger step, the contract lock before each contract a run runs (for the
     pending release's contract that a run of a new target runs first, its poll of the jobs found below too),
@@ -10833,11 +10938,27 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
   listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) is
   held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
   `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
-  `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks). A pull request
+  `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks).
+  `sql-0023-cascade-walk` is taken by #833 step 5a, `sql-0024` is held for SQ3's period index (#454) and `sql-0014`
+  and `sql-0015` stay held for #749, so the next free one is `sql-0025`. A pull request
   that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
   reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
   one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
   "A contract waits for every tenant of its release"), so the next free one is `install-0010`.
+- **The delete job's walk (`sql-0023-cascade-walk`, 2026-12-28, #833 part 3b step 5a, lead under autopilot, D3 and
+  D8; `zn_sql::cascade::walk_migrations`, appended to the cascade tenant migrations so the server applies it with
+  them)**, risk R0, expand only, no new table (the upgrade gate's check 6 and its seed unchanged):
+  - `zn_cascade_work__round__ix` `(tenant_id, job, round, model, id)`, built concurrently: a walk page reads the
+    sources of one level of one model (`round`) in id order, a re-walk deletes its escapees (`0 < round < s0`) in
+    pages, both by this index. Without it each level would read every member of the job (O(levels x members)).
+  - `zn_cascade__cursor__ck`, `octet_length(cursor::text) <= 512` (`Check::JsonOctets`, a new DDL check kind
+    beside the others), added `NOT VALID` then validated in a step of its own: the bound the typed cursor
+    (`zn_sql::cascade::Cursor`, `MAX_CURSOR_OCTETS`) holds by construction, kept by the database for any writer.
+    Before this release the column held only test rows or the rows of refused jobs, all far below it.
+  - Tests: `crates/zn-sql/tests/cascade_job.rs` (the index exists and a walk at chain depth 1,000 reads a level
+    by it, its buffers bounded; the check passes 512 octets and refuses 513 by its name; the Rust count of the
+    printed octets equals Postgres's) and the cascade migration tests that apply every tenant migration in
+    order.
 
 ## 6. AI
 
@@ -19789,6 +19910,10 @@ time zone.
   Reasons: a counter is never held across a sandbox call or a client round trip, whatever wave count the write
   takes; and every record a draw depends on already holds its final scope and date, computes and trigger ops
   included.
+  A delete job (2.2 "The delete job's statements (part 3b step 5a)") keeps this order untouched: it runs as the
+  framework, every access decision taken at its start and the walk under the starter's principal as it was then
+  (D5 of part 3b step 5, 2026-12-28), and its walk, fence and clean-up pages lock only its own job and work rows,
+  never a user row, and draw no number.
 - **Implicit locks count too** (re-review of #404). Outside the riding case the draw is the last statement that
   locks a row on purpose, but Postgres takes locks no statement names: a foreign key check takes `FOR KEY SHARE` on
   the parent row, and that waits on a writer holding the parent `FOR UPDATE` (a delete; a key update cannot happen,

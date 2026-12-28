@@ -676,7 +676,7 @@ impl Worker {
         {
             return crate::effect::run(self, tenant, row, deadline, effect.as_ref(), *caller).await;
         }
-        let caller = entry.is_some_and(|e| e.caller);
+        let caller = entry.as_ref().is_some_and(|e| e.caller);
         let never = |why: String| Failure::Never(why);
         let Some(job) = Job::of(tenant, row, deadline) else {
             let why = format!("{}: the job names both a user and a role", code::NO_HANDLER);
@@ -685,6 +685,14 @@ impl Worker {
         if let Err(why) = self.inner.handlers.fits(&job.kind, &job.run_as) {
             let why = format!("{}: {why}", code::PRINCIPAL);
             return self.release(tenant, row, &never(why)).await;
+        }
+        // A bulk kind runs its pages in transactions of their own (never caller-carrying).
+        if let Some(Entry {
+            runs: Runs::Bulk(bulk, pace),
+            ..
+        }) = &entry
+        {
+            return crate::bulk::run(self, tenant, row, &job, deadline, bulk.as_ref(), *pace).await;
         }
         // Leased only for kinds with a handler; a missing one is a worker bug, not the job's.
         let Some(handler) = self.inner.handlers.get(&row.kind) else {
@@ -752,7 +760,7 @@ impl Worker {
     /// Marks the job done in its own transaction and commits, both in one round trip (MR-5): the
     /// completion fails the transaction when the lease is no longer this worker's
     /// ([`queue::complete_held`]), so the `COMMIT` behind it rolls everything back.
-    async fn finish(&self, tx: Tx, row: &Leased) -> Result<Outcome, DbError> {
+    pub(crate) async fn finish(&self, tx: Tx, row: &Leased) -> Result<Outcome, DbError> {
         let mut wave = Wave::new();
         let at = wave.push(Item::Fixed(queue::complete_held(
             tx.tenant(),
@@ -995,8 +1003,9 @@ impl Worker {
             let all = admit == Admit::All;
             match entry.runs {
                 Runs::Effect(_) if all => effects.push(kind),
-                Runs::Plain(_) if admit.kind(&kind, handlers) => plain.push(kind),
-                Runs::Effect(_) | Runs::Plain(_) => {}
+                // A bulk kind holds a writer slot like a plain one; it is tenant work.
+                Runs::Plain(_) | Runs::Bulk(..) if admit.kind(&kind, handlers) => plain.push(kind),
+                Runs::Effect(_) | Runs::Plain(_) | Runs::Bulk(..) => {}
             }
         }
         (plain, effects)
@@ -1401,7 +1410,7 @@ pub(crate) fn check_effects(config: &Config) -> Result<u32, JobsError> {
 
 /// Whether a finish failed only because the job's completion at `at` found the lease gone: its
 /// `ZNV01` verdict ([`queue::complete_held`]), so the transaction rolled back.
-fn lost_lease(e: &WaveError, at: usize) -> bool {
+pub(crate) fn lost_lease(e: &WaveError, at: usize) -> bool {
     e.at == Some(at)
         && matches!(
             e.error,

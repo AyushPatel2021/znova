@@ -362,7 +362,16 @@ znova/
                                   delete job"), unit tests in `cascade/tests.rs`,
                                   `cascade/encode/tests.rs` and `render/cascade/tests.rs`, live
                                   in zn-sql's own `tests/cascade.rs` and zn-server's
-                                  `tests/cascade.rs`;
+                                  `tests/cascade.rs`; the delete job's statements (decisions 2.2
+                                  "The delete job's statements (part 3b step 5a)"): the typed
+                                  cursor `cascade/cursor.rs`, the start `cascade/start.rs`, the
+                                  edge gate `cascade/edges.rs`, a page's statements
+                                  `cascade/job.rs`, the route's read `cascade/route.rs`, migration
+                                  `sql-0023-cascade-walk` (`walk_migrations`), unit tests in
+                                  `cascade/cursor/tests.rs` and `cascade/job/tests.rs`, live in
+                                  `tests/cascade_job.rs`; the held queue guards
+                                  `queue/held.rs` (`release_held`, `lease_held`,
+                                  `ENQUEUE_COLUMNS`);
                                   `principal` (the principal read: a
                                   session or a user with its companies and roles in one
                                   statement, `Db::principal`, text in `render/principal.rs`,
@@ -501,7 +510,10 @@ znova/
                                   `metrics.rs` (rule 20: outcomes, retries, run time, queue wait and
                                   module logic time per kind, a registry of the worker's own, the
                                   kind label capped with `other`; the queue depth;
-                                  `tests/metrics.rs`)
+                                  `tests/metrics.rs`); bulk jobs (`bulk.rs`: `BulkHandler`,
+                                  `Step`, `Pace`, pages committed one by one inside one lease;
+                                  `Handlers::with_bulk`; decisions 2.3 "Bulk jobs";
+                                  `tests/bulk.rs`)
     zn-egress/                  ● the only outbound network path: `Egress::send` to a `Destination`
                                   (`Public`: https only, DNS once, every answer checked against the
                                   blocked ranges in `ranges.rs`, pinned connect, certificate for the
