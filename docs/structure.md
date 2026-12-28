@@ -1807,7 +1807,9 @@ when it lands): the job scanners' lane `ZN_JOBS_SCANNERS` 4 (2 to 256), `ZN_JOBS
 at most `ZN_FILES_SPOOL_TENANT_BYTES`), `ZN_EXPORT_MIN_READ_BYTES_PER_S` 4194304 (65536 to
 1073741824); the rows file's `ZN_IMPORT_ROWS_FILE_BYTES` 4294967296 (67108864 to 17592186044416); the import
 worker's `ZN_IMPORT_WORKER_WALL_S` 3600 (10 to 86400). The start checks between them answer `ZN-H648`. The other import and export settings are listed in
-decisions 3.1 "Limits".
+decisions 3.1 "Limits". The search and embedding settings are listed in decisions 7.21 part 12, with SE1's
+measured defaults and its new `ZN_LAUNCHER_RANK_ROWS` 1000 (100 to 100000), `ZN_SEARCH_PRESCAN_CANDIDATES` 400 (10 to
+10000) and `ZN_FIND_PRESCAN_ROWS` 1000000 (10000 to 1000000000); each search build pull request moves its own here.
 
 Test and bench settings (read only by tests, test helpers and the bench examples, never by a server or a CLI command
 in production; listed so every `ZN_*` name the code reads is documented, `check_code_settings`):
@@ -2246,8 +2248,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   refused unless it is the worktree's own: relative or `$PWD`- or `$(pwd)`-based without a `..` part (nor another
   `$` or bracket after `$PWD` or `$(pwd)`, nor a command substitution in a relative one), or, made absolute and
   normalised, with the worktree's folder (`git rev-parse --show-toplevel` of the hook's `cwd`, also inside `bash
-  -c`, `eval` and a shell's heredoc) as one whole path part (`target_dir_reason`; one directory for several
-  worktrees mixed their branches' crates and built falsely green). A shell reading a heredoc is a whole word
+  -c`, `eval` and a shell's heredoc, or of the directory a `cd` earlier in the same command moved to, read as the
+  cargo lock rule reads it, a subshell's `cd` ending with it; #888) as one whole path part (`target_dir_reason`,
+  `value_worktree`; after a `cd` into no repository or one that cannot be resolved an absolute value is refused; one
+  directory for several worktrees mixed their branches' crates and built falsely green). A shell reading a heredoc is a whole word
   (`bash`, `/bin/sh`), never a file name ending in `.sh`, so a script written with `cat > s.sh <<'EOF'` is data.
   The shared cargo lock (`cargo_lock_reason`, #884): `flock /tmp/zn-cargo.lock` (any flock options, also `-c`)
   around a cargo build, test, clippy, check, bench, doc, fix or llvm-cov of more than one package is refused, so a

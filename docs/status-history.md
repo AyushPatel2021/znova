@@ -211,6 +211,10 @@ Decided by the lead under autopilot rule 2 (2026-12-17), no longer waiting: SV-1
 without tenant labels"); SDK-12, the base module gaps (company parent cycle check, case-insensitive login
 uniqueness, one base unit per category, a user without companies reads themselves), Next item 20.
 
+No longer asked (lead, 2026-12-28, after SE1's measurements in #457): Search SE6's second exception to rule 8
+(decisions 7.21 part 4). SE6 is a pre-scan of tenant-led sign vectors, so every index stays led by `tenant_id`; the
+question comes back only if a one-tenant HNSW index is ever built.
+
 ## Next list and background: longer summaries (moved from status.md 2026-12-22)
 
 Verbatim, before the item summaries were cut to one to three lines.

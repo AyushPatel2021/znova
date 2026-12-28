@@ -44,7 +44,7 @@ then read only that part. The index names headings, never line numbers, which mo
   - 7.18 Incoming webhooks: a module's inbound definition (one action of its own, a role of its own, a typed mapping, `writes`), endpoints with an unguessable address and a secret, a closed list of verifier shapes checked in constant time inside `zn-secret`, one refusal for every unproven call, the replay cache, accept in one statement with `202`, the run as a role-carrying job per endpoint, the log, the body route and replay, the `inhooks` need.
   - 7.19 AI runtime and MCP: an AI path as a channel of the caller, the generic tool catalog and its cache, proposals with a dry run in one wave and an apply only a signed-in person makes, request keys, the stateless MCP endpoint with keys of the `mcp` channel, the untrusted flag and the taint, providers through egress with sealed keys, the chat loop and its bounds, bulk proposals as paged jobs, copies and erasure, `zn mcp`.
   - 7.20 Money and languages: the currency capability and decimals as module data, money stored with at most its currency's decimals and refused past them, `scale: "currency"` in every formula evaluator with shared vectors, sums grouped or refused by currency, the decimals change job, the tenant locale, a user's and a recipient's language, label catalogs, formatting in the browser and in `zn-locale`.
-  - 7.21 Search and embeddings: text search on GIN indexes of the records' own columns (`tenant_id` in each, a prefix floor, ranking in id windows) through a `matches` filter, the launcher's sections, chunk vectors per path in a `__embed` table per model filled from the change log through the tenant's embedder and egress, rights inside the ranked statement, exact search for every set (a job past the request's bound) and one-tenant approximate indexes for large sets after the owner's rule 8 exception, `find`, erasure, budgets and the build plan.
+  - 7.21 Search and embeddings: text search on GIN indexes of the records' own columns (`tenant_id` in each, a prefix floor, ranking in id windows) through a `matches` filter, the launcher's sections, chunk vectors per path in a `__embed` table per model filled from the change log through the tenant's embedder and egress, rights inside the ranked statement, exact search for every set (a job past the request's bound) and a pre-scan of sign vectors for large sets (SE1's measurements; one-tenant HNSW recorded, not built), `find`, erasure, budgets and the build plan.
   - 7.22 `zn dev`: one process that watches module folders by a bounded scan, rebuilds through the build cache, installs into a dev tenant with dev options (contract once the old registry is gone, no relax wait), swaps the registry snapshot with in-flight requests finishing on the old one, and wakes the client by a long poll; dev decided when a database is made and gated by its flag as a type, loopback only.
   - 7.23 Portal users: a second kind of caller for people outside the tenant, on its own host and credential tables, holding only portal roles whose every right is keyed on the account's contact and cut by a field allowlist, portal restrictions instead of internal ones, actions marked portal, invitations and resets by single-use tokens, its own session limits, rate limits and share of the tenant's requests, no keys, administration or AI, `portal_account` in place of `created_by`, the build plan.
   - 7.24 Templates and PDF reports: one template language for mail bodies, report layouts and partials (allowed HTML elements, `z-` elements, a closed expression grammar checked by an allowlist over its syntax tree in `zn-template`), one evaluator with HTML, text and layout writers that escape by kind, reads as the caller in one statement with pages for large sets, the recipient's language and the brand capability, Typst kept as the engine inside `zn-pdf-worker` only (no network, no files, limits, parts), report runs as jobs, tenant overrides as patches, the compiled template cache.
@@ -22860,24 +22860,26 @@ server and the CLI's server half, `ZN-J790`-`ZN-J799` for the jobs, `ZN-E480`-`Z
 `ZN-S376`-`ZN-S379` for `zn-sql` (all reserved in `docs/error-codes.md`; `ZN-S370`-`ZN-S375` were already taken by
 database TLS).
 
-In short: **text search** needs no copy at all: each field a model lists under `search` gets a GIN index of its words
-(with `tenant_id` in it) on the model's own table, and a `matches` filter operator searches it through the record
+In short: **text search** needs no separate store: each field a model lists under `search` gets its words stored
+beside it on the record's row and a GIN index of them (with `tenant_id` in it) on the model's own table, and a `matches`
+filter operator searches it through the record
 API's own compiler, so the launcher, the record API and the AI tools share one path. **Meaning search** keeps chunk
 vectors in one table per model beside the model's table, filled from the change log by a consumer that calls the
 tenant's embedding provider through egress. A search ranks only rows the caller may read: the record rules, the trash
 filter and the field rights are part of the ranked statement, never applied to its results. Every set of vectors is
 searched **exactly** (all of a tenant's vectors of that model, through a `tenant_id`-led key) while it is under a
-measured size; a larger set gets an approximate HNSW index that holds **only that tenant's rows**, which is not led by
-`tenant_id` and therefore waits for an exception to rule 8 that only the owner can grant (part 4). Until then a large
-set stays exact: complete, slower, never refused; exact work past what one request may scan runs as a job of the
-caller (part 10).
+measured size; a larger set is searched approximately by a **pre-scan** of each chunk's one-bit sign vector, also
+through the `tenant_id`-led key, whose best candidates are ranked again exactly (part 4; chosen over a one-tenant
+HNSW index after SE1's measurements, so rule 8 holds as written and no exception is asked of the owner). `exact: true`
+always runs the exact path: complete, slower, never refused; exact work past what one request may scan runs as a job
+of the caller (part 10).
 
 **1. Scope and what it changes elsewhere.**
 
 - **In scope.** Text search over the `search` capability (the `matches` operator, its index, ranking), the launcher's
   search route (the search-provider API of `docs/design.md`), the vector store of the `embed` capability, the
   embedding consumer and its backfill, embedders (a provider entry, a model and a size), the `find` route and the AI
-  catalog's `find` tool, and the approximate index for large sets.
+  catalog's `find` tool, and the pre-scan for large sets.
 - **Out of scope, with where it goes.** An external search engine (rule 6 allows one only as a rebuildable projection;
   nothing measured asks for it); the text inside files (needs extraction in the isolated worker of 7.8, its own item);
   typo tolerance and similarity ranking of short names (pg_trgm, measured first, Not now); a model that reranks hits;
@@ -22896,7 +22898,8 @@ caller (part 10).
 - **Text.** The fields a model lists in `capabilities.search` (stored text fields; `zn check` already refuses a secret,
   a missing or a non-text field there). Each is indexed on its own, so a field the caller may not read is left out of
   the match (part 5). The words come from `to_tsvector('simple', <field>)`: the `simple` configuration lower-cases and
-  splits words with no stemming and no stop words. Reason: it is immutable (an expression index needs that), it treats
+  splits words with no stemming and no stop words. Reason: it is immutable (part 7's stored words are one immutable
+  function of the field, SE1), it treats
   every language alike, and a tenant's records mix languages; stemming per language is a later option per field (Not
   now), which would be an index rebuild built concurrently. `rich` fields (7.12) are indexed by the strings of their
   text nodes only, through an immutable expression over the tree (`to_tsvector('simple',
@@ -22933,7 +22936,8 @@ caller (part 10).
   `physical::ObjectKind`, named like link tables, so it starts with its table's name and `<module>_`; a physical
   naming contract change, made first and alone, SE0). Columns: `tenant_id`, `record` (the model's id), `embedder`
   (part 9), `path` (the stable key of the declared path, `int2`), `chunk` (`int4`, from 0), `dims` (`int2`), `vec`
-  (`halfvec` without a size), `digest` (`bytea`, 32 bytes), `via` (`int8`, null on a path without a reference: the
+  (`halfvec` without a size, `STORAGE PLAIN`), `digest` (`bytea`, 32 bytes), `via` (`int8`, null on a path without a
+  reference: the
   record the path's one hop reached, of the model `path` names), `version` (the record version the chunk was made
   from) and `at` (when). Primary key `(tenant_id, record, embedder, path, chunk)`; composite foreign keys `(tenant_id,
   record)` to the model's table `ON DELETE CASCADE` and `(tenant_id, embedder)` to `zn_embedder`; a check
@@ -22944,12 +22948,16 @@ caller (part 10).
   row holds.
 - **Why per model and not one shared table.** A shared table cannot hold a composite foreign key to each model's
   table, so a purge would need its own cleanup and an orphan sweep; per model, the cascade does it inside the purge's
-  own statement. Per model also gives each set its own statistics, its own approximate indexes and a natural split of
+  own statement. Per model also gives each set its own statistics, its own sign vectors (part 4) and a natural split of
   the data, and the table goes with its model under section 5's soft drop rules.
 - **`halfvec`**: 2 bytes a dimension, half of `vector`, and pgvector indexes up to 4,000 dimensions of it (2,000 of
-  `vector`). The loss of recall against `vector` is measured on our fixture in SE1 before the type is fixed; `vector`
-  is the fallback. Storage of the column (inline or TOAST) is chosen by the same measurement, since an exact search
-  reads every vector of a set.
+  `vector`). SE1 measured no loss: the exact top 10 by `halfvec` matched the 32-bit top 10 on every query, on
+  clustered and on random vectors, and the exact path ran 1.5 to 2 times faster than over `vector`, so `vector` is no
+  fallback. The column is stored inline (`STORAGE PLAIN`): pgvector's types default to out-of-line storage, which
+  moves every row over about 2 KB (a `halfvec` from about 1,000 dimensions) to TOAST, and that doubled the exact path
+  in memory (1,536 dimensions, 100,000 chunks: 850 ms against 416 ms) and made it about 20 times slower from disk.
+  Inline fits a row up to the 4,000-dimension bound (8,000 bytes of vector and about 110 of row, under the 8,160-byte
+  row limit); SE3 tests a 4,000-dimension row.
 - **The metric** is cosine distance (`<=>`), the one every common embedding model is trained for; one metric means one
   operator class and one index per set. Another metric waits for a model that needs it.
 - **Embedders**: `zn_embedder (tenant_id, id, provider, model, dims, state, version, created_by, created_at,
@@ -22965,9 +22973,9 @@ caller (part 10).
   holds ids and a code, never text, so an erasure has nothing to remove from it. A row goes when the path embeds on a
   later change, when a retry finds its record gone (a purged record leaves its row until then: ids only), or with its
   embedder.
-- **Sets**: `zn_embed_set (tenant_id, model, embedder, rows, records, cursor, state, index_state, updated_at)`, one row
+- **Sets**: `zn_embed_set (tenant_id, model, embedder, rows, records, cursor, state, updated_at)`, one row
   per model and embedder, kept by the consumer in the same wave as its writes: `rows` (chunks) decides exact or
-  approximate (part 4) and whether a find runs inline (part 10), `cursor` is the backfill's keyset position, `state`
+  pre-scan (part 4) and whether a find runs inline (part 10), `cursor` is the backfill's keyset position, `state`
   `filling`, `ready` or `failing`; its foreign key to `zn_embedder` cascades.
 - **Postgres, not an external engine** (rule 6, and section 12 "Search index"): the vectors sit in the same
   transactions, row-level security, backups and restores as the records, and a search joins them to the records in
@@ -22981,27 +22989,85 @@ it cannot lead with `tenant_id` as rule 8 asks. The options weighed:
 
 | Option | What it does | Verdict |
 |---|---|---|
-| (a) Exact search under a size bound | the set's rows found through the `tenant_id`-led primary key, distances computed for all of them, sorted | **chosen for every set**: rule 8 holds as written, results are exact and complete, nothing spans tenants. Cost grows with the set: a guess of a few tens of ms per 20,000 chunks of 1,536 dimensions, measured in SE1 before the bound is fixed |
+| (a) Exact search under a size bound | the set's rows found through the `tenant_id`-led primary key, distances computed for all of them, sorted | **chosen for every set**: rule 8 holds as written, results are exact and complete, nothing spans tenants. Cost grows with the set, measured in SE1: about 2.5 µs a chunk at 768 dimensions and 4.2 µs at 1,536 while the set is in memory (20,000 chunks of 1,536: about 85 ms), 40 to 85 µs a chunk read from disk |
 | (b) Hash partitions by tenant with HNSW per partition, iterative scans and a post-filter | each partition's index still holds many tenants | rejected: one tenant's vectors decide another's recall and speed (pgvector's own guidance for many tenants), and a small tenant in a large partition makes the filtered scan walk past `hnsw.max_scan_tuples` before it finds a page, so its results are both slow and incomplete. Dominated by (a) for small tenants and by (c) for large ones |
-| (c) An approximate index holding one tenant only | a partial HNSW index `WHERE tenant_id = <t> AND embedder = <e>`, or later a list partition for that tenant | **chosen for sets past the bound, once the owner grants the exception** (below): isolation is physical (the index cannot reach another tenant's row), recall does not depend on other tenants, and the DDL is one index per large set, built by `zn maintain` |
+| (c) An approximate index holding one tenant only | a partial HNSW index `WHERE tenant_id = <t> AND embedder = <e>`, or later a list partition for that tenant | **recorded, not built** (SE1): isolation is physical and recall does not depend on other tenants, but (f) gave the same recall with every index tenant-led, no rule 8 exception, no builds (a 300,000-chunk index took 6 minutes and 792 MB, 1,000,000 an estimated 25 minutes and 2.5 GB) and no shared-memory failure; revisited only if measured sets pass (f)'s budget, with the exception below |
 | (d) A filtered approximate index with a tenant label | an extension that filters by a label inside the graph | rejected now: a new dependency (section 10), and the label types seen in maintained extensions are small integers, not our `int8` tenant ids; re-checked if one fits |
 | (e) An external rebuildable projection | a separate engine fed from the change log | rejected now: a second store with its own access model, so rules 9 and 19 would have to be proven twice, and a network call per search; allowed later by rule 6 if measured numbers ask |
+| (f) A pre-scan of sign vectors | each chunk's one-bit sign vector (`binary_quantize(vec)`, `dims / 8` bytes) read through the `tenant_id`-led key, the best candidates by Hamming distance, then those ranked exactly by cosine | **chosen for sets past the bound** (SE1, below): rule 8 holds as written, every statement is tenant-led, the scan reads about a twelfth of the exact path's bytes |
 | IVFFlat | cluster lists trained on the data | rejected: needs training data per index, recall falls as a set grows away from its training, so it needs rebuilds; HNSW grows row by row |
 
 **The exact path** (every set, built first). One statement per search (part 13): the set's chunks of the active
 embedder, through the primary key range `(tenant_id, record, ...)` joined to the model's table under the caller's scope
 (part 5), the distance of each readable chunk, the least distance per record, ordered by `(distance, id)` with a keyset
 cursor on both (section 3 "No data caps"), `limit + 1` rows to know whether there is more. Its time depends on how many
-chunks the tenant has and how many of them the caller may read, never on where unreadable rows lie (part 5).
+chunks the tenant has and how many of them the caller may read, never on where unreadable rows lie (part 5). SE1
+measured the plan (a primary key range, a merge join with the record key, the least distance per record, a top-N
+sort; planned in under 1 ms) and its cost in table (a): 100,000 chunks of 768 dimensions in 249 ms and 1,000,000 in
+2.5 s while in memory. A set read from disk is 15 to 30 times slower, so the inline bounds hold only for sets that stay
+in memory (risk R1 below).
 
-**The approximate path** (large sets, SE6, after the owner's answer):
+**The approximate path: the pre-scan** (large sets, SE6; SE1, lead 2026-12-28):
 
-- **When.** A set whose `rows` passes `ZN_SEARCH_EXACT_ROWS` (a placeholder of 20,000 until SE1's numbers set it) is
+- **Sign vectors.** The consumer's wave writes each chunk's sign vector in the same statement as `vec`
+  (`binary_quantize(vec)`), for every set, so a set that crosses the bound needs no build and no DDL. They are kept
+  apart from the wide `__embed` rows so that the scan reads only them: SE1 measured a narrow table with the same key
+  (160 bytes a chunk at 768 dimensions against 2 KB); a covering `tenant_id`-led index that includes them is the other
+  shape. SE6 measures both and fixes one, and its physical name is a contract change made first and alone. A sign
+  vector inside the `__embed` row would make the scan read the whole row and lose the gain. A sign vector goes with
+  its `__embed` row: a composite foreign key `ON DELETE CASCADE` to it, or deleted in the same page as it (SE6 picks),
+  so a purge, an erasure (part 11), a revoked consent's cleanup and a retired embedder's cleanup (part 8) reach it.
+- **When.** A set whose `rows`, counted in 768-dimension equivalents as `ZN_FIND_INLINE_ROWS` is (a set's `rows` times
+  its size over 768), passes `ZN_SEARCH_EXACT_ROWS` (50,000, SE1: the exact path at that size takes 105 to 125 ms, for
+  50,000 chunks of 768 or 25,000 of 1,536) is searched by the pre-scan, decided per branch from the embedder cache's
+  `rows`, so no set stays on the exact path above the inline bound only because its vectors are large.
+- **The statement**, one per search as the exact path: the tenant's sign vectors in the primary key range, under the
+  caller's scope, the path list and the grant and consent condition (part 5), so the candidates are readable chunks
+  only; the best `ZN_SEARCH_PRESCAN_CANDIDATES` (400) by Hamming distance (`<~>`) against the query's sign vector,
+  ties by key; those candidates' `vec` read by primary key and ranked exactly by cosine; the least distance per record,
+  ordered by `(distance, id)` with the same keyset cursor; `limit + 1`. The answer says `exact: false`.
+- **Measured** (SE1, 300,000 clustered chunks of 768 dimensions, 50 queries): recall at 10 against exact of 0.775 with
+  100 candidates and 1.000 with 400 or 1,000, in 141 ms (exact: 750 ms in memory, 9 s from disk); the sign scan alone
+  over 1,000,000 chunks in 390 ms (the scan only: SE6 measures the whole statement, the scan, the join to the records
+  under scope and the rerank, and sets the final budget of part 13 from it). A request's pre-scanned chunks over all its
+  branches are bounded by
+  `ZN_FIND_PRESCAN_ROWS` (1,000,000, counted in 768-dimension equivalents as `ZN_FIND_INLINE_ROWS` is); past it the
+  find runs as the caller's job (part 10).
+- **Completeness** (rule 18: data is never capped). A pre-scanned page may miss a near record whose sign vector ranked
+  outside the candidates; it is never presented as exact. Paging never stops at the candidates: when a round's
+  candidates are used up, the next page takes a next round, keyed past the last candidate's (Hamming distance, chunk
+  key): one tenant-led scan that takes the next `ZN_SEARCH_PRESCAN_CANDIDATES` by Hamming distance after that key, then
+  the exact rerank, the cursor holding both keys. Answers past the first round say `exact: false`, and `more: false` is
+  never sent while chunks of the set remain unscanned.
+  The `(distance, id)` cursor orders the pages of one round only, and each new round starts its own order. A record
+  belongs to the round of its first candidate chunk in (Hamming distance, chunk key) order, so a later round leaves out
+  every record that has a candidate chunk at or before that round's start key (the start key is the last candidate
+  returned): a tenant-led `NOT EXISTS` on the same record under the statement's own conditions (the embedder, the
+  scope, the path list, the via reference and the grant and consent terms of parts 4 and 5), so a chunk the caller may
+  not search never hides a record, needing nothing in the cursor beyond the two keys. SE6 tests both cases beside R5:
+  a nearer record found in a later round is still answered, and a record answered in the first round never comes back
+  through another of its chunks.
+- **`exact: true`** on any search runs the exact path whatever the set's size, as an exact count is always reachable
+  beside a capped one; it is paged the same way and runs on the scanners' lane with its fair share, inline while its
+  sets together hold at most `ZN_FIND_INLINE_ROWS` 768-dimension equivalents and as a job of the caller past that (part
+  10), so its size never meets the lane's statement timeout as a refusal.
+
+**HNSW, recorded and not built** (SE1). The bullets below apply only if a one-tenant HNSW index is ever built, after
+the owner grants the exception below. SE1's numbers for that case: `ZN_SEARCH_ANN_EF` 200 (recall at 10 of 0.984 on
+300,000 clustered chunks in about 7 ms, against 0.964 at 100); builds by `zn maintain` run serially
+(`max_parallel_maintenance_workers = 0`) unless the server's shared memory (`/dev/shm`) is at least
+`maintenance_work_mem`, since a parallel build asks for a segment of that size and failed with an error on Docker's
+64 MB default, and each build sets `maintenance_work_mem` from the set's size (about 2.6 KB a chunk at 768 dimensions)
+within an operator cap; a build takes about 1.3 ms a chunk on a loaded 2-core server, so the pass is resumable and
+bounded per run.
+
+- **When.** A set whose `rows` passes `ZN_SEARCH_EXACT_ROWS` (50,000, SE1) is
   marked `grow` by the consumer in the same wave that crossed it. `zn maintain`, on the owner connection (rule 19
   allows DDL there), finds such sets on its per-tenant walk (the walk retention uses, 7.11 part 6) and builds the
   partial index `CREATE INDEX CONCURRENTLY ... USING hnsw ((vec::halfvec(<dims>)) halfvec_cosine_ops) WHERE tenant_id =
   <t> AND embedder = <e>` (the cast gives the index its size; the predicate's numbers are ids rendered by zn-sql as
-  typed literals, never caller text), then marks `index_state` `ready`. A set that shrinks below half the bound loses
+  typed literals, never caller text), then marks the set's `index_state` `ready` (a column added with HNSW). A set that
+  shrinks below half the bound loses
   its index on the next run. An embedder retired drops its indexes.
 - **How a search uses it.** The partial index is used only when the planner can prove its predicate, so a large set's
   statement carries its tenant and embedder as literals (one prepared statement per large set, in the bounded prepared
@@ -23011,17 +23077,15 @@ chunks the tenant has and how many of them the caller may read, never on where u
   The caller's scope, the path list and the cursor are filters of the same index scan, so the iterative scan keeps
   going until it has a page of readable chunks, in distance order. The answer says `exact: false`.
 - **How many.** Every partial index on a table is considered when a statement on it is planned and every insert checks
-  each predicate, so the count per table is bounded by `ZN_SEARCH_ANN_INDEXES` (placeholder 64, set by SE1's planning
-  bench). A set that passes the bound when no place is left stays exact (complete, slower) and is counted in
+  each predicate, so the count per table is bounded by `ZN_SEARCH_ANN_INDEXES` (64; SE1 measured about 2.9 µs of
+  planning per partial index on every statement on the table, 0.22 ms at 64 and 0.77 ms at 256). A set that passes the
+  bound when no place is left stays exact (complete, slower) and is counted in
   `zn_search_sets_waiting`; when that metric fires, the next step is a list partition per large tenant (`PARTITION BY
   LIST (tenant_id)` with a default partition for the rest; a tenant moved by copy, a `CHECK (tenant_id <> <t>)` added
   `NOT VALID` and validated on the default so the attach skips its scan, then the attach and the check dropped),
   designed here and built only then.
 - **Completeness** (rule 18: data is never capped). An approximate page may miss a near record (recall below 1); it is
-  never presented as exact. `exact: true` on any search runs the exact path whatever the set's size, as an exact count
-  is always reachable beside a capped one; it is paged the same way and runs on the scanners' lane with its fair share,
-  inline while its sets together hold at most `ZN_FIND_INLINE_ROWS` chunks and as a job of the caller past that (part
-  10), so its size never meets the lane's statement timeout as a refusal.
+  never presented as exact. `exact: true` works as for the pre-scan (above).
   When an approximate scan stops at `hnsw.max_scan_tuples` with less than a page, the answer is not cut: it continues
   on the exact path from the last `(distance, id)` and says `exact: false` for the page, since earlier pages may have
   skipped a nearer record.
@@ -23029,8 +23093,9 @@ chunks the tenant has and how many of them the caller may read, never on where u
 **The exception to rule 8.** Rule 8 says `tenant_id` leads every key and index and lists one exception (7.1's
 cross-tenant functions and their two indexes). An HNSW index whose predicate names one tenant holds only that tenant's
 rows and is safer than a shared index, but it is not led by `tenant_id`, so it is a second exception that CLAUDE.md
-must list. That is the owner's to grant: SE6 is built only after it, and until then every set stays on the exact path,
-so nothing else waits. If granted, the exception is exactly this: an index of the `hnsw` method on a `__embed` table
+must list. That is the owner's to grant, and it is needed only if HNSW is ever built: SE6 is the pre-scan (SE1),
+which keeps every index tenant-led, so nothing waits for it. If granted, the exception is exactly this: an index of the
+`hnsw` method on a `__embed` table
 whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test fails on any index that is neither
 `tenant_id`-led, nor one of 7.1's two, nor of this shape.
 
@@ -23074,9 +23139,11 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   count), so a hidden embedded field is not revealed by the error. A record the caller cannot read is simply not a
   hit, exactly like a missing one.
 - **Timing.** The exact path's cost depends on the tenant's chunk count and the caller's readable count, both already
-  visible to the caller through counts, never on unreadable rows near the query. The approximate path walks past
-  filtered-out chunks near the query, at one distance each, bounded by `hnsw.max_scan_tuples`: the residual is that
-  work, inside the noise of one request, and it reveals nothing a statement count or answer would. Tests assert the
+  visible to the caller through counts, never on unreadable rows near the query. The pre-scan's cost depends on the
+  same two counts, since the scope filters the sign vectors before the candidates are taken (part 4). An HNSW scan, if
+  ever built, would walk past filtered-out chunks near the query, at one distance each, bounded by
+  `hnsw.max_scan_tuples`: the residual is that work, inside the noise of one request, and it reveals nothing a
+  statement count or answer would. Tests assert the
   same code, body and statement count with an unreadable record next to the query and with none (no wall-clock bound,
   which flakes on CI).
 - **AI acts as the caller** (rule 10). `find` is a read tool, `ai: auto`; the embedding consumer is no AI path (it
@@ -23089,12 +23156,19 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   `docs/design.md`. A POST as `find` is, never a query string, so what a person types never lands in proxy logs,
   access logs or browser history. One statement answers a page of sections: for the next `ZN_LAUNCHER_MODELS` models
   (12) of the caller's readable models with `search`, in the registry's stable order, one branch each: `matches` with
-  the query as word prefixes over the caller's readable search fields, under scope, ranked, `ZN_LAUNCHER_PER_MODEL`
+  the query as word prefixes over the caller's readable search fields, under scope, ranked within the first
+  `ZN_LAUNCHER_RANK_ROWS` matches in `id` order (1,000, its own window: SE1 below), `ZN_LAUNCHER_PER_MODEL`
   hits (5) plus one, and a capped count (`ZN_LAUNCHER_COUNT_CAP`, 100, shown "100+"). `next` names the next models.
   Menus and actions come from the cached registry surface for the caller's roles, matched in process with no
   statement. Reason for sections per model over one global ranking: it is what the launcher shows (one section per app
   with "N more"), it keeps each branch a short index read, and a section's "more" opens that model's list with the
   same `matches` filter, where paging has no end: nothing is ever capped, the launcher only shows the first few.
+  SE1 (12 branches as one statement, on a loaded 2-core server): 14 to 48 ms for a tenant of 1,000 rows a model beside
+  one of 1,000,000; for a 1,000,000-row model 66 to 75 ms with a common word at a 2,000-row window and 346 to 360 ms at
+  10,000, and 190 to 380 ms for a word in 5% of the rows, which takes the index's bitmap path whatever the window. So
+  the launcher's budget is set per fixture (part 13) and `ZN_LAUNCHER_MODELS` stays 12: fewer branches would hide
+  models from every user to save time on a rare large one. Planning the 12 branches took 5 to 10 ms, so the statement
+  is prepared.
 - **By meaning.** When the tenant has an active embedder and the flag `zn.search.meaning` is on, the launcher loads a
   second, lazy part (4.1): `find` over the caller's readable embedded models, one embedding call (none on a cached
   query) and one statement. It is off by default because each query costs a model call.
@@ -23109,44 +23183,68 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   the model itself for all readable `search` fields). The text is parsed by our own small parser in `zn-engine`
   (words, quoted phrases, a leading `-` to exclude, and a prefix match on the last word for type-ahead when it has at
   least `ZN_SEARCH_PREFIX_MIN` characters, a whole-word match below that, never a refusal) into a tsquery
-  built from bound parameters (`to_tsquery('simple', ...)` of each escaped term, joined with `&`, `<->` and `!`), so
-  user text never reaches the tsquery syntax. Over `ZN_SEARCH_QUERY_BYTES` (1,024) or `ZN_SEARCH_QUERY_TERMS` (32) it
+  built from bound parameters (each escaped term, prefixed with the tenant as the stored words are (below), cast as a
+  tsquery literal, joined with `&`, `<->` and `!`; never `to_tsquery('simple', ...)` of the prefixed text, whose parser
+  splits it at the `_`), so user text never reaches the tsquery syntax. Over `ZN_SEARCH_QUERY_BYTES` (1,024) or
+  `ZN_SEARCH_QUERY_TERMS` (32) it
   is refused (`400 ZN-H886`), never cut.
 - **Ranking.** An order term `rank` (only beside a `matches` filter, `ZN-H886` otherwise) orders by `ts_rank_cd` over
   the readable matched fields, each given a weight by its place in `search`: the first three fields `A`, `B` and `C`,
   every later field `D` (the function has four weights, so fields past the third rank alike), ties by `id`. A rank is
   computed for each row it orders, so the rows ranked per page are bounded by **windows over the id keyset**: the
-  matches are taken in `id` order in windows of `ZN_SEARCH_RANK_ROWS` (10,000, the capped count's bound), the rows of
+  matches are taken in `id` order in windows of `ZN_SEARCH_RANK_ROWS` (2,000, SE1 below), the rows of
   one window are ranked and paged by `(rank, id)`, and when a window is used up the next starts after its last id. The
   cursor holds the window's first and last ids, the rank and the id, so default paging walks every match, window after
-  window, and nothing past the first window is ever out of reach (rule 18). A window's step costs the matches' ids past
-  its start (the bitmap of the GIN scan, kept to the window by a top-N on `id`, with no rank computed) plus one rank per
-  row of the window, measured in SE1 at 1,000,000 matches. With one window (at most `ZN_SEARCH_RANK_ROWS` matches) the
+  window, and nothing past the first window is ever out of reach (rule 18). A window's step is not a read of ids
+  alone (SE1 at 1,000,000 matches): the planner either walks the primary key in `id` order and checks each row's
+  words, reading `window / frequency` rows (cheap for a common word), or takes the GIN bitmap, which fetches the row
+  of every match past the start before the top-N on `id` (cheap for a rare one); then one rank per row of the window.
+  The worst case is a word in 2 to 5% of the rows: a 10,000-row window took 384 ms there and a 2,000-row window 44 ms
+  (a word in every row: 19 ms and 5 ms; full rank of 1,000,000 matches: 1.9 s). Hence 2,000. With one window (at most
+  `ZN_SEARCH_RANK_ROWS` matches) the
   order is the exact rank order; with more the answer says `ranked: windows`, and `rank_exact: true` ranks every
   match as one order, as an exact count is reachable beside a capped one: inline while the capped count of matches
   (composed into the same statement) is at most `ZN_SEARCH_RANK_INLINE_ROWS`, and as a job of the caller past it
   (part 10), never refused for its size. Without `rank`, `matches` is a plain filter and the list keeps its own order
   and indexes.
+- **Stored words** (SE1, lead 2026-12-28; a contract change made first and alone, before SE2). Each `search` field
+  gets a plain nullable `tsvector` column `<column>__tv` holding its words with each word prefixed by the tenant id
+  (`<tenant>_<word>`, through one immutable SQL function over `to_tsvector('simple', <column>)`). zn-sql's write
+  statements set it in the same statement as the field, so an overwrite or an erasure rewrites it with no step of its
+  own, and a backfill job fills the rows that exist (section 5: expand, backfill, then the index). It is not a
+  generated column: adding a stored one rewrites the table (rule 18 forbids that on large tables), and Postgres 18's
+  virtual generated columns cannot be indexed. Reasons, measured: ranking over the expression index recomputes
+  `to_tsvector` for every ranked row (a 10,000-row window in 518 ms against 19 ms over stored words; a launcher branch
+  over 1,000 rows in 50 to 92 ms against 3 to 6 ms); writing costs the same or less (two search fields: 150 µs a
+  row inserted against 206 µs, against 102 µs with no text index), for 2.6 times the heap; and the tenant prefix makes
+  every word's postings one tenant's (below).
 - **Index.** The planner builds, for each `search` field, `<table>__<column>__tx`: `GIN (tenant_id,
-  to_tsvector('simple', <column>))`, `CONCURRENTLY` (R1 on a table that may hold rows, R0 on a new one), with
+  <column>__tv)`, `CONCURRENTLY` (R1 on a table that may hold rows, R0 on a new one), with
   `btree_gin` giving GIN the `tenant_id` column. That keeps rule 8's catalog shape (`tenant_id` is the index's first
-  column, and every statement holds the tenant's condition), but it does **not** isolate cost: a GIN index looks up
+  column, and every statement holds the tenant's condition). Without the tenant prefix it would **not** isolate cost: a
+  GIN index looks up
   each key's posting list on its own whatever the column order, so a word's list, and for a prefix term the lists of
   every word it covers, spans every tenant and is read before it meets the tenant's list. A common word or a short
-  prefix in a small tenant can therefore read a large tenant's postings, once per launcher branch. The bounds: the
-  prefix floor `ZN_SEARCH_PREFIX_MIN` (above); SE1 measures a small tenant's statement beside a tenant of 1,000,000
-  rows (a common word, a prefix at the floor, the twelve launcher branches); SE2's test counts the shared buffers the
-  small tenant's statement reads (`EXPLAIN (ANALYZE, BUFFERS)`) beside an empty other tenant and beside the large one,
-  and fails when the second count exceeds the bound SE1 sets from the small tenant's own rows. Where the shared index
-  cannot meet that bound, the fallback is part 4's list partition for the large tenant (SE7): its rows and their text
-  indexes move to a partition of their own, so the other tenants' index no longer holds its postings. This is the
-  "text index with text search" section 5 promised for search fields; an index on the source table means no copy, no
-  consumer lag and nothing for an erasure to reach. `btree_gin` ships with Postgres (PostgreSQL licence), is created
-  by the install executor like pgvector, and gets its `DEPENDENCIES.md` row in SE1, which also measures the index's
-  write cost per insert.
+  prefix in a small tenant can therefore read a large tenant's postings, once per launcher branch. SE1, a tenant of
+  1,000 rows beside one of 1,000,000 (generic plans, as prepared statements get): a whole word is isolated by GIN's
+  fast scan (5 index buffers beside an empty tenant, 9 beside the large one, even for a word in all 1,000,000 rows),
+  but a prefix is not, since a partial match collects every matching word's postings of every tenant (at the floor of
+  3 letters: 5 buffers and 0.4 ms against 181 buffers and 40 ms); with tenant-prefixed words the same prefix read 7
+  buffers in 0.5 ms. So the prefix floor `ZN_SEARCH_PREFIX_MIN` (above) bounds only a tenant's own cost, and SE2's
+  test counts the index buffers the small tenant's statement reads (`EXPLAIN (ANALYZE, BUFFERS)`) beside an empty
+  other tenant and beside the large one, for a whole word and a prefix at the floor, and fails when the second count
+  exceeds the first by more than 8. Part 4's list partition for a large tenant (SE7) is no longer needed for text. This
+  is the
+  "text index with text search" section 5 promised for search fields; words and index on the record's own row and
+  table mean no separate store, no consumer lag and no erasure step of their own. `btree_gin` 1.3 ships with Postgres
+  (PostgreSQL licence) and has
+  its `DEPENDENCIES.md` row (SE1): its `tenant_id` column added no measurable write cost. It is a trusted extension
+  and pgvector is not (creating it needs a superuser), but both are created only by the install executor on the owner
+  connection (rule 19).
 - **pg_textsearch** (the stack table) is not used by the first build: it would give ranked top pages from the index
-  itself; it is adopted only if SE1's numbers show ranking at `ZN_SEARCH_RANK_ROWS` too slow, after the checks of
-  section 10 and a measurement that a small tenant's cost beside a large one stays within SE1's bound.
+  itself; it is adopted only if ranking at `ZN_SEARCH_RANK_ROWS` measures too slow, after the checks of section 10 and
+  a measurement that a small tenant's cost beside a large one stays within the bound above. SE1 found stored words and
+  2,000-row windows within budget, so nothing asks for it now.
 
 **8. Embedding computation: the consumer.**
 
@@ -23193,10 +23291,12 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   what is there and says `filling: true`.
 - **Changing the embedder.** A new embedder builds beside the active one (both kept current by the consumer, the new
   one's backfill running); queries stay on the active one; when every set of the new one is `ready`, one transaction
-  makes it `active` and the old one `retired`; a job deletes the retired chunks in pages, starting no sooner than
+  makes it `active` and the old one `retired`; a job deletes the retired chunks and their sign vectors in pages,
+  starting no sooner than
   `ZN_EMBED_CACHE_TTL_MS` after the switch (a process still serving the old embedder from its cache within that time
   finds its rows whole), then its sets and failed paths, and the embedder row last; `zn maintain` drops its
-  approximate indexes. Reason: vectors of two models cannot be compared, so a switch in place would make search wrong
+  approximate indexes (if HNSW is ever built). Reason: vectors of two models cannot be compared, so a switch in place
+  would make search wrong
   until the rebuild ends.
 - **Deletes, trash and restores.** A purge cascades to the chunks; a trashed record keeps its chunks, hidden by the
   scope's trash filter (the 7.13 amendment, part 1); an erasure deletes them (part 11).
@@ -23252,9 +23352,12 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
   writes by the consumer's lag). No chunk text, no vector. `job?` reads a page of a find that runs as a job (below).
 - **Inline or a job** (rule 18: a size is never a refusal). The exact work of one request is bounded over all its
   branches together: the `rows` of every set the branches would scan exactly, summed from the embedder cache, must be
-  at most `ZN_FIND_INLINE_ROWS` (a placeholder of 200,000 chunks, set by SE1 so the inline work fits the route's
-  latency budget with room under the scanners' lane statement timeout). 32 models of 20,000 chunks each (640,000
-  distances) are past it. Past it the request does not scan: it answers `202` with a job id. The same holds for
+  at most `ZN_FIND_INLINE_ROWS` (100,000, counted in 768-dimension equivalents: a set's `rows` times its size over
+  768, since the cost is linear in the size; SE1: 100,000 chunks of 768 in 249 ms and 50,000 of 1,536 in about 210 ms
+  while in memory, where 200,000 would have taken about 500 ms, so the inline work fits the route's latency budget
+  with room under the scanners' lane statement timeout). The pre-scanned sets count apart, against
+  `ZN_FIND_PRESCAN_ROWS` in the same units (part 4). 32 models of 20,000 chunks each (640,000 distances) are past it.
+  Past it the request does not scan: it answers `202` with a job id. The same holds for
   `rank_exact: true` (part 7) past `ZN_SEARCH_RANK_INLINE_ROWS` matches, found by the capped count composed into the
   statement. The job is a caller-carrying framework job, `zn.search.exact` (2.3, the caller's rights at run time, and
   the mask when an AI path started it), on the scanners' lane with the tenant's share. It makes its own query call
@@ -23282,7 +23385,8 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
 **11. Erasure, retention, restore and moves.**
 
 - **Erasure** (7.11's `REACH`, `Excluded`): the reached records' rows in each `__embed` table are deleted in the
-  erasure's page, and so are rows whose `via` is a reached record; the consumer rebuilds them from the erased record.
+  erasure's page, and so are rows whose `via` is a reached record, with their sign vectors (part 4); the consumer
+  rebuilds them from the erased record.
   The text indexes are on the record's own columns, so they follow the erasure with no step of their own. The query
   cache holds what a person typed, not record values, and expires by its time bound; `zn_search_result` and
   `zn_embed_failed` hold ids and scores or codes only, never a value.
@@ -23293,12 +23397,17 @@ whose predicate is `tenant_id = <one literal>` and an embedder; a catalog test f
 **12. Limits and settings** (rule 18; each named with a documented default and range, `ZN-H887` or `ZN-J790` outside
 its range at start, a test at the limit; none caps data, each bounds a page, a batch, a call or memory and the work
 continues in the next): `ZN_SEARCH_QUERY_BYTES` 1,024 (64 to 16,384), `ZN_SEARCH_QUERY_TERMS` 32 (1 to 256),
-`ZN_SEARCH_PREFIX_MIN` 3 (1 to 16), `ZN_SEARCH_RANK_ROWS` 10,000 (100 to 1,000,000), `ZN_SEARCH_RANK_INLINE_ROWS`
-100,000 placeholder (1,000 to 10,000,000, at least `ZN_SEARCH_RANK_ROWS`), `ZN_FIND_INLINE_ROWS` 200,000 placeholder
-(1,000 to 100,000,000), `ZN_SEARCH_JOB_HITS` 1,000 (10 to 100,000), `ZN_SEARCH_RESULT_KEEP_S` 3,600 (60 to 86,400),
-`ZN_SEARCH_EXACT_ROWS` 20,000 placeholder (1,000 to 10,000,000), `ZN_SEARCH_ANN_EF` 100 (10 to 1,000),
-`ZN_SEARCH_ANN_MAX_TUPLES` 20,000 (1,000 to 1,000,000), `ZN_SEARCH_ANN_INDEXES` 64 placeholder (1 to 1,000),
-`ZN_LAUNCHER_MODELS` 12 (1 to 64), `ZN_LAUNCHER_PER_MODEL` 5 (1 to 50), `ZN_LAUNCHER_COUNT_CAP` 100 (10 to 10,000),
+`ZN_SEARCH_PREFIX_MIN` 3 (1 to 16), `ZN_SEARCH_RANK_ROWS` 2,000 (100 to 1,000,000), `ZN_SEARCH_RANK_INLINE_ROWS`
+20,000 (1,000 to 10,000,000, at least `ZN_SEARCH_RANK_ROWS`; SE1: a full rank of 5,400 matches took 16 ms and of
+53,000 770 ms), `ZN_FIND_INLINE_ROWS` 100,000 (1,000 to 100,000,000, 768-dimension equivalents),
+`ZN_SEARCH_JOB_HITS` 1,000 (10 to 100,000), `ZN_SEARCH_RESULT_KEEP_S` 3,600 (60 to 86,400),
+`ZN_SEARCH_EXACT_ROWS` 50,000 (1,000 to 10,000,000, 768-dimension equivalents, at most `ZN_FIND_INLINE_ROWS`),
+`ZN_SEARCH_PRESCAN_CANDIDATES` 400
+(10 to 10,000, more than `ZN_FIND_PAGE_MAX`), `ZN_FIND_PRESCAN_ROWS` 1,000,000 (10,000 to 1,000,000,000,
+768-dimension equivalents), only if HNSW is ever built (part 4): `ZN_SEARCH_ANN_EF` 200 (10 to 1,000),
+`ZN_SEARCH_ANN_MAX_TUPLES` 20,000 (1,000 to 1,000,000) and `ZN_SEARCH_ANN_INDEXES` 64 (1 to 256),
+`ZN_LAUNCHER_MODELS` 12 (1 to 64), `ZN_LAUNCHER_RANK_ROWS` 1,000 (100 to 100,000), `ZN_LAUNCHER_PER_MODEL` 5 (1 to 50),
+`ZN_LAUNCHER_COUNT_CAP` 100 (10 to 10,000),
 `ZN_FIND_MODELS` 32 (1 to 256), `ZN_FIND_PAGE_MAX` 100 (1 to 1,000), `ZN_FIND_PER_MINUTE` 60 (1 to 10,000),
 `ZN_FIND_TENANT_PER_MINUTE` 600 (1 to 100,000), `ZN_FIND_SLOTS_PER_TENANT` 4 (1 to 64), `ZN_EMBED_CHUNK_BYTES` 2,000
 (256 to 32,768), `ZN_EMBED_CHUNK_OVERLAP_BYTES` 200 (0 to a quarter of the chunk), `ZN_EMBED_BATCH_RECORDS` 100 (1 to
@@ -23307,8 +23416,9 @@ continues in the next): `ZN_SEARCH_QUERY_BYTES` 1,024 (64 to 16,384), `ZN_SEARCH
 `ZN_EMBED_SLOTS` 8 (1 to 256) and `ZN_EMBED_SLOTS_PER_TENANT` 2 (1 to 64), `ZN_EMBED_BACKFILL_PAGE` 1,000 (10 to
 10,000), `ZN_EMBED_BACKFILL_PAUSE_MS` 50 (0 to 60,000), `ZN_EMBED_QUERY_CACHE_BYTES` 4 MiB (64 KiB to 256 MiB),
 `ZN_EMBED_QUERY_CACHE_S` 300 (1 to 3,600), `ZN_EMBED_CACHE_ENTRIES` 100,000 (1,000 to 10,000,000),
-`ZN_EMBED_CACHE_TTL_MS` 10,000 (0 to 60,000). The four placeholders are replaced by SE1's measured values in the same
-pull request that measures them. Server settings outside their range stop the server (`ZN-H887`), the worker's stop
+`ZN_EMBED_CACHE_TTL_MS` 10,000 (0 to 60,000). SE1 (#457) replaced the four placeholders with measured values and
+added the pre-scan's and the launcher window's settings. Server settings outside their range stop the server
+(`ZN-H887`), the worker's stop
 the worker (`ZN-J790`).
 
 **13. Round trips and calls** (rule 17; each route counted with `zn_testkit::Budget` in `roundtrips.rs`, a test failing
@@ -23316,8 +23426,8 @@ above or below):
 
 - A record `search` with `matches`: the same statement count as the same `search` without it (1).
 - The launcher: 1 statement for a page of sections, 0 model calls; its meaning part: as `find`.
-- `find`, with the embedder cached: 1 statement on the exact path, 1 round trip on the approximate one (the `SET
-  LOCAL`s pipelined with the read, its statement count fixed by SE6), and 1 embedding call (0 cached), for one model
+- `find`, with the embedder cached: 1 statement on the exact path and 1 on the pre-scan (part 4; an HNSW path, if
+  ever built, 1 round trip with its `SET LOCAL`s pipelined), and 1 embedding call (0 cached), for one model
   or 32; with the embedder not cached, 1 statement and 1 round trip more (the embedder read, which also decides
   `ZN-H889`, one per tenant however many finds miss at once); a 401 or 403 from the provider, 1 statement and 1 call
   more (the fresh read and the retry). Past the inline bound: 1 statement (the job's enqueue) and 0 calls at the
@@ -23329,16 +23439,21 @@ above or below):
 - Embedder routes: create 2 statements (the provider entry with its sealed secret rows and the tenant's data key, then
   the wave with the audit append) with the test call between them; activate and retire 1 wave each with the audit
   append; list 1.
-- **Latency budgets** (rule 20), placeholders SE1 replaces with measured numbers and the bench gate holds in
-  instructions: the launcher's page 50 ms, a record search with `matches` and `rank` at one full window 100 ms, and an
-  inline `find` at `ZN_FIND_INLINE_ROWS` chunks 300 ms (p95 on the fixture database), each with room under the
-  scanners' lane statement timeout; work past the inline bounds is a job and never meets that timeout.
+- **Latency budgets** (rule 20), set from SE1's numbers, the bench gate holding them in instructions (p95 on the
+  fixture database, each with room under the scanners' lane statement timeout; work past the inline bounds is a job
+  and never meets that timeout): the launcher's page 50 ms for models up to 100,000 rows and 250 ms for a
+  1,000,000-row model (part 6), re-measured on CI-like load once the stored words are built, since SE1 ran at load 8;
+  a record search with `matches` and `rank` at one full window 100 ms (SE1's worst: 44 ms); an inline `find` at
+  `ZN_FIND_INLINE_ROWS` 300 ms (SE1: 249 ms in memory); a pre-scanned `find` at `ZN_FIND_PRESCAN_ROWS` 500 ms (SE1:
+  the scan alone 390 ms at load 10), a placeholder SE6 replaces from the whole statement measured (the scan, the join
+  to the records under scope and the rerank).
 - AI calls are counted at the stub provider; sandbox calls: none.
 
 **14. Metrics** (rule 20; never a tenant, model or query label): `zn_search_requests_total{route,outcome}`,
 `zn_search_seconds{route}`, `zn_search_rows_scanned` (chunks per exact search, histogram),
-`zn_search_ann_total{outcome}` (page, short, exact continuation), `zn_search_sets{state}` and `zn_search_sets_waiting`
-(large sets without an index), `zn_embed_texts_total{outcome}` (sent, reused, skipped),
+`zn_search_ann_total{outcome}` (pre-scanned pages; with HNSW also page, short, exact continuation),
+`zn_search_sets{state}` and `zn_search_sets_waiting` (with HNSW only: large sets without an index),
+`zn_embed_texts_total{outcome}` (sent, reused, skipped),
 `zn_embed_calls_total{outcome}`, `zn_embed_call_seconds`, `zn_embed_tokens_total`, `zn_embed_lag_seconds` (oldest
 unprocessed change), `zn_embed_backfill_rows_total`, `zn_embed_query_cache_total{result}` and its bytes,
 `zn_embed_cache_total{result}` (hit, miss, dropped), `zn_embed_failed_total`, `zn_embed_cursor_reset_total` (a cursor
@@ -23355,8 +23470,9 @@ same (`ZN-H880`, same body and count); a field the caller cannot read never matc
 canary word only in that field finds nothing); a chunk reached through an unreadable referenced record never ranks; a
 trashed record is not a hit and is again after a restore; a held or suspended tenant is refused on every route and its
 consumer and backfill wait; another tenant's rows are unreachable with a forged tenant in every input, on both paths,
-and a catalog test fails on any index whose first column is not `tenant_id`, that is not 7.1's, and that is not (after
-SE6) a one-tenant HNSW; on both AI channels, a canary word held only in a masked personal `search` field finds
+and a catalog test fails on any index whose first column is not `tenant_id` and that is not 7.1's (nor, only if HNSW
+is ever built, a one-tenant HNSW); on both AI channels, a canary word held only in a masked personal `search` field
+finds
 nothing, ranks nothing and answers exactly as an absent word does (same code, body and statement count), while the
 person's own call finds it; a find job read by another user answers like a missing job, and a record made unreadable
 after the job ran is not in its pages; a provider secret rotated or deleted and an embedder retired are not used by
@@ -23373,12 +23489,15 @@ stub (asserted at the stub, which also asserts that a consented path in the same
 **16. Migrations** (section 5; framework migrations with the next free numbers when built, no owner approval needed,
 owner 2026-12-15): all expand steps. R0: `zn_embedder` (with its `(tenant_id, provider)` index), `zn_embed_set`,
 `zn_embed_failed` and `zn_search_result` (time-partitioned, 7.7): new tenant-led tables, composite keys, FORCE RLS;
-the `vector` and `btree_gin` extensions by the install executor (pgvector is pre-approved, section 10; at least 0.8.0,
-part 4, the exact version fixed by SE1 from the release image). From the planner, per module change: `<table>__embed`
-for a model that gains `embed` (R0, a new table), its indexes, and the `__tx` text indexes (R1 on a table that may
-hold rows, built concurrently, each its own step). A model that drops `embed` soft-drops its table (section 5 "Drops
-are soft"). The approximate indexes are `zn maintain`'s, never a migration's, since they follow a tenant's data, not a
-release. Nothing contracts. The upgrade test (routine RO2) runs on each of these pull requests.
+the `vector` and `btree_gin` extensions by the install executor on the owner connection (pgvector is pre-approved,
+section 10; 0.8.7 from the release image, SE1, the floor 0.8.0 kept for iterative scans if HNSW is ever built;
+`btree_gin` 1.3). From the planner, per module change: `<table>__embed` for a model that gains `embed` (R0, a new
+table) with its sign vectors (part 4), its indexes, each search field's `<column>__tv` (a nullable column added with
+no rewrite, then filled by a backfill job) and the `__tx` text indexes over it (R1 on a table that may hold rows,
+built concurrently after the backfill, each its own step). A model that drops `embed` soft-drops its table (section 5
+"Drops
+are soft"). HNSW indexes, if ever built, would be `zn maintain`'s, never a migration's, since they follow a tenant's
+data, not a release. Nothing contracts. The upgrade test (routine RO2) runs on each of these pull requests.
 
 **17. Codes**, named by the design and assigned by each build pull request when it adds the row: `ZN-H880` `find`
 names a model it cannot search (unknown, unreadable, without `embed`, or none of its `embed` paths readable; one
@@ -23397,11 +23516,35 @@ batch split to its records); `ZN-J792` a record path whose text the provider ref
 the cursor advances); `ZN-J793` (logged) a consumer cursor older than the change log's oldest partition (the tenant's
 sets back to backfill); `ZN-J794`-`ZN-J799` left. `ZN-S376` a vector value refused by `zn-sql` before it is sent (its
 size differs from the set's, a value is not finite, or more than 4,000 dimensions); `ZN-S377` an approximate search's
-settings (`ef_search`, the scan bound) outside their range; `ZN-S378` a one-tenant index statement built for a set
-that has no ready index (a bug: the caller falls back to the exact path); `ZN-S379` left.
+settings (the pre-scan's candidates; with HNSW `ef_search` and the scan bound) outside their range; `ZN-S378` (HNSW
+only) a one-tenant index statement built for a set that has no ready index (a bug: the caller falls back to the exact
+path); `ZN-S379` left.
 
 **As built.** Each build pull request records here what it settled where this design left room (measured numbers, the
 statement counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
+
+- **SE1, the measurements** (#457, on a scratch database dropped after). The figures in the parts above come from
+  `EXPLAIN (ANALYZE, BUFFERS)` or the best of 3 runs on the development Postgres 18 with pgvector 0.8.7, on a 2-core
+  server compiling beside it (load 3 to 10), with the default 128 MB of shared buffers; times are rounded and run
+  about 2 to 4 times slower than an idle server would, while buffer counts do not depend on load. Vectors were
+  synthetic: uniform random ones, on which an approximate index finds almost nothing (HNSW recall at 10 of 0.05 to
+  0.26), and clustered ones (1,000 centres, neighbours at a cosine of about 0.6) standing in for real embeddings.
+  Lead decisions on them, 2026-12-28: every change in the parts above, the pre-scan instead of HNSW (part 4), the
+  stored words as a contract change made first and alone (part 7), the launcher's own window and budgets (parts 6
+  and 13), the inline bound in 768-dimension equivalents (part 10).
+- **Open risks**, each with the measurement that closes it:
+  - R1, memory: the exact path and the pre-scan read every chunk of a set, 15 to 30 times slower from disk than from
+    memory (40 to 85 µs a chunk), so the inline bounds hold only for sets that stay in memory. Closed by a measured
+    review on a server sized as production (shared buffers and memory) that re-runs part 4's exact path at 100,000
+    and 1,000,000 chunks cold and warm, and sets the operator's sizing guidance from it.
+  - R3, real embeddings: the pre-scan's recall (1.000 at 400 candidates) and HNSW's were measured on synthetic
+    clustered vectors only. Closed by measuring recall at 10 against exact on SE3's fixture with a real embedder's
+    vectors at 100,000 and 1,000,000 chunks, at 100 to 1,000 candidates, before `ZN_SEARCH_PRESCAN_CANDIDATES` is
+    fixed in SE6.
+  - R5, a record's least distance: the candidates are chunks, so a record with many chunks can fill several of
+    them and a page can hold fewer than `limit + 1` records. Closed by SE6 measuring, on a fixture with up to 50
+    chunks a record, how often 400 candidates give fewer records than a page, and testing the rule it then needs
+    (more candidates for that statement, or a next round past the last candidate's Hamming distance and key).
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -23417,15 +23560,23 @@ statement counts, the names of the functions and settings it added), as 7.6 and 
   matches, a small tenant's text statement beside a tenant of 1,000,000 rows (a common word, a prefix at
   `ZN_SEARCH_PREFIX_MIN`, the twelve launcher branches, shared buffers read), and the inline bounds
   (`ZN_FIND_INLINE_ROWS`, `ZN_SEARCH_RANK_INLINE_ROWS`) against the latency budgets. The numbers replace this
-  section's guesses and placeholders; `DEPENDENCIES.md` rows for pgvector and `btree_gin`.
-- SE2: text search: the `__tx` indexes from the planner, `matches` and `rank` in `zn-engine` and `zn-sql`, the record
+  section's guesses and placeholders; `DEPENDENCIES.md` rows for pgvector and `btree_gin`. Done in #457 ("As built"
+  above), which also measured the pre-scan that SE6 now builds.
+- SE1b (#906): the stored words contract (part 7), made alone and announced to every builder from SE2 on: the
+  `<column>__tv` physical name, the tenant-prefixing function, zn-sql writing the column in the same statement as its
+  field, its backfill job, and the tenant-prefixed tsquery literals. Tests: the column follows every write and an
+  erasure; a prefix term in a small tenant reads its own postings only.
+- SE2: text search: the `__tx` indexes over the stored words from the planner, `matches` and `rank` in `zn-engine` and
+  `zn-sql`, the record
   API, rank windows and `rank_exact` (its job comes with SE4's job kind), the launcher route with its sections and
   counts, the prefix floor, the budgets and metrics. Tests: the rule 19 tests that apply to text, the AI mask canary
-  among them; the shared buffers a small tenant's statement reads (`EXPLAIN (ANALYZE, BUFFERS)`) stay within SE1's
-  bound beside an empty and beside a 1,000,000-row tenant (part 7); default paging reaches a match past the first
+  among them; the index buffers a small tenant's statement reads (`EXPLAIN (ANALYZE, BUFFERS)`) beside a
+  1,000,000-row tenant stay within 8 of those beside an empty one, for a whole word and a prefix (part 7); default
+  paging reaches a match past the first
   window; `ZN-H886`, `ZN-H887` (the settings' start check, extended by each later step).
 - SE3 (after the change log): the vector store: `zn_embedder`, `zn_embed_set`, `<table>__embed` from the planner, the
-  embedder routes, the `openai_compatible` embedding call through 7.19's entry, the consumer, fan-out, backfill and the
+  embedder routes, the `openai_compatible` embedding call through 7.19's entry, the consumer (writing each chunk's sign
+  vector with it, part 4), fan-out, backfill and the
   embedder switch, the embedder cache and its drops, the split down to the record, `zn_embed_failed`, the cursor
   check against the retention, the retired embedder's cleanup, the `REACH` entries and their erase step. Tests: calls
   counted at the stub; a repeated value embedded once; an unchanged save sends nothing; a stale batch never
@@ -23444,19 +23595,20 @@ statement counts, the names of the functions and settings it added), as 7.6 and 
   `ZN-H884`, `ZN-H885`, `ZN-H888`, `ZN-H889`.
 - SE5: the bench gate entries and the `zn ui` and `zn check` tooling that inspect search (the launcher in `zn ui`, the
   sets and their states in `zn check --json` for a development tenant), so the tools do not lag the feature.
-- SE6 (only after the owner grants the rule 8 exception of part 4): the approximate path: `zn maintain` builds and
-  drops the one-tenant HNSW indexes, the literal statements, the iterative scan settings, the exact continuation, the
-  catalog test, `ZN-S377` and `ZN-S378`. Tests: recall against exact on the fixture above the measured floor; a short
-  scan continues exactly; another tenant's rows are never in the index; `exact: true` on a large set walks every
-  readable record.
-- SE7 (only when `zn_search_sets_waiting` fires, or when SE1 or SE2 shows a large tenant's text postings push a small
-  tenant past its bound): list partitions for large tenants, as part 4 describes, the text indexes per partition.
+- SE6: the approximate path, the pre-scan of part 4 (SE1; no owner exception needed): where the sign vectors live
+  (measured, a contract change made first), the statement, `ZN_SEARCH_PRESCAN_CANDIDATES` and
+  `ZN_FIND_PRESCAN_ROWS`, `exact: false`, and risks R3 and R5. Tests: recall against exact on the fixture above the
+  measured floor; the candidates are readable chunks only (an unreadable record next to the query changes nothing);
+  `exact: true` on a large set walks every readable record. HNSW (part 4) only if measured sets pass the pre-scan's
+  budget, after the owner grants the exception.
+- SE7 (only if HNSW is built and `zn_search_sets_waiting` fires): list partitions for large tenants, as part 4
+  describes. Text no longer needs them (part 7).
 
 **Section 12 concepts.** Apply: search index (Postgres text indexes on the records' own columns and pgvector in the
 tenant database, no external engine); database index (GIN with `btree_gin` putting `tenant_id` in each text index, the
-`__embed` keys, the digest and `(tenant_id, path, via)` indexes, the provider foreign key's index, one-tenant HNSW
-after the owner's answer; the text indexes keep rule 8's shape but not its cost isolation, bounded by the prefix floor
-and measured, with list partitions as the fallback); caching (the query vector cache with a TTL and a tenant share,
+`__embed` keys, the digest and `(tenant_id, path, via)` indexes, the provider foreign key's index, the tenant-led sign
+vectors of the pre-scan; tenant-prefixed stored words give the text indexes cost isolation beside rule 8's shape,
+measured in SE1; one-tenant HNSW recorded, not built); caching (the query vector cache with a TTL and a tenant share,
 single flight; the embedder cache of sealed bytes with single flight per tenant on a miss, dropped at once by the
 process that activates, retires or creates an embedder, updates or deletes a provider entry or sets, rotates or
 deletes its secret, and within its TTL everywhere else, a 401 or 403 forcing a fresh read; never results, which would
@@ -23479,6 +23631,8 @@ own tracked row, a tenant-led side table `(tenant_id, path, hop, via, record)` t
 middle record re-embeds what it reached); typo tolerance (pg_trgm) and stemming per language; hybrid ranking
 by rank fusion (the `matches` filter inside `find` covers text and meaning together); a reranking model; per-user
 search history; embedding inside the process with a local model (a large dependency, section 10); a second metric;
+a one-tenant HNSW index (part 4, recorded with SE1's numbers, revisited only if measured sets pass the pre-scan's
+budget);
 search over the timeline's messages as a framework default (a module declares `embed` on its own models); vectors for
 images.
 
@@ -27713,7 +27867,7 @@ the only store of facts (rule 6); everything else here is a projection, a transp
 | NoSQL | huge scale, flexible schema | not a store of facts (rule 6); flexible parts are typed `json` fields; projections (search, vectors, caches) may use other engines | design rule |
 | Saga pattern | one transaction across many services | a chain of jobs with the outbox and compensating steps, each idempotent, state in Postgres. Decided (D3, section 2.3 "External calls in a business flow"): reserve then confirm, where a committed state field is the lock, a schedule releases expired reservations and a late answer is compensated by another call | planned (needs the outbox; call definitions first) |
 | Object storage | images, video, large files | S3-compatible storage through `zn-egress` (Operator destination); Postgres keeps metadata and access; content-addressed per tenant, streamed through the server, checked in jobs, served from its own origin (section 7.8) | planned: designed (section 7.8), build next |
-| Search index | full-text search over large data | designed (section 7.21): text search on GIN indexes of the `search` fields on the records' own tables (`btree_gin` puts `tenant_id` in each, the `simple` configuration, a prefix floor, ranking in id windows; a list partition for a large tenant if measured), meaning search on pgvector chunk vectors per path in a `__embed` table per model, exact under a measured size (a job past the request's bound) and a one-tenant HNSW above it after the owner's rule 8 exception; rights inside the ranked statement; pg_textsearch and pg_trgm only if measured; an external engine only as a rebuildable projection | planned |
+| Search index | full-text search over large data | designed (section 7.21): text search on GIN indexes of the `search` fields' tenant-prefixed stored words on the records' own tables (`btree_gin` puts `tenant_id` in each, the `simple` configuration, a prefix floor, ranking in id windows), meaning search on pgvector chunk vectors per path in a `__embed` table per model, exact under a measured size (a job past the request's bound) and a pre-scan of tenant-led sign vectors above it (SE1; one-tenant HNSW recorded, not built); rights inside the ranked statement; pg_textsearch and pg_trgm only if measured; an external engine only as a rebuildable projection | planned |
 | Bloom filter | fast "definitely not present" checks at scale | in front of expensive misses (unknown tokens, cache negatives); never the only check, except the breached-password list (section 7.9, item 3: a binary fuse filter, no false negatives, a false positive only asks for another password). Egress's failed-name cache (section 7.2) and the unknown session tokens (section 7.1 "Unknown tokens") are bounded exact maps with a TTL for now, the Bloom filter their later form if they must remember more than they can hold | planned |
 | Idempotency key | a retried request must not act twice | job keys (built); a stable effect key per unit of an effect job, the same on every re-run, for the receiver's deduplication (built, section 2.3 "Effect jobs"); `Idempotency-Key` on API writes and actions (built, section 3 "Request keys"); on every webhook (the delivery id, stable across attempts and replays, section 7.15 part 5) and mail send, and on every module call through its receiver key and `dedupe` (planned, D3, section 2.3 "External calls in a business flow"); AI proposals and their apply (request keys in the scopes `chat`, `mcp` and `proposal`, apart from the record API's `api`, planned, section 7.19 part 4) | partly: API writes, actions and effect jobs |
 | Monitoring | knowing what the system is doing | rule 20: statements per request (the meter, private #38), sandbox time, pool and lock waits, slow queries, error rates per endpoint and tenant, alerts on budgets; readiness at /health/ready (built); waits, refusals, timeouts and reopens per connection lane counted in `Db::lanes` (built, section 8 "Limits per lane"), exported on the operator listener (built, section 8 "Observability as built": HTTP requests, time, statements and round trips per route, errors per code, lanes, fair slots, tenants, logs, process; one request line per request with tenant and user ids, never as labels); the job queue's depth (ready and running jobs, tenants with ready jobs, capped counts) read in one statement by `Db::queue_depth` (built, 7.1) and exported on a timer (built); job outcomes, retries, run time, queue wait and module logic time per job kind, and module logic run time and queue wait per route and on the request line (built, section 8 "Job and sandbox metrics"); alerts on budgets and traces with PR 2 | partly |
