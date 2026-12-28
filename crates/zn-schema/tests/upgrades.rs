@@ -1034,6 +1034,15 @@ fn an_expand_phases_foreign_keys_are_one_block_with_no_build_between() {
     let keys = key_positions(&fresh);
     assert_ne!(keys, Vec::<usize>::new(), "a key in every_kind");
     assert!(one_block(&keys), "{keys:?}");
+    let stages: Vec<Stage> = fresh
+        .steps
+        .iter()
+        .filter(|s| s.phase == Phase::Expand)
+        .map(|s| s.stage)
+        .collect();
+    for i in keys {
+        assert_eq!(stages[i], Stage::ForeignKey, "{stages:?}");
+    }
 }
 
 #[test]

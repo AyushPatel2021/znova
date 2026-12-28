@@ -22,19 +22,26 @@
 //! 8. the delete jobs' listing answers the ids of the tenants with a live delete job of the named
 //!    tables and nothing else, in keyset pages by a loose index scan, one statement a page;
 //! 9. the install's keys: the edge key a delete job's start tries shared and the install holds
-//!    exclusive, each tenant's phase key, and the delete action of a foreign key.
+//!    exclusive, each tenant's phase key, and the delete action of a foreign key;
+//! 10. the parked jobs' listing (#753);
+//! 11. the listing of the tenants behind a release answers the ids of the tenants, held or not, with
+//!     no finished data half since the release (nor one of its own target) and nothing else, in
+//!     keyset walks of at most 10,000 tenants with a marker row, one statement a walk, to the
+//!     application role only, its plan inside the function probing keys, the generic one too
+//!     (#849).
 mod common;
 
 use std::error::Error;
+use std::sync::{Arc, Mutex};
 
 use common::id;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{AsyncMessage, Client, NoTls};
 use zn_sql::across::{
     self, CASCADE_TENANTS_BODY, DEFAULT_ACROSS_ROLE, Due, DueTenant, MAX_CASCADE_LIMIT,
     MAX_CASCADE_MODELS, MAX_DEPTH_CAP, MAX_DUE_LIMIT, MAX_DUE_SCAN, MAX_HELD_LIMIT, READY_CAP,
     Resume,
 };
-use zn_sql::across::{MAX_PARKED_LIMIT, PARKED_TENANTS_BODY};
+use zn_sql::across::{MAX_BEHIND_LIMIT, MAX_PARKED_LIMIT, PARKED_TENANTS_BODY};
 use zn_sql::admin::Admin;
 use zn_sql::cascade::VALUE_TABLE;
 use zn_sql::control::Migrator;
@@ -93,6 +100,20 @@ async fn migrated() -> Result<(TestDb, Admin)> {
     })
     .await?;
     for entry in across::parked_migrations(&app, &across)? {
+        m.apply(&entry).await?;
+    }
+    // The tenants, the releases and the finished targets, then the listing of the tenants behind a
+    // release (#849).
+    let mut control = zn_sql::control::tenant_tables(None)?;
+    control.extend(zn_sql::control::release_tables()?);
+    control.extend(zn_sql::control::migrator::release_sync_column()?);
+    control.push(zn_sql::control::sync_table()?);
+    m.apply(&FrameworkMigration {
+        id: "server-0001-tenants",
+        ops: control,
+    })
+    .await?;
+    for entry in across::behind_migrations(&app, &across)? {
         m.apply(&entry).await?;
     }
     m.unlock().await?;
@@ -297,6 +318,7 @@ fn granted_columns() -> Result<Vec<String>> {
     let mut ops = across::functions(&app_role()?, &across_role()?)?;
     ops.push(across::held_function(&app_role()?, &across_role()?)?);
     ops.push(across::cascade_function(&app_role()?, &across_role()?)?);
+    ops.push(across::behind_function(&app_role()?, &across_role()?)?);
     for op in ops {
         let DdlOp::Function(f) = op else {
             return Err("only functions".into());
@@ -1877,4 +1899,306 @@ async fn parked_definer_one_descent_per_tenant_and_a_page_of_10000() -> Result {
         .sum();
     assert!(top < 60_000, "{top} buffers: {plan:?}");
     Ok(())
+}
+
+// ── tenants behind a release listed across tenants (decisions 7.1, #849) ──
+
+/// `n` tenants more in `zn_tenant` (ids from 1 in a fresh database).
+fn tenants(n: u32) -> String {
+    format!("INSERT INTO zn_tenant (name) SELECT 'tenant ' || g FROM generate_series(1, {n}) AS g;")
+}
+
+/// A release recorded `secs` from now (0: now) for the target of `key` (`None`: recorded before the
+/// key was); its id.
+async fn release(c: &Client, secs: i32, key: Option<&str>) -> Result<i64> {
+    let key = key.map_or_else(|| "NULL".to_owned(), |k| format!("'{k}'"));
+    let sql = format!(
+        "INSERT INTO zn_schema_release (phase, plan_sha256, state, created_at, sync_sha256) \
+         VALUES ('expanded', 'p', '{{}}', now() + make_interval(secs => {secs}), {key}) \
+         RETURNING id"
+    );
+    Ok(c.query_one(&sql, &[]).await?.get(0))
+}
+
+/// `tenant`'s data half finished `secs` from now (negative: before).
+fn synced(tenant: i64, secs: i64) -> String {
+    format!(
+        "INSERT INTO zn_tenant_sync (tenant_id, sync_sha256, synced_at) \
+         VALUES ({tenant}, 'k', now() + make_interval(secs => {secs})) \
+         ON CONFLICT (tenant_id) DO UPDATE SET synced_at = EXCLUDED.synced_at;"
+    )
+}
+
+fn ids(list: &[i64]) -> Vec<TenantId> {
+    list.iter().copied().map(TenantId).collect()
+}
+
+/// Behind: no finished data half, or one recorded before the release was (a tenant created after
+/// the release and never moved included), held or not (the install leaves out the tenants the
+/// holds' rule names itself), each listed once; a release that is not there leaves every tenant
+/// behind. The walk is a keyset page of tenants with a marker row, and a bound out of range is refused before
+/// anything is sent.
+#[tokio::test]
+async fn behind_definer_lists_the_tenants_without_a_finished_data_half_since_held_or_not() -> Result
+{
+    let (t, owner) = migrated().await?;
+    let c = raw(t.owner_url()).await?;
+    owner.script(&tenants(4)).await?;
+    let r = release(&c, 0, None).await?;
+    // 1 finished after the release, 2 before it, 3 never; 4 is held (and never finished, as a held
+    // tenant), listed all the same; 5 is created after the release and never moved; 6 finished
+    // after it.
+    owner
+        .script(&format!(
+            "{}{}{}{}{}",
+            synced(1, 1),
+            synced(2, -60),
+            tenants(2),
+            synced(6, 1),
+            "SELECT set_config('zn.tenant_id', '4', false); \
+             INSERT INTO zn_tenant_hold (tenant_id, code, message) VALUES (4, 'ZN-M089', 'held');",
+        ))
+        .await?;
+    let db = t.db();
+    let one = Budget {
+        statements: 1,
+        round_trips: 1,
+    };
+    let (page, sent) = measure(db.behind_tenants(r, None, 100)).await;
+    let page = page?;
+    one.check("behind_tenants at 6 tenants", sent)?;
+    assert_eq!(page.tenants, ids(&[2, 3, 4, 5]), "{page:?}");
+    assert_eq!((page.last, page.walked), (Some(TenantId(6)), 6));
+    // Pages of two tenants walked, each with its marker; the walk after the last is empty.
+    let mut walks = Vec::new();
+    let mut after = None;
+    loop {
+        let walk = db.behind_tenants(r, after, 2).await?;
+        walks.push((walk.tenants.clone(), walk.walked));
+        if walk.walked < 2 {
+            break;
+        }
+        after = walk.last;
+    }
+    assert_eq!(
+        walks,
+        [
+            (ids(&[2]), 2),
+            (ids(&[3, 4]), 2),
+            (ids(&[5]), 2),
+            (ids(&[]), 0)
+        ]
+    );
+    let none = db.behind_tenants(r, Some(TenantId(6)), 2).await?;
+    assert_eq!((none.tenants, none.last, none.walked), (vec![], None, 0));
+    assert_eq!(db.behind_pages(r, 2).await?, ids(&[2, 3, 4, 5]));
+    // A release recorded after every finished target, or one that is not there: every tenant.
+    let every = ids(&[1, 2, 3, 4, 5, 6]);
+    let later = release(&c, 3_600, None).await?;
+    assert_eq!(db.behind_pages(later, 100).await?, every);
+    assert_eq!(db.behind_pages(later + 1_000, 100).await?, every);
+    // A release recorded later for the target tenants 1, 2 and 6 finished (key `k`): they ran every
+    // data step of its target before it was recorded, so none of them is behind it; tenants 3, 4
+    // and 5 (no row) are. Another key is judged by time alone.
+    let same = release(&c, 3_600, Some("k")).await?;
+    assert_eq!(db.behind_pages(same, 100).await?, ids(&[3, 4, 5]));
+    let other = release(&c, 3_600, Some("other")).await?;
+    assert_eq!(db.behind_pages(other, 100).await?, every);
+    for limit in [0, MAX_BEHIND_LIMIT + 1] {
+        let (refused, sent) = measure(db.behind_tenants(r, None, limit)).await;
+        assert_eq!(refused.map_err(|e| e.code()), Err("ZN-S390"));
+        Budget {
+            statements: 0,
+            round_trips: 0,
+        }
+        .check("a refused bound", sent)?;
+    }
+    Ok(())
+}
+
+/// Tenant ids and counts only: no other column of the listing, the across role reads only the
+/// columns granted (never a tenant's name or status, a plan, a release's state or a hold's
+/// message; the keys it reads are SHA-256 hashes), and another role
+/// may not call it. (That the application role reaches no control table is the server's start
+/// check, `ZN-H434`; this harness grants it the tables it makes.)
+#[tokio::test]
+async fn behind_definer_gives_tenant_ids_only_to_the_app_role_only() -> Result {
+    let (t, owner) = migrated().await?;
+    let o = raw(t.owner_url()).await?;
+    owner.script(&tenants(2)).await?;
+    let r = release(&o, 0, None).await?;
+    let c = raw(t.app_url()).await?;
+    let code = |r: std::result::Result<Vec<tokio_postgres::Row>, tokio_postgres::Error>| {
+        r.err().and_then(|e| e.code().map(|s| s.code().to_owned()))
+    };
+    let call = format!("FROM zn_behind_tenants({r}, NULL, 10)");
+    for column in [
+        "name",
+        "status",
+        "sync_sha256",
+        "synced_at",
+        "plan_sha256",
+        "id",
+    ] {
+        let read = c.query(&format!("SELECT {column} {call}"), &[]).await;
+        assert_eq!(code(read).as_deref(), Some("42703"), "no {column}");
+    }
+    let listed: i64 = c
+        .query_one(&format!("SELECT count(*) {call}"), &[])
+        .await?
+        .get(0);
+    assert_eq!(listed, 3, "two tenants behind and the marker");
+    o.batch_execute(&format!("SET ROLE \"{DEFAULT_ACROSS_ROLE}\""))
+        .await?;
+    let mut reads = Vec::new();
+    for (column, table) in [
+        ("name", "zn_tenant"),
+        ("status", "zn_tenant"),
+        ("plan_sha256", "zn_schema_release"),
+        ("phase", "zn_schema_release"),
+        ("state", "zn_schema_release"),
+        ("message", "zn_tenant_hold"),
+    ] {
+        let read = o
+            .query(&format!("SELECT {column} FROM {table} LIMIT 1"), &[])
+            .await;
+        reads.push((column, code(read)));
+    }
+    o.batch_execute("RESET ROLE").await?;
+    for (column, read) in reads {
+        assert_eq!(
+            read.as_deref(),
+            Some("42501"),
+            "the across role reads no {column}"
+        );
+    }
+    let peer = format!("{}_peer", t.name());
+    owner
+        .script(&format!("CREATE ROLE \"{peer}\" NOLOGIN"))
+        .await?;
+    o.batch_execute(&format!("SET ROLE \"{peer}\"")).await?;
+    let refused = o.query(&format!("SELECT tenant_id {call}"), &[]).await;
+    o.batch_execute("RESET ROLE").await?;
+    owner.script(&format!("DROP ROLE \"{peer}\"")).await?;
+    assert_eq!(code(refused).as_deref(), Some("42501"), "another role");
+    Ok(())
+}
+
+/// One statement per 10,000 tenants walked, and one more when their number is a multiple of it:
+/// 1 for none and for 9,999, 2 for 10,000 and 10,001. A walk of 10,000 tenants with every one
+/// behind reads a bounded number of buffers (a few per tenant: its index entry, and a probe of the
+/// finished targets' primary key). The plans inside the function, as a call runs them, probe keys
+/// and scan no table, the generic plan too.
+#[tokio::test]
+async fn behind_definer_walks_10000_tenants_a_statement() -> Result {
+    let (t, owner) = migrated().await?;
+    let c = raw(t.owner_url()).await?;
+    let r = release(&c, 0, None).await?;
+    let db = t.db();
+    let mut made = 0;
+    for (n, statements) in [(0, 1), (9_999, 1), (10_000, 2), (10_001, 2)] {
+        owner.script(&tenants(n - made)).await?;
+        made = n;
+        let (behind, sent) = measure(db.behind_pages(r, MAX_BEHIND_LIMIT)).await;
+        assert_eq!(behind?.len(), n as usize, "every tenant behind at {n}");
+        Budget {
+            statements,
+            round_trips: statements,
+        }
+        .check(&format!("behind_pages at {n} tenants"), sent)?;
+    }
+    // Most tenants up to date and some held, as in a real database: the held ones are listed too,
+    // and the finished targets are probed by their key, never scanned.
+    owner
+        .script(&format!(
+            "INSERT INTO zn_tenant_sync (tenant_id, sync_sha256, synced_at) \
+             SELECT g, 'k', now() + interval '1 minute' FROM generate_series(1, 9000) AS g; \
+             {}ANALYZE zn_tenant, zn_tenant_sync",
+            holds(9_001, 9_100, "ZN-M089")
+        ))
+        .await?;
+    assert_eq!(db.behind_pages(r, MAX_BEHIND_LIMIT).await?.len(), 1_001);
+    // The plans inside the function, as a call runs them: auto_explain logs each statement the call
+    // runs, at NOTICE so this session receives it. A walk of 1,500 tenants a call takes 7 calls,
+    // past the 5 custom plans after which the plan cache may keep a generic one; a walk with the
+    // generic plan forced proves that one too.
+    let (e, notices) = noticed(t.owner_url()).await?;
+    e.batch_execute(
+        "LOAD 'auto_explain'; SET auto_explain.log_min_duration = 0; \
+         SET auto_explain.log_nested_statements = on; SET auto_explain.log_analyze = on; \
+         SET auto_explain.log_buffers = on; SET auto_explain.log_level = notice",
+    )
+    .await?;
+    let call = e
+        .prepare("SELECT tenant_id, walked FROM zn_behind_tenants($1::int8, $2::int8, $3::int4)")
+        .await?;
+    for mode in ["auto", "force_generic_plan"] {
+        e.batch_execute(&format!("SET plan_cache_mode = {mode}"))
+            .await?;
+        let (mut after, mut listed, mut calls) = (None::<i64>, 0, 0);
+        loop {
+            let rows = e.query(&call, &[&r, &after, &1_500_i32]).await?;
+            calls += 1;
+            let marker = rows.last().ok_or("no marker")?;
+            listed += rows.len() - 1;
+            if marker.get::<_, i32>(1) < 1_500 {
+                break;
+            }
+            after = marker.get(0);
+        }
+        assert_eq!((listed, calls), (1_001, 7), "{mode}");
+    }
+    e.batch_execute("SET plan_cache_mode = auto").await?;
+    e.query(&call, &[&r, &None::<i64>, &10_000_i32]).await?;
+    let plans: Vec<String> = notices
+        .lock()
+        .map_err(|_| "notices poisoned")?
+        .iter()
+        .filter(|n| n.contains("zn_tenant_sync"))
+        .cloned()
+        .collect();
+    assert_eq!(plans.len(), 15, "a plan a call: {plans:?}");
+    for plan in &plans {
+        for table in ["zn_tenant_sync", "zn_tenant ", "zn_schema_release"] {
+            assert!(
+                !plan.contains(&format!("Seq Scan on {table}")),
+                "{table}: {plan}"
+            );
+        }
+    }
+    let plan: Vec<&str> = plans.last().ok_or("no plan")?.lines().collect();
+    let first = plan
+        .iter()
+        .find_map(|l| l.trim_start().strip_prefix("Buffers:"))
+        .ok_or_else(|| format!("no buffers: {plan:?}"))?;
+    let top: u64 = first
+        .split_whitespace()
+        .filter_map(|part| {
+            part.strip_prefix("hit=")
+                .or_else(|| part.strip_prefix("read="))
+                .and_then(|n| n.trim_end_matches(',').parse::<u64>().ok())
+        })
+        .sum();
+    // Measured: 29,115 buffers for 10,000 tenants, 9,000 of them up to date (about 3 each), in the
+    // generic plan, about 26 ms.
+    assert!(top < 60_000, "{top} buffers: {plan:?}");
+    Ok(())
+}
+
+/// A connection whose notices gather in the list returned with it (`auto_explain`'s plans, logged at
+/// `NOTICE`).
+async fn noticed(url: &str) -> Result<(Client, Arc<Mutex<Vec<String>>>)> {
+    let (client, mut conn) = tokio_postgres::connect(url, NoTls).await?;
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&notices);
+    tokio::spawn(async move {
+        while let Some(Ok(message)) = std::future::poll_fn(|cx| conn.poll_message(cx)).await {
+            if let AsyncMessage::Notice(n) = message
+                && let Ok(mut list) = sink.lock()
+            {
+                list.push(n.message().to_owned());
+            }
+        }
+    });
+    Ok((client, notices))
 }

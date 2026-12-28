@@ -183,7 +183,7 @@ fn refused_for(refusal: Option<&str>, role: &str, why: &str) -> bool {
     refusal.is_some_and(|m| m.starts_with("ZN-H497") && m.contains(role) && m.contains(why))
 }
 
-/// The install, queue and delete job tables and the cross-tenant functions (all five), owned by
+/// The install, queue and delete job tables and the cross-tenant functions (all six), owned by
 /// `zn_across`, as the start applies them.
 async fn with_listings(s: &Server) -> Result {
     let app = common::app_role()?;
@@ -197,6 +197,7 @@ async fn with_listings(s: &Server) -> Result {
             zn_sql::across::held_migrations(&app, &across)?,
             zn_sql::cascade::tenant_migrations(&app, &across)?,
             zn_sql::across::parked_migrations(&app, &across)?,
+            zn_sql::across::behind_migrations(&app, &across)?,
         ],
     )
     .await?;
@@ -235,13 +236,14 @@ fn an_across_role_that_could_read_across_tenants_never_serves() -> Result {
         ))
         .await?;
         let checks = async {
-            // A role fit in itself still owns none of the functions: refused for that, last.
+            // A role fit in itself still owns none of the functions: refused for that, last (the
+            // first reviewed signature by name, #849).
             let owns_none = across_refusal(&s, &role).await?;
             assert!(
                 refused_for(
                     owns_none.as_deref(),
                     &role,
-                    "function \"zn_cascade_tenants(text[], int8, int4)\""
+                    "function \"zn_behind_tenants(int8, int8, int4)\""
                 ),
                 "{owns_none:?}"
             );
@@ -259,7 +261,10 @@ fn an_across_role_that_could_read_across_tenants_never_serves() -> Result {
             // The real owner, security and search path of each reviewed function, and no other
             // definer function, are checked too (always restored, so the next case starts fit).
             let functions = function_cases(fit, &other);
-            for (change, why, restore) in functions.into_iter().chain(parked_cases(fit, &other)) {
+            let listed = parked_cases(fit, &other)
+                .into_iter()
+                .chain(behind_cases(fit, &other));
+            for (change, why, restore) in functions.into_iter().chain(listed) {
                 s.owner(&change).await?;
                 let refusal = across_refusal(&s, fit).await?;
                 assert!(
@@ -2097,6 +2102,30 @@ fn parked_cases(fit: &str, other: &str) -> [(String, String, String); 3] {
             "function \"zn_parked_tenants(int8, int4)\"".to_owned(),
             "ALTER FUNCTION zn_parked_tenants(int8, int4) SET search_path = pg_catalog, pg_temp"
                 .to_owned(),
+        ),
+    ]
+}
+
+/// As [`function_cases`], for the listing of the tenants behind a release (docs/decisions.md 7.1
+/// "Tenants behind a release listed across tenants", #849).
+fn behind_cases(fit: &str, other: &str) -> [(String, String, String); 3] {
+    let f = "zn_behind_tenants(int8, int8, int4)";
+    let why = format!("function \"{f}\"");
+    [
+        (
+            format!("ALTER FUNCTION {f} OWNER TO \"{other}\""),
+            why.clone(),
+            format!("ALTER FUNCTION {f} OWNER TO \"{fit}\""),
+        ),
+        (
+            format!("ALTER FUNCTION {f} SECURITY INVOKER"),
+            why.clone(),
+            format!("ALTER FUNCTION {f} SECURITY DEFINER"),
+        ),
+        (
+            format!("ALTER FUNCTION {f} SET search_path = public"),
+            why,
+            format!("ALTER FUNCTION {f} SET search_path = pg_catalog, pg_temp"),
         ),
     ]
 }

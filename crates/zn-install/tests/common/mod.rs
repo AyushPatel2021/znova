@@ -313,6 +313,13 @@ pub async fn database() -> Result<(TestDb, Executor)> {
         m.apply(&migration).await?;
     }
     m.unlock().await?;
+    // T1 and T2 are registered, as a deployment's tenants are: an unregistered tenant is never
+    // listed behind a release, so a test of the contract's wait would pass without its rule.
+    register(
+        &zn_sql::admin::Admin::connect(t.owner_url()).await?,
+        &[T1, T2],
+    )
+    .await?;
     let executor = Executor::new(t.owner_url(), app_role()?, t.db().clone());
     Ok((t, executor))
 }
@@ -409,8 +416,9 @@ pub fn int(i: i64) -> Value {
 /// The lists an install run needs after its own, in the server's order: the queue's tables, the
 /// cross-tenant listings that read them, the held tenants' listing (`zn_held_tenants`, read by
 /// every run; `sql-0004-held-tenants`), and the audit log (every run makes its partitions and each
-/// tenant's head; `sql-0008-audit-log`), the counter table and the delete jobs' listing
-/// (`sql-0012-cascade-tenants`).
+/// tenant's head; `sql-0008-audit-log`), the counter table, the delete jobs' listing
+/// (`sql-0012-cascade-tenants`), and the tenant table with the listing of the tenants behind a
+/// release (`sql-0020-behind-tenants`).
 pub fn listings() -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
     let app = app_role()?;
     let across = std::env::var("ZN_TEST_PG_ACROSS")
@@ -429,12 +437,44 @@ pub fn listings() -> Result<Vec<zn_sql::ddl::FrameworkMigration>> {
     // Every run that adds a reference into an existing table lists the live delete jobs
     // (docs/decisions.md 5 "The install waits for delete jobs"): `zn_cascade_tenants`.
     out.extend(zn_sql::cascade::tenant_migrations(&app, &across)?);
+    // Every run that contracts lists the tenants behind the pending release across the database
+    // (docs/decisions.md 5 "A contract waits for every tenant of its release", #849): the server's
+    // tenant table, empty unless a test registers its tenants ([`register`]), and the listing.
+    out.push(zn_sql::ddl::FrameworkMigration {
+        id: TENANT_MIGRATION,
+        ops: zn_sql::control::tenant_tables(None)?,
+    });
+    out.extend(zn_sql::across::behind_migrations(&app, &across)?);
     Ok(out)
 }
+
+/// The id the tests give the server's tenant table ([`listings`] and the tests that make it
+/// first), so a list applied after another skips it.
+pub const TENANT_MIGRATION: &str = "test-0001-tenants";
 
 /// The audit role (`ZN_TEST_PG_AUDIT`, `zn_audit` by default), which owns the audit log's writer.
 pub fn audit_role() -> Result<AppRole> {
     let name = std::env::var("ZN_TEST_PG_AUDIT")
         .unwrap_or_else(|_| zn_sql::audit_role::DEFAULT_AUDIT_ROLE.to_owned());
     Ok(AppRole::new(Ident::new(&name)?)?)
+}
+
+/// Registers `tenants` in the server's tenant table, which a fresh database leaves empty: only a
+/// registered tenant is listed behind a release across the database (#849). Ids are given, so a
+/// test's fixed tenant ids are the ones listed. A tenant registered already is kept, and the id
+/// sequence moves past the highest id, so a tenant created by name afterwards takes the next one.
+pub async fn register(owner: &zn_sql::admin::Admin, tenants: &[TenantId]) -> Result {
+    let values: Vec<String> = tenants
+        .iter()
+        .map(|t| format!("({}, 'tenant {}')", t.0, t.0))
+        .collect();
+    owner
+        .script(&format!(
+            "INSERT INTO zn_tenant (id, name) VALUES {} ON CONFLICT (id) DO NOTHING; \
+             SELECT setval(pg_get_serial_sequence('zn_tenant', 'id'), \
+             (SELECT max(id) FROM zn_tenant))",
+            values.join(", ")
+        ))
+        .await?;
+    Ok(())
 }
