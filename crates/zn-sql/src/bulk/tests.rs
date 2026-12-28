@@ -123,9 +123,7 @@ fn runs_out_of_shape_are_refused() {
 }
 
 #[test]
-fn an_array_fits_up_to_the_largest_field_value() {
-    assert!(array_fits(0));
-    assert!(array_fits(MAX_ARRAY_BYTES));
-    assert!(!array_fits(MAX_ARRAY_BYTES + 1));
-    assert_eq!(MAX_ARRAY_BYTES, (1 << 30) - 1);
+fn a_page_fits_one_message_less_its_head() {
+    // `MaxAllocSize` is 1 GiB less one byte; a message may be one byte less, and 64 are the head's.
+    assert_eq!(MAX_PAGE_BYTES + 64 + 1, (1 << 30) - 1);
 }

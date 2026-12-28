@@ -441,7 +441,7 @@ znova/
                                   in `tests/money.rs` and the vectors in `tests/formula.rs`, the
                                   cut's render bench `benches/currency_cut.rs`;
                                   `bulk` (decisions 7.26 part 6, DD3: `Bulk`, `BulkModel`,
-                                  `Parent`, `RunsInto`, `IdRun`, `MAX_ARRAY_BYTES`,
+                                  `Parent`, `RunsInto`, `IdRun`, `MAX_PAGE_BYTES`,
                                   `Tx::bulk_insert`; unit tests in `bulk/tests.rs`) and
                                   `render/bulk.rs` (one page's tree in one statement, a `MERGE`
                                   over `unnest` per model, unit tests in `render/tests/bulk.rs`),

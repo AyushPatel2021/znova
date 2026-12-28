@@ -80,13 +80,10 @@ pub enum RenderError {
         row: usize,
         why: &'static str,
     },
-    /// `ZN-S319`: one column's array of a bulk insert above Postgres' largest field value
-    /// ([`crate::bulk::MAX_ARRAY_BYTES`]), refused before anything is sent.
-    ArrayTooLarge {
-        model: usize,
-        column: String,
-        bytes: usize,
-    },
+    /// `ZN-S319`: a bulk insert page's parameters take more bytes of its `Bind` message than
+    /// Postgres reads in one message ([`crate::bulk::MAX_PAGE_BYTES`]), refused before anything is
+    /// sent: the bytes they take and the most.
+    PageTooLarge { bytes: usize, max: usize },
 }
 
 impl RenderError {
@@ -114,7 +111,7 @@ impl RenderError {
             Self::Overlay(_) => "ZN-S398",
             Self::Cascade(_) => "ZN-S399",
             Self::BulkParent { .. } => "ZN-S318",
-            Self::ArrayTooLarge { .. } => "ZN-S319",
+            Self::PageTooLarge { .. } => "ZN-S319",
         }
     }
 }
@@ -163,14 +160,10 @@ impl fmt::Display for RenderError {
             Self::BulkParent { model, row, why } => {
                 write!(f, "bulk insert model {model}, row {row}: {why}")
             }
-            Self::ArrayTooLarge {
-                model,
-                column,
-                bytes,
-            } => write!(
+            Self::PageTooLarge { bytes, max } => write!(
                 f,
-                "bulk insert model {model}, column {column:?}: an array of {bytes} bytes is above \
-                 the largest field value"
+                "a bulk insert page's parameters take {bytes} bytes, above the {max} one message \
+                 carries: send fewer rows per page"
             ),
         }
     }

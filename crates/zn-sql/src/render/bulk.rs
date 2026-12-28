@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use super::writer::{TENANT, Writer};
 use super::{INSERT_ORDER, ROWS, check_columns, formulas, insert_columns, money, source_values};
-use crate::bulk::{Bulk, BulkModel, Kind, MAX_ARRAY_BYTES, RunsInto};
+use crate::bulk::{Bulk, BulkModel, Kind, MAX_PAGE_BYTES, RunsInto};
 use crate::error::RenderError;
 use crate::ident::Ident;
 use crate::param::id_array_text;
@@ -27,16 +27,16 @@ const PARENT: &str = "\"zn$p\"";
 /// `ZN-S302` no model, a root without rows, or a model with neither a column nor a parent;
 /// `ZN-S303` a row or a kinds list of another width; `ZN-S304`, `ZN-S305`; `ZN-S306` more
 /// parameters than the protocol allows (columns times models, never rows); `ZN-S308` a value of
-/// another kind than its column's; `ZN-S318` a parent or a model out of shape; `ZN-S319` an array
-/// above [`crate::bulk::MAX_ARRAY_BYTES`]; `ZN-S350` a fill out of shape or of a column not
+/// another kind than its column's; `ZN-S318` a parent or a model out of shape; `ZN-S319` the page's
+/// parameters above [`crate::bulk::MAX_PAGE_BYTES`]; `ZN-S350` a fill out of shape or of a column not
 /// declared a date, `ZN-S317` a guard out of shape; the formula and money refusals of
 /// [`super::insert`].
 pub fn bulk_insert(q: &Bulk) -> Result<Statement, RenderError> {
-    bulk_insert_within(q, MAX_ARRAY_BYTES)
+    bulk_insert_within(q, MAX_PAGE_BYTES)
 }
 
-/// [`bulk_insert`] with arrays of at most `max_bytes` each: the tests reach `ZN-S319` without
-/// allocating a field value's worth.
+/// [`bulk_insert`] with parameters of at most `max_bytes` in all ([`bind_bytes`]): the tests reach
+/// `ZN-S319` without allocating a message's worth.
 pub(crate) fn bulk_insert_within(q: &Bulk, max_bytes: usize) -> Result<Statement, RenderError> {
     let Some(root) = q.models.first() else {
         return Err(RenderError::Empty("bulk models"));
@@ -50,7 +50,7 @@ pub(crate) fn bulk_insert_within(q: &Bulk, max_bytes: usize) -> Result<Statement
         if k > 0 {
             w.push(", ");
         }
-        model(&mut w, q, k, m, max_bytes)?;
+        model(&mut w, q, k, m)?;
     }
     for (k, m) in q.models.iter().enumerate() {
         w.push(", ");
@@ -70,7 +70,17 @@ pub(crate) fn bulk_insert_within(q: &Bulk, max_bytes: usize) -> Result<Statement
         cte(&mut w, "r", k);
     }
     w.push(" ORDER BY 1, 2");
-    w.finish()
+    let statement = w.finish()?;
+    // One running total over every parameter of every model, the tenant and the sinks' keys too:
+    // Postgres bounds the whole message, not each array.
+    let bytes = bind_bytes(&statement.params);
+    if bytes > max_bytes {
+        return Err(RenderError::PageTooLarge {
+            bytes,
+            max: max_bytes,
+        });
+    }
+    Ok(statement)
 }
 
 /// `"zn$<tag><k>"`.
@@ -144,13 +154,7 @@ fn check(q: &Bulk, k: usize, m: &BulkModel) -> Result<(), RenderError> {
 
 /// `"zn$m<k>" AS (MERGE INTO <table> USING (<the cells over the arrays>) AS "zn$rows" ON FALSE WHEN
 /// NOT MATCHED THEN INSERT (...) VALUES (...) RETURNING "zn$rows"."zn$n", <table>."id")`.
-fn model(
-    w: &mut Writer,
-    q: &Bulk,
-    k: usize,
-    m: &BulkModel,
-    max_bytes: usize,
-) -> Result<(), RenderError> {
+fn model(w: &mut Writer, q: &Bulk, k: usize, m: &BulkModel) -> Result<(), RenderError> {
     check(q, k, m)?;
     let ins = &m.insert;
     let rows = ins.rows.len();
@@ -199,7 +203,7 @@ fn model(
         w.push(".\"id\" AS \"zn$parent\"");
     }
     w.push(" FROM unnest(");
-    arrays(w, (k, max_bytes), m, &fills, &guards)?;
+    arrays(w, m, &fills, &guards);
     w.push(") WITH ORDINALITY AS ");
     w.push(RAW);
     raw_names(w, m, &fills, &guards);
@@ -335,49 +339,39 @@ fn cell(w: &mut Writer, c: &Ident, i: usize, fill: bool, guard: Option<&Ident>) 
     w.push(" END");
 }
 
-/// The unnest's arrays of model `k`: one per column of its declared kind, one `bool[]` per filled
-/// and per guarded column, then the parent positions, each at most `max_bytes` (`ZN-S319`). Each is one text array literal, NULL
-/// unquoted and every other element quoted, so the text `NULL` stays a string.
+/// The unnest's arrays of a model: one per column of its declared kind, one `bool[]` per filled and
+/// per guarded column, then the parent positions. Each is one text array literal, NULL unquoted and
+/// every other element quoted, so the text `NULL` stays a string; their bytes count toward the
+/// page's ([`bind_bytes`]).
 fn arrays(
     w: &mut Writer,
-    (k, max_bytes): (usize, usize),
     m: &BulkModel,
     fills: &[Option<&[bool]>],
     guards: &[crate::cascade::GuardAt<'_>],
-) -> Result<(), RenderError> {
+) {
     let ins = &m.insert;
     let mut first = true;
-    let mut bind = |w: &mut Writer, column: &Ident, text: String, cast: &str| {
-        if text.len() > max_bytes {
-            return Err(RenderError::ArrayTooLarge {
-                model: k,
-                column: column.as_str().to_owned(),
-                bytes: text.len(),
-            });
-        }
+    let mut bind = |w: &mut Writer, text: String, cast: &str| {
         if !first {
             w.push(", ");
         }
         first = false;
         w.bound(Value::Text(text), cast, "[]");
-        Ok(())
     };
-    for (i, (c, kind)) in ins.columns.iter().zip(&m.kinds).enumerate() {
-        let text = column_array(&ins.rows, i);
-        bind(w, c, text, kind.cast())?;
+    for (i, (_, kind)) in ins.columns.iter().zip(&m.kinds).enumerate() {
+        bind(w, column_array(&ins.rows, i), kind.cast());
     }
-    for ((c, f), g) in ins.columns.iter().zip(fills).zip(guards) {
+    for (f, g) in fills.iter().zip(guards) {
         if let Some(rows) = f {
-            bind(w, c, flags(rows), "bool")?;
+            bind(w, flags(rows), "bool");
         }
         if let Some((_, rows)) = g {
-            bind(w, c, flags(rows), "bool")?;
+            bind(w, flags(rows), "bool");
         }
     }
     if let Some(p) = &m.parent {
-        bind(w, &p.column, id_array_text(&p.positions), "int8")?;
+        bind(w, id_array_text(&p.positions), "int8");
     }
-    Ok(())
 }
 
 /// A `bool[]` literal of row flags.
@@ -497,4 +491,24 @@ impl std::fmt::Write for Escaped<'_> {
         }
         Ok(())
     }
+}
+
+/// The bytes `params` take in a `Bind` message: per parameter its format code (2) and length word
+/// (4), then its value as sent, a NULL none. Text-like values count their text, and a numeric's
+/// at most its text and 8, so the count never falls below what is sent.
+pub(crate) fn bind_bytes(params: &[Option<Value>]) -> usize {
+    params
+        .iter()
+        .map(|p| {
+            6 + match p {
+                None => 0,
+                Some(Value::Bool(_)) => 1,
+                Some(Value::Date(_)) => 4,
+                Some(Value::Int(_) | Value::Float(_) | Value::Timestamp(_)) => 8,
+                Some(Value::Text(t)) => t.len(),
+                Some(Value::Decimal(d)) => d.len() + 8,
+                Some(Value::Json(j)) => 1 + j.to_string().len(),
+            }
+        })
+        .fold(0, usize::saturating_add)
 }

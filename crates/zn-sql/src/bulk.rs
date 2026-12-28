@@ -24,13 +24,14 @@
 //! index. The source alias stays `"zn$rows"` and its columns keep their names, so money fits,
 //! same-row formulas, series date fills and cascade guards render as in [`crate::render::insert`].
 //! Every column is one array parameter of its declared kind ([`BulkModel::kinds`]), so the text and
-//! the number of parameters depend only on the shape, never on the rows: one text per shape, one
-//! prepared plan, no 65,535-parameter split.
+//! the number of parameters depend only on the shape, never on the rows: one text per shape, no
+//! 65,535-parameter split. `Tx::rows` sends it with `query_typed`, an unnamed statement planned on
+//! every call; a prepared statement cache added later must keep this statement on custom plans.
 //!
 //! Round trips (rule 17): one statement per page, whatever its rows and models; with the caller's
 //! `BEGIN` and `COMMIT` pipelined, one round trip. Rows are never capped here: the caller pages, and
-//! the page's statement runs under the caller's lane timeout. One column's array above Postgres'
-//! largest field value is refused before anything is sent (`ZN-S319`, [`MAX_ARRAY_BYTES`]).
+//! the page's statement runs under the caller's lane timeout. A page whose parameters would not fit
+//! one protocol message is refused before anything is sent (`ZN-S319`, [`MAX_PAGE_BYTES`]).
 
 use crate::cascade::InsertGuard;
 use crate::error::DbError;
@@ -105,16 +106,14 @@ impl IdRun {
     }
 }
 
-/// Postgres' largest field value (1 GiB less one byte): one column's array literal above it is
-/// refused (`ZN-S319`). A hard limit of the server mirrored as a constant, like
+/// The most bytes a bulk page's parameters may take in its `Bind` message (each value with its
+/// length word, and its format code): Postgres reads no message above `MaxAllocSize` less one byte
+/// (1 GiB less two bytes, `PQ_LARGE_MESSAGE_LIMIT`) and drops the connection instead, so a page
+/// above this is refused before anything is sent (`ZN-S319`), whatever each array's own size. 64
+/// bytes are kept for the message's own head (its length, the portal and statement names, the
+/// counts and the result formats). A hard limit of the server mirrored as a constant, like
 /// [`crate::render::MAX_PARAMS`], not a protection setting.
-pub const MAX_ARRAY_BYTES: usize = 1_073_741_823;
-
-/// Whether an array literal of `bytes` bytes fits one field value.
-#[must_use]
-pub fn array_fits(bytes: usize) -> bool {
-    bytes <= MAX_ARRAY_BYTES
-}
+pub const MAX_PAGE_BYTES: usize = 1_073_741_823 - 1 - 64;
 
 impl crate::Tx {
     /// Inserts the page `q` in one statement and answers its id runs, by model then position;

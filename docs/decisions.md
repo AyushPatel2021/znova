@@ -26179,8 +26179,10 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   same-row formulas, series date fills (a `bool[]` flag per column) and cascade guards render as there. Refusals,
   all before sending: `ZN-S318` (a parent that is not an earlier model, a position outside its parent's rows,
   positions not one per row, the parent column also written, another tenant, `returning` given, a runs sink column
-  that is not a name), `ZN-S319` (an array above Postgres' 1 GiB value limit, `MAX_ARRAY_BYTES`, a hard limit
-  mirrored like `MAX_PARAMS`), and the write path's `ZN-S302`, `ZN-S303`, `ZN-S305`, `ZN-S306` (columns times models,
+  that is not a name), `ZN-S319` (a page's parameters above what one message carries, `MAX_PAGE_BYTES`: Postgres
+  reads no message above 1 GiB less two bytes and drops the connection, so one running total over every array of
+  every model, with each length word and format code, is checked whatever each array's size; a hard limit mirrored
+  like `MAX_PARAMS`), and the write path's `ZN-S302`, `ZN-S303`, `ZN-S305`, `ZN-S306` (columns times models,
   never rows) and `ZN-S308`. No setting (B6): the page and its timeout are the caller's (DD5). Proved against
   Postgres 18 in `crates/zn-sql/tests/bulk.rs` (parity with `insert_guarded`, children by position, row-level
   security on every row, tenant isolation, a refused row rolling back the page, ids with gaps, one statement at 1,
@@ -26199,16 +26201,25 @@ Codes are `ZN-E505`-`ZN-E509` for `zn check` and the data checker, `ZN-C765`-`ZN
   | 50,000 (10,000 heads) | 39,800 to 40,550 | | 26,223 to 27,498 | 48,398 to 49,106 |
   | 250,000 (50,000 heads) | 47,659 to 47,782 | | 28,050 to 31,934 | 45,510 to 48,890 |
 
+  A full sweep of every size, taken while the machine ran other work (load 2.5 to 6), read otherwise in places: B
+  ahead of A at 250,000 rows (27,033 against 23,151 rows per second), the two level at 500 heads, and 50,000 heads at
+  about half the rates above. Those counter-rows are set aside for that load, and the table keeps the runs taken on a
+  quieter machine.
   A sends 4 statements in 3 round trips (`BEGIN` with the tenant, the page, `COMMIT`) at every size; B needs one
   statement more per 65,535 parameters (30 statements at 250,000 rows); C took 6 round trips as `psql` sent it (8 with
   lines). C (without the money fit and with its CSV made beforehand, both in its favour) is 1.2 to 1.3 times A at
-  10,000 rows and 1.0 to 1.5 times at 50,000, not the 1.5 times at both sizes the keep rule asks (B5): **A is kept,
+  10,000 heads, 1.19 to 1.51 times at 50,000 heads, 1.21 to 1.22 times at 50,000 rows as 10,000 heads with lines,
+  and 0.95 to 1.03 times at 250,000, not the 1.5 times at both sizes the keep rule asks (B5): **A is kept,
   nothing of `COPY` is built and the application role gets no `TEMPORARY` privilege.** A beats B from about 100 rows
   (1.2 times there, 1.5 to 2 times from 1,000) by round trips and the client's work per parameter: the server's own
   time is the same to 1.4 times higher for A (its arrays, the runs and the children's join). The record API and
   imports keep the VALUES form here (B7); moving imports to the array form is a separate measured item (#893, P3). For
   DD5 (B8): the numbered draw, the change log and history need the page's ids, which the next statement of the same
-  pipelined transaction reads from the runs table the bulk statement wrote; DD5 designs that form.
+  pipelined transaction reads from the runs table the bulk statement wrote; DD5 designs that form. Also for DD5: a
+  statistics snapshot of an empty `bulk_head` (auto-analyze on a table emptied per run) flipped the foreign key check
+  of the lines to a scan, over 120 s at 50,000 rows, so DD5 analyzes after the first page or commits per page, and
+  tests at size. The plan is one text per shape, planned on each call (`query_typed`, an unnamed statement); a
+  prepared statement cache added later keeps this statement on custom plans.
 - **Picks without holding targets.** A `pick` of a target this run generates draws the target's item index and maps it
   to an id through those runs: held in memory as the run writes them, and read back in keyset pages after a resume or
   an extend, within `ZN_GENERATE_PICK_BYTES`; past that bound the statement looks each picked item up in

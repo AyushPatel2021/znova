@@ -395,32 +395,65 @@ fn fills_guards_and_runs_sinks_out_of_shape_are_refused() {
 }
 
 #[test]
-fn an_array_above_its_bound_is_refused_and_one_at_it_is_sent() {
+fn a_page_whose_parameters_pass_one_message_is_refused_whatever_each_array() {
     let within = super::super::bulk::bulk_insert_within;
-    let q = page(vec![orders(2), lines(&[1, 2])]);
-    // The longest array is the amounts' `{"0.50","1.50"}`, 15 bytes.
-    assert!(within(&q, 15).is_ok());
-    match within(&q, 14) {
-        Err(RenderError::ArrayTooLarge {
-            model,
-            column,
-            bytes,
-        }) => assert_eq!((model, column.as_str(), bytes), (0, "amount", 15)),
-        other => panic!("{other:?}"),
-    }
-    // The positions are bounded too: `{1,1,1,1}` is 9 bytes, the root's arrays at most 8.
-    let mut positions = lines(&[1, 1, 1, 1]);
-    positions.insert.columns.clear();
-    positions.insert.rows = vec![vec![]; 4];
-    positions.kinds.clear();
-    let q = page(vec![orders(1), positions]);
-    assert!(within(&q, 9).is_ok());
-    match within(&q, 8) {
-        Err(RenderError::ArrayTooLarge { model, column, .. }) => {
-            assert_eq!((model, column.as_str()), (1, "order"));
+    let bytes = super::super::bulk::bind_bytes;
+    // Two text arrays of 600 bytes each: either one alone fits a bound of 1,000, both do not.
+    let wide = |n: usize| {
+        let mut m = orders(1);
+        m.insert.columns = vec![id("a"), id("b")];
+        m.insert.rows = vec![vec![
+            Some(Value::Text("x".repeat(n))),
+            Some(Value::Text("y".repeat(n))),
+        ]];
+        m.kinds = vec![Kind::Text, Kind::Text];
+        m
+    };
+    let q = page(vec![wide(600)]);
+    let sent = bulk_insert(&q).unwrap();
+    let total = bytes(&sent.params);
+    // The tenant (6 + 8) and the two arrays, each `{"x..x"}` (6 + 604).
+    assert_eq!(total, 14 + 2 * 610);
+    assert!(sent.params.iter().all(|p| match p {
+        Some(Value::Text(t)) => t.len() < 1_000,
+        _ => true,
+    }));
+    assert_eq!(within(&q, total).unwrap(), sent, "at the bound");
+    assert_eq!(
+        within(&q, total - 1).unwrap_err(),
+        RenderError::PageTooLarge {
+            bytes: total,
+            max: total - 1
         }
-        other => panic!("{other:?}"),
-    }
+    );
+    assert_eq!(within(&q, 1_000).unwrap_err().code(), "ZN-S319");
+    // The count is one total over every model's arrays: a child's positions count too.
+    let q = page(vec![orders(2), lines(&[1, 2])]);
+    let total = bytes(&bulk_insert(&q).unwrap().params);
+    assert!(within(&q, total).is_ok());
+    assert_eq!(within(&q, total - 1).unwrap_err().code(), "ZN-S319");
+    let alone = bytes(&bulk_insert(&page(vec![orders(2)])).unwrap().params);
+    assert!(alone < total, "{alone} < {total}");
+}
+
+#[test]
+fn a_parameter_counts_its_format_code_length_word_and_value() {
+    let bytes = super::super::bulk::bind_bytes;
+    let one = |v: Option<Value>| bytes(&[v]);
+    assert_eq!(one(None), 6);
+    assert_eq!(one(Some(Value::Bool(true))), 7);
+    assert_eq!(one(Some(Value::Int(1))), 14);
+    assert_eq!(one(Some(Value::Float(1.5))), 14);
+    assert_eq!(one(Some(Value::Date("2026-12-29".into()))), 10);
+    assert_eq!(
+        one(Some(Value::Timestamp("2026-12-29T00:00:00Z".into()))),
+        14
+    );
+    assert_eq!(one(Some(Value::Text("abc".into()))), 9);
+    assert_eq!(one(Some(Value::Decimal("-12.34".into()))), 6 + 6 + 8);
+    assert_eq!(one(Some(Value::Json(serde_json::json!([1])))), 6 + 1 + 3);
+    assert_eq!(bytes(&[None, Some(Value::Int(1))]), 20);
+    assert_eq!(bytes(&[]), 0);
 }
 
 #[test]
