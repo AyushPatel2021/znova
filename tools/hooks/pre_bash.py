@@ -845,8 +845,10 @@ def cut_run_self_test() -> None:
 # crates of different branches, and a build went falsely green. A target directory (`CARGO_TARGET_DIR=` or
 # `CARGO_BUILD_TARGET_DIR=`, also exported or under `env`, cargo's `--target-dir`, or `--config build.target-dir=`)
 # passes when it is the worktree's own: relative (inside the directory the command runs in), `$PWD`-based, or, once
-# made absolute and normalised, with the worktree's folder (`git rev-parse --show-toplevel` of `cwd`) as one of its
-# path parts (`<worktree>/target`, `/tmp/g348b/target`). A relative or `$PWD`-based value with a `..` part can leave
+# made absolute and normalised, with the worktree's folder (`git rev-parse --show-toplevel` of `cwd`, or of the
+# directory a `cd` earlier in the command moved to, #888: `value_worktree`) as one of its path parts
+# (`<worktree>/target`, `/tmp/g348b/target`). After a `cd` into no repository, or one that cannot be resolved, an
+# absolute value is refused. A relative or `$PWD`-based value with a `..` part can leave
 # the worktree, so it is refused; any other path is the same from every worktree and is refused, and so is one written
 # with another variable unless the worktree's folder is one of its parts (it cannot be resolved here). An unquoted value
 # reads through a `$(...)`; after the `$PWD` or `$(pwd)` part no other `$` or bracket may follow, and a relative value
@@ -868,38 +870,39 @@ def worktree_root(cwd: str | None) -> Path:
     return Path(top or here)
 
 
-def target_dirs(command: str) -> list[str]:
-    """The target directory values `command` sets, outside quoted text and comments."""
+def target_dirs(command: str) -> list[tuple[str, int]]:
+    """The target directory values `command` sets, outside quoted text and comments, each with where it stands."""
     quoted = [(start, end) for start, end, _ in quote_spans(command)]
     values = []
     for found in TARGET_DIR.finditer(command):
         if not any(a < found.start() < b for a, b in quoted):
-            values.append(next((g for g in found.groups() if g is not None), ""))
+            values.append((next((g for g in found.groups() if g is not None), ""), found.start()))
     for found in CONFIG_ARG.finditer(command):
         if any(a < found.start() < b for a, b in quoted):
             continue
         arg = found[1].replace('\\"', '"') if found[1] is not None else found[2] if found[2] is not None else found[3]
         setting = CONFIG_TARGET_DIR.fullmatch(arg)
         if setting:
-            values.append(next((g for g in setting.groups() if g is not None), ""))
+            values.append((next((g for g in setting.groups() if g is not None), ""), found.start()))
     return values
 
 
 def target_dir_reason(command: str, cwd: str | None) -> str | None:
-    for value in target_dirs(command):
+    for value, at in target_dirs(command):
         if not value:
             continue
         pwd = re.match(r"\$(?:\{PWD\}|PWD(?![\w])|\(pwd\))", value)
+        root = value_worktree(command, at, cwd)
         if pwd or not value.startswith(("/", "~", "$")):
             rest = value[pwd.end() if pwd else 0:]
             if ".." not in re.split(r"/+", rest) and not re.search(r"[$()`]" if pwd else r"\$\(|`", rest):
                 continue  # inside the directory the command runs in
-        elif worktree_root(cwd).name in Path(os.path.normpath(os.path.expanduser(value))).parts:
+        elif root is not None and root.name in Path(os.path.normpath(os.path.expanduser(value))).parts:
             continue
-        root = worktree_root(cwd)
+        mine = f"a path with {root.name} as one of its parts" if root is not None else "a path inside it"
         return (f"a Cargo target directory shared across worktrees ({value}) mixes the workspace crates of their "
-                f"branches and can build falsely green: use the worktree's own (under it, relative without `..`, or a "
-                f"path with {root.name} as one of its parts)")
+                f"branches and can build falsely green: use the worktree's own (under it, relative without `..`, or "
+                f"{mine})")
     return None
 
 
@@ -958,6 +961,20 @@ def target_dir_self_test() -> None:
         plain.mkdir()
         assert verdict(f"CARGO_TARGET_DIR={plain}/t cargo build", str(plain)) is None
         assert verdict("CARGO_TARGET_DIR=/tmp/t cargo build", str(plain))
+        # #888: a `cd` earlier in the command moves the worktree; a subshell's `cd` ends with it; after a `cd` that
+        # leaves every repository, or cannot be resolved, an absolute value is refused.
+        assert verdict(f"cd {here} && CARGO_TARGET_DIR={here}/target cargo test -p x", str(short)) is None
+        assert verdict(f"cd {here}; cargo build --target-dir {here}/t", str(short)) is None
+        assert verdict(f"cd {here}/sub && CARGO_TARGET_DIR={here}/target cargo build", str(short)) is None
+        assert verdict(f"cd {here} && CARGO_TARGET_DIR={tmp}/other/target cargo test", str(short))
+        assert verdict(f"cd {short} && CARGO_TARGET_DIR={here}/target cargo build", here)
+        assert verdict(f"(cd {here}) && CARGO_TARGET_DIR={here}/target cargo build", str(short))
+        assert verdict(f"cd {plain} && CARGO_TARGET_DIR={plain}/t cargo build", here)
+        assert verdict(f'cd "$X" && CARGO_TARGET_DIR={here}/target cargo build', here)
+        assert verdict(f'cd "$X" && CARGO_TARGET_DIR=target cargo build', here) is None
+        assert verdict(f"cd {here} && CARGO_TARGET_DIR=target cargo build", str(short)) is None
+        assert verdict(f"cd {short} && cd {here} && CARGO_TARGET_DIR={here}/target cargo build", str(short)) is None
+        assert verdict(f"CARGO_TARGET_DIR={here}/target cargo build && cd {short}", here) is None
 
 # ── The cargo lock around more than one package | #884 ──
 # One builder's five-package test run held /tmp/zn-cargo.lock for 40 minutes while pre-push hooks timed out behind it,
@@ -1378,6 +1395,35 @@ def awk_code(program: str) -> str:
                 prev = char
             i += 1
     return "".join(out)
+
+
+
+# ── The worktree a target directory is set in follows `cd` | #888 ──
+
+def git_top(here: str) -> Path | None:
+    """The top level of the git worktree `here` is in, or None outside every repository."""
+    try:
+        top = subprocess.run(["git", "-C", here, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                             check=False, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = ""
+    return Path(top) if top else None
+
+
+def value_worktree(command: str, at: int, cwd: str | None) -> Path | None:
+    """The worktree of the command that sets the target directory standing at `at` in `command`: the directory it runs
+    in follows every `cd` before it, as the cargo lock rule reads them (`shell_calls`; a subshell's `cd` ends with the
+    subshell). Without a `cd` it is `worktree_root(cwd)`; after one, git's top level of the new directory, and None
+    when that is in no repository or the `cd` cannot be resolved (`cd "$X"`), so an absolute value is refused."""
+    start = cwd or os.getcwd()
+    try:
+        calls = shell_calls(command[:at] + " ; true", start)
+    except ValueError:
+        calls = []
+    here = calls[-1][1] if calls else start
+    if here is None:
+        return None
+    return worktree_root(here) if os.path.normpath(here) == os.path.normpath(start) else git_top(here)
 
 
 if __name__ == "__main__":

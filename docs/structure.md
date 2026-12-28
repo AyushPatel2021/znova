@@ -2239,8 +2239,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   refused unless it is the worktree's own: relative or `$PWD`- or `$(pwd)`-based without a `..` part (nor another
   `$` or bracket after `$PWD` or `$(pwd)`, nor a command substitution in a relative one), or, made absolute and
   normalised, with the worktree's folder (`git rev-parse --show-toplevel` of the hook's `cwd`, also inside `bash
-  -c`, `eval` and a shell's heredoc) as one whole path part (`target_dir_reason`; one directory for several
-  worktrees mixed their branches' crates and built falsely green). A shell reading a heredoc is a whole word
+  -c`, `eval` and a shell's heredoc, or of the directory a `cd` earlier in the same command moved to, read as the
+  cargo lock rule reads it, a subshell's `cd` ending with it; #888) as one whole path part (`target_dir_reason`,
+  `value_worktree`; after a `cd` into no repository or one that cannot be resolved an absolute value is refused; one
+  directory for several worktrees mixed their branches' crates and built falsely green). A shell reading a heredoc is a whole word
   (`bash`, `/bin/sh`), never a file name ending in `.sh`, so a script written with `cat > s.sh <<'EOF'` is data.
   The shared cargo lock (`cargo_lock_reason`, #884): `flock /tmp/zn-cargo.lock` (any flock options, also `-c`)
   around a cargo build, test, clippy, check, bench, doc, fix or llvm-cov of more than one package is refused, so a
