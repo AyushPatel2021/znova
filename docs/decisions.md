@@ -23041,8 +23041,10 @@ in memory (risk R1 below).
   never sent while chunks of the set remain unscanned.
   The `(distance, id)` cursor orders the pages of one round only, and each new round starts its own order. A record
   belongs to the round of its first candidate chunk in (Hamming distance, chunk key) order, so a later round leaves out
-  every record that has a chunk before that round's start key: a tenant-led `NOT EXISTS` on the same record, needing
-  nothing in the cursor beyond the two keys. SE6 tests both cases beside R5: a nearer record found in a later round is
+  every record that has a candidate chunk at or before that round's start key (the start key is the last candidate
+  returned): a tenant-led `NOT EXISTS` on the same record under the statement's own conditions (the embedder, the
+  scope, the path list, the via reference and the grant and consent terms of parts 4 and 5), so a chunk the caller may
+  not search never hides a record, needing nothing in the cursor beyond the two keys. SE6 tests both cases beside R5: a nearer record found in a later round is
   still answered, and a record answered in the first round never comes back through another of its chunks.
 - **`exact: true`** on any search runs the exact path whatever the set's size, as an exact count is always reachable
   beside a capped one; it is paged the same way and runs on the scanners' lane with its fair share, inline while its
