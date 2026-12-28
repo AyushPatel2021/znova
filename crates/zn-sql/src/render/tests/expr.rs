@@ -4,7 +4,7 @@
 #![allow(clippy::unnecessary_wraps)]
 
 use super::*;
-use crate::query::{Related, Rounding, Rows, Stored, Sum};
+use crate::query::{Related, Rounding, Rows, Scale, Stored, Sum};
 
 fn c(alias: &str, column: &str) -> Expr {
     Expr::col(col(alias, column))
@@ -29,7 +29,7 @@ fn mul(a: Expr, b: Expr) -> Expr {
 fn round(arg: Expr, scale: u8, mode: Rounding) -> Expr {
     Expr::Round {
         arg: Box::new(arg),
-        scale,
+        scale: Scale::Digits(scale),
         mode,
     }
 }
@@ -38,7 +38,7 @@ fn div(num: Expr, den: Expr, scale: u8, mode: Rounding) -> Expr {
     Expr::Div {
         num: Box::new(num),
         den: Box::new(den),
-        scale,
+        scale: Scale::Digits(scale),
         mode,
     }
 }
@@ -58,6 +58,7 @@ fn children(alias: &str, of: Expr) -> Expr {
             inverse: id("order"),
         },
         of,
+        mix: None,
     }))
 }
 
@@ -75,6 +76,7 @@ fn upd_with(e: Expr) -> Update {
         rows: vec![(10, vec![dec("2")])],
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     }
 }
 
@@ -303,6 +305,7 @@ fn update_substitutes_new_values_and_inlines_earlier_formulas() {
         rows: vec![(10, vec![dec("3"), None])],
         filter: Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     };
     let s = update(&q).unwrap();
     assert_eq!(
@@ -330,6 +333,7 @@ fn line_insert(rows: Vec<Vec<Option<Value>>>, returning: Vec<Ident>) -> Insert {
         computed: vec![(id("amount"), mul(c("t0", "qty"), c("t0", "price")))],
         rows,
         returning,
+        money: Vec::new(),
     }
 }
 
@@ -473,6 +477,7 @@ fn recompute_sums_linked_rows() {
             from: table("demo_tag", "f3"),
         },
         of: c("f3", "weight"),
+        mix: None,
     }));
     let mut q = recompute_of(vec![(id("weight"), tags)]);
     q.rows = Cond::True;

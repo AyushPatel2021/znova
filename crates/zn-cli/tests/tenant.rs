@@ -416,6 +416,7 @@ async fn refuses_a_held_tenant(env: &Env, tenant: TenantId) -> Result {
             Some(Value::Text("refused".into())),
         ]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;
@@ -619,6 +620,7 @@ async fn finds_a_login_stored_before_the_sign_in_form(
         rows: vec![(user, vec![Some(Value::Text(STORED.to_owned()))])],
         filter: zn_sql::query::Cond::True,
         old: Vec::new(),
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;

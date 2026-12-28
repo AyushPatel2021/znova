@@ -453,14 +453,31 @@ impl<'a> Sizer<'a> {
                 fences: usize::from(!matches!(mode, SqlRounding::HalfUp | SqlRounding::Down)),
                 literals: 0,
             },
-            Expr::Add(..) | Expr::Mul(..) | Expr::Sub(..) | Expr::Sum(_) => ONE,
+            Expr::Add(..) | Expr::Mul(..) | Expr::Sub(..) => ONE,
+            // A sum with its currency check is one node more, and the target's currency the check
+            // compares with is read on the row (inlined like any column), as zn-sql charges it.
+            Expr::Sum(s) => match &s.mix {
+                None => ONE,
+                Some(mix) => match &mix.owner {
+                    None => ONE.plus(ONE),
+                    Some(owner) => ONE.plus(ONE).plus(self.column(owner, root)?),
+                },
+            },
             Expr::Related(r) => ONE.plus(self.column(&r.column, root)?),
+            // The hop to the currency's decimals: one node and its two fences, as zn-sql charges it.
+            Expr::Money(m) => Size {
+                nodes: 1,
+                fences: 2,
+                literals: 0,
+            }
+            .plus(self.column(&m.currency, root)?),
         };
         let parts: Vec<&Expr> = match e {
             Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => vec![a, b],
             Expr::Div { num, den, .. } => vec![num, den],
             Expr::Round { arg, .. } => vec![arg],
             Expr::Related(r) => vec![&r.value],
+            Expr::Money(m) => vec![&m.value],
             Expr::Sum(s) => vec![&s.of],
             Expr::Col { .. } | Expr::Lit(_) => vec![],
         };
@@ -553,5 +570,133 @@ fn ref_read(term: &Formula) -> Option<&str> {
         Formula::Field(f) => f.field.contains('.').then_some(f.field.as_str()),
         Formula::Value(_) | Formula::Sum(_) => None,
         Formula::Op(o) => o.args.iter().find_map(ref_read),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use zn_sql::query::{
+        Cond, CurrencyTable, Mix, Money, Recompute, Rows, Scale, Stored, Sum, TableRef, TenantId,
+    };
+
+    use super::*;
+    use crate::manifest::Manifest;
+    use crate::physical::Catalog;
+
+    fn id(s: &str) -> Ident {
+        Ident::new(s).unwrap()
+    }
+
+    fn read(alias: &str, column: &str) -> Expr {
+        Expr::Col {
+            col: Col {
+                alias: id(alias),
+                column: id(column),
+            },
+            stored: Stored::Exact,
+        }
+    }
+
+    fn add(a: Expr, b: Expr) -> Expr {
+        Expr::Add(Box::new(a), Box::new(b))
+    }
+
+    fn half_up(arg: Expr) -> Expr {
+        Expr::Round {
+            arg: Box::new(arg),
+            scale: Scale::Digits(2),
+            mode: SqlRounding::HalfUp,
+        }
+    }
+
+    fn mixed_sum(owner: Option<Col>) -> Expr {
+        Expr::Sum(Box::new(Sum {
+            rows: Rows::Children {
+                from: TableRef {
+                    table: id("calc_line"),
+                    alias: id("l"),
+                },
+                inverse: id("record"),
+            },
+            of: read("l", "amount"),
+            mix: Some(Mix {
+                term: id("currency"),
+                owner,
+            }),
+        }))
+    }
+
+    /// `e` grown to exactly `nodes` nodes as both measures count them: `e + (c + c + ...)`, under
+    /// one half-up round (one node, no fence) when the parity needs it.
+    fn grown(e: Expr, from: usize, nodes: usize) -> Expr {
+        let rest = nodes - from;
+        let mut chain = read(ROOT_ALIAS, "fee");
+        for _ in 1..rest / 2 {
+            chain = add(chain, read(ROOT_ALIAS, "fee"));
+        }
+        let grown = add(e, chain);
+        if rest % 2 == 1 { half_up(grown) } else { grown }
+    }
+
+    fn renders(e: &Expr) -> Result<(), &'static str> {
+        let q = Recompute {
+            tenant: TenantId(7),
+            from: TableRef {
+                table: id("calc_record"),
+                alias: id(ROOT_ALIAS),
+            },
+            set: vec![(id("total"), e.clone())],
+            rows: Cond::True,
+        };
+        zn_sql::render::recompute(&q)
+            .map(|_| ())
+            .map_err(|e| e.code())
+    }
+
+    #[test]
+    fn a_money_and_its_mixed_sums_are_sized_as_zn_sql_charges_them() {
+        let json = include_str!("../../tests/fixtures/formulas.json");
+        let manifest: Manifest = serde_json::from_str(json).unwrap();
+        let reg = crate::check::run(&[manifest], &Catalog::default()).0;
+        let model = reg.model("calc:record").unwrap();
+        let mut sizer = Sizer::new(&reg, model);
+        let root = id(ROOT_ALIAS);
+        let owner = Col {
+            alias: root.clone(),
+            column: id("currency"),
+        };
+        // The money: one node, two fences and its currency; a sum into money: the sum, its check
+        // and the owner's currency; a sum into a decimal: the sum and its check.
+        let e = Expr::Money(Box::new(Money {
+            currency: owner.clone(),
+            table: CurrencyTable {
+                table: id("currency"),
+                decimals: id("decimals"),
+            },
+            value: add(
+                add(mixed_sum(Some(owner)), mixed_sum(None)),
+                read(ROOT_ALIAS, "fee"),
+            ),
+        }));
+        let size = sizer.expr(&e, &root).unwrap();
+        assert_eq!(
+            size,
+            Size {
+                nodes: 2 + 1 + 1 + (3 + 1) + (2 + 1) + 1,
+                fences: 2,
+                literals: 0
+            }
+        );
+        // At the node limit both accept it; one node more both refuse.
+        let at = grown(e, size.nodes, MAX_EXPR_NODES);
+        let limit = sizer.expr(&at, &root).unwrap();
+        assert_eq!(limit.nodes, MAX_EXPR_NODES);
+        assert!(!limit.over());
+        assert_eq!(renders(&at), Ok(()));
+        let over = half_up(at);
+        assert!(sizer.expr(&over, &root).unwrap().over());
+        assert_eq!(renders(&over), Err("ZN-S311"));
     }
 }

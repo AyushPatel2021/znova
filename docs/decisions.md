@@ -6424,6 +6424,9 @@ measured unless marked as a guess.
     follow-up, not optional** (owner, 2026-12-05: it must be dynamic at any cost): per-currency rounding,
     with the decimal places taken from the record's currency, replaces the fixed scale once the currency
     declaration (R3) exists. Designed in section 7.20 (2026-12-23): `scale: "currency"`, built in MO0 to MO2.
+    In SQL (MO2a) a cut to the currency is `Scale::Currency` inside an `Expr::Money`, whose currency's decimals the
+    statement reads and checks once per record in its own fence (`zn_money_d`, inlined), so the text stays one per
+    formula and the record's currency gives the digits (7.20 "As built").
   - Formula rounding modes and the shared vectors (2026-12-06, C1b part 1): `mul` with a `scale`, `div` and `round` take an optional `mode` (the six names of
     `@znova/sdk/decimal` `Rounding`), written into the manifest only when it is not `half_up`, so every
     manifest without one keeps its bytes and each formula has one form; the schema refuses it on `add`, `sub` and an exact `mul`, and an explicit `half_up` anywhere. SDK:
@@ -6512,7 +6515,11 @@ measured unless marked as a guess.
     fan-out cap) goes to a job that marks them stale until done (C4c, section 11); its payload carries the principal, `run_as_key`,
     `ai_run`, the chain depth and the origin, so 7.14's rules fire from its pages as from the in-statement path. Full `Recompute` stays for install, on demand, and the fan-out of a change to
     something the term reads through a child's `ref` (the product's price changes every line's term):
-    `zn check` warns about such a stored sum, and about a stored sum over `ref_many` (`ZN-E296`). Proven by `zn-logic/tests/delta.rs`: 1,000
+    `zn check` warns about such a stored sum, and about a stored sum over `ref_many` (`ZN-E296`). A sum of
+    children's money into money (7.20, O8 of MO2) keeps the delta path: `Adjust.currencies` carries each owner's
+    delta currency and writes where `delta <> 0 OR (delta currency <> owner currency) IS TRUE`, so a zero delta in
+    another currency still refuses (`ZN-S362`); a cut to the currency over decimal terms and any sum into a decimal
+    target stay a full `Recompute`. Proven by `zn-logic/tests/delta.rs`: 1,000
     random child creates, updates of amount, rate and owner, and deletes over 20 owners in two tenants
     with the same ids, as `zn_app` with row-level security forced; after every step each owner's
     adjusted sum equals a full recompute to the last digit. Wiring into the write path is C4c's
@@ -10579,14 +10586,14 @@ index, object storage, Bloom filter, NoSQL, CAP, replication, leader election (n
       would contract is refused while any tenant of the database is behind.
 - **Reserved zn-sql migration ids** (2026-12-27, lead under autopilot, #753): the cascade part 3b plan holds
   `sql-0013-cascade-states` (step 1c, #798), `sql-0014-recompute` and `sql-0015-chain` (#749), so the parked
-  listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) and
-  `sql-0018-money` (MO2, #430) are held too, since both designs picked 0017, and `sql-0019-role-rights` for the
-  framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and `sql-0021-id-range` and
-  `sql-0022-id-range-validate` are held for #754 (identity column checks). A pull request that needs a zn-sql id
-  before those land takes the next free one after the highest reserved here, and a reservation is removed in the
-  change that builds it. Grep `sql-00` in `crates/` and this file before choosing one. The same goes for zn-install ids (`install-00`):
-  `install-0009-release-sync` is taken by #849 (section 5 "A contract waits for every tenant of its release"), so
-  the next free one is `install-0010`.
+  listing of section 7.1 took `sql-0016-parked-tenants`. `sql-0017-request-key-scope` (AI0b, #436) is
+  held too (MO2's money functions took `sql-0018-money`, since both designs picked 0017), and
+  `sql-0019-role-rights` for the framework right grants (#822). `sql-0020-behind-tenants` is taken by #849, and
+  `sql-0021-id-range` and `sql-0022-id-range-validate` are held for #754 (identity column checks). A pull request
+  that needs a zn-sql id before those land takes the next free one after the highest reserved here, and a
+  reservation is removed in the change that builds it. Grep `sql-00` in `crates/` and this file before choosing
+  one. The same goes for zn-install ids (`install-00`): `install-0009-release-sync` is taken by #849 (section 5
+  "A contract waits for every tenant of its release"), so the next free one is `install-0010`.
 
 ## 6. AI
 
@@ -17929,8 +17936,11 @@ on the same events and run through the same job kinds and the same access path.
   7.11 PV1a), so the read sees defaults and computes. Trigger ops are applied in (model, id) order, like every lock
   the write path takes (section 8 "Waves", *Locks*), so two writes firing triggers on overlapping rows queue rather
   than deadlock. A lock not granted within `ZN_DB_LOCK_TIMEOUT_MS` (`55P03`) answers `409 ZN-H454` with
-  `Retry-After`, as any write does; a lost deadlock (`40P01`) and a serialization failure (`40001`), which the write
-  path does not map yet, answer the same `409 ZN-H454` (the build PR maps them there), and the write's normal retry
+  `Retry-After`, as any write does; a lost deadlock (`40P01`) and a serialization failure (`40001`) answer the same
+  `409 ZN-H454` with `Retry-After: 1` (as built, #762: `ApiError::db`, also for a credential write through
+  `auth_error`, where a lock wait or a lost deadlock, the audit append's included, arrives as
+  `AuthError::Database`; its `Audit(Append)` arm only ever sees the append's shape error and stays as a defence;
+  the transaction was rolled back, so nothing was saved), and the write's normal retry
   rule applies: a client retries after `Retry-After`, with its `Idempotency-Key` when it sent one (section 3
   "Request keys"); in a job they are transient and retry.
 - **Recursion and loops, in the transaction.** A commit trigger's ops may fire commit triggers again: each level is
@@ -22116,6 +22126,71 @@ counts, the names of the functions and settings it added), as 7.6 and 7.7 do.
   bundle checks each sum when it reaches it, so they answer differently only when an earlier operand overflows and a
   later sum mixes, which is unreachable in practice. The shared case of a cut inside a sum over rows of another
   currency with other decimals (MO1b's generator) passes in Rust too.
+- MO2a, money in zn-sql (#430). `zn_sql::money` builds `sql-0018-money` (expand only, functions only, each op
+  `CREATE OR REPLACE`; `zn-server`'s start runs it last), six `IMMUTABLE PARALLEL SAFE` invokers that only the
+  application role executes: `zn_raise_numeric(state text, d int8) RETURNS numeric` (plpgsql; raises one of
+  `ZNM01`-`ZNM04`, else refuses; `d` is a real argument because Postgres evaluates an immutable call with constant
+  arguments when it plans, inside a `CASE` branch that never runs too, which a test shows), `zn_money_d(d int8)
+  RETURNS int4`, `zn_pow10(d int4)` and `zn_unit10(d int4) RETURNS numeric` (`Language::SqlInline`: a `RETURN`
+  standard body with no `SET` clause, so the planner inlines them; their names bind when they are created, the one
+  exception to the fixed search path, and `Function::new` refuses an inline function unless it is one expression,
+  an immutable scalar invoker that PUBLIC may not run), `zn_money_fit(v numeric, d int8, at int4) RETURNS numeric`
+  and `zn_money_mixed(mixed bool, owner int8, at int4) RETURNS int4` (plpgsql, `DETAIL` `{"at", "owner"}`).
+  `PARALLEL SAFE` is a flag of `FunctionSpec` (`parallel_safe`, refused on a volatile function), set for these six
+  only: writing it for every immutable function would change existing ones, which the upgrade test's schema compare
+  would read as drift. The errors are `DbError::Money {state, at, row}` (`ZN-S361`, `ZN-S362`, `ZN-S363`,
+  `ZN-S365`), decoded from the SQLSTATE and the `DETAIL`. The query model: `Scale {Digits, Currency}` on `Round` and
+  `Div`; `Expr::Money(Box<Money {currency, table: CurrencyTable {table, decimals}, value}>)`, rendered as two `OFFSET
+  0` fences (`"zn$k<k>"` holds the decimals read, `"zn$m<k>"` their `zn_money_d`), so `d` is read and checked once
+  per record and a cut inside reads `"zn$m<k>"."d"` (the innermost money wins); charged one node and two fences
+  (zn-engine's `ZN-E271` counts the same); a `Scale::Currency` cut outside one is `ZN-S360`. `Sum.mix: Option<Mix
+  {term, owner}>` renders `CASE WHEN zn_money_mixed(<mixed>, <owner id>, <field>) = 0 THEN coalesce(sum(..), 0) END`
+  with `bool_and(term = owner) IS FALSE` into money and `count(DISTINCT term) > 1` into a decimal, charged one node
+  more than the sum, plus the owner's currency read on the outer row at its inlined size, as zn-engine's `ZN-E271`
+  counts it (a unit test holds both at the node limit). `Insert.money`
+  and `Update.money` are `Vec<Fit {column, currency, table, at}>` (a field, so every write path must decide):
+  every written money value goes through `zn_money_fit` with the decimals of the currency the row holds after the
+  write, and an update that writes a currency column re-fits each money column naming it that it leaves out, in the
+  same `SET` list (no statement more; the computed ones are written by their formula and fitted, never re-fitted).
+  `Adjust.currencies: Option<AdjustMix {owner, of}>` adds a third array, `$4::int8[]`, one currency per owner, and
+  writes `WHERE ("zn$d"."delta" <> 0 OR <mixed>)` so a zero delta in another currency still raises (O8); a caller
+  that finds two currencies among one owner's children refuses it itself (`ZN-H871`), so `of` holds one currency
+  per owner. `Recompute` and `Adjust` write money without `zn_money_fit`: their values fit by construction, since
+  `zn check` admits a money formula only with a result scale its currency keeps (`ZN-E471`, whose interim refusal
+  of a currency cut into money goes in MO2c) and the mix check refuses, in the same statement, a sum or a delta of
+  another currency, whose digits could differ. The decimals
+  come from one writer, `money::decimals` (`tenant_id = $1` and the row's tenant, the currency's key), which MO4
+  extends. The stored-values step's statement is `RecutPage` (`render::recut_page`, `Tx::recut`): one statement per
+  page that reads the rows after a key in id order and locks them (`FOR NO KEY UPDATE`), re-cuts in the same
+  statement the money whose digits past its decimals are zeros, setting only those columns, and answers the last id,
+  the rows, the rows re-cut and per field the values kept that do not fit; MO2b pages it per tenant and model.
+  Rule 17: no statement more anywhere; the fit, the re-fit and the mix are inside the writing statement. Tests: every
+  `currency` and `fit` vector on Postgres as `zn_app`, the exact SQL of each form, `tests/money.rs` (the functions
+  at their edges, the inlining proof by `EXPLAIN (VERBOSE)` in every mode and `proconfig`, every insert and update
+  form and a write run, the re-fit, the mixes, `Adjust`, two tenants with the same currency ids, also as the owner,
+  and the re-cut pages). The bench `zn-sql/currency_cut` (a recompute of `price x rate` cut to the currency in the
+  six modes and a sum with its mix, rendered) measures 98,233.1 instructions and 173 heap blocks per iteration, two
+  statements rendered with their texts and parameters (its baseline from `bench-measure.yml` on the branch).
+  The choices taken while building MO2a (lead, 2026-12-28, final), each with its reason:
+  - (a) `PARALLEL SAFE` is a `FunctionSpec` flag (`parallel_safe`), set for the six money functions only. A sum over
+    a large model may run as a parallel plan, which an unmarked function forbids; marking every immutable function
+    instead would change the existing ones, read as drift by the upgrade test's schema compare, for no gain. A
+    volatile function with the flag is refused, since Postgres would trust a false claim.
+  - (b) Two `OFFSET 0` fences per money root, `"zn$k<k>"` (the decimals read) and `"zn$m<k>"` (their `zn_money_d`),
+    charged one node and two fences. The fences stop the planner from pulling the read up into every cut, so a
+    record's decimals are read and range-checked once however many cuts the formula holds; the charge is the one
+    zn-engine's `ZN-E271` counts, so a formula `zn check` accepts never meets `ZN-S311` when it renders.
+  - (c) `CurrencyTable {table, decimals}` names the currency table and its decimals column; the renderer picks the
+    alias. The caller knows the model (the registry's currency), zn-sql knows only names, and an alias chosen by
+    the renderer cannot clash with a nested money's or another fence's.
+  - (d) `Fit` carries its own `CurrencyTable`. Each fitted column is then complete alone, as a `Money` is, the
+    renderer needs no lookup outside the statement, and a model whose money fields name different currency
+    fields needs no special case.
+  - (e) `AdjustMix.of` holds one currency per owner, parallel to the owners' array, and the caller refuses itself a
+    batch whose children of one owner carry two currencies (`ZN-H871`). One of two currencies always differs from
+    the owner's, whatever the owner's is, so that refusal is never wrong; the caller holds every delta before it
+    sends them, so it costs no statement and names the record. The statement then compares one currency per owner
+    with the owner row's in `<mixed>`, and the array stays one entry per owner.
 
 **Build plan**, one pull request each, in this order, each with its docs, its tests and the reviewer:
 
@@ -25999,10 +26074,12 @@ measurement asks for one).
   migrations all sleep `Retry::wait`: the backoff delay with equal jitter (half fixed, half random).
   **Answers** (`zn_server::error::ApiError::db`, the one mapping for the record API, actions and every
   channel built on them): `57014` `503 ZN-H453` `Retry-After: 2` with the fix to narrow the request or
-  use the capped count; `55P03` on a writer `409 ZN-H454` `Retry-After: 1` (another change holds the
-  record); `55P03` on a reader or scanner (`DbError::ReadLocked`: a read takes no row lock, so a schema
-  change holds its table) and `ZN-S327` `503 ZN-H452` `Retry-After: 1` (busy, not a conflict over a
-  record); the transaction ended by the server (`25P03`, `25P04`, `57P01`-`57P03`, the connection
+  use the capped count; `55P03` on a writer, and a transaction lost to another (a deadlock `40P01` or a
+  serialization failure `40001`, rolled back; #762), `409 ZN-H454` `Retry-After: 1` (another change holds the
+  record); `55P03` or `40P01` on a reader or scanner (`DbError::ReadLocked`, which keeps the SQLSTATE it saw for its
+  text, its log line and retries: a read takes no row lock, so a
+  schema change holds its table; 7.14's mapping is for writes) and `ZN-S327` `503 ZN-H452` `Retry-After: 1`
+  (busy, not a conflict over a record); the transaction ended by the server (`25P03`, `25P04`, `57P01`-`57P03`, the connection
   lost inside it or at `ROLLBACK`: `DbError::Ended`, `ZN-S320`, nothing committed) `503 ZN-H419` like
   the request deadline. **A lost `COMMIT`** (the connection closed, a fatal answer or a terminated
   session after `COMMIT` was sent and before its answer) is `DbError::CommitUnknown`, `ZN-S329`,
@@ -26013,7 +26090,8 @@ measurement asks for one).
   `Idempotency-Key` repeats with it and resolves exactly (section 3 "Request keys"); one sent without
   reads first. `Tx::commit` runs the `COMMIT` in a task of its own, so a request cut off by its deadline (or any cancelled caller) never cuts it short: it runs to its answer, the connection goes back to the lane and the outcome is logged; the deadline middleware runs each request under a `CommitWatch`, and a request past its deadline after its `COMMIT` was sent answers `503 ZN-H455`, not `ZN-H419`. A `COMMIT`
   the server refuses on a healthy session (a deferred constraint, `40001`) is passed on as `ZN-S321`
-  and the connection goes back to the lane. A `BEGIN` that meets a dead idle connection drops it
+  and the connection goes back to the lane, counted by its lane like any statement's (a lock timeout or a
+  deadlock at `COMMIT`, #762). A `BEGIN` that meets a dead idle connection drops it
   first, so its place is free for the new one even on a full lane. The wait comes from one place,
   `DbError::retry_after`, which `ApiError::db` copies into its `Retry-After` and the sign-in routes of zn-auth
   (their own `503 ZN-A512`) use for their `Retry-After` too. The answer never names a tenant or a statement; the log line carries the
@@ -26021,8 +26099,9 @@ measurement asks for one).
   request runs in a span with its declared path). **Metrics** (rule 20): `Db::lanes` gives per lane
   the size, connections in use, connections open (`open`: on a leased lane those open or opening,
   the census; on the readers those the server has not closed), waits and their total
-  (`lane_wait_seconds`), refusals, statement and lock timeouts (`statement_timeouts_total`) and
-  reopens; the lane is their only label (never the
+  (`lane_wait_seconds`), refusals, statement and lock timeouts (`statement_timeouts_total`), deadlocks
+  lost (`zn_db_deadlocks_total`, `40P01` only, a read's counted before it is mapped to a lock wait; #762)
+  and reopens; the lane is their only label (never the
   tenant, never the route: per-route numbers come from the error counters of the observability work,
   which also brings the exporter).
   **Connections per process** (owner question 3, accepted 2026-12-02 on the lead's recommendation): 2
@@ -26851,41 +26930,14 @@ measurement asks for one).
     10's rules (a release binary with its checksum pinned, as cargo-deny is, the 7-day cooldown, a row in
     `DEPENDENCIES.md`) when the shard measurements above ask for it.
 - **Lessons a script could catch** (RO6, #348; a draft list, 2026-12-28). A lesson that repeats becomes a gate
-  (CLAUDE.md "Routines"). These recorded lessons have no gate yet and a script could catch them. Each one that is
+  (CLAUDE.md "Routines"). These recorded lessons had no gate and a script could catch them. Each one that is
   built goes in `tools/guard.sh`, `tools/check_repo.py` or `tools/hooks/pre_bash.py` with a self-test, and moves
   to the RO6 row of `docs/status.md`. Lessons that need judgement (a design traced through the gates, a check of
-  every caller of a refused route) stay with the reviews.
-  - *A module's dist changes without a version raise.* Editing `records.ts` (the glue) or any module source moves
-    the `logic.js` sha, and the upgrade test's check 3 then fails in CI (ZN-H495), a job that is not yet required.
-    Gate: `check_repo.py --staged` and `--base` refuse a change to a module's or fixture's
-    `dist/logic.js` or `dist/manifest.json` when the `version` of its `module.ts` equals the one at the merge base
-    with `main` (in both modes), so a second dist change on a branch that already raised the version passes.
-  - *Two branches take the same migration number.* Two steps named `jobs-0005-...` met at a merge (#704). Gate:
-    `check_repo.py` refuses two framework migration ids with the same `<prefix>-<number>` defined in non-test code
-    of `crates/` (tests repeat ids on purpose), so the clash fails on the branch that merges `main`, before CI.
-  - *Debug output left in a test.* A loop printing to stderr reached a pushed commit. The temporary debug mark
-    (guard rule 5) catches only a tagged comment, and clippy's `print_stdout` does not cover stderr. Gate:
-    `check_repo.py` refuses `eprintln!` in Rust test code and `console.log`, `console.error` or
-    `process.stderr.write` in a `*.test.ts`, with an allowlist and a reason for each kept one. String literals are
-    blanked before the scan, so module code a test builds as a fixture (`confinement.test.ts`, `sandbox.test.ts`)
-    is not read as the test's own output. The first allowlist entry: `zn-engine/tests/modules.rs`, which prints the
-    shipped modules' check warnings on purpose.
-  - *A builder commit whose subject ends in `(#N)`.* `check_status_rows` reads that as already merged, and only
-    the squash merge adds it. Gate: `guard.sh --msg` (the commit-msg hook, never `--history`, since every squash
-    commit on `main` ends this way) refuses a subject ending in `(#<number>)`.
-  - *A `gh` command that cannot work here.* `gh pr edit` and `gh issue view` without `--json` fail on the Projects
-    classic GraphQL field (`gh issue view N --json title,body,comments` works), and `gh api` takes no `-R` (the
-    repository goes in the endpoint path). Each of these made a loop or a monitor spin on an error. Gate:
-    `pre_bash.py` refuses `gh pr edit`, `gh issue view` without `--json` and `gh api -R`, and names the call to use
-    instead; its self-test's allowed cases (`gh issue view 7`, `gh pr edit 3 --body-file=...`) change with it.
-  - *A piped test run cut short.* `cargo test ... | head -N` stops the run at line N and exits 0. The pipe check
-    (`check_unchecked_pipes`) covers scripts, not an agent's own shell. Gate: `pre_bash.py` refuses `cargo test`,
-    `pnpm test` or `node --test` piped into `head`, `grep -q` or `grep -m` (a plain `grep` or `tail` reads the
-    whole run).
-  - *A shared Cargo target directory.* One `CARGO_TARGET_DIR` across worktrees mixed the workspace crates of
-    different branches, and a build went falsely green. Gate: `pre_bash.py` refuses a `CARGO_TARGET_DIR` shared
-    across worktrees (the same path whichever worktree runs it, such as `/tmp/target`); a directory of the
-    worktree's own, inside it or outside, passes.
+  every caller of a refused route) stay with the reviews. All seven are built and moved out: a module's dist
+  changed without a version raise, two branches taking one migration number and debug output left in a test
+  (`check_repo.py`, `docs/structure.md` section 8 "Lessons as gates"), a builder commit whose subject ends in `(#N)`
+  (`guard.sh` rule 8), and a `gh` command that cannot work here, a piped test run cut short and a shared Cargo target
+  directory (`pre_bash.py`, its bullet in `docs/structure.md` section 8).
 
 ## 10. Dependencies and supply chain
 

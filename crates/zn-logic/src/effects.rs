@@ -626,6 +626,7 @@ impl<'a> Effects<'a> {
                 rows,
                 filter: filter.clone(),
                 old: Vec::new(),
+                money: Vec::new(),
             })
             .await
             .map_err(LogicFault::db(format!("writing {}", model.id)))?;

@@ -757,3 +757,13 @@ fn a_currency_cut_refuses_before_any_operand_even_an_empty_one() {
         assert_eq!(eval(&parse(f.clone()), &rec), Err(Fault::NoDecimals), "{f}");
     }
 }
+
+#[test]
+fn the_currency_decimals_range_is_the_sql_functions_range() {
+    // The Rust evaluator and `zn_money_d`, `zn_pow10`, `zn_unit10` and `zn_money_fit` (decisions
+    // 7.20) refuse the same decimals.
+    assert_eq!(
+        MAX_CURRENCY_DECIMALS,
+        u16::from(zn_sql::money::MAX_DECIMALS)
+    );
+}

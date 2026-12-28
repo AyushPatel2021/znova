@@ -17,6 +17,7 @@ fn ins() -> Insert {
             vec![Some(Value::Text("b".into())), None],
         ],
         returning: vec![id("id"), id("version")],
+        money: Vec::new(),
     }
 }
 
@@ -157,6 +158,7 @@ fn upd() -> Update {
         ],
         filter: cmp("owner", CmpOp::Eq, Value::Int(3)),
         old: Vec::new(),
+        money: Vec::new(),
     }
 }
 

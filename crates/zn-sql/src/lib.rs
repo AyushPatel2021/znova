@@ -41,7 +41,10 @@ pub use db::{
     CommitWatch, Db, DbConfig, Lane, LaneStat, LaneStats, Limits, Opening, PoolRole, Row, Tx, TxId,
     Waits, block_on,
 };
-pub use error::{DbError, RenderError, TlsError};
+pub use error::{
+    DEADLOCK_DETECTED, DbError, LOCK_NOT_AVAILABLE, QUERY_CANCELED, RenderError,
+    SERIALIZATION_FAILURE, TlsError,
+};
 pub use ident::{Ident, IdentError};
 pub use keyset::keyset;
 pub use render::{TENANT_POLICY_EXPR, TENANT_SETTING};
@@ -75,3 +78,5 @@ pub mod sequence;
 pub mod task;
 // Appended: deletes too big for one request, their tables and checks (docs/decisions.md 2.2).
 pub mod cascade;
+// Appended: money checked and cut to its currency's decimals in SQL (docs/decisions.md 7.20).
+pub mod money;

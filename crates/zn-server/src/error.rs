@@ -210,7 +210,9 @@ impl ApiError {
 
     /// A database failure that no handler expected, for every channel (`docs/decisions.md` section
     /// 8, "Limits per lane"): every connection busy `503 ZN-H452`, a statement past its bound `503
-    /// ZN-H453`, a lock wait past its bound `409 ZN-H454`, the transaction ended by the server `503
+    /// ZN-H453`, a lock wait past its bound or a transaction lost to another (a deadlock `40P01`, a
+    /// serialization failure `40001`; rolled back, so nothing was saved, #762) `409 ZN-H454`, the
+    /// transaction ended by the server `503
     /// ZN-H419` (as the request deadline), the connection lost before a commit was answered `503
     /// ZN-H455` (no `Retry-After`: read before repeating), Postgres unreachable `503 ZN-H420`,
     /// anything else `500`. `Retry-After` comes from [`DbError::retry_after`]. The log line carries
@@ -245,24 +247,11 @@ impl ApiError {
                     "the database is busy; retry shortly",
                 )
             }
-            // A read waits only behind a schema change holding its table: busy, not a conflict
-            // over a record.
-            DbError::ReadLocked { lane, .. } => {
-                tracing::warn!(
-                    code = code::BUSY,
-                    lane = lane.name(),
-                    sqlstate = "55P03",
-                    "a read waited past its lock bound behind a schema change"
-                );
-                Self::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    code::BUSY,
-                    "the database is busy; retry shortly",
-                )
-            }
+            // A read waits only behind a schema change holding its table.
+            DbError::ReadLocked { lane, sqlstate, .. } => read_locked(*lane, sqlstate),
             DbError::Query {
                 sqlstate: Some(s), ..
-            } if s == "57014" => {
+            } if s == zn_sql::QUERY_CANCELED => {
                 tracing::warn!(code = code::SLOW, sqlstate = %s, "a statement ran past its bound");
                 Self::new(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -273,13 +262,14 @@ impl ApiError {
             }
             DbError::Query {
                 sqlstate: Some(s), ..
-            } if s == "55P03" => {
-                tracing::warn!(code = code::LOCKED, sqlstate = %s, "a lock wait ran past its bound");
-                Self::new(
-                    StatusCode::CONFLICT,
-                    code::LOCKED,
-                    "another change holds this record; retry shortly",
-                )
+            } if [
+                zn_sql::LOCK_NOT_AVAILABLE,
+                zn_sql::DEADLOCK_DETECTED,
+                zn_sql::SERIALIZATION_FAILURE,
+            ]
+            .contains(&s.as_str()) =>
+            {
+                lost_to_another(s)
             }
             DbError::Ended(_) => {
                 tracing::warn!(code = code::TIMEOUT, error = %e, "the server ended the transaction");
@@ -452,6 +442,40 @@ fn aggregate_busy(tenant_share: bool, waited_ms: u64) -> ApiError {
     )
 }
 
+// ── a write that lost to another change | #762 ──
+
+/// `409 ZN-H454`: a write's lock wait ran past its bound (`55P03`), or the write lost a deadlock
+/// (`40P01`) or a serialization conflict (`40001`) and was rolled back; the log line says which.
+fn lost_to_another(sqlstate: &str) -> ApiError {
+    let what = if sqlstate == zn_sql::LOCK_NOT_AVAILABLE {
+        "a lock wait ran past its bound"
+    } else {
+        "a transaction lost to another"
+    };
+    tracing::warn!(code = code::LOCKED, sqlstate, "{what}");
+    ApiError::new(
+        StatusCode::CONFLICT,
+        code::LOCKED,
+        "another change holds this record; retry shortly",
+    )
+}
+
+/// `503`, busy: a read waited behind a schema change (`55P03`) or lost a deadlock there (`40P01`),
+/// never a conflict over a record; the log line names the SQLSTATE it saw.
+fn read_locked(lane: zn_sql::Lane, sqlstate: &str) -> ApiError {
+    let what = if sqlstate == zn_sql::DEADLOCK_DETECTED {
+        "a read lost a deadlock behind a schema change"
+    } else {
+        "a read waited past its lock bound behind a schema change"
+    };
+    tracing::warn!(code = code::BUSY, lane = lane.name(), sqlstate, "{what}");
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        code::BUSY,
+        "the database is busy; retry shortly",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,6 +578,7 @@ mod tests {
             (
                 DbError::ReadLocked {
                     lane: zn_sql::Lane::Range,
+                    sqlstate: zn_sql::LOCK_NOT_AVAILABLE,
                     message: "canceling statement due to lock timeout".into(),
                 },
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -637,12 +662,15 @@ mod tests {
         for e in [
             query("57014"),
             query("55P03"),
+            query("40P01"),
+            query("40001"),
             DbError::Busy {
                 lane: zn_sql::Lane::Write,
                 waited_ms: 1,
             },
             DbError::ReadLocked {
                 lane: zn_sql::Lane::Point,
+                sqlstate: zn_sql::DEADLOCK_DETECTED,
                 message: "x".into(),
             },
             DbError::CommitUnknown("x".into()),
@@ -713,6 +741,39 @@ mod tests {
                 .map(HeaderValue::as_bytes),
             Some(&b"1"[..])
         );
+    }
+
+    // ── a write that lost to another change | #762 ──
+
+    #[test]
+    fn a_transaction_lost_to_another_is_a_conflict_to_retry_shortly() {
+        for state in ["40P01", "40001"] {
+            let e = DbError::Query {
+                sqlstate: Some(state.to_owned()),
+                constraint: None,
+                message: "deadlock detected: Process 41 waits for ShareLock on relation 5000"
+                    .into(),
+            };
+            let answer = ApiError::db(&e);
+            assert_eq!(
+                (answer.status, answer.code),
+                (StatusCode::CONFLICT, code::LOCKED),
+                "{state}"
+            );
+            // Postgres's detail names processes and relations: never in the answer (rule 19).
+            for hidden in ["41", "5000", "deadlock", "Process", "relation"] {
+                assert!(!answer.message.contains(hidden), "{}", answer.message);
+            }
+            let response = answer.into_response();
+            assert_eq!(
+                response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .map(HeaderValue::as_bytes),
+                Some(&b"1"[..]),
+                "{state}"
+            );
+        }
     }
 
     #[test]

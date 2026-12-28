@@ -412,7 +412,15 @@ znova/
                                   `render/bucket.rs`: a local time in a zone, `Cond::Local` as
                                   `timezone($zone, $local)` (a date's midnight in its own offset,
                                   decisions 7.1, #810; VK2's date buckets grow here), against
-                                  Postgres in `tests/local_time.rs`
+                                  Postgres in `tests/local_time.rs`; `money` (decisions 7.20: the six
+                                  money functions and migration `sql-0018-money`, `MAX_DECIMALS`,
+                                  the one decimals writer `money::decimals`, `MoneyState`; unit
+                                  tests in `money/tests.rs`), the currency cut `Expr::Money` in
+                                  `render/expr.rs`, the write check, the re-fit and the stored
+                                  values' re-cut page (`Fit`, `RecutPage`, `Tx::recut`) in
+                                  `render/money.rs` (unit tests in `render/tests/money.rs`), live
+                                  in `tests/money.rs` and the vectors in `tests/formula.rs`, the
+                                  cut's render bench `benches/currency_cut.rs`
     zn-schema/                  ● schema planner: manifest diff to ordered, lock-safe DDL with risk levels;
                                   `path_index.rs`: the `(tenant_id, column, id)` index of every declared
                                   filter nothing else covers, `(tenant_id, column, <default order>, id)` for
@@ -1782,7 +1790,10 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   2026-12-24; until then the check ran in a pipe subshell and never failed, and its self-test now proves a banned
   message, and an anchor that is not a commit, fail the run):
   no co-author trailer line in a commit message (`--msg` and `--history`, a line starting with the trailer's name
-  in any case; #564, self-tested), rules 1, 3 (file types), no embedded repositories, no leftover temporary debug mark in a comment (the word of
+  in any case; #564, self-tested), no pull request number at the end of a commit's subject (rule 8, RO6 #348: the
+  first line neither empty nor a `#` comment must not end in `(#N)`, which only the squash merge adds and
+  `check_status_rows` reads as merged; `--msg` only, never `--history`, where every squash commit ends so; a
+  revert's quoted subject and the number elsewhere pass; self-tested and mutation-checked), rules 1, 3 (file types), no embedded repositories, no leftover temporary debug mark in a comment (the word of
   the builders' debug tag after a comment opener, RO6; reported as file and line), and rule 11
   (secret-shaped strings in every file in the index and in commit messages: a PEM private key block, a GitHub
   token `ghp_`, `gho_`, `ghs_`, `ghu_`, `ghr_` or `github_pat_`, an AWS key id `AKIA` or `ASIA`, a Slack token
@@ -2070,6 +2081,29 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   merge: say 'in #N' or 'merged in #N'". A `+++ ` line is a file header only before the file's first hunk. A line
   already on main is never refused, a full run (no flag) checks nothing, and a `--base` that cannot be diffed fails;
   `--staged` on a merge with conflicts reads the index as git shows it, as `check_note_dates` does.
+- Lessons as gates (RO6, #348; each self-tested and mutation-checked):
+  - Dist versions (`check_dist_versions`; the upgrade test's check 3 refused a module changed under the same version,
+    ZN-H495, only in CI): with `--staged` or `--base`, the index is compared with the merge base of HEAD and the base
+    (`--base`'s ref, else `origin/main`; a clone without `origin/main` compares with HEAD). It fails closed: a base
+    that is not a commit, or one with no merge base with HEAD, fails, named; only an unborn HEAD has nothing to
+    compare. A module the upgrade test installs (`modules/*`, `spec/upgrade/fixture/<version>/*`; not `spec/examples`,
+    which it never installs, #784) whose `dist/logic.js` or `dist/manifest.json` changed fails while its
+    `module.version` equals the merge base's: a branch that already raised it may change the dist again, and a merge
+    of main that brings main's raise to the same version fails. A new or removed module, and a manifest rewritten only
+    in spacing or key order beside the same bundle, pass; a manifest without a version fails, named.
+  - Migration ids (`check_migration_ids`; two branches took `jobs-0005`, #704): in non-test code under a crate's
+    `src/` (files of a `#[cfg(test)] mod name;` and inline test modules left out), a string literal that is a whole
+    migration id (`<prefix>-<4 digits>-<name>`) and is defined as one (the value of an `id:` field or of a
+    `const *MIGRATION*: &str`) is collected, and one number with two names fails at the later place.
+  - Test output (`check_test_output`; a stderr debug loop reached a pushed commit): `eprint!` or `eprintln!` in Rust
+    test code (a crate's `tests/`, an inline `#[cfg(test)] mod`, a file of one, zn-testkit's included; not
+    `benches/` or `examples/`, which print on purpose, nor a crate's non-test code such as zn-testkit's diagnostics)
+    and a call of `console.log|error|warn|info|debug|trace` (also `console?.log`, `console["log"]`,
+    `globalThis.console`) or `process.stdout|stderr.write` in a `*.test.ts` fail, read after comments and string,
+    template text and regular expression text are blanked, so module code a test builds as a fixture is not read
+    while the code of a template's `${...}` is. Clippy's `print_stdout` and `dbg_macro` cover the rest of Rust.
+    `TEST_OUTPUT_ALLOWED` names a file that prints on purpose, with its reason (`crates/zn-engine/tests/modules.rs`,
+    the shipped modules' check warnings); an entry whose file prints nothing in test code is stale.
 - CI shape (`.github/workflows/ci.yml`): a `changes` job skips `rust`, `members`, `perf` and `cargo-deny`
   on a pull request that changes only markdown or `docs/` (never `docs/error-codes.md`, which is compiled in);
   job-level `if` only, never workflow-level `paths:`, so the five required checks always report. A newer push
@@ -2144,7 +2178,23 @@ the instructions an agent acts on. Change a gate and its bullet here in the same
   directory (`cd`, `pushd`, `popd`, a subshell); a posting `gh` under `xargs` is refused; `bash -c`, `sh -c` and
   `eval` are unwrapped as for git, and an inner string that cannot be parsed is refused; `gh pr create --fill`
   passes (the commit-msg hook checks commit messages). Its limits are in decisions 9. It guards the agents; CI is
-  the backstop.
+  the backstop. Lessons as gates (RO6, #348; each self-tested and mutation-checked): `gh pr edit` and `gh issue
+  view` without `--json` (both fail on the Projects classic GraphQL field; `gh issue view N --json ...` works) and
+  `gh api` with `-R` or `--repo` anywhere (the repository goes in the endpoint path) are refused with the call to
+  use (`gh_broken_reason`, read from the parsed call); a test run (`cargo test` or `cargo t`, also path-prefixed
+  or after cargo's global options such as `-q`, `--locked` or `-j 2`, `cargo nextest`, `pnpm test`, `npm test`,
+  `node --test`) piped, at any later stage of its pipeline (also across a line break after the pipe, and from
+  inside a subshell or brace group piped on, at any depth, `{ cargo test; } | head`), into `head`, `grep -q`,
+  `grep -m`, `rg -q`, `rg -m` (or `--quiet`, `--silent`, `--max-count`) is refused, since the run stops at the
+  first lines and the pipeline exits 0 (`cut_run_reason`, on the command with quoted text blanked and on a command
+  substitution's text; a plain `grep`, `grep -c` or `tail` passes); and a target directory (`CARGO_TARGET_DIR=` or
+  `CARGO_BUILD_TARGET_DIR=`, also exported or under `env`, `--target-dir`, or `--config build.target-dir=`) is
+  refused unless it is the worktree's own: relative or `$PWD`- or `$(pwd)`-based without a `..` part (nor another
+  `$` or bracket after `$PWD` or `$(pwd)`, nor a command substitution in a relative one), or, made absolute and
+  normalised, with the worktree's folder (`git rev-parse --show-toplevel` of the hook's `cwd`, also inside `bash
+  -c`, `eval` and a shell's heredoc) as one whole path part (`target_dir_reason`; one directory for several
+  worktrees mixed their branches' crates and built falsely green). A shell reading a heredoc is a whole word
+  (`bash`, `/bin/sh`), never a file name ending in `.sh`, so a script written with `cat > s.sh <<'EOF'` is data.
 - The 7-day cooldown via `.cargo/config.toml`, honoured only by the pinned toolchain: always build inside
   the repo, where `rust-toolchain.toml` applies.
 - Rule 17 (CI): `zn_sql::meter` counts what each request sends and `zn_testkit::Budget` compares it

@@ -13,6 +13,18 @@
 //!   literals are parameters. So the text of one formula is the same for every call.
 //! - `Related` and `Sum` subqueries carry `tenant_id = $1` and the composite tenant equality with the
 //!   row they start from (CLAUDE.md rule 8).
+//! - A cut to the currency's decimals ([`Scale::Currency`]) reads `d` from the nearest enclosing
+//!   [`Expr::Money`], computed once per row in two fenced subqueries: `(SELECT <value> FROM (SELECT
+//!   zn_money_d("zn$k<k>"."r") AS "d" FROM (SELECT <decimals> AS "r" OFFSET 0) AS "zn$k<k>" OFFSET
+//!   0) AS "zn$m<k>")`, `<decimals>` the one expression of [`crate::money`]. The inner fence keeps
+//!   `zn_money_d`'s argument a column, so the planner inlines it (an argument read several times
+//!   that holds a subquery is never inlined); the outer one computes `d` once. `half_up` is then
+//!   `round(x, d)`, `down` `trunc(x, d)`, and the other modes and `div` take `zn_pow10(d)` and
+//!   `zn_unit10(d)` where the fixed form writes its literals (docs/decisions.md 7.20 part 5).
+//! - A `Sum` with a [`Mix`] checks its rows' currencies in the same aggregate: `CASE WHEN
+//!   zn_money_mixed(<mixed>, <owner id>, <field>) = 0 THEN coalesce(sum(..), 0) END`, `<mixed>`
+//!   `bool_and(<row currency> = <owner currency>) IS FALSE` into money, `count(DISTINCT <row
+//!   currency>) > 1` into a decimal (`ZNM02` when true).
 //! - A new value of the statement's own row is read as its column stores it (`::numeric(p,s)` for a
 //!   [`Stored::Fixed`] column), so a same-row formula and a later `Recompute` over the stored row
 //!   give the same digits, and a recompute of unchanged inputs writes nothing.
@@ -30,7 +42,7 @@ use std::cmp::Ordering;
 use super::writer::Writer;
 use crate::error::RenderError;
 use crate::ident::Ident;
-use crate::query::{Col, Expr, Related, Rounding, Rows, Stored, Sum, Value};
+use crate::query::{Col, Expr, Mix, Money, Related, Rounding, Rows, Scale, Stored, Sum, Value};
 
 /// Most nodes one rendered formula expression may have, counted after earlier computed columns are
 /// inlined: bounds the statement text and its parameters (CLAUDE.md rule 18).
@@ -59,8 +71,9 @@ pub(crate) enum Source<'a> {
     Rows,
     /// The column is NULL in every row of the statement: `NULL`.
     Null,
-    /// An earlier computed column: its expression, inlined.
-    Computed(&'a Expr),
+    /// An earlier computed column (its index among the statement's computed columns): its
+    /// expression, inlined.
+    Computed(usize, &'a Expr),
 }
 
 /// How the columns of the statement's target row read inside its formulas.
@@ -89,7 +102,12 @@ impl<'a> Subst<'a> {
             .zip(present)
             .map(|(c, &p)| (c, if p { Source::Rows } else { Source::Null }))
             .collect();
-        all.extend(computed.iter().map(|(c, e)| (c, Source::Computed(e))));
+        all.extend(
+            computed
+                .iter()
+                .enumerate()
+                .map(|(i, (c, e))| (c, Source::Computed(i, e))),
+        );
         Self {
             target,
             columns: all,
@@ -240,6 +258,15 @@ fn measure(
             budget.charge(Size { nodes: 1, fences })?;
             measure(arg, budget, inlined)?;
         }
+        Expr::Money(m) => {
+            // The hop to the currency's decimals and its two fences (`zn$k`, `zn$m`).
+            budget.charge(Size {
+                nodes: 1,
+                fences: 2,
+            })?;
+            budget.charge(inlined(&m.currency, Stored::Exact)?.unwrap_or(ONE))?;
+            measure(&m.value, budget, inlined)?;
+        }
         Expr::Related(r) => {
             budget.charge(ONE)?;
             // The ref column is read in the outer row: it may be substituted like any other.
@@ -248,6 +275,14 @@ fn measure(
         }
         Expr::Sum(x) => {
             budget.charge(ONE)?;
+            if let Some(mix) = &x.mix {
+                // The currency check beside the sum, and the target's currency it compares with,
+                // read in the outer row: substituted like the money's currency.
+                budget.charge(ONE)?;
+                if let Some(owner) = &mix.owner {
+                    budget.charge(inlined(owner, Stored::Exact)?.unwrap_or(ONE))?;
+                }
+            }
             measure(&x.of, budget, inlined)?;
         }
     }
@@ -261,6 +296,7 @@ fn contains_sum(e: &Expr) -> bool {
         Expr::Div { num, den, .. } => contains_sum(num) || contains_sum(den),
         Expr::Round { arg, .. } => contains_sum(arg),
         Expr::Related(r) => contains_sum(&r.value),
+        Expr::Money(m) => contains_sum(&m.value),
         Expr::Sum(_) => true,
     }
 }
@@ -303,22 +339,29 @@ fn unit(s: u8) -> String {
 }
 
 /// Where a node renders: the statement's substitution and the row it reads (the target row, or
-/// inside a `Related` value the related row), which a `Sum` sums for.
+/// inside a `Related` value the related row), which a `Sum` sums for; the fence of the nearest
+/// enclosing [`Expr::Money`] (`"zn$m<k>"`), whose `"d"` a currency cut reads; and the index of the
+/// computed column the node belongs to, which a currency check names (`at`).
 #[derive(Clone, Copy)]
 struct At<'a> {
     sub: &'a Subst<'a>,
     row: &'a Ident,
+    money: Option<usize>,
+    field: usize,
 }
 
-/// Writes `e`, a formula on the target row of `sub`, as a `numeric` SQL expression. Run [`check`]
-/// first: it is what refuses misuse and bounds the tree.
-pub(crate) fn expr(w: &mut Writer, e: &Expr, sub: &Subst) -> Result<(), RenderError> {
+/// Writes `e`, a formula on the target row of `sub`, as a `numeric` SQL expression; `field` is
+/// its index among the statement's computed columns (the `at` its currency checks raise with).
+/// Run [`check`] first: it is what refuses misuse and bounds the tree.
+pub(crate) fn expr(w: &mut Writer, e: &Expr, sub: &Subst, field: usize) -> Result<(), RenderError> {
     node(
         w,
         e,
         At {
             sub,
             row: sub.target,
+            money: None,
+            field,
         },
     )
 }
@@ -342,6 +385,7 @@ fn node(w: &mut Writer, e: &Expr, at: At) -> Result<(), RenderError> {
         } => div(w, num, den, *scale, *mode, at)?,
         Expr::Related(r) => related(w, r, at)?,
         Expr::Sum(x) => sum(w, x, at)?,
+        Expr::Money(m) => money(w, m, at)?,
     }
     Ok(())
 }
@@ -376,7 +420,18 @@ fn column(w: &mut Writer, c: &Col, numeric: Option<Stored>, at: At) -> Result<()
             }
             // Every expression form is self-delimiting (parenthesised operators, calls,
             // subqueries, casts), so the inlined one needs no parentheses of its own.
-            Some(Source::Computed(e)) => return node(w, e, at),
+            Some(Source::Computed(field, e)) => {
+                // Its own computed column: a currency check inside names that one.
+                return node(
+                    w,
+                    e,
+                    At {
+                        field,
+                        money: None,
+                        ..at
+                    },
+                );
+            }
             None if !at.sub.stored => {
                 return Err(RenderError::ComputedMisuse {
                     column: c.column.as_str().to_owned(),
@@ -400,11 +455,48 @@ fn binary(w: &mut Writer, a: &Expr, op: &str, b: &Expr, at: At) -> Result<(), Re
     Ok(())
 }
 
+/// The three spellings of a cut's scale: `s` itself, `10^s` and `10^-s`. Fixed digits are literals;
+/// the currency's decimals read the enclosing money fence's `"d"` (`ZN-S360` outside one).
+struct Digits {
+    s: String,
+    pow: String,
+    unit: String,
+}
+
+fn digits(scale: Scale, at: At) -> Result<Digits, RenderError> {
+    match scale {
+        Scale::Digits(s) => Ok(Digits {
+            s: s.to_string(),
+            pow: pow(s),
+            unit: unit(s),
+        }),
+        Scale::Currency => {
+            let k = at.money.ok_or(RenderError::NoDecimals)?;
+            let d = format!("\"zn$m{k}\".\"d\"");
+            Ok(Digits {
+                pow: format!("{}({d})", crate::money::POW10_FUNCTION),
+                unit: format!("{}({d})", crate::money::UNIT10_FUNCTION),
+                s: d,
+            })
+        }
+    }
+}
+
 /// `half_up` is `round(<x>, s)` and `down` is `trunc(<x>, s)`, inline; the other modes are
 /// `(SELECT <cut> FROM (SELECT <x> AS "v" OFFSET 0) AS "zn$e<k>")` with `t = trunc("v", s)`.
-fn round(w: &mut Writer, arg: &Expr, scale: u8, mode: Rounding, at: At) -> Result<(), RenderError> {
+fn round(
+    w: &mut Writer,
+    arg: &Expr,
+    scale: Scale,
+    mode: Rounding,
+    at: At,
+) -> Result<(), RenderError> {
+    let Digits {
+        s: scale,
+        pow: pow10,
+        unit: unit10,
+    } = digits(scale, at)?;
     let t = format!("trunc(\"v\", {scale})");
-    let u = unit(scale);
     let cut = match mode {
         Rounding::HalfUp | Rounding::Down => {
             w.push(if mode == Rounding::HalfUp {
@@ -414,19 +506,19 @@ fn round(w: &mut Writer, arg: &Expr, scale: u8, mode: Rounding, at: At) -> Resul
             });
             node(w, arg, at)?;
             w.push(", ");
-            w.push(&scale.to_string());
+            w.push(&scale);
             w.push(")");
             return Ok(());
         }
-        Rounding::Up => format!("{t} + sign(\"v\" - {t}) * {u}"),
-        Rounding::Floor => format!("{t} - CASE WHEN \"v\" < {t} THEN {u} ELSE 0 END"),
-        Rounding::Ceiling => format!("{t} + CASE WHEN \"v\" > {t} THEN {u} ELSE 0 END"),
+        Rounding::Up => format!("{t} + sign(\"v\" - {t}) * {unit10}"),
+        Rounding::Floor => format!("{t} - CASE WHEN \"v\" < {t} THEN {unit10} ELSE 0 END"),
+        Rounding::Ceiling => format!("{t} + CASE WHEN \"v\" > {t} THEN {unit10} ELSE 0 END"),
         // A tie whose truncated digits are even keeps them; anything else rounds half up, which
         // is the even neighbour at a tie.
         Rounding::HalfEven => format!(
-            "CASE WHEN abs(\"v\" - {t}) * 2 = {u} AND mod(trunc(\"v\" * {p}), 2) = 0 THEN {t} \
-             ELSE round(\"v\", {scale}) END",
-            p = pow(scale)
+            "CASE WHEN abs(\"v\" - {t}) * 2 = {unit10} AND mod(trunc(\"v\" * {pow10}), 2) = 0 \
+             THEN {t} \
+             ELSE round(\"v\", {scale}) END"
         ),
     };
     let k = w.fence();
@@ -448,10 +540,15 @@ fn div(
     w: &mut Writer,
     num: &Expr,
     den: &Expr,
-    scale: u8,
+    scale: Scale,
     mode: Rounding,
     at: At,
 ) -> Result<(), RenderError> {
+    let Digits {
+        pow: pow10,
+        unit: unit10,
+        ..
+    } = digits(scale, at)?;
     let k = w.fence();
     let away = "sign(\"n\") * sign(\"d\")";
     let q = match mode {
@@ -474,14 +571,14 @@ fn div(
     w.push("(SELECT (");
     w.push(&q);
     w.push(") * ");
-    w.push(&unit(scale));
+    w.push(&unit10);
     w.push(
         " FROM (SELECT div(\"n\", \"d\") AS \"q\", mod(\"n\", \"d\") AS \"r\", \"n\", \"d\" \
          FROM (SELECT ",
     );
     node(w, num, at)?;
     w.push(" * ");
-    w.push(&pow(scale));
+    w.push(&pow10);
     w.push(" AS \"n\", NULLIF(");
     node(w, den, at)?;
     w.push(", 0) AS \"d\" OFFSET 0) AS \"zn$e");
@@ -549,7 +646,9 @@ fn sum(w: &mut Writer, x: &Sum, at: At) -> Result<(), RenderError> {
     match &x.rows {
         Rows::Children { from, inverse } => {
             w.enter(&from.alias)?;
-            w.push("(SELECT coalesce(sum(");
+            w.push("(SELECT ");
+            mix_open(w, x.mix.as_ref(), &from.alias, at)?;
+            w.push("coalesce(sum(");
             node(
                 w,
                 &x.of,
@@ -558,7 +657,9 @@ fn sum(w: &mut Writer, x: &Sum, at: At) -> Result<(), RenderError> {
                     ..at
                 },
             )?;
-            w.push("), 0) FROM ");
+            w.push("), 0)");
+            mix_close(w, x.mix.as_ref());
+            w.push(" FROM ");
             w.ident(&from.table);
             w.push(" AS ");
             w.ident(&from.alias);
@@ -582,7 +683,9 @@ fn sum(w: &mut Writer, x: &Sum, at: At) -> Result<(), RenderError> {
         } => {
             w.enter(&link.alias)?;
             w.enter(&from.alias)?;
-            w.push("(SELECT coalesce(sum(");
+            w.push("(SELECT ");
+            mix_open(w, x.mix.as_ref(), &from.alias, at)?;
+            w.push("coalesce(sum(");
             node(
                 w,
                 &x.of,
@@ -591,7 +694,9 @@ fn sum(w: &mut Writer, x: &Sum, at: At) -> Result<(), RenderError> {
                     ..at
                 },
             )?;
-            w.push("), 0) FROM ");
+            w.push("), 0)");
+            mix_close(w, x.mix.as_ref());
+            w.push(" FROM ");
             w.ident(&link.table);
             w.push(" AS ");
             w.ident(&link.alias);
@@ -623,6 +728,81 @@ fn sum(w: &mut Writer, x: &Sum, at: At) -> Result<(), RenderError> {
             w.leave();
         }
     }
+    Ok(())
+}
+
+/// `CASE WHEN zn_money_mixed(<mixed>, "<outer>"."id", <field>) = 0 THEN ` before a sum with a
+/// [`Mix`]; nothing without one. `rows` is the alias of the summed rows, the outer row `at.row`.
+fn mix_open(w: &mut Writer, mix: Option<&Mix>, rows: &Ident, at: At) -> Result<(), RenderError> {
+    let Some(mix) = mix else {
+        return Ok(());
+    };
+    w.push("CASE WHEN ");
+    w.push(crate::money::MIXED_FUNCTION);
+    w.push("(");
+    if let Some(owner) = &mix.owner {
+        w.push("bool_and(");
+        w.ident(rows);
+        w.push(".");
+        w.ident(&mix.term);
+        w.push(" = ");
+        column(w, owner, None, at)?;
+        w.push(") IS FALSE");
+    } else {
+        w.push("count(DISTINCT ");
+        w.ident(rows);
+        w.push(".");
+        w.ident(&mix.term);
+        w.push(") > 1");
+    }
+    w.push(", ");
+    w.ident(at.row);
+    w.push(".\"id\", ");
+    w.push(&at.field.to_string());
+    w.push(") = 0 THEN ");
+    Ok(())
+}
+
+/// ` END` after a sum with a [`Mix`].
+fn mix_close(w: &mut Writer, mix: Option<&Mix>) {
+    if mix.is_some() {
+        w.push(" END");
+    }
+}
+
+/// `(SELECT <value> FROM (SELECT zn_money_d("zn$k<k>"."r") AS "d" FROM (SELECT <decimals> AS "r"
+/// OFFSET 0) AS "zn$k<k>" OFFSET 0) AS "zn$m<k>")`: `value` with its currency's decimals at hand.
+fn money(w: &mut Writer, m: &Money, at: At) -> Result<(), RenderError> {
+    let outer = &m.currency.alias;
+    // An insert's target row has nothing stored: its currency is the new value, its tenant `$1`.
+    let stored_row = *outer != *at.sub.target || at.sub.stored;
+    if stored_row && *outer != *at.sub.target && !w.in_scope(outer) {
+        return Err(RenderError::UnknownAlias(outer.as_str().to_owned()));
+    }
+    let k = w.fence();
+    w.push("(SELECT ");
+    node(
+        w,
+        &m.value,
+        At {
+            money: Some(k),
+            ..at
+        },
+    )?;
+    w.push(" FROM (SELECT ");
+    w.push(crate::money::DECIMALS_FUNCTION);
+    w.push("(\"zn$k");
+    w.push(&k.to_string());
+    w.push("\".\"r\") AS \"d\" FROM (SELECT ");
+    let tenant = stored_row.then(|| format!("\"{}\"", outer.as_str()));
+    crate::money::decimals(w, &m.table, tenant.as_deref(), |w| {
+        column(w, &m.currency, None, at)
+    })?;
+    w.push(" AS \"r\" OFFSET 0) AS \"zn$k");
+    w.push(&k.to_string());
+    w.push("\" OFFSET 0) AS \"zn$m");
+    w.push(&k.to_string());
+    w.push("\")");
     Ok(())
 }
 

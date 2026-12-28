@@ -400,6 +400,7 @@ async fn held_and_suspended_tenants_are_refused(
             Some(Value::Text("refused".into())),
         ]],
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;

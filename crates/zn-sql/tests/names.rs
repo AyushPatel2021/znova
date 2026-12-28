@@ -24,6 +24,7 @@ async fn escaped_patterns_match_literally() -> Result {
             .map(|n| vec![text(n)])
             .collect(),
         returning: vec![],
+        money: Vec::new(),
     })
     .await?;
     tx.commit().await?;
@@ -64,6 +65,7 @@ async fn reserved_words_are_valid_column_names() -> Result {
                 vec![Some(Value::Int(1)), text("first")],
             ],
             returning: vec![id("id"), id("order")],
+            money: Vec::new(),
         })
         .await?;
     let returned: Vec<_> = rows.iter().map(|r| r[1].clone()).collect();
@@ -84,6 +86,7 @@ async fn reserved_words_are_valid_column_names() -> Result {
                 value: Value::Int(2),
             },
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(changed, 1);

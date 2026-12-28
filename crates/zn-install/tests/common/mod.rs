@@ -347,6 +347,7 @@ pub async fn insert(
             computed: Vec::new(),
             rows,
             returning: vec![ident("id")?],
+            money: Vec::new(),
         })
         .await?;
     tx.commit().await?;

@@ -725,6 +725,7 @@ async fn a_completion_with_its_commit_rolls_back_unless_the_lease_is_its_own() -
             computed: Vec::new(),
             rows: vec![vec![Some(Value::Int(id))]],
             returning: vec![],
+            money: Vec::new(),
         })
         .await?;
         let mut wave = Wave::new();

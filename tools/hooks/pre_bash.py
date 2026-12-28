@@ -6,6 +6,10 @@ Reads the hook JSON on stdin. Exit 2 blocks the command and shows the reason to 
 
 Text posted on the public repository (issue, pull request and comment bodies and titles through `gh`) is checked
 with `tools/guard.sh --text` first (`gh_text_verdict`): an inline body is refused, a body file is checked.
+
+Lessons as gates (RO6, #348; at the end of this file): a `gh` call that cannot work here (`gh_broken_reason`), a test
+run piped into something that stops reading it (`cut_run_reason`) and a Cargo target directory shared across worktrees
+(`target_dir_reason`).
 """
 
 import json
@@ -87,7 +91,8 @@ READ_SETTING = re.compile(r"git\s+config(?:\s+get)?(?:\s+--(?:show-origin|show-s
 # A heredoc's body is data (a commit message given with -F -), like quoted text, unless a shell reads it.
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n(.*?)\n\s*\2[ \t]*(?=\n|$)", re.S)
 # A shell or eval reads the heredoc: it is the command before `<<`, or a pipe on the same line leads to one.
-SHELL_HEREDOC = re.compile(r"\b(?:ba|z|da)?sh\b[^\n|;&]*$|\beval\b[^\n|;&]*$")
+# The shell is a whole word, maybe path-prefixed (`bash`, `/bin/sh`), never a file name ending in `.sh`.
+SHELL_HEREDOC = re.compile(r"(?:^|[\s;&|(])(?:\S*/)?(?:ba|z|da)?sh(?=\s|$)[^\n|;&]*$|\beval\b[^\n|;&]*$")
 SHELL_PIPE = re.compile(r"\|\s*(?:\S*/)?(?:(?:ba|z|da)?sh|eval|xargs)\b")
 
 
@@ -95,7 +100,7 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
     for doc in HEREDOC.finditer(command):
         line = command[: doc.start()].rsplit("\n", 1)[-1]
         if SHELL_HEREDOC.search(line) or SHELL_PIPE.search(doc[3]):
-            reason = verdict(doc[4])
+            reason = verdict(doc[4], cwd)
             if reason:
                 return reason
     # Command substitutions, judged before any quoted text is blanked. A quoted delimiter's heredoc body is data.
@@ -123,11 +128,15 @@ def verdict(command: str, cwd: str | None = None) -> str | None:
     if QUOTED_SETTING.search(command):
         return "never skip the hooks; fix what the guard or checks report"
     for inner in NESTED.finditer(command):
-        reason = verdict(inner[1] if inner[1] is not None else inner[2])
+        reason = verdict(inner[1] if inner[1] is not None else inner[2], cwd)
         if reason:
             return reason
+    reason = target_dir_reason(command, cwd)
+    if reason:
+        return reason
     command = QUOTED_REFSPEC.sub(lambda q: q[2], command)
-    return segment_reason(blank_quoted(QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command)))
+    blanked = blank_quoted(QUOTED_OPTION.sub(lambda q: q[2] + ("=''" if q[3] else ""), command))
+    return cut_run_reason(blanked) or segment_reason(blanked)
 
 
 def segment_reason(text: str) -> str | None:
@@ -249,6 +258,9 @@ def self_test() -> None:
     for cmd in allowed:
         assert verdict(cmd) is None, f"should allow: {cmd} ({verdict(cmd)})"
     gh_text_self_test()
+    broken_gh_self_test()
+    cut_run_self_test()
+    target_dir_self_test()
     print("pre_bash self-test passed")
 
 
@@ -388,6 +400,9 @@ def gh_words(args: list[str]) -> list[str]:
 
 def gh_call_reason(args: list[str], cwd: str, moves: bool) -> str | None:
     words = gh_words(args)[:2]
+    reason = gh_broken_reason(args, words)
+    if reason:
+        return reason
     if words[:1] == ["api"]:
         return gh_api_reason(args, cwd, moves)
     if len(words) < 2:
@@ -481,14 +496,14 @@ def gh_text_self_test() -> None:
             f"(cd {tmp}; gh issue comment 5 -F clean.md)", f"cd {tmp} && gh api repos/o/r/x -F body=@clean.md",
         ]
         allowed = [
-            f"gh issue create -R o/r --title 'a pager' --body-file {clean} --label P2", f"gh pr edit 3 --body-file={clean}",
+            f"gh issue create -R o/r --title 'a pager' --body-file {clean} --label P2",
             f"gh pr create -F{clean} -t x", f"gh pr create -F={clean} -tx", f"gh issue comment 5 -F {clean}",
             f"gh api -X PATCH repos/o/r/pulls/1 -F body=@{clean}", f"gh api repos/o/r/pulls/1 --field=body=@{clean}",
             f"gh api repos/o/r/issues -F title=ok -F body=@{clean} -f state=open", f"gh api repos/o/r/x --input {clean}",
             "gh api graphql -f query='query { viewer { login } }'", "gh api repos/o/r/pulls/5 -q .body",
             "gh pr create --base main --fill", f"gh release create v1 --notes-file {clean} --title v1",
             f"gh pr merge 5 --squash --delete-branch --subject 'fix: x (#5)' --body-file {clean}",
-            "gh issue list --label P1 --state open", "gh pr view 5 --json body", "gh issue view 7",
+            "gh issue list --label P1 --state open", "gh pr view 5 --json body", "gh issue view 7 --json title,body",
             "gh issue edit 5 --add-label blocked", "gh issue close 5", "gh pr merge 5 --squash --delete-branch",
             "git commit -m 'gh issue create --body x in a message'", f"bash -c 'gh issue create -t x -F {clean}'",
             f"env GH_REPO=o/r gh issue comment 5 --body-file {clean}", "gh issue list | xargs echo",
@@ -504,7 +519,7 @@ def gh_text_self_test() -> None:
         allowed += [
             f"gh -R AyushPatel2021/znova pr merge 9 --squash --subject \"x (#9)\" --body-file {clean}",
             "gh -R o/r pr list", "gh -R o/r pr checks 9", "gh -R o/r pr view 9 --json body", "gh -R o/r issue list",
-            f"gh --repo o/r issue comment 5 --body-file {clean}", f"gh -R o/r api repos/o/r/issues -F body=@{clean}",
+            f"gh --repo o/r issue comment 5 --body-file {clean}",
         ]
         cwd = os.getcwd()
         try:
@@ -554,7 +569,8 @@ def tail_reason(tail: str, cwd: str | None) -> str | None:
     if QUOTED_SETTING.search(tail):
         return "never skip the hooks; fix what the guard or checks report"
     # Quotes and brackets become spaces, so a flag at a substitution's end or in quotes is still a flag.
-    return segment_reason(re.sub(r"""[$()`"'{}]""", " ", tail))
+    text = re.sub(r"""[$()`"'{}]""", " ", tail)
+    return cut_run_reason(text) or segment_reason(text)
 
 
 def quote_spans(text: str) -> list[tuple[int, int, str]]:
@@ -616,6 +632,269 @@ def blank_quoted(text: str) -> str:
         at = end
     return "".join(parts) + text[at:]
 
+
+# ── Lessons as gates (RO6, #348; decisions 9 "Lessons a script could catch") ──
+
+# `gh` commands that cannot work here: `gh pr edit` and `gh issue view` without `--json` fail on the Projects classic
+# GraphQL field, and `gh api` takes no `-R` (the repository goes in the endpoint path). Each made a loop or a monitor
+# spin on an error it hid. Read from the parsed call, so a message that names one is data.
+def gh_broken_reason(args: list[str], words: list[str]) -> str | None:
+    if words[:1] == ["api"] and any(a in ("-R", "--repo") or a.startswith(("--repo=", "-R")) for a in args):
+        return "gh api takes no -R or --repo: put the repository in the endpoint path (repos/<owner>/<repo>/...)"
+    if words == ["pr", "edit"]:
+        return ("gh pr edit fails here (the Projects classic GraphQL field): patch the pull request with gh api -X PATCH "
+                "repos/<owner>/<repo>/pulls/<n> -F body=@<file> (or -f title=..., or the labels endpoint)")
+    if words == ["issue", "view"] and not any(a == "--json" or a.startswith("--json=") for a in args):
+        return ("gh issue view without --json fails here (the Projects classic GraphQL field): add --json "
+                "title,body,comments, or read repos/<owner>/<repo>/issues/<n> with gh api")
+    return None
+
+
+def broken_gh_self_test() -> None:
+    refused = ["gh pr edit 3 --add-label x", "gh pr edit 3 --body-file=b.md", "gh -R o/r pr edit 3 -t x",
+               "gh issue view 7", "gh issue view 7 -R o/r --comments", "gh -R o/r issue view 7 --web",
+               "gh api -R o/r repos/o/r/pulls/1", "gh api repos/o/r/pulls/1 --repo o/r", "gh api --repo=o/r x",
+               "gh api -Ro/r x", "gh -R o/r api repos/o/r/issues", "cd x && gh pr edit 3 --title y",
+               "bash -c 'gh issue view 7'"]
+    allowed = ["gh issue view 7 --json title,body,comments", "gh issue view 7 -R o/r --json=body",
+               "gh pr view 5", "gh api repos/o/r/issues/7 -q .title", "gh api -X PATCH repos/o/r/pulls/1 -f title=x",
+               "git commit -m 'never gh pr edit or gh issue view 7'", "gh issue list -R o/r", "gh pr checks 5 -R o/r"]
+    for cmd in refused:
+        assert verdict(cmd), f"should block: {cmd}"
+    for cmd in allowed:
+        assert verdict(cmd) is None, f"should allow: {cmd} ({verdict(cmd)})"
+
+
+# A test run piped into something that stops reading: `cargo test | head -N` ends the run at line N and the pipeline
+# exits 0 (its last command's status), so a failure after that line reads as a pass. `grep -q` and `grep -m` (and
+# `rg -q`, `rg -m`) stop early the same way; a plain `grep`, `tail` or a file read the whole run. Judged per pipeline
+# (`|` and `|&` join, also across a line break after the pipe; `;`, `&&`, `||` and other line breaks split) on the
+# command with quoted text blanked. A subshell or brace group piped on is one stage, at any depth: `{ cargo test; } |
+# head`, `( ( cargo test ); ls ) | head`. Cargo's global options may stand before the subcommand (`cargo -q test`,
+# `cargo --locked test`, `cargo -C dir -j 2 test`). Known limits (this is not a shell parser; CI is the backstop): an
+# `if`, `for` or `while` body piped on is not one stage, a brace expansion (`a{b,c}`) hides the group around it, and
+# `( cargo test > f; grep -q ok f ) | head` is refused although the run goes to a file.
+# An option that takes a value takes the next word, even one spelled like a subcommand (`cargo -C test build`).
+CARGO_OPTIONS = (r"(?:(?:(?:-[CZj]|--(?:color|config|jobs))\s+[^\s|;&()]+"
+                 r"|-(?!(?:[CZj]|-(?:color|config|jobs))\s)[^\s|;&()]+)\s+)*")
+TEST_RUN = re.compile(r"(?:^|[\s;&|(])(?:(?:\S*/)?cargo\s+(?:\+\S+\s+)?" + CARGO_OPTIONS + r"(?:test|nextest|t)"
+                      r"|pnpm\s+(?:-\S+\s+(?:\S+\s+)?)*(?:run\s+)?test"
+                      r"|npm\s+(?:run\s+)?test|node\s+(?:\S+\s+)*--test)(?:\s|$|\))")
+STOPS_READING = re.compile(r"^\s*(?:\S*/)?(?:head(?:\s|$)|(?:[ef]?grep|rg)\b.*\s(?:-[a-zA-Z]*[qm]"
+                           r"|--(?:quiet|silent|max-count)\b))")
+
+
+# An innermost bracket pair: a subshell `( )`, a brace group `{ }`, or `$( )` / `${ }`, which stay as written.
+INNER_GROUP = re.compile(r"(?<!\w)(\$?)\(([^(){}]*)\)|(\$)\{([^(){}]*)\}|(?<![\w$])\{(\s[^(){}]*)\}")
+GROUP_MARK = re.compile("\x00(\\d+)\x00")
+PIPED_ON = re.compile(r"\s*\|(?!\|)")
+SEPARATORS = re.compile(r"&&|\|\||;|\n")
+
+
+def ungroup(text: str) -> str:
+    """`text` without its subshell and brace group brackets: every innermost group becomes a marker until none is
+    left, then each group piped on (or inside one) is read as one stage, its separators as spaces."""
+    groups: list[tuple[str, str, str]] = []
+
+    def mark(g: re.Match[str]) -> str:
+        if g[2] is not None:
+            groups.append(("$(", g[2], ")") if g[1] else ("", g[2], ""))
+        elif g[4] is not None:
+            groups.append(("${", g[4], "}"))
+        else:
+            groups.append(("", g[5], ""))
+        return f"\x00{len(groups) - 1}\x00"
+
+    while (marked := INNER_GROUP.sub(mark, text)) != text:
+        text = marked
+
+    def expand(part: str) -> str:
+        """`part` with its markers replaced, inner ones first; a group piped on flattens all it holds."""
+        def one(m: re.Match[str]) -> str:
+            opening, body, closing = groups[int(m[1])]
+            body = expand(body)
+            if opening:
+                return opening + body + closing
+            return " " + (SEPARATORS.sub(" ", body) if PIPED_ON.match(part, m.end()) else body) + " "
+        return GROUP_MARK.sub(one, part)
+
+    return expand(text)
+
+
+def cut_run_reason(text: str) -> str | None:
+    text = re.sub(r"(\|&?)[ \t]*\n\s*", r"\1 ", text)
+    text = ungroup(text)
+    for pipeline in re.split(r"&&|\|\||;|\n", text):
+        stages = re.split(r"\|&?", pipeline)
+        for i, stage in enumerate(stages[:-1]):
+            if TEST_RUN.search(stage) and any(STOPS_READING.match(later) for later in stages[i + 1:]):
+                return ("a test run piped into head, grep -q or grep -m (or rg) stops at the first lines and exits 0, so a "
+                        "failure after them reads as a pass: pipe into a plain grep or tail, or write the run to a file")
+    return None
+
+
+def cut_run_self_test() -> None:
+    refused = ["cargo test -p zn-cli | head -40", "cargo test -p zn-sql -j 2 2>&1 | head -n 5",
+               "cargo test 2>&1 | grep -q 'test result'", "cargo test | grep -m1 FAILED", "cargo test | grep -Eq ok",
+               "cargo test | grep --max-count=3 x", "cargo test |& head", "cargo +nightly test | head",
+               "pnpm test | head", "pnpm --filter sdk test | head", "pnpm run test 2>&1 | grep -c x | head -1",
+               "node --test test/a.test.ts | head -20", "node --experimental-x --test a.test.ts | /usr/bin/head",
+               "npm test | egrep -q ok", "cd x && cargo test -p y | tail -3 | head -1", "timeout 600 cargo test | head",
+               "flock /tmp/l cargo test -p x | grep --quiet ok", "cargo t -p x | head", "cargo t | head -3",
+               "~/.cargo/bin/cargo test | head", "/usr/bin/cargo +stable test | head", "(cargo test) | head",
+               "(cargo test -p x 2>&1) | grep -q ok", 'out="$(cargo test | head)"', "x=$(cargo test -p y | head -1)",
+               "cargo test | rg -q ok", "cargo test | rg -m1 FAILED", "cargo test | rg --quiet ok",
+               # Cargo's global options before the subcommand, a pipe that ends a line, a group piped on.
+               "cargo -q test | head", "cargo --locked test -p x | head", "cargo -j 2 test | head",
+               "cargo -C crates/x --color always test | head", "cargo -Zunstable-options test | grep -q ok",
+               "cargo --config net.offline=true t | head", "cargo test |\n  head -5", "cargo test 2>&1 |\nhead",
+               "{ cargo test; } | head", "{ cargo test -p x; git log; } | grep -q ok", "( cargo test; ls ) | head",
+               "{ ( cargo test ); } | head", "cargo nextest run | head", "cargo -q nextest run | head",
+               "cargo test | fgrep -q ok", "cargo test | fgrep -m 1 ok", "pnpm test |\n  grep --quiet ok",
+               # Groups at any depth, and a shell's heredoc (a path-prefixed shell too) read as commands.
+               "( ( cargo test; ls ) ) | head", "( ( cargo test ); ls ) | head", "{ { cargo test; }; ls; } | head",
+               "( x=$(ls); cargo test ) | head", "( { cargo test; } | head )",
+               "bash <<'EOF'\ngit add -A\nEOF", "/bin/bash <<'EOF'\ncargo test | head\nEOF"]
+    allowed = ["cargo test -p zn-cli 2>&1 | grep -E 'test result|FAILED'", "cargo test | tail -30",
+               "cargo test > /tmp/t.log 2>&1; head -5 /tmp/t.log", "cargo build | head", "pnpm typecheck | head",
+               "cargo test; ls | head", "git log | head -3", "cargo test -p x | grep -c ok",
+               "echo 'cargo test | head'", "cargo test -p x && git log | grep -q fix", "cargo tree | head",
+               "cargo test | rg 'test result'", "cargo test | rg -c ok", 'x="$(cargo build | head)"',
+               "(cargo test) > /tmp/t.log", "my-cargo test | head", "cargo -q build | head",
+               "cargo --locked tree | head", "cargo test || git log | head", "cargo test -p x || echo failed | head -1",
+               "cargo test |\n  tail -5", "cargo test\ngit log | head", "{ cargo test; } > /tmp/t.log; head /tmp/t.log",
+               "{ cargo build; } | head", "echo ${HOME} | head", "x=$(cargo test; ls) ; echo | head",
+               "cargo nextest run | tail", "cargo test | fgrep ok", "( cargo test ) && git log | head",
+               "( cargo test && git log | grep -q fix )", "{ cargo test; git log | head; }",
+               "( ( cargo test ) ) > /tmp/t.log; head /tmp/t.log",
+               "( cargo test; git log | head ) || echo failed", "f() { cargo test; }; f > /tmp/t.log",
+               # A script written with a quoted delimiter is data, even when its file name ends in `.sh`.
+               "cat > /tmp/s.sh <<'EOF'\ncargo test | head\ngit add -A\nEOF", "tee run.sh <<'EOF'\ngit add -A\nEOF",
+               # A value-taking cargo option takes its value, even one spelled like a subcommand.
+               "cargo -C test build | head", "cargo --color test build | head", "cargo -j t build | head"]
+    for cmd in refused:
+        assert verdict(cmd), f"should block: {cmd}"
+    for cmd in allowed:
+        assert verdict(cmd) is None, f"should allow: {cmd} ({verdict(cmd)})"
+
+
+# A Cargo target directory shared across worktrees: one CARGO_TARGET_DIR for several worktrees mixed the workspace
+# crates of different branches, and a build went falsely green. A target directory (`CARGO_TARGET_DIR=` or
+# `CARGO_BUILD_TARGET_DIR=`, also exported or under `env`, cargo's `--target-dir`, or `--config build.target-dir=`)
+# passes when it is the worktree's own: relative (inside the directory the command runs in), `$PWD`-based, or, once
+# made absolute and normalised, with the worktree's folder (`git rev-parse --show-toplevel` of `cwd`) as one of its
+# path parts (`<worktree>/target`, `/tmp/g348b/target`). A relative or `$PWD`-based value with a `..` part can leave
+# the worktree, so it is refused; any other path is the same from every worktree and is refused, and so is one written
+# with another variable unless the worktree's folder is one of its parts (it cannot be resolved here). An unquoted value
+# reads through a `$(...)`; after the `$PWD` or `$(pwd)` part no other `$` or bracket may follow, and a relative value
+# holds no command substitution (`$(pwd)/t$(cd /; pwd)`, `t$(echo /../x)` and `` `pwd`/t `` are refused).
+TARGET_DIR = re.compile(r"(?:(?<![\w-])CARGO(?:_BUILD)?_TARGET_DIR=|(?<![\w-])--target-dir(?:=|\s+))"
+                        r"(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|((?:\$\([^()]*\)|[^\s;&|()])*))")
+# cargo's `--config KEY=VALUE`, whose value is TOML: `--config build.target-dir=/t`, `--config 'build.target-dir="/t"'`.
+CONFIG_ARG = re.compile(r"(?<![\w-])--config(?:=|\s+)(?:\"((?:\\.|[^\"\\])*)\"|'([^']*)'|((?:\$\([^()]*\)|[^\s;&|()])*))")
+CONFIG_TARGET_DIR = re.compile(r"\s*build\s*\.\s*target-dir\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|(\S*))\s*")
+
+
+def worktree_root(cwd: str | None) -> Path:
+    here = cwd or os.getcwd()
+    try:
+        top = subprocess.run(["git", "-C", here, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                             check=False, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        top = ""
+    return Path(top or here)
+
+
+def target_dirs(command: str) -> list[str]:
+    """The target directory values `command` sets, outside quoted text and comments."""
+    quoted = [(start, end) for start, end, _ in quote_spans(command)]
+    values = []
+    for found in TARGET_DIR.finditer(command):
+        if not any(a < found.start() < b for a, b in quoted):
+            values.append(next((g for g in found.groups() if g is not None), ""))
+    for found in CONFIG_ARG.finditer(command):
+        if any(a < found.start() < b for a, b in quoted):
+            continue
+        arg = found[1].replace('\\"', '"') if found[1] is not None else found[2] if found[2] is not None else found[3]
+        setting = CONFIG_TARGET_DIR.fullmatch(arg)
+        if setting:
+            values.append(next((g for g in setting.groups() if g is not None), ""))
+    return values
+
+
+def target_dir_reason(command: str, cwd: str | None) -> str | None:
+    for value in target_dirs(command):
+        if not value:
+            continue
+        pwd = re.match(r"\$(?:\{PWD\}|PWD(?![\w])|\(pwd\))", value)
+        if pwd or not value.startswith(("/", "~", "$")):
+            rest = value[pwd.end() if pwd else 0:]
+            if ".." not in re.split(r"/+", rest) and not re.search(r"[$()`]" if pwd else r"\$\(|`", rest):
+                continue  # inside the directory the command runs in
+        elif worktree_root(cwd).name in Path(os.path.normpath(os.path.expanduser(value))).parts:
+            continue
+        root = worktree_root(cwd)
+        return (f"a Cargo target directory shared across worktrees ({value}) mixes the workspace crates of their "
+                f"branches and can build falsely green: use the worktree's own (under it, relative without `..`, or a "
+                f"path with {root.name} as one of its parts)")
+    return None
+
+
+def target_dir_self_test() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tree, short = Path(tmp, "wt-g348b"), Path(tmp, "wt-g348")
+        for folder in (tree, short):
+            folder.mkdir()
+            subprocess.run(["git", "init", "-q", str(folder)], check=True, capture_output=True)
+        (tree / "sub").mkdir()
+        here = str(tree)
+        refused = ["CARGO_TARGET_DIR=/tmp/target cargo test", "export CARGO_TARGET_DIR=/tmp/zn-target",
+                   "env CARGO_TARGET_DIR=~/.cargo-target cargo build", 'CARGO_TARGET_DIR="/tmp/shared" cargo clippy',
+                   "cargo build --target-dir /tmp/t", "cargo test --target-dir=/var/tmp/t -p x",
+                   "CARGO_TARGET_DIR=$HOME/target cargo build", "cd x && CARGO_TARGET_DIR=/tmp/t cargo check",
+                   f"CARGO_TARGET_DIR={tmp}/other/target cargo build", "CARGO_TARGET_DIR=/tmp/target-wt-g348b cargo t",
+                   "CARGO_TARGET_DIR=$TMPDIR/wt-g348b-target cargo build",
+                   # `..` leaves the worktree, relative, `$PWD`-based or absolute.
+                   "CARGO_TARGET_DIR=../../shared cargo build", "CARGO_TARGET_DIR=$PWD/../../shared cargo build",
+                   "cargo build --target-dir t/../../x", "CARGO_TARGET_DIR=$(pwd)/../x cargo build",
+                   "CARGO_TARGET_DIR=$(dirname $PWD)/t cargo build", "CARGO_TARGET_DIR=$(pwd)/t$(cd /; pwd) cargo t",
+                   "CARGO_TARGET_DIR=$(pwd)$(echo /../x) cargo build", 'CARGO_TARGET_DIR="$(pwd)$(echo /x)" cargo t',
+                   "CARGO_TARGET_DIR=$PWD/t$HOME cargo build", "CARGO_TARGET_DIR=t$(echo /../x) cargo build",
+                   "CARGO_TARGET_DIR=`pwd`/t cargo build", f"CARGO_TARGET_DIR={here}/../shared cargo build",
+                   # The other spellings: cargo's build.target-dir setting.
+                   "CARGO_BUILD_TARGET_DIR=/tmp/t cargo build", "export CARGO_BUILD_TARGET_DIR=/tmp/t",
+                   "cargo --config build.target-dir=/tmp/t build", "cargo --config=build.target-dir=/tmp/t build",
+                   """cargo --config 'build.target-dir="/tmp/t"' test""",
+                   'cargo --config "build.target-dir=\\"/tmp/t\\"" test',
+                   # Inside another shell, judged from the same directory.
+                   f'bash -c "CARGO_TARGET_DIR={tmp}/other/target cargo build"',
+                   f"bash <<EOF\nCARGO_TARGET_DIR={tmp}/other/target cargo build\nEOF"]
+        allowed = ["CARGO_TARGET_DIR=target-b cargo build", f"CARGO_TARGET_DIR={here}/target cargo test",
+                   "cargo build --target-dir /tmp/wt-g348b/t", "CARGO_TARGET_DIR=$PWD/target cargo build",
+                   "CARGO_TARGET_DIR=${PWD}/t cargo test", "CARGO_TARGET_DIR=$HOME/wt-g348b/t cargo build",
+                   "git commit -m 'never CARGO_TARGET_DIR=/tmp/target'", "cargo build # CARGO_TARGET_DIR=/tmp/x",
+                   "cargo build --target-dir ./t", f"cargo test --target-dir={here}", f"CARGO_TARGET_DIR={here}/. cargo t",
+                   f"CARGO_BUILD_TARGET_DIR={here}/t cargo build", f"cargo --config build.target-dir={here}/t build",
+                   """cargo --config 'build.target-dir="t"' test""", "cargo --config net.offline=true build",
+                   "echo '--config build.target-dir=/tmp/t'", "CARGO_TARGET_DIR=$(pwd)/target cargo build",
+                   "cargo build --target-dir $(pwd)/t", 'CARGO_TARGET_DIR="$(pwd)/t" cargo test',
+                   "cargo --config build.target-dir=$(pwd)/t build", "CARGO_TARGET_DIR=target-$USER cargo build",
+                   f'bash -c "CARGO_TARGET_DIR={here}/target cargo build"',
+                   f"bash <<EOF\nCARGO_TARGET_DIR={here}/target cargo build\nEOF"]
+        for cmd in refused:
+            assert verdict(cmd, here), f"should block: {cmd}"
+        for cmd in allowed:
+            assert verdict(cmd, here) is None, f"should allow: {cmd} ({verdict(cmd, here)})"
+        # The worktree is git's top level, not the directory the command runs in.
+        assert verdict(f"CARGO_TARGET_DIR={here}/target cargo build", str(tree / "sub")) is None
+        # A folder name is a whole path part: wt-g348 does not own wt-g348b's directory.
+        assert verdict(f"CARGO_TARGET_DIR={here}/target cargo build", str(short))
+        assert verdict(f"CARGO_TARGET_DIR={short}/target cargo build", str(short)) is None
+        # Outside any repository the directory itself is the worktree.
+        plain = Path(tmp, "plain")
+        plain.mkdir()
+        assert verdict(f"CARGO_TARGET_DIR={plain}/t cargo build", str(plain)) is None
+        assert verdict("CARGO_TARGET_DIR=/tmp/t cargo build", str(plain))
 
 if __name__ == "__main__":
     sys.exit(main())

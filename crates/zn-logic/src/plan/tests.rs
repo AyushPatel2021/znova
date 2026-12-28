@@ -264,3 +264,66 @@ fn the_stored_computes_are_listed_by_table() {
     assert_eq!(stored.len(), 2, "{stored:?}");
     assert!(Plan::default().stored_columns().is_empty());
 }
+
+#[test]
+fn a_money_currency_and_a_mix_owner_on_the_row_are_columns_it_reads() {
+    use zn_sql::query::{Col, CurrencyTable, Mix, Money, Rows, Stored, Sum, TableRef};
+    let id = |n: &str| Ident::new(n).unwrap_or_else(|e| panic!("{e:?}"));
+    let col = |alias: &str, column: &str| Col {
+        alias: id(alias),
+        column: id(column),
+    };
+    let read = |alias: &str, column: &str| Expr::Col {
+        col: col(alias, column),
+        stored: Stored::Exact,
+    };
+    let root = id(ROOT_ALIAS);
+    let money = |currency: Col, value: Expr| {
+        Expr::Money(Box::new(Money {
+            currency,
+            table: CurrencyTable {
+                table: id("currency"),
+                decimals: id("decimals"),
+            },
+            value,
+        }))
+    };
+    let sum = |owner: Option<Col>| {
+        Expr::Sum(Box::new(Sum {
+            rows: Rows::Children {
+                from: TableRef {
+                    table: id("line"),
+                    alias: id("l"),
+                },
+                inverse: id("order"),
+            },
+            of: read("l", "amount"),
+            mix: Some(Mix {
+                term: id("currency"),
+                owner,
+            }),
+        }))
+    };
+    let columns = |e: &Expr| {
+        let mut out = Vec::new();
+        root_columns(e, &root, &mut out);
+        out
+    };
+    // The money's currency and the sum's owner currency are read on the row; the summed rows'
+    // columns (`amount`, the term `currency`) are not.
+    let e = money(
+        col(ROOT_ALIAS, "currency"),
+        Expr::Add(
+            Box::new(sum(Some(col(ROOT_ALIAS, "bill_currency")))),
+            Box::new(read(ROOT_ALIAS, "fee")),
+        ),
+    );
+    assert_eq!(
+        columns(&e),
+        [id("currency"), id("bill_currency"), id("fee")]
+    );
+    // On another row, neither counts; a sum into a decimal has no owner.
+    let other = money(col("o", "currency"), sum(Some(col("o", "currency"))));
+    assert_eq!(columns(&other), Vec::<Ident>::new());
+    assert_eq!(columns(&sum(None)), Vec::<Ident>::new());
+}

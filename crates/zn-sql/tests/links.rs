@@ -88,6 +88,7 @@ async fn links_are_removed_for_one_source_and_tenant_only() -> Result {
                 vec![Some(Value::Int(1)), Some(Value::Int(8))],
             ],
             returning: vec![],
+            money: Vec::new(),
         })
         .await?;
     assert_eq!(added.len(), 0, "no returning columns, no rows");

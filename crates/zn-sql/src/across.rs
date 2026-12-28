@@ -738,6 +738,7 @@ fn definer(
         },
         execute: vec![app_role.clone()],
         public: false,
+        parallel_safe: false,
     })
     .map(DdlOp::Function)
 }

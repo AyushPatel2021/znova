@@ -235,6 +235,7 @@ async fn update_credential(
             rows: vec![(id, values)],
             filter,
             old: Vec::new(),
+            money: Vec::new(),
         })
         .await;
     finish(tx, changed).await
@@ -305,6 +306,7 @@ pub(crate) async fn update_password(
         )],
         filter,
         old: Vec::new(),
+        money: Vec::new(),
     };
     // The hash is salted, so no other write leaves this one in the row.
     let landed = Guard {
@@ -371,6 +373,7 @@ async fn insert_credential(
             Some(Value::Bool(new.setter == Setter::Setup)),
         ]],
         returning: vec![],
+        money: Vec::new(),
     };
     let mut wave = Wave::new();
     wave.push(Item::Insert(insert));
@@ -407,6 +410,7 @@ pub(crate) async fn revoke_sessions(
         rows: vec![(cred.id, vec![Some(Value::Int(epoch)), Some(ts(now))])],
         filter: eq(&n.c, &n.user, Value::Int(user)),
         old: Vec::new(),
+        money: Vec::new(),
     };
     // A credential deleted since the read matches no row: the guard rolls the record back with it.
     let landed = Guard {
