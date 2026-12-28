@@ -42,7 +42,8 @@
 //! - the compute function `crewOf`, how many people (contacts whose `parent` it is) an order's
 //!   customer has, for a test that adds that stored field (`tests/cascade.rs`);
 //! - the action function `takeDeposit`, which writes its `amount` argument to the `deposit` of each
-//!   of its orders, for the money tests that add that field and action (`tests/money.rs`).
+//!   of its orders, and the text the logic saw to their `terms`, for the money tests that add that
+//!   field and action (`tests/money.rs`).
 //!
 //! Contact 3 (`Elsewhere`) is unused; contact 4 (`Hidden`) has a company the callers do not work in, so
 //! nobody reads it.
@@ -200,7 +201,7 @@ export function crewOf(batch) {
   return __znRecords.compute((r) => r.customer === null ? null : r.customer.people.length, "crew", { k: "int" }, __crewS, batch);
 }
 export function takeDeposit(batch, params) {
-  return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id), values: { deposit: params.args.amount } })) };
+  return { ops: Array.from(batch.cols.id, (id) => ({ op: "update", model: "sales:order", id: String(id), values: { deposit: params.args.amount, terms: `Deposit ${params.args.amount}` } })) };
 }
 "#;
 

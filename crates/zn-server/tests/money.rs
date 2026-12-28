@@ -219,7 +219,8 @@ fn raised_decimals_keep_the_stored_amounts_and_pad_new_writes() -> Result {
 // ── the examples' orders: an action's write set, its money argument and a stored compute ──
 
 /// The examples with an order `deposit` (money in the order's currency), the action
-/// `take_deposit` (`takeDeposit`: writes its `amount` in its `currency` to each order) and a
+/// `take_deposit` (`takeDeposit`: writes its `amount` in its `currency` to each order's deposit,
+/// and the amount as the logic saw it to its terms, which no fit touches) and a
 /// currency `HID` that salespeople cannot read (rule `seen_currencies`).
 const DEPOSIT: Patch<'static> = &|sales| {
     let order = sales["models"]
@@ -239,7 +240,7 @@ const DEPOSIT: Patch<'static> = &|sales| {
         .push(json!({
             "name": "take_deposit", "label": "Take deposit", "help": "Records a deposit on each order",
             "function": "takeDeposit", "ai": "never", "records": "many", "roles": ["sales:user"],
-            "writes": ["deposit"],
+            "writes": ["deposit", "terms"],
             "params": [
                 { "name": "amount", "label": "Amount", "help": "The deposit",
                   "type": { "kind": "money", "currency": "currency" } },
@@ -300,6 +301,11 @@ fn an_actions_money_argument_is_fitted_to_its_currency_argument() -> Result {
             take_deposit(&s, id, &json!({"amount": "1.5", "currency": CURRENCY})).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(deposit(&s, id).await?, json!("1.50"));
+        assert_eq!(
+            terms(&s, id).await?,
+            json!("Deposit 1.50"),
+            "what the logic saw"
+        );
         // Checked against the currency argument, not the order's: three decimals never fit two,
         // and cents never fit the yen.
         for (amount, currency) in [("1.505", CURRENCY), ("1.5", 2)] {
@@ -316,9 +322,16 @@ fn an_actions_money_argument_is_fitted_to_its_currency_argument() -> Result {
                 refused.1
             );
         }
+        // Fitted to the yen's no decimals for the logic, then to the order's two in its write.
         let (status, body) =
             take_deposit(&s, id, &json!({"amount": "3.00", "currency": 2})).await?;
         assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            terms(&s, id).await?,
+            json!("Deposit 3"),
+            "what the logic saw"
+        );
+        assert_eq!(deposit(&s, id).await?, json!("3.00"));
         Ok(())
     })?
 }
@@ -404,4 +417,11 @@ fn a_computed_amount_that_does_not_fit_its_currency_is_refused() -> Result {
         assert_eq!(err(&refused).1, "ZN-H870", "{}", refused.1);
         Ok(())
     })?
+}
+
+/// The order `id`'s terms: where `takeDeposit` puts the amount as its logic saw it.
+async fn terms(s: &Server, id: i64) -> Result<Json> {
+    let (status, body) = s.get(ACME, ALICE, "sales:order", id).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(body["record"]["terms"].clone())
 }
