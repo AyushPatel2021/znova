@@ -142,3 +142,43 @@ fn the_page_keyset_joins_the_filter_only_after_a_cursor() {
     assert_eq!(parts.first(), Some(&filter));
     assert_eq!(parts.get(1), Some(&keyset(&order, &after, &[false])));
 }
+
+// ── The key path of the records (#841) ──
+
+#[test]
+fn the_records_take_a_lateral_per_group_only_where_an_index_leads_with_the_keys() {
+    let reg = demo();
+    let Some(item) = reg.model("demo:item") else {
+        panic!("demo:item");
+    };
+    let cols = |names: &[&str]| -> Vec<Col> {
+        names
+            .iter()
+            .map(|n| {
+                let (Ok(alias), Ok(column)) = (ident("t0"), ident(n)) else {
+                    panic!("names");
+                };
+                Col { alias, column }
+            })
+            .collect()
+    };
+    // `state` (only a negated rule names it: no index), and with it a ref: split by count, at the
+    // operator's setting.
+    let scan = KeyPath::Scan { rows: 37 };
+    assert_eq!(key_path(item, &cols(&["state"]), 37), scan);
+    assert_eq!(key_path(item, &cols(&["state", "group"]), 37), scan);
+    assert_eq!(key_path(item, &cols(&["weight"]), 37), scan);
+    assert_eq!(
+        key_path(item, &cols(&["state"]), 0),
+        KeyPath::Scan { rows: 0 }
+    );
+    // A ref's index, the order's index (`title`), a unique constraint (`email`), the creator's
+    // rule path (`created_by`): a range per group. No grouping: one group, read like a list.
+    for indexed in [&["group"][..], &["title"], &["email"], &["created_by"], &[]] {
+        assert_eq!(
+            key_path(item, &cols(indexed), 37),
+            KeyPath::Index,
+            "{indexed:?}"
+        );
+    }
+}

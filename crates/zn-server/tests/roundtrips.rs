@@ -356,6 +356,16 @@ fn read_cases(id: i64) -> Vec<Case> {
             json!({ "group_by": ["state"], "limit": 1,
                     "records": { "fields": ["number", "customer"], "limit": 1 } }),
         ),
+        // A grouping no index leads with: every group's records by one partitioned scan, in the
+        // same one statement (#841).
+        post(
+            "group orders by an unindexed field with records",
+            GROUP,
+            budget(1, 1),
+            "group",
+            json!({ "group_by": ["terms"],
+                    "records": { "fields": ["number", "customer"], "limit": 5 } }),
+        ),
         // 10,000 orders of up to 1,000 lines: the page is cut to the budget before it is sent.
         post(
             "a search cut to the answer budget",

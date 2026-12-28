@@ -34,6 +34,12 @@ pub const KEYSET_SPLIT_BRANCHES: usize = 9;
 /// The largest `ZN_KEYSET_SPLIT_BRANCHES`: an index holds at most 30 terms before `id`, two
 /// branches each and one for `id`.
 pub const MAX_KEYSET_SPLIT_BRANCHES: usize = 61;
+/// `ZN_GROUP_SCAN_ROWS` by default: a group of a grouping no index leads with is read by the page's
+/// one partitioned scan while its count is at most this, by a lateral of its own above it
+/// (`zn_sql::query::KeyPath::Scan`; docs/decisions.md section 5, *A view's grouping*).
+pub const GROUP_SCAN_ROWS: u32 = 2000;
+/// The largest `ZN_GROUP_SCAN_ROWS`.
+pub const MAX_GROUP_SCAN_ROWS: u32 = 1_000_000;
 
 /// The operator's read settings (`zn_server::config::Config`): protection limits on one answer,
 /// never caps on data.
@@ -67,6 +73,11 @@ pub struct Reads {
     /// one nested branch, and 1 sends the nested form alone. A bound on planning time, never on
     /// rows. 1 to [`MAX_KEYSET_SPLIT_BRANCHES`].
     pub keyset_split_branches: usize,
+    /// `ZN_GROUP_SCAN_ROWS`: the largest group count of an unindexed grouping read by the page's one
+    /// partitioned scan, which sorts at most this many rows a group; a larger group is read by its
+    /// own lateral, which stops at the cap. A choice of plan, never a bound on rows: every group gets
+    /// its records either way. 0 (every group by its lateral) to [`MAX_GROUP_SCAN_ROWS`].
+    pub group_scan_rows: u32,
 }
 
 impl Default for Reads {
@@ -80,6 +91,7 @@ impl Default for Reads {
             group_terms: GROUP_TERMS,
             filter: zn_engine::compile::FilterLimits::DEFAULT,
             keyset_split_branches: KEYSET_SPLIT_BRANCHES,
+            group_scan_rows: GROUP_SCAN_ROWS,
         }
     }
 }

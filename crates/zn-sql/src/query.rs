@@ -1069,6 +1069,10 @@ pub struct GroupRecords {
     pub cap: u32,
     /// The byte lengths of the names each column's value is written under ([`Names`]).
     pub names: Vec<u32>,
+    /// How the groups' records are read: one index range per group, or one partitioned scan for
+    /// the whole page when no index leads with the keys (docs/decisions.md section 5, *A view's
+    /// grouping*, #841).
+    pub path: KeyPath,
 }
 
 /// A page of groups, each with its count, its measures and its first records, in one statement
@@ -1210,6 +1214,31 @@ pub struct Recut {
     pub rows: u64,
     pub recut: u64,
     pub unfit: Vec<u64>,
+}
+
+/// How a [`GroupRecords`] reads each group's records (docs/decisions.md section 5, *A view's
+/// grouping*, #841). Chosen by the caller from the indexes the planner builds, never guessed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPath {
+    /// An index the planner builds leads, after `tenant_id`, with exactly the key columns (in any
+    /// order): each group's records are read by a lateral of their own, one index range each,
+    /// stopping at the cap.
+    Index,
+    /// No index leads with the key columns, so each group of the page goes by its own count (the
+    /// group page's first measure, `count(*)`): the groups of at most `rows` records are read by
+    /// one scan of the rows the groups count, restricted to those groups' keys, which numbers each
+    /// group's rows in the records' order (`row_number() OVER (PARTITION BY <keys> ...)`) and keeps
+    /// the first `cap + 1` of each; each larger group by a lateral of its own, as [`Self::Index`],
+    /// which reads the filter in the records' order up to the group's `cap + 1`-th row: about
+    /// `cap + 1` times its share of the rows when its rows are spread evenly along the order, but
+    /// up to the whole filter when the key follows the order (a period or batch field on records
+    /// ordered by a sequence or date), so a page of such large groups can pass the statement
+    /// timeout and is refused (`ZN-H453`) until #881. A lateral per small group would read the
+    /// whole range of the filter once per group (groups x rows); a scan of a large group would
+    /// sort all of its rows to keep `cap + 1`. Both sides sit in the one
+    /// statement; a side no group of the page takes reads nothing. `rows` is the server's
+    /// `ZN_GROUP_SCAN_ROWS`; 0 reads every group by its lateral.
+    Scan { rows: u32 },
 }
 
 // ── Rows removed by a key column (docs/decisions.md 2.2 "Removing users", #833 step 3) ──
