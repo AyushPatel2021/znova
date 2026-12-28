@@ -351,8 +351,15 @@ znova/
                                   `zn_cascade` and `zn_cascade_work`, migration
                                   `sql-0011-cascade`, the checks `frozen_row`, `free_row`,
                                   `frozen_targets` and `free_targets` every write composes in;
-                                  decisions 2.2 "Deletes too big for one request"), unit tests
-                                  in `cascade/tests.rs`, live in zn-server's `tests/cascade.rs`;
+                                  decisions 2.2 "Deletes too big for one request"; the
+                                  check-pass values' encoding `encode`, `vals` and the hiding
+                                  states `HIDING` in `cascade/encode.rs` and `cascade.rs`; the
+                                  job terms, `overlay_select` and `Tx::overlay_select` in
+                                  `render/cascade.rs`, decisions 2.2 "The query model of the
+                                  delete job"), unit tests in `cascade/tests.rs`,
+                                  `cascade/encode/tests.rs` and `render/cascade/tests.rs`, live
+                                  in zn-sql's own `tests/cascade.rs` and zn-server's
+                                  `tests/cascade.rs`;
                                   `principal` (the principal read: a
                                   session or a user with its companies and roles in one
                                   statement, `Db::principal`, text in `render/principal.rs`,

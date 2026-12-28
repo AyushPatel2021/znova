@@ -1150,7 +1150,7 @@ fn refit(w: &mut Writer, q: &Update, kinds: &[Option<Kind>]) -> Result<(), Rende
     Ok(())
 }
 
-// ── Rows removed by a key column (docs/decisions.md 7.1, #833 step 3) ──
+// ── Rows removed by a key column (docs/decisions.md 2.2 "Removing users", #833 step 3) ──
 
 /// The [`crate::query::DeleteKeyed`] statement: `DELETE FROM <table> AS <alias> WHERE
 /// <alias>."tenant_id" = $1::int8 AND <alias>.<key> = ANY($2::int8[]) RETURNING <alias>.<key>`, the
@@ -1185,3 +1185,7 @@ pub fn delete_keyed(q: &crate::query::DeleteKeyed) -> Result<Statement, RenderEr
     w.ident(&q.key);
     w.finish()
 }
+
+// Appended: delete jobs inside a read, the hiding term, the `ZN-H446` probe and the overlay (#833).
+mod cascade;
+pub use cascade::overlay_select;

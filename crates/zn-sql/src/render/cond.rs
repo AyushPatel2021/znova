@@ -152,6 +152,7 @@ pub(crate) fn cond(w: &mut Writer, c: &Cond) -> Result<(), RenderError> {
         Cond::Exists(e) => exists(w, e)?,
         Cond::Row { terms, op: o } => row(w, terms, *o)?,
         Cond::RowIn { cols, rows } => row_in(w, cols, rows)?,
+        Cond::Cascade(t) => super::cascade::term(w, t)?,
     }
     Ok(())
 }

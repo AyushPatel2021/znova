@@ -1140,6 +1140,76 @@ to `ZN-M040`) and `zn check` (`ZN-E176` to `ZN-E180`, `ZN-E187`, `ZN-E136`, `ZN-
       test. A contract asked for with a fencing job is refused (`ZN-M091`, nothing changed), and a tenant passed
       over moves inside the run's wait once its job goes; `cascade/tests.rs` counts the probe, and
       `recompute/tests.rs` renders a checked write at its most rows and one more.
+  - *The query model of the delete job* (part 3b step 2, 2026-12-28, lead under autopilot, #833; zn-sql only, inert
+    until steps 4 to 6 call it). Three forms, each composed into a statement its caller already sends, so none adds
+    a statement:
+    - *One condition variant,* `Cond::Cascade(Box<CascadeTerm>)`: the job terms live in zn-sql's own enum, so a
+      later term is a variant there and `Cond` changes once. Three exhaustive matches outside zn-sql got one
+      explicit arm each (never `#[non_exhaustive]`, so a later variant is a compile error at each), each the
+      stricter answer, with its test: zn-server's `reads_stored` counts the term as reading a stored compute (the
+      check stays after the write) and `reads_any` as reading every table (a run goes op by op), both feeding
+      read permission and stale computes; zn-engine's test printer shows every column the term reads. Nothing
+      builds the variant yet. The step that builds it (4 to 6) must narrow both answers, each with a
+      statement-count test: left at `true`, `reads_any` would send every run whose filter holds a term op by op
+      (rule 17).
+    - *The hiding term* (`CascadeTerm::Without`, the design's `Visibility::Without(job)`): a row is hidden when a
+      work row names it (a member or a root) or one of the columns the caller names points at one (an attached
+      row's cascade reference to a member, a link row's source or target). The catalog knows those columns, so the
+      caller names them and the renderer knows only the job tables; zn-logic's `Visible` returns the term as a
+      root condition. `Jobs::One(job)` hides one job's records whatever its state (its own check pass and pages,
+      no gate). `Jobs::Hiding` hides the records of every job of the tenant in `zn_sql::cascade::HIDING`:
+      `deleting`, and `blocked`, which is deleting, waiting for an outside referrer, so an outside write sees the
+      tree as gone there too. A refinement of the design's "`Without(j)` for each job in `deleting`": a job moves
+      between `deleting` and `blocked` while it waits, so hiding `deleting` alone would show an outside write the
+      tree again while the job waits and hide it once it goes on, two answers for the same records past the point
+      of no return (it follows Round 7's reading of the `ZN-H446` states). The two state lists agree, and a test
+      pins it (`render/cascade/tests.rs`): every `HIDING` state is in `PHASE`, the `ZN-H446` gate's, whose one
+      other state, `checking`, keeps its records visible (the check pass has decided nothing) while its values
+      are relied on. Behind an uncorrelated gate on the tenant's jobs in those states.
+    - *The `ZN-H446` probe* (`CascadeTerm::NotRelied`): no job in `PHASE` (`checking`, `deleting`, `blocked`) but
+      `own_job` holds a check-pass value of the row, so a write may change its computed values; composed into a
+      recompute `UPDATE`'s filter and a constraint load's root filter, the rows left out told by the count falling
+      short. It reads `zn_cascade_value`'s primary key prefix `(tenant_id, model, id)`, the index the design's
+      MUST asked for, already built by `sql-0012-cascade-tenants`: no migration. Behind its own gate. Both gates
+      read the jobs by the partial index of live jobs, `zn_cascade__live__ix` (an `EXPLAIN` with sequential scans
+      off pins it for each).
+    - *The overlay read* (`OverlaySelect`, `render::overlay_select`, `Tx::overlay_select`): the select's root
+      table reads the overlaid stored computed columns as `CASE WHEN vals ? key THEN (vals ->> key)::<type> ELSE
+      <column> END` from a `LEFT JOIN LATERAL` `LIMIT 1` read of the job's value row by its whole key. `<type>` is
+      the column's own, a `numeric` with its precision and scale (`numeric(14,4)`), so a value reads back at the
+      column's scale as the live column does (`"5"` reads `5.0000`); each key is bound once. Refused
+      with `ZN-S398` before anything is sent when out of shape: no column, a column twice, `id` or `tenant_id`,
+      `bytea` or `int4[]` (no field kind maps to them), a column the select does not read, a filter or order on an
+      overlaid column (it would read the live value), a job id below 1, or a hiding term naming nothing.
+    - *Every correlated probe is a scalar subquery,* `(SELECT 1 ... LIMIT 1) IS [NOT] NULL`. Measured
+      (`tests/cascade.rs`): under an `OR`, Postgres ran the `NOT EXISTS` form of the `ZN-H446` probe as a hashed
+      subplan that read every value row of the tenant's model (a finished job's leftovers included), the very
+      hole of the design's index rule; the scalar form is one index probe per row. The overlay's plain `LEFT
+      JOIN` likewise drifted to the job's index prefix with the id as a join filter (every value row of the job
+      per loaded row) when the job had few rows in the statistics; the lateral `LIMIT 1` keeps one probe. The
+      gates are uncorrelated `EXISTS`, run once per statement, and the states are literals in the text so the
+      planner can use the partial live index.
+    - *The encoding* (`zn_sql::cascade::encode`, `vals`), the only way values reach `vals`: `Int` a string of
+      digits, `Float` a number except `NaN`, `Infinity`, `-Infinity` and `-0` as strings (a `jsonb` number is a
+      `numeric`, which has no negative zero), `Decimal`, `Date`, `Timestamp` and `Text` strings, SQL `NULL` a
+      JSON `null` with the key present (an absent key reads the live column). A `jsonb` value is wrapped,
+      `[value]`, and read as `nullif(vals -> key, 'null') -> 0`, so JSON `null` and SQL `NULL` stay apart (`->
+      0` of a bare scalar answers the scalar itself). Both are refinements of the design's encoding, for
+      exactness, each with its test: `the_float_strings_read_back_exactly` reads `-0` back as `-0` (compared as
+      `float8` and as its text) beside `NaN` and both infinities; `overlay_encoding_vectors_round_trip_unchanged`
+      keeps a JSON `null` value apart from SQL `NULL` and a nested `jsonb` value (`{"a": [1, {"b": null}]}`)
+      unchanged; `cascade/encode/tests.rs` holds each kind's vector.
+    - *Round trips and limits* (rules 17, 18): 0 statements more on every path. With no job in the gate's states
+      the probes never run (tested by `EXPLAIN ANALYZE`: "never executed"); with one, one index probe per
+      loaded row and named column. Bounded by the schema (columns named per table), and a term counts a node per
+      probe against `MAX_ARM_NODES`; the statement's parameters stay under `MAX_PARAMS`.
+    - *Tests:* `render/cascade/tests.rs` (the text of each form, each `ZN-S398` case, rebase and folding, the
+      state literals), `cascade/encode/tests.rs`, and `tests/cascade.rs` as `zn_app`: the encoding round-trips
+      every column type a stored compute can have; the float strings read back exactly; the hiding term for one
+      job and for `deleting` and `blocked` only, never another tenant's, one statement each; only the gates run
+      with no job; the `ZN-H446` probe refuses a write to a row another job in the phase relies on and nothing else,
+      by the primary key beside 100,000 rows of a finished job, its buffers bounded (at most one index level more
+      at 100,000 than at 100); the overlay joins by the whole key.
   - *Removing users* (part 3b step 3, 2026-12-28, lead under autopilot). A delete job's pages remove a page of
     principal records at a time, so the credentials go the same way: `zn_auth::credential::remove_users(tx,
     users)` deletes the credentials of every user given in one statement (`zn_sql::query::DeleteKeyed`,
@@ -5671,8 +5741,11 @@ measured unless marked as a guess.
   checked in the compiler's one leaf before any arm that would echo the value (an enum key's); a decimal
   past `numeric`'s text limits (131,072 integer digits, leading zeros not counted; 16,383 fraction digits,
   every zero counted; measured on Postgres 18) is refused by `zn_sql::ddl::Decimal::new`, the one bound a
-  filter, a cursor key and a write share; an instant's offset may be at most 15:59 either way
-  (`zn_engine::compile::is_timestamp`, which the record API's write and cursor checks and the audit
+  filter, a cursor key and a write share; an instant's offset may be at most 15:59 either way and
+  its UTC time must fall within the years 1 to 9999, the range a stored instant reads back in (decode's
+  `ZN-S322` past it; `0001-01-01T00:00:00+15:59` is year 0 in UTC; on the last day a fraction of 7 to 9
+  digits starting `.999999` in the day's last UTC second is refused too, since Postgres rounds it to
+  microseconds and `9999-12-31T23:59:59.9999999Z` is stored as year 10000) (`zn_engine::compile::is_timestamp`, which the record API's write and cursor checks and the audit
   filter call too). Backstop on reads only (`ApiError::read`): a class 22 SQLSTATE that still reaches a
   search, count, group, grouped, read, related or audit read is `400 ZN-F204` with generic text, no
   pointer, logged at warn with its SQLSTATE and never the value. Not in `db_answer`: there it would also
@@ -13613,7 +13686,7 @@ that framework migrations and the partition run use; the zn-schema planner does 
     every time within 285 years of 1970 comes back exactly, every cursor a page answers among them) and its
     `seq`, both bound, the time within the years 1 to 9999 (`MIN_MICROS`, `MAX_MICROS`); a made-up one only
     moves the start. Anything else is `400 ZN-A579`, as is an instant whose offset passes `+-15:59` (what
-    Postgres holds), so no value reaches the database as an error.
+    Postgres holds) or whose UTC time leaves the years 1 to 9999 (what a stored instant reads back in), so no value reaches the database as an error.
   - *Partitions pruned after the cursor.* The row comparison alone prunes no partition (a review finding,
     checked with `EXPLAIN` on a scratch database of three monthly partitions: all three scanned), so the
     cursor's time also bounds `at` alone (`a.at <= <cursor time> AND (a.at, a.seq) < (...)`): the plan then
