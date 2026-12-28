@@ -1,8 +1,8 @@
 //! A delete job's start (docs/decisions.md 2.2 "The delete job, part 1", #833 step 5b), inside the
 //! caller's transaction: the edge guard (`Tx::edge_guard`, never a wait), then the gated insert
 //! (`Tx::cascade_start`: the job `walking`, its roots at round 0 and its queue job, behind the
-//! release's expected foreign keys and the tenant's live job cap). Two statements, pipelined
-//! before the caller's `COMMIT`: +2 statements, 0 round trips on the request.
+//! release's expected foreign keys and the tenant's live job cap). Two statements pipelined in
+//! one round trip, inside the caller's transaction: +2 statements, +1 round trip.
 //!
 //! - The install changing the foreign keys (the guard's verdict) or Postgres holding other keys
 //!   than this release expects (the gate) answers `503 ZN-H445` with `Retry-After: 1`: nothing is
@@ -58,24 +58,24 @@ pub async fn start(
     let Some(schema) = state.cascade_schema() else {
         return Err(ApiError::internal("the planner's schema was never read"));
     };
-    match tx.edge_guard(OP).await {
+    let insert = Start {
+        model: &relied.root,
+        roots: ids,
+        starter,
+        edges: &relied.digest,
+        reach: relied.reach(schema),
+        max_attempts: zn_jobs::MAX_ATTEMPTS,
+        live: state.cascade_live_jobs(),
+    };
+    // Pipelined in one round trip, the guard first: after its verdict the insert only fails with
+    // the transaction, so the guard's answer is the one given.
+    let (guarded, inserted) = tokio::join!(tx.edge_guard(OP), tx.cascade_start(&insert));
+    match guarded {
         Ok(()) => {}
         Err(DbError::Verdict { .. }) => return Err(changing()),
         Err(e) => return Err(ApiError::db(&e)),
     }
-    let outcome = tx
-        .cascade_start(&Start {
-            model: &relied.root,
-            roots: ids,
-            starter,
-            edges: &relied.digest,
-            reach: relied.reach(schema),
-            max_attempts: zn_jobs::MAX_ATTEMPTS,
-            live: state.cascade_live_jobs(),
-        })
-        .await
-        .map_err(|e| ApiError::db(&e))?;
-    match outcome {
+    match inserted.map_err(|e| ApiError::db(&e))? {
         Started::Job(id) => Ok(id),
         Started::Gate => Err(changing()),
         Started::Full => Err(full()),
